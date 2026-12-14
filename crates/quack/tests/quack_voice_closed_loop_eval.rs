@@ -7741,6 +7741,8 @@ struct V2VoiceHealth {
     duplicate_same_turn_tool_count: u64,
     sub2s_local_vad_barge_in_count: u64,
     query_pre_post_speech_turns: u64,
+    #[serde(default)]
+    voice_sound_overlap_ms: u32,
 }
 
 impl V2VoiceHealth {
@@ -7755,6 +7757,11 @@ impl V2VoiceHealth {
                 trace.barge_in_source = quack_agent::trace::BargeInSource::None;
             }
         }
+        let voice_sound_overlap_ms = traces
+            .iter()
+            .map(|t| t.voice_sound_overlap_ms)
+            .max()
+            .unwrap_or(0);
         let health = quack_agent::health::evaluate_health_window(&traces, &[], None, 1.0);
         Self {
             audible_empty_said_reply_count: health.audible_empty_said_reply_count,
@@ -7762,6 +7769,7 @@ impl V2VoiceHealth {
             duplicate_same_turn_tool_count: health.duplicate_same_turn_tool_count,
             sub2s_local_vad_barge_in_count: health.sub2s_local_vad_barge_in_count,
             query_pre_post_speech_turns: health.query_pre_post_speech_turns,
+            voice_sound_overlap_ms,
         }
     }
 }
@@ -7809,6 +7817,10 @@ struct V2SummaryReport {
     duplicate_tts_count: usize,
     #[serde(default)]
     pcm_dropped_total: u64,
+    #[serde(default)]
+    ws_error_count: usize,
+    #[serde(default)]
+    voice_sound_overlap_ms: u32,
     tool_accuracy_rate: Option<f64>,
     ttfa_p50_ms: Option<f64>,
     ttfa_p95_ms: Option<f64>,
@@ -8411,6 +8423,9 @@ fn compute_v2_summary(
         health.duplicate_same_turn_tool_count += session.health.duplicate_same_turn_tool_count;
         health.sub2s_local_vad_barge_in_count += session.health.sub2s_local_vad_barge_in_count;
         health.query_pre_post_speech_turns += session.health.query_pre_post_speech_turns;
+        health.voice_sound_overlap_ms = health
+            .voice_sound_overlap_ms
+            .max(session.health.voice_sound_overlap_ms);
     }
     let wedged_resume_count = turns.iter().filter(|t| t.wedged_resume).count();
     let dead_silence_count = turns.iter().filter(|t| t.dead_silence).count();
@@ -8428,6 +8443,8 @@ fn compute_v2_summary(
     let pcm_dropped_total = turns
         .iter()
         .fold(0u64, |acc, t| acc.saturating_add(t.dropped_pcm_frames));
+    let ws_error_count = turns.iter().filter(|t| t.ws_error.is_some()).count();
+    let voice_sound_overlap_ms = health.voice_sound_overlap_ms;
 
     let tool_checks: Vec<bool> = turns.iter().filter(|t| !t.diagnostic_only).filter_map(|t| t.tool_matched).collect();
     let tool_accuracy_rate = if tool_checks.is_empty() {
@@ -8518,6 +8535,12 @@ fn compute_v2_summary(
     if pcm_dropped_total > 0 {
         failures.push(format!("pcm_dropped_total={pcm_dropped_total} > 0"));
     }
+    if ws_error_count > 0 {
+        failures.push(format!("ws_error_count={ws_error_count} > 0"));
+    }
+    if voice_sound_overlap_ms > 0 {
+        failures.push(format!("voice_sound_overlap_ms={voice_sound_overlap_ms} > 0"));
+    }
     if false_wake_count > 0 {
         failures.push(format!("false_wake_count={false_wake_count} > 0"));
     }
@@ -8567,6 +8590,8 @@ fn compute_v2_summary(
         self_echo_count,
         duplicate_tts_count,
         pcm_dropped_total,
+        ws_error_count,
+        voice_sound_overlap_ms,
         tool_accuracy_rate,
         ttfa_p50_ms: ttfa_summary.p50_ms,
         ttfa_p95_ms: ttfa_summary.p95_ms,
@@ -8757,6 +8782,8 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
     assert_eq!(ok.self_echo_count, 0);
     assert_eq!(ok.duplicate_tts_count, 0);
     assert_eq!(ok.pcm_dropped_total, 0);
+    assert_eq!(ok.ws_error_count, 0);
+    assert_eq!(ok.voice_sound_overlap_ms, 0);
     assert!(ok.failures.is_empty());
 
     let mut neg_session = clean_session.clone();
@@ -8797,6 +8824,18 @@ fn v2_summary_metrics_and_liveness_gates_work_deterministically() {
     let drop_rep = compute_v2_summary("test", "test", vec![clean_session.clone()], vec![drop_turn], vec![]);
     assert_eq!(drop_rep.status, "fail");
     assert_eq!(drop_rep.pcm_dropped_total, 3);
+
+    let mut ws_err_turn = clean_turn.clone();
+    ws_err_turn.ws_error = Some("ws 1006 abnormal closure".into());
+    let ws_err_rep = compute_v2_summary("test", "test", vec![clean_session.clone()], vec![ws_err_turn], vec![]);
+    assert_eq!(ws_err_rep.status, "fail");
+    assert_eq!(ws_err_rep.ws_error_count, 1);
+
+    let mut overlap_session = clean_session.clone();
+    overlap_session.health.voice_sound_overlap_ms = 80;
+    let overlap_rep = compute_v2_summary("test", "test", vec![overlap_session], vec![clean_turn.clone()], vec![]);
+    assert_eq!(overlap_rep.status, "fail");
+    assert_eq!(overlap_rep.voice_sound_overlap_ms, 80);
 
     let mut broken = clean_turn;
     broken.thinking_stall = true;

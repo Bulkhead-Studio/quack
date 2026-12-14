@@ -144,6 +144,16 @@ if [[ "$WORK_RO" == "0" ]]; then
     WORK_MOUNT="$REPO_ROOT:/work"
 fi
 
+_QUACK_SECRET_ENV_FILES=()
+_quack_cleanup_secret_env_files() {
+    local _f
+    for _f in ${_QUACK_SECRET_ENV_FILES[@]+"${_QUACK_SECRET_ENV_FILES[@]}"}; do
+        [[ -n "$_f" ]] && rm -f "$_f"
+    done
+    _QUACK_SECRET_ENV_FILES=()
+}
+trap _quack_cleanup_secret_env_files EXIT INT TERM
+
 run_in_builder() {
     local script=$1
     shift
@@ -184,8 +194,28 @@ run_in_builder() {
             [[ -n "$_m" ]] && rt_args+=(-v "$_m")
         done
     fi
-    if [[ "${QUACK_CARGO_MOUNT_SECRETS:-0}" == "1" && -f "$HOME/.config/quack/secrets.env" ]]; then
-        rt_args+=(-v "$HOME/.config/quack/secrets.env:/root/.config/quack/secrets.env:ro")
+    local secret_env_file=""
+    if [[ "${QUACK_CARGO_MOUNT_SECRETS:-0}" == "1" ]]; then
+        if [[ -f "$HOME/.config/quack/secrets.env" ]]; then
+            rt_args+=(-v "$HOME/.config/quack/secrets.env:/root/.config/quack/secrets.env:ro")
+        fi
+        if [[ -n "${GEMINI_API_KEY:-}" || -n "${GOOGLE_API_KEY:-}" ]]; then
+            local _old_umask
+            _old_umask=$(umask)
+            umask 077
+            secret_env_file=$(mktemp "${TMPDIR:-/tmp}/quack-cargo-secrets.XXXXXX")
+            umask "$_old_umask"
+            chmod 0600 "$secret_env_file"
+            _QUACK_SECRET_ENV_FILES+=("$secret_env_file")
+            : > "$secret_env_file"
+            if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+                printf 'GEMINI_API_KEY=%s\n' "${GEMINI_API_KEY//$'\n'/}" >> "$secret_env_file"
+            fi
+            if [[ -n "${GOOGLE_API_KEY:-}" ]]; then
+                printf 'GOOGLE_API_KEY=%s\n' "${GOOGLE_API_KEY//$'\n'/}" >> "$secret_env_file"
+            fi
+            rt_args+=(--env-file "$secret_env_file")
+        fi
     fi
     # The container cannot resolve a worktree's `.git` file: stamp the host commit (crates/quack-agent/build.rs).
     QUACK_GIT_SHA="${QUACK_GIT_SHA:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)}"
@@ -300,6 +330,7 @@ EOF
     fi
     local lock_path=${QUACK_CARGO_LOCK:-$default_lock}
     mkdir -p "$(dirname "$lock_path")"
+    local rc=0
     if command -v python3 >/dev/null 2>&1; then
         printf '%s\n' "$payload" | python3 -c '
 import fcntl, os, signal, subprocess, sys
@@ -358,10 +389,14 @@ finally:
         except Exception:
             pass
     os.close(fd)
-' "$lock_path" "${run_cmd[@]}"
+' "$lock_path" "${run_cmd[@]}" || rc=$?
     else
-        printf '%s\n' "$payload" | "${run_cmd[@]}"
+        printf '%s\n' "$payload" | "${run_cmd[@]}" || rc=$?
     fi
+    if [[ -n "$secret_env_file" ]]; then
+        rm -f "$secret_env_file"
+    fi
+    return "$rc"
 }
 
 cmd=$1

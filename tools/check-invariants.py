@@ -1382,10 +1382,12 @@ def _strip_c_comments(src: str) -> str:
     return "".join(out)
 
 
-def _extract_rust_bracket_block(src: str, open_pos: int) -> tuple[str, int] | None:
-    """Given src[open_pos] == '[', return (inner_text, close_pos) respecting Rust strings and char literals."""
+def _extract_rust_delimited_block(
+    src: str, open_pos: int, open_ch: str, close_ch: str
+) -> tuple[str, int] | None:
+    """Given src[open_pos] == open_ch, return (inner_text, close_pos) respecting Rust strings and char literals."""
     n = len(src)
-    if open_pos >= n or src[open_pos] != "[":
+    if open_pos >= n or src[open_pos] != open_ch:
         return None
     depth = 1
     i = open_pos + 1
@@ -1406,14 +1408,24 @@ def _extract_rust_bracket_block(src: str, open_pos: int) -> tuple[str, int] | No
             if src[i + 1] != "'" and src[i + 2] == "'":
                 i += 3
                 continue
-        if ch == "[":
+        if ch == open_ch:
             depth += 1
-        elif ch == "]":
+        elif ch == close_ch:
             depth -= 1
             if depth == 0:
                 return src[open_pos + 1 : i], i
         i += 1
     return None
+
+
+def _extract_rust_bracket_block(src: str, open_pos: int) -> tuple[str, int] | None:
+    """Given src[open_pos] == '[', return (inner_text, close_pos) respecting Rust strings and char literals."""
+    return _extract_rust_delimited_block(src, open_pos, "[", "]")
+
+
+def _extract_rust_brace_block(src: str, open_pos: int) -> tuple[str, int] | None:
+    """Given src[open_pos] == '{', return (inner_text, close_pos) respecting Rust strings and char literals."""
+    return _extract_rust_delimited_block(src, open_pos, "{", "}")
 
 
 def check_voice_facade_schema_cap(root: pathlib.Path) -> list[str]:
@@ -1583,6 +1595,115 @@ def check_no_gemini_union_schema_type(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_ai_http_clients_no_redirect_and_ssrf(root: pathlib.Path) -> list[str]:
+    """Ensure AI provider HTTP clients disable redirects (Policy::none) and enforce centralized SSRF validation."""
+    errs: list[str] = []
+    targets: tuple[tuple[str, bool], ...] = (
+        ("crates/quack-agent/src/system2.rs", True),
+        ("crates/quack-agent/src/ai_config.rs", False),
+        ("crates/quack-agent/src/voice_modular.rs", False),
+    )
+    builder_pat = re.compile(r"\breqwest::Client::builder\s*\(\s*\)")
+    client_new_pat = re.compile(r"\breqwest::Client::new\s*\(\s*\)")
+    redirect_none_pat = re.compile(
+        r"\.redirect\s*\(\s*(?:reqwest::redirect::)?Policy::none\s*\(\s*\)\s*\)"
+    )
+    direct_ssrf_pat = re.compile(r"\bsecurity::validate_[a-z0-9_]*ssrf_url\s*\(")
+    delegated_ssrf_pat = re.compile(r"\bvalidate_provider_url(?:_with_policy)?\s*\(")
+
+    for rel, require_direct_ssrf in targets:
+        path = root / rel
+        if not path.is_file():
+            continue
+        src = _read_rust_prod_code(path)
+        for m in client_new_pat.finditer(src):
+            errs.append(
+                f"{rel}:{_line_of(src, m.start())}: outbound AI HTTP client must not use `reqwest::Client::new()` "
+                "(use `reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())`)"
+            )
+        builders = list(builder_pat.finditer(src))
+        if not builders:
+            errs.append(
+                f"{rel}: expected `reqwest::Client::builder()` with `.redirect(reqwest::redirect::Policy::none())`"
+            )
+        for m in builders:
+            tail = src[m.end() :]
+            build_end = tail.find(".build(")
+            semi_end = tail.find(";")
+            candidates = [pos for pos in (build_end, semi_end) if pos != -1]
+            chain = tail[: min(candidates)] if candidates else tail[:400]
+            if not redirect_none_pat.search(chain):
+                errs.append(
+                    f"{rel}:{_line_of(src, m.start())}: `reqwest::Client::builder()` missing "
+                    "`.redirect(reqwest::redirect::Policy::none())` (SSRF redirect bypass risk)"
+                )
+        has_ssrf = bool(direct_ssrf_pat.search(src)) or (
+            not require_direct_ssrf and bool(delegated_ssrf_pat.search(src))
+        )
+        if not has_ssrf:
+            expected_fn = (
+                "security::validate_*ssrf_url"
+                if require_direct_ssrf
+                else "security::validate_*ssrf_url or validate_provider_url_with_policy"
+            )
+            errs.append(
+                f"{rel}: missing outbound SSRF URL validation (`{expected_fn}`)"
+            )
+    return errs
+
+
+def check_airplay_hls_v4l2_and_video_player_cache(root: pathlib.Path) -> list[str]:
+    """Ensure UxPlay HLS disables v4l2h264dec (Venus seek deadlock) and quack-video-player bans cache-pause-initial."""
+    errs: list[str] = []
+    airplay_rs = root / "crates" / "quack" / "src" / "airplay.rs"
+    if airplay_rs.is_file():
+        src = _read_rust_prod_code(airplay_rs)
+        const_m = re.search(
+            r'\bconst\s+UXPLAY_HLS_GST_PLUGIN_FEATURE_RANK\s*:\s*&str\s*=\s*"([^"]*)"',
+            src,
+        )
+        if not const_m:
+            errs.append(
+                "crates/quack/src/airplay.rs: missing `UXPLAY_HLS_GST_PLUGIN_FEATURE_RANK` constant "
+                "(must include `v4l2h264dec:NONE`)"
+            )
+        else:
+            tokens = [tok.strip() for tok in const_m.group(1).split(",") if tok.strip()]
+            if "v4l2h264dec:NONE" not in tokens:
+                errs.append(
+                    f"crates/quack/src/airplay.rs:{_line_of(src, const_m.start())}: "
+                    "`UXPLAY_HLS_GST_PLUGIN_FEATURE_RANK` must include `v4l2h264dec:NONE` "
+                    "(Qualcomm Venus v4l2h264dec deadlocks on HLS flushing seeks)"
+                )
+        spawn_m = re.search(r"\bfn\s+spawn_uxplay\b[^{]*\{", src, re.DOTALL)
+        if not spawn_m:
+            errs.append("crates/quack/src/airplay.rs: missing `fn spawn_uxplay`")
+        else:
+            open_pos = spawn_m.end() - 1
+            extracted = _extract_rust_brace_block(src, open_pos)
+            if extracted is None:
+                errs.append(
+                    f"crates/quack/src/airplay.rs:{_line_of(src, spawn_m.start())}: unterminated `fn spawn_uxplay`"
+                )
+            else:
+                body, _ = extracted
+                if not re.search(r"\buxplay_gst_plugin_feature_rank\s*\(", body):
+                    errs.append(
+                        f"crates/quack/src/airplay.rs:{_line_of(src, spawn_m.start())}: "
+                        "`spawn_uxplay` must select `GST_PLUGIN_FEATURE_RANK` via `uxplay_gst_plugin_feature_rank(...)`"
+                    )
+
+    c_path = root / "tools" / "video" / "quack-video-player.c"
+    if c_path.is_file():
+        code = _strip_c_comments(c_path.read_text(encoding="utf-8", errors="replace"))
+        for m in re.finditer(r"cache-pause-initial", code):
+            errs.append(
+                f"tools/video/quack-video-player.c:{_line_of(code, m.start())}: "
+                "`cache-pause-initial` forbidden in non-comment C code (stalls libmpv startup playback)"
+            )
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -1616,6 +1737,8 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("video_player_url_and_protocol_whitelist", check_video_player_url_and_protocol_whitelist),
     ("innertube_no_retired_primary_video_clients", check_innertube_no_retired_primary_video_clients),
     ("no_gemini_union_schema_type", check_no_gemini_union_schema_type),
+    ("ai_http_clients_no_redirect_and_ssrf", check_ai_http_clients_no_redirect_and_ssrf),
+    ("airplay_hls_v4l2_and_video_player_cache", check_airplay_hls_v4l2_and_video_player_cache),
 ]
 
 
@@ -2253,6 +2376,62 @@ def run_self_test() -> int:
             ),
             'retired InnerTube primary video client `"ANDROID_VR"`',
         ),
+        (
+            "ai_http_client_missing_redirect_policy_none",
+            check_ai_http_clients_no_redirect_and_ssrf,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/ai_config.rs",
+                'pub async fn probe() {\n'
+                '    let _u = validate_provider_url_with_policy("https://api.example/v1", false, false, false);\n'
+                '    let _c = reqwest::Client::builder().timeout(Duration::from_secs(5)).build();\n'
+                '}\n',
+            ),
+            "Policy::none()",
+        ),
+        (
+            "ai_http_client_system2_missing_ssrf_validation",
+            check_ai_http_clients_no_redirect_and_ssrf,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/system2.rs",
+                'fn build_http_client() {\n'
+                '    let _c = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build();\n'
+                '}\n',
+            ),
+            "missing outbound SSRF URL validation",
+        ),
+        (
+            "airplay_hls_rank_missing_v4l2h264dec_none",
+            check_airplay_hls_v4l2_and_video_player_cache,
+            lambda r: _write_file(
+                r / "crates/quack/src/airplay.rs",
+                'pub const UXPLAY_HLS_GST_PLUGIN_FEATURE_RANK: &str = "v4l2h264dec:MAX,v4l2vp9dec:NONE";\n'
+                'fn spawn_uxplay(&self) {\n'
+                '    let _rank = uxplay_gst_plugin_feature_rank(self.0.cfg.hls);\n'
+                '}\n',
+            ),
+            "v4l2h264dec:NONE",
+        ),
+        (
+            "airplay_spawn_uxplay_missing_rank_helper",
+            check_airplay_hls_v4l2_and_video_player_cache,
+            lambda r: _write_file(
+                r / "crates/quack/src/airplay.rs",
+                'pub const UXPLAY_HLS_GST_PLUGIN_FEATURE_RANK: &str = "v4l2h264dec:NONE,v4l2vp9dec:NONE";\n'
+                'fn spawn_uxplay(&self) {\n'
+                '    let _rank = UXPLAY_GST_PLUGIN_FEATURE_RANK;\n'
+                '}\n',
+            ),
+            "uxplay_gst_plugin_feature_rank",
+        ),
+        (
+            "video_player_banned_cache_pause_initial",
+            check_airplay_hls_v4l2_and_video_player_cache,
+            lambda r: _write_file(
+                r / "tools/video/quack-video-player.c",
+                'static void init(void) { mpv_set_option_string(mpv, "cache-pause-initial", "yes"); }\n',
+            ),
+            "cache-pause-initial",
+        ),
     ]
 
     positive_cases: list[tuple[str, Callable[[pathlib.Path], list[str]], Callable[[pathlib.Path], None]]] = [
@@ -2323,6 +2502,49 @@ def run_self_test() -> int:
                 r / "crates/quack-agent/src/tools.rs",
                 'fn schema() -> Value { json!({ "type": "number", "description": "USD cap" }) }\n'
                 '#[cfg(test)]\nmod tests { fn t() { let _ = json!({ "type": ["number", "null"] }); } }\n',
+            ),
+        ),
+        (
+            "ai_http_clients_no_redirect_and_ssrf_ok",
+            check_ai_http_clients_no_redirect_and_ssrf,
+            lambda r: (
+                _write_file(
+                    r / "crates/quack-agent/src/system2.rs",
+                    'pub fn validate_provider_url_with_policy(raw: &str) { let _ = crate::security::validate_ssrf_url(raw, policy); }\n'
+                    'fn build() { let _ = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build(); }\n',
+                ),
+                _write_file(
+                    r / "crates/quack-agent/src/ai_config.rs",
+                    'fn probe() {\n'
+                    '    let _ = validate_provider_url_with_policy("https://api.example/v1", false, false, false);\n'
+                    '    let _ = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build();\n'
+                    '}\n',
+                ),
+                _write_file(
+                    r / "crates/quack-agent/src/voice_modular.rs",
+                    'fn connect() {\n'
+                    '    let _ = validate_provider_url_with_policy("https://api.example/v1", false, false, false);\n'
+                    '    let _ = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build();\n'
+                    '}\n',
+                ),
+            ),
+        ),
+        (
+            "airplay_hls_v4l2_and_video_player_cache_ok",
+            check_airplay_hls_v4l2_and_video_player_cache,
+            lambda r: (
+                _write_file(
+                    r / "crates/quack/src/airplay.rs",
+                    'pub const UXPLAY_HLS_GST_PLUGIN_FEATURE_RANK: &str = "v4l2h264dec:NONE,v4l2vp9dec:NONE";\n'
+                    'fn spawn_uxplay(&self) {\n'
+                    '    let feature_rank = uxplay_gst_plugin_feature_rank(self.0.cfg.hls);\n'
+                    '    let _ = feature_rank;\n'
+                    '}\n',
+                ),
+                _write_file(
+                    r / "tools/video/quack-video-player.c",
+                    '/* never use cache-pause-initial */\nstatic void init(void) {}\n',
+                ),
             ),
         ),
     ]

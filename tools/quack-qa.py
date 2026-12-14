@@ -3136,6 +3136,10 @@ def _run_rust_native_duplex_v2(manifest_path: Path, out_dir: Path) -> tuple[bool
         bindings = [f"{root}:{mount}:ro" for root, mount in mounts.items() if mount != "/work"]
         env["QUACK_CARGO_EXTRA_MOUNTS"] = ",".join([*bindings, f"{out_dir.resolve()}:/qa-out"])
         env["QUACK_CARGO_MOUNT_SECRETS"] = "1"
+        if not env.get("GEMINI_API_KEY") and not env.get("GOOGLE_API_KEY"):
+            gemini_key = load_gemini_api_key()
+            if gemini_key:
+                env["GEMINI_API_KEY"] = gemini_key
         env["QUACK_VOICE_V2_MANIFEST"] = "/qa-out/manifest.container.json"
         env["QUACK_VOICE_V2_OUT"] = "/qa-out"
         cmd = [
@@ -3167,7 +3171,7 @@ def _run_rust_native_duplex_v2(manifest_path: Path, out_dir: Path) -> tuple[bool
         except Exception:
             report = {}
     tail = (res.stderr or res.stdout or "").strip().splitlines()
-    detail = tail[-1] if tail else f"exit {res.returncode}"
+    detail = redact_secret(tail[-1], load_gemini_api_key()) if tail else f"exit {res.returncode}"
     return res.returncode == 0, report, detail
 
 

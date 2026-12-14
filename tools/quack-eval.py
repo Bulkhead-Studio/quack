@@ -24,7 +24,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -45,8 +45,26 @@ MEDIA_E2E_REPRO = (
     "/target/debug/quack-video-player --test-audio-prebuffer && "
     "QUACK_0DB_QA=1 QUACK_VIDEO_PLAYER_BIN=/target/debug/quack-video-player "
     "cargo test --locked --no-fail-fast -j \"${CARGO_BUILD_JOBS:-1}\" -p quack "
-    "--test quack_media_playback_e2e --test media_quick_phrase_snr --test quack_media_ui_qa "
+    "--test quack_media_playback_e2e --test quack_media_e2e --test media_quick_phrase_snr --test quack_media_ui_qa "
     "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture'"
+)
+CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
+    "ai_config::",
+    "ai_auth_store::",
+    "system2::",
+    "security::",
+    "device_log::",
+    "health::",
+    "trace::",
+    "voice_openai_realtime::",
+    "voice_modular::",
+    "youtube::",
+)
+CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::",)
+CORE_LIB_TESTS_REPRO = (
+    "./tools/quack-cargo.sh cargo test --locked -p quack-agent --lib -- "
+    + " ".join(CORE_LIB_AGENT_MODULES)
+    + " && ./tools/quack-cargo.sh cargo test --locked -p audio --lib -- mixer::tests"
 )
 FAST_VOICE_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_voice_closed_loop_eval "
@@ -642,6 +660,8 @@ def run_quack_qa_selftest_gate() -> GateResult:
 def _run_quackctl(
     quackctl_args: list[str],
     fallback_repro: str,
+    *,
+    state_dir: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str] | None, str, str | None]:
     """Run quackctl locally on matching Linux host or inside builder container."""
     rt = _container_runtime()
@@ -671,7 +691,25 @@ def _run_quackctl(
                     f"incompatible with host arch {platform.machine()}",
                 )
 
-    args_shell = " ".join(shlex.quote(arg) for arg in quackctl_args)
+    effective_args = list(quackctl_args)
+    env = os.environ.copy()
+    if state_dir is not None:
+        resolved_state = state_dir.resolve()
+        if use_container:
+            mount_spec = f"{resolved_state}:/qa-state:ro"
+            existing_mounts = env.get("QUACK_CARGO_EXTRA_MOUNTS", "").strip()
+            env["QUACK_CARGO_EXTRA_MOUNTS"] = (
+                f"{existing_mounts},{mount_spec}" if existing_mounts else mount_spec
+            )
+            state_arg = "/qa-state"
+        else:
+            state_arg = str(resolved_state)
+        if effective_args:
+            effective_args = [effective_args[0], "--state-dir", state_arg, *effective_args[1:]]
+        else:
+            effective_args = ["--state-dir", state_arg]
+
+    args_shell = " ".join(shlex.quote(arg) for arg in effective_args)
     try:
         if use_container:
             assert rt is not None
@@ -686,11 +724,12 @@ def _run_quackctl(
                 "--bin",
                 "quackctl",
                 "--",
-                *quackctl_args,
+                *effective_args,
             ]
             res = subprocess.run(
                 run_cmd,
                 cwd=REPO_ROOT,
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -702,8 +741,9 @@ def _run_quackctl(
         else:
             assert quackctl is not None
             res = subprocess.run(
-                [str(quackctl), *quackctl_args],
+                [str(quackctl), *effective_args],
                 cwd=REPO_ROOT,
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -968,8 +1008,10 @@ def _run_quack_cargo_test(
 
         build_jobs = os.environ.get("CARGO_BUILD_JOBS") or ("1" if rt == "container" else "8")
         no_sccache = os.environ.get("QUACK_NO_SCCACHE") or ("1" if rt == "container" else "0")
+        lock_path: Path | None = None
         if rt == "container":
             _ensure_apple_volumes()
+            lock_path = Path(os.environ.get("QUACK_CARGO_LOCK") or "/tmp/quack-apple-container-cargo.lock")
             cmd = [
                 "container",
                 "run",
@@ -1042,6 +1084,7 @@ def _run_quack_cargo_test(
             cargo_cache.mkdir(parents=True, exist_ok=True)
             sccache_cache.mkdir(parents=True, exist_ok=True)
             webrtc_cache = Path(os.environ.get("QUACK_WEBRTC_CACHE") or (Path.home() / ".cache" / "quack-webrtc-aarch64"))
+            lock_path = Path(os.environ.get("QUACK_CARGO_LOCK") or (target_dir / ".quack-cargo.lock"))
             cmd = [
                 rt,
                 "run",
@@ -1165,12 +1208,12 @@ def _run_quack_cargo_test(
         )
         lock_fd = None
         try:
-            if rt == "container":
+            if lock_path is not None:
                 try:
                     import fcntl
 
-                    lock_path = os.environ.get("QUACK_CARGO_LOCK") or "/tmp/quack-apple-container-cargo.lock"
-                    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
                 except OSError as exc:
                     if lock_fd is not None:
@@ -1181,7 +1224,7 @@ def _run_quack_cargo_test(
                             args=cmd,
                             returncode=1,
                             stdout="",
-                            stderr=f"apple container cargo lock failed: {exc}",
+                            stderr=f"container cargo lock failed ({lock_path}): {exc}",
                         ),
                         None,
                     )
@@ -1787,6 +1830,7 @@ def run_spatial_scorecard_gate(
 
 MEDIA_TEST_TARGETS: tuple[str, ...] = (
     "quack_media_playback_e2e",
+    "quack_media_e2e",
     "media_quick_phrase_snr",
     "quack_media_ui_qa",
 )
@@ -1796,12 +1840,14 @@ _CARGO_TEST_RESULT_RE = re.compile(
     r"^test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+"
     r"(\d+)\s+ignored;\s+(\d+)\s+measured;\s+(\d+)\s+filtered out\b"
 )
+_CARGO_TEST_PASS_LINE_RE = re.compile(r"^test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+ok\s*$")
 
 
 def _build_media_gate_script(*, bin_path: str, src_path: str) -> str:
     q_bin = shlex.quote(bin_path)
     q_src = shlex.quote(src_path)
     q_dir = shlex.quote(str(Path(bin_path).parent))
+    target_flags = " ".join(f"--test {t}" for t in MEDIA_TEST_TARGETS)
     return (
         "set -euo pipefail\n"
         "unset QUACK_ALLOW_SPEAKER_AUDIO\n"
@@ -1815,7 +1861,7 @@ def _build_media_gate_script(*, bin_path: str, src_path: str) -> str:
         f"echo {_MEDIA_PREBUFFER_MARKER}\n"
         f"QUACK_0DB_QA=1 QUACK_VIDEO_PLAYER_BIN={q_bin} "
         'cargo test --locked --no-fail-fast -j "${CARGO_BUILD_JOBS:-1}" -p quack '
-        "--test quack_media_playback_e2e --test media_quick_phrase_snr --test quack_media_ui_qa "
+        f"{target_flags} "
         "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture\n"
     )
 
@@ -2875,7 +2921,20 @@ def compare_metrics_against_baseline(
 
 def write_eval_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
     """Write a SHA-stamped release eval receipt for deploy-unit01.sh verification."""
-    receipt = {
+    failed_gates = [
+        {
+            "id": g.get("id"),
+            "status": g.get("status"),
+            "details": str(g.get("details") or "")[:240],
+        }
+        for g in (payload.get("gates") or [])
+        if isinstance(g, dict) and g.get("status") not in ("pass", "skip")
+    ]
+    stochastic_rates = payload.get("stochastic_rates") or {}
+    blocked_reason = payload.get("blocked_reason")
+    if not blocked_reason and isinstance(stochastic_rates, dict):
+        blocked_reason = stochastic_rates.get("blocked_reason")
+    receipt: dict[str, Any] = {
         "schema_version": 2,
         "gate": payload.get("gate"),
         "status": payload.get("status"),
@@ -2883,10 +2942,13 @@ def write_eval_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
         "baseline_sha": payload.get("baseline_sha"),
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hard_failures": payload.get("hard_failures") or [],
-        "stochastic_rates": payload.get("stochastic_rates") or {},
+        "failed_gates": failed_gates,
+        "stochastic_rates": stochastic_rates,
         "deltas_vs_baseline": payload.get("deltas_vs_baseline") or {},
         "repro_cmd": payload.get("repro_cmd") or "",
     }
+    if blocked_reason:
+        receipt["blocked_reason"] = str(blocked_reason)
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = receipt_path.with_suffix(receipt_path.suffix + ".tmp")
     tmp.write_text(_dumps_strict_json(receipt, indent=2) + "\n", encoding="utf-8")
@@ -2987,37 +3049,341 @@ def run_fast_voice_closed_loop_gate(require_runnable: bool = True) -> GateResult
     )
 
 
+def _parse_core_lib_test_output(
+    output: str,
+    returncode: int,
+    required_prefixes: tuple[str, ...],
+) -> tuple[bool, int, int, list[str], str]:
+    """Parse `cargo test --lib` output and fail closed on 0 passed or rotted module filters."""
+    total_passed = 0
+    total_failed = 0
+    saw_summary = False
+    summary_ok = True
+    passed_names: list[str] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        m_test = _CARGO_TEST_PASS_LINE_RE.match(line)
+        if m_test:
+            passed_names.append(m_test.group(1))
+        m_res = _CARGO_TEST_RESULT_RE.match(line)
+        if m_res:
+            saw_summary = True
+            if m_res.group(1) != "ok":
+                summary_ok = False
+            total_passed += int(m_res.group(2))
+            total_failed += int(m_res.group(3))
+
+    missing_prefixes = [
+        prefix
+        for prefix in required_prefixes
+        if not any(name.startswith(prefix) for name in passed_names)
+    ]
+    ok = (
+        returncode == 0
+        and saw_summary
+        and summary_ok
+        and total_passed > 0
+        and total_failed == 0
+        and not missing_prefixes
+    )
+    if ok:
+        detail = f"{total_passed} passed, 0 failed ({len(required_prefixes)}/{len(required_prefixes)} filters hit)"
+    elif not saw_summary:
+        detail = f"missing cargo test summary (rc={returncode}): {_tail_line(output)}"
+    elif total_passed == 0:
+        detail = f"0 passed (filter rot or empty test run; rc={returncode})"
+    elif missing_prefixes:
+        detail = f"{total_passed} passed, {total_failed} failed; missing filters: {', '.join(missing_prefixes)}"
+    else:
+        detail = f"rc={returncode}: {total_passed} passed, {total_failed} failed ({_tail_line(output)})"
+    return ok, total_passed, total_failed, missing_prefixes, detail
+
+
+def run_core_lib_tests_gate(require_runnable: bool = True) -> GateResult:
+    """Run fast $0 sccache-warmed core unit tests across quack-agent and audio mixer."""
+    t0 = time.perf_counter()
+    unavailable_status = "fail" if require_runnable else "skip"
+    suites: tuple[tuple[str, list[str], tuple[str, ...]], ...] = (
+        (
+            "quack-agent-core-lib",
+            ["cargo", "test", "--locked", "-p", "quack-agent", "--lib", "--", *CORE_LIB_AGENT_MODULES],
+            CORE_LIB_AGENT_MODULES,
+        ),
+        (
+            "audio-mixer-lib",
+            ["cargo", "test", "--locked", "-p", "audio", "--lib", "--", "mixer::tests"],
+            CORE_LIB_AUDIO_FILTERS,
+        ),
+    )
+    subchecks: list[dict[str, Any]] = []
+    total_passed = 0
+    total_failed = 0
+    all_ok = True
+    for suite_id, cargo_args, prefixes in suites:
+        res, unavailable_reason = _run_quack_cargo_test(cargo_args)
+        if res is None:
+            return GateResult(
+                id="core-lib-tests",
+                status=unavailable_status,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=unavailable_reason or "builder runtime unavailable",
+                repro_cmd=CORE_LIB_TESTS_REPRO,
+                subchecks=subchecks,
+            )
+        combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+        ok, passed, failed, missing, detail = _parse_core_lib_test_output(
+            combined, res.returncode, prefixes
+        )
+        total_passed += passed
+        total_failed += failed
+        all_ok = all_ok and ok
+        subchecks.append(
+            {
+                "id": suite_id,
+                "status": "pass" if ok else "fail",
+                "details": detail,
+                "passed": passed,
+                "failed": failed,
+                "missing_filters": missing,
+            }
+        )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    details = (
+        f"{total_passed} passed, {total_failed} failed across {len(suites)} core suites"
+        if all_ok
+        else "; ".join(f"{sc['id']}: {sc['details']}" for sc in subchecks if sc["status"] != "pass")
+    )
+    return GateResult(
+        id="core-lib-tests",
+        status="pass" if all_ok else "fail",
+        duration_ms=elapsed_ms,
+        details=details,
+        repro_cmd=CORE_LIB_TESTS_REPRO,
+        subchecks=subchecks,
+    )
+
+
+def _make_health_fixture_trace(
+    turn_id: int,
+    started_at_iso: str,
+    *,
+    voice_model_id: str = "gemini-live-2.5-flash-native-audio",
+    status: str = "ok",
+    error_kind: str | None = None,
+    input_transcript_class: str | None = "en",
+    output_transcript_class: str | None = "en",
+    saw_input_transcript: bool = True,
+    self_echo_ratio: float | None = 0.05,
+    first_audio_ms: int | None = 420,
+    audio_chunks_pre_tool: int = 0,
+    audio_chunks_post_tool: int = 2,
+) -> dict[str, Any]:
+    trace: dict[str, Any] = {
+        "turn_id": turn_id,
+        "presentation_id": turn_id,
+        "started_at": started_at_iso,
+        "language_hint": "en",
+        "wake_ms": 0,
+        "ws_ready_ms": 110,
+        "end_of_speech_ms": 340,
+        "tool_call_ms": None,
+        "tool_done_ms": None,
+        "first_frame_ms": None,
+        "first_audio_ms": first_audio_ms,
+        "barge_in_ms": None,
+        "total_ms": 1180,
+        "audio_chunks_pre_tool": audio_chunks_pre_tool,
+        "audio_chunks_post_tool": audio_chunks_post_tool,
+        "status": status,
+        "tools": [],
+        "git_sha": "fixture0001",
+        "voice_model_id": voice_model_id,
+        "saw_input_transcript": saw_input_transcript,
+        "turn_complete_seen": status == "ok",
+    }
+    if error_kind is not None:
+        trace["error_kind"] = error_kind
+    if input_transcript_class is not None:
+        trace["input_transcript_class"] = input_transcript_class
+    if output_transcript_class is not None:
+        trace["output_transcript_class"] = output_transcript_class
+    if self_echo_ratio is not None:
+        trace["self_echo_ratio"] = self_echo_ratio
+    return trace
+
+
 def run_quackctl_health_selfcheck_gate(require_runnable: bool = True) -> GateResult:
-    """Run `quackctl health --since 24h --json` self-check to validate health CLI schema."""
+    """Run `quackctl health --state-dir <tmp> --since 24h --json` deterministic fixture replay."""
     t0 = time.perf_counter()
     unavailable_status = "fail" if require_runnable else "skip"
     fallback = "./tools/quack-cargo.sh exec '/target/release-canary/quackctl health --since 24h --json'"
-    res, repro_cmd, skip_reason = _run_quackctl(["health", "--since", "24h", "--json"], fallback)
+    now = datetime.now(timezone.utc)
+    ts = [
+        (now - timedelta(minutes=10 - i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for i in range(6)
+    ]
+
+    cases: list[tuple[str, list[dict[str, Any]] | None, str, tuple[str, ...], bool]] = [
+        ("empty-state-dir", None, "pass", (), False),
+        (
+            "positive-multi-provider",
+            [
+                _make_health_fixture_trace(1, ts[0], voice_model_id="gemini-live-2.5-flash-native-audio"),
+                _make_health_fixture_trace(2, ts[1], voice_model_id="local-realtime/qwen2.5-omni"),
+                _make_health_fixture_trace(3, ts[2], voice_model_id="local-modular/whisper+qwen+kokoro"),
+            ],
+            "pass",
+            (),
+            False,
+        ),
+        (
+            "neg-billing-depleted",
+            [
+                _make_health_fixture_trace(
+                    1,
+                    ts[0],
+                    status="connection_error",
+                    error_kind="billing_depleted",
+                    first_audio_ms=None,
+                    audio_chunks_post_tool=0,
+                    output_transcript_class=None,
+                ),
+            ],
+            "fail",
+            ("voice_billing_depleted",),
+            False,
+        ),
+        (
+            "neg-connection-error-streak",
+            [
+                _make_health_fixture_trace(
+                    i + 1,
+                    ts[i],
+                    status="connection_error",
+                    first_audio_ms=None,
+                    audio_chunks_post_tool=0,
+                    output_transcript_class=None,
+                )
+                for i in range(3)
+            ],
+            "fail",
+            ("voice_connection_error_streak",),
+            False,
+        ),
+        (
+            "neg-audio-defects",
+            [
+                _make_health_fixture_trace(1, ts[0], self_echo_ratio=0.92),
+                _make_health_fixture_trace(2, ts[1], error_kind="pcm24k_zero_dropout"),
+                _make_health_fixture_trace(
+                    3,
+                    ts[2],
+                    input_transcript_class="empty",
+                    output_transcript_class="en",
+                    saw_input_transcript=False,
+                    first_audio_ms=390,
+                    audio_chunks_pre_tool=3,
+                ),
+            ],
+            "fail",
+            ("self_echo", "pcm24k_zero_dropout", "empty_said_reply"),
+            True,
+        ),
+    ]
+
+    subchecks: list[dict[str, Any]] = []
+    last_repro = fallback
+    all_ok = True
+    with tempfile.TemporaryDirectory(prefix="quack-health-replay-") as tmp_root:
+        root_path = Path(tmp_root)
+        for case_id, traces, expected_status, required_codes, require_audible_empty in cases:
+            case_dir = root_path / case_id
+            case_dir.mkdir(parents=True, exist_ok=True)
+            if traces is not None:
+                (case_dir / "voice-traces.jsonl").write_text(
+                    "\n".join(json.dumps(t, separators=(",", ":")) for t in traces) + "\n",
+                    encoding="utf-8",
+                )
+            res, repro_cmd, skip_reason = _run_quackctl(
+                ["health", "--since", "24h", "--json"],
+                fallback,
+                state_dir=case_dir,
+            )
+            last_repro = repro_cmd
+            if res is None:
+                return GateResult(
+                    id="quackctl-health-selfcheck",
+                    status=unavailable_status,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    details=skip_reason or "quackctl unavailable",
+                    repro_cmd=repro_cmd,
+                    subchecks=subchecks,
+                )
+            combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+            try:
+                payload = _materialize_json_tree(_loads_strict_json(res.stdout))
+                if not isinstance(payload, dict):
+                    raise ValueError("expected JSON object from quackctl health")
+                got_status = str(payload.get("status") or "")
+                hv_codes = {
+                    str(v.get("code"))
+                    for v in (payload.get("hard_violations") or [])
+                    if isinstance(v, dict) and v.get("code")
+                }
+                missing_codes = [c for c in required_codes if c not in hv_codes]
+                audible_empty_ok = (
+                    not require_audible_empty
+                    or int(payload.get("audible_empty_said_reply_count") or 0) >= 1
+                )
+                turns_ok = (
+                    traces is None and int(payload.get("total_turns") or 0) == 0
+                ) or (
+                    traces is not None and int(payload.get("total_turns") or 0) == len(traces)
+                )
+                case_ok = (
+                    res.returncode == 0
+                    and got_status == expected_status
+                    and not missing_codes
+                    and audible_empty_ok
+                    and turns_ok
+                )
+                case_detail = (
+                    f"status={got_status}, turns={payload.get('total_turns')}, violations={sorted(hv_codes)}"
+                    if case_ok
+                    else (
+                        f"expected status={expected_status} codes={list(required_codes)} "
+                        f"audible_empty={require_audible_empty}, got rc={res.returncode} "
+                        f"status={got_status} turns={payload.get('total_turns')} "
+                        f"violations={sorted(hv_codes)} audible_empty_count={payload.get('audible_empty_said_reply_count')}"
+                    )
+                )
+            except ValueError as exc:
+                case_ok = False
+                case_detail = f"invalid quackctl health JSON (rc={res.returncode}): {exc} ({_tail_line(combined)})"
+            all_ok = all_ok and case_ok
+            subchecks.append(
+                {
+                    "id": case_id,
+                    "status": "pass" if case_ok else "fail",
+                    "details": case_detail,
+                }
+            )
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if res is None:
-        return GateResult(
-            id="quackctl-health-selfcheck",
-            status=unavailable_status,
-            duration_ms=elapsed_ms,
-            details=skip_reason or "quackctl unavailable",
-            repro_cmd=repro_cmd,
-        )
-    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
-    try:
-        payload = _materialize_json_tree(_loads_strict_json(res.stdout))
-        if not isinstance(payload, dict):
-            raise ValueError("expected JSON object from quackctl health")
-        ok = res.returncode == 0
-        details = f"ok=True, keys={sorted(payload.keys())[:6]}" if ok else f"rc={res.returncode}: {_tail_line(combined)}"
-    except ValueError as exc:
-        ok = False
-        details = f"invalid quackctl health JSON (rc={res.returncode}): {exc}"
+    passed_cnt = sum(1 for sc in subchecks if sc["status"] == "pass")
+    details = (
+        f"{passed_cnt}/{len(subchecks)} health replay controls passed "
+        "(empty, multi-provider, billing_depleted, conn_streak, self_echo/pcm24k/audible_empty)"
+        if all_ok
+        else "; ".join(f"{sc['id']}: {sc['details']}" for sc in subchecks if sc["status"] != "pass")
+    )
     return GateResult(
         id="quackctl-health-selfcheck",
-        status="pass" if ok else "fail",
+        status="pass" if all_ok else "fail",
         duration_ms=elapsed_ms,
         details=details,
-        repro_cmd=repro_cmd,
+        repro_cmd="python3 tools/quack-eval.py --gate fast --json",
+        subchecks=subchecks,
     )
 
 
@@ -3167,7 +3533,7 @@ def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float | None
         if any(count is None for count in counts):
             return None
         if not counts:
-            return None if canonical in REQUIRED_RELEASE_COUNTERS else 0
+            return None if canonical in HARD_INVARIANT_ALIASES else 0
         return max(count for count in counts if count is not None)
     observed: list[float] = []
     for alias in aliases:
@@ -3178,7 +3544,7 @@ def _extract_hard_metric(report: dict[str, Any], canonical: str) -> float | None
             elif isinstance(val, (int, float)) and not isinstance(val, bool):
                 observed.append(float(val))
     if not observed:
-        return 0.0
+        return None if canonical in HARD_INVARIANT_ALIASES else 0.0
     if any(not math.isfinite(v) for v in observed):
         return float("nan")
     return max(observed)
@@ -3452,6 +3818,28 @@ def aggregate_stochastic_v2_trials(
     ttfa_vals: list[float] = []
     tool_acc_vals: list[float] = []
 
+    for t_idx, rep in enumerate(trial_reports, start=1):
+        if isinstance(rep, dict) and str(rep.get("status") or "").strip().lower() == "blocked":
+            reason = str(rep.get("blocked_reason") or "live V2 trial reported status=blocked").strip()
+            gate = GateResult(
+                id="voice-release-v2-trials",
+                status="blocked",
+                duration_ms=0.0,
+                details=f"blocked on trial {t_idx}/{trials}: {reason}",
+                repro_cmd=repro_cmd,
+            )
+            return (
+                gate,
+                [{"trial": t_idx, "invariant": "live_eval_blocked", "details": reason}],
+                {
+                    "blocked": True,
+                    "blocked_reason": reason,
+                    "trials": trials,
+                    "trials_completed": t_idx,
+                },
+                {},
+            )
+
     if not trial_reports or len(trial_reports) < trials:
         hard_failures.append(
             {
@@ -3657,6 +4045,28 @@ def run_release_live_v2_trials(
         )
         return [gate], [{"invariant": "live_eval_opt_in", "details": gate.details}], {}, {}
 
+    api_key = _load_gemini_api_key_silent()
+    if not api_key:
+        reason = "GEMINI_API_KEY / GOOGLE_API_KEY missing in env and ~/.config/quack/secrets.env"
+        gate = GateResult(
+            id="voice-release-v2-trials",
+            status="blocked",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            details=f"blocked: {reason}",
+            repro_cmd=repro,
+        )
+        return (
+            [gate],
+            [{"invariant": "live_eval_blocked", "details": reason}],
+            {
+                "blocked": True,
+                "blocked_reason": reason,
+                "trials": trials,
+                "trials_completed": 0,
+            },
+            {},
+        )
+
     out_root = Path(out_dir_override or DEFAULT_VOICE_LIVE_OUT).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     trial_reports: list[dict[str, Any]] = []
@@ -3696,6 +4106,41 @@ def run_release_live_v2_trials(
                 trial_reports.append(trial_rep)
             except (OSError, ValueError):
                 invalid_trial_report = True
+        if trial_rep is not None and str(trial_rep.get("status") or "").strip().lower() == "blocked":
+            reason = _redact_secret(
+                str(trial_rep.get("blocked_reason") or "live V2 trial reported status=blocked").strip(),
+                api_key,
+            )
+            artifacts = [str(report_path)] if report_path.is_file() else []
+            trial_gates.append(
+                GateResult(
+                    id=f"voice-v2-trial-{trial_idx}",
+                    status="blocked",
+                    duration_ms=trial_ms,
+                    details=f"blocked: {reason}",
+                    repro_cmd=shlex.join(cmd),
+                    artifacts=artifacts,
+                )
+            )
+            agg_gate = GateResult(
+                id="voice-release-v2-trials",
+                status="blocked",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                details=f"blocked on trial {trial_idx}/{trials}: {reason}",
+                repro_cmd=repro,
+                artifacts=artifacts,
+            )
+            return (
+                [*trial_gates, agg_gate],
+                [{"trial": trial_idx, "invariant": "live_eval_blocked", "details": reason}],
+                {
+                    "blocked": True,
+                    "blocked_reason": reason,
+                    "trials": trials,
+                    "trials_completed": trial_idx,
+                },
+                {},
+            )
         # A trial gate fails directly only on harness crash / missing report / hard-invariant
         # breach; per-scenario stochastic outcomes are aggregated across k trials by
         # `voice-release-v2-trials` (pass^k >= 0.85 and pass@k == 1.0 per scenario).
@@ -4317,13 +4762,25 @@ def build_eval_scorecard_v2(
     repro_cmd: str,
     total_ms: float,
     status_override: str | None = None,
+    blocked_reason: str | None = None,
 ) -> dict[str, Any]:
     passed = sum(1 for g in gates if g.status == "pass")
     skipped = sum(1 for g in gates if g.status == "skip")
     failed = sum(1 for g in gates if g.status == "fail")
-    overall_ok = (passed > 0 and failed == 0 and not hard_failures)
-    status = status_override or ("pass" if overall_ok else "fail")
-    return {
+    blocked = sum(1 for g in gates if g.status == "blocked")
+    overall_ok = (passed > 0 and failed == 0 and blocked == 0 and not hard_failures)
+    resolved_blocked_reason = blocked_reason
+    if not resolved_blocked_reason and isinstance(stochastic_rates, dict):
+        raw_br = stochastic_rates.get("blocked_reason")
+        if isinstance(raw_br, str) and raw_br.strip():
+            resolved_blocked_reason = raw_br.strip()
+    if not resolved_blocked_reason:
+        for g in gates:
+            if g.status == "blocked":
+                resolved_blocked_reason = g.details.removeprefix("blocked: ").strip()
+                break
+    status = status_override or ("pass" if overall_ok else ("blocked" if blocked > 0 and failed == 0 else "fail"))
+    envelope: dict[str, Any] = {
         "schema_version": 2,
         "suite": "quack-eval",
         "gate": gate_label,
@@ -4337,10 +4794,14 @@ def build_eval_scorecard_v2(
         "passed": passed,
         "skipped": skipped,
         "failed": failed,
+        "blocked": blocked,
         "total_ms": round(total_ms, 2),
         "gates": [g.to_dict() for g in gates],
         "repro_cmd": repro_cmd,
     }
+    if resolved_blocked_reason:
+        envelope["blocked_reason"] = resolved_blocked_reason
+    return envelope
 
 
 def run_verdict_selftest(as_json: bool = False) -> int:
@@ -4413,6 +4874,8 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             _MEDIA_PREBUFFER_MARKER,
             "     Running tests/media_quick_phrase_snr.rs (/target/debug/deps/media_quick_phrase_snr-1)",
             "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s",
+            "     Running tests/quack_media_e2e.rs (/target/debug/deps/quack_media_e2e-4)",
+            "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s",
             "     Running tests/quack_media_playback_e2e.rs (/target/debug/deps/quack_media_playback_e2e-2)",
             "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s",
             "     Running tests/quack_media_ui_qa.rs (/target/debug/deps/quack_media_ui_qa-3)",
@@ -4432,13 +4895,37 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         (media_zero_passed, 0, False),
     ]:
         ok, details, subchecks = _parse_media_gate_output(raw_out, rc)
-        if ok != expected or len(subchecks) != 4:
+        if ok != expected or len(subchecks) != len(MEDIA_TEST_TARGETS) + 1:
             print(
                 f"media verdict self-test failed (rc={rc}, expected={expected}): "
                 f"ok={ok}, details={details}, subchecks={subchecks}",
                 file=sys.stderr,
             )
             return 1
+
+    # core-lib-tests filter-rot negative controls (0 passed or missing module prefix must fail)
+    core_ok_out = "\n".join(
+        [
+            *[f"test {prefix}smoke ... ok" for prefix in CORE_LIB_AGENT_MODULES],
+            f"test result: ok. {len(CORE_LIB_AGENT_MODULES)} passed; 0 failed; 0 ignored; 0 measured; 685 filtered out; finished in 0.10s",
+        ]
+    )
+    core_zero_out = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 788 filtered out; finished in 0.01s\n"
+    core_missing_mod_out = "\n".join(
+        [
+            *[f"test {prefix}smoke ... ok" for prefix in CORE_LIB_AGENT_MODULES[1:]],
+            f"test result: ok. {len(CORE_LIB_AGENT_MODULES) - 1} passed; 0 failed; 0 ignored; 0 measured; 686 filtered out; finished in 0.10s",
+        ]
+    )
+    if not _parse_core_lib_test_output(core_ok_out, 0, CORE_LIB_AGENT_MODULES)[0]:
+        print("core-lib-tests self-test rejected valid output", file=sys.stderr)
+        return 1
+    if _parse_core_lib_test_output(core_zero_out, 0, CORE_LIB_AGENT_MODULES)[0]:
+        print("core-lib-tests self-test accepted 0 passed (filter rot)", file=sys.stderr)
+        return 1
+    if _parse_core_lib_test_output(core_missing_mod_out, 0, CORE_LIB_AGENT_MODULES)[0]:
+        print("core-lib-tests self-test accepted missing module filter", file=sys.stderr)
+        return 1
 
     required = GateResult("media", "skip", 0, "unavailable", "")
     optional = GateResult("quack-init-qemu", "skip", 0, "no kernel", "")
@@ -4756,21 +5243,135 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             print(f"hard invariant violation {h_key}=1 was not rejected", file=sys.stderr)
             return 1
 
-    for channel in (*REQUIRED_RELEASE_COUNTERS, "self_echo_count"):
+    # Fail-closed hard invariants: omitting ANY hard metric key (including self_echo_count, ws_error,
+    # voice_sound_overlap_ms, etc.) must return None and fail aggregation — never default to 0.
+    for channel, aliases in HARD_INVARIANT_ALIASES.items():
         missing = _mk_trial()
-        del missing[channel]
-        if channel in REQUIRED_RELEASE_COUNTERS:
-            gate, problems, _, _ = aggregate_stochastic_v2_trials(
-                [_mk_trial(), missing, _mk_trial()], baseline=baseline, trials=3, repro_cmd="test"
-            )
-            if gate.status != "fail" or not any(problem["invariant"] == channel for problem in problems):
-                print(f"release accepted missing {channel}", file=sys.stderr)
-                return 1
+        for alias in aliases:
+            missing.pop(alias, None)
+        if _extract_hard_metric(missing, channel) is not None:
+            print(f"_extract_hard_metric defaulted missing {channel} instead of returning None", file=sys.stderr)
+            return 1
+        gate, problems, _, _ = aggregate_stochastic_v2_trials(
+            [_mk_trial(), missing, _mk_trial()], baseline=baseline, trials=3, repro_cmd="test"
+        )
+        if gate.status != "fail" or not any(problem["invariant"] == channel for problem in problems):
+            print(f"release accepted missing {channel}", file=sys.stderr)
+            return 1
+
+    for channel in (*REQUIRED_RELEASE_COUNTERS, "self_echo_count", "ws_error"):
         for token in ("1e-400", "9" * 401):
             wire = json.dumps(_mk_trial()).replace(f'"{channel}": 0', f'"{channel}": {token}')
             if _extract_hard_metric(_load_health_json(wire), channel) is not None:
                 print(f"release accepted invalid {channel}", file=sys.stderr)
                 return 1
+
+    # Blocked trial fail-fast negative control: 6-key fail_v2_blocked() stub + 15-session manifest
+    blocked_stub = {
+        "schema_version": 2,
+        "status": "blocked",
+        "blocked_reason": "HTTP 402 billing depleted on Gemini Live preflight",
+        "model": "models/gemini-live-test",
+        "voice": "Puck",
+        "aec3_available": True,
+    }
+    g_blk, hf_blk, sr_blk, cm_blk = aggregate_stochastic_v2_trials(
+        [blocked_stub],
+        baseline=baseline,
+        trials=3,
+        repro_cmd="test",
+        trial_manifests=[speech_fixture],
+    )
+    bogus_invariants = {
+        f.get("invariant")
+        for f in hf_blk
+        if f.get("invariant") in ("trial_turn_coverage", "trial_scenario_coverage", "baseline_regression", *HARD_INVARIANT_ALIASES)
+    }
+    if (
+        g_blk.status != "blocked"
+        or sr_blk.get("blocked_reason") != blocked_stub["blocked_reason"]
+        or cm_blk
+        or bogus_invariants
+    ):
+        print(
+            f"blocked 6-key stub was not fail-fast handled cleanly: gate={g_blk} hf={hf_blk} sr={sr_blk} cm={cm_blk}",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Also verify run_release_live_v2_trials short-circuits after trial 1 blocked & fails fast on missing key
+    with tempfile.TemporaryDirectory(prefix="quack-blocked-trial-") as btd:
+        calls_seen = 0
+
+        def _fake_blocked_trial(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal calls_seen
+            calls_seen += 1
+            out_idx = cmd.index("--out") + 1
+            trial_out = Path(cmd[out_idx])
+            (trial_out / "v2-report.json").write_text(json.dumps(blocked_stub), encoding="utf-8")
+            (trial_out / "manifest.container.json").write_text(json.dumps(speech_fixture), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="[BLOCKED]")
+
+        with (
+            patch.dict(os.environ, {"QUACK_VOICE_LIVE_EVAL": "1"}, clear=False),
+            patch(__name__ + "._load_gemini_api_key_silent", return_value="test-fixture-key"),
+            patch.object(subprocess, "run", side_effect=_fake_blocked_trial),
+        ):
+            rel_gates, rel_hf, rel_sr, rel_cm = run_release_live_v2_trials(3, btd, baseline)
+        if (
+            calls_seen != 1
+            or not rel_gates
+            or rel_gates[-1].status != "blocked"
+            or rel_sr.get("blocked_reason") != blocked_stub["blocked_reason"]
+            or rel_cm
+            or any(f.get("invariant") in ("trial_turn_coverage", "trial_scenario_coverage", "baseline_regression") for f in rel_hf)
+        ):
+            print(
+                f"run_release_live_v2_trials did not fail fast on blocked trial 1: calls={calls_seen} gates={rel_gates} hf={rel_hf}",
+                file=sys.stderr,
+            )
+            return 1
+
+        # Verify blocked_reason + failed_gates are preserved in scorecard & .quack-eval-receipt.json
+        sc_blk = build_eval_scorecard_v2(
+            gate_label="release",
+            scope_label=None,
+            gates=[g_pass, *rel_gates],
+            git_sha="deadbeef1234",
+            baseline_sha=str(baseline["baseline_sha"]),
+            deltas_vs_baseline={},
+            hard_failures=rel_hf,
+            stochastic_rates=rel_sr,
+            repro_cmd="test",
+            total_ms=5.0,
+        )
+        rcpt_blk_path = write_eval_receipt(Path(btd) / ".quack-eval-receipt.json", sc_blk)
+        rcpt_blk = json.loads(rcpt_blk_path.read_text(encoding="utf-8"))
+        if (
+            rcpt_blk.get("status") != "blocked"
+            or rcpt_blk.get("blocked_reason") != blocked_stub["blocked_reason"]
+            or not any(fg.get("id") == "voice-release-v2-trials" and fg.get("status") == "blocked" for fg in rcpt_blk.get("failed_gates") or [])
+        ):
+            print(f"blocked receipt erased diagnostics: {rcpt_blk}", file=sys.stderr)
+            return 1
+
+        # Preflight missing Gemini API key must fail fast with 0 subprocess calls
+        calls_missing = 0
+
+        def _should_not_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal calls_missing
+            calls_missing += 1
+            return subprocess.CompletedProcess([], 1, "", "")
+
+        with (
+            patch.dict(os.environ, {"QUACK_VOICE_LIVE_EVAL": "1"}, clear=False),
+            patch(__name__ + "._load_gemini_api_key_silent", return_value=None),
+            patch.object(subprocess, "run", side_effect=_should_not_run),
+        ):
+            pre_gates, pre_hf, pre_sr, pre_cm = run_release_live_v2_trials(3, btd, baseline)
+        if calls_missing != 0 or pre_gates[-1].status != "blocked" or not pre_sr.get("blocked_reason") or pre_cm:
+            print(f"preflight missing key did not fail fast: calls={calls_missing} gates={pre_gates} sr={pre_sr}", file=sys.stderr)
+            return 1
     for invalid_report in (
         '{"hw_nonzero_samples":1,"hw_nonzero_samples":0}',
         '{"hw_nonzero_samples":' + "9" * 4401 + "}",
@@ -5437,6 +6038,7 @@ def main() -> int:
         gates.append(run_voice_bakeoff_selftest_gate())
         gates.append(run_quack_qa_selftest_gate())
         gates.append(run_wake_bench_selftest_gate())
+        gates.append(run_core_lib_tests_gate(require_runnable=True))
         gates.append(run_voice_gate(require_runnable=True))
         gates.append(run_voice_facade_ab_gate(require_runnable=True))
         gates.append(run_fast_voice_closed_loop_gate(require_runnable=True))
@@ -5578,15 +6180,18 @@ def main() -> int:
     passed = sum(1 for g in gates if g.status == "pass")
     skipped = sum(1 for g in gates if g.status == "skip")
     failed = sum(1 for g in gates if g.status == "fail")
+    blocked = sum(1 for g in gates if g.status == "blocked")
     nested_skipped = sum(_count_nested_skipped(g.subchecks) for g in gates)
 
     ok_overall = (
         passed > 0
         and failed == 0
+        and blocked == 0
         and not hard_failures
         and not (skipped > 0 and effective_scope == "voice-live")
         and not (effective_scope == "voice-live" and nested_skipped > 0)
     )
+    overall_status = "pass" if ok_overall else ("blocked" if blocked > 0 and failed == 0 else "fail")
     scorecard = build_eval_scorecard_v2(
         gate_label=gate_label,
         scope_label=effective_scope,
@@ -5598,7 +6203,7 @@ def main() -> int:
         stochastic_rates=stochastic_rates,
         repro_cmd=repro_cmd,
         total_ms=total_ms,
-        status_override="pass" if ok_overall else "fail",
+        status_override=overall_status,
     )
 
     receipt_target = args.write_receipt or (DEFAULT_RECEIPT_PATH if args.gate == "release" else None)
