@@ -1729,6 +1729,7 @@ pub struct YouTubeService {
     last_history_saved: Mutex<Option<(String, u64)>>,
     lounge_status: Mutex<YouTubeLoungePublicStatus>,
     http: reqwest::Client,
+    lounge_stream_http: reqwest::Client,
     #[cfg(test)]
     before_stop_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -1767,6 +1768,11 @@ impl YouTubeService {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("init youtube http client: {e}"))?;
+        let lounge_stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("init youtube lounge stream http client: {e}"))?;
         let mut initial_pb = YouTubePlaybackState::default();
         initial_pb.viewer_backend = viewer_backend;
         Ok(Self {
@@ -1807,6 +1813,7 @@ impl YouTubeService {
             last_history_saved: Mutex::new(None),
             lounge_status: Mutex::new(YouTubeLoungePublicStatus::default()),
             http,
+            lounge_stream_http,
             #[cfg(test)]
             before_stop_lock_hook: Mutex::new(None),
             #[cfg(test)]
@@ -5664,20 +5671,26 @@ impl YouTubeService {
                 gsessionid,
                 next_aid: max_aid,
                 rid: 2,
+                ofs: 0,
             },
             cmds,
         ))
     }
 
-    /// Perform one bounded BrowserChannel long-poll (`GET /api/lounge/bc/bind`) and parse commands.
-    pub async fn lounge_bind_poll(
+    /// Open a persistent chunked `GET /api/lounge/bc/bind` (`TYPE=xmlhttp`) BrowserChannel
+    /// stream so incoming mobile commands can be read immediately via [`YouTubeLoungeStream::next_event`].
+    ///
+    /// WHY: YouTube's Lounge BrowserChannel keeps `GET /api/lounge/bc/bind` open indefinitely and
+    /// flushes chunked `<len>\n<json>` frames as mobile commands arrive; waiting for EOF blocks
+    /// until timeout and discards every command sent during the window.
+    pub async fn lounge_bind_stream_open(
         &self,
-        session: &mut YouTubeLoungeBindSession,
+        session: &YouTubeLoungeBindSession,
         lounge_token: &str,
         device_id: &str,
         screen_name: &str,
-        poll_timeout: Duration,
-    ) -> Result<Vec<YouTubeLoungeCommand>, String> {
+        connect_timeout: Duration,
+    ) -> Result<LoungeStreamOpen, String> {
         let clean_base = self.innertube_base_url.trim_end_matches('/');
         let aid_str = session.next_aid.to_string();
         let query = form_encode(&[
@@ -5697,33 +5710,57 @@ impl YouTubeService {
             ("t", "1"),
         ]);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
-        let resp = self
-            .http
-            .get(&url)
-            .timeout(poll_timeout)
-            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-            .send()
-            .await
-            .map_err(|e| format!("lounge bc/bind poll error: {}", e.without_url()))?;
-        if !resp.status().is_success() {
-            return Err(format!("lounge bc/bind poll HTTP {}", resp.status()));
+        let resp = tokio::time::timeout(
+            connect_timeout,
+            self.lounge_stream_http
+                .get(&url)
+                .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+                .send(),
+        )
+        .await
+        .map_err(|_| "lounge bc/bind stream connect timeout".to_string())?
+        .map_err(|e| format!("lounge bc/bind stream error: {}", e.without_url()))?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 410) {
+            return Ok(LoungeStreamOpen::SessionExpired(status.as_u16()));
         }
-        let text = read_bounded_text(resp, MAX_YOUTUBE_JSON_BYTES, "lounge bc/bind poll").await?;
-        let (max_aid, cmds) = parse_lounge_payload(&text);
-        if max_aid > session.next_aid {
-            session.next_aid = max_aid;
+        if !status.is_success() {
+            return Err(format!("lounge bc/bind stream HTTP {status}"));
         }
-        for cmd in &cmds {
-            if let YouTubeLoungeCommand::GSessionId { gsessionid } = cmd
-                && !gsessionid.is_empty()
-            {
-                session.gsessionid = gsessionid.clone();
-            }
-        }
-        Ok(cmds)
+        Ok(LoungeStreamOpen::Connected(YouTubeLoungeStream {
+            resp,
+            utf8_pending: Vec::new(),
+            text_buf: String::new(),
+            eof: false,
+        }))
     }
 
-    /// Post `nowPlaying` / `onStateChange` acknowledgment back to the mobile YouTube Lounge session.
+    /// Perform one bounded BrowserChannel long-poll (`GET /api/lounge/bc/bind`), returning
+    /// immediately as soon as a complete frame batch arrives or the stream closes.
+    pub async fn lounge_bind_poll(
+        &self,
+        session: &mut YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        poll_timeout: Duration,
+    ) -> Result<Vec<YouTubeLoungeCommand>, String> {
+        let mut stream = match self
+            .lounge_bind_stream_open(session, lounge_token, device_id, screen_name, poll_timeout)
+            .await?
+        {
+            LoungeStreamOpen::Connected(s) => s,
+            LoungeStreamOpen::SessionExpired(code) => {
+                return Err(format!("lounge bc/bind poll HTTP {code}"));
+            }
+        };
+        match stream.next_event(session, poll_timeout).await? {
+            LoungeStreamEvent::Commands(cmds) => Ok(cmds),
+            LoungeStreamEvent::Ended(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Post `nowPlaying` + `onStateChange` acknowledgment back to the mobile YouTube Lounge session.
     pub async fn lounge_post_now_playing(
         &self,
         session: &mut YouTubeLoungeBindSession,
@@ -5731,6 +5768,28 @@ impl YouTubeService {
         device_id: &str,
         screen_name: &str,
         state: &YouTubePlaybackState,
+    ) -> Result<(), String> {
+        self.lounge_post_now_playing_with_list(
+            session,
+            lounge_token,
+            device_id,
+            screen_name,
+            state,
+            None,
+        )
+        .await
+    }
+
+    /// Post `nowPlaying` + `onStateChange` acknowledgment back to the mobile YouTube Lounge
+    /// session, preserving the active `listId` and incrementing BrowserChannel `ofs` monotonically.
+    pub async fn lounge_post_now_playing_with_list(
+        &self,
+        session: &mut YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        state: &YouTubePlaybackState,
+        list_id: Option<&str>,
     ) -> Result<(), String> {
         let clean_base = self.innertube_base_url.trim_end_matches('/');
         let rid_str = session.rid.to_string();
@@ -5750,23 +5809,7 @@ impl YouTubeService {
             ("t", "1"),
         ]);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
-        let state_code = match state.status {
-            YouTubeStatus::Playing => "1",
-            YouTubeStatus::Paused => "2",
-            YouTubeStatus::Idle | YouTubeStatus::Browsing => "0",
-        };
-        let pos_str = state.position_secs.to_string();
-        let dur_str = state.duration_secs.to_string();
-        let vid_str = state.video_id.as_deref().unwrap_or("");
-        let body = form_encode(&[
-            ("count", "1"),
-            ("ofs", "0"),
-            ("req0__sc", "onStateChange"),
-            ("req0_videoId", vid_str),
-            ("req0_currentTime", &pos_str),
-            ("req0_duration", &dur_str),
-            ("req0_state", state_code),
-        ]);
+        let body = build_lounge_now_playing_form(session, state, list_id);
         let resp = self
             .http
             .post(&url)
@@ -7411,6 +7454,98 @@ pub struct YouTubeLoungeBindSession {
     pub gsessionid: String,
     pub next_aid: i64,
     pub rid: u64,
+    #[serde(default)]
+    pub ofs: u64,
+}
+
+/// Result of opening a persistent `GET /api/lounge/bc/bind` BrowserChannel stream.
+pub enum LoungeStreamOpen {
+    /// Connected to the chunked response stream.
+    Connected(YouTubeLoungeStream),
+    /// Server rejected the session/token (`400`/`401`/`403`/`404`/`410`); caller must re-open `SID`.
+    SessionExpired(u16),
+}
+
+/// Terminal condition of a single `GET /api/lounge/bc/bind` chunked BrowserChannel stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoungeStreamEnd {
+    /// Server closed the chunked stream cleanly (re-bind using the same `SID` + updated `AID`).
+    Eof,
+    /// No chunk arrived within `idle_timeout` (re-bind using the same `SID` + updated `AID`).
+    IdleTimeout,
+}
+
+/// Next incremental event yielded by [`YouTubeLoungeStream::next_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoungeStreamEvent {
+    Commands(Vec<YouTubeLoungeCommand>),
+    Ended(LoungeStreamEnd),
+}
+
+/// Persistent chunked `GET /api/lounge/bc/bind` reader that decodes complete BrowserChannel
+/// frames as chunks arrive without waiting for EOF.
+pub struct YouTubeLoungeStream {
+    resp: reqwest::Response,
+    utf8_pending: Vec<u8>,
+    text_buf: String,
+    eof: bool,
+}
+
+impl YouTubeLoungeStream {
+    /// Read the next decoded batch of Lounge commands or stream end, updating `session.next_aid`
+    /// and `session.gsessionid` in place.
+    pub async fn next_event(
+        &mut self,
+        session: &mut YouTubeLoungeBindSession,
+        idle_timeout: Duration,
+    ) -> Result<LoungeStreamEvent, String> {
+        loop {
+            if !self.text_buf.is_empty() {
+                let (max_aid, cmds) = drain_lounge_frames(&mut self.text_buf);
+                apply_lounge_session_updates(session, max_aid, &cmds);
+                if !cmds.is_empty() {
+                    return Ok(LoungeStreamEvent::Commands(cmds));
+                }
+            }
+            if self.eof {
+                return Ok(LoungeStreamEvent::Ended(LoungeStreamEnd::Eof));
+            }
+            let chunk_opt = match tokio::time::timeout(idle_timeout, self.resp.chunk()).await {
+                Ok(Ok(opt)) => opt,
+                Ok(Err(e)) => {
+                    return Err(format!(
+                        "lounge bc/bind stream read error: {}",
+                        e.without_url()
+                    ));
+                }
+                Err(_) => return Ok(LoungeStreamEvent::Ended(LoungeStreamEnd::IdleTimeout)),
+            };
+            match chunk_opt {
+                Some(chunk) => {
+                    if self
+                        .utf8_pending
+                        .len()
+                        .saturating_add(self.text_buf.len())
+                        .saturating_add(chunk.len())
+                        > MAX_YOUTUBE_JSON_BYTES
+                    {
+                        return Err(
+                            "lounge bc/bind stream frame exceeded max buffer size".to_string()
+                        );
+                    }
+                    append_utf8_streaming(&mut self.utf8_pending, &mut self.text_buf, &chunk);
+                }
+                None => {
+                    self.eof = true;
+                    if !self.utf8_pending.is_empty() {
+                        self.text_buf
+                            .push_str(&String::from_utf8_lossy(&self.utf8_pending));
+                        self.utf8_pending.clear();
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Decoded remote-control command arriving from a paired mobile YouTube app over Lounge.
@@ -7433,6 +7568,142 @@ pub enum YouTubeLoungeCommand {
     Noop,
 }
 
+impl YouTubeLoungeCommand {
+    /// Zero-PII static event name for structured diagnostics logging.
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::SessionInit { .. } => "session_init",
+            Self::GSessionId { .. } => "gsessionid",
+            Self::SetPlaylist { .. } => "set_playlist",
+            Self::Play => "play",
+            Self::Pause => "pause",
+            Self::SeekTo { .. } => "seek_to",
+            Self::StopVideo => "stop_video",
+            Self::Next => "next",
+            Self::Previous => "previous",
+            Self::GetNowPlaying => "get_now_playing",
+            Self::Noop => "noop",
+        }
+    }
+}
+
+fn apply_lounge_session_updates(
+    session: &mut YouTubeLoungeBindSession,
+    max_aid: i64,
+    cmds: &[YouTubeLoungeCommand],
+) {
+    if max_aid > session.next_aid {
+        session.next_aid = max_aid;
+    }
+    for cmd in cmds {
+        if let YouTubeLoungeCommand::GSessionId { gsessionid } = cmd
+            && !gsessionid.is_empty()
+        {
+            session.gsessionid = gsessionid.clone();
+        }
+    }
+}
+
+fn append_utf8_streaming(pending: &mut Vec<u8>, out: &mut String, chunk: &[u8]) {
+    if pending.is_empty() {
+        match std::str::from_utf8(chunk) {
+            Ok(s) => {
+                out.push_str(s);
+                return;
+            }
+            Err(err) if err.error_len().is_none() => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&chunk[..valid]).unwrap_or_default());
+                }
+                pending.extend_from_slice(&chunk[valid..]);
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+    pending.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&pending[..valid]).unwrap_or_default());
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..valid + bad_len);
+                    }
+                    None => {
+                        if valid > 0 {
+                            pending.drain(..valid);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_lounge_now_playing_form(
+    session: &mut YouTubeLoungeBindSession,
+    state: &YouTubePlaybackState,
+    list_id: Option<&str>,
+) -> String {
+    let ofs_str = session.ofs.to_string();
+    let active_video = state
+        .video_id
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .filter(|_| matches!(state.status, YouTubeStatus::Playing | YouTubeStatus::Paused));
+    let mut pairs: Vec<(&str, String)> = Vec::with_capacity(16);
+    if let Some(vid) = active_video {
+        let state_code = match state.status {
+            YouTubeStatus::Playing => "1",
+            YouTubeStatus::Paused => "2",
+            YouTubeStatus::Idle | YouTubeStatus::Browsing => "0",
+        };
+        let pos_str = state.position_secs.to_string();
+        let dur_str = state.duration_secs.to_string();
+        pairs.push(("count", "2".to_string()));
+        pairs.push(("ofs", ofs_str));
+        pairs.push(("req0__sc", "nowPlaying".to_string()));
+        pairs.push(("req0_videoId", vid.to_string()));
+        pairs.push(("req0_currentTime", pos_str.clone()));
+        pairs.push(("req0_duration", dur_str.clone()));
+        pairs.push(("req0_state", state_code.to_string()));
+        pairs.push(("req0_currentIndex", "0".to_string()));
+        if let Some(lid) = list_id.map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.push(("req0_listId", lid.to_string()));
+        }
+        pairs.push(("req1__sc", "onStateChange".to_string()));
+        pairs.push(("req1_currentTime", pos_str));
+        pairs.push(("req1_duration", dur_str.clone()));
+        pairs.push(("req1_state", state_code.to_string()));
+        pairs.push(("req1_seekableStartTime", "0".to_string()));
+        pairs.push(("req1_seekableEndTime", dur_str.clone()));
+        pairs.push(("req1_loadedTime", dur_str));
+    } else {
+        pairs.push(("count", "2".to_string()));
+        pairs.push(("ofs", ofs_str));
+        pairs.push(("req0__sc", "nowPlaying".to_string()));
+        pairs.push(("req1__sc", "onStateChange".to_string()));
+        pairs.push(("req1_currentTime", "0".to_string()));
+        pairs.push(("req1_duration", "0".to_string()));
+        pairs.push(("req1_state", "0".to_string()));
+    }
+    session.ofs = session.ofs.saturating_add(2);
+    let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    form_encode(&refs)
+}
+
 fn is_valid_lounge_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -7440,13 +7711,13 @@ fn is_valid_lounge_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-/// Parse YouTube BrowserChannel chunked frames (`<len>\n<json>` or standalone JSON arrays)
-/// into `(next_aid, decoded_commands)`.
-pub fn parse_lounge_payload(raw: &str) -> (i64, Vec<YouTubeLoungeCommand>) {
+/// Incrementally drain all complete YouTube BrowserChannel frames (`<len>\n<json>` or standalone
+/// JSON arrays) from `buf`, leaving any partial trailing frame intact for subsequent chunks.
+pub fn drain_lounge_frames(buf: &mut String) -> (i64, Vec<YouTubeLoungeCommand>) {
     let mut cmds = Vec::new();
     let mut next_aid = 0i64;
     let mut idx = 0usize;
-    let bytes = raw.as_bytes();
+    let bytes = buf.as_bytes();
 
     while idx < bytes.len() {
         while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
@@ -7456,55 +7727,93 @@ pub fn parse_lounge_payload(raw: &str) -> (i64, Vec<YouTubeLoungeCommand>) {
             break;
         }
         if bytes[idx] == b'[' {
-            let remaining = &raw[idx..];
+            let remaining = &buf[idx..];
             let mut de = serde_json::Deserializer::from_str(remaining).into_iter::<Value>();
-            if let Some(Ok(val)) = de.next() {
-                next_aid = collect_lounge_array(&val, next_aid, &mut cmds);
-                let consumed = de.byte_offset();
-                if consumed == 0 {
+            match de.next() {
+                Some(Ok(val)) => {
+                    next_aid = collect_lounge_array(&val, next_aid, &mut cmds);
+                    let consumed = de.byte_offset();
+                    if consumed == 0 {
+                        break;
+                    }
+                    idx += consumed;
+                    continue;
+                }
+                Some(Err(err)) if err.is_eof() => {
+                    // Wait for subsequent chunk to finish this JSON array.
                     break;
                 }
-                idx += consumed;
-                continue;
+                _ => {
+                    if let Some(nl_rel) = buf[idx..].find('\n') {
+                        idx += nl_rel + 1;
+                        continue;
+                    }
+                    break;
+                }
             }
         }
         if bytes[idx].is_ascii_digit() {
-            if let Some(nl_rel) = raw[idx..].find('\n') {
-                let len_str = raw[idx..idx + nl_rel].trim();
-                let payload_start = idx + nl_rel + 1;
-                if let Ok(frame_len) = len_str.parse::<usize>()
-                    && frame_len > 0
-                    && frame_len <= MAX_YOUTUBE_JSON_BYTES
+            let Some(nl_rel) = buf[idx..].find('\n') else {
+                // Length prefix header may still be split across chunks.
+                if bytes.len() - idx > 16 {
+                    idx = bytes.len();
+                }
+                break;
+            };
+            let len_str = buf[idx..idx + nl_rel].trim();
+            let payload_start = idx + nl_rel + 1;
+            if let Ok(frame_len) = len_str.parse::<usize>()
+                && frame_len > 0
+                && frame_len <= MAX_YOUTUBE_JSON_BYTES
+            {
+                if bytes.len() - payload_start < frame_len {
+                    // Full frame payload has not arrived yet; keep from `idx`.
+                    break;
+                }
+                if let Some(slice) = buf.get(payload_start..payload_start + frame_len)
+                    && let Ok(val) = serde_json::from_str::<Value>(slice.trim())
                 {
-                    // YouTube BrowserChannel byte/char framing: try byte length slice, falling back to full remaining JSON parse.
-                    let slice = raw
-                        .get(payload_start..payload_start.saturating_add(frame_len))
-                        .unwrap_or(&raw[payload_start..]);
-                    if let Ok(val) = serde_json::from_str::<Value>(slice.trim()) {
-                        next_aid = collect_lounge_array(&val, next_aid, &mut cmds);
-                        idx = payload_start.saturating_add(frame_len).min(raw.len());
-                        continue;
-                    }
-                    let mut de = serde_json::Deserializer::from_str(&raw[payload_start..])
-                        .into_iter::<Value>();
-                    if let Some(Ok(val)) = de.next() {
+                    next_aid = collect_lounge_array(&val, next_aid, &mut cmds);
+                    idx = payload_start + frame_len;
+                    continue;
+                }
+                // UTF-16/char length framing can be shorter than UTF-8 byte length when frames
+                // contain non-ASCII text; parse one JSON value from `payload_start` instead.
+                let mut de =
+                    serde_json::Deserializer::from_str(&buf[payload_start..]).into_iter::<Value>();
+                match de.next() {
+                    Some(Ok(val)) => {
                         next_aid = collect_lounge_array(&val, next_aid, &mut cmds);
                         idx = payload_start + de.byte_offset().max(1);
                         continue;
                     }
+                    Some(Err(err)) if err.is_eof() => {
+                        break;
+                    }
+                    _ => {}
                 }
-                idx = payload_start;
-                continue;
             }
+            idx = payload_start;
+            continue;
         }
-        if let Some(nl_rel) = raw[idx..].find('\n') {
+        if let Some(nl_rel) = buf[idx..].find('\n') {
             idx += nl_rel + 1;
         } else {
             break;
         }
     }
 
+    if idx > 0 {
+        buf.drain(..idx);
+    }
     (next_aid, cmds)
+}
+
+/// Parse YouTube BrowserChannel chunked frames (`<len>\n<json>` or standalone JSON arrays)
+/// into `(next_aid, decoded_commands)`.
+pub fn parse_lounge_payload(raw: &str) -> (i64, Vec<YouTubeLoungeCommand>) {
+    let mut buf = raw.to_string();
+    drain_lounge_frames(&mut buf)
 }
 
 fn collect_lounge_array(
@@ -7552,11 +7861,28 @@ fn parse_lounge_command_array(cmd_arr: &[Value]) -> Option<YouTubeLoungeCommand>
             }),
         "setPlaylist" | "setVideo" => {
             let obj = payload?.as_object()?;
+            let current_index = obj
+                .get("currentIndex")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .unwrap_or(0) as usize;
             let vid = obj
                 .get("videoId")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|v| is_valid_youtube_video_id(v))?
+                .filter(|v| is_valid_youtube_video_id(v))
+                .or_else(|| {
+                    let ids: Vec<&str> = obj
+                        .get("videoIds")
+                        .and_then(Value::as_str)?
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| is_valid_youtube_video_id(v))
+                        .collect();
+                    ids.get(current_index).or_else(|| ids.first()).copied()
+                })?
                 .to_string();
             let current_time_secs = obj
                 .get("currentTime")
@@ -8460,6 +8786,79 @@ mod tests {
                 YouTubeLoungeCommand::StopVideo,
             ]
         );
+    }
+
+    #[test]
+    fn drain_lounge_frames_handles_split_chunks_utf8_lengths_and_video_ids_fallback() {
+        let mut buf = String::new();
+        let frame_a = "[[2,[\"loungeStatus\",{\"name\":\"Quack 🦆\"}]]\n,[3,[\"getNowPlaying\"]]\n]";
+        let utf16_len = frame_a.encode_utf16().count();
+        let full_a = format!("{utf16_len}\n{frame_a}");
+
+        // Feed length prefix split across chunks, then partial JSON, then remainder.
+        buf.push_str(&full_a[..1]);
+        assert_eq!(drain_lounge_frames(&mut buf), (0, vec![]));
+        buf.push_str(&full_a[1..18]);
+        assert_eq!(drain_lounge_frames(&mut buf), (0, vec![]));
+        buf.push_str(&full_a[18..]);
+        let (aid, cmds) = drain_lounge_frames(&mut buf);
+        assert_eq!(aid, 3);
+        assert_eq!(cmds, vec![YouTubeLoungeCommand::GetNowPlaying]);
+        assert!(buf.trim().is_empty());
+
+        // `setPlaylist` without `videoId` falls back to `videoIds[currentIndex]`.
+        let frame_b = "[[4,[\"setPlaylist\",{\"videoIds\":\"aaa11111111,dQw4w9WgXcQ\",\"currentIndex\":\"1\",\"currentTime\":242.4,\"listId\":\"RD123\"}]]]";
+        buf.push_str(&format!("{}\n{}", frame_b.len(), frame_b));
+        let (aid_b, cmds_b) = drain_lounge_frames(&mut buf);
+        assert_eq!(aid_b, 4);
+        assert_eq!(
+            cmds_b,
+            vec![YouTubeLoungeCommand::SetPlaylist {
+                video_id: "dQw4w9WgXcQ".into(),
+                current_time_secs: 242,
+                list_id: Some("RD123".into()),
+            }]
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn lounge_now_playing_form_sends_now_playing_and_state_change_with_incrementing_ofs() {
+        let mut session = YouTubeLoungeBindSession {
+            sid: "sid-1".into(),
+            gsessionid: "gsess-1".into(),
+            next_aid: 4,
+            rid: 2,
+            ofs: 0,
+        };
+        let idle = YouTubePlaybackState::default();
+        let body_idle = build_lounge_now_playing_form(&mut session, &idle, None);
+        assert!(body_idle.contains("count=2"));
+        assert!(body_idle.contains("ofs=0"));
+        assert!(body_idle.contains("req0__sc=nowPlaying"));
+        assert!(body_idle.contains("req1__sc=onStateChange"));
+        assert!(body_idle.contains("req1_state=0"));
+        assert_eq!(session.ofs, 2);
+
+        let playing = YouTubePlaybackState {
+            status: YouTubeStatus::Playing,
+            video_id: Some("dQw4w9WgXcQ".into()),
+            position_secs: 242,
+            duration_secs: 906,
+            ..Default::default()
+        };
+        let body_play = build_lounge_now_playing_form(&mut session, &playing, Some("PL_CAST"));
+        assert!(body_play.contains("count=2"));
+        assert!(body_play.contains("ofs=2"));
+        assert!(body_play.contains("req0__sc=nowPlaying"));
+        assert!(body_play.contains("req0_videoId=dQw4w9WgXcQ"));
+        assert!(body_play.contains("req0_listId=PL_CAST"));
+        assert!(body_play.contains("req0_currentTime=242"));
+        assert!(body_play.contains("req0_duration=906"));
+        assert!(body_play.contains("req0_state=1"));
+        assert!(body_play.contains("req1__sc=onStateChange"));
+        assert!(body_play.contains("req1_state=1"));
+        assert_eq!(session.ofs, 4);
     }
 
     #[test]

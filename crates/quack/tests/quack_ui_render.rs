@@ -6200,3 +6200,84 @@ fn render_youtube_tv_code_landscape_and_portrait() {
         "Portrait YouTube browse footer must render TV link code legibly"
     );
 }
+
+#[test]
+fn render_mirror_loading_stage_landscape_and_portrait() {
+    let root = repo_root();
+    let out_dir = qa_output_dir(&root);
+    std::fs::create_dir_all(&out_dir).expect("create out/ui-qa");
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).expect("headless fb prepares");
+    let w = &prepared.screen;
+    w.set_still(true);
+    Screen::set_night(w, false, "", false);
+    w.set_character_visible(false);
+    Screen::set_clock(w, "09:41");
+    Screen::set_date(w, "Sun 14 Dec");
+    // Simulate real AirPlay video/mirroring session start before frame #1 arrives:
+    // `width = 0, height = 0` leaves `mirror-frame-width` at its 368px default and `mirror-frame`
+    // empty, while `poke_mirror()` shows top chrome.
+    Screen::set_mirror(w, true, "Living Room iPhone", 0, 0);
+    Screen::set_mirror_frame(w, Image::default());
+    Screen::set_mirror_chrome(w, true);
+    Screen::set_mirror_freeze(w, 1.0);
+    Screen::set_page(w, "mirror");
+
+    // 1. Landscape 1280x800: full-bleed black loading stage with centered QuackLoadingStage,
+    // zero 368px Theme.bg strip, zero portrait right sidebar, zero bottom transport pill.
+    prepared
+        .fb_window()
+        .unwrap()
+        .set_size(slint::PhysicalSize::new(1280, 800));
+    let land = render_and_save_at_size(
+        w,
+        &out_dir,
+        "mirror-loading-landscape-1280x800.png",
+        (1280, 800),
+    );
+    assert_eq!(land.width(), 1280);
+    assert_eq!(land.height(), 800);
+    assert_rgb(&land, 460, 140, [0, 0, 0]);
+    assert_eq!(
+        count_bright_pixels(&land, 860, 120, 1260, 740, 40),
+        0,
+        "Portrait right sidebar must never flash while waiting for first AirPlay frame"
+    );
+    assert_eq!(
+        count_bright_pixels(&land, 380, 660, 900, 795, 25),
+        0,
+        "Bottom MirrorTransport pill must stay hidden while waiting for first AirPlay frame"
+    );
+    assert!(
+        count_bright_pixels(&land, 420, 260, 860, 540, 100) > 500,
+        "Landscape AirPlay loading stage must render centered QuackLoadingStage"
+    );
+
+    // 2. Portrait 800x1280: full-bleed black loading stage with centered QuackLoadingStage.
+    prepared
+        .fb_window()
+        .unwrap()
+        .set_size(slint::PhysicalSize::new(800, 1280));
+    let port = render_and_save_at_size(
+        w,
+        &out_dir,
+        "mirror-loading-portrait-800x1280.png",
+        (800, 1280),
+    );
+    assert_eq!(port.width(), 800);
+    assert_eq!(port.height(), 1280);
+    assert_rgb(&port, 200, 140, [0, 0, 0]);
+    assert_eq!(
+        count_bright_pixels(&port, 160, 1120, 640, 1275, 25),
+        0,
+        "Portrait bottom MirrorTransport pill must stay hidden while waiting for first frame"
+    );
+    assert!(
+        count_bright_pixels(&port, 160, 480, 640, 800, 100) > 500,
+        "Portrait AirPlay loading stage must render centered QuackLoadingStage"
+    );
+
+    Screen::set_mirror_freeze(w, -1.0);
+    Screen::set_mirror_chrome(w, false);
+    Screen::set_mirror(w, false, "", 0, 0);
+}

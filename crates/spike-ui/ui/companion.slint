@@ -1358,16 +1358,23 @@ export component CompanionWindow inherits Window {
     }
     property <float> mirror-t: root.mirror-freeze >= 0 ? root.mirror-freeze : root.mirror-in;
     // The video centred, as large as it fits without distortion (whole pixels).
+    // Until the first frame arrives (`mirror-frame.width == 0`), keep a full-bleed
+    // loading stage so portrait-only side bands and the 368px default frame stub never flash.
+    property <bool> mirror-waiting-frame: root.mirror-frame.width == 0;
     property <length> mirror-stage-h: max(1px, root.height - root.top-push-inset);
     property <float> mirror-scale: min(root.width / max(1px, root.mirror-frame-width),
         root.mirror-stage-h / max(1px, root.mirror-frame-height));
-    property <length> mirror-w: round(root.mirror-frame-width * root.mirror-scale / 1px) * 1px;
-    property <length> mirror-h: round(root.mirror-frame-height * root.mirror-scale / 1px) * 1px;
+    property <length> mirror-w: root.mirror-waiting-frame
+        ? root.width
+        : round(root.mirror-frame-width * root.mirror-scale / 1px) * 1px;
+    property <length> mirror-h: root.mirror-waiting-frame
+        ? root.mirror-stage-h
+        : round(root.mirror-frame-height * root.mirror-scale / 1px) * 1px;
     // Each black band at the sides. A portrait sender leaves wide ones (an upright phone 456 px,
     // a tablet 340 px): the character and the controls stay there. A landscape one fills the
     // screen: the controls come up on a tap, the conversation as Home Assistant's bar.
     property <length> mirror-band: (root.width - root.mirror-w) / 2;
-    property <bool> mirror-sides: root.mirror-band >= 300px;
+    property <bool> mirror-sides: !root.mirror-waiting-frame && root.mirror-band >= 300px;
     // How much of Alfred's own screen is covered (it steps back under Casa or the mirror).
     property <float> covered: max(root.casa-cover, root.mirror-t);
     changed state => {
@@ -4843,19 +4850,21 @@ export component CompanionWindow inherits Window {
         }
         // The video grows the last tenth of its size while the page comes in.
         Rectangle {
-            property <float> grow: 0.9 + 0.1 * root.mirror-t;
+            property <float> grow: root.mirror-waiting-frame ? 1.0 : (0.9 + 0.1 * root.mirror-t);
             width: root.mirror-w * self.grow;
             height: root.mirror-h * self.grow;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            background: Theme.bg;
-            Image {
+            background: root.mirror-waiting-frame ? #000000 : Theme.bg;
+            if !root.mirror-waiting-frame: Image {
                 width: parent.width;
                 height: parent.height;
                 source: root.mirror-frame;
                 image-fit: fill;
             }
-            if root.mirror-frame.width == 0: QuackLoadingStage {
+            if root.mirror-waiting-frame: QuackLoadingStage {
+                width: parent.width;
+                height: parent.height;
                 label: root.t.mirror-waiting; subtitle: root.mirror-source; still: root.quiet-motion;
             }
         }
@@ -5014,7 +5023,7 @@ export component CompanionWindow inherits Window {
 
         // -- Over a video that fills the screen: sleek frosted iOS-style floating transport pill,
         // up from the bottom edge on a tap, away 4 s after the last touch.
-        if !root.mirror-sides: Rectangle {
+        if !root.mirror-sides && !root.mirror-waiting-frame: Rectangle {
             x: (parent.width - self.width) / 2;
             width: min(parent.width - 32px, root.mirror-session == "" ? 360px : 540px);
             height: root.mirror-session == "" ? 52px : 148px;

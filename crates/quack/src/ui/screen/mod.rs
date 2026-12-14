@@ -1652,6 +1652,7 @@ impl<S: Screen> Ui<S> {
                         }
                         *self.mirror.borrow_mut() = Some(m);
                         self.mirror_seq.set(seq);
+                        self.screen.set_mirror_frame(Image::default());
                         self.set_mirror(Some(MirrorInfo {
                             source,
                             width: 0,

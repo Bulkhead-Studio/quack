@@ -46,6 +46,7 @@ typedef struct test_cb_state_s {
     int playlist_remove_calls;
     float playlist_remove_pos;
     int null_log_count;
+    int hls_missing_log_count;
 } test_cb_state_t;
 
 static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *data) {
@@ -132,6 +133,9 @@ static void cb_log(void *cls, int level, const char *msg) {
     test_cb_state_t *st = (test_cb_state_t *) cls;
     if (!msg || strstr(msg, "(null)") != NULL) {
         st->null_log_count++;
+    }
+    if (msg && strstr(msg, "hls_get_current_video") != NULL) {
+        st->hls_missing_log_count++;
     }
 }
 
@@ -1072,12 +1076,195 @@ static void test_uri_and_bplist_and_fcup(void) {
     printf("uri_and_bplist_and_fcup: PASS\n");
 }
 
+/* Suite 8: Real iOS YouTube mlhls:// flow: FCUP_Response_StatusCode=0,
+ * staging-time PUT /setProperty (reverseEndTime/forwardEndTime/selectedMediaArray),
+ * and rejection of real HTTP error codes (404) or status=0 with invalid playlist data. */
+static void test_ios_mlhls_status0_and_staging_properties(void) {
+    test_cb_state_t st;
+    raop_t *raop = create_test_raop(&st, 1);
+    unsigned short port = 0;
+    CHECK(raop_start_httpd(raop, &port) == 1);
+    CHECK(port > 0);
+    raop_set_port(raop, port);
+
+    const char *sid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5";
+    const char *item_ok = "55555555-5555-4555-8555-555555555555";
+    const char *item_err = "66666666-6666-4666-8666-666666666666";
+    const char *item_bad0 = "77777777-7777-4777-8777-777777777777";
+    const char *master_url = "mlhls://localhost/master.m3u8";
+    const char *audio_en_url = "mlhls://localhost/audio_en.m3u8";
+    const char *audio_he_url = "mlhls://localhost/audio_he.m3u8";
+    const char *video_url = "mlhls://localhost/video_137.m3u8";
+
+    int ctrl_fd = tcp_connect_loopback(port);
+    int ptth_fd = -1;
+    open_ptth_channel(port, sid, &ptth_fd);
+
+    char hdrs_bplist[256];
+    char hdrs_sid[128];
+    snprintf(hdrs_bplist, sizeof(hdrs_bplist),
+             "Content-Type: application/x-apple-binary-plist\r\nX-Apple-Session-ID: %s\r\n", sid);
+    snprintf(hdrs_sid, sizeof(hdrs_sid), "X-Apple-Session-ID: %s\r\n", sid);
+
+    /* 1. Start YouTube mlhls:// play without Start-Position-Seconds */
+    char *play_bin = NULL;
+    int play_len = 0;
+    build_play_bplist(item_ok, master_url, "YouTube", false, 0.0, &play_bin, &play_len);
+    send_http_request(ctrl_fd, "POST", "/play", hdrs_bplist, play_bin, play_len);
+    plist_mem_free(play_bin);
+    char resp[8192];
+    int n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL);
+
+    /* Read FCUP master request before answering */
+    char fcup_req[8192];
+    int rn = read_http_message(ptth_fd, fcup_req, sizeof(fcup_req), 2000, NULL, NULL);
+    CHECK(rn > 0 && strstr(fcup_req, "POST /event HTTP/1.1") != NULL);
+    int req_id1 = parse_fcup_request_id(fcup_req, rn);
+
+    /* 2. During staging (before FCUP completes), iOS sends reverseEndTime/forwardEndTime/selectedMediaArray */
+    send_http_request(ctrl_fd, "PUT", "/setProperty?reverseEndTime", hdrs_sid, NULL, 0);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL && strstr(resp, "<key>errorCode</key>") != NULL);
+
+    send_http_request(ctrl_fd, "PUT", "/setProperty?forwardEndTime", hdrs_sid, NULL, 0);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL && strstr(resp, "<key>errorCode</key>") != NULL);
+
+    {
+        plist_t root = plist_new_dict();
+        plist_t val = plist_new_array();
+        plist_t entry = plist_new_dict();
+        plist_dict_set_item(entry, "MediaSelectionOptionsName", plist_new_string("Hebrew"));
+        plist_dict_set_item(entry, "MediaSelectionOptionsUnicodeLanguageIdentifier", plist_new_string("he"));
+        plist_array_append_item(val, entry);
+        plist_dict_set_item(root, "value", val);
+        char *pbin = NULL;
+        uint32_t plen = 0;
+        plist_to_bin(root, &pbin, &plen);
+        plist_free(root);
+        CHECK(pbin != NULL);
+        send_http_request(ctrl_fd, "PUT", "/setProperty?selectedMediaArray", hdrs_bplist, pbin, (int) plen);
+        plist_mem_free(pbin);
+        n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+        CHECK(n > 0 && strstr(resp, "200 OK") != NULL);
+    }
+    CHECK(st.hls_missing_log_count == 0);
+
+    /* 3. Answer master playlist with FCUP_Response_StatusCode = 0 (real iOS mlhls:// behavior) */
+    char master_body[2048];
+    int mlen = snprintf(master_body, sizeof(master_body),
+                        "#EXTM3U\n"
+                        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"English\",DEFAULT=YES,LANGUAGE=\"en\",YT-EXT-AUDIO-CONTENT-ID=\"en.1\",URI=\"%s\"\n"
+                        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"Hebrew\",DEFAULT=NO,LANGUAGE=\"he\",YT-EXT-AUDIO-CONTENT-ID=\"he.1\",URI=\"%s\"\n"
+                        "#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"a1\"\n"
+                        "%s\n",
+                        audio_en_url, audio_he_url, video_url);
+    CHECK(mlen > 0);
+    char *act1 = NULL;
+    int act1_len = 0;
+    build_fcup_response_bplist(req_id1, master_url, master_body, mlen, 0, &act1, &act1_len);
+    send_http_request(ctrl_fd, "POST", "/action", hdrs_bplist, act1, act1_len);
+    plist_mem_free(act1);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL);
+
+    /* Next FCUP request must fetch the selected Hebrew audio playlist (not English) */
+    rn = read_http_message(ptth_fd, fcup_req, sizeof(fcup_req), 2000, NULL, NULL);
+    CHECK(rn > 0 && strstr(fcup_req, "audio_he.m3u8") != NULL && strstr(fcup_req, "audio_en.m3u8") == NULL);
+    int req_id2 = parse_fcup_request_id(fcup_req, rn);
+
+    const char *media_body =
+        "#EXTM3U\n"
+        "#EXT-X-TARGETDURATION:10\n"
+        "#EXTINF:100.0,\n"
+        "https://media.example/v1/seg0.ts\n"
+        "#EXT-X-ENDLIST\n";
+    char *act2 = NULL;
+    int act2_len = 0;
+    build_fcup_response_bplist(req_id2, audio_he_url, media_body, (int) strlen(media_body), 0, &act2, &act2_len);
+    send_http_request(ctrl_fd, "POST", "/action", hdrs_bplist, act2, act2_len);
+    plist_mem_free(act2);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL);
+
+    /* Final FCUP request fetches the video media playlist with status=0 */
+    rn = read_http_message(ptth_fd, fcup_req, sizeof(fcup_req), 2000, NULL, NULL);
+    CHECK(rn > 0 && strstr(fcup_req, "video_137.m3u8") != NULL);
+    int req_id3 = parse_fcup_request_id(fcup_req, rn);
+
+    char *act3 = NULL;
+    int act3_len = 0;
+    build_fcup_response_bplist(req_id3, video_url, media_body, (int) strlen(media_body), 0, &act3, &act3_len);
+    send_http_request(ctrl_fd, "POST", "/action", hdrs_bplist, act3, act3_len);
+    plist_mem_free(act3);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL);
+
+    CHECK(st.video_play_calls == 1);
+    CHECK(strstr(st.last_play_loc, "/master.m3u8") != NULL);
+
+    /* Verify served /master.m3u8 contains Hebrew rendition and excluded English */
+    char hls_req[256];
+    snprintf(hls_req, sizeof(hls_req), "GET /master.m3u8 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", port);
+    send_all(ctrl_fd, hls_req, strlen(hls_req));
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL);
+    CHECK(strstr(resp, "/audio_he.m3u8") != NULL && strstr(resp, "/audio_en.m3u8") == NULL);
+
+    /* 4. Real HTTP 404 FCUP response must still be rejected */
+    build_play_bplist(item_err, master_url, "YouTube", false, 0.0, &play_bin, &play_len);
+    send_http_request(ctrl_fd, "POST", "/play", hdrs_bplist, play_bin, play_len);
+    plist_mem_free(play_bin);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL);
+    rn = read_http_message(ptth_fd, fcup_req, sizeof(fcup_req), 2000, NULL, NULL);
+    CHECK(rn > 0);
+    int req_id_404 = parse_fcup_request_id(fcup_req, rn);
+    char *act_404 = NULL;
+    int act_404_len = 0;
+    build_fcup_response_bplist(req_id_404, master_url, master_body, mlen, 404, &act_404, &act_404_len);
+    send_http_request(ctrl_fd, "POST", "/action", hdrs_bplist, act_404, act_404_len);
+    plist_mem_free(act_404);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "400 Bad Request") != NULL);
+    CHECK(st.video_play_calls == 1);
+
+    /* 5. Status=0 with non-M3U8 garbage payload must still be rejected */
+    build_play_bplist(item_bad0, master_url, "YouTube", false, 0.0, &play_bin, &play_len);
+    send_http_request(ctrl_fd, "POST", "/play", hdrs_bplist, play_bin, play_len);
+    plist_mem_free(play_bin);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "200 OK") != NULL);
+    rn = read_http_message(ptth_fd, fcup_req, sizeof(fcup_req), 2000, NULL, NULL);
+    CHECK(rn > 0);
+    int req_id_bad0 = parse_fcup_request_id(fcup_req, rn);
+    const char *bad_body = "not a playlist";
+    char *act_bad0 = NULL;
+    int act_bad0_len = 0;
+    build_fcup_response_bplist(req_id_bad0, master_url, bad_body, (int) strlen(bad_body), 0, &act_bad0, &act_bad0_len);
+    send_http_request(ctrl_fd, "POST", "/action", hdrs_bplist, act_bad0, act_bad0_len);
+    plist_mem_free(act_bad0);
+    n = read_http_message(ctrl_fd, resp, sizeof(resp), 2000, NULL, NULL);
+    CHECK(n > 0 && strstr(resp, "400 Bad Request") != NULL);
+    CHECK(st.video_play_calls == 1);
+
+    close(ctrl_fd);
+    close(ptth_fd);
+    raop_stop_httpd(raop);
+    CHECK(st.null_log_count == 0);
+    CHECK(st.hls_missing_log_count == 0);
+    destroy_test_raop(raop);
+    printf("ios_mlhls_status0_and_staging_properties: PASS\n");
+}
+
 int main(void) {
     plist_track_reset();
 
     test_uri_and_bplist_and_fcup();
     test_standby_volume_mirror_lang_and_slots();
     test_loopback_lifecycle_and_takeover();
+    test_ios_mlhls_status0_and_staging_properties();
 
     if (g_keyfile_path[0] != '\0') {
         unlink(g_keyfile_path);

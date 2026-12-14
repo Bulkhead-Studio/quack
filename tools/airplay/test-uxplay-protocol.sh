@@ -72,6 +72,7 @@ fi
 
 EXTRA_LIBS=("-lpthread")
 if [[ "$(uname -s)" != "Darwin" ]]; then
+    EXTRA_LIBS+=("-lm")
     if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists avahi-compat-libdns_sd; then
         read -r -a DNSSD_CFLAGS <<<"$(pkg-config --cflags avahi-compat-libdns_sd)"
         read -r -a DNSSD_LIBS <<<"$(pkg-config --libs avahi-compat-libdns_sd)"
