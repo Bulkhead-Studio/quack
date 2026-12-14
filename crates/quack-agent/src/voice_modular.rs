@@ -1094,6 +1094,7 @@ impl ModularVoiceSession {
             block_internal_tld: true,
             block_env_placeholders: true,
         };
+        let connect_timeout = opts.request_timeout.min(Duration::from_secs(10));
         let resolve_url = |label: &'static str, raw: String| async move {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -1111,21 +1112,27 @@ impl ModularVoiceSession {
                 crate::system2::System2Error::SsrfBlocked(m) => ModularVoiceError::UrlBlocked(m),
                 other => ModularVoiceError::InvalidConfig(other.to_string()),
             })?;
-            crate::security::resolve_and_validate_ssrf_url(trimmed, ssrf_policy)
-                .await
-                .map_err(|e| match e {
-                    crate::security::SsrfError::Blocked(m) => ModularVoiceError::UrlBlocked(m),
-                    crate::security::SsrfError::InvalidUrl(m) => {
-                        ModularVoiceError::InvalidConfig(m)
-                    }
-                })
+            tokio::time::timeout(
+                connect_timeout,
+                crate::security::resolve_and_validate_ssrf_url(trimmed, ssrf_policy),
+            )
+            .await
+            .map_err(|_| {
+                ModularVoiceError::InvalidConfig(format!(
+                    "modular {label} DNS resolution timed out after {}s",
+                    connect_timeout.as_secs()
+                ))
+            })?
+            .map_err(|e| match e {
+                crate::security::SsrfError::Blocked(m) => ModularVoiceError::UrlBlocked(m),
+                crate::security::SsrfError::InvalidUrl(m) => ModularVoiceError::InvalidConfig(m),
+            })
         };
 
         let (asr_base, asr_addrs) = resolve_url("asr", opts.asr_base_url.clone()).await?;
         let (llm_base, llm_addrs) = resolve_url("llm", opts.llm_base_url.clone()).await?;
         let (tts_base, tts_addrs) = resolve_url("tts", opts.tts_base_url.clone()).await?;
 
-        let connect_timeout = opts.request_timeout.min(Duration::from_secs(10));
         let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(connect_timeout);
@@ -1134,15 +1141,18 @@ impl ModularVoiceSession {
             (&llm_base, &llm_addrs),
             (&tts_base, &tts_addrs),
         ] {
-            if let Some(host) = url.host_str() {
-                let clean_host = host
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(host)
-                    .trim_end_matches('.');
-                if clean_host.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
-                    client_builder = client_builder.resolve_to_addrs(clean_host, addrs);
-                }
+            if let Some(host) = url.host_str()
+                && crate::security::parse_url_host_ip(host).is_none()
+                && !addrs.is_empty()
+            {
+                // Preserve exact unstripped `host` (including any trailing dot) so reqwest's
+                // override map always hits, and zero the pinned port so multi-port same-host
+                // pipelines keep each stage's own scheme/explicit port.
+                let zero_port_addrs: Vec<std::net::SocketAddr> = addrs
+                    .iter()
+                    .map(|a| std::net::SocketAddr::new(a.ip(), 0))
+                    .collect();
+                client_builder = client_builder.resolve_to_addrs(host, &zero_port_addrs);
             }
         }
         let client = client_builder
@@ -1503,6 +1513,10 @@ impl VoiceSession for ModularVoiceSession {
 
     fn drops_aborted_output_internally(&self) -> bool {
         true
+    }
+
+    fn post_eos_response_timeout(&self) -> Duration {
+        self.shared.request_timeout.clamp(Duration::from_secs(15), Duration::from_secs(30))
     }
 
     async fn interrupt(&self) -> Result<(), String> {

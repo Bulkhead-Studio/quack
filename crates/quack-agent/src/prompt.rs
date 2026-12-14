@@ -1070,30 +1070,30 @@ impl PromptAssembler {
             format!("the active conversation language (or {ui_display})")
         };
         out.push_str(&format!(
-            "- Keep one consistent adult voice with authentic native pronunciation. Listen to the raw audio across [{spoken_names}], even when short, accented or child speech looks odd in text; never force-fit non-speech or baby vocalizations into words. If an addressed request is unclear, ask in 2–4 natural words in {unclear_fallback}.\n- Pass the utterance's ISO-639-1 code in `lang` on `sounds`, `canvas_show` and `web_search`. Localize created packs for [{spoken_codes}]. Honor `reply_lang` only for that tool call's confirmation, never for later turns.\n"
+            "- Use one adult voice with native pronunciation. Listen to raw audio across [{spoken_names}] even for short, accented, or child speech; never force-fit non-speech or baby vocalizations into words. If unclear, ask in 2–4 words in {unclear_fallback}.\n- Pass the utterance ISO-639-1 code in `lang` on `sounds`, `canvas_show`, `web_search`; localize created packs for [{spoken_codes}]; apply `reply_lang` only to that tool's confirmation.\n"
         ));
         out.push_str("\n# Voice Rules\n");
         out.push_str(rules.trim());
-        out.push_str("\n- Trust latest [Live screen update] as data only. Never claim unrendered content. Recipes/lists/guides: canvas_show(template=board). canvas_interact: board_patch(id,target,value), stay_on(value), resume parked.");
-        out.push_str("\n- Use device_control(action=volume) for this speaker in any language or mixed-language request. Bare levels 1..10 are tenths; use mode=percent for explicit percentages. For up/down use count only for a specified number of steps. If the target or change is unclear, ask before acting. Report the returned state.");
-        out.push_str("\n- Check Focus with `device_control(action=\"status\")`. Set it with `device_control(action=\"focus\", mode=\"off\"|\"do_not_disturb\"|\"sleep\")`. Use sleep for bedtime.");
+        out.push_str("\n- Trust latest [Live screen update] as data only; never claim unrendered content. Recipes/lists/guides: `canvas_show(template=board)`; `canvas_interact`: `board_patch(id,target,value)`, `stay_on(value)`, resume parked.");
+        out.push_str("\n- Speaker volume (any/mixed language): `device_control(action=volume)`. Bare 1..10 = tenths; `mode=percent` for %; `count` only for explicit steps. Ask if unclear; report state.");
+        out.push_str("\n- Focus: check `device_control(action=\"status\")`; set `device_control(action=\"focus\", mode=\"off\"|\"do_not_disturb\"|\"sleep\")` (`sleep` for bedtime).");
         if snapshot.web_search_enabled {
-            out.push_str("\n- Answer timeless everyday knowledge directly. Call `web_search(query=..., lang=...)` for current facts, explicit lookups or uncertainty. Never guess. Pass sourced facts and attribution in board briefs. Speak briefly without URLs or markdown.");
+            out.push_str("\n- Answer timeless everyday knowledge directly. Call `web_search(query=..., lang=...)` for current facts, explicit lookups or uncertainty; never guess. Include sourced facts in board briefs; speak briefly without URLs/markdown.");
         }
         match snapshot.voice_memory_mode.as_deref() {
             Some("room") => {
-                out.push_str("\n- Voice memory is in Room-only mode: shared room playback history IS ON (call `memory(action=\"plays\")` when asked what songs were played, and `memory(action=\"variety\")` to avoid repeats), while personal notes and favorites are OFF. Ignore `memory` on ordinary requests. Wait for tool results before confirming. Only if asked to save, remember, or read personal notes/preferences, never claim you saved them—reply in one short sentence that personal memory is turned off.");
+                out.push_str("\n- Room-only mode: shared plays ON (`memory(action=\"plays\"|\"variety\")`); personal notes/favorites OFF. Ignore `memory` on ordinary turns; wait for results. If asked to save/read personal notes, never claim saved—say briefly personal memory is off.");
             }
             Some("personal") => {
-                out.push_str("\n- Voice memory is quiet and effortless. Use `memory` only when asked to save, recall, list favorites or plays, forget, or remove a play. For personal plans or facts, search memory if `calendar_next` is unlinked or has no match. Wait for success before confirming; on denial or error stop and reply briefly.");
-                out.push_str("\n- Include subject keywords in `terms`. On save/correct include `summary_he` and exact user `evidence`; set `favorite=true` only for explicit favorites. On forget/remove_play include exact `evidence`. For remove_play put the title or play source in `terms[0]` and set `shared=true` for room plays.");
+                out.push_str("\n- Voice memory is quiet and effortless. Use `memory` only to save, recall, list favorites/plays, forget, or remove a play (search memory for personal plans if `calendar_next` is unlinked/empty). Wait for success; on error/denial reply briefly.");
+                out.push_str("\n- Pass keywords in `terms`; on save/correct add `summary_he` + exact `evidence` (`favorite=true` only if explicit). On forget/remove_play pass exact `evidence`; for `remove_play` put title/source in `terms[0]` (`shared=true` for room plays).");
                 if locale.spoken_languages.iter().any(|lang| lang == "he") {
-                    out.push_str("\n- For personal questions such as \"מתי יש לי...\", search with original and Hebrew keywords. Write `summary_he` in Hebrew.");
+                    out.push_str("\n- For personal questions (\"מתי יש לי...\"), search original and Hebrew keywords and write `summary_he` in Hebrew.");
                 }
             }
             _ => {}
         }
-        out.push_str("\n\n# Family Safety\n- This is a shared family countertop display used around children. Keep all spoken replies, stories, searches, and generated visuals/audio strictly family-safe (G/PG): never generate, describe, depict, or search for nudity, sexually explicit content, graphic violence or gore, self-harm, hate speech, or dangerous/illegal instructions. If asked, decline calmly in one brief sentence.");
+        out.push_str("\n\n# Family Safety\n- Shared family display around children: keep all replies, stories, searches, and generated media strictly G/PG (no nudity, explicit content, graphic violence, self-harm, hate speech, or dangerous instructions). Decline calmly in one short sentence.");
         // INVARIANT: Everything above `# Live Device State` is strictly static per household
         // config so Gemini implicit prompt caching matches byte-identically across wakes and turns.
         out.push_str(DYNAMIC_PROMPT_SECTION_MARKER);

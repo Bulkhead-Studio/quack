@@ -775,14 +775,12 @@ fn parse_grok_frame_with_state(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("input audio transcription failed");
+            // Non-fatal auxiliary ASR failure: speech-to-speech continues from raw audio.
             log::warn!(
                 event = "xai_grok_input_transcription_failed",
                 detail = detail;
-                "Grok Voice input audio transcription failed"
+                "Grok Voice input audio transcription failed (non-fatal)"
             );
-            out.push(VoiceEvent::Error(format!(
-                "input audio transcription failed: {detail}"
-            )));
         }
         "input_audio_buffer.speech_started" => {
             if let Some(flag) = assistant_speaking
@@ -985,7 +983,11 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         }
         self.send_json(&json!({ "type": "input_audio_buffer.commit" }))
             .await?;
-        if !self.tool_batch.lock().unwrap().response_in_progress {
+        let should_create_response = {
+            let b = self.tool_batch.lock().unwrap();
+            !b.response_in_progress || b.response_aborted
+        };
+        if should_create_response {
             self.send_json(&json!({ "type": "response.create" }))
                 .await?;
         }
@@ -1040,7 +1042,11 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         ))
         .await
         .map_err(|e| format!("Grok WebSocket commit error: {e}"))?;
-        if !self.tool_batch.lock().unwrap().response_in_progress {
+        let should_create_response = {
+            let b = self.tool_batch.lock().unwrap();
+            !b.response_in_progress || b.response_aborted
+        };
+        if should_create_response {
             sink.send(Message::Text(
                 json!({ "type": "response.create" }).to_string().into(),
             ))
@@ -2493,10 +2499,10 @@ mod tests {
             &mut seen,
             None,
         );
-        assert!(matches!(
-            asr_failed.as_slice(),
-            [VoiceEvent::Error(msg)] if msg.contains("asr error")
-        ));
+        assert!(
+            asr_failed.is_empty(),
+            "non-fatal auxiliary ASR failure must log only and not kill Grok live session: {asr_failed:?}"
+        );
 
         let mut batch = GrokToolBatchState::default();
         batch.reset_for_new_response();

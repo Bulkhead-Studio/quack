@@ -1644,6 +1644,17 @@
 
   async function saveSystem2Settings() {
     const prevS2 = (lastRenderedAiConfig && lastRenderedAiConfig.system2) || {};
+    const overrideBaseUrl = (prevOv, nextProv) => {
+      if (!prevOv || !prevOv.base_url) return "";
+      const p = (nextProv || "").trim().toLowerCase();
+      if (p === "custom_openai" || p === "local_server" || p === (prevOv.provider || "").trim().toLowerCase()) {
+        return prevOv.base_url;
+      }
+      return "";
+    };
+    const boardsProv = ($("ai-s2-ov-boards-prov") && $("ai-s2-ov-boards-prov").value) || "";
+    const canvasProv = ($("ai-s2-ov-canvas-prov") && $("ai-s2-ov-canvas-prov").value) || "";
+    const reasonProv = ($("ai-s2-ov-reason-prov") && $("ai-s2-ov-reason-prov").value) || "";
     const payload = {
       preset: ($("ai-s2-preset") && $("ai-s2-preset").value) || "auto",
       model: ($("ai-s2-model") && $("ai-s2-model").value.trim()) || "",
@@ -1653,21 +1664,21 @@
       allow_loopback: $("ai-local-loopback") ? $("ai-local-loopback").checked : false,
       boards_override: {
         enabled: Boolean($("ai-s2-ov-boards-en") && $("ai-s2-ov-boards-en").checked),
-        provider: ($("ai-s2-ov-boards-prov") && $("ai-s2-ov-boards-prov").value) || "",
+        provider: boardsProv,
         model: ($("ai-s2-ov-boards-model") && $("ai-s2-ov-boards-model").value.trim()) || "",
-        base_url: (prevS2.boards_override && prevS2.boards_override.base_url) || "",
+        base_url: overrideBaseUrl(prevS2.boards_override, boardsProv),
       },
       canvas_override: {
         enabled: Boolean($("ai-s2-ov-canvas-en") && $("ai-s2-ov-canvas-en").checked),
-        provider: ($("ai-s2-ov-canvas-prov") && $("ai-s2-ov-canvas-prov").value) || "",
+        provider: canvasProv,
         model: ($("ai-s2-ov-canvas-model") && $("ai-s2-ov-canvas-model").value.trim()) || "",
-        base_url: (prevS2.canvas_override && prevS2.canvas_override.base_url) || "",
+        base_url: overrideBaseUrl(prevS2.canvas_override, canvasProv),
       },
       reasoning_override: {
         enabled: Boolean($("ai-s2-ov-reason-en") && $("ai-s2-ov-reason-en").checked),
-        provider: ($("ai-s2-ov-reason-prov") && $("ai-s2-ov-reason-prov").value) || "",
+        provider: reasonProv,
         model: ($("ai-s2-ov-reason-model") && $("ai-s2-ov-reason-model").value.trim()) || "",
-        base_url: (prevS2.reasoning_override && prevS2.reasoning_override.base_url) || "",
+        base_url: overrideBaseUrl(prevS2.reasoning_override, reasonProv),
       },
     };
     await apiFetch("/api/ai/system2", {

@@ -2318,28 +2318,40 @@ pub fn apply_lounge_volume_patch(
     muted: Option<bool>,
 ) -> (u8, bool, bool) {
     let cur = settings.get();
+    let keep_muted_on_nonpositive_delta = cur.muted
+        && volume.is_none()
+        && muted != Some(false)
+        && delta.is_some_and(|d| d <= 0);
     let next_vol = if let Some(v) = volume {
         Some(v.min(100))
     } else {
         delta.map(|d| (cur.volume as i16 + d as i16).clamp(0, 100) as u8)
     };
-    let patch = match (next_vol, muted) {
-        (Some(0), _) | (_, Some(true)) => Some(quack_agent::state::SettingsPatch {
+    let patch = if keep_muted_on_nonpositive_delta {
+        Some(quack_agent::state::SettingsPatch {
             volume: None,
             muted: Some(true),
             ..Default::default()
-        }),
-        (Some(v), _) => Some(quack_agent::state::SettingsPatch {
-            volume: Some(v),
-            muted: Some(false),
-            ..Default::default()
-        }),
-        (None, Some(false)) => Some(quack_agent::state::SettingsPatch {
-            volume: None,
-            muted: Some(false),
-            ..Default::default()
-        }),
-        (None, None) => None,
+        })
+    } else {
+        match (next_vol, muted) {
+            (Some(0), _) | (_, Some(true)) => Some(quack_agent::state::SettingsPatch {
+                volume: None,
+                muted: Some(true),
+                ..Default::default()
+            }),
+            (Some(v), _) => Some(quack_agent::state::SettingsPatch {
+                volume: Some(v),
+                muted: Some(false),
+                ..Default::default()
+            }),
+            (None, Some(false)) => Some(quack_agent::state::SettingsPatch {
+                volume: None,
+                muted: Some(false),
+                ..Default::default()
+            }),
+            (None, None) => None,
+        }
     };
     let changed = patch.is_some_and(|p| settings.patch(p).is_ok());
     let updated = settings.get();

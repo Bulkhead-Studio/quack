@@ -352,13 +352,20 @@ fn pump_spotify_pcm_pipe(
                     s
                 });
                 if let Err(err) = stream.push(&buf[..n]) {
+                    let was_preempted = matches!(err, audio::Error::StreamPreempted);
                     log::info!(
                         event = "spotify_pcm_stream_preempted",
-                        preempted = matches!(err, audio::Error::StreamPreempted);
+                        preempted = was_preempted;
                         "Spotify Connect PCM stream closed/preempted; dropping stream while draining pipe"
                     );
                     if let Some(stream) = active_stream.take() {
                         stream.abort();
+                    }
+                    if was_preempted {
+                        let _ = music_pcm.stop_receiver(pcm_provider_id);
+                        if let Some(dirty) = dirty_pcm {
+                            dirty.store(true, Ordering::Release);
+                        }
                     }
                     preempted_until_rearm = true;
                 }

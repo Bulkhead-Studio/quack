@@ -182,27 +182,26 @@ impl WakeVadGate {
                 self.hangover_remaining_ms = WAKE_VAD_HANGOVER_MS;
                 let sustained_media_bleed =
                     external_media_playing && self.media_voiced_ms >= WAKE_MEDIA_SUSTAINED_BLEED_MS;
-                let onset_margin_db = if external_media_playing {
-                    if sustained_media_bleed {
+                let threshold_dbfs = if external_media_playing {
+                    // Keep the elevated sustained-bleed SNR margin strictly anchored to the
+                    // capped low-level `media_bleed_floor_dbfs` so loud media raising
+                    // `vad.noise_floor_dbfs()` never stacks +6 dB onto the higher VAD floor.
+                    let vad_thresh = self.vad.noise_floor_dbfs() + WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB;
+                    let bleed_margin = if sustained_media_bleed {
                         WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB
                     } else {
                         WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB
-                    }
+                    };
+                    vad_thresh.max(self.media_bleed_floor_dbfs + bleed_margin)
                 } else {
-                    WAKE_NEURAL_ONSET_MARGIN_DB
-                };
-                let effective_floor_dbfs = if external_media_playing {
-                    self.vad.noise_floor_dbfs().max(self.media_bleed_floor_dbfs)
-                } else {
-                    self.vad.noise_floor_dbfs()
+                    self.vad.noise_floor_dbfs() + WAKE_NEURAL_ONSET_MARGIN_DB
                 };
                 let neural_hangover_ms = if external_media_playing {
                     WAKE_NEURAL_MEDIA_HANGOVER_MS
                 } else {
                     WAKE_NEURAL_HANGOVER_MS
                 };
-                let onset_energy_ok = frame_rms_dbfs.is_finite()
-                    && frame_rms_dbfs >= effective_floor_dbfs + onset_margin_db;
+                let onset_energy_ok = frame_rms_dbfs.is_finite() && frame_rms_dbfs >= threshold_dbfs;
                 // During external media playback, require fresh onset energy above the floor
                 // rather than unconditionally refreshing hangover, preventing self-latching over
                 // continuous low-level dialogue bleed.
@@ -3885,6 +3884,83 @@ mod tests {
         assert!(
             woke_neural,
             "-26 dBFS overlaid wake speech must still open neural_speech_active() cleanly during sustained media bleed"
+        );
+    }
+
+    #[test]
+    fn wake_vad_gate_sustained_bleed_margin_does_not_stack_onto_elevated_vad_floor() {
+        let speech = load_speech_fixture();
+        let active_samples: Vec<i16> = speech
+            .chunks_exact(audio::FRAME_SAMPLES)
+            .filter(|w| audio::Level::of(w).rms_dbfs > -26.0)
+            .flatten()
+            .copied()
+            .collect();
+        let scale_to_dbfs = |src: &[i16], target_dbfs: f64| -> Vec<i16> {
+            let sq_sum: f64 = src.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            let cur_rms = (sq_sum / src.len().max(1) as f64).sqrt().max(1.0);
+            let target_rms = 10.0f64.powf(target_dbfs / 20.0) * 32768.0;
+            let gain = target_rms / cur_rms;
+            src.iter()
+                .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+
+        // 1. Establish sustained low-level media bleed (`media_voiced_ms >= 600 ms`).
+        let quiet_bleed = scale_to_dbfs(&active_samples, -45.0);
+        // 2. Feed loud broadband ambient/music noise (~-34 dBFS) to raise `vad.noise_floor_dbfs()`
+        //    above `media_bleed_floor_dbfs`, then speak at -29 dBFS (~+5 dB over VAD floor,
+        //    above `media_bleed_floor_dbfs + 6 dB`, but below `vad_floor + 6 dB`).
+        let mut loud_noise = vec![0i16; audio::FRAME_SAMPLES];
+        let mut lfsr: u32 = 0x1357_9bdf;
+        for s in &mut loud_noise {
+            lfsr ^= lfsr << 13;
+            lfsr ^= lfsr >> 17;
+            lfsr ^= lfsr << 5;
+            let unit = ((lfsr >> 16) as i16) as f32 / 32768.0;
+            *s = (unit * 10.0f32.powf(-33.5 / 20.0) * 32768.0 * 1.732) as i16;
+        }
+        let moderate_wake = scale_to_dbfs(&active_samples, -28.5);
+
+        let mut gate = WakeVadGate::new();
+        let mut offset = 0usize;
+        for _ in 0..80 {
+            if offset + audio::FRAME_SAMPLES > quiet_bleed.len() {
+                offset = 0;
+            }
+            let _ = gate.feed_with_media(&quiet_bleed[offset..offset + audio::FRAME_SAMPLES], true);
+            offset += audio::FRAME_SAMPLES;
+        }
+        assert!(
+            gate.media_voiced_ms >= WAKE_MEDIA_SUSTAINED_BLEED_MS,
+            "expected sustained media bleed before noise step, got {} ms",
+            gate.media_voiced_ms
+        );
+        // Raise VAD noise floor with brief non-speech broadband noise while media_voiced_ms stays >= 600 ms.
+        for _ in 0..45 {
+            let _ = gate.feed_with_media(&loud_noise, true);
+        }
+        assert!(
+            gate.media_voiced_ms >= WAKE_MEDIA_SUSTAINED_BLEED_MS,
+            "expected sustained media bleed to remain active, got {} ms",
+            gate.media_voiced_ms
+        );
+        let vad_floor = gate.vad.noise_floor_dbfs();
+        assert!(
+            vad_floor > -38.0,
+            "expected broadband noise to elevate vad.noise_floor_dbfs() above -38 dBFS, got {vad_floor:.2}"
+        );
+        let mut opened = false;
+        for chunk in moderate_wake.chunks_exact(audio::FRAME_SAMPLES).take(40) {
+            let _ = gate.feed_with_media(chunk, true);
+            if gate.neural_speech_active() {
+                opened = true;
+                break;
+            }
+        }
+        assert!(
+            opened,
+            "sustained bleed +6 dB margin must stay anchored to media_bleed_floor_dbfs, not stack onto elevated vad.noise_floor_dbfs={vad_floor:.2}"
         );
     }
 

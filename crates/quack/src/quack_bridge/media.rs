@@ -1499,6 +1499,9 @@ impl QuackUiDriver {
             let feed = self.camera_wall.get_or_insert_with(|| crate::cameras::CameraWallFeed::start(
                 self.player.clone(), self.controller.tokio_handle(), agg,
             ));
+            for id in feed.take_preempted_audio() {
+                let _ = state.set_audio(Some(&id), quack_agent::cameras::CameraAudioMode::Mute);
+            }
             feed.sync(&state, local_allowed, phase);
             for (id, retry) in self.controller.camera_touch.lock().unwrap().drain() {
                 feed.touch(id, retry);

@@ -160,17 +160,27 @@ impl TileView {
 #[derive(Default)]
 struct TileAudio {
     gain: f32,
+    preempted: bool,
     stream: Option<Stream>,
 }
 
 impl TileAudio {
     fn set_gain(&mut self, gain: f32) {
+        if self.preempted && gain > 0.0 {
+            self.gain = 0.0;
+            self.abort();
+            return;
+        }
         self.gain = gain;
         if gain <= 0.0 {
             self.abort();
         } else if let Some(stream) = &self.stream {
             stream.set_gain(gain);
         }
+    }
+
+    fn clear_preempted(&mut self) {
+        self.preempted = false;
     }
 
     fn abort(&mut self) {
@@ -410,6 +420,11 @@ impl CameraWallManager {
                 }
             }
         }
+        for (id, worker) in &self.workers {
+            if !state.is_unmuted(id) {
+                worker.shared.audio.lock().unwrap().clear_preempted();
+            }
+        }
         self.apply_gains();
         result
     }
@@ -479,6 +494,12 @@ impl CameraWallManager {
             self.listening,
             self.speaking,
         )
+    }
+
+    pub fn is_audio_preempted(&self, id: &str) -> bool {
+        self.workers
+            .get(id)
+            .is_some_and(|worker| worker.shared.audio.lock().unwrap().preempted)
     }
 
     fn apply_gains(&self) {
@@ -585,6 +606,7 @@ const THUMBNAIL_REFRESH: Duration = Duration::from_secs(30);
 pub struct CameraWallFeed {
     request: tokio::sync::watch::Sender<Option<WallRequest>>,
     view: Arc<Mutex<Option<CameraWallView>>>,
+    preempted_audio: Arc<Mutex<Vec<String>>>,
     touch: mpsc::SyncSender<(String, bool)>,
 }
 
@@ -597,6 +619,8 @@ impl CameraWallFeed {
         let (request, mut requests) = tokio::sync::watch::channel::<Option<WallRequest>>(None);
         let view = Arc::new(Mutex::new(None));
         let output = Arc::clone(&view);
+        let preempted_audio = Arc::new(Mutex::new(Vec::<String>::new()));
+        let preempted_out = Arc::clone(&preempted_audio);
         let (touch, touches) = mpsc::sync_channel::<(String, bool)>(16);
         let worker_runtime = runtime.clone();
         let thumb_runtime = runtime.clone();
@@ -650,6 +674,13 @@ impl CameraWallFeed {
                         }
                         let view = wall.tile_status(slot);
                         let status = view.as_ref().map_or(CameraStatus::Connecting, |info| info.status);
+                        let audio_preempted = wall.is_audio_preempted(&cam.id);
+                        if audio_preempted {
+                            let mut list = preempted_out.lock().unwrap();
+                            if !list.iter().any(|existing| existing == &cam.id) {
+                                list.push(cam.id.clone());
+                            }
+                        }
                         CameraWallTile {
                             id: cam.id.clone(),
                             name: cam.name.clone(),
@@ -657,7 +688,7 @@ impl CameraWallFeed {
                             frame: matches!(status, CameraStatus::Live | CameraStatus::Snapshot)
                                 .then(|| frames.get(&cam.id).cloned()).flatten(),
                             has_audio: cam.has_audio,
-                            unmuted: state.is_unmuted(&cam.id),
+                            unmuted: state.is_unmuted(&cam.id) && !audio_preempted,
                             retry_seconds: view.and_then(|info| info.retry_in).map_or(0, |t| t.as_secs() as i32),
                         }
                     }).collect();
@@ -722,7 +753,7 @@ impl CameraWallFeed {
                 thread::sleep(TICK);
             }
         });
-        Self { request, view, touch }
+        Self { request, view, preempted_audio, touch }
     }
 
     pub fn sync(&self, state: &CamerasState, local_allowed: bool, phase: crate::core::Phase) {
@@ -747,6 +778,13 @@ impl CameraWallFeed {
 
     pub fn take_view(&self) -> Option<CameraWallView> {
         self.view.try_lock().ok().and_then(|mut view| view.take())
+    }
+
+    pub fn take_preempted_audio(&self) -> Vec<String> {
+        self.preempted_audio
+            .try_lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default()
     }
 }
 
@@ -1503,8 +1541,10 @@ fn read_audio(mut file: File, shared: &TileShared, player: &Player) {
             stream
         });
         if stream.queued() <= MAX_AUDIO_QUEUE && stream.push(&buf[..n]).is_err() {
-            // Auto-mute the preempted/closed camera tile so subsequent pipe chunks do not
-            // re-open a Media stream every 21 ms and ping-pong the MixBus.
+            // Auto-mute and latch preemption on the camera tile so neither subsequent pipe chunks
+            // nor voice-ducking / wall-sync gain reapplication can re-open a Media stream and
+            // ping-pong the MixBus until the user explicitly unmutes again.
+            audio.preempted = true;
             audio.gain = 0.0;
             audio.abort();
         }
@@ -1863,6 +1903,32 @@ mod tests {
         );
         backoff.reset();
         assert_eq!(backoff.next_delay().as_secs(), 2);
+    }
+
+    #[test]
+    fn preempted_tile_audio_stays_muted_across_voice_ducking_until_explicit_clear() {
+        let mut audio = TileAudio::default();
+        audio.set_gain(1.0);
+        assert_eq!(audio.gain, 1.0);
+
+        // Simulate Media preemption inside read_audio().
+        audio.preempted = true;
+        audio.gain = 0.0;
+        audio.abort();
+
+        // Voice Listening -> Idle ducking transitions must NEVER restore gain > 0 while preempted.
+        audio.set_gain(0.0);
+        audio.set_gain(0.15);
+        assert_eq!(audio.gain, 0.0);
+        audio.set_gain(1.0);
+        assert_eq!(audio.gain, 0.0);
+        assert!(audio.preempted);
+
+        // Explicit mute/re-unmute sync clears the preemption latch so user unmute works again.
+        audio.clear_preempted();
+        audio.set_gain(1.0);
+        assert_eq!(audio.gain, 1.0);
+        assert!(!audio.preempted);
     }
 
     #[test]

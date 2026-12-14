@@ -152,7 +152,9 @@ _quack_cleanup_secret_env_files() {
     done
     _QUACK_SECRET_ENV_FILES=()
 }
-trap _quack_cleanup_secret_env_files EXIT INT TERM
+trap _quack_cleanup_secret_env_files EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 run_in_builder() {
     local script=$1

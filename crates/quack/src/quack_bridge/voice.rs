@@ -1969,15 +1969,24 @@ impl QuackApplianceController {
         target_urls: &[&str],
         static_api_key_env: &str,
     ) -> Option<String> {
+        let canonical_origin = |raw: &str| -> Option<(String, String, u16)> {
+            let (scheme, host, port) = quack_agent::security::normalized_url_origin(raw)?;
+            let mapped = match scheme.as_str() {
+                "ws" => "http".to_string(),
+                "wss" => "https".to_string(),
+                other => other.to_string(),
+            };
+            Some((mapped, host, port))
+        };
         let origin_matches_shared = if use_shared_server {
             true
         } else {
-            let shared_origin = quack_agent::security::normalized_url_origin(shared_server_url);
+            let shared_origin = canonical_origin(shared_server_url);
             shared_origin.is_some()
                 && !target_urls.is_empty()
-                && target_urls.iter().all(|raw| {
-                    quack_agent::security::normalized_url_origin(raw) == shared_origin
-                })
+                && target_urls
+                    .iter()
+                    .all(|raw| canonical_origin(raw) == shared_origin)
         };
         if origin_matches_shared {
             quack_agent::resolve_provider_api_key(state_dir, "local_server", static_api_key_env)
@@ -4906,7 +4915,8 @@ impl QuackApplianceController {
                                     && in_flight_tools.is_empty()
                                 {
                                     post_eos_response_deadline = Some(
-                                        tokio::time::Instant::now() + POST_EOS_RESPONSE_TIMEOUT,
+                                        tokio::time::Instant::now()
+                                            + session.post_eos_response_timeout(),
                                     );
                                 }
                             }
@@ -5018,6 +5028,12 @@ impl QuackApplianceController {
                             if self_echo_suppressed_in_turn {
                                 memory_request.cancel();
                                 continue;
+                            }
+                            if post_eos_response_deadline.is_some() {
+                                post_eos_response_deadline = Some(
+                                    tokio::time::Instant::now()
+                                        + session.post_eos_response_timeout(),
+                                );
                             }
                             prefetcher.on_transcript_complete(&heard);
                             memory_request.set_final_input(&heard);
@@ -15500,6 +15516,18 @@ mod capture_tests {
             )
             .as_deref(),
             Some("orin_test_origin_key_1234")
+        );
+        assert_eq!(
+            QuackApplianceController::resolve_local_voice_api_key(
+                dir.path(),
+                "http://192.0.2.10:8080",
+                false,
+                &["ws://192.0.2.10:8080/v1/realtime"],
+                "",
+            )
+            .as_deref(),
+            Some("orin_test_origin_key_1234"),
+            "ws:// on matching host/port must match http:// shared local server origin"
         );
         assert_eq!(
             QuackApplianceController::resolve_local_voice_api_key(

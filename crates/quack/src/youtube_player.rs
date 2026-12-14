@@ -3323,7 +3323,6 @@ impl YouTubePlayer {
             );
             let history_entry = self.build_history_snapshot_locked(&st, None, None);
             self.stop_player_locked(&mut st, true);
-            drop(st);
             if let Some((l, s)) = active_revs {
                 let _ = self.0.youtube.stop_if_revisions_and_current(
                     Some((l, s)),
@@ -3334,6 +3333,7 @@ impl YouTubePlayer {
                     },
                 );
             }
+            drop(st);
             self.save_history_entry(history_entry);
             (self.0.ui_wake)();
         }

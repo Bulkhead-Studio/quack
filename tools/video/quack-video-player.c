@@ -1697,6 +1697,10 @@ static void handle_load_command(PlayerApp *app, const char *json) {
         return;
     }
 
+    pthread_mutex_lock(&app->render_lock);
+    app->render_eos_pending = false;
+    pthread_mutex_unlock(&app->render_lock);
+
     set_audio_flags(app, 0, 0, 1);
     app->stop_requested = false;
     app->user_paused = false;

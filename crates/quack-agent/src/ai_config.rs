@@ -215,11 +215,25 @@ pub fn validate_runtime_ai_config(cfg: &RuntimeAiConfig) -> Result<(), String> {
             return Err(format!("unsupported {name}.provider: '{}'", ov.provider));
         }
         if !ov.base_url.trim().is_empty() {
+            let (allow_loopback, allow_lan_http, allow_tailscale) =
+                if ov.provider.eq_ignore_ascii_case("local_server") {
+                    (
+                        cfg.local_server.allow_loopback,
+                        cfg.local_server.allow_lan_http,
+                        cfg.local_server.allow_tailscale,
+                    )
+                } else {
+                    (
+                        cfg.system2.allow_loopback,
+                        cfg.system2.allow_lan_http,
+                        cfg.system2.allow_tailscale,
+                    )
+                };
             validate_provider_url_with_policy(
                 &ov.base_url,
-                cfg.system2.allow_loopback,
-                cfg.system2.allow_lan_http,
-                cfg.system2.allow_tailscale,
+                allow_loopback,
+                allow_lan_http,
+                allow_tailscale,
             )
             .map_err(|e| format!("invalid {name}.base_url: {e}"))?;
         }

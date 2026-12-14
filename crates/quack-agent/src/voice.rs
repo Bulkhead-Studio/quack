@@ -882,6 +882,13 @@ pub trait VoiceSession: Send + Sync {
     fn drops_aborted_output_internally(&self) -> bool {
         false
     }
+    /// Maximum time to wait for a response after server-VAD end-of-speech (`InputSpeechEnded`)
+    /// before declaring a silent post-EOS timeout. Direct realtime transports default to 8 s;
+    /// multi-stage pipelines (Modular thinking LLM + TTS, Codex delegated `/responses`) override
+    /// with a wider budget.
+    fn post_eos_response_timeout(&self) -> Duration {
+        Duration::from_secs(8)
+    }
     async fn interrupt(&self) -> Result<(), String>;
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String>;
     async fn close(&self) -> Result<(), String>;

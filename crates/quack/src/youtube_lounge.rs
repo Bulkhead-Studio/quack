@@ -730,6 +730,7 @@ async fn run_lounge_loop(
     stop: Arc<Notify>,
 ) {
     let mut backoff = Duration::from_secs(5);
+    let mut post_expired_streak: u32 = 0;
     let mut force_token_refresh = false;
     loop {
         if force_token_refresh {
@@ -843,7 +844,8 @@ async fn run_lounge_loop(
         {
             log::info!(
                 event = "yt_lounge_session_expired",
-                status = status;
+                status = status,
+                streak = post_expired_streak.saturating_add(1);
                 "YouTube Lounge initial POST ack returned expired session status; re-opening BrowserChannel"
             );
             if matches!(status, 401 | 403) {
@@ -855,8 +857,18 @@ async fn run_lounge_loop(
                 st.public_status()
             };
             youtube.set_lounge_public_status(pub_status);
+            post_expired_streak = post_expired_streak.saturating_add(1);
+            if post_expired_streak > 1 {
+                let delay = Duration::from_secs(1u64 << (post_expired_streak - 2).min(5))
+                    .min(Duration::from_secs(30));
+                tokio::select! {
+                    _ = stop.notified() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
             continue;
         }
+        post_expired_streak = 0;
 
         let mut sync_interval = tokio::time::interval(Duration::from_secs(1));
         sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -970,7 +982,8 @@ async fn run_lounge_loop(
                         {
                             log::info!(
                                 event = "yt_lounge_session_expired",
-                                status = status;
+                                status = status,
+                                streak = post_expired_streak.saturating_add(1);
                                 "YouTube Lounge playback sync POST returned expired session status; re-opening BrowserChannel"
                             );
                             if matches!(status, 401 | 403) {
@@ -982,8 +995,18 @@ async fn run_lounge_loop(
                                 st.public_status()
                             };
                             youtube.set_lounge_public_status(pub_status);
+                            post_expired_streak = post_expired_streak.saturating_add(1);
+                            if post_expired_streak > 1 {
+                                let delay = Duration::from_secs(1u64 << (post_expired_streak - 2).min(5))
+                                    .min(Duration::from_secs(30));
+                                tokio::select! {
+                                    _ = stop.notified() => return,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
                             break 'session_loop;
                         }
+                        post_expired_streak = 0;
                         continue;
                     }
                     res = stream.next_event(&mut session, remaining_idle) => res,
@@ -1022,7 +1045,8 @@ async fn run_lounge_loop(
                         {
                             log::info!(
                                 event = "yt_lounge_session_expired",
-                                status = status;
+                                status = status,
+                                streak = post_expired_streak.saturating_add(1);
                                 "YouTube Lounge command POST ack returned expired session status; re-opening BrowserChannel"
                             );
                             if matches!(status, 401 | 403) {
@@ -1034,7 +1058,19 @@ async fn run_lounge_loop(
                                 st.public_status()
                             };
                             youtube.set_lounge_public_status(pub_status);
+                            post_expired_streak = post_expired_streak.saturating_add(1);
+                            if post_expired_streak > 1 {
+                                let delay = Duration::from_secs(1u64 << (post_expired_streak - 2).min(5))
+                                    .min(Duration::from_secs(30));
+                                tokio::select! {
+                                    _ = stop.notified() => return,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
                             break 'session_loop;
+                        }
+                        if has_substantive {
+                            post_expired_streak = 0;
                         }
                     }
                     Ok(LoungeStreamEvent::Ended(reason)) => {
@@ -2545,23 +2581,29 @@ mod tests {
             None,
             Some(Arc::new(move |vol, delta, muted| {
                 let mut cur = vol_state_cb.lock().unwrap();
+                let keep_muted_on_nonpositive_delta =
+                    cur.1 && vol.is_none() && muted != Some(false) && delta.is_some_and(|d| d <= 0);
                 let next_vol = if let Some(v) = vol {
                     Some(v.min(100))
                 } else {
                     delta.map(|d| (cur.0 as i16 + d as i16).clamp(0, 100) as u8)
                 };
-                match (next_vol, muted) {
-                    (Some(0), _) | (_, Some(true)) => {
-                        cur.1 = true;
+                if keep_muted_on_nonpositive_delta {
+                    cur.1 = true;
+                } else {
+                    match (next_vol, muted) {
+                        (Some(0), _) | (_, Some(true)) => {
+                            cur.1 = true;
+                        }
+                        (Some(v), _) => {
+                            cur.0 = v;
+                            cur.1 = false;
+                        }
+                        (None, Some(false)) => {
+                            cur.1 = false;
+                        }
+                        (None, None) => {}
                     }
-                    (Some(v), _) => {
-                        cur.0 = v;
-                        cur.1 = false;
-                    }
-                    (None, Some(false)) => {
-                        cur.1 = false;
-                    }
-                    (None, None) => {}
                 }
                 *cur
             })),

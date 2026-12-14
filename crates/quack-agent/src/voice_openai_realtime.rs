@@ -483,14 +483,12 @@ pub fn parse_local_realtime_frame(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("input audio transcription failed");
+            // Non-fatal auxiliary ASR failure: speech-to-speech continues from raw audio.
             log::warn!(
                 event = "local_realtime_input_transcription_failed",
                 detail = detail;
-                "local realtime input audio transcription failed"
+                "local realtime input audio transcription failed (non-fatal)"
             );
-            out.push(VoiceEvent::Error(format!(
-                "input audio transcription failed: {detail}"
-            )));
         }
         "input_audio_buffer.speech_started" => {
             if let Some(flag) = assistant_speaking
@@ -695,11 +693,20 @@ impl OpenAiRealtimeVoiceSession {
             }
         };
         let _ = http_check_url.set_scheme(mapped_scheme);
-        let (_, pinned_addrs) = resolve_and_validate_ssrf_url(
-            http_check_url.as_str(),
-            local_realtime_ssrf_policy(&opts),
+        let (_, pinned_addrs) = tokio::time::timeout(
+            opts.setup_timeout,
+            resolve_and_validate_ssrf_url(
+                http_check_url.as_str(),
+                local_realtime_ssrf_policy(&opts),
+            ),
         )
         .await
+        .map_err(|_| {
+            LocalRealtimeError::Transport(format!(
+                "timed out after {}s resolving local realtime host",
+                opts.setup_timeout.as_secs()
+            ))
+        })?
         .map_err(|err| match err {
             crate::security::SsrfError::InvalidUrl(m) => LocalRealtimeError::InvalidConfig(m),
             crate::security::SsrfError::Blocked(m) => LocalRealtimeError::UrlBlocked(m),
@@ -890,7 +897,11 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
         }
         self.send_json(&json!({ "type": "input_audio_buffer.commit" }))
             .await?;
-        if !self.tool_batch.lock().unwrap().response_in_progress {
+        let should_create_response = {
+            let b = self.tool_batch.lock().unwrap();
+            !b.response_in_progress || b.response_aborted
+        };
+        if should_create_response {
             self.send_json(&json!({ "type": "response.create" }))
                 .await?;
         }
@@ -945,7 +956,11 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
         ))
         .await
         .map_err(|e| format!("local realtime WS commit error: {e}"))?;
-        if !self.tool_batch.lock().unwrap().response_in_progress {
+        let should_create_response = {
+            let b = self.tool_batch.lock().unwrap();
+            !b.response_in_progress || b.response_aborted
+        };
+        if should_create_response {
             sink.send(Message::Text(
                 json!({ "type": "response.create" }).to_string().into(),
             ))
@@ -1656,10 +1671,10 @@ mod tests {
             None,
             None,
         );
-        assert!(matches!(
-            asr_failed.as_slice(),
-            [VoiceEvent::Error(msg)] if msg.contains("decoder crashed")
-        ));
+        assert!(
+            asr_failed.is_empty(),
+            "non-fatal auxiliary ASR failure must log only and not kill live session: {asr_failed:?}"
+        );
 
         let mut batch = RealtimeToolBatchState::default();
         batch.reset_for_new_response();
@@ -1760,6 +1775,84 @@ mod tests {
                 "input_audio_buffer.commit",
                 "response.create"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_barge_in_commit_sends_response_create_while_prior_response_is_aborted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_types = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recv_srv = Arc::clone(&received_types);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _update = ws.next().await;
+            ws.send(Message::Text(
+                json!({"type": "session.updated"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            // Simulate an active assistant response followed by user barge-in BEFORE response.done.
+            ws.send(Message::Text(
+                json!({"type": "response.created"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "input_audio_buffer.speech_started"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    && let Some(ty) = v.get("type").and_then(Value::as_str)
+                {
+                    recv_srv.lock().unwrap().push(ty.to_string());
+                }
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_LOCAL_REALTIME_MODEL.into(),
+            system_instruction: "test".into(),
+            voice: "serena".into(),
+            tools: vec![],
+            manual_vad: true,
+        };
+        let opts = LocalRealtimeConnectOptions {
+            base_url: format!("http://{addr}"),
+            allow_lan_http: true,
+            allow_loopback: true,
+            allow_tailscale: true,
+            ..Default::default()
+        };
+        let sess = OpenAiRealtimeVoiceSession::connect(cfg, opts).await.unwrap();
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+        let ev = sess
+            .next_event(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, VoiceEvent::Interrupted));
+
+        // Immediately commit user's follow-up audio BEFORE any response.done(cancelled) arrives.
+        sess.send_pcm16_16k(&vec![9u8; 3_840]).await.unwrap();
+        sess.commit_audio().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sess.close().await.unwrap();
+        server.await.unwrap();
+
+        let sent = received_types.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|t| t == "response.create"),
+            "quick post-barge-in commit must send response.create even while aborted response is still winding down: {sent:?}"
         );
     }
 }

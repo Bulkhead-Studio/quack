@@ -6289,11 +6289,12 @@ async fn handle_ai_local_server(
                 }
                 _ => {}
             }
+            crate::ai_config::validate_runtime_ai_config(cfg)?;
             Ok(())
         },
     );
     if let Err(err) = update_res {
-        return HttpResponse::json("500 Internal Server Error", json!({ "error": err }));
+        return HttpResponse::json("400 Bad Request", json!({ "error": err }));
     }
 
     if let Some(vp) = next_voice_provider {
@@ -6482,10 +6483,11 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
                 if let Some(ref gv) = gemini_voice {
                     cfg.gemini_voice = gv.clone();
                 }
+                crate::ai_config::validate_runtime_ai_config(cfg)?;
                 Ok(())
             },
         ) {
-            return HttpResponse::json("500 Internal Server Error", json!({ "error": err }));
+            return HttpResponse::json("400 Bad Request", json!({ "error": err }));
         }
     } else if room_override && (enable_realtime_from_mode || enable_modular_from_mode) {
         let cur = crate::ai_config::load_ai_config_readonly(&state.config.state_dir);
@@ -6601,10 +6603,11 @@ async fn handle_ai_system2(state: &Arc<CompanionState>, req: &ParsedRequest) -> 
     let is_local_only_model = model_lower.starts_with("qwen")
         || model_lower.starts_with("llama")
         || model_lower.starts_with("deepseek");
-    let has_slash_on_non_openrouter_custom = s2_cfg.model.contains('/')
-        && !matches!(s2_cfg.preset.as_str(), "openrouter" | "custom_openai");
+    // Only strip OpenRouter-style `org/model` slashes on direct cloud presets (`gemini`/`openai`/
+    // `anthropic`), preserving HuggingFace/vLLM/MLX `org/model` IDs on `local_server` and `auto`.
+    let has_slash_on_cloud_preset = is_cloud_preset && s2_cfg.model.contains('/');
     if (preset_changed && s2_cfg.model == prev.system2.model.trim())
-        || has_slash_on_non_openrouter_custom
+        || has_slash_on_cloud_preset
         || (is_cloud_preset && is_local_only_model)
     {
         s2_cfg.model = String::new();

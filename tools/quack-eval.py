@@ -45,7 +45,8 @@ MEDIA_E2E_REPRO = (
     "/target/debug/quack-video-player --test-audio-prebuffer && "
     "QUACK_0DB_QA=1 QUACK_VIDEO_PLAYER_BIN=/target/debug/quack-video-player "
     "cargo test --locked --no-fail-fast -j \"${CARGO_BUILD_JOBS:-1}\" -p quack "
-    "--test quack_media_playback_e2e --test quack_media_e2e --test media_quick_phrase_snr --test quack_media_ui_qa "
+    "--test quack_media_playback_e2e --test quack_media_e2e --test quack_media_arbitration_eval "
+    "--test media_quick_phrase_snr --test quack_media_ui_qa "
     "--no-default-features --features fbdev,gpu,qa,webrtc-system -- --nocapture'"
 )
 CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
@@ -64,6 +65,8 @@ CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::",)
 CORE_LIB_TESTS_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack-agent --lib -- "
     + " ".join(CORE_LIB_AGENT_MODULES)
+    + " && ./tools/quack-cargo.sh cargo test --locked -p quack-agent "
+    + "--test ai_flock_security_eval --test device_logs_eval"
     + " && ./tools/quack-cargo.sh cargo test --locked -p audio --lib -- mixer::tests"
 )
 FAST_VOICE_REPRO = (
@@ -4790,7 +4793,14 @@ def build_eval_scorecard_v2(
             if g.status == "blocked":
                 resolved_blocked_reason = g.details.removeprefix("blocked: ").strip()
                 break
-    status = status_override or ("pass" if overall_ok else ("blocked" if blocked > 0 and failed == 0 else "fail"))
+    non_block_hard_failures = any(
+        isinstance(f, dict) and f.get("invariant") != "live_eval_blocked" for f in hard_failures
+    )
+    status = status_override or (
+        "pass"
+        if overall_ok
+        else ("blocked" if blocked > 0 and failed == 0 and not non_block_hard_failures else "fail")
+    )
     envelope: dict[str, Any] = {
         "schema_version": 2,
         "suite": "quack-eval",
@@ -6204,7 +6214,14 @@ def main() -> int:
         and not (skipped > 0 and effective_scope == "voice-live")
         and not (effective_scope == "voice-live" and nested_skipped > 0)
     )
-    overall_status = "pass" if ok_overall else ("blocked" if blocked > 0 and failed == 0 else "fail")
+    non_block_hard_failures = any(
+        isinstance(f, dict) and f.get("invariant") != "live_eval_blocked" for f in hard_failures
+    )
+    overall_status = (
+        "pass"
+        if ok_overall
+        else ("blocked" if blocked > 0 and failed == 0 and not non_block_hard_failures else "fail")
+    )
     scorecard = build_eval_scorecard_v2(
         gate_label=gate_label,
         scope_label=effective_scope,

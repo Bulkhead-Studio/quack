@@ -1654,6 +1654,14 @@ impl VoiceSession for ObservingLiveVoice {
         self.inner.absorbs_tool_call_subturn_complete()
     }
 
+    fn drops_aborted_output_internally(&self) -> bool {
+        self.inner.drops_aborted_output_internally()
+    }
+
+    fn post_eos_response_timeout(&self) -> std::time::Duration {
+        self.inner.post_eos_response_timeout()
+    }
+
     fn take_suppressed_meta_asr_output(&self) -> bool {
         self.inner.take_suppressed_meta_asr_output()
     }

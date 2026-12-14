@@ -202,7 +202,7 @@ fn sleep_timer_30s_fade_preempted_smoothly_in_10ms_without_click() {
     assert_eq!(hw_init.iter().filter(|&&s| s != 0).count(), 0);
     player.fade_out(id_a, Duration::from_secs(30));
 
-    // Advance 500 ms into the 30 s logarithmic fade.
+    // Advance 500 ms into the 30 s logarithmic fade and sample the pre-preemption tail level.
     for _ in 0..25 {
         let (hw, _) = player.render_frames_with_events(960, 2);
         assert_eq!(hw.iter().filter(|&&s| s != 0).count(), 0);
@@ -210,6 +210,16 @@ fn sleep_timer_30s_fade_preempted_smoothly_in_10ms_without_click() {
     assert!(
         player.is_active(id_a),
         "30 s sleep-timer fade should still be active at t=0.5 s"
+    );
+    let pre_tap = player.tap_samples(64);
+    let pre_last_abs = pre_tap
+        .last()
+        .copied()
+        .expect("silent tap must contain steady pre-preemption samples")
+        .abs();
+    assert!(
+        pre_last_abs > 1_000 && pre_last_abs < 15_500,
+        "at t=0.5 s into a 30 s -60 dB fade, sample amplitude should be decayed below full scale: {pre_last_abs}"
     );
 
     // Preempt with a new silent Media stream B -> id_a must finish fading from its current
@@ -227,6 +237,19 @@ fn sleep_timer_30s_fade_preempted_smoothly_in_10ms_without_click() {
     );
     assert!(!player.is_active(id_a));
     assert!(player.is_active(id_b));
+
+    let post_tap = player.tap_samples(960);
+    assert_eq!(post_tap.len(), 960);
+    let peak_post_abs = post_tap.iter().map(|s| s.abs()).max().unwrap_or(0);
+    assert!(
+        peak_post_abs <= pre_last_abs.saturating_add(16),
+        "preempting a 30 s fade must continue monotonically downward from {pre_last_abs}, not jump up to {peak_post_abs}"
+    );
+    let tail_peak_abs = post_tap[500..].iter().map(|s| s.abs()).max().unwrap_or(0);
+    assert_eq!(
+        tail_peak_abs, 0,
+        "10 ms (480 frame) preemption fade must reach exact silence by frame 500; tail_peak={tail_peak_abs}"
+    );
     stream_b.abort();
 }
 
@@ -477,6 +500,18 @@ fn lounge_set_volume_mute_and_zero_preserve_saved_boot_volume() {
     assert_eq!((vol, muted), (45, true));
     assert_eq!(settings.get().volume, 45);
 
+    // Volume Down or zero delta while ALREADY muted -> must remain muted (never unmute!) and
+    // preserve the saved 45% boot volume.
+    let (vol, muted, changed) = apply_lounge_volume_patch(&settings, None, Some(-5), None);
+    assert!(changed);
+    assert_eq!((vol, muted), (45, true));
+    assert_eq!(settings.get().volume, 45);
+    assert!(settings.get().muted);
+    let (vol, muted, changed) = apply_lounge_volume_patch(&settings, None, Some(0), None);
+    assert!(changed);
+    assert_eq!((vol, muted), (45, true));
+    assert!(settings.get().muted);
+
     // Negative delta clamping to 0 -> mutes while preserving 45!
     let (vol, muted, changed) = apply_lounge_volume_patch(&settings, None, Some(-80), None);
     assert!(changed);
@@ -563,9 +598,34 @@ async fn lounge_post_preserves_rid_ofs_on_http_500_and_reopens_sid_on_noop_rapid
             let attempts = Arc::clone(&attempts_srv);
             let seen = Arc::clone(&seen_srv);
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                while let Ok(n) = sock.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let content_len = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + 4 + content_len);
+                    }
+                    if expected_total.is_some_and(|need| raw.len() >= need) {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
                 seen.lock().unwrap().push(req);
                 let idx = attempts.fetch_add(1, Ordering::SeqCst);
                 let resp = if idx == 0 || idx == 2 {

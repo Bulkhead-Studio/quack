@@ -598,15 +598,20 @@ pub fn scrub_log_text(input: &str) -> String {
             continue;
         }
         if let Some((lhs, rhs)) = tok.split_once(':')
-            && !rhs.is_empty()
             && !tok.contains("://")
             && !tok.starts_with('{')
-            && (is_sensitive_field_key(lhs) || looks_like_secret_token(rhs))
         {
-            out.push_str(lhs);
-            out.push(':');
-            out.push_str(&redact_preserving_trailing_delims(rhs));
-            continue;
+            if rhs.is_empty() && is_sensitive_field_key(lhs) {
+                out.push_str(tok);
+                redact_next = true;
+                continue;
+            }
+            if !rhs.is_empty() && (is_sensitive_field_key(lhs) || looks_like_secret_token(rhs)) {
+                out.push_str(lhs);
+                out.push(':');
+                out.push_str(&redact_preserving_trailing_delims(rhs));
+                continue;
+            }
         }
         if looks_like_secret_token(tok) {
             out.push_str(&redact_preserving_trailing_delims(tok));
@@ -895,28 +900,50 @@ impl DeviceLogStore {
     }
 
     /// Streams the newest `limit` records from a single JSONL file (`limit == 0` reads all),
-    /// bounded to [`MAX_DAILY_LOG_BYTES`] per file via [`BufReader`].
+    /// seeking to the tail `MAX_DAILY_LOG_BYTES` window and decoding raw byte lines so a mid-UTF-8
+    /// cut never drops valid records.
     pub fn load_jsonl(path: &Path, limit: usize) -> Result<Vec<DeviceLogRecord>, String> {
+        use std::io::{Seek, SeekFrom};
+
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let file =
+        let mut file =
             std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let skip_first_partial = if file_len > MAX_DAILY_LOG_BYTES {
+            let offset = file_len - MAX_DAILY_LOG_BYTES;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("seek {}: {e}", path.display()))?;
+            true
+        } else {
+            false
+        };
         let mut reader = BufReader::new(file.take(MAX_DAILY_LOG_BYTES));
         let mut entries: VecDeque<DeviceLogRecord> = VecDeque::new();
-        let mut line = String::new();
+        let mut raw_line = Vec::new();
+        let mut first_line = true;
         loop {
-            line.clear();
+            raw_line.clear();
             let n = reader
-                .read_line(&mut line)
+                .read_until(b'\n', &mut raw_line)
                 .map_err(|e| format!("read {}: {e}", path.display()))?;
             if n == 0 {
                 break;
             }
-            if line.len() > MAX_JSONL_LINE_BYTES {
+            if first_line {
+                first_line = false;
+                if skip_first_partial {
+                    continue;
+                }
+            }
+            if raw_line.len() > MAX_JSONL_LINE_BYTES {
                 continue;
             }
-            let trimmed = line.trim();
+            let Ok(text) = std::str::from_utf8(&raw_line) else {
+                continue;
+            };
+            let trimmed = text.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -1928,5 +1955,62 @@ mod tests {
         );
         assert_eq!(week.total_matched, 4);
         assert_eq!(week.counts.by_severity.get("error"), Some(&1));
+    }
+
+    #[test]
+    fn scrub_redacts_space_separated_header_keys_and_load_jsonl_handles_oversized_utf8_tail() {
+        let token = ["opaque", "local", "header", "4299"].join("_");
+        let hdr_name = ["x", "api", "key"].join("-");
+        let scrubbed = scrub_log_text(&format!("upstream error header {hdr_name}: {token} failed"));
+        assert!(
+            !scrubbed.contains(&token),
+            "space-separated header token leaked: {scrubbed}"
+        );
+        assert!(scrubbed.contains("[REDACTED]"), "scrubbed={scrubbed}");
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("device-logs.jsonl");
+        let now = Utc::now();
+        // Write > MAX_DAILY_LOG_BYTES with multi-byte UTF-8 emojis so tail seek lands mid-line /
+        // mid-UTF-8 codepoint, followed by a clean final marker record.
+        let mut f = std::fs::File::create(&path).unwrap();
+        let filler_msg = "🦆".repeat(250); // 1000 bytes of 4-byte UTF-8 per record
+        let rec_filler = DeviceLogRecord {
+            recorded_at: now - Duration::minutes(10),
+            severity: LogSeverity::Info,
+            category: "system".into(),
+            target: "quack::test".into(),
+            event: Some("filler".into()),
+            message: filler_msg,
+            fields: BTreeMap::new(),
+            git_sha: None,
+        };
+        let line_bytes = format!("{}\n", serde_json::to_string(&rec_filler).unwrap());
+        let target_bytes = MAX_DAILY_LOG_BYTES as usize + 64 * 1024;
+        let mut written = 0usize;
+        while written < target_bytes {
+            std::io::Write::write_all(&mut f, line_bytes.as_bytes()).unwrap();
+            written += line_bytes.len();
+        }
+        let rec_tail = DeviceLogRecord {
+            recorded_at: now,
+            severity: LogSeverity::Warn,
+            category: "system".into(),
+            target: "quack::test".into(),
+            event: Some("tail_marker".into()),
+            message: "tail survives utf8 seek".into(),
+            fields: BTreeMap::new(),
+            git_sha: None,
+        };
+        writeln!(f, "{}", serde_json::to_string(&rec_tail).unwrap()).unwrap();
+        drop(f);
+
+        let loaded = DeviceLogStore::load_jsonl(&path, 5).expect("load_jsonl must survive UTF-8 cut");
+        assert!(
+            loaded
+                .iter()
+                .any(|r| r.event.as_deref() == Some("tail_marker")),
+            "newest tail record missing after oversized UTF-8 seek: {loaded:?}"
+        );
     }
 }

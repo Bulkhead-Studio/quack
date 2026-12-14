@@ -1603,12 +1603,12 @@ def check_ai_http_clients_no_redirect_and_ssrf(root: pathlib.Path) -> list[str]:
         ("crates/quack-agent/src/ai_config.rs", False),
         ("crates/quack-agent/src/voice_modular.rs", False),
     )
-    builder_pat = re.compile(r"\breqwest::Client::builder\s*\(\s*\)")
-    client_new_pat = re.compile(r"\breqwest::Client::new\s*\(\s*\)")
+    builder_pat = re.compile(r"\breqwest::(?:Client::builder|ClientBuilder::new)\s*\(\s*\)")
+    client_new_pat = re.compile(r"\breqwest::Client::(?:new|default)\s*\(\s*\)")
     redirect_none_pat = re.compile(
         r"\.redirect\s*\(\s*(?:reqwest::redirect::)?Policy::none\s*\(\s*\)\s*\)"
     )
-    direct_ssrf_pat = re.compile(r"\bsecurity::validate_[a-z0-9_]*ssrf_url\s*\(")
+    direct_ssrf_pat = re.compile(r"\bsecurity::(?:resolve_and_)?validate_[a-z0-9_]*ssrf_url\s*\(")
     delegated_ssrf_pat = re.compile(r"\bvalidate_provider_url(?:_with_policy)?\s*\(")
 
     for rel, require_direct_ssrf in targets:
@@ -1618,7 +1618,7 @@ def check_ai_http_clients_no_redirect_and_ssrf(root: pathlib.Path) -> list[str]:
         src = _read_rust_prod_code(path)
         for m in client_new_pat.finditer(src):
             errs.append(
-                f"{rel}:{_line_of(src, m.start())}: outbound AI HTTP client must not use `reqwest::Client::new()` "
+                f"{rel}:{_line_of(src, m.start())}: outbound AI HTTP client must not use `{m.group(0)}` "
                 "(use `reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())`)"
             )
         builders = list(builder_pat.finditer(src))
@@ -2457,6 +2457,30 @@ def run_self_test() -> int:
                 '}\n',
             ),
             "missing outbound SSRF URL validation",
+        ),
+        (
+            "ai_http_client_default_banned",
+            check_ai_http_clients_no_redirect_and_ssrf,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/system2.rs",
+                'fn build_http_client() {\n'
+                '    let _ = crate::security::resolve_and_validate_ssrf_url("https://api.example", policy);\n'
+                '    let _c = reqwest::Client::default();\n'
+                '}\n',
+            ),
+            "reqwest::Client::default()",
+        ),
+        (
+            "ai_http_clientbuilder_new_missing_redirect_none",
+            check_ai_http_clients_no_redirect_and_ssrf,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/system2.rs",
+                'fn build_http_client() {\n'
+                '    let _ = crate::security::resolve_and_validate_ssrf_url("https://api.example", policy);\n'
+                '    let _c = reqwest::ClientBuilder::new().build();\n'
+                '}\n',
+            ),
+            "Policy::none",
         ),
         (
             "airplay_hls_rank_missing_v4l2h264dec_none",

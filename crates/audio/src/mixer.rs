@@ -848,7 +848,7 @@ impl MixBus {
                     *s *= g;
                     fade.left = fade.left.saturating_sub(1);
                 }
-                if fade.left == 0 || ended {
+                if fade.left == 0 || ended || (n == 0 && !fade.log) {
                     stopped = true;
                 }
             }
@@ -1065,8 +1065,12 @@ fn fill(
                 *needs_fade_in = true;
                 *last_sample = 0.0;
             }
+            let is_done = b.finished || b.closed || b.preempted;
             if !*started {
-                if b.finished || b.data.len() >= min_start {
+                if is_done && b.data.is_empty() {
+                    return (0, true, false);
+                }
+                if is_done || b.data.len() >= min_start {
                     *started = true;
                 } else {
                     return (0, false, false);
@@ -1079,7 +1083,7 @@ fn fill(
             if k > 0 && shared.max_frames.is_some() {
                 shared.space_cond.notify_all();
             }
-            let is_starving = k < want && !b.finished;
+            let is_starving = k < want && !is_done;
             if *needs_fade_in && k > 0 {
                 // Linear 5 ms (240 frames @ 48 kHz) de-click fade-in using `(i + 1) / ramp_len`
                 // so frame 0 remains strictly non-zero for non-zero inputs.
@@ -1112,12 +1116,12 @@ fn fill(
                 *last_sample = 0.0;
                 (k, true, true)
             } else {
-                *last_sample = if b.finished && b.data.is_empty() {
+                *last_sample = if is_done && b.data.is_empty() {
                     0.0
                 } else {
                     out[k - 1]
                 };
-                (k, b.finished && b.data.is_empty(), true)
+                (k, is_done && b.data.is_empty(), true)
             }
         }
         Kind::Ambient(synth) => {
@@ -2031,5 +2035,62 @@ mod tests {
         assert!(!m.is_active(s2.id()));
         assert!(m.is_active(amb_id));
         assert!(m.is_active(voice_id));
+    }
+
+    #[test]
+    fn flushed_stream_preempted_or_stopped_retires_without_wedging() {
+        let m = Arc::new(MixBus::new(48_000, 1.0));
+        let player = crate::player::Player::new(Arc::clone(&m));
+        let s1 = player.open_stream(crate::player::StreamFormat {
+            rate: 48_000,
+            width: 2,
+            channels: 1,
+        });
+        let pcm: Vec<u8> = vec![4_000i16; 9_600]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        s1.push(&pcm).unwrap();
+
+        let mut buf = vec![0i16; 960];
+        let _ = m.render(&mut buf, 1);
+        assert!(m.is_active(s1.id()));
+
+        // Flush empties the queue and resets `*started = false` while `v.first` is already `Some`.
+        s1.flush();
+
+        // Preempting `s1` with a second Media stream must retire `s1` immediately rather than
+        // wedging forever with `has_work() == true`.
+        let s2 = player.open_stream(crate::player::StreamFormat {
+            rate: 48_000,
+            width: 2,
+            channels: 1,
+        });
+        let r = m.render(&mut buf, 1);
+        assert!(
+            r.stopped.contains(&s1.id()),
+            "flushed + preempted Media stream must stop cleanly: {r:?}"
+        );
+        assert!(!m.is_active(s1.id()));
+
+        // Also prove flush + explicit bus.stop() on a Voice stream retires cleanly with has_work()==false.
+        s2.abort();
+        let _ = m.render(&mut buf, 1);
+        let voice = player.open_voice_stream(crate::player::StreamFormat {
+            rate: 48_000,
+            width: 2,
+            channels: 1,
+        });
+        voice.push(&pcm).unwrap();
+        let _ = m.render(&mut buf, 1);
+        voice.flush();
+        m.stop(voice.id());
+        let r_voice = m.render(&mut buf, 1);
+        assert!(
+            r_voice.stopped.contains(&voice.id()),
+            "flushed + stopped Voice stream must stop cleanly: {r_voice:?}"
+        );
+        assert!(!m.is_active(voice.id()));
+        assert!(!m.has_work());
     }
 }

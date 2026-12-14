@@ -363,11 +363,16 @@ struct FlockHomeView: View {
                 return aiIssues.contains(where: { $0.audit.hasDrift }) ? "Out of Sync" : "Needs Setup"
             }
             let routing = VoiceRoutingOption.parse(state.settings.settings.voiceProvider)
-            let hasLocal = !(state.aiConfig?.localServer.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            if hasLocal && (routing == .localRealtime || routing == .localModular) {
+            let hasLocalRt = state.aiConfig?.hasLocalRealtime ?? false
+            let hasLocalMod = state.aiConfig?.hasLocalModular ?? false
+            let localReady = hasLocalRt || hasLocalMod
+            if (routing == .localRealtime && hasLocalRt)
+                || (routing == .localModular && hasLocalMod)
+                || (routing == .auto && localReady)
+            {
                 return "Local"
             }
-            if state.auth.providers.contains(where: \.configured) {
+            if state.isVoiceRoutingReady(routing) {
                 return routing.shortLabel
             }
             return "Set Up"

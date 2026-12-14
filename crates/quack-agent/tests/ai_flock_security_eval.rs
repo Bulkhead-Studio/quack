@@ -444,7 +444,7 @@ async fn room_override_voice_provider_explicit_and_settings_patch_sync() {
         &dir.path().join("state"),
         Some(&rt.ctx.family_link.unit_id()),
         |cfg| {
-            cfg.local_server.base_url = "http://192.0.2.50:8080".into();
+            cfg.local_server.base_url = "https://orin.example:8080".into();
             cfg.local_realtime.enabled = true;
             Ok(())
         },
@@ -1196,6 +1196,119 @@ async fn local_openai_system2_is_billed_at_zero_dollars_while_cloud_openai_is_bi
         0,
     ));
     assert!(cloud_cost > 0.0, "cloud openai must have positive cost");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn system2_preset_switch_preserves_hf_slash_model_for_local_server_and_clears_for_cloud() {
+    let dir = tempdir().unwrap();
+    let (_rt, handle) = spawn_unit(dir.path(), "Office", "office", None).await;
+    let client = reqwest::Client::new();
+    let owner = pair_device(&handle, &client, "Owner iPhone").await;
+    let base = format!("http://{}", handle.local_addr());
+
+    // Configure local server + OpenAI key so both presets pass validation.
+    let (mock_addr, _auths, srv) = spawn_header_capturing_mock(json!({
+        "object": "list",
+        "data": [{ "id": "Qwen/Qwen2.5-14B-Instruct", "meta": { "role": "chat" } }]
+    }))
+    .await;
+    assert_eq!(
+        client
+            .post(format!("{base}/api/ai/local-server"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "base_url": format!("http://{mock_addr}"),
+                "allow_loopback": true,
+                "allow_lan_http": true,
+                "allow_tailscale": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let openai_key = ["sk", "proj", "preset", "test", "999"].join("-");
+    assert_eq!(
+        client
+            .post(format!("{base}/api/auth/provider"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "provider": "openai",
+                "api_key": openai_key
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 1. Set preset=local_server with HuggingFace org/model ID -> MUST be preserved!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/ai/system2"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "preset": "local_server",
+                "model": "Qwen/Qwen2.5-14B-Instruct"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let st_local: Value = client
+        .get(format!("{base}/api/state"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        st_local["ai_config"]["system2"]["model"].as_str(),
+        Some("Qwen/Qwen2.5-14B-Instruct"),
+        "HuggingFace org/model must be preserved on local_server preset"
+    );
+
+    // 2. Switch preset to cloud `openai` (even if client re-sends stale slash model) -> MUST clear!
+    assert_eq!(
+        client
+            .post(format!("{base}/api/ai/system2"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "preset": "openai",
+                "model": "Qwen/Qwen2.5-14B-Instruct"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let st_cloud: Value = client
+        .get(format!("{base}/api/state"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        st_cloud["ai_config"]["system2"]["model"].as_str(),
+        Some(""),
+        "switching to cloud openai preset must clear incompatible HuggingFace/OpenRouter slash model"
+    );
 
     srv.abort();
 }

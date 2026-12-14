@@ -460,12 +460,20 @@ async fn resolve_pinned_client(
     timeout_secs: u64,
     provider_id: &str,
 ) -> Result<reqwest::Client, System2Error> {
-    let (parsed, addrs) = crate::security::resolve_and_validate_ssrf_url(url, policy)
-        .await
-        .map_err(|err| match err {
-            crate::security::SsrfError::InvalidUrl(msg) => System2Error::InvalidConfig(msg),
-            crate::security::SsrfError::Blocked(msg) => System2Error::SsrfBlocked(msg),
-        })?;
+    let clamped_secs = timeout_secs.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS);
+    let (parsed, addrs) = tokio::time::timeout(
+        Duration::from_secs(clamped_secs),
+        crate::security::resolve_and_validate_ssrf_url(url, policy),
+    )
+    .await
+    .map_err(|_| System2Error::ProviderFailed {
+        provider_id: provider_id.to_string(),
+        message: format!("DNS resolution timed out after {clamped_secs}s"),
+    })?
+    .map_err(|err| match err {
+        crate::security::SsrfError::InvalidUrl(msg) => System2Error::InvalidConfig(msg),
+        crate::security::SsrfError::Blocked(msg) => System2Error::SsrfBlocked(msg),
+    })?;
     let host = parsed.host_str().unwrap_or_default();
     if crate::security::parse_url_host_ip(host).is_some() {
         return Ok(fallback_client.clone());
@@ -473,7 +481,7 @@ async fn resolve_pinned_client(
     ensure_rustls_crypto_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(timeout_secs.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS)))
+        .timeout(Duration::from_secs(clamped_secs))
         .resolve_to_addrs(host, &addrs)
         .build()
         .map_err(|e| System2Error::ProviderFailed {
