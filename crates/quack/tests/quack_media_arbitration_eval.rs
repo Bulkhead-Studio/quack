@@ -511,6 +511,13 @@ fn lounge_set_volume_mute_and_zero_preserve_saved_boot_volume() {
     assert!(changed);
     assert_eq!((vol, muted), (45, true));
     assert!(settings.get().muted);
+    // Even if a Lounge client attaches a non-zero volume alongside a negative delta while muted,
+    // Volume Down must keep the speaker muted and preserve the saved 45% boot volume.
+    let (vol, muted, changed) = apply_lounge_volume_patch(&settings, Some(40), Some(-5), None);
+    assert!(changed);
+    assert_eq!((vol, muted), (45, true));
+    assert_eq!(settings.get().volume, 45);
+    assert!(settings.get().muted);
 
     // Negative delta clamping to 0 -> mutes while preserving 45!
     let (vol, muted, changed) = apply_lounge_volume_patch(&settings, None, Some(-80), None);

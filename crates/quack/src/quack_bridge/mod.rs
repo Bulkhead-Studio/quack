@@ -2319,9 +2319,8 @@ pub fn apply_lounge_volume_patch(
 ) -> (u8, bool, bool) {
     let cur = settings.get();
     let keep_muted_on_nonpositive_delta = cur.muted
-        && volume.is_none()
         && muted != Some(false)
-        && delta.is_some_and(|d| d <= 0);
+        && delta.is_some_and(|d| d < 0 || (d == 0 && volume.is_none()));
     let next_vol = if let Some(v) = volume {
         Some(v.min(100))
     } else {

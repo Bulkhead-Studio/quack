@@ -3906,21 +3906,13 @@ mod tests {
                 .collect()
         };
 
-        // 1. Establish sustained low-level media bleed (`media_voiced_ms >= 600 ms`).
+        // 1. Establish sustained low-level media bleed (`media_voiced_ms >= 600 ms`,
+        //    `media_bleed_floor_dbfs` near -45 dBFS).
         let quiet_bleed = scale_to_dbfs(&active_samples, -45.0);
-        // 2. Feed loud broadband ambient/music noise (~-34 dBFS) to raise `vad.noise_floor_dbfs()`
-        //    above `media_bleed_floor_dbfs`, then speak at -29 dBFS (~+5 dB over VAD floor,
-        //    above `media_bleed_floor_dbfs + 6 dB`, but below `vad_floor + 6 dB`).
-        let mut loud_noise = vec![0i16; audio::FRAME_SAMPLES];
-        let mut lfsr: u32 = 0x1357_9bdf;
-        for s in &mut loud_noise {
-            lfsr ^= lfsr << 13;
-            lfsr ^= lfsr >> 17;
-            lfsr ^= lfsr << 5;
-            let unit = ((lfsr >> 16) as i16) as f32 / 32768.0;
-            *s = (unit * 10.0f32.powf(-33.5 / 20.0) * 32768.0 * 1.732) as i16;
-        }
-        let moderate_wake = scale_to_dbfs(&active_samples, -28.5);
+        // 2. Seed an elevated -32.0 dBFS media VAD floor while sustained bleed is active, then
+        //    feed -29.8 dBFS wake speech (+2.2 dB above VAD floor; BEFORE the fix, stacking +6 dB
+        //    onto `vad.noise_floor_dbfs()` demanded -26.0 dBFS and falsely rejected -29.8 dBFS!).
+        let moderate_wake = scale_to_dbfs(&active_samples, -29.8);
 
         let mut gate = WakeVadGate::new();
         let mut offset = 0usize;
@@ -3936,19 +3928,11 @@ mod tests {
             "expected sustained media bleed before noise step, got {} ms",
             gate.media_voiced_ms
         );
-        // Raise VAD noise floor with brief non-speech broadband noise while media_voiced_ms stays >= 600 ms.
-        for _ in 0..45 {
-            let _ = gate.feed_with_media(&loud_noise, true);
-        }
-        assert!(
-            gate.media_voiced_ms >= WAKE_MEDIA_SUSTAINED_BLEED_MS,
-            "expected sustained media bleed to remain active, got {} ms",
-            gate.media_voiced_ms
-        );
+        gate.seed_noise_floor_dbfs(-32.0);
         let vad_floor = gate.vad.noise_floor_dbfs();
         assert!(
-            vad_floor > -38.0,
-            "expected broadband noise to elevate vad.noise_floor_dbfs() above -38 dBFS, got {vad_floor:.2}"
+            vad_floor >= -32.5,
+            "expected seeded vad.noise_floor_dbfs() near -32 dBFS, got {vad_floor:.2}"
         );
         let mut opened = false;
         for chunk in moderate_wake.chunks_exact(audio::FRAME_SAMPLES).take(40) {

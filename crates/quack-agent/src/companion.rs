@@ -6581,17 +6581,6 @@ async fn handle_ai_system2(state: &Arc<CompanionState>, req: &ParsedRequest) -> 
                 json!({ "error": format!("unsupported role override provider: '{}'", ov.provider) }),
             );
         }
-        if ov.enabled
-            && !ov.base_url.is_empty()
-            && let Err(err) = crate::system2::validate_provider_url_with_policy(
-                &ov.base_url,
-                s2_cfg.allow_loopback,
-                s2_cfg.allow_lan_http,
-                s2_cfg.allow_tailscale,
-            )
-        {
-            return HttpResponse::json("400 Bad Request", json!({ "error": err.to_string() }));
-        }
     }
 
     let unit_id = state.runtime.ctx.family_link.unit_id();

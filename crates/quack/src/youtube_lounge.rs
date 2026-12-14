@@ -921,7 +921,8 @@ async fn run_lounge_loop(
                 Ok(LoungeStreamOpen::SessionExpired(status)) => {
                     log::info!(
                         event = "yt_lounge_session_expired",
-                        status = status;
+                        status = status,
+                        streak = post_expired_streak.saturating_add(1);
                         "YouTube Lounge session expired; re-opening BrowserChannel"
                     );
                     if matches!(status, 401 | 403) {
@@ -933,6 +934,15 @@ async fn run_lounge_loop(
                         st.public_status()
                     };
                     youtube.set_lounge_public_status(pub_status);
+                    post_expired_streak = post_expired_streak.saturating_add(1);
+                    if post_expired_streak > 1 {
+                        let delay = Duration::from_secs(1u64 << (post_expired_streak - 2).min(5))
+                            .min(Duration::from_secs(30));
+                        tokio::select! {
+                            _ = stop.notified() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
                     break 'session_loop;
                 }
                 Err(err) => {
@@ -2581,8 +2591,9 @@ mod tests {
             None,
             Some(Arc::new(move |vol, delta, muted| {
                 let mut cur = vol_state_cb.lock().unwrap();
-                let keep_muted_on_nonpositive_delta =
-                    cur.1 && vol.is_none() && muted != Some(false) && delta.is_some_and(|d| d <= 0);
+                let keep_muted_on_nonpositive_delta = cur.1
+                    && muted != Some(false)
+                    && delta.is_some_and(|d| d < 0 || (d == 0 && vol.is_none()));
                 let next_vol = if let Some(v) = vol {
                     Some(v.min(100))
                 } else {

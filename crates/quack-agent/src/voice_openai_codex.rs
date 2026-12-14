@@ -2549,6 +2549,9 @@ async fn run_webrtc_pump(
         if let Some((_, _, due)) = pending_speak_after_muted_turn {
             wake_at = wake_at.min(due);
         }
+        let wake_fut = wake_notify.notified();
+        tokio::pin!(wake_fut);
+        wake_fut.as_mut().enable();
         if closed.load(Ordering::Acquire) {
             send_dc_json(&mut rtc, events_channel_id, json!({ "type": "session.close" }));
             for _ in 0..8 {
@@ -2573,17 +2576,9 @@ async fn run_webrtc_pump(
 
         tokio::select! {
             biased;
-            _ = wake_notify.notified(), if closed.load(Ordering::Acquire) => {
-                send_dc_json(&mut rtc, events_channel_id, json!({ "type": "session.close" }));
-                for _ in 0..8 {
-                    match rtc.poll_output() {
-                        Ok(Output::Transmit(tx)) => {
-                            let _ = udp.send_to(&tx.contents, tx.destination).await;
-                        }
-                        _ => break,
-                    }
-                }
-                break 'pump;
+            _ = &mut wake_fut => {
+                // Re-check `closed` at top of `'pump` loop without missing notifications.
+                continue;
             }
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else {

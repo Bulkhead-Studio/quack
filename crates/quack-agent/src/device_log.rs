@@ -569,6 +569,19 @@ pub fn scrub_log_text(input: &str) -> String {
         if !out.is_empty() {
             out.push(' ');
         }
+        let bare_auth = tok
+            .trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
+            })
+            .to_ascii_lowercase();
+        if bare_auth == "bearer"
+            || bare_auth == "basic"
+            || (redact_next && matches!(bare_auth.as_str(), "token" | "digest"))
+        {
+            out.push_str(tok);
+            redact_next = true;
+            continue;
+        }
         if redact_next {
             out.push_str(&redact_preserving_trailing_delims(tok));
             redact_next = false;
@@ -576,16 +589,6 @@ pub fn scrub_log_text(input: &str) -> String {
         }
         if let Some(url_clean) = scrub_url_token(tok) {
             out.push_str(&url_clean);
-            continue;
-        }
-        let bare_auth = tok
-            .trim_matches(|c: char| {
-                matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
-            })
-            .to_ascii_lowercase();
-        if bare_auth == "bearer" || bare_auth == "basic" {
-            out.push_str(tok);
-            redact_next = true;
             continue;
         }
         if let Some((lhs, rhs)) = tok.split_once('=')
@@ -1967,6 +1970,24 @@ mod tests {
             "space-separated header token leaked: {scrubbed}"
         );
         assert!(scrubbed.contains("[REDACTED]"), "scrubbed={scrubbed}");
+
+        let auth_hdr = "Authorization";
+        let bearer_scrubbed = scrub_log_text(&format!("upstream {auth_hdr}: Bearer {token} failed"));
+        assert_eq!(
+            bearer_scrubbed, "upstream Authorization: Bearer [REDACTED] failed",
+            "Authorization: Bearer <opaque> must preserve scheme and redact credential"
+        );
+        let basic_val = ["dXNlcj", "pwYXNz"].join("");
+        let basic_scrubbed = scrub_log_text(&format!("proxy {auth_hdr}: Basic {basic_val} denied"));
+        assert_eq!(
+            basic_scrubbed, "proxy Authorization: Basic [REDACTED] denied",
+            "Authorization: Basic <base64> must preserve scheme and redact credential"
+        );
+        let token_scheme = scrub_log_text(&format!("upstream {auth_hdr}: Token {token} denied"));
+        assert_eq!(
+            token_scheme, "upstream Authorization: Token [REDACTED] denied",
+            "Authorization: Token <opaque> must preserve scheme and redact credential"
+        );
 
         let dir = tempdir().unwrap();
         let path = dir.path().join("device-logs.jsonl");

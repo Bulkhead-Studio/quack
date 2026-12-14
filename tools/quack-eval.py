@@ -4794,7 +4794,7 @@ def build_eval_scorecard_v2(
                 resolved_blocked_reason = g.details.removeprefix("blocked: ").strip()
                 break
     non_block_hard_failures = any(
-        isinstance(f, dict) and f.get("invariant") != "live_eval_blocked" for f in hard_failures
+        not (isinstance(f, dict) and f.get("invariant") == "live_eval_blocked") for f in hard_failures
     )
     status = status_override or (
         "pass"
@@ -6215,7 +6215,7 @@ def main() -> int:
         and not (effective_scope == "voice-live" and nested_skipped > 0)
     )
     non_block_hard_failures = any(
-        isinstance(f, dict) and f.get("invariant") != "live_eval_blocked" for f in hard_failures
+        not (isinstance(f, dict) and f.get("invariant") == "live_eval_blocked") for f in hard_failures
     )
     overall_status = (
         "pass"

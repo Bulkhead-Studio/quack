@@ -3479,7 +3479,6 @@ impl QuackApplianceController {
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
             let mut post_eos_response_deadline: Option<tokio::time::Instant> = None;
-            const POST_EOS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
             let finish_dialogue = |heard: String,
                                    answer: String,
                                    playback_pending,
@@ -4783,7 +4782,8 @@ impl QuackApplianceController {
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
                             if post_eos_response_deadline.is_some() {
                                 post_eos_response_deadline = Some(
-                                    tokio::time::Instant::now() + POST_EOS_RESPONSE_TIMEOUT,
+                                    tokio::time::Instant::now()
+                                        + session.post_eos_response_timeout(),
                                 );
                             }
                             let spoken_langs = runtime.ctx.locale().spoken_languages;
