@@ -10071,6 +10071,7 @@ impl Tool for AgentTurnTool {
         let turn_id = rt.ctx.sessions.begin_turn();
         let pres_id = rt.ctx.sessions.current_presentation_id();
         let mut timer = ActiveTurnTimer::start(turn_id, pres_id);
+        timer.trace.trigger = Some("agent_turn".to_string());
         timer.trace.language_hint = Some(detect_language(&text));
         timer.mark_ws_ready();
         timer.mark_end_of_speech();

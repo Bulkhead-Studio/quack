@@ -154,11 +154,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EndpointIo<S> {
             WriteState::Writing => Pin::new(&mut this.stream).poll_write(cx, prefix),
             WriteState::Discarding => Poll::Ready(Ok(prefix.len())),
         };
-        if let Poll::Ready(Ok(handled)) = &outcome {
-            guarded.remaining -= handled;
-            if guarded.remaining == 0 {
+        match &outcome {
+            Poll::Ready(Ok(handled)) => {
+                guarded.remaining -= handled;
+                if guarded.remaining == 0 {
+                    this.guarded = None;
+                }
+            }
+            Poll::Ready(Err(_)) => {
                 this.guarded = None;
             }
+            Poll::Pending => {}
         }
         outcome
     }
@@ -231,5 +237,31 @@ mod tests {
         write.unwrap();
         read.unwrap();
         assert_eq!(&received, b"1234567");
+    }
+
+    #[tokio::test]
+    async fn write_error_clears_guarded_state_and_restores_pending_audio() {
+        let (stream, peer) = duplex(1);
+        drop(peer);
+        let mut stream = EndpointIo::new(stream);
+        let uplink = Arc::new(Mutex::new(PcmUplinkBatcher::new(20)));
+        let audio = PendingAudio::new(vec![1u8, 2, 3, 4], Arc::clone(&uplink));
+        let (sent, _result) = oneshot::channel();
+        let allowed = Arc::new(AtomicBool::new(true));
+        stream.guard_text_frame(1, permit(allowed.clone()), sent, Some(audio));
+
+        let err = stream.write_all(b"1234567").await;
+        assert!(err.is_err(), "closed peer must return write error");
+        assert!(
+            stream.guarded.is_none(),
+            "write error must clear guarded state so subsequent guard_text_frame never panics"
+        );
+        assert_eq!(
+            uplink.lock().unwrap().flush(),
+            Some(vec![1u8, 2, 3, 4]),
+            "dropped PendingAudio must restore unsent PCM into uplink batcher"
+        );
+        let (sent2, _result2) = oneshot::channel();
+        stream.guard_text_frame(1, permit(allowed), sent2, None);
     }
 }

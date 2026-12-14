@@ -82,6 +82,7 @@ impl XaiLiveError {
             Self::QuotaExhausted { .. }
                 | Self::AuthRefused { .. }
                 | Self::MissingCredentials(_)
+                | Self::Transport(_)
         )
     }
 
@@ -385,10 +386,17 @@ impl GrokToolBatchState {
     /// response; while `response_in_progress` is true, buffers the event until `response.done` so
     /// parallel batches are delivered with complete sibling sets.
     fn record_or_buffer_tool_call(&mut self, ev: VoiceEvent) -> Option<VoiceEvent> {
+        if self.response_aborted
+            && matches!(
+                ev,
+                VoiceEvent::AudioPcm24k(_)
+                    | VoiceEvent::OutputTranscript(_)
+                    | VoiceEvent::ToolCall { .. }
+            )
+        {
+            return None;
+        }
         if let VoiceEvent::ToolCall { ref call_id, .. } = ev {
-            if self.response_aborted {
-                return None;
-            }
             if !self.unanswered_call_ids.iter().any(|id| id == call_id) {
                 self.unanswered_call_ids.push(call_id.clone());
             }
@@ -547,9 +555,18 @@ impl GrokRealtimeVoiceSession {
             })?;
         req.headers_mut().insert("sec-websocket-protocol", proto);
 
-        let (ws_stream, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| XaiLiveError::Transport(format!("Grok WebSocket connect failed: {e}")))?;
+        let (ws_stream, _) =
+            tokio::time::timeout(opts.setup_timeout, tokio_tungstenite::connect_async(req))
+                .await
+                .map_err(|_| {
+                    XaiLiveError::Transport(format!(
+                        "timed out after {}s connecting to Grok Voice WS",
+                        opts.setup_timeout.as_secs()
+                    ))
+                })?
+                .map_err(|e| {
+                    XaiLiveError::Transport(format!("Grok WebSocket connect failed: {e}"))
+                })?;
 
         let (mut sink, mut source) = ws_stream.split();
         let update_frame = build_grok_session_update(&cfg, opts.silence_duration_ms);
@@ -659,10 +676,14 @@ fn is_benign_grok_race_error(code: &str, message: &str) -> bool {
     let m = message.trim().to_ascii_lowercase();
     matches!(
         c.as_str(),
-        "input_audio_buffer_commit_empty" | "response_cancel_not_active"
+        "input_audio_buffer_commit_empty"
+            | "response_cancel_not_active"
+            | "conversation_already_has_active_response"
     ) || m.contains("buffer too small")
         || m.contains("input_audio_buffer_commit_empty")
         || m.contains("no active response")
+        || m.contains("conversation_already_has_active_response")
+        || m.contains("already has an active response")
 }
 
 /// Returns true when a Grok `response.done` payload emitted any function call, meaning it is an
@@ -678,18 +699,6 @@ fn response_done_has_function_call(parsed: &Value) -> bool {
                 .iter()
                 .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
         })
-}
-
-fn is_silent_tool_output(val: &Value) -> bool {
-    if val.get("deduplicated").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    if val.get("status").and_then(Value::as_str) == Some("already_applied") {
-        return true;
-    }
-    val.get("instruction")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.to_ascii_lowercase().contains("stay silent"))
 }
 
 /// Parse one Grok Voice Realtime JSON frame into ordered Quack [`VoiceEvent`]s.
@@ -757,6 +766,23 @@ fn parse_grok_frame_with_state(
                     transcript.to_string(),
                 )));
             }
+        }
+        "conversation.item.input_audio_transcription.failed" => {
+            let detail = parsed
+                .get("error")
+                .and_then(|e| e.get("message").or_else(|| e.get("code")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("input audio transcription failed");
+            log::warn!(
+                event = "xai_grok_input_transcription_failed",
+                detail = detail;
+                "Grok Voice input audio transcription failed"
+            );
+            out.push(VoiceEvent::Error(format!(
+                "input audio transcription failed: {detail}"
+            )));
         }
         "input_audio_buffer.speech_started" => {
             if let Some(flag) = assistant_speaking
@@ -848,22 +874,49 @@ fn parse_grok_frame_with_state(
                 .get("response")
                 .and_then(|r| r.get("status"))
                 .and_then(Value::as_str);
-            if status == Some("failed") {
-                if let Some(err_msg) = parsed
-                    .get("response")
-                    .and_then(|r| r.get("status_details"))
-                    .and_then(|sd| sd.get("error"))
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
+            match status {
+                Some("failed") => {
+                    let err_msg = parsed
+                        .get("response")
+                        .and_then(|r| r.get("status_details"))
+                        .and_then(|sd| sd.get("error"))
+                        .and_then(|e| e.get("message").or_else(|| e.get("code")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("realtime response failed");
                     out.push(VoiceEvent::Error(err_msg.to_string()));
                 }
-            } else if !matches!(status, Some("cancelled" | "incomplete")) {
-                let is_tool_subturn = response_done_has_function_call(&parsed)
-                    || (had_tool_call && !spoke_after_tool);
-                if !is_tool_subturn {
+                Some("incomplete") => {
+                    let has_output = spoke_after_tool
+                        || parsed
+                            .get("response")
+                            .and_then(|r| r.get("output"))
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| !arr.is_empty());
+                    if has_output {
+                        out.push(VoiceEvent::TurnComplete);
+                    } else {
+                        let reason = parsed
+                            .get("response")
+                            .and_then(|r| r.get("status_details"))
+                            .and_then(|sd| sd.get("reason"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("realtime response incomplete with no output");
+                        out.push(VoiceEvent::Error(reason.to_string()));
+                    }
+                }
+                Some("cancelled") => {
                     out.push(VoiceEvent::TurnComplete);
+                }
+                _ => {
+                    let is_tool_subturn = response_done_has_function_call(&parsed)
+                        || (had_tool_call && !spoke_after_tool);
+                    if !is_tool_subturn {
+                        out.push(VoiceEvent::TurnComplete);
+                    }
                 }
             }
         }
@@ -931,7 +984,70 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             return Ok(());
         }
         self.send_json(&json!({ "type": "input_audio_buffer.commit" }))
+            .await?;
+        if !self.tool_batch.lock().unwrap().response_in_progress {
+            self.send_json(&json!({ "type": "response.create" }))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn commit_audio_guarded(
+        &self,
+        authorize_and_enqueue: Arc<crate::voice::VoiceFrameAuthorizer<'static>>,
+    ) -> Result<bool, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("Grok Voice session is closed".into());
+        }
+        let mut sink = self.sink.lock().await;
+        let mut batcher = self.batcher.lock().await;
+        let already_sent = self.audio_bytes_since_commit.load(Ordering::Acquire);
+        let total_buffered = already_sent.saturating_add(batcher.buffered_len());
+        if total_buffered < MIN_COMMIT_PCM16_BYTES {
+            return Ok(false);
+        }
+        let mut allowed = false;
+        let ok = {
+            let mut enqueue = || {
+                allowed = true;
+                Ok(())
+            };
+            authorize_and_enqueue(&mut enqueue)?
+        };
+        if !ok || !allowed {
+            return Ok(false);
+        }
+        let flushed = batcher.flush();
+        drop(batcher);
+        if let Some(chunk) = flushed {
+            let b64 = BASE64_STANDARD.encode(&chunk);
+            sink.send(Message::Text(
+                json!({
+                    "type": "input_audio_buffer.append",
+                    "audio": b64,
+                })
+                .to_string()
+                .into(),
+            ))
             .await
+            .map_err(|e| format!("Grok WebSocket send error: {e}"))?;
+        }
+        self.audio_bytes_since_commit.store(0, Ordering::Release);
+        sink.send(Message::Text(
+            json!({ "type": "input_audio_buffer.commit" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .map_err(|e| format!("Grok WebSocket commit error: {e}"))?;
+        if !self.tool_batch.lock().unwrap().response_in_progress {
+            sink.send(Message::Text(
+                json!({ "type": "response.create" }).to_string().into(),
+            ))
+            .await
+            .map_err(|e| format!("Grok WebSocket response.create error: {e}"))?;
+        }
+        Ok(true)
     }
 
     async fn send_text(&self, text: &str) -> Result<(), String> {
@@ -982,7 +1098,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         }
         let mut recorded = Vec::with_capacity(responses.len());
         for (call_id, name, resp_val) in responses {
-            let silent = is_silent_tool_output(&resp_val)
+            let silent = crate::voice::is_silent_tool_response_payload(&resp_val)
                 || crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
                     &name, &resp_val,
                 );
@@ -1046,6 +1162,10 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         true
     }
 
+    fn drops_aborted_output_internally(&self) -> bool {
+        true
+    }
+
     async fn interrupt(&self) -> Result<(), String> {
         self.assistant_speaking.store(false, Ordering::Release);
         self.tool_call_in_response.store(false, Ordering::Release);
@@ -1099,9 +1219,13 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                     ) {
                         self.audio_bytes_since_commit.store(0, Ordering::Release);
                     }
+                    let mut barge_in_from_thinking_or_tool = false;
                     if parsed_ev_type == Some("input_audio_buffer.speech_started") {
                         self.tool_call_in_response.store(false, Ordering::Release);
-                        self.tool_batch.lock().unwrap().on_barge_in();
+                        let mut batch = self.tool_batch.lock().unwrap();
+                        barge_in_from_thinking_or_tool =
+                            batch.response_in_progress || !batch.unanswered_call_ids.is_empty();
+                        batch.on_barge_in();
                     }
                     if parsed_ev_type == Some("response.created") {
                         self.tool_batch.lock().unwrap().reset_for_new_response();
@@ -1114,27 +1238,39 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         Some(&self.tool_call_in_response),
                     );
                     drop(seen);
-                    let mut events = Vec::with_capacity(raw_events.len());
+                    let mut events = Vec::with_capacity(raw_events.len() + 1);
                     {
                         let mut batch = self.tool_batch.lock().unwrap();
                         for ev in raw_events {
+                            let is_audio = matches!(ev, VoiceEvent::AudioPcm24k(_));
                             if let Some(pass_through) = batch.record_or_buffer_tool_call(ev) {
                                 events.push(pass_through);
+                            } else if is_audio && batch.response_aborted {
+                                self.assistant_speaking.store(false, Ordering::Release);
                             }
                         }
                     }
+                    if barge_in_from_thinking_or_tool
+                        && !events.iter().any(|e| matches!(e, VoiceEvent::Interrupted))
+                    {
+                        events.push(VoiceEvent::Interrupted);
+                    }
                     if parsed_ev_type == Some("response.done") {
-                        let aborted = matches!(
-                            parsed
-                                .as_ref()
-                                .and_then(|v| v.get("response"))
-                                .and_then(|r| r.get("status"))
-                                .and_then(Value::as_str),
-                            Some("cancelled" | "failed" | "incomplete")
-                        );
-                        let (flushed_calls, ready, was_aborted) =
-                            self.tool_batch.lock().unwrap().on_response_done(aborted);
-                        if was_aborted {
+                        let status = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("response"))
+                            .and_then(|r| r.get("status"))
+                            .and_then(Value::as_str);
+                        let aborted = matches!(status, Some("cancelled" | "failed" | "incomplete"));
+                        let (flushed_calls, ready, was_aborted, was_locally_aborted) = {
+                            let mut batch = self.tool_batch.lock().unwrap();
+                            let locally_aborted = batch.response_aborted;
+                            let (flushed, ready, was_aborted) = batch.on_response_done(aborted);
+                            (flushed, ready, was_aborted, locally_aborted)
+                        };
+                        if was_locally_aborted
+                            || (was_aborted && !matches!(status, Some("incomplete" | "cancelled")))
+                        {
                             events.retain(|e| !matches!(e, VoiceEvent::TurnComplete));
                         }
                         if !flushed_calls.is_empty() {
@@ -1817,7 +1953,7 @@ mod tests {
         // Silent tool outputs and self-sufficient `sounds(playing)` responses must skip
         // `response.create` so Grok can never emit "Bark." / "Enjoy!" / "תהנו!" over a Sound Pack,
         // while `cache_miss` / `weather` / `clock_now` still trigger spoken synthesis.
-        assert!(is_silent_tool_output(&json!({
+        assert!(crate::voice::is_silent_tool_response_payload(&json!({
             "ok": true,
             "deduplicated": true,
             "status": "already_applied",
@@ -1841,7 +1977,7 @@ mod tests {
                 })
             )
         );
-        assert!(!is_silent_tool_output(&json!({
+        assert!(!crate::voice::is_silent_tool_response_payload(&json!({
             "location": "Tel Aviv",
             "temp_c": 24,
             "condition": "sunny"
@@ -2276,8 +2412,14 @@ mod tests {
             "Notify wakeup took {elapsed:?} (should be immediate, not 5s timeout)"
         );
 
-        // 3. Prove P1 #5: server barge-in + cancelled response.done discards buffered timer call.
+        // 3. Prove P1 #5: server barge-in during Thinking/pending-tool emits Interrupted
+        //    and cancelled response.done discards buffered timer call without stale TurnComplete.
         step_tx.send(2).await.unwrap();
+        let ev1 = session.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            matches!(ev1, Some(VoiceEvent::Interrupted)),
+            "Thinking-phase speech_started must emit Interrupted, got {ev1:?}"
+        );
         let next = session.next_event(Duration::from_secs(2)).await.unwrap();
         assert!(
             matches!(next, Some(VoiceEvent::InputSpeechEnded)),
@@ -2288,5 +2430,178 @@ mod tests {
         let _ = step_tx.send(99).await;
         session.close().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn xai_fallback_eligibility_race_errors_response_statuses_and_aborted_drop() {
+        assert!(XaiLiveError::Transport("timeout".into()).is_fallback_eligible());
+        assert!(!XaiLiveError::Protocol("bad frame".into()).is_fallback_eligible());
+        assert!(is_benign_grok_race_error(
+            "conversation_already_has_active_response",
+            "Conversation already has an active response"
+        ));
+
+        let mut seen = HashSet::new();
+        let failed = parse_grok_frame(
+            &json!({"type": "response.done", "response": {"status": "failed"}}).to_string(),
+            &mut seen,
+            None,
+        );
+        assert!(matches!(
+            failed.as_slice(),
+            [VoiceEvent::Error(msg)] if msg == "realtime response failed"
+        ));
+
+        let incomplete_with_output = parse_grok_frame(
+            &json!({
+                "type": "response.done",
+                "response": {"status": "incomplete", "output": [{"type": "message"}]}
+            })
+            .to_string(),
+            &mut seen,
+            None,
+        );
+        assert!(matches!(
+            incomplete_with_output.as_slice(),
+            [VoiceEvent::TurnComplete]
+        ));
+
+        let incomplete_empty = parse_grok_frame(
+            &json!({
+                "type": "response.done",
+                "response": {"status": "incomplete", "output": []}
+            })
+            .to_string(),
+            &mut seen,
+            None,
+        );
+        assert!(matches!(incomplete_empty.as_slice(), [VoiceEvent::Error(_)]));
+
+        let cancelled = parse_grok_frame(
+            &json!({"type": "response.done", "response": {"status": "cancelled"}}).to_string(),
+            &mut seen,
+            None,
+        );
+        assert!(matches!(cancelled.as_slice(), [VoiceEvent::TurnComplete]));
+
+        let asr_failed = parse_grok_frame(
+            &json!({
+                "type": "conversation.item.input_audio_transcription.failed",
+                "error": {"message": "asr error"}
+            })
+            .to_string(),
+            &mut seen,
+            None,
+        );
+        assert!(matches!(
+            asr_failed.as_slice(),
+            [VoiceEvent::Error(msg)] if msg.contains("asr error")
+        ));
+
+        let mut batch = GrokToolBatchState::default();
+        batch.reset_for_new_response();
+        batch.on_barge_in();
+        assert!(batch
+            .record_or_buffer_tool_call(VoiceEvent::AudioPcm24k(vec![1, 2]))
+            .is_none());
+        assert!(batch
+            .record_or_buffer_tool_call(VoiceEvent::OutputTranscript("trailing".into()))
+            .is_none());
+        assert!(batch
+            .record_or_buffer_tool_call(VoiceEvent::ToolCall {
+                call_id: "g1".into(),
+                name: "timer".into(),
+                arguments: json!({})
+            })
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn grok_commit_audio_guarded_denial_sends_zero_frames_and_allowed_sends_response_create() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_types: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recv_srv = Arc::clone(&received_types);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                        resp.headers_mut()
+                            .insert("sec-websocket-protocol", proto.clone());
+                    }
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let _update = ws.next().await;
+            ws.send(Message::Text(
+                json!({"type": "session.updated"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    && let Some(ty) = v.get("type").and_then(Value::as_str)
+                {
+                    recv_srv.lock().unwrap().push(ty.to_string());
+                }
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_XAI_LIVE_MODEL.into(),
+            system_instruction: "test".into(),
+            voice: DEFAULT_XAI_LIVE_VOICE.into(),
+            tools: vec![],
+            manual_vad: true,
+        };
+        let opts = XaiVoiceConnectOptions {
+            uplink_batch_ms: 200,
+            ..Default::default()
+        };
+        let sess = GrokRealtimeVoiceSession::connect_with_client_secret(
+            &format!("ws://{addr}"),
+            "test-secret",
+            cfg,
+            opts,
+        )
+        .await
+        .unwrap();
+        assert!(sess.drops_aborted_output_internally());
+
+        sess.send_pcm16_16k(&vec![9u8; 3_840]).await.unwrap();
+        let denied = sess
+            .commit_audio_guarded(Arc::new(|_enqueue| Ok(false)))
+            .await
+            .unwrap();
+        assert!(!denied);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(received_types.lock().unwrap().is_empty());
+
+        let allowed = sess
+            .commit_audio_guarded(Arc::new(|enqueue| {
+                enqueue()?;
+                Ok(true)
+            }))
+            .await
+            .unwrap();
+        assert!(allowed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sess.close().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            *received_types.lock().unwrap(),
+            vec![
+                "input_audio_buffer.append",
+                "input_audio_buffer.commit",
+                "response.create"
+            ]
+        );
     }
 }

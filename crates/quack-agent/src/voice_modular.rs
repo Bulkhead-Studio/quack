@@ -28,8 +28,8 @@ use tokio::task::AbortHandle;
 use crate::system2::{normalize_openai_endpoint, validate_provider_url_with_policy};
 use crate::voice::{
     VoiceEvent, VoiceFrameAuthorizer, VoiceSession, VoiceSessionConfig,
-    ensure_rustls_crypto_provider, extract_leading_tone_tag, is_standalone_meta_asr_phrase,
-    sanitize_output_transcript_delta,
+    ensure_rustls_crypto_provider, extract_leading_tone_tag, is_silent_tool_response_payload,
+    is_standalone_meta_asr_phrase, sanitize_output_transcript_delta,
 };
 use crate::voice_openai_realtime::{DEFAULT_LOCAL_VOICE, resolve_local_voice};
 
@@ -148,7 +148,12 @@ impl AudioCaptureBuffer {
         self.trailing_silence_bytes = 0;
     }
 
-    fn push(&mut self, pcm: &[u8], silence_trigger_bytes: usize) -> Option<Vec<u8>> {
+    fn push(
+        &mut self,
+        pcm: &[u8],
+        silence_trigger_bytes: usize,
+        auto_commit_on_silence: bool,
+    ) -> Option<Vec<u8>> {
         if pcm.len() < 2 {
             return None;
         }
@@ -181,7 +186,8 @@ impl AudioCaptureBuffer {
         }
 
         if self.utterance.len() >= MAX_PCM_BUFFER_BYTES
-            || (self.active_speech_bytes >= MIN_SPEECH_TRIGGER_BYTES
+            || (auto_commit_on_silence
+                && self.active_speech_bytes >= MIN_SPEECH_TRIGGER_BYTES
                 && self.trailing_silence_bytes >= silence_trigger_bytes)
         {
             return self.take_utterance();
@@ -305,26 +311,54 @@ fn tone_to_instructions(tone: &str) -> &'static str {
 }
 
 fn is_silent_modular_tool_output(name: &str, val: &Value) -> bool {
-    if val.get("silent_ack").and_then(Value::as_bool) == Some(true)
-        || val.get("suppress_speech").and_then(Value::as_bool) == Some(true)
-        || val.get("deduplicated").and_then(Value::as_bool) == Some(true)
-        || val.get("status").and_then(Value::as_str) == Some("already_applied")
-    {
-        return true;
+    is_silent_tool_response_payload(val)
+        || crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(name, val)
+}
+
+fn keep_trailing_bytes_on_boundary(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
     }
-    if val
-        .get("instruction")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.to_ascii_lowercase().contains("stay silent"))
-    {
-        return true;
+    let mut keep_start = s.len() - max_bytes;
+    while keep_start < s.len() && !s.is_char_boundary(keep_start) {
+        keep_start += 1;
     }
-    crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(name, val)
+    s.drain(..keep_start);
+}
+
+fn trailing_partial_tag_prefix_len(text: &str, tag: &str) -> usize {
+    let max_k = tag.len().saturating_sub(1).min(text.len());
+    for k in (1..=max_k).rev() {
+        let start = text.len() - k;
+        if text.is_char_boundary(start) && text[start..].eq_ignore_ascii_case(&tag[..k]) {
+            return k;
+        }
+    }
+    0
+}
+
+fn strip_think_blocks(text: &str) -> String {
+    let mut out = text.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(open) = lower.find("<think>") else {
+            break;
+        };
+        let after = open + 7;
+        if let Some(close_rel) = lower[after..].find("</think>") {
+            out.drain(open..after + close_rel + 8);
+        } else {
+            out.truncate(open);
+            break;
+        }
+    }
+    out
 }
 
 /// Incremental sentence/clause splitter for streaming LLM tokens into expressive TTS chunks.
 struct StreamingClauseSplitter {
     buf: String,
+    think_tail: String,
     in_think: bool,
     active_tone: Option<String>,
 }
@@ -333,13 +367,18 @@ impl StreamingClauseSplitter {
     fn new() -> Self {
         Self {
             buf: String::new(),
+            think_tail: String::new(),
             in_think: false,
             active_tone: None,
         }
     }
 
     fn push_delta(&mut self, delta: &str) -> Vec<(String, Option<String>)> {
-        self.buf.push_str(delta);
+        if self.in_think {
+            self.think_tail.push_str(delta);
+        } else {
+            self.buf.push_str(delta);
+        }
         self.strip_inline_think();
         let mut ready = Vec::new();
         // Hold back while an unclosed leading `[tone:...` prefix is still streaming.
@@ -351,7 +390,15 @@ impl StreamingClauseSplitter {
             return ready;
         }
         loop {
-            if let Some(split_pos) = find_clause_boundary(&self.buf) {
+            let hold_back = if self.in_think {
+                0
+            } else {
+                trailing_partial_tag_prefix_len(&self.buf, "<think>")
+            };
+            let max_split = self.buf.len().saturating_sub(hold_back);
+            if let Some(split_pos) = find_clause_boundary(&self.buf)
+                && split_pos <= max_split
+            {
                 let raw_clause = self.buf[..split_pos].to_string();
                 self.buf.drain(..split_pos);
                 if let Some(item) = self.finalize_clause(&raw_clause) {
@@ -366,6 +413,7 @@ impl StreamingClauseSplitter {
 
     fn flush_remaining(&mut self) -> Option<(String, Option<String>)> {
         self.strip_inline_think();
+        self.think_tail.clear();
         let rem = std::mem::take(&mut self.buf);
         self.finalize_clause(&rem)
     }
@@ -373,12 +421,14 @@ impl StreamingClauseSplitter {
     fn strip_inline_think(&mut self) {
         loop {
             if self.in_think {
-                let lower = self.buf.to_ascii_lowercase();
+                let lower = self.think_tail.to_ascii_lowercase();
                 if let Some(close) = lower.find("</think>") {
-                    self.buf.drain(..close + 8);
+                    let after = self.think_tail[close + 8..].to_string();
+                    self.think_tail.clear();
                     self.in_think = false;
+                    self.buf.push_str(&after);
                 } else {
-                    self.buf.clear();
+                    keep_trailing_bytes_on_boundary(&mut self.think_tail, 7);
                     break;
                 }
             } else {
@@ -388,7 +438,10 @@ impl StreamingClauseSplitter {
                     if let Some(close_rel) = lower[after..].find("</think>") {
                         self.buf.drain(open..after + close_rel + 8);
                     } else {
+                        let tail = self.buf[after..].to_string();
                         self.buf.truncate(open);
+                        self.think_tail = tail;
+                        keep_trailing_bytes_on_boundary(&mut self.think_tail, 7);
                         self.in_think = true;
                         break;
                     }
@@ -434,15 +487,25 @@ fn find_clause_boundary(buf: &str) -> Option<usize> {
     None
 }
 
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Default)]
 struct PendingToolBatch {
     expected_ids: Vec<String>,
     received: Vec<(String, String, Value, bool)>,
+    cancelled_ids: Vec<String>,
     round: usize,
 }
 
 struct ModularShared {
     client: reqwest::Client,
+    request_timeout: Duration,
     asr_url: String,
     asr_model: String,
     llm_url: String,
@@ -509,27 +572,43 @@ impl ModularShared {
                 return;
             }
         };
-        let resp = match self
-            .client
-            .post(&self.asr_url)
-            .headers(headers)
-            .header(CONTENT_TYPE, ct)
-            .body(body)
-            .send()
-            .await
+        let resp = match tokio::time::timeout(
+            self.request_timeout,
+            self.client
+                .post(&self.asr_url)
+                .headers(headers)
+                .header(CONTENT_TYPE, ct)
+                .body(body)
+                .send(),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(e) => {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 if self.turn_gen.load(Ordering::Acquire) == turn_generation {
                     self.push_event(VoiceEvent::Error(format!("modular ASR request failed: {e}")))
                         .await;
                 }
                 return;
             }
+            Err(_) => {
+                if self.turn_gen.load(Ordering::Acquire) == turn_generation {
+                    self.push_event(VoiceEvent::Error(format!(
+                        "modular ASR request timed out after {}s",
+                        self.request_timeout.as_secs()
+                    )))
+                    .await;
+                }
+                return;
+            }
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
+            let err_text = tokio::time::timeout(self.request_timeout, resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             if self.turn_gen.load(Ordering::Acquire) == turn_generation {
                 self.push_event(VoiceEvent::Error(format!(
                     "modular ASR HTTP {status}: {}",
@@ -539,12 +618,22 @@ impl ModularShared {
             }
             return;
         }
-        let parsed: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
+        let parsed: Value = match tokio::time::timeout(self.request_timeout, resp.json()).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
                 if self.turn_gen.load(Ordering::Acquire) == turn_generation {
                     self.push_event(VoiceEvent::Error(format!("modular ASR invalid JSON: {e}")))
                         .await;
+                }
+                return;
+            }
+            Err(_) => {
+                if self.turn_gen.load(Ordering::Acquire) == turn_generation {
+                    self.push_event(VoiceEvent::Error(format!(
+                        "modular ASR response timed out after {}s",
+                        self.request_timeout.as_secs()
+                    )))
+                    .await;
                 }
                 return;
             }
@@ -562,6 +651,7 @@ impl ModularShared {
                 event = "modular_asr_empty_suppressed";
                 "modular ASR returned empty or meta non-speech transcript; suppressing reply"
             );
+            self.push_event(VoiceEvent::TurnComplete).await;
             return;
         }
         self.push_event(VoiceEvent::InputSpeechEnded).await;
@@ -604,27 +694,43 @@ impl ModularShared {
                 return;
             }
         };
-        let mut resp = match self
-            .client
-            .post(&self.llm_url)
-            .headers(headers)
-            .header(CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
-            .await
+        let mut resp = match tokio::time::timeout(
+            self.request_timeout,
+            self.client
+                .post(&self.llm_url)
+                .headers(headers)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&body)
+                .send(),
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(e) => {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 if self.turn_gen.load(Ordering::Acquire) == turn_generation {
                     self.push_event(VoiceEvent::Error(format!("modular LLM request failed: {e}")))
                         .await;
                 }
                 return;
             }
+            Err(_) => {
+                if self.turn_gen.load(Ordering::Acquire) == turn_generation {
+                    self.push_event(VoiceEvent::Error(format!(
+                        "modular LLM request timed out after {}s",
+                        self.request_timeout.as_secs()
+                    )))
+                    .await;
+                }
+                return;
+            }
         };
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
+            let err_text = tokio::time::timeout(self.request_timeout, resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             if self.turn_gen.load(Ordering::Acquire) == turn_generation {
                 self.push_event(VoiceEvent::Error(format!(
                     "modular LLM HTTP {status}: {}",
@@ -653,71 +759,112 @@ impl ModularShared {
                 }
             }
         });
+        let _tts_abort = AbortOnDrop(tts_worker.abort_handle());
 
-        let mut sse_buf = String::new();
+        let mut sse_bytes: Vec<u8> = Vec::new();
         let mut splitter = StreamingClauseSplitter::new();
         let mut full_assistant_text = String::new();
         let mut tool_calls_by_idx: std::collections::BTreeMap<usize, (String, String, String)> =
             std::collections::BTreeMap::new();
         let mut saw_tool_call = false;
 
-        while let Ok(Some(chunk)) = resp.chunk().await {
+        macro_rules! process_sse_line {
+            ($raw_line:expr) => {{
+                let line_str = String::from_utf8_lossy($raw_line);
+                let line = line_str.trim();
+                if !line.is_empty() && !line.starts_with(':') {
+                    if let Some(data) = line.strip_prefix("data:") {
+                        let data = data.trim();
+                        if data != "[DONE]" {
+                            if let Ok(val) = serde_json::from_str::<Value>(data)
+                                && let Some(delta) = val.pointer("/choices/0/delta")
+                            {
+                                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array)
+                                {
+                                    saw_tool_call = true;
+                                    for tc in tcs {
+                                        let idx = tc
+                                            .get("index")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0)
+                                            as usize;
+                                        let entry = tool_calls_by_idx.entry(idx).or_default();
+                                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                            entry.0.push_str(id);
+                                        }
+                                        if let Some(name) =
+                                            tc.pointer("/function/name").and_then(Value::as_str)
+                                        {
+                                            entry.1.push_str(name);
+                                        }
+                                        if let Some(args) = tc
+                                            .pointer("/function/arguments")
+                                            .and_then(Value::as_str)
+                                        {
+                                            entry.2.push_str(args);
+                                        }
+                                    }
+                                }
+                                if let Some(content) = delta.get("content").and_then(Value::as_str)
+                                    && !content.is_empty()
+                                {
+                                    full_assistant_text.push_str(content);
+                                    if !saw_tool_call {
+                                        for (clause, tone) in splitter.push_delta(content) {
+                                            self.push_event(VoiceEvent::OutputTranscript(format!(
+                                                "{clause} "
+                                            )))
+                                            .await;
+                                            let _ = tts_tx.send((clause, tone));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        loop {
+            let chunk = match tokio::time::timeout(self.request_timeout, resp.chunk()).await {
+                Ok(Ok(Some(c))) => c,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    drop(tts_tx);
+                    if self.turn_gen.load(Ordering::Acquire) == turn_generation {
+                        self.push_event(VoiceEvent::Error(format!(
+                            "modular LLM SSE stream error: {e}"
+                        )))
+                        .await;
+                    }
+                    return;
+                }
+                Err(_) => {
+                    drop(tts_tx);
+                    if self.turn_gen.load(Ordering::Acquire) == turn_generation {
+                        self.push_event(VoiceEvent::Error(format!(
+                            "modular LLM SSE stream timed out after {}s",
+                            self.request_timeout.as_secs()
+                        )))
+                        .await;
+                    }
+                    return;
+                }
+            };
             if self.turn_gen.load(Ordering::Acquire) != turn_generation {
                 drop(tts_tx);
-                tts_worker.abort();
                 return;
             }
-            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(nl) = sse_buf.find('\n') {
-                let line = sse_buf[..nl].trim().to_string();
-                sse_buf.drain(..=nl);
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                let Some(delta) = val.pointer("/choices/0/delta") else {
-                    continue;
-                };
-                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                    saw_tool_call = true;
-                    for tc in tcs {
-                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let entry = tool_calls_by_idx.entry(idx).or_default();
-                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                            entry.0.push_str(id);
-                        }
-                        if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) {
-                            entry.1.push_str(name);
-                        }
-                        if let Some(args) =
-                            tc.pointer("/function/arguments").and_then(Value::as_str)
-                        {
-                            entry.2.push_str(args);
-                        }
-                    }
-                }
-                if let Some(content) = delta.get("content").and_then(Value::as_str)
-                    && !content.is_empty()
-                {
-                    full_assistant_text.push_str(content);
-                    if !saw_tool_call {
-                        for (clause, tone) in splitter.push_delta(content) {
-                            self.push_event(VoiceEvent::OutputTranscript(format!("{clause} ")))
-                                .await;
-                            let _ = tts_tx.send((clause, tone));
-                        }
-                    }
-                }
+            sse_bytes.extend_from_slice(&chunk);
+            while let Some(nl) = sse_bytes.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = sse_bytes.drain(..=nl).collect();
+                process_sse_line!(&raw_line);
             }
+        }
+        if !sse_bytes.is_empty() {
+            let trailing = std::mem::take(&mut sse_bytes);
+            process_sse_line!(&trailing);
         }
 
         if self.turn_gen.load(Ordering::Acquire) != turn_generation {
@@ -768,6 +915,7 @@ impl ModularShared {
                 *batch = PendingToolBatch {
                     expected_ids,
                     received: Vec::new(),
+                    cancelled_ids: Vec::new(),
                     round,
                 };
             }
@@ -788,7 +936,8 @@ impl ModularShared {
         if self.turn_gen.load(Ordering::Acquire) != turn_generation {
             return;
         }
-        let clean_hist = sanitize_output_transcript_delta(&full_assistant_text)
+        let stripped_think = strip_think_blocks(&full_assistant_text);
+        let clean_hist = sanitize_output_transcript_delta(&stripped_think)
             .trim()
             .to_string();
         if !clean_hist.is_empty() {
@@ -818,18 +967,30 @@ impl ModularShared {
             payload["instructions"] = Value::String(tone_to_instructions(t).to_string());
         }
         let headers = self.auth_headers()?;
-        let mut resp = self
-            .client
-            .post(&self.tts_url)
-            .headers(headers)
-            .header(CONTENT_TYPE, "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("modular TTS request failed: {e}"))?;
+        let mut resp = tokio::time::timeout(
+            self.request_timeout,
+            self.client
+                .post(&self.tts_url)
+                .headers(headers)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&payload)
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "modular TTS request timed out after {}s",
+                self.request_timeout.as_secs()
+            )
+        })?
+        .map_err(|e| format!("modular TTS request failed: {e}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
+            let err_text = tokio::time::timeout(self.request_timeout, resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             return Err(format!("modular TTS HTTP {status}: {}", err_text.trim()));
         }
 
@@ -837,9 +998,14 @@ impl ModularShared {
         let mut header_checked = false;
         let mut carry_byte: Option<u8> = None;
 
-        while let Some(chunk) = resp
-            .chunk()
+        while let Some(chunk) = tokio::time::timeout(self.request_timeout, resp.chunk())
             .await
+            .map_err(|_| {
+                format!(
+                    "modular TTS stream timed out after {}s",
+                    self.request_timeout.as_secs()
+                )
+            })?
             .map_err(|e| format!("modular TTS stream error: {e}"))?
         {
             if self.turn_gen.load(Ordering::Acquire) != turn_generation {
@@ -885,9 +1051,15 @@ impl ModularShared {
 
 fn trim_history(hist: &mut Vec<Value>) {
     if hist.len() > MAX_HISTORY_MESSAGES {
-        // Always keep index 0 (system prompt).
-        let excess = hist.len() - MAX_HISTORY_MESSAGES;
-        hist.drain(1..=excess);
+        // Always keep index 0 (system prompt), and advance past any orphaned leading
+        // `role == "tool"` messages whose matching assistant `tool_calls` entry was trimmed.
+        let mut drain_end = 1 + (hist.len() - MAX_HISTORY_MESSAGES);
+        while drain_end < hist.len()
+            && hist[drain_end].get("role").and_then(Value::as_str) == Some("tool")
+        {
+            drain_end += 1;
+        }
+        hist.drain(1..drain_end);
     }
 }
 
@@ -896,6 +1068,7 @@ pub struct ModularVoiceSession {
     shared: Arc<ModularShared>,
     capture: Mutex<AudioCaptureBuffer>,
     silence_trigger_bytes: usize,
+    manual_vad: bool,
 }
 
 impl ModularVoiceSession {
@@ -928,9 +1101,10 @@ impl ModularVoiceSession {
         let llm_base = validate_url("llm", &opts.llm_base_url)?;
         let tts_base = validate_url("tts", &opts.tts_base_url)?;
 
+        let connect_timeout = opts.request_timeout.min(Duration::from_secs(10));
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(opts.request_timeout)
+            .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| ModularVoiceError::InvalidConfig(format!("http client init failed: {e}")))?;
 
@@ -949,6 +1123,7 @@ impl ModularVoiceSession {
 
         let shared = Arc::new(ModularShared {
             client,
+            request_timeout: opts.request_timeout,
             asr_url: normalize_openai_endpoint(&asr_base, "audio/transcriptions"),
             asr_model: if opts.asr_model.trim().is_empty() {
                 DEFAULT_LOCAL_ASR_MODEL.into()
@@ -984,6 +1159,7 @@ impl ModularVoiceSession {
             shared,
             capture: Mutex::new(AudioCaptureBuffer::default()),
             silence_trigger_bytes,
+            manual_vad: cfg.manual_vad,
         })
     }
 
@@ -1013,7 +1189,7 @@ impl VoiceSession for ModularVoiceSession {
         }
         let maybe_utt = {
             let mut cap = self.capture.lock().await;
-            cap.push(pcm_bytes, self.silence_trigger_bytes)
+            cap.push(pcm_bytes, self.silence_trigger_bytes, !self.manual_vad)
         };
         if let Some(utt) = maybe_utt {
             self.trigger_asr(utt).await;
@@ -1111,7 +1287,7 @@ impl VoiceSession for ModularVoiceSession {
         if responses.is_empty() {
             return Ok(());
         }
-        let ready: Option<(Vec<(String, String, Value, bool)>, usize)> = {
+        let ready: Option<(Vec<(String, String, Value, bool)>, Vec<String>, usize)> = {
             let mut batch = self.shared.pending_tools.lock().unwrap();
             for (call_id, name, val) in responses {
                 let silent = is_silent_modular_tool_output(&name, &val);
@@ -1120,14 +1296,15 @@ impl VoiceSession for ModularVoiceSession {
             }
             if batch.expected_ids.is_empty() && !batch.received.is_empty() {
                 let rec = std::mem::take(&mut batch.received);
+                let cancelled = std::mem::take(&mut batch.cancelled_ids);
                 let round = batch.round;
-                Some((rec, round))
+                Some((rec, cancelled, round))
             } else {
                 None
             }
         };
 
-        if let Some((rec, round)) = ready {
+        if let Some((rec, cancelled, round)) = ready {
             let all_silent = rec.iter().all(|(_, _, _, silent)| *silent);
             {
                 let mut hist = self.shared.history.lock().await;
@@ -1140,6 +1317,13 @@ impl VoiceSession for ModularVoiceSession {
                         "role": "tool",
                         "tool_call_id": call_id,
                         "content": content,
+                    }));
+                }
+                for call_id in cancelled {
+                    hist.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": "{\"ok\":false,\"cancelled\":true}",
                     }));
                 }
                 trim_history(&mut hist);
@@ -1161,28 +1345,101 @@ impl VoiceSession for ModularVoiceSession {
         if call_ids.is_empty() {
             return Ok(());
         }
-        let ready = {
+        enum SettleAction {
+            Continue {
+                rec: Vec<(String, String, Value, bool)>,
+                cancelled: Vec<String>,
+                round: usize,
+            },
+            DropDanglingToolTurn(Vec<String>),
+            Wait,
+        }
+        let action = {
             let mut batch = self.shared.pending_tools.lock().unwrap();
-            batch.expected_ids.retain(|id| !call_ids.contains(id));
+            for id in call_ids {
+                let before = batch.expected_ids.len();
+                batch.expected_ids.retain(|exp| exp != id);
+                if batch.expected_ids.len() < before
+                    && !batch.cancelled_ids.iter().any(|c| c == id)
+                {
+                    batch.cancelled_ids.push(id.clone());
+                }
+            }
             if batch.expected_ids.is_empty() && !batch.received.is_empty() {
                 let rec = std::mem::take(&mut batch.received);
+                let cancelled = std::mem::take(&mut batch.cancelled_ids);
                 let round = batch.round;
-                Some((rec, round))
+                SettleAction::Continue {
+                    rec,
+                    cancelled,
+                    round,
+                }
+            } else if batch.expected_ids.is_empty() && !batch.cancelled_ids.is_empty() {
+                let cancelled = std::mem::take(&mut batch.cancelled_ids);
+                SettleAction::DropDanglingToolTurn(cancelled)
             } else {
-                None
+                SettleAction::Wait
             }
         };
-        if let Some((rec, round)) = ready {
-            let all_silent = rec.iter().all(|(_, _, _, silent)| *silent);
-            if all_silent {
-                self.shared.push_event(VoiceEvent::TurnComplete).await;
-            } else {
-                let turn_generation = self.shared.turn_gen.load(Ordering::Acquire);
-                let shared = Arc::clone(&self.shared);
-                self.shared
-                    .spawn_pipeline(shared.run_brain_round(turn_generation, round + 1))
-                    .await;
+        match action {
+            SettleAction::Continue {
+                rec,
+                cancelled,
+                round,
+            } => {
+                let all_silent = rec.iter().all(|(_, _, _, silent)| *silent);
+                {
+                    let mut hist = self.shared.history.lock().await;
+                    for (call_id, _name, val, _) in rec {
+                        let content = match val {
+                            Value::String(s) => s,
+                            other => other.to_string(),
+                        };
+                        hist.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": content,
+                        }));
+                    }
+                    for call_id in cancelled {
+                        hist.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": "{\"ok\":false,\"cancelled\":true}",
+                        }));
+                    }
+                    trim_history(&mut hist);
+                }
+                if all_silent {
+                    self.shared.push_event(VoiceEvent::TurnComplete).await;
+                } else {
+                    let turn_generation = self.shared.turn_gen.load(Ordering::Acquire);
+                    let shared = Arc::clone(&self.shared);
+                    self.shared
+                        .spawn_pipeline(shared.run_brain_round(turn_generation, round + 1))
+                        .await;
+                }
             }
+            SettleAction::DropDanglingToolTurn(cancelled) => {
+                let mut hist = self.shared.history.lock().await;
+                let popped = hist.last().is_some_and(|m| {
+                    m.get("role").and_then(Value::as_str) == Some("assistant")
+                        && m.get("tool_calls").is_some()
+                });
+                if popped {
+                    hist.pop();
+                } else {
+                    for call_id in cancelled {
+                        hist.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": "{\"ok\":false,\"cancelled\":true}",
+                        }));
+                    }
+                    trim_history(&mut hist);
+                }
+            }
+            SettleAction::Wait => {}
         }
         Ok(())
     }
@@ -1200,6 +1457,10 @@ impl VoiceSession for ModularVoiceSession {
     }
 
     fn requires_explicit_local_barge_in_interrupt(&self) -> bool {
+        true
+    }
+
+    fn drops_aborted_output_internally(&self) -> bool {
         true
     }
 
@@ -1442,5 +1703,232 @@ mod tests {
         assert_eq!(pcm_out, vec![0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn clause_splitter_handles_split_think_tags_and_strips_think_from_history() {
+        // Split closing `</think>` across deltas must NOT eat the reply!
+        let mut splitter = StreamingClauseSplitter::new();
+        assert!(splitter.push_delta("<think>internal reasoning</thi").is_empty());
+        let out = splitter.push_delta("nk>Hello world! ");
+        assert_eq!(out, vec![("Hello world!".to_string(), None)]);
+
+        // Split opening `<think>` across deltas must NOT leak `<thi`!
+        let mut splitter2 = StreamingClauseSplitter::new();
+        assert!(splitter2.push_delta("Hi <thi").is_empty());
+        assert!(splitter2.push_delta("nk>secret חשיבה</t").is_empty());
+        let out2 = splitter2.push_delta("hink>there.");
+        assert_eq!(out2, vec![("Hi there.".to_string(), None)]);
+        assert!(splitter2.flush_remaining().is_none());
+
+        // Unclosed `<think>` at end of stream must NOT leak think tail!
+        let mut splitter3 = StreamingClauseSplitter::new();
+        assert!(splitter3.push_delta("<think>unclosed tail").is_empty());
+        assert!(splitter3.flush_remaining().is_none());
+
+        // History helper strips inline think blocks completely.
+        assert_eq!(
+            strip_think_blocks("<think>hidden thoughts</think>Visible answer."),
+            "Visible answer."
+        );
+        assert_eq!(strip_think_blocks("Prefix <think>unclosed"), "Prefix ");
+    }
+
+    #[test]
+    fn trim_history_never_leaves_orphaned_leading_tool_messages() {
+        let mut hist = vec![json!({"role": "system", "content": "sys"})];
+        // Put assistant tool_calls + two tool messages right at the trim boundary.
+        hist.push(json!({"role": "assistant", "content": Value::Null, "tool_calls": [{"id": "c1"}, {"id": "c2"}]}));
+        hist.push(json!({"role": "tool", "tool_call_id": "c1", "content": "{}"}));
+        hist.push(json!({"role": "tool", "tool_call_id": "c2", "content": "{}"}));
+        for i in 0..MAX_HISTORY_MESSAGES {
+            hist.push(json!({"role": "user", "content": format!("msg {i}")}));
+        }
+        trim_history(&mut hist);
+        assert_eq!(hist[0]["role"], "system");
+        assert_ne!(
+            hist[1]["role"], "tool",
+            "trim_history must skip orphaned leading role==tool messages: {:?}",
+            hist[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn modular_sse_utf8_split_empty_asr_manual_vad_and_settle_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_llm_histories: Arc<std::sync::Mutex<Vec<Vec<Value>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured_llm_histories);
+
+        let server = tokio::spawn(async move {
+            let mut chat_round = 0usize;
+            for _ in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (path, _head, body) = read_http_request(&mut sock).await;
+                match path.as_str() {
+                    "/v1/audio/transcriptions" => {
+                        let resp_body = json!({"text": ""}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    "/v1/chat/completions" => {
+                        chat_round += 1;
+                        let req_json: Value = serde_json::from_slice(&body).unwrap();
+                        if let Some(msgs) = req_json["messages"].as_array() {
+                            cap_srv.lock().unwrap().push(msgs.clone());
+                        }
+                        if chat_round == 1 {
+                            // Split a multi-byte Hebrew character (`ש` = 0xD7 0xA9) across two TCP writes!
+                            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"שלום עולם.\"}}]}\n\ndata: [DONE]\n\n";
+                            let sse_bytes = sse.as_bytes();
+                            let split_at = sse.find("שלום").unwrap() + 1; // right inside first 2-byte char
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                sse_bytes.len()
+                            );
+                            sock.write_all(head.as_bytes()).await.unwrap();
+                            sock.write_all(&sse_bytes[..split_at]).await.unwrap();
+                            sock.flush().await.unwrap();
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            sock.write_all(&sse_bytes[split_at..]).await.unwrap();
+                        } else if chat_round == 2 {
+                            // Emit 2 parallel tool calls (t1 answered, t2 cancelled).
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                                "{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"clock_now\",\"arguments\":\"{}\"}},",
+                                "{\"index\":1,\"id\":\"t2\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":\"{}\"}}",
+                                "]}}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            );
+                            sock.write_all(resp.as_bytes()).await.unwrap();
+                        } else {
+                            // Truncated chunked body -> forces reqwest resp.chunk() Err!
+                            let bad_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n10\r\ndata: {}";
+                            sock.write_all(bad_resp.as_bytes()).await.unwrap();
+                        }
+                    }
+                    "/v1/audio/speech" => {
+                        let pcm = [0x01u8, 0x02, 0x03, 0x04];
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            pcm.len()
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                        sock.write_all(&pcm).await.unwrap();
+                    }
+                    other => panic!("unexpected path: {other}"),
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_LOCAL_BRAIN_MODEL.into(),
+            system_instruction: "Be concise.".into(),
+            voice: "serena".into(),
+            tools: vec![
+                ToolDefinition::new("clock_now"),
+                ToolDefinition::new("weather"),
+            ],
+            manual_vad: true,
+        };
+        let opts = ModularVoiceConnectOptions {
+            asr_base_url: base.clone(),
+            llm_base_url: base.clone(),
+            tts_base_url: base,
+            allow_lan_http: true,
+            allow_loopback: true,
+            allow_tailscale: true,
+            silence_duration_ms: 200,
+            ..Default::default()
+        };
+        let sess = ModularVoiceSession::connect(cfg, opts).await.unwrap();
+        assert!(sess.drops_aborted_output_internally());
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+
+        // 1. manual_vad=true must NOT auto-commit on trailing silence.
+        let speech_pcm: Vec<u8> = (0..4000i16)
+            .flat_map(|i| (if i % 2 == 0 { 4000i16 } else { -4000i16 }).to_le_bytes())
+            .collect();
+        let silence_pcm = vec![0u8; 16_000]; // 500 ms silence > 200 ms threshold
+        sess.send_pcm16_16k(&speech_pcm).await.unwrap();
+        sess.send_pcm16_16k(&silence_pcm).await.unwrap();
+        assert!(
+            sess.next_event(Duration::from_millis(80)).await.is_err(),
+            "manual_vad=true must not auto-commit on trailing silence"
+        );
+
+        // Explicit commit with empty ASR must emit TurnComplete.
+        sess.commit_audio().await.unwrap();
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::TurnComplete)
+        ));
+
+        // 2. Hebrew SSE split mid-UTF-8-char must decode intact without U+FFFD!
+        sess.send_text("hello").await.unwrap();
+        let mut caption = String::new();
+        loop {
+            match sess.next_event(Duration::from_secs(2)).await.unwrap() {
+                Some(VoiceEvent::OutputTranscript(s)) => caption.push_str(&s),
+                Some(VoiceEvent::TurnComplete) => break,
+                Some(_) => {}
+                None => panic!("unexpected EOF"),
+            }
+        }
+        assert_eq!(caption.trim(), "שלום עולם.");
+        assert!(!caption.contains('\u{FFFD}'));
+
+        // 3. Partial cancel via settle_tool_call_batch pushes role=="tool" for BOTH t1 and t2!
+        sess.send_text("run tools").await.unwrap();
+        let mut saw_calls = 0;
+        while saw_calls < 2 {
+            if matches!(
+                sess.next_event(Duration::from_secs(2)).await.unwrap(),
+                Some(VoiceEvent::ToolCall { .. })
+            ) {
+                saw_calls += 1;
+            }
+        }
+        sess.send_tool_response("t1", "clock_now", json!({"time": "10:00"}))
+            .await
+            .unwrap();
+        sess.settle_tool_call_batch(&["t2".to_string()])
+            .await
+            .unwrap();
+        // Round 3 sends truncated chunked SSE -> MUST emit VoiceEvent::Error, NOT TurnComplete!
+        let err_ev = sess.next_event(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            matches!(err_ev, Some(VoiceEvent::Error(_))),
+            "broken SSE stream must emit VoiceEvent::Error, got {err_ev:?}"
+        );
+
+        sess.close().await.unwrap();
+        server.await.unwrap();
+
+        let histories = captured_llm_histories.lock().unwrap();
+        let round3_msgs = histories.last().expect("round 3 history");
+        let tool_msgs: Vec<&Value> = round3_msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .collect();
+        assert_eq!(tool_msgs.len(), 2, "must include both answered and cancelled tool outputs: {tool_msgs:?}");
+        assert!(tool_msgs.iter().any(|m| m["tool_call_id"] == "t1"));
+        assert!(tool_msgs.iter().any(|m| {
+            m["tool_call_id"] == "t2" && m["content"].as_str().is_some_and(|s| s.contains("cancelled"))
+        }));
     }
 }

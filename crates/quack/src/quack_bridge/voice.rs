@@ -1963,15 +1963,56 @@ impl QuackApplianceController {
         let lower_err = err_msg.to_ascii_lowercase();
         if lower_reason.contains("quota")
             || lower_reason.contains("rate")
+            || lower_reason.contains("billing")
             || lower_err.contains("429")
             || lower_err.contains("402")
             || lower_err.contains("depleted")
             || lower_err.contains("exhausted")
             || lower_err.contains("usage limit")
+            || lower_err.contains("insufficient_quota")
+            || lower_err.contains("rate_limit_exceeded")
         {
             Duration::from_secs(15 * 60)
+        } else if lower_reason.contains("transport")
+            || lower_reason.contains("unreachable")
+            || lower_reason.contains("transient")
+            || lower_err.contains("500")
+            || lower_err.contains("502")
+            || lower_err.contains("503")
+            || lower_err.contains("504")
+            || lower_err.contains("1011")
+            || lower_err.contains("timeout")
+            || lower_err.contains("timed out")
+            || lower_err.contains("connect")
+            || lower_err.contains("reset")
+            || lower_err.contains("dns")
+        {
+            Duration::from_secs(60)
         } else {
             Duration::from_secs(2 * 60)
+        }
+    }
+
+    fn post_connect_failure_cooldown(error_kind: Option<&str>, no_response: bool) -> Option<Duration> {
+        if !no_response {
+            return None;
+        }
+        match error_kind {
+            Some("billing_depleted") => Some(Duration::from_secs(15 * 60)),
+            Some(
+                "ws_reset"
+                | "ws_closed"
+                | "post_eos_timeout"
+                | "post_eos_no_response"
+                | "timeout"
+                | "connect_failed"
+                | "tls_handshake"
+                | "provider_error",
+            ) => Some(Duration::from_secs(60)),
+            Some(kind) if kind.starts_with("ws_") && kind != "ws_1000" => {
+                Some(Duration::from_secs(60))
+            }
+            _ => None,
         }
     }
 
@@ -2302,6 +2343,7 @@ impl QuackApplianceController {
                 AudioDrained,
                 PlaybackComplete,
                 OpeningGuardTimeout,
+                PostEosTimeout,
                 SilentAckCloseTimeout,
                 PendingSoundReleaseTimeout,
                 ScreenSyncReady,
@@ -2518,11 +2560,18 @@ impl QuackApplianceController {
             let opts = VoiceConnectOptions::default()
                 .with_resume_handle(resume_handle)
                 .with_vad(Some(vad_cfg));
-            let connection: Result<Arc<dyn VoiceSession>, String> = if let Some(session) = injected {
-                Ok(session)
+            let mut connected_provider_kind: Option<quack_agent::VoiceProviderKind> = None;
+            enum ConnectOutcome {
+                Connected(Arc<dyn VoiceSession>),
+                Failed(String),
+                Preempted,
+            }
+            let connection: ConnectOutcome = if let Some(session) = injected {
+                ConnectOutcome::Connected(session)
             } else {
                 let mut last_err = "no live voice provider candidates available".to_string();
                 let mut connected_session: Option<Arc<dyn VoiceSession>> = None;
+                let mut preempted = false;
                 let total_candidates = voice_candidates.len();
                 let make_flock_broadcast = || -> Arc<dyn Fn() + Send + Sync> {
                     let state_dir_cb = state_dir_bg.clone();
@@ -2602,13 +2651,17 @@ impl QuackApplianceController {
                                     local_cfg,
                                     local_opts,
                                 ) => r,
-                                _ = wake_bg.notified() => return,
+                                _ = wake_bg.notified() => {
+                                    preempted = true;
+                                    break;
+                                }
                             };
                             match res {
                                 Ok(sess) => {
                                     if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                         cds.remove(&provider_kind);
                                     }
+                                    connected_provider_kind = Some(provider_kind);
                                     runtime.ctx.record_voice_provider_connected(
                                         "local_realtime",
                                         &voice_model_id,
@@ -2710,13 +2763,17 @@ impl QuackApplianceController {
                                     mod_cfg,
                                     mod_opts,
                                 ) => r,
-                                _ = wake_bg.notified() => return,
+                                _ = wake_bg.notified() => {
+                                    preempted = true;
+                                    break;
+                                }
                             };
                             match res {
                                 Ok(sess) => {
                                     if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                         cds.remove(&provider_kind);
                                     }
+                                    connected_provider_kind = Some(provider_kind);
                                     runtime.ctx.record_voice_provider_connected(
                                         "local_modular",
                                         &voice_model_id,
@@ -2816,13 +2873,17 @@ impl QuackApplianceController {
                                     codex_cfg,
                                     codex_opts,
                                 ) => r,
-                                _ = wake_bg.notified() => return,
+                                _ = wake_bg.notified() => {
+                                    preempted = true;
+                                    break;
+                                }
                             };
                             match res {
                                 Ok(sess) => {
                                     if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                         cds.remove(&provider_kind);
                                     }
+                                    connected_provider_kind = Some(provider_kind);
                                     runtime.ctx.record_voice_provider_connected(
                                         "openai_codex",
                                         &voice_model_id,
@@ -2917,13 +2978,17 @@ impl QuackApplianceController {
                                     xai_cfg,
                                     xai_opts,
                                 ) => r,
-                                _ = wake_bg.notified() => return,
+                                _ = wake_bg.notified() => {
+                                    preempted = true;
+                                    break;
+                                }
                             };
                             match res {
                                 Ok(sess) => {
                                     if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                         cds.remove(&provider_kind);
                                     }
+                                    connected_provider_kind = Some(provider_kind);
                                     runtime.ctx.record_voice_provider_connected(
                                         "xai_grok",
                                         &voice_model_id,
@@ -2992,13 +3057,17 @@ impl QuackApplianceController {
                                 .set_trace_str(prompt_sha256.clone());
                             let res = tokio::select! {
                                 result = connect_voice_session(api_key, cfg.clone(), opts.clone()) => result,
-                                _ = wake_bg.notified() => return,
+                                _ = wake_bg.notified() => {
+                                    preempted = true;
+                                    break;
+                                }
                             };
                             match res {
                                 Ok(conn) => {
                                     if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                         cds.remove(&provider_kind);
                                     }
+                                    connected_provider_kind = Some(provider_kind);
                                     if timer.trace.resumed && !conn.resumed {
                                         timer.trace.resumed = false;
                                         timer.trace.resume_fallback_reason = conn
@@ -3024,8 +3093,13 @@ impl QuackApplianceController {
                                     let eligible = quack_agent::is_gemini_fallback_error(&err);
                                     last_err = err;
                                     if has_more && eligible {
+                                        let reason_tag = if quack_agent::voice::is_billing_or_quota_error(&last_err) {
+                                            "gemini_quota_or_auth"
+                                        } else {
+                                            "gemini_transport_error"
+                                        };
                                         let cooldown = Self::voice_provider_cooldown_duration(
-                                            "gemini_quota_or_auth",
+                                            reason_tag,
                                             &last_err,
                                         );
                                         if let Ok(mut cds) = provider_cooldowns_bg.lock() {
@@ -3039,9 +3113,9 @@ impl QuackApplianceController {
                                             event = "voice_provider_fallback",
                                             from = "gemini",
                                             to = next_provider,
-                                            reason = "gemini_quota_or_auth",
+                                            reason = reason_tag,
                                             cooldown_secs = cooldown.as_secs();
-                                            "Gemini Live unavailable; falling back to {next_provider} (cooldown {}s)",
+                                            "Gemini Live unavailable ({reason_tag}); falling back to {next_provider} (cooldown {}s)",
                                             cooldown.as_secs()
                                         );
                                         continue;
@@ -3052,11 +3126,30 @@ impl QuackApplianceController {
                         }
                     }
                 }
-                connected_session.ok_or(last_err)
+                if preempted {
+                    ConnectOutcome::Preempted
+                } else {
+                    match connected_session {
+                        Some(s) => ConnectOutcome::Connected(s),
+                        None => ConnectOutcome::Failed(last_err),
+                    }
+                }
             };
             let session = match connection {
-                Ok(session) => session,
-                Err(err) => {
+                ConnectOutcome::Connected(session) => session,
+                ConnectOutcome::Preempted => {
+                    let mut capture = capture_bg.lock().unwrap();
+                    if capture.request.used_memory() {
+                        dialogue(DialogueUpdate::ForgetThread);
+                    }
+                    capture.cancel();
+                    timer.trace.error_kind = Some("connect_preempted".to_string());
+                    stamp_live_acoustics(&mut timer.trace);
+                    runtime.ctx.traces.push(timer.finish("cancelled"));
+                    drop(activity);
+                    return;
+                }
+                ConnectOutcome::Failed(err) => {
                     let mut capture = capture_bg.lock().unwrap();
                     if capture.request.used_memory() {
                         dialogue(DialogueUpdate::ForgetThread);
@@ -3336,6 +3429,8 @@ impl QuackApplianceController {
             let mut opening_guard = OpeningResponseAudioGuard::default();
             let mut consecutive_zero_pcm_bytes = 0usize;
             let mut silent_ack_close_deadline: Option<tokio::time::Instant> = None;
+            let mut post_eos_response_deadline: Option<tokio::time::Instant> = None;
+            const POST_EOS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
             let finish_dialogue = |heard: String,
                                    answer: String,
                                    playback_pending,
@@ -3728,6 +3823,11 @@ impl QuackApplianceController {
                             }
                         }, if opening_flush_deadline.is_some() => LoopAction::OpeningGuardTimeout,
                         _ = async {
+                            if let Some(deadline) = post_eos_response_deadline {
+                                tokio::time::sleep_until(deadline).await;
+                            }
+                        }, if post_eos_response_deadline.is_some() => LoopAction::PostEosTimeout,
+                        _ = async {
                             if let Some(deadline) = silent_ack_close_deadline {
                                 tokio::time::sleep_until(deadline).await;
                             }
@@ -3804,6 +3904,24 @@ impl QuackApplianceController {
                             &stream_bg,
                         );
                         break;
+                    }
+                    LoopAction::PostEosTimeout => {
+                        post_eos_response_deadline = None;
+                        let no_response = !provider_responded_in_turn
+                            && !succeeded_domain_tool_in_turn
+                            && in_flight_tools.is_empty();
+                        if no_response && !self_echo_suppressed_in_turn {
+                            timer.trace.error_kind = Some("post_eos_timeout".to_string());
+                            log::warn!(
+                                event = "quack_voice_post_eos_timeout",
+                                turn_id = turn_id,
+                                error_kind = "post_eos_timeout",
+                                server_vad_eos_ms = timer.trace.server_vad_eos_ms;
+                                "Direct voice provider produced no response within post-EOS deadline"
+                            );
+                            outcome_ok = false;
+                            break;
+                        }
                     }
                     LoopAction::OpeningGuardTimeout => {
                         let transport_meta = session.take_suppressed_meta_asr_output();
@@ -4001,6 +4119,7 @@ impl QuackApplianceController {
                     LoopAction::PlaybackComplete => {
                         flush_draining_barge_in_vad();
                         silent_ack_close_deadline = None;
+                        post_eos_response_deadline = None;
                         prefetch_deadline = None;
                         prefetcher.reset();
                         post_tool_stray_fence.start_window(Instant::now());
@@ -4201,6 +4320,7 @@ impl QuackApplianceController {
                                         json!({
                                             "ok": false,
                                             "superseded": true,
+                                            "silent_ack": true,
                                             "reason": "media.stop"
                                         }),
                                     );
@@ -4612,6 +4732,11 @@ impl QuackApplianceController {
                             wedged_signal_bg.store(true, Ordering::Release);
                         }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
+                            if post_eos_response_deadline.is_some() {
+                                post_eos_response_deadline = Some(
+                                    tokio::time::Instant::now() + POST_EOS_RESPONSE_TIMEOUT,
+                                );
+                            }
                             let spoken_langs = runtime.ctx.locale().spoken_languages;
                             let delta_safe =
                                 quack_agent::sanitize_input_transcript(&delta, &spoken_langs)
@@ -4660,6 +4785,7 @@ impl QuackApplianceController {
                                         );
                                     }
                                     self_echo_suppressed_in_turn = true;
+                                    post_eos_response_deadline = None;
                                     saw_user_input_transcript = false;
                                     saw_input_transcript_bg.store(false, Ordering::Release);
                                     opening_guard.suppress_as_meta_asr();
@@ -4708,6 +4834,7 @@ impl QuackApplianceController {
                             dialogue(DialogueUpdate::Heard(safe_heard));
                         }
                         Ok(Some(VoiceEvent::InputSpeechEnded)) => {
+                            local_barge_in_suppress_output = false;
                             if runtime.ctx.sessions.is_turn_current(turn_id)
                                 && !turn_complete_pending
                             {
@@ -4724,6 +4851,24 @@ impl QuackApplianceController {
                                 }
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_server_vad_eos();
+                                if !thinking_notified
+                                    && !speaking_notified
+                                    && audio_drain_rx.is_none()
+                                    && silent_ack_close_deadline.is_none()
+                                    && !post_tool_output_suppressed
+                                {
+                                    thinking_notified = true;
+                                    begin_current_turn_barge_in_window();
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
+                                }
+                                if !provider_responded_in_turn
+                                    && !succeeded_domain_tool_in_turn
+                                    && in_flight_tools.is_empty()
+                                {
+                                    post_eos_response_deadline = Some(
+                                        tokio::time::Instant::now() + POST_EOS_RESPONSE_TIMEOUT,
+                                    );
+                                }
                             }
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
@@ -4784,6 +4929,7 @@ impl QuackApplianceController {
                                         );
                                     }
                                     self_echo_suppressed_in_turn = true;
+                                    post_eos_response_deadline = None;
                                     saw_user_input_transcript = false;
                                     saw_input_transcript_bg.store(false, Ordering::Release);
                                     opening_guard.suppress_as_meta_asr();
@@ -4852,6 +4998,7 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
+                            post_eos_response_deadline = None;
                             if !finalized_input {
                                 capture_bg.lock().unwrap().seal_before_input_final(
                                     audio_drain_rx.is_some() || turn_complete_pending,
@@ -4981,12 +5128,16 @@ impl QuackApplianceController {
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                stamp_end_of_speech_once(&mut timer);
+                                if timer.trace.local_vad_eos_ms.is_none() {
+                                    stamp_end_of_speech_once(&mut timer);
+                                }
                             } else if !thinking_notified && !speaking_notified {
                                 thinking_notified = true;
                                 note_server_input_ended();
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                stamp_end_of_speech_once(&mut timer);
+                                if timer.trace.local_vad_eos_ms.is_none() {
+                                    stamp_end_of_speech_once(&mut timer);
+                                }
                                 begin_current_turn_barge_in_window();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                             }
@@ -5029,6 +5180,7 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                            post_eos_response_deadline = None;
                             pending_sound_release_deadline = None;
                             if !finalized_input {
                                 capture_bg.lock().unwrap().seal_before_input_final(
@@ -5198,6 +5350,7 @@ impl QuackApplianceController {
                             name,
                             mut arguments,
                         })) => {
+                            post_eos_response_deadline = None;
                             mark_setup_ready();
                             if cancel_bg.load(Ordering::Acquire)
                                 || !runtime.ctx.sessions.is_turn_current(turn_id)
@@ -5234,6 +5387,7 @@ impl QuackApplianceController {
                                     json!({
                                         "ok": false,
                                         "superseded": true,
+                                        "silent_ack": true,
                                         "reason": "barge_in"
                                     }),
                                 );
@@ -5259,6 +5413,7 @@ impl QuackApplianceController {
                                     json!({
                                         "ok": false,
                                         "superseded": true,
+                                        "silent_ack": true,
                                         "reason": "self_echo"
                                     }),
                                 );
@@ -5411,6 +5566,7 @@ impl QuackApplianceController {
                                     json!({
                                         "ok": false,
                                         "superseded": true,
+                                        "silent_ack": true,
                                         "reason": "media.stop"
                                     }),
                                 );
@@ -5721,7 +5877,10 @@ impl QuackApplianceController {
                             if interrupted_playback {
                                 dialogue(DialogueUpdate::PlaybackSettled);
                             }
-                            pending_interrupted_turn_complete = !is_local_barge_in || !interrupted_playback;
+                            pending_interrupted_turn_complete =
+                                !session.drops_aborted_output_internally()
+                                    && (!is_local_barge_in || !interrupted_playback);
+                            post_eos_response_deadline = None;
                             prefetch_deadline = None;
                             prefetcher.reset();
                             silent_ack_request_end = None;
@@ -5916,7 +6075,10 @@ impl QuackApplianceController {
                             defer_end_until_reply = false;
                             turn_tool_outcomes.clear();
                             pill_bridge.clear();
-                            local_barge_in_suppress_output = is_local_barge_in && !interrupted_playback;
+                            local_barge_in_suppress_output =
+                                !session.drops_aborted_output_internally()
+                                    && is_local_barge_in
+                                    && !interrupted_playback;
                             sound_boundary.store(0, Ordering::Release);
                             opening_guard.reset();
                             consecutive_zero_pcm_bytes = 0;
@@ -5951,6 +6113,7 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::TurnComplete)) => {
+                            post_eos_response_deadline = None;
                             if std::mem::take(&mut pending_interrupted_turn_complete)
                                 && !provider_responded_in_turn && in_flight_tools.is_empty()
                                 && audio_feeder.is_none() && answer.is_empty()
@@ -6496,6 +6659,55 @@ impl QuackApplianceController {
             let idle_after_confirmed_speech =
                 speech_seen_before_idle_bg.load(Ordering::Acquire);
             let no_response = !provider_responded_in_turn && !succeeded_domain_tool_in_turn;
+            if outcome_ok
+                && no_response
+                && timer.trace.server_vad_eos_ms.is_some()
+                && !cancel_bg.load(Ordering::Acquire)
+                && !go_away_rotated
+                && !not_addressed_closed
+                && !closed_for_terminal_action
+                && !closed_for_silent_ack
+                && !self_echo_suppressed_in_turn
+            {
+                outcome_ok = false;
+                if timer.trace.error_kind.is_none() {
+                    timer.trace.error_kind = Some("post_eos_no_response".to_string());
+                }
+                log::warn!(
+                    event = "quack_voice_post_eos_no_response",
+                    turn_id = turn_id,
+                    server_vad_eos_ms = timer.trace.server_vad_eos_ms;
+                    "Voice session exited after server VAD EOS with no provider response"
+                );
+            }
+            if !outcome_ok
+                && !cancel_bg.load(Ordering::Acquire)
+                && !go_away_rotated
+                && !not_addressed_closed
+                && !closed_for_terminal_action
+                && !closed_for_silent_ack
+                && !self_echo_suppressed_in_turn
+                && let Some(provider_kind) = connected_provider_kind
+                && let Some(cooldown) = Self::post_connect_failure_cooldown(
+                    timer.trace.error_kind.as_deref(),
+                    no_response,
+                )
+            {
+                if let Ok(mut cds) = provider_cooldowns_bg.lock() {
+                    cds.insert(provider_kind, Instant::now() + cooldown);
+                }
+                runtime.ctx.record_voice_provider_cooldown(
+                    active_usage_provider,
+                    cooldown.as_secs(),
+                );
+                log::warn!(
+                    event = "voice_provider_post_connect_cooldown",
+                    provider = active_usage_provider,
+                    error_kind = timer.trace.error_kind.as_deref(),
+                    cooldown_secs = cooldown.as_secs();
+                    "Cooled down voice provider after post-connect stream failure with no response"
+                );
+            }
             // Only declare a resumed session wedged when provider-side evidence exists
             // (`InputTranscript`, `ResumeUnavailable`, or spurious pre-output `Interrupted`).
             // Local VAD ambient chatter without `saw_user_input_transcript` must NOT wipe the
@@ -6551,8 +6763,8 @@ impl QuackApplianceController {
                     }
                 }
                 sound_boundary.store(0, Ordering::Release);
+                runtime.ctx.sessions.mark_closed();
             }
-            runtime.ctx.sessions.mark_closed();
             uplink_task.abort();
             let _ = session.close().await;
 
@@ -7757,7 +7969,24 @@ fn classify_voice_error(msg: &str) -> String {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {
         "timeout".to_string()
-    } else if lower.contains("tls") || lower.contains("handshake") {
+    } else if lower.contains("ssrf")
+        || lower.contains("url blocked")
+        || lower.contains("blocked url")
+    {
+        "ssrf_blocked".to_string()
+    } else if lower.contains("reset without closing handshake")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("ws_reset")
+    {
+        "ws_reset".to_string()
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("rustls")
+        || lower.contains("certificate")
+        || lower.contains("invalid dnsname")
+    {
         "tls_handshake".to_string()
     } else if lower.contains("connect") || lower.contains("dns") {
         "connect_failed".to_string()
@@ -7766,6 +7995,24 @@ fn classify_voice_error(msg: &str) -> String {
     } else {
         "provider_error".to_string()
     }
+}
+
+fn word_contains_secret_token(word: &str, lower: &str) -> bool {
+    if word.contains("AIza") || lower.contains("?key=") || lower.contains("&key=") {
+        return true;
+    }
+    word.split(|c: char| {
+        matches!(
+            c,
+            '=' | ':' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '/'
+        )
+    })
+    .any(|seg| {
+        (seg.starts_with("sk-") && seg.len() > 3)
+            || (seg.starts_with("xai-") && seg.len() > 4)
+            || (seg.starts_with("orin_") && seg.len() > 5)
+            || (seg.starts_with("eyJ") && seg.len() >= 6)
+    })
 }
 
 fn redact_voice_error_for_log(msg: &str) -> String {
@@ -7817,7 +8064,7 @@ fn redact_voice_error_for_log(msg: &str) -> String {
                 }
             }
             safe.push("[REDACTED]");
-        } else if word.contains("AIza") || lower.contains("?key=") || lower.contains("&key=") {
+        } else if word_contains_secret_token(word, &lower) {
             safe.push("[REDACTED]");
         } else {
             safe.push(word);
@@ -9220,6 +9467,7 @@ mod capture_tests {
         sent_silent_contexts: std::sync::Mutex<Vec<String>>,
         pending_batch_ids: std::sync::Mutex<Vec<String>>,
         explicit_barge_in_interrupt: bool,
+        drops_aborted_internally: bool,
         interrupt_calls: std::sync::atomic::AtomicUsize,
     }
 
@@ -9241,6 +9489,7 @@ mod capture_tests {
                 sent_silent_contexts: std::sync::Mutex::new(Vec::new()),
                 pending_batch_ids: std::sync::Mutex::new(Vec::new()),
                 explicit_barge_in_interrupt: false,
+                drops_aborted_internally: false,
                 interrupt_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
@@ -9248,6 +9497,15 @@ mod capture_tests {
         fn with_explicit_barge_in_interrupt(mut self) -> Self {
             self.explicit_barge_in_interrupt = true;
             self
+        }
+
+        fn with_drops_aborted_internally(mut self) -> Self {
+            self.drops_aborted_internally = true;
+            self
+        }
+
+        fn push_eof(&self) {
+            let _ = self.tx.send(Ok(None));
         }
 
         fn register_batch(&self, ids: &[&str]) {
@@ -9345,6 +9603,9 @@ mod capture_tests {
         }
         fn requires_explicit_local_barge_in_interrupt(&self) -> bool {
             self.explicit_barge_in_interrupt
+        }
+        fn drops_aborted_output_internally(&self) -> bool {
+            self.drops_aborted_internally
         }
         async fn interrupt(&self) -> Result<(), String> {
             self.interrupt_calls.fetch_add(1, Ordering::AcqRel);
@@ -14792,6 +15053,338 @@ mod capture_tests {
             session.interrupt_calls.load(Ordering::Acquire) >= 1,
             "local barge-in must invoke session.interrupt() to cancel Codex/Grok generations"
         );
+        handle.cancel(&controller);
+    }
+
+    #[test]
+    fn classify_voice_error_distinguishes_ws_reset_tls_and_ssrf_blocked() {
+        assert_eq!(
+            classify_voice_error("Connection reset without closing handshake"),
+            "ws_reset"
+        );
+        assert_eq!(
+            classify_voice_error("IO error: connection reset by peer"),
+            "ws_reset"
+        );
+        assert_eq!(classify_voice_error("broken pipe while writing"), "ws_reset");
+        assert_eq!(classify_voice_error("unexpected eof on socket"), "ws_reset");
+        assert_eq!(classify_voice_error("ws_reset during turn"), "ws_reset");
+        assert_eq!(
+            classify_voice_error("local realtime URL blocked: SSRF private host"),
+            "ssrf_blocked"
+        );
+        assert_eq!(classify_voice_error("blocked url scheme"), "ssrf_blocked");
+        assert_eq!(
+            classify_voice_error("rustls invalid dnsname error"),
+            "tls_handshake"
+        );
+        assert_eq!(
+            classify_voice_error("TLS certificate verify failed"),
+            "tls_handshake"
+        );
+        assert_eq!(
+            classify_voice_error("websocket handshake failed"),
+            "provider_error",
+            "bare 'handshake' must not misclassify as tls_handshake"
+        );
+        assert_eq!(
+            classify_voice_error("HTTP 429 rate_limit_exceeded"),
+            "billing_depleted"
+        );
+    }
+
+    #[test]
+    fn redact_voice_error_for_log_scrubs_sk_xai_orin_and_jwt_without_false_positives() {
+        let msg = "auth failed sk-proj-abc123 xai-secret-999 orin_tok_12345 \
+                   token=eyJhbGciOiJIUzI1NiJ9.payload.sig disk-full task-cancelled";
+        let safe = redact_voice_error_for_log(msg);
+        for leaked in [
+            "sk-proj",
+            "abc123",
+            "xai-secret",
+            "orin_tok",
+            "eyJhbGci",
+            "payload",
+        ] {
+            assert!(!safe.contains(leaked), "secret leaked in {safe:?}");
+        }
+        assert!(safe.contains("disk-full"), "false positive redaction in {safe:?}");
+        assert!(safe.contains("task-cancelled"), "false positive redaction in {safe:?}");
+    }
+
+    #[test]
+    fn voice_provider_cooldown_and_post_connect_cooldown_durations() {
+        assert_eq!(
+            QuackApplianceController::voice_provider_cooldown_duration(
+                "codex_transport_error",
+                "HTTP 503 service unavailable"
+            ),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            QuackApplianceController::voice_provider_cooldown_duration(
+                "gemini_transport_error",
+                "ws 1011 connection reset"
+            ),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            QuackApplianceController::voice_provider_cooldown_duration(
+                "quota_exhausted",
+                "HTTP 429 rate_limit_exceeded"
+            ),
+            Duration::from_secs(15 * 60)
+        );
+        assert_eq!(
+            QuackApplianceController::post_connect_failure_cooldown(Some("ws_reset"), true),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            QuackApplianceController::post_connect_failure_cooldown(Some("post_eos_timeout"), true),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            QuackApplianceController::post_connect_failure_cooldown(
+                Some("post_eos_no_response"),
+                true
+            ),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            QuackApplianceController::post_connect_failure_cooldown(Some("billing_depleted"), true),
+            Some(Duration::from_secs(15 * 60))
+        );
+        assert_eq!(
+            QuackApplianceController::post_connect_failure_cooldown(Some("ws_reset"), false),
+            None
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn input_speech_ended_emits_thinking_and_exits_error_on_post_eos_no_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_eof();
+        controller.inject_qa_voice(session);
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+
+        let mut saw_thinking = false;
+        let mut done_ok = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && done_ok.is_none() {
+            if let Ok(ev) = core_rx.recv_timeout(Duration::from_millis(50)) {
+                match ev {
+                    CoreEvent::QuackVoiceThinking => saw_thinking = true,
+                    CoreEvent::QuackVoiceDone { ok, .. } => done_ok = Some(ok),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_thinking, "InputSpeechEnded must emit QuackVoiceThinking");
+        assert_eq!(
+            done_ok,
+            Some(false),
+            "post-EOS exit with no response must fail, never ok"
+        );
+        let traces = controller.runtime.ctx.traces.recent(4);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].status, "error");
+        assert_eq!(
+            traces[0].error_kind.as_deref(),
+            Some("post_eos_no_response")
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn drops_aborted_output_internally_skips_local_barge_in_suppression_and_eos_clears_latch() {
+        // 1. Transport with drops_aborted_output_internally=true: local barge-in does not arm
+        //    local_barge_in_suppress_output or pending_interrupted_turn_complete.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(
+            ScriptedResultVoiceSession::new()
+                .with_explicit_barge_in_interrupt()
+                .with_drops_aborted_internally(),
+        );
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("Hello".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![17u8; 4_800]));
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        handle.local_barge_in(&controller);
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Immediately send new reply audio + TurnComplete WITHOUT InputTranscriptComplete first.
+        session.push_ok(VoiceEvent::OutputTranscript("New answer after barge-in.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![23u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_turn2_audio = false;
+        while Instant::now() < deadline {
+            let traces = controller.runtime.ctx.traces.recent(5);
+            if traces.len() >= 2 && traces[0].first_audio_ms.is_some() {
+                saw_turn2_audio = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_turn2_audio,
+            "drops_aborted_output_internally session must deliver Turn 2 audio + TurnComplete without suppression: {:?}",
+            controller.runtime.ctx.traces.recent(5)
+        );
+        handle.cancel(&controller);
+        while core_rx.try_recv().is_ok() {}
+
+        // 2. Transport with drops_aborted_output_internally=false: InputSpeechEnded clears
+        //    local_barge_in_suppress_output so Turn 2 audio plays cleanly.
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(ScriptedResultVoiceSession::new());
+        session2.push_ok(VoiceEvent::SessionReady);
+        session2.push_ok(VoiceEvent::InputTranscript("First".into()));
+        session2.push_ok(VoiceEvent::AudioPcm24k(vec![17u8; 4_800]));
+        controller.inject_qa_voice(session2.clone());
+
+        let handle2 = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx2, ui_tx2, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        handle2.local_barge_in(&controller);
+        std::thread::sleep(Duration::from_millis(80));
+
+        // InputSpeechEnded clears local_barge_in_suppress_output before OutputTranscript/Audio.
+        session2.push_ok(VoiceEvent::InputSpeechEnded);
+        session2.push_ok(VoiceEvent::OutputTranscript("Second answer.".into()));
+        session2.push_ok(VoiceEvent::AudioPcm24k(vec![29u8; 4_800]));
+        session2.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut saw_cleared = false;
+        while Instant::now() < deadline2 {
+            let traces = controller.runtime.ctx.traces.recent(10);
+            if traces.iter().filter(|t| t.trigger.as_deref() == Some("barge_in") && t.first_audio_ms.is_some()).count() >= 2 {
+                saw_cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_cleared,
+            "InputSpeechEnded must clear local_barge_in_suppress_output: {:?}",
+            controller.runtime.ctx.traces.recent(10)
+        );
+        handle2.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn stale_turn_exit_does_not_clobber_newer_turn_session_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        controller.inject_qa_voice(session.clone());
+
+        let _handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Advance to a newer turn and mark it connected BEFORE turn 1 exits.
+        let newer_turn_id = controller.runtime.ctx.sessions.begin_turn();
+        controller.runtime.ctx.sessions.mark_connected();
+        session.push_eof();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !session.is_closed() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(session.is_closed());
+        assert!(
+            controller.runtime.ctx.sessions.is_turn_current(newer_turn_id),
+            "stale turn exit must not clobber newer turn"
+        );
+        assert!(
+            controller.runtime.ctx.sessions.status().connected,
+            "stale turn exit must not call mark_closed() on a newer connected session"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn superseded_barge_in_tool_response_includes_silent_ack_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("Play a duck".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![17u8; 4_800]));
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        handle.local_barge_in(&controller);
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Stale ToolCall arriving after local barge-in before new user speech gets superseded.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "stale_call_1".into(),
+            name: "clock.now".into(),
+            arguments: json!({}),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && session.tool_responses.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let responses = session.tool_responses.lock().unwrap().clone();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].2["superseded"], json!(true));
+        assert_eq!(responses[0].2["silent_ack"], json!(true));
         handle.cancel(&controller);
     }
 }

@@ -99,6 +99,11 @@ impl PcmUplinkBatcher {
         (self.buf.len() / PCM16_16K_BYTES_PER_MS) as u32
     }
 
+    /// Number of PCM bytes currently buffered in the batcher.
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Drop anything buffered (e.g. on barge-in / cancel).
     pub fn clear(&mut self) {
         self.buf.clear();
@@ -870,9 +875,34 @@ pub trait VoiceSession: Send + Sync {
     fn requires_explicit_local_barge_in_interrupt(&self) -> bool {
         false
     }
+    /// Whether this transport already discards trailing audio/transcript/tool events from an
+    /// aborted or interrupted response internally (true for Codex, Modular, Realtime, and Grok),
+    /// so the voice bridge does not need to arm cross-turn `local_barge_in_suppress_output` /
+    /// `pending_interrupted_turn_complete` latches.
+    fn drops_aborted_output_internally(&self) -> bool {
+        false
+    }
     async fn interrupt(&self) -> Result<(), String>;
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String>;
     async fn close(&self) -> Result<(), String>;
+}
+
+/// Returns `true` when a tool response JSON payload requests a silent acknowledgement
+/// without generating a follow-up spoken reply across voice transports.
+pub fn is_silent_tool_response_payload(val: &Value) -> bool {
+    if val.get("silent_ack").and_then(Value::as_bool) == Some(true)
+        || val.get("suppress_speech").and_then(Value::as_bool) == Some(true)
+        || val.get("deduplicated").and_then(Value::as_bool) == Some(true)
+        || val.get("superseded").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if val.get("status").and_then(Value::as_str) == Some("already_applied") {
+        return true;
+    }
+    val.get("instruction")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.to_ascii_lowercase().contains("stay silent"))
 }
 
 pub(crate) fn ensure_rustls_crypto_provider() {
@@ -893,7 +923,20 @@ use endpoint_io::{EndpointIo, PendingAudio};
 type VoiceTransport = MaybeTlsStream<tokio::net::TcpStream>;
 type RawWs = tokio_tungstenite::WebSocketStream<EndpointIo<VoiceTransport>>;
 
+const VOICE_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn connect_voice_websocket(url: &str) -> Result<RawWs, String> {
+    tokio::time::timeout(VOICE_WS_CONNECT_TIMEOUT, connect_voice_websocket_inner(url))
+        .await
+        .map_err(|_| {
+            format!(
+                "voice WebSocket connect timed out after {}s",
+                VOICE_WS_CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+}
+
+async fn connect_voice_websocket_inner(url: &str) -> Result<RawWs, String> {
     let request = url.into_client_request().map_err(|err| err.to_string())?;
     let uri = request.uri();
     let host = uri.host().ok_or("voice WebSocket URL has no host")?;
@@ -1304,7 +1347,7 @@ pub fn is_billing_or_quota_error(msg: &str) -> bool {
         .filter(|w| !w.is_empty())
         .collect();
     let has_http_auth_or_billing_code = tokens.iter().enumerate().any(|(i, &tok)| {
-        if !matches!(tok, "401" | "402" | "403") {
+        if !matches!(tok, "401" | "402" | "403" | "429") {
             return false;
         }
         let prev1 = i.checked_sub(1).and_then(|j| tokens.get(j)).copied();
@@ -1326,6 +1369,7 @@ pub fn is_billing_or_quota_error(msg: &str) -> bool {
             ("401", Some("unauthorized"))
                 | ("402", Some("payment"))
                 | ("403", Some("forbidden"))
+                | ("429", Some("too" | "rate" | "quota" | "resource"))
         );
         preceded_by_http_or_status || followed_by_reason
     });
@@ -1337,7 +1381,9 @@ pub fn is_billing_or_quota_error(msg: &str) -> bool {
             "exceeded your current quota",
             "resource_exhausted",
             "insufficient quota",
+            "insufficient_quota",
             "quota exceeded",
+            "rate_limit_exceeded",
             "api key",
             "permission_denied",
             "unauthenticated",
@@ -2194,6 +2240,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
     }
 
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if let Some(evt) = self.queue.lock().await.pop_front() {
                 match &evt {
@@ -2247,7 +2294,7 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                 return Ok(Some(evt));
             }
             let mut src = self.source.lock().await;
-            let frame = tokio::time::timeout(timeout, src.next())
+            let frame = tokio::time::timeout_at(deadline, src.next())
                 .await
                 .map_err(|_| "tungstenite next_event timed out".to_string())?;
             match frame {
@@ -5727,5 +5774,109 @@ mod tests {
             setup["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"],
             json!(300)
         );
+    }
+
+    #[test]
+    fn is_billing_or_quota_error_catches_429_insufficient_quota_and_rate_limit_exceeded() {
+        for err in [
+            "HTTP 429 Too Many Requests",
+            "HTTP/1.1 429",
+            "status 429",
+            "429 rate limited",
+            "insufficient_quota: check billing",
+            "error code: rate_limit_exceeded",
+        ] {
+            assert!(
+                is_billing_or_quota_error(err),
+                "expected billing/quota classification for {err:?}"
+            );
+        }
+        for benign in [
+            "request 429 timed out",
+            "closed after 429ms",
+            "internal server error",
+        ] {
+            assert!(
+                !is_billing_or_quota_error(benign),
+                "unexpected billing/quota false positive for {benign:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_silent_tool_response_payload_covers_all_silent_ack_signals() {
+        for silent in [
+            json!({"silent_ack": true}),
+            json!({"suppress_speech": true}),
+            json!({"deduplicated": true}),
+            json!({"superseded": true}),
+            json!({"status": "already_applied"}),
+            json!({"instruction": "Action completed; STAY SILENT."}),
+        ] {
+            assert!(
+                is_silent_tool_response_payload(&silent),
+                "expected silent tool response for {silent}"
+            );
+        }
+        assert!(!is_silent_tool_response_payload(&json!({
+            "ok": true,
+            "status": "ok",
+            "temp_c": 22
+        })));
+    }
+
+    #[tokio::test]
+    async fn next_event_enforces_single_outer_deadline_across_ignored_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _setup = ws.next().await;
+            ws.send(Message::Text(json!({"setupComplete": {}}).to_string().into()))
+                .await
+                .unwrap();
+            for _ in 0..12 {
+                if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        let url = format!("ws://{addr}");
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_GEMINI_LIVE_MODEL.into(),
+            system_instruction: "test".into(),
+            voice: DEFAULT_GEMINI_LIVE_VOICE.into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let sess = TungsteniteGeminiLiveSession::connect_to_url_with_options(
+            &url,
+            "",
+            cfg,
+            VoiceConnectOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(1)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+
+        let started = std::time::Instant::now();
+        let err = sess
+            .next_event(Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.contains("timed out"), "unexpected err: {err}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "ping frames must not reset next_event outer deadline (took {elapsed:?})"
+        );
+        let _ = sess.close().await;
+        server.await.unwrap();
     }
 }

@@ -33,7 +33,8 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use crate::security::{HttpSchemePolicy, SsrfPolicy, validate_ws_or_http_ssrf_url};
 use crate::voice::{
     PcmUplinkBatcher, VoiceEvent, VoiceFrameAuthorizer, VoiceSession, VoiceSessionConfig,
-    ensure_rustls_crypto_provider, sanitize_output_transcript_delta,
+    ensure_rustls_crypto_provider, is_silent_tool_response_payload,
+    sanitize_output_transcript_delta,
 };
 use crate::voice_xai_grok::to_grok_realtime_tools;
 
@@ -288,10 +289,17 @@ impl RealtimeToolBatchState {
     }
 
     fn record_or_buffer_tool_call(&mut self, ev: VoiceEvent) -> Option<VoiceEvent> {
+        if self.response_aborted
+            && matches!(
+                ev,
+                VoiceEvent::AudioPcm24k(_)
+                    | VoiceEvent::OutputTranscript(_)
+                    | VoiceEvent::ToolCall { .. }
+            )
+        {
+            return None;
+        }
         if let VoiceEvent::ToolCall { ref call_id, .. } = ev {
-            if self.response_aborted {
-                return None;
-            }
             if !self.unanswered_call_ids.iter().any(|id| id == call_id) {
                 self.unanswered_call_ids.push(call_id.clone());
             }
@@ -369,10 +377,14 @@ fn is_benign_realtime_race_error(code: &str, message: &str) -> bool {
     let m = message.trim().to_ascii_lowercase();
     matches!(
         c.as_str(),
-        "input_audio_buffer_commit_empty" | "response_cancel_not_active"
+        "input_audio_buffer_commit_empty"
+            | "response_cancel_not_active"
+            | "conversation_already_has_active_response"
     ) || m.contains("buffer too small")
         || m.contains("input_audio_buffer_commit_empty")
         || m.contains("no active response")
+        || m.contains("conversation_already_has_active_response")
+        || m.contains("already has an active response")
 }
 
 fn response_done_has_function_call(parsed: &Value) -> bool {
@@ -385,21 +397,6 @@ fn response_done_has_function_call(parsed: &Value) -> bool {
                 .iter()
                 .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
         })
-}
-
-fn is_silent_tool_output(val: &Value) -> bool {
-    if val.get("silent_ack").and_then(Value::as_bool) == Some(true)
-        || val.get("suppress_speech").and_then(Value::as_bool) == Some(true)
-        || val.get("deduplicated").and_then(Value::as_bool) == Some(true)
-    {
-        return true;
-    }
-    if val.get("status").and_then(Value::as_str) == Some("already_applied") {
-        return true;
-    }
-    val.get("instruction")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.to_ascii_lowercase().contains("stay silent"))
 }
 
 /// Parse one OpenAI-Standard Realtime WebSocket JSON frame into ordered [`VoiceEvent`]s.
@@ -471,6 +468,23 @@ pub fn parse_local_realtime_frame(
                     transcript.to_string(),
                 )));
             }
+        }
+        "conversation.item.input_audio_transcription.failed" => {
+            let detail = parsed
+                .get("error")
+                .and_then(|e| e.get("message").or_else(|| e.get("code")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("input audio transcription failed");
+            log::warn!(
+                event = "local_realtime_input_transcription_failed",
+                detail = detail;
+                "local realtime input audio transcription failed"
+            );
+            out.push(VoiceEvent::Error(format!(
+                "input audio transcription failed: {detail}"
+            )));
         }
         "input_audio_buffer.speech_started" => {
             if let Some(flag) = assistant_speaking
@@ -562,22 +576,49 @@ pub fn parse_local_realtime_frame(
                 .get("response")
                 .and_then(|r| r.get("status"))
                 .and_then(Value::as_str);
-            if status == Some("failed") {
-                if let Some(err_msg) = parsed
-                    .get("response")
-                    .and_then(|r| r.get("status_details"))
-                    .and_then(|sd| sd.get("error"))
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
+            match status {
+                Some("failed") => {
+                    let err_msg = parsed
+                        .get("response")
+                        .and_then(|r| r.get("status_details"))
+                        .and_then(|sd| sd.get("error"))
+                        .and_then(|e| e.get("message").or_else(|| e.get("code")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("realtime response failed");
                     out.push(VoiceEvent::Error(err_msg.to_string()));
                 }
-            } else if !matches!(status, Some("cancelled" | "incomplete")) {
-                let is_tool_subturn = response_done_has_function_call(&parsed)
-                    || (had_tool_call && !spoke_after_tool);
-                if !is_tool_subturn {
+                Some("incomplete") => {
+                    let has_output = spoke_after_tool
+                        || parsed
+                            .get("response")
+                            .and_then(|r| r.get("output"))
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| !arr.is_empty());
+                    if has_output {
+                        out.push(VoiceEvent::TurnComplete);
+                    } else {
+                        let reason = parsed
+                            .get("response")
+                            .and_then(|r| r.get("status_details"))
+                            .and_then(|sd| sd.get("reason"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("realtime response incomplete with no output");
+                        out.push(VoiceEvent::Error(reason.to_string()));
+                    }
+                }
+                Some("cancelled") => {
                     out.push(VoiceEvent::TurnComplete);
+                }
+                _ => {
+                    let is_tool_subturn = response_done_has_function_call(&parsed)
+                        || (had_tool_call && !spoke_after_tool);
+                    if !is_tool_subturn {
+                        out.push(VoiceEvent::TurnComplete);
+                    }
                 }
             }
         }
@@ -809,7 +850,12 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
             return Ok(());
         }
         self.send_json(&json!({ "type": "input_audio_buffer.commit" }))
-            .await
+            .await?;
+        if !self.tool_batch.lock().unwrap().response_in_progress {
+            self.send_json(&json!({ "type": "response.create" }))
+                .await?;
+        }
+        Ok(())
     }
 
     async fn commit_audio_guarded(
@@ -819,16 +865,11 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
         if self.closed.load(Ordering::Acquire) {
             return Err("local realtime session is closed".into());
         }
-        let flushed = {
-            let mut batcher = self.batcher.lock().await;
-            batcher.flush()
-        };
-        if let Some(chunk) = flushed {
-            self.send_pcm_chunk(&chunk).await?;
-        }
         let mut sink = self.sink.lock().await;
-        let buffered = self.audio_bytes_since_commit.load(Ordering::Acquire);
-        if buffered < MIN_COMMIT_PCM16_BYTES {
+        let mut batcher = self.batcher.lock().await;
+        let already_sent = self.audio_bytes_since_commit.load(Ordering::Acquire);
+        let total_buffered = already_sent.saturating_add(batcher.buffered_len());
+        if total_buffered < MIN_COMMIT_PCM16_BYTES {
             return Ok(false);
         }
         let mut allowed = false;
@@ -842,6 +883,21 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
         if !ok || !allowed {
             return Ok(false);
         }
+        let flushed = batcher.flush();
+        drop(batcher);
+        if let Some(chunk) = flushed {
+            let b64 = BASE64_STANDARD.encode(&chunk);
+            sink.send(Message::Text(
+                json!({
+                    "type": "input_audio_buffer.append",
+                    "audio": b64,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .map_err(|e| format!("local realtime WS send error: {e}"))?;
+        }
         self.audio_bytes_since_commit.store(0, Ordering::Release);
         sink.send(Message::Text(
             json!({ "type": "input_audio_buffer.commit" })
@@ -850,6 +906,13 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
         ))
         .await
         .map_err(|e| format!("local realtime WS commit error: {e}"))?;
+        if !self.tool_batch.lock().unwrap().response_in_progress {
+            sink.send(Message::Text(
+                json!({ "type": "response.create" }).to_string().into(),
+            ))
+            .await
+            .map_err(|e| format!("local realtime WS response.create error: {e}"))?;
+        }
         Ok(true)
     }
 
@@ -901,7 +964,7 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
         }
         let mut recorded = Vec::with_capacity(responses.len());
         for (call_id, name, mut resp_val) in responses {
-            let silent = is_silent_tool_output(&resp_val)
+            let silent = is_silent_tool_response_payload(&resp_val)
                 || crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
                     &name, &resp_val,
                 );
@@ -966,6 +1029,10 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
     }
 
     fn requires_explicit_local_barge_in_interrupt(&self) -> bool {
+        true
+    }
+
+    fn drops_aborted_output_internally(&self) -> bool {
         true
     }
 
@@ -1045,8 +1112,11 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
                     {
                         let mut batch = self.tool_batch.lock().unwrap();
                         for ev in raw_events {
+                            let is_audio = matches!(ev, VoiceEvent::AudioPcm24k(_));
                             if let Some(pass_through) = batch.record_or_buffer_tool_call(ev) {
                                 events.push(pass_through);
+                            } else if is_audio && batch.response_aborted {
+                                self.assistant_speaking.store(false, Ordering::Release);
                             }
                         }
                     }
@@ -1056,17 +1126,21 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
                         events.push(VoiceEvent::Interrupted);
                     }
                     if parsed_ev_type == Some("response.done") {
-                        let aborted = matches!(
-                            parsed
-                                .as_ref()
-                                .and_then(|v| v.get("response"))
-                                .and_then(|r| r.get("status"))
-                                .and_then(Value::as_str),
-                            Some("cancelled" | "failed" | "incomplete")
-                        );
-                        let (flushed_calls, ready, was_aborted) =
-                            self.tool_batch.lock().unwrap().on_response_done(aborted);
-                        if was_aborted {
+                        let status = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("response"))
+                            .and_then(|r| r.get("status"))
+                            .and_then(Value::as_str);
+                        let aborted = matches!(status, Some("cancelled" | "failed" | "incomplete"));
+                        let (flushed_calls, ready, was_aborted, was_locally_aborted) = {
+                            let mut batch = self.tool_batch.lock().unwrap();
+                            let locally_aborted = batch.response_aborted;
+                            let (flushed, ready, was_aborted) = batch.on_response_done(aborted);
+                            (flushed, ready, was_aborted, locally_aborted)
+                        };
+                        if was_locally_aborted
+                            || (was_aborted && !matches!(status, Some("incomplete" | "cancelled")))
+                        {
                             events.retain(|e| !matches!(e, VoiceEvent::TurnComplete));
                         }
                         if !flushed_calls.is_empty() {
@@ -1214,14 +1288,17 @@ mod tests {
                 .await
                 .unwrap();
 
-            // 2. Receive PCM append + explicit commit -> emit transcription + tool call
+            // 2. Receive PCM append + explicit commit + response.create -> emit transcription + tool call
             let mut saw_append = false;
+            let mut saw_commit = false;
             while let Some(Ok(Message::Text(txt))) = ws.next().await {
                 let v: Value = serde_json::from_str(&txt).unwrap();
                 if v["type"] == "input_audio_buffer.append" {
                     saw_append = true;
                 } else if v["type"] == "input_audio_buffer.commit" {
                     assert!(saw_append);
+                    saw_commit = true;
+                } else if v["type"] == "response.create" && saw_commit {
                     break;
                 }
             }
@@ -1475,5 +1552,175 @@ mod tests {
             Some(VoiceEvent::Interrupted)
         ));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn realtime_response_done_statuses_transcription_failed_and_aborted_batch_drop() {
+        assert!(is_benign_realtime_race_error(
+            "conversation_already_has_active_response",
+            "Conversation already has an active response"
+        ));
+        let mut seen = HashSet::new();
+        let failed = parse_local_realtime_frame(
+            &json!({"type": "response.done", "response": {"status": "failed"}}).to_string(),
+            &mut seen,
+            None,
+            None,
+        );
+        assert!(matches!(
+            failed.as_slice(),
+            [VoiceEvent::Error(msg)] if msg == "realtime response failed"
+        ));
+
+        let incomplete_with_output = parse_local_realtime_frame(
+            &json!({
+                "type": "response.done",
+                "response": {"status": "incomplete", "output": [{"type": "message"}]}
+            })
+            .to_string(),
+            &mut seen,
+            None,
+            None,
+        );
+        assert!(matches!(
+            incomplete_with_output.as_slice(),
+            [VoiceEvent::TurnComplete]
+        ));
+
+        let incomplete_empty = parse_local_realtime_frame(
+            &json!({
+                "type": "response.done",
+                "response": {"status": "incomplete", "output": []}
+            })
+            .to_string(),
+            &mut seen,
+            None,
+            None,
+        );
+        assert!(matches!(incomplete_empty.as_slice(), [VoiceEvent::Error(_)]));
+
+        let cancelled = parse_local_realtime_frame(
+            &json!({"type": "response.done", "response": {"status": "cancelled"}}).to_string(),
+            &mut seen,
+            None,
+            None,
+        );
+        assert!(matches!(cancelled.as_slice(), [VoiceEvent::TurnComplete]));
+
+        let asr_failed = parse_local_realtime_frame(
+            &json!({
+                "type": "conversation.item.input_audio_transcription.failed",
+                "error": {"message": "decoder crashed"}
+            })
+            .to_string(),
+            &mut seen,
+            None,
+            None,
+        );
+        assert!(matches!(
+            asr_failed.as_slice(),
+            [VoiceEvent::Error(msg)] if msg.contains("decoder crashed")
+        ));
+
+        let mut batch = RealtimeToolBatchState::default();
+        batch.reset_for_new_response();
+        batch.on_barge_in();
+        assert!(batch.response_aborted);
+        assert!(batch
+            .record_or_buffer_tool_call(VoiceEvent::AudioPcm24k(vec![1, 2, 3, 4]))
+            .is_none());
+        assert!(batch
+            .record_or_buffer_tool_call(VoiceEvent::OutputTranscript("trailing".into()))
+            .is_none());
+        assert!(batch
+            .record_or_buffer_tool_call(VoiceEvent::ToolCall {
+                call_id: "c1".into(),
+                name: "timer".into(),
+                arguments: json!({})
+            })
+            .is_none());
+        batch.on_response_done(true);
+        assert!(!batch.response_aborted);
+    }
+
+    #[tokio::test]
+    async fn realtime_commit_audio_guarded_denial_sends_zero_frames_and_allowed_sends_response_create() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_types: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recv_srv = Arc::clone(&received_types);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _update = ws.next().await;
+            ws.send(Message::Text(
+                json!({"type": "session.updated"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    && let Some(ty) = v.get("type").and_then(Value::as_str)
+                {
+                    recv_srv.lock().unwrap().push(ty.to_string());
+                }
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_LOCAL_REALTIME_MODEL.into(),
+            system_instruction: "test".into(),
+            voice: "serena".into(),
+            tools: vec![],
+            manual_vad: true,
+        };
+        let opts = LocalRealtimeConnectOptions {
+            base_url: format!("http://{addr}"),
+            allow_lan_http: true,
+            allow_loopback: true,
+            allow_tailscale: true,
+            uplink_batch_ms: 200,
+            ..Default::default()
+        };
+        let sess = OpenAiRealtimeVoiceSession::connect(cfg, opts).await.unwrap();
+        assert!(sess.drops_aborted_output_internally());
+
+        // Buffer 120 ms (3840 bytes < 200 ms batch target = 6400 bytes, >= MIN_COMMIT_PCM16_BYTES)
+        sess.send_pcm16_16k(&vec![7u8; 3_840]).await.unwrap();
+        // Denied authorizer must send ZERO frames (not even input_audio_buffer.append).
+        let denied = sess
+            .commit_audio_guarded(Arc::new(|_enqueue| Ok(false)))
+            .await
+            .unwrap();
+        assert!(!denied);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            received_types.lock().unwrap().is_empty(),
+            "denied commit_audio_guarded sent unexpected frames: {:?}",
+            received_types.lock().unwrap()
+        );
+
+        // Allowed authorizer flushes append, commits, and sends response.create.
+        let allowed = sess
+            .commit_audio_guarded(Arc::new(|enqueue| {
+                enqueue()?;
+                Ok(true)
+            }))
+            .await
+            .unwrap();
+        assert!(allowed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sess.close().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            *received_types.lock().unwrap(),
+            vec![
+                "input_audio_buffer.append",
+                "input_audio_buffer.commit",
+                "response.create"
+            ]
+        );
     }
 }

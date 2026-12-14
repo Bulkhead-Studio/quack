@@ -145,6 +145,8 @@ pub struct HealthViolation {
     pub count: u64,
     pub message: String,
     pub sample_turn_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_turn_keys: Vec<(u64, DateTime<Utc>)>,
 }
 
 /// Per-`git_sha` rollup sharing identical metrics with the overall [`HealthScorecard`].
@@ -459,7 +461,9 @@ pub fn detect_duplicate_tts_phrase(output: &str) -> bool {
                 return true;
             }
             let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-            if short.len() >= 2 && long.windows(short.len()).any(|w| w == short.as_slice()) {
+            if (short.len() >= 4 || (short.len() >= 3 && phrase_char_len(short) >= 12))
+                && long.windows(short.len()).any(|w| w == short.as_slice())
+            {
                 return true;
             }
         }
@@ -483,8 +487,14 @@ pub fn detect_duplicate_tts_phrase(output: &str) -> bool {
             if words[i + n..i + 2 * n] == *phrase {
                 return true;
             }
-            // Near-adjacent repetition separated by 1 inserted stutter word (`gap == 1`).
-            if i + 2 * n + 1 <= words.len() && words[i + n + 1..i + 2 * n + 1] == *phrase {
+            // Near-adjacent repetition separated by 1 inserted stutter word (`gap == 1`):
+            // require either a longer repeated phrase or a true stutter word belonging to
+            // the phrase itself (e.g. `"הנה כלב! כלב הנה כלב!"`), avoiding false positives
+            // on natural confirmations like `"Got it! I got it set for 5 minutes."`.
+            if i + 2 * n + 1 <= words.len()
+                && words[i + n + 1..i + 2 * n + 1] == *phrase
+                && (n >= 4 || (n >= 3 && chars >= 12) || phrase.contains(&words[i + n]))
+            {
                 return true;
             }
             // Distant repetition of longer phrases (`>= 5` words, `>= 22` chars) to avoid false
@@ -995,9 +1005,43 @@ fn percentile_f32(sorted: &[f32], pct: f64) -> Option<f32> {
     Some(sorted[idx])
 }
 
-fn push_sample_turn_id(ids: &mut Vec<u64>, turn_id: u64) {
-    if ids.len() < MAX_SAMPLE_TURN_IDS && !ids.contains(&turn_id) {
-        ids.push(turn_id);
+#[derive(Default)]
+struct SampleTurns {
+    ids: Vec<u64>,
+    keys: Vec<(u64, DateTime<Utc>)>,
+}
+
+impl SampleTurns {
+    fn push(&mut self, trace: &TurnTrace) {
+        let key = (trace.turn_id, trace.started_at);
+        if self.keys.len() < MAX_SAMPLE_TURN_IDS && !self.keys.contains(&key) {
+            self.keys.push(key);
+            if self.ids.len() < MAX_SAMPLE_TURN_IDS && !self.ids.contains(&trace.turn_id) {
+                self.ids.push(trace.turn_id);
+            }
+        }
+    }
+
+    fn into_parts(self) -> (Vec<u64>, Vec<(u64, DateTime<Utc>)>) {
+        (self.ids, self.keys)
+    }
+}
+
+fn make_violation(
+    code: impl Into<String>,
+    severity: &'static str,
+    count: u64,
+    message: String,
+    samples: SampleTurns,
+) -> HealthViolation {
+    let (sample_turn_ids, sample_turn_keys) = samples.into_parts();
+    HealthViolation {
+        code: code.into(),
+        severity: severity.to_string(),
+        count,
+        message,
+        sample_turn_ids,
+        sample_turn_keys,
     }
 }
 
@@ -1011,7 +1055,7 @@ fn normalize_sha_key(sha: Option<&str>) -> String {
 fn is_non_speech_trigger(trigger: Option<&str>) -> bool {
     matches!(
         trigger,
-        Some("touch" | "timer" | "alarm" | "system" | "companion" | "proactive")
+        Some("touch" | "timer" | "alarm" | "system" | "companion" | "proactive" | "agent_turn")
     )
 }
 
@@ -1219,6 +1263,7 @@ fn compute_rollup(
 
     let mut duty_samples: Vec<f32> = wake_events
         .iter()
+        .filter(|e| e.kind == "wake_rollup")
         .filter_map(|e| e.eval_duty_pct)
         .filter(|v| v.is_finite())
         .collect();
@@ -1227,6 +1272,7 @@ fn compute_rollup(
 
     let mut total_cpu_samples: Vec<f32> = wake_events
         .iter()
+        .filter(|e| e.kind == "wake_rollup")
         .filter_map(|e| e.eval_total_cpu_pct)
         .filter(|v| v.is_finite())
         .collect();
@@ -1290,56 +1336,56 @@ fn compute_rollup(
     let mut by_language: BTreeMap<&'static str, (LanguageHealthRollup, Vec<u64>, Vec<u64>, Vec<u64>)> =
         BTreeMap::new();
 
-    let mut connection_error_turns = Vec::new();
-    let mut billing_error_turns = Vec::new();
-    let mut wedged_turns = Vec::new();
-    let mut wedged_no_tx_turns = Vec::new();
-    let mut pcm_dropped_turns = Vec::new();
-    let mut pcm24k_zero_turns = Vec::new();
-    let mut self_echo_turns = Vec::new();
-    let mut duplicate_tts_turns = Vec::new();
-    let mut ooh_asr_turns = Vec::new();
-    let mut empty_said_turns = Vec::new();
-    let mut overlap_turns = Vec::new();
-    let mut mic_during_sound_turns = Vec::new();
-    let mut premature_tc_turns = Vec::new();
-    let mut local_retract_turns = Vec::new();
-    let mut pre_post_dup_turns = Vec::new();
-    let mut query_pre_post_turns = Vec::new();
-    let mut duplicate_tool_turns = Vec::new();
-    let mut sub2s_barge_turns = Vec::new();
+    let mut connection_error_turns = SampleTurns::default();
+    let mut billing_error_turns = SampleTurns::default();
+    let mut wedged_turns = SampleTurns::default();
+    let mut wedged_no_tx_turns = SampleTurns::default();
+    let mut pcm_dropped_turns = SampleTurns::default();
+    let mut pcm24k_zero_turns = SampleTurns::default();
+    let mut self_echo_turns = SampleTurns::default();
+    let mut duplicate_tts_turns = SampleTurns::default();
+    let mut ooh_asr_turns = SampleTurns::default();
+    let mut empty_said_turns = SampleTurns::default();
+    let mut overlap_turns = SampleTurns::default();
+    let mut mic_during_sound_turns = SampleTurns::default();
+    let mut premature_tc_turns = SampleTurns::default();
+    let mut local_retract_turns = SampleTurns::default();
+    let mut pre_post_dup_turns = SampleTurns::default();
+    let mut query_pre_post_turns = SampleTurns::default();
+    let mut duplicate_tool_turns = SampleTurns::default();
+    let mut sub2s_barge_turns = SampleTurns::default();
 
     let mut ttfa_samples: Vec<u64> = Vec::new();
-    let mut tool_stats: BTreeMap<String, (u64, u64, Vec<u64>)> = BTreeMap::new();
+    let mut tool_stats: BTreeMap<String, (u64, u64, SampleTurns)> = BTreeMap::new();
 
     for trace in traces {
         if trace.status == "connection_error" {
             connection_error_count += 1;
-            push_sample_turn_id(&mut connection_error_turns, trace.turn_id);
+            connection_error_turns.push(trace);
         }
         // A provider may report billing failure after setup, on an established stream.
         if trace.error_kind.as_deref() == Some("billing_depleted") {
             billing_error_count += 1;
-            push_sample_turn_id(&mut billing_error_turns, trace.turn_id);
+            billing_error_turns.push(trace);
         }
 
         if is_wedged_resume(trace) {
             wedged_resume_count += 1;
-            push_sample_turn_id(&mut wedged_turns, trace.turn_id);
+            wedged_turns.push(trace);
             if !trace.saw_input_transcript {
                 wedged_resume_without_transcript_count += 1;
-                push_sample_turn_id(&mut wedged_no_tx_turns, trace.turn_id);
+                wedged_no_tx_turns.push(trace);
             }
         }
 
         if trace.dropped_pcm_frames > 0 {
             pcm_dropped_total = pcm_dropped_total.saturating_add(trace.dropped_pcm_frames);
-            push_sample_turn_id(&mut pcm_dropped_turns, trace.turn_id);
+            pcm_dropped_turns.push(trace);
         }
 
         if trace.error_kind.as_deref() == Some("pcm24k_zero_dropout") {
             pcm24k_zero_dropout_count += 1;
-            push_sample_turn_id(&mut pcm24k_zero_turns, trace.turn_id);
+            pcm24k_zero_turns.push(trace);
         }
 
         if trace
@@ -1347,39 +1393,39 @@ fn compute_rollup(
             .is_some_and(|r| r.is_finite() && r >= SELF_ECHO_THRESHOLD)
         {
             self_echo_count += 1;
-            push_sample_turn_id(&mut self_echo_turns, trace.turn_id);
+            self_echo_turns.push(trace);
         }
 
         if trace.duplicate_tts_phrase {
             duplicate_tts_count += 1;
-            push_sample_turn_id(&mut duplicate_tts_turns, trace.turn_id);
+            duplicate_tts_turns.push(trace);
         }
 
         if trace.input_transcript_class == Some(TranscriptClass::OutOfHousehold)
             || trace.output_transcript_class == Some(TranscriptClass::OutOfHousehold)
         {
             out_of_household_asr_count += 1;
-            push_sample_turn_id(&mut ooh_asr_turns, trace.turn_id);
+            ooh_asr_turns.push(trace);
         }
 
         if is_empty_said_reply(trace) {
             empty_said_reply_count += 1;
-            push_sample_turn_id(&mut empty_said_turns, trace.turn_id);
+            empty_said_turns.push(trace);
         }
 
         if trace.voice_sound_overlap_ms > 0 {
             voice_sound_overlap_count += 1;
-            push_sample_turn_id(&mut overlap_turns, trace.turn_id);
+            overlap_turns.push(trace);
         }
 
         if trace.mic_open_during_sound_ms > 0 {
             mic_open_during_sound_count += 1;
-            push_sample_turn_id(&mut mic_during_sound_turns, trace.turn_id);
+            mic_during_sound_turns.push(trace);
         }
 
         if trace.premature_turn_complete_count > 0 {
             premature_turn_complete_count += u64::from(trace.premature_turn_complete_count);
-            push_sample_turn_id(&mut premature_tc_turns, trace.turn_id);
+            premature_tc_turns.push(trace);
         }
 
         let turn_barge_ins = u64::from(trace.barge_in_count).max(u64::from(
@@ -1389,7 +1435,7 @@ fn compute_rollup(
 
         if trace.local_barge_in_retracted {
             local_barge_in_retract_count += 1;
-            push_sample_turn_id(&mut local_retract_turns, trace.turn_id);
+            local_retract_turns.push(trace);
         }
 
         let (lang, lang_ttfa, lang_eos, lang_eos_drag) =
@@ -1398,11 +1444,11 @@ fn compute_rollup(
         if is_pre_post_duplicate_audio(trace) {
             pre_post_duplicate_audio_turns += 1;
             lang.pre_post_duplicate_audio_turns += 1;
-            push_sample_turn_id(&mut pre_post_dup_turns, trace.turn_id);
+            pre_post_dup_turns.push(trace);
         } else if is_query_pre_post_speech(trace) {
             query_pre_post_speech_turns += 1;
             lang.query_pre_post_speech_turns += 1;
-            push_sample_turn_id(&mut query_pre_post_turns, trace.turn_id);
+            query_pre_post_turns.push(trace);
         }
         if is_audible_empty_said_reply(trace) {
             audible_empty_said_reply_count += 1;
@@ -1412,16 +1458,20 @@ fn compute_rollup(
         if duplicate_launches > 0 {
             duplicate_same_turn_tool_count += duplicate_launches;
             lang.duplicate_same_turn_tool_count += duplicate_launches;
-            push_sample_turn_id(&mut duplicate_tool_turns, trace.turn_id);
+            duplicate_tool_turns.push(trace);
         }
         if is_sub2s_local_vad_barge_in(trace) {
             sub2s_local_vad_barge_in_count += 1;
             lang.sub2s_local_vad_barge_in_count += 1;
-            push_sample_turn_id(&mut sub2s_barge_turns, trace.turn_id);
+            sub2s_barge_turns.push(trace);
         }
 
-        if trace.status != "cancelled" {
-            // The fallback can be stamped by first audio itself on non-tool turns.
+        if trace.status != "cancelled"
+            && !is_non_speech_trigger(trace.trigger.as_deref())
+            && trace.voice_model_id.is_some()
+        {
+            // Keep `end_of_speech_p50/p95` tracking server/finalized EOS (compared against
+            // `local_vad_eos_ms` via `eos_drag_ms`), while TTFA prefers server -> local -> fallback.
             let eos = trace.server_vad_eos_ms.or(trace.end_of_speech_ms);
             if let Some(eos) = eos {
                 lang_eos.push(eos);
@@ -1430,24 +1480,37 @@ fn compute_rollup(
                 lang_eos_drag.push(drag);
             }
             if let Some(first_audio) = trace.first_audio_ms {
-                let ttfa = [trace.server_vad_eos_ms, trace.end_of_speech_ms]
+                let vad_eos = [trace.server_vad_eos_ms, trace.local_vad_eos_ms]
                     .into_iter()
                     .flatten()
-                    .find(|&candidate| first_audio >= candidate)
-                    .map_or(first_audio, |candidate| first_audio - candidate);
-                ttfa_samples.push(ttfa);
-                lang_ttfa.push(ttfa);
+                    .find(|&candidate| first_audio >= candidate);
+                let fallback_eos = trace
+                    .end_of_speech_ms
+                    .filter(|&candidate| first_audio > candidate);
+                let ttfa = if let Some(eos) = vad_eos.or(fallback_eos) {
+                    Some(first_audio - eos)
+                } else if trace.end_of_speech_ms == Some(first_audio) {
+                    // `end_of_speech_ms` was self-stamped by first audio without a real
+                    // server/local VAD EOS; omit rather than reporting a bogus 0 ms TTFA.
+                    None
+                } else {
+                    Some(first_audio)
+                };
+                if let Some(ttfa) = ttfa {
+                    ttfa_samples.push(ttfa);
+                    lang_ttfa.push(ttfa);
+                }
             }
         }
 
         for tool in &trace.tools {
             let entry = tool_stats
                 .entry(tool.tool.clone())
-                .or_insert_with(|| (0, 0, Vec::new()));
+                .or_insert_with(|| (0, 0, SampleTurns::default()));
             entry.0 += 1;
             if !tool.ok {
                 entry.1 += 1;
-                push_sample_turn_id(&mut entry.2, trace.turn_id);
+                entry.2.push(trace);
             }
         }
     }
@@ -1482,53 +1545,54 @@ fn compute_rollup(
     let max_consecutive_connection_errors = longest_streak.len() as u64;
     let connection_error_rate = connection_error_count as f64 / total_turns.max(1) as f64;
     if billing_error_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "voice_billing_depleted".into(),
-            severity: "hard".into(),
-            count: billing_error_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "voice_billing_depleted",
+            "hard",
+            billing_error_count,
+            format!(
                 "{billing_error_count} voice turn(s) denied by billing, quota or access controls"
             ),
-            sample_turn_ids: billing_error_turns,
-        });
-    } else if max_consecutive_connection_errors >= 3 {
-        let mut streak_turns = Vec::new();
+            billing_error_turns,
+        ));
+    }
+    if max_consecutive_connection_errors >= 3 {
+        let mut streak_turns = SampleTurns::default();
         for t in longest_streak {
-            push_sample_turn_id(&mut streak_turns, t.turn_id);
+            streak_turns.push(t);
         }
-        hard_violations.push(HealthViolation {
-            code: "voice_connection_error_streak".into(),
-            severity: "hard".into(),
-            count: max_consecutive_connection_errors,
-            message: format!(
+        hard_violations.push(make_violation(
+            "voice_connection_error_streak",
+            "hard",
+            max_consecutive_connection_errors,
+            format!(
                 "{max_consecutive_connection_errors} consecutive voice connections failed"
             ),
-            sample_turn_ids: streak_turns,
-        });
+            streak_turns,
+        ));
     } else if connection_error_count >= 2 && connection_error_rate >= 0.25 {
-        hard_violations.push(HealthViolation {
-            code: "voice_connection_error_rate".into(),
-            severity: "hard".into(),
-            count: connection_error_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "voice_connection_error_rate",
+            "hard",
+            connection_error_count,
+            format!(
                 "Voice connections failed on {connection_error_count}/{total_turns} turns ({:.0}%)",
                 connection_error_rate * 100.0
             ),
-            sample_turn_ids: connection_error_turns,
-        });
+            connection_error_turns,
+        ));
     } else if connection_error_count > 0 {
-        warnings.push(HealthViolation {
-            code: "voice_connection_errors".into(),
-            severity: "warn".into(),
-            count: connection_error_count,
-            message: format!(
+        warnings.push(make_violation(
+            "voice_connection_errors",
+            "warn",
+            connection_error_count,
+            format!(
                 "Voice connections failed on {connection_error_count}/{total_turns} turns"
             ),
-            sample_turn_ids: connection_error_turns,
-        });
+            connection_error_turns,
+        ));
     }
 
-    for (tool_name, (calls, errors, err_turn_ids)) in tool_stats {
+    for (tool_name, (calls, errors, err_turns)) in tool_stats {
         let error_rate = if calls > 0 {
             errors as f64 / calls as f64
         } else {
@@ -1543,320 +1607,320 @@ fn compute_rollup(
             },
         );
         if calls >= TOOL_ERROR_RATE_MIN_CALLS && error_rate >= TOOL_ERROR_RATE_HARD {
-            hard_violations.push(HealthViolation {
-                code: format!("tool_error_rate:{tool_name}"),
-                severity: "hard".to_string(),
-                count: errors,
-                message: format!(
+            hard_violations.push(make_violation(
+                format!("tool_error_rate:{tool_name}"),
+                "hard",
+                errors,
+                format!(
                     "tool `{tool_name}` error rate {:.0}% ({errors}/{calls} failed)",
                     error_rate * 100.0
                 ),
-                sample_turn_ids: err_turn_ids,
-            });
+                err_turns,
+            ));
         } else if errors > 0 {
-            warnings.push(HealthViolation {
-                code: format!("tool_errors:{tool_name}"),
-                severity: "warn".to_string(),
-                count: errors,
-                message: format!(
+            warnings.push(make_violation(
+                format!("tool_errors:{tool_name}"),
+                "warn",
+                errors,
+                format!(
                     "tool `{tool_name}` recorded {errors}/{calls} error(s) ({:.0}%)",
                     error_rate * 100.0
                 ),
-                sample_turn_ids: err_turn_ids,
-            });
+                err_turns,
+            ));
         }
     }
 
     if self_echo_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "self_echo".to_string(),
-            severity: "hard".to_string(),
-            count: self_echo_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "self_echo",
+            "hard",
+            self_echo_count,
+            format!(
                 "{self_echo_count} turn(s) triggered self_echo_ratio >= {SELF_ECHO_THRESHOLD:.2}"
             ),
-            sample_turn_ids: self_echo_turns,
-        });
+            self_echo_turns,
+        ));
     }
 
     if duplicate_tts_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "duplicate_tts_phrase".to_string(),
-            severity: "hard".to_string(),
-            count: duplicate_tts_count,
-            message: format!("{duplicate_tts_count} turn(s) emitted duplicated TTS phrases"),
-            sample_turn_ids: duplicate_tts_turns,
-        });
+        hard_violations.push(make_violation(
+            "duplicate_tts_phrase",
+            "hard",
+            duplicate_tts_count,
+            format!("{duplicate_tts_count} turn(s) emitted duplicated TTS phrases"),
+            duplicate_tts_turns,
+        ));
     }
 
     if wedged_resume_without_transcript_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "wedged_resume_without_transcript".to_string(),
-            severity: "hard".to_string(),
-            count: wedged_resume_without_transcript_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "wedged_resume_without_transcript",
+            "hard",
+            wedged_resume_without_transcript_count,
+            format!(
                 "{wedged_resume_without_transcript_count} wedged resumed turn(s) occurred with zero input transcript"
             ),
-            sample_turn_ids: wedged_no_tx_turns,
-        });
+            wedged_no_tx_turns,
+        ));
     } else if wedged_resume_count >= 3 {
-        hard_violations.push(HealthViolation {
-            code: "wedged_resume_repeated".to_string(),
-            severity: "hard".to_string(),
-            count: wedged_resume_count,
-            message: format!("{wedged_resume_count} repeated wedged resumed turns detected"),
-            sample_turn_ids: wedged_turns,
-        });
+        hard_violations.push(make_violation(
+            "wedged_resume_repeated",
+            "hard",
+            wedged_resume_count,
+            format!("{wedged_resume_count} repeated wedged resumed turns detected"),
+            wedged_turns,
+        ));
     } else if wedged_resume_count > 0 {
-        warnings.push(HealthViolation {
-            code: "wedged_resume".to_string(),
-            severity: "warn".to_string(),
-            count: wedged_resume_count,
-            message: format!("{wedged_resume_count} wedged resumed turn(s) recovered"),
-            sample_turn_ids: wedged_turns,
-        });
+        warnings.push(make_violation(
+            "wedged_resume",
+            "warn",
+            wedged_resume_count,
+            format!("{wedged_resume_count} wedged resumed turn(s) recovered"),
+            wedged_turns,
+        ));
     }
 
     if pcm_dropped_total >= PCM_DROPPED_HARD_THRESHOLD {
-        hard_violations.push(HealthViolation {
-            code: "pcm_dropped_excessive".to_string(),
-            severity: "hard".to_string(),
-            count: pcm_dropped_total,
-            message: format!(
+        hard_violations.push(make_violation(
+            "pcm_dropped_excessive",
+            "hard",
+            pcm_dropped_total,
+            format!(
                 "{pcm_dropped_total} uplink PCM frames dropped (hard limit < {PCM_DROPPED_HARD_THRESHOLD})"
             ),
-            sample_turn_ids: pcm_dropped_turns,
-        });
+            pcm_dropped_turns,
+        ));
     } else if pcm_dropped_total > 0 {
-        warnings.push(HealthViolation {
-            code: "pcm_dropped".to_string(),
-            severity: "warn".to_string(),
-            count: pcm_dropped_total,
-            message: format!("{pcm_dropped_total} uplink PCM frame(s) dropped"),
-            sample_turn_ids: pcm_dropped_turns,
-        });
+        warnings.push(make_violation(
+            "pcm_dropped",
+            "warn",
+            pcm_dropped_total,
+            format!("{pcm_dropped_total} uplink PCM frame(s) dropped"),
+            pcm_dropped_turns,
+        ));
     }
 
     if pcm24k_zero_dropout_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "pcm24k_zero_dropout".to_string(),
-            severity: "hard".to_string(),
-            count: pcm24k_zero_dropout_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "pcm24k_zero_dropout",
+            "hard",
+            pcm24k_zero_dropout_count,
+            format!(
                 "{pcm24k_zero_dropout_count} mid-turn digital-zero PCM24k dropout(s) detected"
             ),
-            sample_turn_ids: pcm24k_zero_turns,
-        });
+            pcm24k_zero_turns,
+        ));
     }
 
     if let Some(duty_p95) = wake_eval_duty_p95_pct {
         if duty_p95 >= WAKE_EVAL_DUTY_HARD_PCT {
-            hard_violations.push(HealthViolation {
-                code: "wake_eval_duty_high".to_string(),
-                severity: "hard".to_string(),
-                count: duty_samples
+            hard_violations.push(make_violation(
+                "wake_eval_duty_high",
+                "hard",
+                duty_samples
                     .iter()
                     .filter(|&&v| v >= WAKE_EVAL_DUTY_HARD_PCT)
                     .count() as u64,
-                message: format!(
+                format!(
                     "wake eval duty p95={duty_p95:.1}% exceeds hard budget {WAKE_EVAL_DUTY_HARD_PCT:.0}%"
                 ),
-                sample_turn_ids: Vec::new(),
-            });
+                SampleTurns::default(),
+            ));
         } else if duty_p95 >= WAKE_EVAL_DUTY_WARN_PCT {
-            warnings.push(HealthViolation {
-                code: "wake_eval_duty_elevated".to_string(),
-                severity: "warn".to_string(),
-                count: duty_samples
+            warnings.push(make_violation(
+                "wake_eval_duty_elevated",
+                "warn",
+                duty_samples
                     .iter()
                     .filter(|&&v| v >= WAKE_EVAL_DUTY_WARN_PCT)
                     .count() as u64,
-                message: format!(
+                format!(
                     "wake eval duty p95={duty_p95:.1}% exceeds warn budget {WAKE_EVAL_DUTY_WARN_PCT:.0}%"
                 ),
-                sample_turn_ids: Vec::new(),
-            });
+                SampleTurns::default(),
+            ));
         }
     }
 
     if let Some(min_margin) = adapt_min_neg_margin {
         if min_margin < ADAPT_MIN_NEG_MARGIN_HARD {
-            hard_violations.push(HealthViolation {
-                code: "adapt_neg_margin_breach".to_string(),
-                severity: "hard".to_string(),
-                count: wake_events
+            hard_violations.push(make_violation(
+                "adapt_neg_margin_breach",
+                "hard",
+                wake_events
                     .iter()
                     .filter(|e| {
                         e.adapt_max_neg_margin
                             .is_some_and(|m| m.is_finite() && m < ADAPT_MIN_NEG_MARGIN_HARD)
                     })
                     .count() as u64,
-                message: format!(
+                format!(
                     "wake adaptation min negative-bank margin {min_margin:.3} breached safety gate {ADAPT_MIN_NEG_MARGIN_HARD:.2}"
                 ),
-                sample_turn_ids: Vec::new(),
-            });
+                SampleTurns::default(),
+            ));
         } else if min_margin < ADAPT_MIN_NEG_MARGIN_WARN {
-            warnings.push(HealthViolation {
-                code: "adapt_neg_margin_tight".to_string(),
-                severity: "warn".to_string(),
-                count: wake_events
+            warnings.push(make_violation(
+                "adapt_neg_margin_tight",
+                "warn",
+                wake_events
                     .iter()
                     .filter(|e| {
                         e.adapt_max_neg_margin
                             .is_some_and(|m| m.is_finite() && m < ADAPT_MIN_NEG_MARGIN_WARN)
                     })
                     .count() as u64,
-                message: format!(
+                format!(
                     "wake adaptation min negative-bank margin {min_margin:.3} below comfortable band {ADAPT_MIN_NEG_MARGIN_WARN:.2}"
                 ),
-                sample_turn_ids: Vec::new(),
-            });
+                SampleTurns::default(),
+            ));
         }
     }
 
     if out_of_household_asr_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "out_of_household_asr".to_string(),
-            severity: "hard".to_string(),
-            count: out_of_household_asr_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "out_of_household_asr",
+            "hard",
+            out_of_household_asr_count,
+            format!(
                 "{out_of_household_asr_count} turn(s) classified as out_of_household ASR/output"
             ),
-            sample_turn_ids: ooh_asr_turns,
-        });
+            ooh_asr_turns,
+        ));
     }
 
     if empty_said_reply_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "empty_said_reply".to_string(),
-            severity: "hard".to_string(),
-            count: empty_said_reply_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "empty_said_reply",
+            "hard",
+            empty_said_reply_count,
+            format!(
                 "{empty_said_reply_count} turn(s) produced a spoken reply with empty user transcript"
             ),
-            sample_turn_ids: empty_said_turns,
-        });
+            empty_said_turns,
+        ));
     }
 
     if voice_sound_overlap_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "voice_sound_overlap".to_string(),
-            severity: "hard".to_string(),
-            count: voice_sound_overlap_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "voice_sound_overlap",
+            "hard",
+            voice_sound_overlap_count,
+            format!(
                 "{voice_sound_overlap_count} turn(s) overlapped assistant TTS with active Sound Pack audio"
             ),
-            sample_turn_ids: overlap_turns,
-        });
+            overlap_turns,
+        ));
     }
 
     if mic_open_during_sound_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "mic_open_during_sound".to_string(),
-            severity: "hard".to_string(),
-            count: mic_open_during_sound_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "mic_open_during_sound",
+            "hard",
+            mic_open_during_sound_count,
+            format!(
                 "{mic_open_during_sound_count} turn(s) left microphone open during Sound Pack playback"
             ),
-            sample_turn_ids: mic_during_sound_turns,
-        });
+            mic_during_sound_turns,
+        ));
     }
 
     if premature_turn_complete_count > 0 {
-        warnings.push(HealthViolation {
-            code: "premature_turn_complete".to_string(),
-            severity: "warn".to_string(),
-            count: premature_turn_complete_count,
-            message: format!(
+        warnings.push(make_violation(
+            "premature_turn_complete",
+            "warn",
+            premature_turn_complete_count,
+            format!(
                 "{premature_turn_complete_count} premature turnComplete event(s) observed"
             ),
-            sample_turn_ids: premature_tc_turns,
-        });
+            premature_tc_turns,
+        ));
     }
 
     if local_barge_in_retract_count >= 3 {
-        warnings.push(HealthViolation {
-            code: "local_barge_in_retract_high".to_string(),
-            severity: "warn".to_string(),
-            count: local_barge_in_retract_count,
-            message: format!(
+        warnings.push(make_violation(
+            "local_barge_in_retract_high",
+            "warn",
+            local_barge_in_retract_count,
+            format!(
                 "{local_barge_in_retract_count} local VAD barge-in(s) retracted (false local interrupts)"
             ),
-            sample_turn_ids: local_retract_turns,
-        });
+            local_retract_turns,
+        ));
     }
 
     if pre_post_duplicate_audio_turns > 0 {
-        hard_violations.push(HealthViolation {
-            code: "pre_post_duplicate_audio".to_string(),
-            severity: "hard".to_string(),
-            count: pre_post_duplicate_audio_turns,
-            message: format!(
+        hard_violations.push(make_violation(
+            "pre_post_duplicate_audio",
+            "hard",
+            pre_post_duplicate_audio_turns,
+            format!(
                 "{pre_post_duplicate_audio_turns} launch turn(s) spoke both a pre-tool lead-in and audible post-tool chatter"
             ),
-            sample_turn_ids: pre_post_dup_turns,
-        });
+            pre_post_dup_turns,
+        ));
     }
 
     if query_pre_post_speech_turns > 0 {
-        warnings.push(HealthViolation {
-            code: "query_pre_post_speech".to_string(),
-            severity: "warn".to_string(),
-            count: query_pre_post_speech_turns,
-            message: format!(
+        warnings.push(make_violation(
+            "query_pre_post_speech",
+            "warn",
+            query_pre_post_speech_turns,
+            format!(
                 "{query_pre_post_speech_turns} query-tool turn(s) spoke pre-tool filler before the post-tool answer"
             ),
-            sample_turn_ids: query_pre_post_turns,
-        });
+            query_pre_post_turns,
+        ));
     }
 
     if duplicate_same_turn_tool_count > 0 {
-        hard_violations.push(HealthViolation {
-            code: "duplicate_same_turn_tool".to_string(),
-            severity: "hard".to_string(),
-            count: duplicate_same_turn_tool_count,
-            message: format!(
+        hard_violations.push(make_violation(
+            "duplicate_same_turn_tool",
+            "hard",
+            duplicate_same_turn_tool_count,
+            format!(
                 "{duplicate_same_turn_tool_count} duplicate sound/canvas/media launch(es) executed inside one turn"
             ),
-            sample_turn_ids: duplicate_tool_turns,
-        });
+            duplicate_tool_turns,
+        ));
     }
 
     if sub2s_local_vad_barge_in_count >= SUB2S_LOCAL_VAD_BARGE_IN_WARN {
-        warnings.push(HealthViolation {
-            code: "sub2s_local_vad_barge_in_high".to_string(),
-            severity: "warn".to_string(),
-            count: sub2s_local_vad_barge_in_count,
-            message: format!(
+        warnings.push(make_violation(
+            "sub2s_local_vad_barge_in_high",
+            "warn",
+            sub2s_local_vad_barge_in_count,
+            format!(
                 "{sub2s_local_vad_barge_in_count} local VAD barge-in(s) fired < {SELF_BARGE_IN_WINDOW_MS} ms after TTS onset (likely self-barge-in)"
             ),
-            sample_turn_ids: sub2s_barge_turns,
-        });
+            sub2s_barge_turns,
+        ));
     }
 
     if non_productive_wakes >= 4 && faph_proxy > 2.0 {
-        warnings.push(HealthViolation {
-            code: "faph_proxy_high".to_string(),
-            severity: "warn".to_string(),
-            count: non_productive_wakes,
-            message: format!(
+        warnings.push(make_violation(
+            "faph_proxy_high",
+            "warn",
+            non_productive_wakes,
+            format!(
                 "non-productive wake rate {faph_proxy:.2}/hr ({non_productive_wakes} wakes in {eff_hours:.1}h)"
             ),
-            sample_turn_ids: Vec::new(),
-        });
+            SampleTurns::default(),
+        ));
     }
 
     if let Some(p95) = ttfa_p95_ms
         && p95 > TTFA_P95_WARN_MS
     {
-        warnings.push(HealthViolation {
-            code: "ttfa_p95_slow".to_string(),
-            severity: "warn".to_string(),
-            count: 1,
-            message: format!("TTFA p95={p95}ms exceeds {TTFA_P95_WARN_MS}ms budget"),
-            sample_turn_ids: Vec::new(),
-        });
+        warnings.push(make_violation(
+            "ttfa_p95_slow",
+            "warn",
+            1,
+            format!("TTFA p95={p95}ms exceeds {TTFA_P95_WARN_MS}ms budget"),
+            SampleTurns::default(),
+        ));
     }
 
     let status = if !hard_violations.is_empty() {
@@ -1938,25 +2002,25 @@ pub fn evaluate_health_window(
 
     if let Some(c) = counters {
         if c.underrun_count > 0 {
-            overall.warnings.push(HealthViolation {
-                code: "audio_underruns".to_string(),
-                severity: "warn".to_string(),
-                count: c.underrun_count,
-                message: format!("{} playback audio underrun(s) reported", c.underrun_count),
-                sample_turn_ids: Vec::new(),
-            });
+            overall.warnings.push(make_violation(
+                "audio_underruns",
+                "warn",
+                c.underrun_count,
+                format!("{} playback audio underrun(s) reported", c.underrun_count),
+                SampleTurns::default(),
+            ));
         }
         if c.dropped_stale_audio_chunks > 20 {
-            overall.warnings.push(HealthViolation {
-                code: "dropped_stale_audio_chunks".to_string(),
-                severity: "warn".to_string(),
-                count: c.dropped_stale_audio_chunks,
-                message: format!(
+            overall.warnings.push(make_violation(
+                "dropped_stale_audio_chunks",
+                "warn",
+                c.dropped_stale_audio_chunks,
+                format!(
                     "{} stale audio chunks dropped across turns",
                     c.dropped_stale_audio_chunks
                 ),
-                sample_turn_ids: Vec::new(),
-            });
+                SampleTurns::default(),
+            ));
         }
         if overall.hard_violations.is_empty() && !overall.warnings.is_empty() {
             overall.status = "warn".to_string();
@@ -2217,13 +2281,24 @@ pub fn export_failure_fixtures(
     let window_label = format!("{}h", scorecard.window_hours.ceil().max(1.0) as u64);
 
     for violation in &scorecard.hard_violations {
-        let sample_set: HashSet<u64> = violation.sample_turn_ids.iter().copied().collect();
-        let matched_traces: Vec<TurnTrace> = traces
-            .iter()
-            .filter(|t| sample_set.contains(&t.turn_id))
-            .take(MAX_SAMPLE_TURN_IDS)
-            .map(sanitize_trace_for_fixture)
-            .collect();
+        let matched_traces: Vec<TurnTrace> = if !violation.sample_turn_keys.is_empty() {
+            let key_set: HashSet<(u64, DateTime<Utc>)> =
+                violation.sample_turn_keys.iter().copied().collect();
+            traces
+                .iter()
+                .filter(|t| key_set.contains(&(t.turn_id, t.started_at)))
+                .take(MAX_SAMPLE_TURN_IDS)
+                .map(sanitize_trace_for_fixture)
+                .collect()
+        } else {
+            let sample_set: HashSet<u64> = violation.sample_turn_ids.iter().copied().collect();
+            traces
+                .iter()
+                .filter(|t| sample_set.contains(&t.turn_id))
+                .take(MAX_SAMPLE_TURN_IDS)
+                .map(sanitize_trace_for_fixture)
+                .collect()
+        };
 
         let git_shas: Vec<String> = scorecard.by_git_sha.keys().cloned().collect();
         let safe_code = sanitize_code_filename(&violation.code);
@@ -2410,6 +2485,7 @@ mod tests {
         {
             let mut timer = ActiveTurnTimer::start(idx as u64 + 1, idx as u64 + 1);
             timer.trace.git_sha = Some(sha.to_string());
+            timer.trace.voice_model_id = Some("models/gemini-4-live".into());
             timer.trace.trigger = Some("wake".into());
             timer.trace.wake_mode = Some("wake".into());
             timer.trace.wake_feedback = Some(WakeFeedbackKind::Confirmed);
@@ -2501,23 +2577,37 @@ mod tests {
     }
 
     #[test]
-    fn voice_billing_depletion_fails_immediately_and_takes_priority_over_streak() {
+    fn voice_billing_depletion_fails_immediately_without_hiding_connection_streak() {
         let mut traces = connection_traces(3, &[1, 2, 3]);
         traces[1].error_kind = Some("billing_depleted".into());
-        for window in [&traces[1..2], &traces[..]] {
-            let card = evaluate_health_window(window, &[], None, 1.0);
-            assert_eq!(card.status, "fail");
-            assert_eq!(card.billing_error_count, 1);
-            assert_eq!(card.by_git_sha["aaaa11112222"].billing_error_count, 1);
-            assert_eq!(card.hard_violations.len(), 1);
-            assert_eq!(card.hard_violations[0].code, "voice_billing_depleted");
-            assert_eq!(card.hard_violations[0].sample_turn_ids, [2]);
-            assert!(card.warnings.is_empty());
-        }
+
+        // Single billing-depleted connection error fails on billing and warns on connection error.
+        let single = evaluate_health_window(&traces[1..2], &[], None, 1.0);
+        assert_eq!(single.status, "fail");
+        assert_eq!(single.billing_error_count, 1);
+        assert_eq!(single.by_git_sha["aaaa11112222"].billing_error_count, 1);
+        assert_eq!(single.hard_violations.len(), 1);
+        assert_eq!(single.hard_violations[0].code, "voice_billing_depleted");
+        assert_eq!(single.hard_violations[0].sample_turn_ids, [2]);
+        assert_eq!(single.warnings.len(), 1);
+        assert_eq!(single.warnings[0].code, "voice_connection_errors");
+
+        // Full 3-error streak surfaces BOTH billing depletion AND connection error streak.
+        let card = evaluate_health_window(&traces[..], &[], None, 1.0);
+        assert_eq!(card.status, "fail");
+        assert_eq!(card.billing_error_count, 1);
+        let codes: Vec<&str> = card.hard_violations.iter().map(|v| v.code.as_str()).collect();
+        assert_eq!(codes, vec!["voice_billing_depleted", "voice_connection_error_streak"]);
+        assert_eq!(card.hard_violations[0].sample_turn_ids, [2]);
+        assert_eq!(card.hard_violations[1].sample_turn_ids, [1, 2, 3]);
+
+        // Mid-stream billing failure (not a connection_error) emits only billing depletion.
         traces[1].status = "error".into();
         let stream = evaluate_health_window(&traces[1..2], &[], None, 1.0);
         assert_eq!(stream.connection_error_count, 0);
+        assert_eq!(stream.hard_violations.len(), 1);
         assert_eq!(stream.hard_violations[0].code, "voice_billing_depleted");
+        assert!(stream.warnings.is_empty());
     }
 
     #[test]
@@ -2781,6 +2871,7 @@ mod tests {
     fn classed_turn(id: u64, input: TranscriptClass) -> ActiveTurnTimer {
         let mut timer = ActiveTurnTimer::start(id, id);
         timer.trace.git_sha = Some("e1a9e74".into());
+        timer.trace.voice_model_id = Some("models/gemini-4-live".into());
         timer.trace.saw_input_transcript = input != TranscriptClass::Empty;
         timer.trace.input_transcript_class = Some(input);
         timer.trace.output_transcript_class = Some(TranscriptClass::He);
@@ -3155,5 +3246,147 @@ mod tests {
         assert_eq!(parsed.aec_erle_sample_count, 0);
         assert_eq!(parsed.aec_active_turns, 0);
         assert_eq!(parsed.aec_active_missing_erle_turns, 0);
+    }
+
+    #[test]
+    fn duplicate_tts_phrase_ignores_natural_short_clause_echoes_while_catching_true_duplicates() {
+        for natural in [
+            "Got it! I got it set for 5 minutes.",
+            "Good night! Have a good night.",
+        ] {
+            assert!(
+                !detect_duplicate_tts_phrase(natural),
+                "must not false-positive on natural reply: {natural:?}"
+            );
+        }
+        for duplicate in [
+            "הנה ברווז! הנה ברווז!",
+            "הנה כלב! כלב הנה כלב!",
+            "Turning on the kitchen light! Turning on the kitchen light now.",
+            "Set a five minute timer. I set a five minute timer for you.",
+        ] {
+            assert!(
+                detect_duplicate_tts_phrase(duplicate),
+                "must still detect duplicated clause: {duplicate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_turn_and_missing_model_excluded_from_ttfa_and_local_vad_eos_preferred() {
+        // 1. agent_turn and missing voice_model_id are excluded from TTFA/EOS rollups.
+        let mut agent_turn = ActiveTurnTimer::start(1, 1);
+        agent_turn.trace.git_sha = Some("abc1234".into());
+        agent_turn.trace.trigger = Some("agent_turn".into());
+        agent_turn.trace.voice_model_id = Some("models/gemini-4-live".into());
+        agent_turn.trace.end_of_speech_ms = Some(10);
+        agent_turn.trace.first_audio_ms = Some(20);
+        agent_turn.trace.input_transcript_class = Some(TranscriptClass::En);
+
+        let mut no_model = ActiveTurnTimer::start(2, 2);
+        no_model.trace.git_sha = Some("abc1234".into());
+        no_model.trace.trigger = Some("live".into());
+        no_model.trace.voice_model_id = None;
+        no_model.trace.end_of_speech_ms = Some(10);
+        no_model.trace.first_audio_ms = Some(20);
+        no_model.trace.input_transcript_class = Some(TranscriptClass::En);
+
+        // 2. Self-stamped end_of_speech_ms == first_audio_ms without VAD EOS must NOT emit 0 ms TTFA.
+        let mut self_stamped = classed_turn(3, TranscriptClass::En);
+        self_stamped.trace.server_vad_eos_ms = None;
+        self_stamped.trace.local_vad_eos_ms = None;
+        self_stamped.trace.end_of_speech_ms = Some(900);
+        self_stamped.trace.first_audio_ms = Some(900);
+
+        // 3. Valid live turn with local_vad_eos_ms preferred over later end_of_speech_ms.
+        let mut local_eos = classed_turn(4, TranscriptClass::En);
+        local_eos.trace.server_vad_eos_ms = None;
+        local_eos.trace.local_vad_eos_ms = Some(500);
+        local_eos.trace.end_of_speech_ms = Some(950);
+        local_eos.trace.first_audio_ms = Some(950);
+
+        let card = evaluate_health_window(
+            &[
+                agent_turn.finish("ok"),
+                no_model.finish("ok"),
+                self_stamped.finish("ok"),
+                local_eos.finish("ok"),
+            ],
+            &[],
+            None,
+            24.0,
+        );
+        assert_eq!(card.ttfa_p50_ms, Some(450));
+        assert_eq!(card.ttfa_p95_ms, Some(450));
+        assert_eq!(card.by_input_language["en"].ttfa_p50_ms, Some(450));
+    }
+
+    #[test]
+    fn wake_duty_and_cpu_p95_strictly_filter_wake_rollup_events() {
+        let mut rollup = WakeTelemetryEvent::new("wake_rollup");
+        rollup.eval_duty_pct = Some(10.0);
+        rollup.eval_total_cpu_pct = Some(14.0);
+
+        let mut detected = WakeTelemetryEvent::new("wake_detected");
+        detected.eval_duty_pct = Some(95.0);
+        detected.eval_total_cpu_pct = Some(99.0);
+
+        let mut feedback = WakeTelemetryEvent::new("wake_feedback");
+        feedback.eval_duty_pct = Some(88.0);
+        feedback.eval_total_cpu_pct = Some(92.0);
+
+        let card = evaluate_health_window(&[], &[rollup, detected, feedback], None, 24.0);
+        assert_eq!(card.wake_eval_duty_p95_pct, Some(10.0));
+        assert_eq!(card.wake_total_cpu_p95_pct, Some(14.0));
+        assert!(card.hard_violations.is_empty());
+    }
+
+    #[test]
+    fn export_failure_fixtures_keys_by_turn_id_and_started_at() {
+        let base_ts = Utc::now();
+        // Boot 1: healthy turn_id == 1.
+        let mut healthy = classed_turn(1, TranscriptClass::En);
+        healthy.trace.started_at = base_ts - chrono::Duration::minutes(10);
+        healthy.trace.self_echo_ratio = Some(0.05);
+
+        // Boot 2: failing turn_id == 1 with self_echo.
+        let mut failing = classed_turn(1, TranscriptClass::He);
+        failing.trace.started_at = base_ts;
+        failing.trace.self_echo_ratio = Some(0.95);
+
+        let traces = vec![healthy.finish("ok"), failing.finish("ok")];
+        let card = evaluate_health_window(&traces, &[], None, 1.0);
+        let dir = tempdir().unwrap();
+        let exported = export_failure_fixtures(&card, &traces, dir.path()).unwrap();
+        assert_eq!(exported.len(), 1);
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&exported[0]).unwrap()).unwrap();
+        let fixture_traces = parsed["traces"].as_array().unwrap();
+        assert_eq!(
+            fixture_traces.len(),
+            1,
+            "must export ONLY the failing (turn_id, started_at) trace, not healthy boot-1 turn_id=1: {fixture_traces:?}"
+        );
+        let ratio = fixture_traces[0]["self_echo_ratio"].as_f64().unwrap();
+        assert!(
+            (ratio - 0.95).abs() < 1e-5,
+            "expected failing trace self_echo_ratio ~= 0.95, got {ratio}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_turn_tool_tags_trace_with_agent_turn_trigger() {
+        let dir = tempdir().unwrap();
+        let rt = crate::tools::QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(dir.path()))
+            .unwrap();
+        let res = rt
+            .invoke(
+                crate::policy::CallerPrincipal::MaintainerCli,
+                "agent.turn",
+                json!({ "text": "hello there" }),
+            )
+            .await;
+        assert!(res.ok, "agent.turn failed: {:?}", res.output);
+        assert_eq!(res.output["trace"]["trigger"], json!("agent_turn"));
     }
 }

@@ -30,7 +30,7 @@ use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::codex_auth::{
@@ -257,8 +257,9 @@ pub fn ordered_voice_providers_with_local(
     out
 }
 
-/// Returns `true` when a Gemini Live connection error reflects depleted credits/quota or auth
-/// refusal (HTTP 402/429/401/403), making fallback to another configured provider appropriate.
+/// Returns `true` when a Gemini Live connection error reflects depleted credits/quota, auth
+/// refusal (HTTP 402/429/401/403), or transient 5xx/transport outages making fallback to another
+/// configured provider appropriate.
 pub fn is_gemini_fallback_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("402")
@@ -269,6 +270,16 @@ pub fn is_gemini_fallback_error(err: &str) -> bool {
         || lower.contains("resource_exhausted")
         || lower.contains("billing")
         || lower.contains("credit")
+        || lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("1011")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connect")
+        || lower.contains("reset")
+        || lower.contains("dns")
 }
 
 const CHATGPT_CALL_QUERY: &str = "intent=quicksilver&architecture=avas";
@@ -324,6 +335,7 @@ impl CodexLiveError {
             Self::QuotaExhausted { .. }
                 | Self::AuthRefused { .. }
                 | Self::MissingCredentials(_)
+                | Self::Transport(_)
         )
     }
 
@@ -1206,13 +1218,7 @@ struct ActiveDelegation {
 /// omit an `"ok"` boolean and return `{ "status": "playing"|"replaying", "presentation": { "playing": true, ... } }`.
 /// Errors carry `"ok": false` or an `"error"` field.
 pub(crate) fn is_self_sufficient_sound_or_silent_response(name: &str, val: &Value) -> bool {
-    if val.get("deduplicated").and_then(Value::as_bool) == Some(true)
-        || val.get("status").and_then(Value::as_str) == Some("already_applied")
-        || val
-            .get("instruction")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.to_ascii_lowercase().contains("stay silent"))
-    {
+    if crate::voice::is_silent_tool_response_payload(val) {
         return true;
     }
     let is_sounds = matches!(
@@ -1297,6 +1303,7 @@ pub struct OpenAiCodexLiveSession {
     pending_session_ready: AtomicBool,
     closed: Arc<AtomicBool>,
     interrupt_epoch: Arc<AtomicU64>,
+    wake_notify: Arc<Notify>,
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
     call_id: String,
     pump_handle: Mutex<Option<JoinHandle<()>>>,
@@ -1429,10 +1436,12 @@ impl OpenAiCodexLiveSession {
         let (event_tx, mut event_rx) = mpsc::channel::<(u64, VoiceEvent)>(512);
         let closed = Arc::new(AtomicBool::new(false));
         let interrupt_epoch = Arc::new(AtomicU64::new(0));
+        let wake_notify = Arc::new(Notify::new());
         let pending_batch_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let pump_closed = Arc::clone(&closed);
         let pump_interrupt_epoch = Arc::clone(&interrupt_epoch);
+        let pump_wake_notify = Arc::clone(&wake_notify);
         let pump_pending_ids = Arc::clone(&pending_batch_ids);
         let pump_handle = tokio::spawn(run_webrtc_pump(
             rtc,
@@ -1444,6 +1453,7 @@ impl OpenAiCodexLiveSession {
             event_tx,
             pump_closed,
             pump_interrupt_epoch,
+            pump_wake_notify,
             pump_pending_ids,
         ));
 
@@ -1471,6 +1481,7 @@ impl OpenAiCodexLiveSession {
                 pending_session_ready: AtomicBool::new(true),
                 closed,
                 interrupt_epoch,
+                wake_notify,
                 pending_batch_ids,
                 call_id,
                 pump_handle: Mutex::new(Some(pump_handle)),
@@ -1492,6 +1503,58 @@ impl OpenAiCodexLiveSession {
     }
 }
 
+enum ControlSendOutcome {
+    Sent,
+    DroppedStale,
+    Closed,
+}
+
+async fn send_control_event(
+    event_tx: &mpsc::Sender<(u64, VoiceEvent)>,
+    epoch: u64,
+    ev: VoiceEvent,
+    interrupt_epoch: &AtomicU64,
+    closed: &AtomicBool,
+    wake_notify: &Notify,
+) -> ControlSendOutcome {
+    if closed.load(Ordering::Acquire) {
+        return ControlSendOutcome::Closed;
+    }
+    if interrupt_epoch.load(Ordering::Acquire) != epoch {
+        return ControlSendOutcome::DroppedStale;
+    }
+    let mut pending = (epoch, ev);
+    loop {
+        match event_tx.try_send(pending) {
+            Ok(()) => return ControlSendOutcome::Sent,
+            Err(mpsc::error::TrySendError::Closed(_)) => return ControlSendOutcome::Closed,
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                pending = item;
+                let notified = wake_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if closed.load(Ordering::Acquire) {
+                    return ControlSendOutcome::Closed;
+                }
+                if interrupt_epoch.load(Ordering::Acquire) != pending.0 {
+                    return ControlSendOutcome::DroppedStale;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => continue,
+                    permit = event_tx.reserve() => match permit {
+                        Ok(p) => {
+                            p.send(pending);
+                            return ControlSendOutcome::Sent;
+                        }
+                        Err(_) => return ControlSendOutcome::Closed,
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_webrtc_pump(
     mut rtc: Rtc,
@@ -1503,6 +1566,7 @@ async fn run_webrtc_pump(
     event_tx: mpsc::Sender<(u64, VoiceEvent)>,
     closed: Arc<AtomicBool>,
     interrupt_epoch: Arc<AtomicU64>,
+    wake_notify: Arc<Notify>,
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     let mut encoder = match OpusEncoder::new(16_000, 1, OpusApplication::Voip) {
@@ -1613,12 +1677,20 @@ async fn run_webrtc_pump(
                                 "session.started" => {
                                     if !session_started_emitted {
                                         session_started_emitted = true;
-                                        let _ = event_tx
-                                            .send((
+                                        if matches!(
+                                            send_control_event(
+                                                &event_tx,
                                                 interrupt_epoch.load(Ordering::Acquire),
                                                 VoiceEvent::SessionReady,
-                                            ))
-                                            .await;
+                                                &interrupt_epoch,
+                                                &closed,
+                                                &wake_notify,
+                                            )
+                                            .await,
+                                            ControlSendOutcome::Closed
+                                        ) {
+                                            break 'pump;
+                                        }
                                     }
                                 }
                                 "session.input_transcript.delta" => {
@@ -1660,12 +1732,20 @@ async fn run_webrtc_pump(
                                                     recent_sound_active,
                                                 );
                                         }
-                                        let _ = event_tx
-                                            .send((
+                                        if matches!(
+                                            send_control_event(
+                                                &event_tx,
                                                 interrupt_epoch.load(Ordering::Acquire),
                                                 VoiceEvent::InputTranscript(delta.to_string()),
-                                            ))
-                                            .await;
+                                                &interrupt_epoch,
+                                                &closed,
+                                                &wake_notify,
+                                            )
+                                            .await,
+                                            ControlSendOutcome::Closed
+                                        ) {
+                                            break 'pump;
+                                        }
                                     }
                                 }
                                 "input_transcript.added" => {
@@ -1709,12 +1789,20 @@ async fn run_webrtc_pump(
                                                     recent_sound_active,
                                                 );
                                         }
-                                        let _ = event_tx
-                                            .send((
+                                        if matches!(
+                                            send_control_event(
+                                                &event_tx,
                                                 interrupt_epoch.load(Ordering::Acquire),
                                                 VoiceEvent::InputTranscript(delta.to_string()),
-                                            ))
-                                            .await;
+                                                &interrupt_epoch,
+                                                &closed,
+                                                &wake_notify,
+                                            )
+                                            .await,
+                                            ControlSendOutcome::Closed
+                                        ) {
+                                            break 'pump;
+                                        }
                                     }
                                 }
                                 "session.output_transcript.delta" => {
@@ -1733,12 +1821,20 @@ async fn run_webrtc_pump(
                                         if suppress_undelegated_downlink {
                                             suppressed_direct_audio_in_turn = true;
                                         } else {
-                                            let _ = event_tx
-                                                .send((
+                                            if matches!(
+                                                send_control_event(
+                                                    &event_tx,
                                                     interrupt_epoch.load(Ordering::Acquire),
                                                     VoiceEvent::OutputTranscript(delta.to_string()),
-                                                ))
-                                                .await;
+                                                    &interrupt_epoch,
+                                                    &closed,
+                                                    &wake_notify,
+                                                )
+                                                .await,
+                                                ControlSendOutcome::Closed
+                                            ) {
+                                                break 'pump;
+                                            }
                                         }
                                     }
                                 }
@@ -1760,12 +1856,20 @@ async fn run_webrtc_pump(
                                         if suppress_undelegated_downlink {
                                             suppressed_direct_audio_in_turn = true;
                                         } else {
-                                            let _ = event_tx
-                                                .send((
+                                            if matches!(
+                                                send_control_event(
+                                                    &event_tx,
                                                     interrupt_epoch.load(Ordering::Acquire),
                                                     VoiceEvent::OutputTranscript(delta.to_string()),
-                                                ))
-                                                .await;
+                                                    &interrupt_epoch,
+                                                    &closed,
+                                                    &wake_notify,
+                                                )
+                                                .await,
+                                                ControlSendOutcome::Closed
+                                            ) {
+                                                break 'pump;
+                                            }
                                         }
                                     }
                                 }
@@ -1894,12 +1998,20 @@ async fn run_webrtc_pump(
                                                 suppress_undelegated_downlink = false;
                                             }
                                         }
-                                        let _ = event_tx
-                                            .send((
+                                        if matches!(
+                                            send_control_event(
+                                                &event_tx,
                                                 interrupt_epoch.load(Ordering::Acquire),
                                                 VoiceEvent::InputTranscriptComplete(transcript),
-                                            ))
-                                            .await;
+                                                &interrupt_epoch,
+                                                &closed,
+                                                &wake_notify,
+                                            )
+                                            .await,
+                                            ControlSendOutcome::Closed
+                                        ) {
+                                            break 'pump;
+                                        }
                                     } else if role == "assistant" {
                                         downlink_silence_gate.reset();
                                         assistant_turn_open = false;
@@ -2049,12 +2161,20 @@ async fn run_webrtc_pump(
                                                 // Unlock follow-up evidence in the voice bridge so
                                                 // a late delegated reply is never dropped as
                                                 // unprompted phantom audio.
-                                                let _ = event_tx
-                                                    .send((
+                                                if matches!(
+                                                    send_control_event(
+                                                        &event_tx,
                                                         interrupt_epoch.load(Ordering::Acquire),
                                                         VoiceEvent::InputSpeechEnded,
-                                                    ))
-                                                    .await;
+                                                        &interrupt_epoch,
+                                                        &closed,
+                                                        &wake_notify,
+                                                    )
+                                                    .await,
+                                                    ControlSendOutcome::Closed
+                                                ) {
+                                                    break 'pump;
+                                                }
                                                 turn_complete_emitted_since_last_user = false;
                                             }
                                             let req_norm = normalize_utterance_key(&user_request);
@@ -2157,12 +2277,20 @@ async fn run_webrtc_pump(
                                             .and_then(|e| e.get("message"))
                                             .and_then(Value::as_str)
                                             .unwrap_or("ChatGPT Live session error");
-                                        let _ = event_tx
-                                            .send((
+                                        if matches!(
+                                            send_control_event(
+                                                &event_tx,
                                                 interrupt_epoch.load(Ordering::Acquire),
                                                 VoiceEvent::Error(msg.to_string()),
-                                            ))
-                                            .await;
+                                                &interrupt_epoch,
+                                                &closed,
+                                                &wake_notify,
+                                            )
+                                            .await,
+                                            ControlSendOutcome::Closed
+                                        ) {
+                                            break 'pump;
+                                        }
                                     }
                                 }
                                 "session.closed" => {
@@ -2201,24 +2329,24 @@ async fn run_webrtc_pump(
                                 for &s in &dec_samples[..n_samples] {
                                     pcm_bytes.extend_from_slice(&s.to_le_bytes());
                                 }
-                                let _ = event_tx
-                                    .send((
-                                        interrupt_epoch.load(Ordering::Acquire),
-                                        VoiceEvent::AudioPcm24k(pcm_bytes),
-                                    ))
-                                    .await;
+                                // Non-blocking audio send prevents WebRTC pump/cmd_rx backpressure deadlock.
+                                match event_tx.try_send((
+                                    interrupt_epoch.load(Ordering::Acquire),
+                                    VoiceEvent::AudioPcm24k(pcm_bytes),
+                                )) {
+                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break 'pump,
+                                }
                             }
                         }
                     }
                     _ => {}
                 },
                 Err(e) => {
-                    let _ = event_tx
-                        .send((
-                            interrupt_epoch.load(Ordering::Acquire),
-                            VoiceEvent::Error(format!("WebRTC poll error: {e}")),
-                        ))
-                        .await;
+                    let _ = event_tx.try_send((
+                        interrupt_epoch.load(Ordering::Acquire),
+                        VoiceEvent::Error(format!("WebRTC poll error: {e}")),
+                    ));
                     break 'pump;
                 }
             }
@@ -2393,12 +2521,20 @@ async fn run_webrtc_pump(
                     }));
                 } else {
                     turn_complete_emitted_since_last_user = true;
-                    let _ = event_tx
-                        .send((
+                    if matches!(
+                        send_control_event(
+                            &event_tx,
                             interrupt_epoch.load(Ordering::Acquire),
                             VoiceEvent::TurnComplete,
-                        ))
-                        .await;
+                            &interrupt_epoch,
+                            &closed,
+                            &wake_notify,
+                        )
+                        .await,
+                        ControlSendOutcome::Closed
+                    ) {
+                        break 'pump;
+                    }
                 }
             }
         }
@@ -2424,6 +2560,317 @@ async fn run_webrtc_pump(
         }
 
         tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    break 'pump;
+                };
+                match cmd {
+                    PumpCommand::SendPcm16(bytes) => {
+                        uplink_pcm_buf.extend_from_slice(&bytes);
+                        while uplink_pcm_buf.len() >= OPUS_UPLINK_FRAME_BYTES_16K {
+                            let frame_bytes: Vec<u8> =
+                                uplink_pcm_buf.drain(..OPUS_UPLINK_FRAME_BYTES_16K).collect();
+                            let mut samples = [0i16; OPUS_UPLINK_FRAME_SAMPLES_16K];
+                            for (i, ch) in frame_bytes.chunks_exact(2).enumerate() {
+                                samples[i] = i16::from_le_bytes([ch[0], ch[1]]);
+                            }
+                            if let Ok(encoded_len) = encoder.encode_s16(
+                                &samples,
+                                OPUS_UPLINK_FRAME_SAMPLES_16K,
+                                &mut enc_packet,
+                            ) && let Some(writer) = rtc.writer(audio_mid)
+                            {
+                                let opus_pt = writer
+                                    .payload_params()
+                                    .find(|p| p.spec().codec == Codec::Opus)
+                                    .map(|p| p.pt());
+                                if let Some(pt) = opus_pt {
+                                    let media_time = MediaTime::new(rtp_ticks_48k, Frequency::FORTY_EIGHT_KHZ);
+                                    rtp_ticks_48k = rtp_ticks_48k.wrapping_add(OPUS_RTP_TICKS_PER_20MS);
+                                    let _ = writer.write(
+                                        pt,
+                                        Instant::now(),
+                                        media_time,
+                                        enc_packet[..encoded_len].to_vec(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    PumpCommand::SendCommentary { delegation_id, text } => {
+                        for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
+                            send_dc_json(
+                                &mut rtc,
+                                events_channel_id,
+                                build_context_append_frame(
+                                    delegation_id.as_deref(),
+                                    "speakable",
+                                    &chunk,
+                                ),
+                            );
+                        }
+                    }
+                    PumpCommand::SendInstructions(text) => {
+                        for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
+                            send_dc_json(
+                                &mut rtc,
+                                events_channel_id,
+                                build_context_append_frame(None, "commentary", &chunk),
+                            );
+                        }
+                    }
+                    PumpCommand::ToolResponses(responses) => {
+                        let mut emit_turn_complete = false;
+                        if let Some(ref mut active) = active_delegation {
+                            for (call_id, _name, resp_val) in responses {
+                                if let Some((_tool_name, slot)) = active.pending_calls.get_mut(&call_id) {
+                                    *slot = Some(resp_val);
+                                }
+                            }
+                            let all_answered = !active.pending_calls.is_empty()
+                                && active
+                                    .pending_calls
+                                    .values()
+                                    .all(|(_, v)| v.is_some());
+                            if all_answered {
+                                let answered: Vec<(String, String, Value)> = active
+                                    .pending_calls
+                                    .drain()
+                                    .filter_map(|(id, (name, v))| v.map(|val| (id, name, val)))
+                                    .collect();
+                                pending_batch_ids.lock().unwrap().clear();
+                                if answered.iter().any(|(_, name, val)| {
+                                    matches!(
+                                        name.as_str(),
+                                        "sounds"
+                                            | "sounds.play"
+                                            | "sounds.replay"
+                                            | "sounds.different"
+                                    ) && val.get("ok").and_then(Value::as_bool) != Some(false)
+                                        && val.get("error").is_none()
+                                        && matches!(
+                                            val.get("status").and_then(Value::as_str),
+                                            Some("playing" | "replaying" | "already_playing")
+                                        )
+                                }) {
+                                    last_sounds_tool_at = Some(Instant::now());
+                                }
+                                let all_self_sufficient = !answered.is_empty()
+                                    && answered.iter().all(|(_, name, val)| {
+                                        is_self_sufficient_sound_or_silent_response(name, val)
+                                    });
+                                if all_self_sufficient {
+                                    let summary = summarize_fast_path_tools(&answered);
+                                    push_unique_history_message(
+                                        &mut brain_history,
+                                        "assistant",
+                                        &summary,
+                                    );
+                                    log::info!(
+                                        event = "codex_tool_fast_path_complete",
+                                        tool_count = answered.len() as u64;
+                                        "completed self-sufficient Sound Pack / silent tool batch without extra LLM round"
+                                    );
+                                    active_delegation = None;
+                                    if !assistant_turn_open {
+                                        suppress_undelegated_downlink = false;
+                                        suppressed_direct_audio_in_turn = false;
+                                    }
+                                    turn_complete_emitted_since_last_user = true;
+                                    emit_turn_complete = true;
+                                } else {
+                                    for (call_id, _name, val) in answered {
+                                        let output_str = match val {
+                                            Value::String(s) => s,
+                                            other => other.to_string(),
+                                        };
+                                        active.brain_input.push(json!({
+                                            "type": "function_call_output",
+                                            "call_id": call_id,
+                                            "output": output_str,
+                                        }));
+                                    }
+                                    let next_input = active.brain_input.clone();
+                                    let del_id = active.delegation_id.clone();
+                                    let gen_id = delegation_generation;
+                                    let started_epoch = interrupt_epoch.load(Ordering::Acquire);
+                                    let client = Arc::clone(&brain_client);
+                                    let tx = brain_tx.clone();
+                                    active_brain_task = Some(tokio::spawn(async move {
+                                        let result = client.run_step(&next_input).await;
+                                        let _ = tx
+                                            .send(BrainAsyncMsg::StepResult {
+                                                delegation_id: del_id,
+                                                generation: gen_id,
+                                                interrupt_epoch: started_epoch,
+                                                result,
+                                            })
+                                            .await;
+                                    }));
+                                }
+                            }
+                        }
+                        if emit_turn_complete
+                            && matches!(
+                                send_control_event(
+                                    &event_tx,
+                                    interrupt_epoch.load(Ordering::Acquire),
+                                    VoiceEvent::TurnComplete,
+                                    &interrupt_epoch,
+                                    &closed,
+                                    &wake_notify,
+                                )
+                                .await,
+                                ControlSendOutcome::Closed
+                            )
+                        {
+                            break 'pump;
+                        }
+                    }
+                    PumpCommand::SettleCancelledTools(cancelled_ids) => {
+                        let mut emit_turn_complete = false;
+                        if let Some(ref mut active) = active_delegation {
+                            for id in &cancelled_ids {
+                                if active.pending_calls.remove(id).is_some() {
+                                    active.brain_input.push(json!({
+                                        "type": "function_call_output",
+                                        "call_id": id,
+                                        "output": "{\"ok\":false,\"cancelled\":true}",
+                                    }));
+                                }
+                            }
+                            pending_batch_ids
+                                .lock()
+                                .unwrap()
+                                .retain(|id| !cancelled_ids.contains(id));
+                            if active.pending_calls.is_empty() {
+                                active_delegation = None;
+                                pending_batch_ids.lock().unwrap().clear();
+                                if !assistant_turn_open {
+                                    suppress_undelegated_downlink = false;
+                                    suppressed_direct_audio_in_turn = false;
+                                }
+                                turn_complete_emitted_since_last_user = true;
+                                emit_turn_complete = true;
+                            } else if active.pending_calls.values().all(|(_, v)| v.is_some()) {
+                                let answered: Vec<(String, String, Value)> = active
+                                    .pending_calls
+                                    .drain()
+                                    .filter_map(|(id, (name, v))| v.map(|val| (id, name, val)))
+                                    .collect();
+                                pending_batch_ids.lock().unwrap().clear();
+                                let all_self_sufficient = !answered.is_empty()
+                                    && answered.iter().all(|(_, name, val)| {
+                                        is_self_sufficient_sound_or_silent_response(name, val)
+                                    });
+                                if all_self_sufficient {
+                                    let summary = summarize_fast_path_tools(&answered);
+                                    push_unique_history_message(
+                                        &mut brain_history,
+                                        "assistant",
+                                        &summary,
+                                    );
+                                    active_delegation = None;
+                                    if !assistant_turn_open {
+                                        suppress_undelegated_downlink = false;
+                                        suppressed_direct_audio_in_turn = false;
+                                    }
+                                    turn_complete_emitted_since_last_user = true;
+                                    emit_turn_complete = true;
+                                } else {
+                                    for (call_id, _name, val) in answered {
+                                        let output_str = match val {
+                                            Value::String(s) => s,
+                                            other => other.to_string(),
+                                        };
+                                        active.brain_input.push(json!({
+                                            "type": "function_call_output",
+                                            "call_id": call_id,
+                                            "output": output_str,
+                                        }));
+                                    }
+                                    let next_input = active.brain_input.clone();
+                                    let del_id = active.delegation_id.clone();
+                                    let gen_id = delegation_generation;
+                                    let started_epoch = interrupt_epoch.load(Ordering::Acquire);
+                                    let client = Arc::clone(&brain_client);
+                                    let tx = brain_tx.clone();
+                                    active_brain_task = Some(tokio::spawn(async move {
+                                        let result = client.run_step(&next_input).await;
+                                        let _ = tx
+                                            .send(BrainAsyncMsg::StepResult {
+                                                delegation_id: del_id,
+                                                generation: gen_id,
+                                                interrupt_epoch: started_epoch,
+                                                result,
+                                            })
+                                            .await;
+                                    }));
+                                }
+                            }
+                        }
+                        if emit_turn_complete
+                            && matches!(
+                                send_control_event(
+                                    &event_tx,
+                                    interrupt_epoch.load(Ordering::Acquire),
+                                    VoiceEvent::TurnComplete,
+                                    &interrupt_epoch,
+                                    &closed,
+                                    &wake_notify,
+                                )
+                                .await,
+                                ControlSendOutcome::Closed
+                            )
+                        {
+                            break 'pump;
+                        }
+                    }
+                    PumpCommand::Interrupt => {
+                        delegation_generation = delegation_generation.wrapping_add(1);
+                        if let Some(task) = active_brain_task.take() {
+                            task.abort();
+                        }
+                        active_delegation = None;
+                        pending_user_recovery_at = None;
+                        pending_turn_complete_at = None;
+                        assistant_turn_open = false;
+                        assistant_turn_closed_since_user = false;
+                        saw_user_turn_done_for_current_utterance = false;
+                        suppress_undelegated_downlink = false;
+                        suppressed_direct_audio_in_turn = false;
+                        pending_speak_after_muted_turn = None;
+                        last_delegated_user_norm.clear();
+                        last_delegated_asr_norm.clear();
+                        last_delegated_at = None;
+                        last_delegated_was_recovery = false;
+                        delegated_turn_saw_user_done = false;
+                        delegated_last_user_turn = false;
+                        turn_complete_emitted_since_last_user = false;
+                        recent_user_transcript.clear();
+                        last_user_transcript.clear();
+                        recent_assistant_transcript.clear();
+                        last_assistant_transcript.clear();
+                        pending_batch_ids.lock().unwrap().clear();
+                        uplink_pcm_buf.clear();
+                        downlink_silence_gate.reset();
+                    }
+                    PumpCommand::Close => {
+                        send_dc_json(&mut rtc, events_channel_id, json!({ "type": "session.close" }));
+                        // Flush outbound close packet briefly before exiting.
+                        for _ in 0..8 {
+                            match rtc.poll_output() {
+                                Ok(Output::Transmit(tx)) => {
+                                    let _ = udp.send_to(&tx.contents, tx.destination).await;
+                                }
+                                _ => break,
+                            }
+                        }
+                        break 'pump;
+                    }
+                }
+            }
             _ = tokio::time::sleep(wait) => {
                 if Instant::now() >= next_timeout
                     && rtc.handle_input(Input::Timeout(Instant::now())).is_err()
@@ -2498,16 +2945,24 @@ async fn run_webrtc_pump(
                                 }
                                 *pending_batch_ids.lock().unwrap() = ids;
                                 for fc in step.function_calls {
-                                    let _ = event_tx
-                                        .send((
+                                    if matches!(
+                                        send_control_event(
+                                            &event_tx,
                                             cur_epoch,
                                             VoiceEvent::ToolCall {
                                                 call_id: fc.call_id,
                                                 name: fc.name,
                                                 arguments: fc.arguments,
                                             },
-                                        ))
-                                        .await;
+                                            &interrupt_epoch,
+                                            &closed,
+                                            &wake_notify,
+                                        )
+                                        .await,
+                                        ControlSendOutcome::Closed
+                                    ) {
+                                        break 'pump;
+                                    }
                                 }
                             } else {
                                 // Final spoken reply from brain -> send as commentary on oai-events.
@@ -2521,10 +2976,6 @@ async fn run_webrtc_pump(
                                     .or_else(|| {
                                         (!delegation_id.is_empty()).then_some(delegation_id.as_str())
                                     });
-                                // If recovery ran without muting GPT-Live's direct answer and
-                                // decided ZERO tools were needed, never double-speak over it.
-                                // If GPT-Live's direct audio WAS muted, deliver the brain's crisp
-                                // answer so the user never gets dead silence.
                                 let spoken = if was_recovery
                                     && !had_tool_round
                                     && !suppressed_direct_audio_in_turn
@@ -2542,8 +2993,6 @@ async fn run_webrtc_pump(
                                         &spoken,
                                     );
                                     if suppress_undelegated_downlink && assistant_turn_open {
-                                        // Wait briefly for the muted un-delegated direct turn to
-                                        // close before unmuting and sending Sol the real answer.
                                         pending_speak_after_muted_turn = Some((
                                             wire_del_id.map(str::to_string),
                                             spoken,
@@ -2565,20 +3014,25 @@ async fn run_webrtc_pump(
                                         }
                                     }
                                 } else if !assistant_turn_open || suppress_undelegated_downlink {
-                                    // Silent brain completion (e.g. silent/chime ack or post-sound
-                                    // recovery): finish turn immediately. If no direct assistant
-                                    // turn is open (native delegation with `ack_filler: false`),
-                                    // release the downlink mute right away so Turn 2 never clips;
-                                    // if a muted direct turn is still finishing on WebRTC, keep
-                                    // `suppress_undelegated_downlink` latched until its `turn.done`.
                                     if !assistant_turn_open {
                                         suppress_undelegated_downlink = false;
                                         suppressed_direct_audio_in_turn = false;
                                     }
                                     turn_complete_emitted_since_last_user = true;
-                                    let _ = event_tx
-                                        .send((cur_epoch, VoiceEvent::TurnComplete))
-                                        .await;
+                                    if matches!(
+                                        send_control_event(
+                                            &event_tx,
+                                            cur_epoch,
+                                            VoiceEvent::TurnComplete,
+                                            &interrupt_epoch,
+                                            &closed,
+                                            &wake_notify,
+                                        )
+                                        .await,
+                                        ControlSendOutcome::Closed
+                                    ) {
+                                        break 'pump;
+                                    }
                                 }
                             }
                         }
@@ -2588,225 +3042,23 @@ async fn run_webrtc_pump(
                                 error_kind = err.kind_tag();
                                 "delegated Codex /responses brain step failed"
                             );
-                            let _ = event_tx
-                                .send((cur_epoch, VoiceEvent::Error(err.to_string())))
-                                .await;
+                            if matches!(
+                                send_control_event(
+                                    &event_tx,
+                                    cur_epoch,
+                                    VoiceEvent::Error(err.to_string()),
+                                    &interrupt_epoch,
+                                    &closed,
+                                    &wake_notify,
+                                )
+                                .await,
+                                ControlSendOutcome::Closed
+                            ) {
+                                break 'pump;
+                            }
                             active_delegation = None;
                             pending_batch_ids.lock().unwrap().clear();
                         }
-                    }
-                }
-            }
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else {
-                    break 'pump;
-                };
-                match cmd {
-                    PumpCommand::SendPcm16(bytes) => {
-                        uplink_pcm_buf.extend_from_slice(&bytes);
-                        while uplink_pcm_buf.len() >= OPUS_UPLINK_FRAME_BYTES_16K {
-                            let frame_bytes: Vec<u8> =
-                                uplink_pcm_buf.drain(..OPUS_UPLINK_FRAME_BYTES_16K).collect();
-                            let mut samples = [0i16; OPUS_UPLINK_FRAME_SAMPLES_16K];
-                            for (i, ch) in frame_bytes.chunks_exact(2).enumerate() {
-                                samples[i] = i16::from_le_bytes([ch[0], ch[1]]);
-                            }
-                            if let Ok(encoded_len) = encoder.encode_s16(
-                                &samples,
-                                OPUS_UPLINK_FRAME_SAMPLES_16K,
-                                &mut enc_packet,
-                            ) && let Some(writer) = rtc.writer(audio_mid)
-                            {
-                                let opus_pt = writer
-                                    .payload_params()
-                                    .find(|p| p.spec().codec == Codec::Opus)
-                                    .map(|p| p.pt());
-                                if let Some(pt) = opus_pt {
-                                    let media_time = MediaTime::new(rtp_ticks_48k, Frequency::FORTY_EIGHT_KHZ);
-                                    rtp_ticks_48k = rtp_ticks_48k.wrapping_add(OPUS_RTP_TICKS_PER_20MS);
-                                    let _ = writer.write(
-                                        pt,
-                                        Instant::now(),
-                                        media_time,
-                                        enc_packet[..encoded_len].to_vec(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    PumpCommand::SendCommentary { delegation_id, text } => {
-                        for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
-                            send_dc_json(
-                                &mut rtc,
-                                events_channel_id,
-                                build_context_append_frame(
-                                    delegation_id.as_deref(),
-                                    "speakable",
-                                    &chunk,
-                                ),
-                            );
-                        }
-                    }
-                    PumpCommand::SendInstructions(text) => {
-                        for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
-                            send_dc_json(
-                                &mut rtc,
-                                events_channel_id,
-                                build_context_append_frame(None, "commentary", &chunk),
-                            );
-                        }
-                    }
-                    PumpCommand::ToolResponses(responses) => {
-                        if let Some(ref mut active) = active_delegation {
-                            for (call_id, _name, resp_val) in responses {
-                                if let Some((_tool_name, slot)) = active.pending_calls.get_mut(&call_id) {
-                                    *slot = Some(resp_val);
-                                }
-                            }
-                            let all_answered = !active.pending_calls.is_empty()
-                                && active
-                                    .pending_calls
-                                    .values()
-                                    .all(|(_, v)| v.is_some());
-                            if all_answered {
-                                let answered: Vec<(String, String, Value)> = active
-                                    .pending_calls
-                                    .drain()
-                                    .filter_map(|(id, (name, v))| v.map(|val| (id, name, val)))
-                                    .collect();
-                                pending_batch_ids.lock().unwrap().clear();
-                                if answered.iter().any(|(_, name, val)| {
-                                    matches!(
-                                        name.as_str(),
-                                        "sounds"
-                                            | "sounds.play"
-                                            | "sounds.replay"
-                                            | "sounds.different"
-                                    ) && val.get("ok").and_then(Value::as_bool) != Some(false)
-                                        && val.get("error").is_none()
-                                        && matches!(
-                                            val.get("status").and_then(Value::as_str),
-                                            Some("playing" | "replaying" | "already_playing")
-                                        )
-                                }) {
-                                    last_sounds_tool_at = Some(Instant::now());
-                                }
-                                let all_self_sufficient = !answered.is_empty()
-                                    && answered.iter().all(|(_, name, val)| {
-                                        is_self_sufficient_sound_or_silent_response(name, val)
-                                    });
-                                if all_self_sufficient {
-                                    // Sound Pack is already playing real audio + full-bleed photo
-                                    // (or silent/dedup action completed): finish immediately with
-                                    // zero extra LLM round-trip and zero fake voice imitation!
-                                    let summary = summarize_fast_path_tools(&answered);
-                                    push_unique_history_message(
-                                        &mut brain_history,
-                                        "assistant",
-                                        &summary,
-                                    );
-                                    log::info!(
-                                        event = "codex_tool_fast_path_complete",
-                                        tool_count = answered.len() as u64;
-                                        "completed self-sufficient Sound Pack / silent tool batch without extra LLM round"
-                                    );
-                                    active_delegation = None;
-                                    if !assistant_turn_open {
-                                        suppress_undelegated_downlink = false;
-                                        suppressed_direct_audio_in_turn = false;
-                                    }
-                                    turn_complete_emitted_since_last_user = true;
-                                    let _ = event_tx
-                                        .send((
-                                            interrupt_epoch.load(Ordering::Acquire),
-                                            VoiceEvent::TurnComplete,
-                                        ))
-                                        .await;
-                                } else {
-                                    for (call_id, _name, val) in answered {
-                                        let output_str = match val {
-                                            Value::String(s) => s,
-                                            other => other.to_string(),
-                                        };
-                                        active.brain_input.push(json!({
-                                            "type": "function_call_output",
-                                            "call_id": call_id,
-                                            "output": output_str,
-                                        }));
-                                    }
-                                    let next_input = active.brain_input.clone();
-                                    let del_id = active.delegation_id.clone();
-                                    let gen_id = delegation_generation;
-                                    let started_epoch = interrupt_epoch.load(Ordering::Acquire);
-                                    let client = Arc::clone(&brain_client);
-                                    let tx = brain_tx.clone();
-                                    active_brain_task = Some(tokio::spawn(async move {
-                                        let result = client.run_step(&next_input).await;
-                                        let _ = tx
-                                            .send(BrainAsyncMsg::StepResult {
-                                                delegation_id: del_id,
-                                                generation: gen_id,
-                                                interrupt_epoch: started_epoch,
-                                                result,
-                                            })
-                                            .await;
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                    PumpCommand::SettleCancelledTools(cancelled_ids) => {
-                        if let Some(ref mut active) = active_delegation {
-                            for id in &cancelled_ids {
-                                active.pending_calls.remove(id);
-                            }
-                            pending_batch_ids
-                                .lock()
-                                .unwrap()
-                                .retain(|id| !cancelled_ids.contains(id));
-                        }
-                    }
-                    PumpCommand::Interrupt => {
-                        delegation_generation = delegation_generation.wrapping_add(1);
-                        if let Some(task) = active_brain_task.take() {
-                            task.abort();
-                        }
-                        active_delegation = None;
-                        pending_user_recovery_at = None;
-                        pending_turn_complete_at = None;
-                        assistant_turn_open = false;
-                        assistant_turn_closed_since_user = false;
-                        saw_user_turn_done_for_current_utterance = false;
-                        suppress_undelegated_downlink = false;
-                        suppressed_direct_audio_in_turn = false;
-                        pending_speak_after_muted_turn = None;
-                        last_delegated_user_norm.clear();
-                        last_delegated_asr_norm.clear();
-                        last_delegated_at = None;
-                        last_delegated_was_recovery = false;
-                        delegated_turn_saw_user_done = false;
-                        delegated_last_user_turn = false;
-                        turn_complete_emitted_since_last_user = false;
-                        recent_user_transcript.clear();
-                        last_user_transcript.clear();
-                        recent_assistant_transcript.clear();
-                        last_assistant_transcript.clear();
-                        pending_batch_ids.lock().unwrap().clear();
-                        uplink_pcm_buf.clear();
-                        downlink_silence_gate.reset();
-                    }
-                    PumpCommand::Close => {
-                        send_dc_json(&mut rtc, events_channel_id, json!({ "type": "session.close" }));
-                        // Flush outbound close packet briefly before exiting.
-                        for _ in 0..8 {
-                            match rtc.poll_output() {
-                                Ok(Output::Transmit(tx)) => {
-                                    let _ = udp.send_to(&tx.contents, tx.destination).await;
-                                }
-                                _ => break,
-                            }
-                        }
-                        break 'pump;
                     }
                 }
             }
@@ -3268,16 +3520,25 @@ impl VoiceSession for OpenAiCodexLiveSession {
         true
     }
 
+    fn drops_aborted_output_internally(&self) -> bool {
+        true
+    }
+
     async fn interrupt(&self) -> Result<(), String> {
         // Advance the interrupt epoch synchronously so any stale queued AudioPcm24k/ToolCall/
         // TurnComplete events already buffered in `event_rx` are discarded on next read, and
         // cancel any in-flight delegated Codex brain request inside the pump.
         self.interrupt_epoch.fetch_add(1, Ordering::AcqRel);
         self.pending_batch_ids.lock().unwrap().clear();
+        self.wake_notify.notify_waiters();
         if self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _ = self.cmd_tx.send(PumpCommand::Interrupt).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.cmd_tx.send(PumpCommand::Interrupt),
+        )
+        .await;
         Ok(())
     }
 
@@ -3307,10 +3568,15 @@ impl VoiceSession for OpenAiCodexLiveSession {
 
     async fn close(&self) -> Result<(), String> {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            let _ = self.cmd_tx.send(PumpCommand::Close).await;
+            self.wake_notify.notify_waiters();
+            let _ = self.cmd_tx.try_send(PumpCommand::Close);
         }
-        if let Some(handle) = self.pump_handle.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        if let Some(mut handle) = self.pump_handle.lock().await.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
         }
         Ok(())
     }
@@ -4023,7 +4289,8 @@ You are Quack.\n\n\
             }
             .is_fallback_eligible()
         );
-        assert!(!CodexLiveError::Transport("timeout".into()).is_fallback_eligible());
+        assert!(CodexLiveError::Transport("timeout".into()).is_fallback_eligible());
+        assert!(!CodexLiveError::Protocol("bad frame".into()).is_fallback_eligible());
     }
 
     #[test]
@@ -5853,5 +6120,93 @@ You are Quack.\n\n\
         );
 
         session.close().await.unwrap();
+    }
+
+    #[test]
+    fn gemini_fallback_error_and_silent_response_detection() {
+        for err in [
+            "HTTP 500 internal error",
+            "HTTP 502 Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+            "closed (1011:internal)",
+            "connect failed",
+            "connection reset by peer",
+            "dns lookup failed",
+            "request timed out",
+        ] {
+            assert!(
+                is_gemini_fallback_error(err),
+                "expected Gemini fallback eligibility for {err:?}"
+            );
+        }
+        assert!(!is_gemini_fallback_error("1007 invalid field in setup"));
+
+        assert!(is_self_sufficient_sound_or_silent_response(
+            "media.stop",
+            &json!({"silent_ack": true})
+        ));
+        assert!(is_self_sufficient_sound_or_silent_response(
+            "media.play",
+            &json!({"superseded": true})
+        ));
+        assert!(is_self_sufficient_sound_or_silent_response(
+            "home.set",
+            &json!({"suppress_speech": true})
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_control_event_does_not_deadlock_on_full_channel_when_closed_or_interrupted() {
+        let (tx, _rx) = mpsc::channel::<(u64, VoiceEvent)>(1);
+        tx.try_send((0, VoiceEvent::SessionReady)).unwrap(); // channel is now full!
+
+        let interrupt_epoch = Arc::new(AtomicU64::new(0));
+        let closed = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+
+        let epoch_bg = Arc::clone(&interrupt_epoch);
+        let wake_bg = Arc::clone(&wake);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            epoch_bg.fetch_add(1, Ordering::AcqRel);
+            wake_bg.notify_waiters();
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_control_event(
+                &tx,
+                0,
+                VoiceEvent::TurnComplete,
+                &interrupt_epoch,
+                &closed,
+                &wake,
+            ),
+        )
+        .await
+        .expect("send_control_event must wake on interrupt without deadlock");
+        assert!(matches!(outcome, ControlSendOutcome::DroppedStale));
+
+        let closed_bg = Arc::clone(&closed);
+        let wake_bg2 = Arc::clone(&wake);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            closed_bg.store(true, Ordering::Release);
+            wake_bg2.notify_waiters();
+        });
+        let outcome2 = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_control_event(
+                &tx,
+                1,
+                VoiceEvent::TurnComplete,
+                &interrupt_epoch,
+                &closed,
+                &wake,
+            ),
+        )
+        .await
+        .expect("send_control_event must wake on close without deadlock");
+        assert!(matches!(outcome2, ControlSendOutcome::Closed));
     }
 }
