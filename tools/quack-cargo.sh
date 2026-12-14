@@ -292,8 +292,15 @@ trap _quack_container_exit_trap EXIT
 $script
 EOF
 )
+    # Serialize concurrent invocations sharing the same host-mounted Cargo target dir
+    # across all runtimes (Apple container, Docker, Podman) to prevent rmeta/temp-dir races.
+    local default_lock="$TARGET_CACHE/.quack-cargo.lock"
     if [[ "$CONTAINER_RT" == "container" ]]; then
-        local lock_path=${QUACK_CARGO_LOCK:-/tmp/quack-apple-container-cargo.lock}
+        default_lock="/tmp/quack-apple-container-cargo.lock"
+    fi
+    local lock_path=${QUACK_CARGO_LOCK:-$default_lock}
+    mkdir -p "$(dirname "$lock_path")"
+    if command -v python3 >/dev/null 2>&1; then
         printf '%s\n' "$payload" | python3 -c '
 import fcntl, os, signal, subprocess, sys
 lock_path = sys.argv[1]

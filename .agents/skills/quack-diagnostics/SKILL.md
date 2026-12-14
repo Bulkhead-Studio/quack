@@ -17,6 +17,8 @@ ssh root@192.0.2.10 'journalctl -u quack -u quack-companion -u quack-web --since
 ssh root@192.0.2.10 'journalctl -u quack --since "24 hours ago" --no-pager | grep -E "wake_word|dev_wake_capture_|quack_voice_idle_timeout|barge_in_vad_window|sounds_|audio_started"'
 # Post-deploy 0 dB health & service canary:
 ./tools/quack-canary-check.sh root@192.0.2.10
+# Unified Owner HTTP logs (merges persisted device-logs.jsonl + TurnTraces + wake events; also in iOS Settings -> Logs & Web #logs-card):
+curl -fsS -H "Authorization: Bearer <owner-token>" 'http://192.0.2.10:8080/api/logs?severity=warn_plus&type=all&since_secs=86400&limit=100'
 ```
 
 ## 2. Turn Traces, Wake Telemetry & Health Scorecards (`quackctl`)
