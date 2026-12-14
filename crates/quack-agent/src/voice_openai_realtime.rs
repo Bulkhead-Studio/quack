@@ -1022,9 +1022,13 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
                     ) {
                         self.audio_bytes_since_commit.store(0, Ordering::Release);
                     }
+                    let mut barge_in_from_thinking_or_tool = false;
                     if parsed_ev_type == Some("input_audio_buffer.speech_started") {
                         self.tool_call_in_response.store(false, Ordering::Release);
-                        self.tool_batch.lock().unwrap().on_barge_in();
+                        let mut batch = self.tool_batch.lock().unwrap();
+                        barge_in_from_thinking_or_tool =
+                            batch.response_in_progress || !batch.unanswered_call_ids.is_empty();
+                        batch.on_barge_in();
                     }
                     if parsed_ev_type == Some("response.created") {
                         self.tool_batch.lock().unwrap().reset_for_new_response();
@@ -1037,7 +1041,7 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
                         Some(&self.tool_call_in_response),
                     );
                     drop(seen);
-                    let mut events = Vec::with_capacity(raw_events.len());
+                    let mut events = Vec::with_capacity(raw_events.len() + 1);
                     {
                         let mut batch = self.tool_batch.lock().unwrap();
                         for ev in raw_events {
@@ -1045,6 +1049,11 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
                                 events.push(pass_through);
                             }
                         }
+                    }
+                    if barge_in_from_thinking_or_tool
+                        && !events.iter().any(|e| matches!(e, VoiceEvent::Interrupted))
+                    {
+                        events.push(VoiceEvent::Interrupted);
                     }
                     if parsed_ev_type == Some("response.done") {
                         let aborted = matches!(
@@ -1351,6 +1360,120 @@ mod tests {
         assert!(!caption.contains("tone:"));
 
         sess.interrupt().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn speech_started_emits_interrupted_during_thinking_and_pending_tool_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Text(json!({"type": "session.created"}).to_string().into()))
+                .await
+                .unwrap();
+            let _ = ws.next().await.unwrap().unwrap(); // session.update
+            ws.send(Message::Text(json!({"type": "session.updated"}).to_string().into()))
+                .await
+                .unwrap();
+
+            // 1. Speech started while idle (Listening) must NOT emit Interrupted.
+            ws.send(Message::Text(
+                json!({"type": "input_audio_buffer.speech_started"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            // 2. Response starts (Thinking) then user barges in BEFORE audio starts -> MUST emit Interrupted!
+            ws.send(Message::Text(
+                json!({"type": "response.created"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "input_audio_buffer.speech_started"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "response.done", "response": {"status": "cancelled"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            // 3. Tool call emitted and pending locally -> user barges in -> MUST emit Interrupted!
+            ws.send(Message::Text(
+                json!({"type": "response.created"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "call_sound",
+                    "name": "sounds.play",
+                    "arguments": "{\"subject\":\"cat\"}"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type": "response.done",
+                    "response": {"status": "completed", "output": [{"type": "function_call", "call_id": "call_sound"}]}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "input_audio_buffer.speech_started"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_LOCAL_REALTIME_MODEL.into(),
+            system_instruction: "Be concise.".into(),
+            voice: "serena".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let opts = LocalRealtimeConnectOptions {
+            base_url: format!("http://{addr}"),
+            api_key: None,
+            allow_lan_http: true,
+            allow_loopback: true,
+            allow_tailscale: true,
+            uplink_batch_ms: 0,
+            ..Default::default()
+        };
+        let sess = OpenAiRealtimeVoiceSession::connect(cfg, opts).await.unwrap();
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+        // Idle speech_started ignored; Thinking speech_started emits Interrupted
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::Interrupted)
+        ));
+        // ToolCall arrives, then speech_started during pending tool emits Interrupted
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::ToolCall { ref name, .. }) if name == "sounds.play"
+        ));
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::Interrupted)
+        ));
         server.await.unwrap();
     }
 }
