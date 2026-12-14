@@ -753,14 +753,33 @@ impl QuackUiDriver {
         if sampled_mirror_seq == 0 {
             self.last_mirror_stop_sent_seq = 0;
         }
-        if self.controller.runtime.ctx.take_media_stop_requested()
+        let ambient_active = self.controller.runtime.ctx.ambient.state().active;
+        let ambient_just_started = ambient_active && !self.last_ambient_active;
+        self.last_ambient_active = ambient_active;
+        let active_sound_id = self
+            .controller
+            .runtime
+            .ctx
+            .sounds
+            .active()
+            .filter(|s| s.playing)
+            .map(|s| s.presentation_id);
+        let sound_just_started =
+            active_sound_id.is_some() && active_sound_id != self.last_sound_mirror_stop_id;
+        self.last_sound_mirror_stop_id = active_sound_id;
+
+        if (self.controller.runtime.ctx.take_media_stop_requested()
+            || ambient_just_started
+            || sound_just_started)
             && (sampled_mirror_seq != 0 || (mirror_active && !mirror_managed_by_core))
         {
             if sampled_mirror_seq != 0 {
-                self.last_mirror_stop_sent_seq = sampled_mirror_seq;
-                let _ = self.core_tx.send(CoreEvent::Ui(
-                    crate::core::UiEvent::MirrorStopIfSeq(sampled_mirror_seq),
-                ));
+                if self.last_mirror_stop_sent_seq != sampled_mirror_seq {
+                    self.last_mirror_stop_sent_seq = sampled_mirror_seq;
+                    let _ = self.core_tx.send(CoreEvent::Ui(
+                        crate::core::UiEvent::MirrorStopIfSeq(sampled_mirror_seq),
+                    ));
+                }
             } else if !mirror_managed_by_core {
                 let _ = self
                     .core_tx
@@ -3193,5 +3212,93 @@ duration_ms = 1200
         );
         assert_eq!(rows[0].duration, "");
         assert_eq!(rows[1].duration, "02:14");
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn ambient_and_sound_pack_preempt_active_airplay_mirror_and_lounge_stops_ambient() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::state::SoundPackEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path().to_path_buf());
+        rt_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let mut driver = QuackUiDriver::new(Arc::clone(&controller), audio.player(), core_tx);
+
+        // 1. AirPlay video/mirror active -> starting Ambient must emit MirrorStopIfSeq(seq).
+        controller.set_airplay_mirror_seq(7);
+        driver.project_music(&prepared.screen);
+        let _ = core_rx.try_iter().count();
+
+        let _ = controller
+            .runtime
+            .ctx
+            .ambient
+            .start("rain", None, false, 1_000)
+            .unwrap();
+        driver.project_music(&prepared.screen);
+        let events: Vec<_> = core_rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(crate::core::UiEvent::MirrorStopIfSeq(7)))),
+            "starting Ambient must stop active AirPlay mirror session 7"
+        );
+
+        // 2. YouTube Lounge/DIAL competing-media callback must stop active Ambient immediately.
+        assert!(controller.runtime.ctx.ambient.state().active);
+        let stop_cb = controller.stop_competing_media_callback();
+        stop_cb();
+        assert!(
+            !controller.runtime.ctx.ambient.state().active,
+            "YouTube competing-media callback must stop active Ambient"
+        );
+
+        // 3. New AirPlay video/mirror active -> starting Sound Pack must emit MirrorStopIfSeq(8).
+        controller.set_airplay_mirror_seq(8);
+        driver.project_music(&prepared.screen);
+        let _ = core_rx.try_iter().count();
+
+        controller.runtime.ctx.sounds.register_pack(SoundPackEntry {
+            id: "bell".into(),
+            subject: "bell".into(),
+            title: "Bell".into(),
+            visual_path: "packs/bell/cover.jpg".into(),
+            takes: vec![quack_agent::state::SoundTake {
+                id: "bell-take-1".into(),
+                path: "packs/bell/take1.ogg".into(),
+                labels: std::collections::BTreeMap::new(),
+                duration_ms: 800,
+                generated: false,
+                provenance: None,
+                image_id: None,
+            }],
+            ..Default::default()
+        });
+        assert!(
+            controller
+                .invoke_sync(
+                    CallerPrincipal::FamilyVoice,
+                    "sounds.play",
+                    json!({ "subject": "bell" }),
+                )
+                .ok
+        );
+        driver.project_music(&prepared.screen);
+        let events: Vec<_> = core_rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, CoreEvent::Ui(crate::core::UiEvent::MirrorStopIfSeq(8)))),
+            "starting Sound Pack must stop active AirPlay mirror session 8"
+        );
     }
 }

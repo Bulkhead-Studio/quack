@@ -976,8 +976,11 @@ impl QuackApplianceController {
         // `Arc<QuackApplianceController>` (whose `Drop` acquires `spawn_mu` in `shutdown()`).
         let alive = Arc::downgrade(self);
         let sounds = Arc::clone(&self.runtime.ctx.sounds);
+        let ambient = Arc::clone(&self.runtime.ctx.ambient);
         let music = Arc::clone(&self.runtime.ctx.music);
         let airplay_music = Arc::clone(&self.airplay_music);
+        let airplay_session_seq = Arc::clone(&self.airplay_session_seq);
+        let airplay_cleared_seq = Arc::clone(&self.airplay_cleared_seq);
         let active_lyrics = Arc::clone(&self.active_lyrics);
         let settings = Arc::clone(&self.runtime.ctx.settings);
         let dirty_flag = self.ui_dirty.dirty_flag();
@@ -986,9 +989,17 @@ impl QuackApplianceController {
                 return;
             }
             sounds.close();
+            let _ = ambient.stop();
             music.stop_local();
             music.set_external_session(None);
-            *airplay_music.lock().unwrap() = None;
+            {
+                let mut ap = airplay_music.lock().unwrap();
+                let live_seq = airplay_session_seq.load(Ordering::Acquire);
+                if live_seq != 0 && ap.as_ref().is_some_and(|s| s.is_audio_session()) {
+                    airplay_cleared_seq.fetch_max(live_seq, Ordering::AcqRel);
+                }
+                *ap = None;
+            }
             *active_lyrics.lock().unwrap() = None;
             let _ = settings.set_active_app("youtube");
             dirty_flag.store(true, Ordering::Release);
@@ -1007,8 +1018,35 @@ impl QuackApplianceController {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "quack-lounge-device".to_string());
         let dirty = self.ui_dirty.clone();
+        let dirty_for_vol = self.ui_dirty.clone();
+        let settings_for_vol = Arc::clone(&self.runtime.ctx.settings);
         let lounge_policy = Arc::clone(&self.runtime.ctx.youtube_policy);
-        let lounge = crate::youtube_lounge::YouTubeLounge::start(
+        let volume_handler: crate::youtube_lounge::LoungeVolumeHandler =
+            Arc::new(move |volume, delta| {
+                let cur = settings_for_vol.get();
+                let next_vol = if let Some(v) = volume {
+                    Some(v.min(100))
+                } else {
+                    delta.map(|d| (cur.volume as i16 + d as i16).clamp(0, 100) as u8)
+                };
+                if let Some(v) = next_vol {
+                    let muted = v == 0;
+                    if settings_for_vol
+                        .patch(quack_agent::state::SettingsPatch {
+                            volume: Some(v),
+                            muted: Some(muted),
+                            ..Default::default()
+                        })
+                        .is_ok()
+                    {
+                        dirty_for_vol.mark();
+                        return (v, muted);
+                    }
+                }
+                let updated = settings_for_vol.get();
+                (updated.volume, updated.muted)
+            });
+        let lounge = crate::youtube_lounge::YouTubeLounge::start_with_volume(
             self.state_dir.clone(),
             device_id,
             self.airplay_device_name.clone(),
@@ -1021,6 +1059,7 @@ impl QuackApplianceController {
             Some(Arc::new(move || {
                 lounge_policy.should_block_external_receivers()
             })),
+            Some(volume_handler),
         );
         *slot = Some(Arc::clone(&lounge));
         lounge

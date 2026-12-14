@@ -558,6 +558,9 @@ impl Stream {
             }
         } else {
             let mut b = lock(&self.shared.buf);
+            if b.closed || self.done.load(Ordering::Relaxed) {
+                return Err(Error::Unsupported("stream closed by mixer".into()));
+            }
             b.data.extend(produced);
         }
         Ok(())

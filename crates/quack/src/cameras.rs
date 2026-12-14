@@ -166,7 +166,9 @@ struct TileAudio {
 impl TileAudio {
     fn set_gain(&mut self, gain: f32) {
         self.gain = gain;
-        if let Some(stream) = &self.stream {
+        if gain <= 0.0 {
+            self.abort();
+        } else if let Some(stream) = &self.stream {
             stream.set_gain(gain);
         }
     }
@@ -1491,6 +1493,10 @@ fn read_audio(mut file: File, shared: &TileShared, player: &Player) {
             return;
         }
         let gain = audio.gain;
+        if gain <= 0.0 {
+            audio.abort();
+            continue;
+        }
         let stream = audio.stream.get_or_insert_with(|| {
             let stream = player.open_stream(PCM);
             stream.set_gain(gain);

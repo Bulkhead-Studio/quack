@@ -585,7 +585,24 @@ impl MixBus {
     }
 
     fn add(&self, id: SourceId, rail: AudioRail, kind: Kind, at: Option<u64>) {
-        lock(&self.state).add(id, rail, kind, at);
+        let fade = self.fade_frames();
+        let mut st = lock(&self.state);
+        if rail == AudioRail::Media {
+            // System-level single-media invariant: at most one `AudioRail::Media` owner plays at a
+            // time (Voice, Alarm, and Earcon rails remain independent). Any prior Media voice
+            // smoothly fades out over 10 ms and closes so competing receivers can never overlap.
+            for v in st.voices.iter_mut() {
+                if v.rail == AudioRail::Media && v.fade.is_none() {
+                    v.fade = Some(FadeState {
+                        left: fade,
+                        total: fade,
+                        log: false,
+                    });
+                }
+            }
+        }
+        st.add(id, rail, kind, at);
+        drop(st);
         self.cond.notify_all();
     }
 
@@ -843,6 +860,13 @@ impl MixBus {
         voices.retain_mut(|v| match v.done.take() {
             None => true,
             Some(Done::Stopped) => {
+                if let Kind::Stream { shared, .. } = &v.kind {
+                    let mut b = lock(&shared.buf);
+                    b.closed = true;
+                    b.data.clear();
+                    drop(b);
+                    shared.space_cond.notify_all();
+                }
                 res.stopped.push(v.id);
                 false
             }
@@ -1878,5 +1902,96 @@ mod tests {
         let mut p4 = vec![0i16; 960];
         m.render(&mut p4, 1);
         assert!((p4[959] - 20_800).abs() <= 20, "restored tail expected ~20800, got {}", p4[959]);
+    }
+
+    #[test]
+    fn media_rail_enforces_single_active_media_owner_without_affecting_voice_alarm_or_earcon() {
+        let m = Arc::new(MixBus::new(48_000, 1.0));
+        let player = crate::player::Player::new(Arc::clone(&m));
+
+        // Start Media A (stream), Voice TTS, Alarm, and Earcon simultaneously.
+        let s1 = player.open_stream(crate::player::StreamFormat {
+            rate: 48_000,
+            width: 2,
+            channels: 1,
+        });
+        let pcm_a: Vec<u8> = vec![10_000i16; 48_000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        s1.push(&pcm_a).unwrap();
+
+        let voice_id = m.next_id();
+        m.add_clip_on_rail(
+            voice_id,
+            Arc::new(Clip {
+                samples: vec![4_000i16; 9_600],
+            }),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Voice,
+        );
+        let alarm_id = m.next_id();
+        m.add_clip_on_rail(
+            alarm_id,
+            Arc::new(Clip {
+                samples: vec![2_000i16; 9_600],
+            }),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Alarm,
+        );
+        let earcon_id = m.next_id();
+        m.add_clip_on_rail(
+            earcon_id,
+            Arc::new(Clip {
+                samples: vec![1_000i16; 9_600],
+            }),
+            1,
+            Duration::ZERO,
+            None,
+            AudioRail::Earcon,
+        );
+
+        let mut buf = vec![0i16; 960];
+        let r0 = m.render(&mut buf, 1);
+        assert!(r0.stopped.is_empty());
+        assert!(m.is_active(s1.id()));
+
+        // Starting Media B immediately initiates a 10 ms fade-out on Media A while leaving
+        // Voice, Alarm, and Earcon untouched.
+        let s2 = player.open_stream(crate::player::StreamFormat {
+            rate: 48_000,
+            width: 2,
+            channels: 1,
+        });
+        let pcm_b: Vec<u8> = vec![5_000i16; 48_000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        s2.push(&pcm_b).unwrap();
+
+        let r1 = m.render(&mut buf, 1);
+        assert!(
+            r1.stopped.contains(&s1.id()),
+            "Media A must stop within one 20 ms period (10 ms fade) once Media B starts"
+        );
+        assert!(!m.is_active(s1.id()));
+        assert!(m.is_active(s2.id()));
+        assert!(m.is_active(voice_id));
+        assert!(m.is_active(alarm_id));
+        assert!(m.is_active(earcon_id));
+        // Evicted Media A stream is closed so lagging pushes cannot accumulate memory.
+        assert!(s1.push(&[0u8; 64]).is_err());
+
+        // Starting procedural Ambient (Media C) evicts Media B cleanly too.
+        let amb_id = player.play_ambient(AmbientKind::Rain);
+        let r2 = m.render(&mut buf, 1);
+        assert!(r2.stopped.contains(&s2.id()));
+        assert!(!m.is_active(s2.id()));
+        assert!(m.is_active(amb_id));
+        assert!(m.is_active(voice_id));
     }
 }

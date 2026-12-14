@@ -5859,6 +5859,54 @@ impl YouTubeService {
         }
         Ok(())
     }
+
+    /// Post `onVolumeChanged` back to the mobile YouTube Lounge session so hardware volume
+    /// buttons on the casting phone stay enabled and synced with the device speaker.
+    pub async fn lounge_post_volume(
+        &self,
+        session: &mut YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        volume: u8,
+        muted: bool,
+    ) -> Result<(), String> {
+        let clean_base = self.innertube_base_url.trim_end_matches('/');
+        let rid_str = session.rid.to_string();
+        session.rid = session.rid.saturating_add(1);
+        let query = form_encode(&[
+            ("device", "LOUNGE_SCREEN"),
+            ("id", device_id),
+            ("name", screen_name),
+            ("mdx-version", "3"),
+            ("loungeIdToken", lounge_token),
+            ("VER", "8"),
+            ("v", "2"),
+            ("RID", &rid_str),
+            ("SID", &session.sid),
+            ("gsessionid", &session.gsessionid),
+            ("CVER", "1"),
+            ("t", "1"),
+        ]);
+        let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
+        let body = build_lounge_volume_form(session, volume, muted);
+        let resp = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("lounge post volume error: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("lounge post volume HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -7597,6 +7645,11 @@ pub enum YouTubeLoungeCommand {
     Next,
     Previous,
     GetNowPlaying,
+    SetVolume {
+        volume: Option<u8>,
+        delta: Option<i8>,
+    },
+    GetVolume,
     Noop,
 }
 
@@ -7614,6 +7667,8 @@ impl YouTubeLoungeCommand {
             Self::Next => "next",
             Self::Previous => "previous",
             Self::GetNowPlaying => "get_now_playing",
+            Self::SetVolume { .. } => "set_volume",
+            Self::GetVolume => "get_volume",
             Self::Noop => "noop",
         }
     }
@@ -7736,6 +7791,24 @@ fn build_lounge_now_playing_form(
     session.ofs = session.ofs.saturating_add(2);
     let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     form_encode(&refs)
+}
+
+fn build_lounge_volume_form(
+    session: &mut YouTubeLoungeBindSession,
+    volume: u8,
+    muted: bool,
+) -> String {
+    let ofs_str = session.ofs.to_string();
+    let vol_str = volume.min(100).to_string();
+    let muted_str = if muted { "true" } else { "false" };
+    session.ofs = session.ofs.saturating_add(1);
+    form_encode(&[
+        ("count", "1"),
+        ("ofs", &ofs_str),
+        ("req0__sc", "onVolumeChanged"),
+        ("req0_volume", &vol_str),
+        ("req0_muted", muted_str),
+    ])
 }
 
 fn is_valid_lounge_token(s: &str) -> bool {
@@ -7954,6 +8027,27 @@ fn parse_lounge_command_array(cmd_arr: &[Value]) -> Option<YouTubeLoungeCommand>
         "next" => Some(YouTubeLoungeCommand::Next),
         "previous" => Some(YouTubeLoungeCommand::Previous),
         "getNowPlaying" => Some(YouTubeLoungeCommand::GetNowPlaying),
+        "setVolume" => {
+            let obj = payload.and_then(Value::as_object);
+            let volume = obj
+                .and_then(|o| o.get("volume"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_f64().map(|f| f.round() as i64))
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).map(|f| f.round() as i64))
+                })
+                .map(|v| v.clamp(0, 100) as u8);
+            let delta = obj
+                .and_then(|o| o.get("delta"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_f64().map(|f| f.round() as i64))
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).map(|f| f.round() as i64))
+                })
+                .map(|d| d.clamp(-100, 100) as i8);
+            Some(YouTubeLoungeCommand::SetVolume { volume, delta })
+        }
+        "getVolume" => Some(YouTubeLoungeCommand::GetVolume),
         "noop" => Some(YouTubeLoungeCommand::Noop),
         _ => None,
     }
@@ -8841,17 +8935,24 @@ mod tests {
         assert!(buf.trim().is_empty());
 
         // `setPlaylist` without `videoId` falls back to `videoIds[currentIndex]`.
-        let frame_b = "[[4,[\"setPlaylist\",{\"videoIds\":\"aaa11111111,dQw4w9WgXcQ\",\"currentIndex\":\"1\",\"currentTime\":242.4,\"listId\":\"RD123\"}]]]";
+        let frame_b = "[[4,[\"setPlaylist\",{\"videoIds\":\"aaa11111111,dQw4w9WgXcQ\",\"currentIndex\":\"1\",\"currentTime\":242.4,\"listId\":\"RD123\"}]],[5,[\"setVolume\",{\"volume\":\"45\",\"delta\":\"-5\"}]],[6,[\"getVolume\"]]]";
         buf.push_str(&format!("{}\n{}", frame_b.len(), frame_b));
         let (aid_b, cmds_b) = drain_lounge_frames(&mut buf);
-        assert_eq!(aid_b, 4);
+        assert_eq!(aid_b, 6);
         assert_eq!(
             cmds_b,
-            vec![YouTubeLoungeCommand::SetPlaylist {
-                video_id: "dQw4w9WgXcQ".into(),
-                current_time_secs: 242,
-                list_id: Some("RD123".into()),
-            }]
+            vec![
+                YouTubeLoungeCommand::SetPlaylist {
+                    video_id: "dQw4w9WgXcQ".into(),
+                    current_time_secs: 242,
+                    list_id: Some("RD123".into()),
+                },
+                YouTubeLoungeCommand::SetVolume {
+                    volume: Some(45),
+                    delta: Some(-5),
+                },
+                YouTubeLoungeCommand::GetVolume,
+            ]
         );
         assert!(buf.is_empty());
     }
@@ -8900,6 +9001,14 @@ mod tests {
         assert!(body_play.contains("req1__sc=onStateChange"));
         assert!(body_play.contains("req1_state=1"));
         assert_eq!(session.ofs, 6);
+
+        let body_vol = build_lounge_volume_form(&mut session, 45, false);
+        assert!(body_vol.contains("count=1"));
+        assert!(body_vol.contains("ofs=6"));
+        assert!(body_vol.contains("req0__sc=onVolumeChanged"));
+        assert!(body_vol.contains("req0_volume=45"));
+        assert!(body_vol.contains("req0_muted=false"));
+        assert_eq!(session.ofs, 7);
     }
 
     #[test]

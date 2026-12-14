@@ -179,6 +179,11 @@ fn launch_player_for_revisions(
 /// Predicate returning `true` when Kids Mode blocks external phone/LAN casting receivers.
 pub type ExternalReceiverBlocker = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Callback handling YouTube Lounge remote volume queries/updates:
+/// `(Some(vol), _)` sets exact volume `0..=100`, `(None, Some(delta))` adjusts relative volume,
+/// and `(None, None)` reads the current `(volume_pct, muted)` state.
+pub type LoungeVolumeHandler = Arc<dyn Fn(Option<u8>, Option<i8>) -> (u8, bool) + Send + Sync>;
+
 /// Apply one Lounge command cleanly to `YouTubeService`, `YouTubePlayer`, and `DialServer`.
 pub async fn apply_lounge_command(
     cmd: YouTubeLoungeCommand,
@@ -382,7 +387,9 @@ pub async fn apply_lounge_command_with_blocker(
             None
         }
         YouTubeLoungeCommand::GetNowPlaying => Some(true),
-        YouTubeLoungeCommand::SessionInit { .. }
+        YouTubeLoungeCommand::SetVolume { .. }
+        | YouTubeLoungeCommand::GetVolume
+        | YouTubeLoungeCommand::SessionInit { .. }
         | YouTubeLoungeCommand::GSessionId { .. }
         | YouTubeLoungeCommand::Noop => None,
     }
@@ -430,6 +437,35 @@ impl YouTubeLounge {
         stop_competing: Arc<dyn Fn() + Send + Sync>,
         ui_wake: Arc<dyn Fn() + Send + Sync>,
         kids_mode_blocker: Option<ExternalReceiverBlocker>,
+    ) -> Arc<Self> {
+        Self::start_with_volume(
+            state_dir,
+            device_id,
+            screen_name,
+            tokio_rt,
+            youtube,
+            player,
+            dial,
+            stop_competing,
+            ui_wake,
+            kids_mode_blocker,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_volume(
+        state_dir: PathBuf,
+        device_id: String,
+        screen_name: String,
+        tokio_rt: &tokio::runtime::Handle,
+        youtube: Arc<YouTubeService>,
+        player: YouTubePlayer,
+        dial: Arc<Mutex<Option<DialServer>>>,
+        stop_competing: Arc<dyn Fn() + Send + Sync>,
+        ui_wake: Arc<dyn Fn() + Send + Sync>,
+        kids_mode_blocker: Option<ExternalReceiverBlocker>,
+        volume_handler: Option<LoungeVolumeHandler>,
     ) -> Arc<Self> {
         let cached = fs::read_to_string(state_dir.join(LOUNGE_CREDS_FILE))
             .ok()
@@ -481,6 +517,7 @@ impl YouTubeLounge {
             stop_competing,
             ui_wake,
             kids_mode_blocker,
+            volume_handler,
             stop,
         ));
         *handle.task.lock().unwrap() = Some(task);
@@ -688,6 +725,7 @@ async fn run_lounge_loop(
     stop_competing: Arc<dyn Fn() + Send + Sync>,
     ui_wake: Arc<dyn Fn() + Send + Sync>,
     kids_mode_blocker: Option<ExternalReceiverBlocker>,
+    volume_handler: Option<LoungeVolumeHandler>,
     stop: Arc<Notify>,
 ) {
     let mut backoff = Duration::from_secs(5);
@@ -798,6 +836,7 @@ async fn run_lounge_loop(
             stop_competing.as_ref(),
             ui_wake.as_ref(),
             kids_mode_blocker.as_ref(),
+            volume_handler.as_ref(),
         )
         .await;
 
@@ -932,6 +971,7 @@ async fn run_lounge_loop(
                             stop_competing.as_ref(),
                             ui_wake.as_ref(),
                             kids_mode_blocker.as_ref(),
+                            volume_handler.as_ref(),
                         )
                         .await;
                     }
@@ -1112,9 +1152,11 @@ async fn process_lounge_cmds(
     stop_competing: &(dyn Fn() + Send + Sync),
     ui_wake: &(dyn Fn() + Send + Sync),
     kids_mode_blocker: Option<&ExternalReceiverBlocker>,
+    volume_handler: Option<&LoungeVolumeHandler>,
 ) {
     let is_blocked = || kids_mode_blocker.is_some_and(|f| f());
     let mut should_post_state = false;
+    let mut pending_volume_ack: Option<(u8, bool)> = None;
     for cmd in cmds {
         if !matches!(
             cmd,
@@ -1143,6 +1185,20 @@ async fn process_lounge_cmds(
             YouTubeLoungeCommand::StopVideo => {
                 sync_state.active_list_id = None;
             }
+            YouTubeLoungeCommand::GetNowPlaying | YouTubeLoungeCommand::GetVolume => {
+                if let Some(handler) = volume_handler {
+                    pending_volume_ack = Some(handler(None, None));
+                }
+            }
+            YouTubeLoungeCommand::SetVolume { volume, delta } => {
+                if let Some(handler) = volume_handler {
+                    if is_blocked() {
+                        pending_volume_ack = Some(handler(None, None));
+                    } else {
+                        pending_volume_ack = Some(handler(*volume, *delta));
+                    }
+                }
+            }
             _ => {}
         }
         if let Some(true) = apply_lounge_command_with_blocker(
@@ -1170,6 +1226,16 @@ async fn process_lounge_cmds(
             screen_name,
         )
         .await;
+    }
+    if let Some((vol, muted)) = pending_volume_ack
+        && let Err(err) = youtube
+            .lounge_post_volume(session, lounge_token, device_id, screen_name, vol, muted)
+            .await
+    {
+        log::warn!(
+            event = "yt_lounge_post_volume_failed";
+            "YouTube Lounge onVolumeChanged ack failed: {err}"
+        );
     }
 }
 
@@ -2362,6 +2428,10 @@ mod tests {
                             }
                             let _ = sock.flush().await;
                         }
+                    } else if first.starts_with("POST /youtubei/v1/player") {
+                        // Keep background stream resolution pending so `YouTubePlayer` doesn't
+                        // fail fast against this Lounge-only mock and reset state to Idle mid-test.
+                        tokio::time::sleep(Duration::from_secs(10)).await;
                     }
                 });
             }
@@ -2387,7 +2457,9 @@ mod tests {
             Arc::new(|| {}),
         );
         let dial = Arc::new(Mutex::new(None));
-        let lounge = YouTubeLounge::start(
+        let vol_state = Arc::new(Mutex::new((65u8, false)));
+        let vol_state_cb = Arc::clone(&vol_state);
+        let lounge = YouTubeLounge::start_with_volume(
             dir.path().to_path_buf(),
             "dev-stream-01".into(),
             "QuackKitchen".into(),
@@ -2398,10 +2470,21 @@ mod tests {
             Arc::new(|| {}),
             Arc::new(|| {}),
             None,
+            Some(Arc::new(move |vol, delta| {
+                let mut cur = vol_state_cb.lock().unwrap();
+                if let Some(v) = vol {
+                    cur.0 = v.min(100);
+                    cur.1 = cur.0 == 0;
+                } else if let Some(d) = delta {
+                    cur.0 = (cur.0 as i16 + d as i16).clamp(0, 100) as u8;
+                    cur.1 = cur.0 == 0;
+                }
+                *cur
+            })),
         );
 
         // 1. Push initial `getNowPlaying` on open chunked stream -> expect immediate `nowPlaying`
-        // ack with `ofs=0` well before any timeout.
+        // ack (`ofs=0`) followed by `onVolumeChanged` (`ofs=2`, `65%`) so iOS enables volume keys.
         push_tx
             .send("[[2,[\"getNowPlaying\"]]]".to_string())
             .unwrap();
@@ -2411,9 +2494,22 @@ mod tests {
             .unwrap();
         assert!(ack1.contains("ofs=0"), "ack1={ack1}");
         assert!(ack1.contains("req0__sc=nowPlaying"), "ack1={ack1}");
+        let ack_vol_init = tokio::time::timeout(Duration::from_secs(3), ack_rx.recv())
+            .await
+            .expect("initial onVolumeChanged ack timed out")
+            .unwrap();
+        assert!(ack_vol_init.contains("ofs=2"), "ack_vol_init={ack_vol_init}");
+        assert!(
+            ack_vol_init.contains("req0__sc=onVolumeChanged"),
+            "ack_vol_init={ack_vol_init}"
+        );
+        assert!(
+            ack_vol_init.contains("req0_volume=65"),
+            "ack_vol_init={ack_vol_init}"
+        );
 
         // 2. Push `setPlaylist` (with `videoIds` + `currentIndex` + `listId`) on the SAME open
-        // stream -> expect immediate playback transition and `nowPlaying`+`onStateChange` with `ofs=2`.
+        // stream -> expect immediate playback transition and `nowPlaying`+`onStateChange` with `ofs=3`.
         push_tx
             .send(
                 "[[3,[\"setPlaylist\",{\"videoIds\":\"ignored00001,dQw4w9WgXcQ\",\"currentIndex\":\"1\",\"currentTime\":\"242.5\",\"listId\":\"PL_LIVE\"}]]]"
@@ -2424,7 +2520,7 @@ mod tests {
             .await
             .expect("setPlaylist ack timed out")
             .unwrap();
-        assert!(ack2.contains("ofs=2"), "ack2={ack2}");
+        assert!(ack2.contains("ofs=3"), "ack2={ack2}");
         assert!(ack2.contains("req0__sc=nowPlaying"), "ack2={ack2}");
         assert!(ack2.contains("req0_videoId=dQw4w9WgXcQ"), "ack2={ack2}");
         assert!(ack2.contains("req0_listId=PL_LIVE"), "ack2={ack2}");
@@ -2437,14 +2533,30 @@ mod tests {
         assert_eq!(pb.video_id.as_deref(), Some("dQw4w9WgXcQ"));
         assert_eq!(pb.position_secs, 242);
 
-        // 3. Push `pause` on the SAME open stream -> expect `ofs=4` with `req0_state=2` and only
+        // 3. Push `setVolume` on the SAME open stream -> expect volume handler update + `onVolumeChanged`.
+        push_tx
+            .send("[[4,[\"setVolume\",{\"volume\":\"40\"}]]]".to_string())
+            .unwrap();
+        let ack_vol = tokio::time::timeout(Duration::from_secs(3), ack_rx.recv())
+            .await
+            .expect("setVolume ack timed out")
+            .unwrap();
+        assert!(ack_vol.contains("ofs=5"), "ack_vol={ack_vol}");
+        assert!(
+            ack_vol.contains("req0__sc=onVolumeChanged"),
+            "ack_vol={ack_vol}"
+        );
+        assert!(ack_vol.contains("req0_volume=40"), "ack_vol={ack_vol}");
+        assert_eq!(*vol_state.lock().unwrap(), (40, false));
+
+        // 4. Push `pause` on the SAME open stream -> expect `ofs=6` with `req0_state=2` and only
         // 1 `lounge_bind_open` call across the entire session.
-        push_tx.send("[[4,[\"pause\"]]]".to_string()).unwrap();
+        push_tx.send("[[5,[\"pause\"]]]".to_string()).unwrap();
         let ack3 = tokio::time::timeout(Duration::from_secs(3), ack_rx.recv())
             .await
             .expect("pause ack timed out")
             .unwrap();
-        assert!(ack3.contains("ofs=4"), "ack3={ack3}");
+        assert!(ack3.contains("ofs=6"), "ack3={ack3}");
         assert!(ack3.contains("req0_state=2"), "ack3={ack3}");
         assert_eq!(yt.playback_state().status, YouTubeStatus::Paused);
         assert_eq!(

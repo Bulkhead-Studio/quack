@@ -1569,12 +1569,14 @@ static void *audio_pacer_thread(void *arg) {
             if (startup_left > 0 || still_eof_draining || eof_now) continue;
 
             // Keep the initial lead over MixBus by scheduling the next write one
-            // slice later. Rebase after a stalled supplier instead of catching up.
+            // slice later. Only rebase after a real supplier stall (>250 ms), never
+            // on normal 1-20 ms OS scheduler jitter (which would drift the audio
+            // clock slow and starve MixBus).
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             int64_t late_ns = (now.tv_sec - deadline.tv_sec) * INT64_C(1000000000)
                 + now.tv_nsec - deadline.tv_nsec;
-            if (late_ns > 1000000L) {
+            if (late_ns > 250000000L) {
                 deadline = now;
             }
             size_t paced_bytes = priming ? AUDIO_SLICE_BYTES : (size_t)sent;
@@ -2282,8 +2284,6 @@ int main(int argc, char **argv) {
     (void)mpv_set_option_string(app.mpv, "audio-buffer", "0.5");
     (void)mpv_set_option_string(app.mpv, "cache", "yes");
     (void)mpv_set_option_string(app.mpv, "demuxer-readahead-secs", "30");
-    (void)mpv_set_option_string(app.mpv, "cache-pause-initial", "yes");
-    (void)mpv_set_option_string(app.mpv, "cache-pause-wait", "2");
     (void)mpv_set_option_string(app.mpv, "demuxer-max-bytes", "32MiB");
     (void)mpv_set_option_string(app.mpv, "demuxer-max-back-bytes", "8MiB");
     (void)mpv_set_option_string(app.mpv, "keep-open", "no");

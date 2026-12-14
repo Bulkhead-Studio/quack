@@ -1340,6 +1340,10 @@ pub struct Core {
     pub(crate) airplay_mirror_session: Option<(String, std::path::PathBuf)>,
     airplay_mirror_seq: u64,
     airplay_mirror_gen: u64,
+    /// True when speaker mute was engaged solely because the AirPlay sender dragged volume to 0%,
+    /// allowing a subsequent non-zero AirPlay sender volume to unmute without letting delayed
+    /// AirPlay echoes unmute an explicit local mute.
+    airplay_muted_to_zero: bool,
     #[cfg(test)]
     pub(crate) airplay_transport_log: Vec<(u64, quack_agent::music::MusicTransportAction)>,
     external_media_playing: bool,
@@ -1647,6 +1651,7 @@ impl Core {
             airplay_mirror_session: None,
             airplay_mirror_seq: 0,
             airplay_mirror_gen: 0,
+            airplay_muted_to_zero: false,
             #[cfg(test)]
             airplay_transport_log: Vec::new(),
             external_media_playing: false,
@@ -2639,8 +2644,9 @@ impl Core {
         if music.playing && !music.paused {
             return Some(ActiveMediaView::Music);
         }
-        if self.now_playing.as_ref().is_some_and(|n| n.playing)
-            || self.d.music.as_ref().is_some_and(|m| m.playing())
+        if self.airplay_mirror_session.is_none()
+            && (self.now_playing.as_ref().is_some_and(|n| n.playing)
+                || self.d.music.as_ref().is_some_and(|m| m.playing()))
         {
             return Some(ActiveMediaView::AirPlay);
         }
@@ -2664,6 +2670,7 @@ impl Core {
         let settings = self.quack.runtime().ctx.settings.get();
         let photo_screensaver_active = settings.active_app == "photos";
         let overlay_active = self.phase == Phase::Error
+            || self.airplay_mirror_session.is_some()
             || self.quack.runtime().ctx.canvas.is_active()
             || (settings.active_app == "sounds" && self.quack.runtime().ctx.sounds.active().is_some());
         let obs = IdleObservation {
@@ -4450,9 +4457,18 @@ impl Core {
             }
             crate::airplay::MusicEvent::Volume(p) => {
                 // The sender's slider is the volume: same steps, bar and saving as the keys.
-                // Never let a delayed AirPlay sender echo unmute a locally muted speaker.
+                // Never let a delayed AirPlay sender echo unmute a locally muted speaker, while
+                // still allowing recovery when the AirPlay sender itself dragged volume to 0%.
                 log::info!(event = "airplay_volume", percent = p; "AirPlay: volume {p}% from the sender");
-                self.on_volume_inner(VolumeRequest::Exact(p), false);
+                let allow_unmute = if p == 0 {
+                    if !self.d.player.is_speaker_muted() {
+                        self.airplay_muted_to_zero = true;
+                    }
+                    false
+                } else {
+                    std::mem::take(&mut self.airplay_muted_to_zero)
+                };
+                self.on_volume_inner(VolumeRequest::Exact(p), allow_unmute);
                 return;
             }
             crate::airplay::MusicEvent::RemoteFailed(cmd, failed_gen, failed_epoch) => {
@@ -4493,6 +4509,7 @@ impl Core {
                 return;
             }
             crate::airplay::MusicEvent::Gone => {
+                self.airplay_muted_to_zero = false;
                 if self.airplay_dacp_gen != 0 {
                     self.airplay_stopped_gen =
                         self.airplay_stopped_gen.max(self.airplay_dacp_gen);
@@ -4512,6 +4529,7 @@ impl Core {
     }
 
     fn on_volume(&mut self, r: VolumeRequest) {
+        self.airplay_muted_to_zero = false;
         self.on_volume_inner(r, true);
     }
 
@@ -4602,6 +4620,9 @@ impl Core {
 
         let vol_setting_changed = settings.volume != prev_vol;
         let mute_setting_changed = settings.muted != prev_muted;
+        if vol_setting_changed || mute_setting_changed {
+            self.airplay_muted_to_zero = false;
+        }
         let was_muted = self.d.player.is_speaker_muted();
         let night_active = self.night();
         let cap = self.cfg.night_voice_cap_pct;
@@ -4679,6 +4700,9 @@ impl Core {
         &mut self,
         action: SpeakerVolumeAction,
     ) -> Result<SpeakerVolumeState, String> {
+        if !matches!(action, SpeakerVolumeAction::Status) {
+            self.airplay_muted_to_zero = false;
+        }
         let night_active = self.night();
         let cap = self.cfg.night_voice_cap_pct;
         let volume = self
@@ -10499,6 +10523,123 @@ mod tests {
         #[cfg(feature = "qa")]
         crate::ui::webview::qa_set_youtube_active(false);
         let _ = youtube.control("stop", None);
+    }
+
+    #[test]
+    fn airplay_mirror_video_exempts_idle_return_to_music_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands_rx) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+        core.set_idle_policy(IdlePolicy {
+            return_to_home: Duration::from_secs(10),
+            home_to_full_screen_clock: Duration::from_secs(20),
+        });
+        let _ = quack.runtime().ctx.settings.set_active_app("clock");
+
+        // Simulate AirPlay HLS video playback: both `airplay_mirror_session` AND `now_playing.playing`
+        // are active simultaneously. Idle evaluation must NEVER yank the screen to `"music"`.
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Mirror(
+            Some(("Phone".into(), std::path::PathBuf::from("/tmp/v.sock"))),
+            1,
+        )));
+        let mut np = crate::airplay::NowPlaying::default();
+        np.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(np)));
+        assert!(core.active_media_view().is_none());
+
+        let t0 = Instant::now();
+        assert_eq!(core.step_idle_state_at(t0), IdleTransition::None);
+        assert_eq!(
+            core.step_idle_state_at(t0 + Duration::from_secs(180)),
+            IdleTransition::None
+        );
+        assert_eq!(quack.runtime().ctx.settings.get().active_app, "clock");
+    }
+
+    #[test]
+    fn airplay_volume_zero_and_recovery_unmutes_without_breaking_local_mute_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands_rx) = std::sync::mpsc::channel();
+        let player = audio::Player::headless(48_000);
+        let volume = Volume::with_output(
+            config.volume_config().curve,
+            crate::volume::Output::Memory(0),
+            Some(60),
+        );
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: player.clone(),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: Some(volume),
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // 1. AirPlay sender lowers volume to 0%, an echo QuackVolume arrives, then sender raises
+        //    volume back to 50%: Quack must cleanly unmute and track 50%.
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Volume(0)));
+        assert!(player.is_speaker_muted());
+        core.handle(CoreEvent::QuackVolume);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Volume(50)));
+        assert!(
+            !player.is_speaker_muted(),
+            "raising AirPlay sender volume back above 0% must unmute cleanly"
+        );
+        assert_eq!(core.d.volume.as_ref().unwrap().percent(), 50);
+
+        // 2. Explicit local mute must STILL reject delayed non-zero AirPlay sender echoes.
+        core.on_speaker_volume(SpeakerVolumeAction::Mute).unwrap();
+        assert!(player.is_speaker_muted());
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Volume(63)));
+        assert!(
+            player.is_speaker_muted(),
+            "delayed AirPlay sender volume must never unmute an explicit local mute"
+        );
     }
 
     #[cfg(feature = "qa")]
