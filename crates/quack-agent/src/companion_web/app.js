@@ -1448,6 +1448,32 @@
     }
   }
 
+  function normalizeAiServerUrl(raw) {
+    return (raw || "").trim().replace(/\/+$/, "").replace(/\/v1$/i, "").toLowerCase();
+  }
+
+  function hasLocalRealtimeReady(cfg) {
+    if (!cfg) return false;
+    const rt = cfg.local_realtime || {};
+    if (!rt.enabled) return false;
+    const shared = (cfg.local_server && cfg.local_server.base_url || "").trim();
+    const rtUrl = (rt.base_url || "").trim();
+    const effective = (rt.use_shared_server !== false || !rtUrl) ? shared : rtUrl;
+    return Boolean(effective);
+  }
+
+  function hasLocalModularReady(cfg) {
+    if (!cfg) return false;
+    const md = cfg.local_modular || {};
+    if (!md.enabled) return false;
+    const shared = (cfg.local_server && cfg.local_server.base_url || "").trim();
+    const pick = (raw) => {
+      const trimmed = (raw || "").trim();
+      return (md.use_shared_server !== false || !trimmed) ? shared : trimmed;
+    };
+    return Boolean(pick(md.asr_base_url) && pick(md.llm_base_url) && pick(md.tts_base_url));
+  }
+
   function updateVoiceContextualPanels() {
     const mode = (voiceProviderSelect && voiceProviderSelect.value) || "auto";
     const rtPanel = $("ai-voice-realtime-panel");
@@ -1456,6 +1482,8 @@
     const rtUrlWrap = $("ai-rt-custom-url-wrap");
     const modShared = $("ai-mod-use-shared");
     const hasConfigured = (id) => lastRenderedProviders.some((p) => p.id === id && p.configured);
+    const localRtReady = hasLocalRealtimeReady(lastRenderedAiConfig);
+    const localModReady = hasLocalModularReady(lastRenderedAiConfig);
     const localConfigured = Boolean(
       lastRenderedAiConfig &&
       lastRenderedAiConfig.local_server &&
@@ -1463,7 +1491,7 @@
     );
 
     if (rtPanel) {
-      const showRt = mode === "local_realtime" || (mode === "auto" && localConfigured);
+      const showRt = mode === "local_realtime" || (mode === "auto" && localRtReady);
       rtPanel.classList.toggle("hidden", !showRt);
     }
     if (rtUrlWrap && rtShared) {
@@ -1498,8 +1526,14 @@
         warnMsg = "xAI Grok is not signed in on this display. Connect it under Cloud Accounts below, or link units in Same Home Flock Sync.";
       } else if (mode === "gemini" && !hasConfigured("gemini")) {
         warnMsg = "Google Gemini API key is not configured on this display. Add it under Cloud Accounts below.";
-      } else if ((mode === "local_realtime" || mode === "local_modular") && !localConfigured) {
-        warnMsg = "No Local AI Server URL is configured on this display. Set it in Local AI Server above.";
+      } else if (mode === "local_realtime" && !localRtReady) {
+        warnMsg = localConfigured
+          ? "Local Realtime voice is not enabled yet. Save Realtime Voice settings below to activate it."
+          : "No Local AI Server URL is configured on this display. Set it in Local AI Server above.";
+      } else if (mode === "local_modular" && !localModReady) {
+        warnMsg = localConfigured
+          ? "Local Modular voice is not enabled yet. Save Modular Pipeline settings below to activate it."
+          : "No Local AI Server URL is configured on this display. Set it in Local AI Server above.";
       }
       uncfgBanner.textContent = warnMsg;
       uncfgBanner.classList.toggle("hidden", !warnMsg);
@@ -1586,10 +1620,15 @@
       allow_loopback: $("ai-local-loopback") ? $("ai-local-loopback").checked : false,
     };
     if (apiKey) payload.api_key = apiKey;
+    const matchingProbe = Boolean(
+      lastAiProbeResult &&
+      lastAiProbeResult.ok &&
+      normalizeAiServerUrl(lastAiProbeResult.base_url) === normalizeAiServerUrl(baseUrl)
+    );
     if (applyPreset) {
-      const prefersModular = lastAiProbeResult && lastAiProbeResult.capabilities && !lastAiProbeResult.capabilities.realtime && lastAiProbeResult.capabilities.asr && lastAiProbeResult.capabilities.tts;
+      const prefersModular = matchingProbe && lastAiProbeResult.capabilities && !lastAiProbeResult.capabilities.realtime && lastAiProbeResult.capabilities.asr && lastAiProbeResult.capabilities.tts;
       payload.apply_preset = prefersModular ? "voice_modular_and_brain" : applyPreset;
-      if (lastAiProbeResult && lastAiProbeResult.recommended) {
+      if (matchingProbe && lastAiProbeResult.recommended) {
         payload.discovered_models = lastAiProbeResult.recommended;
       }
     }
@@ -1604,6 +1643,7 @@
   }
 
   async function saveSystem2Settings() {
+    const prevS2 = (lastRenderedAiConfig && lastRenderedAiConfig.system2) || {};
     const payload = {
       preset: ($("ai-s2-preset") && $("ai-s2-preset").value) || "auto",
       model: ($("ai-s2-model") && $("ai-s2-model").value.trim()) || "",
@@ -1615,19 +1655,19 @@
         enabled: Boolean($("ai-s2-ov-boards-en") && $("ai-s2-ov-boards-en").checked),
         provider: ($("ai-s2-ov-boards-prov") && $("ai-s2-ov-boards-prov").value) || "",
         model: ($("ai-s2-ov-boards-model") && $("ai-s2-ov-boards-model").value.trim()) || "",
-        base_url: "",
+        base_url: (prevS2.boards_override && prevS2.boards_override.base_url) || "",
       },
       canvas_override: {
         enabled: Boolean($("ai-s2-ov-canvas-en") && $("ai-s2-ov-canvas-en").checked),
         provider: ($("ai-s2-ov-canvas-prov") && $("ai-s2-ov-canvas-prov").value) || "",
         model: ($("ai-s2-ov-canvas-model") && $("ai-s2-ov-canvas-model").value.trim()) || "",
-        base_url: "",
+        base_url: (prevS2.canvas_override && prevS2.canvas_override.base_url) || "",
       },
       reasoning_override: {
         enabled: Boolean($("ai-s2-ov-reason-en") && $("ai-s2-ov-reason-en").checked),
         provider: ($("ai-s2-ov-reason-prov") && $("ai-s2-ov-reason-prov").value) || "",
         model: ($("ai-s2-ov-reason-model") && $("ai-s2-ov-reason-model").value.trim()) || "",
-        base_url: "",
+        base_url: (prevS2.reasoning_override && prevS2.reasoning_override.base_url) || "",
       },
     };
     await apiFetch("/api/ai/system2", {
@@ -1650,7 +1690,12 @@
   if (geminiVoiceSelect) geminiVoiceSelect.addEventListener("change", () => saveVoiceProviderPrefs());
   if ($("ai-rt-use-shared")) $("ai-rt-use-shared").addEventListener("change", updateVoiceContextualPanels);
   if ($("ai-mod-use-shared")) $("ai-mod-use-shared").addEventListener("change", updateVoiceContextualPanels);
-  if ($("ai-s2-preset")) $("ai-s2-preset").addEventListener("change", updateVoiceContextualPanels);
+  if ($("ai-s2-preset")) {
+    $("ai-s2-preset").addEventListener("change", () => {
+      if ($("ai-s2-model")) $("ai-s2-model").value = "";
+      updateVoiceContextualPanels();
+    });
+  }
 
   const btnProbeLocal = $("btn-ai-local-probe");
   if (btnProbeLocal) {
@@ -1759,7 +1804,8 @@
         activePill.textContent = vr.active_provider.replace(/_/g, " ") + (vr.active_model ? (" · " + vr.active_model) : "");
         activePill.className = "pill pill-sage";
       } else {
-        activePill.textContent = ((settings && settings.voice_provider) || "auto").replace(/_/g, " ");
+        const eff = vr.effective_voice_provider || (settings && settings.voice_provider) || "auto";
+        activePill.textContent = eff.replace(/_/g, " ");
         activePill.className = "pill";
       }
     }
@@ -1791,8 +1837,9 @@
     const s2Pill = $("ai-s2-active-pill");
     if (s2Pill) {
       const activeList = aiConfig.system2_active || [];
-      if (activeList.length) {
-        s2Pill.textContent = activeList[0].id.replace(/^s2-primary-|^auto-/, "") + " · live";
+      const primaryActive = activeList.find((p) => p && p.id && !p.id.startsWith("s2-override-")) || activeList[0];
+      if (primaryActive) {
+        s2Pill.textContent = primaryActive.id.replace(/^s2-primary-|^auto-/, "") + " · live";
         s2Pill.className = "pill pill-sage";
       } else {
         s2Pill.textContent = "Not active";
@@ -3964,7 +4011,11 @@
       const errs = (data && data.counts && data.counts.by_severity && data.counts.by_severity.error) || 0;
       const warns = (data && data.counts && data.counts.by_severity && data.counts.by_severity.warn) || 0;
       if (badgeEl) {
-        const parts = [(data && data.total_matched != null ? data.total_matched : items.length) + " shown"];
+        const total = (data && data.total_matched != null) ? data.total_matched : items.length;
+        const countLabel = (data && data.truncated) || total > items.length
+          ? (items.length + " of " + total + " shown")
+          : (total + " shown");
+        const parts = [countLabel];
         if (errs > 0) parts.push(errs + " err");
         if (warns > 0) parts.push(warns + " warn");
         badgeEl.textContent = parts.join(" · ");

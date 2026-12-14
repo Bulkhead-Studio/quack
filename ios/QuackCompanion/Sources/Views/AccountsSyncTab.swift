@@ -27,6 +27,7 @@ struct AccountsSyncTab: View {
     @State private var showLocalAIServerSheet = false
     @State private var showLocalVoiceConfigSheet = false
     @State private var showBrainSystem2Sheet = false
+    @State private var brainSheetDraftOverride: RuntimeSystem2ConfigSnapshot?
     @State private var showUsageBudgetSheet = false
     @State private var showHomeAssistantSheet = false
     @State private var showCalendarPicker = false
@@ -123,13 +124,16 @@ struct AccountsSyncTab: View {
             )
             .environment(\.quackPalette, palette)
         }
-        .sheet(isPresented: $showBrainSystem2Sheet) {
+        .sheet(isPresented: $showBrainSystem2Sheet, onDismiss: { brainSheetDraftOverride = nil }) {
             BrainSystem2Sheet(
                 coordinator: coordinator,
                 unit: unit,
-                current: state?.aiConfig?.system2 ?? RuntimeSystem2ConfigSnapshot(),
+                current: brainSheetDraftOverride ?? state?.aiConfig?.system2 ?? RuntimeSystem2ConfigSnapshot(),
                 probe: coordinator.aiProbeResultsByUnitId[unit.id],
-                onDismiss: { showBrainSystem2Sheet = false }
+                onDismiss: {
+                    brainSheetDraftOverride = nil
+                    showBrainSystem2Sheet = false
+                }
             )
             .environment(\.quackPalette, palette)
         }
@@ -530,6 +534,9 @@ struct AccountsSyncTab: View {
             if let active = activeRuntime.activeProvider, !active.isEmpty {
                 return VoiceRoutingOption.parse(active).shortLabel
             }
+            if let effective = activeRuntime.effectiveVoiceProvider, !effective.isEmpty {
+                return VoiceRoutingOption.parse(effective).shortLabel
+            }
             return currentRouting.shortLabel
         }()
 
@@ -568,7 +575,9 @@ struct AccountsSyncTab: View {
         let aiConfig = state?.aiConfig ?? RuntimeAiConfigSnapshot()
         let s2 = aiConfig.system2
         let preset = System2PresetOption.parse(s2.preset)
-        let activeFirst = aiConfig.system2Active.first?.id
+        let primaryActive = aiConfig.system2Active.first(where: { !$0.id.hasPrefix("s2-override-") })
+            ?? aiConfig.system2Active.first
+        let activeFirst = primaryActive?.id
             .replacingOccurrences(of: "s2-primary-", with: "")
             .replacingOccurrences(of: "auto-", with: "")
         let badgeText = activeFirst.map { "\($0) · Live" } ?? preset.shortLabel
@@ -595,8 +604,18 @@ struct AccountsSyncTab: View {
                             ForEach(System2PresetOption.allCases) { option in
                                 Button {
                                     var next = s2
+                                    if option.rawValue != s2.preset {
+                                        next.model = ""
+                                    }
                                     next.preset = option.rawValue
-                                    Task { _ = await coordinator.updateAISystem2Config(unit: unit, config: next) }
+                                    if option == .customOpenai
+                                        && next.customBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    {
+                                        brainSheetDraftOverride = next
+                                        showBrainSystem2Sheet = true
+                                    } else {
+                                        Task { _ = await coordinator.updateAISystem2Config(unit: unit, config: next) }
+                                    }
                                 } label: {
                                     if option == preset {
                                         Label(option.displayName, systemImage: "checkmark")
@@ -831,13 +850,16 @@ struct AccountsSyncTab: View {
         let hasCodex = providers.first(where: { $0.id.lowercased() == "openai_codex" })?.configured ?? false
         let hasXai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })?.configured ?? false
         let hasGemini = providers.first(where: { $0.id.lowercased() == "gemini" })?.configured ?? false
-        let hasLocal = !aiConfig.localServer.baseUrl.isEmpty
+        let hasLocalRt = aiConfig.hasLocalRealtime
+        let hasLocalMod = aiConfig.hasLocalModular
+        let hasLocal = hasLocalRt || hasLocalMod
         let panelShape = RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
         let routingAccent = palette.id.isLight ? palette.panelAccent.color : palette.butter.color
         let isOptionReady: (VoiceRoutingOption) -> Bool = { opt in
             switch opt {
             case .auto: hasLocal || hasCodex || hasXai || hasGemini
-            case .localRealtime, .localModular: hasLocal
+            case .localRealtime: hasLocalRt
+            case .localModular: hasLocalMod
             case .openaiCodex: hasCodex
             case .xaiGrok: hasXai
             case .gemini: hasGemini
@@ -3038,6 +3060,7 @@ private struct LocalVoiceConfigSheet: View {
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
                                 QuackSectionEyebrow(title: "Realtime WebSocket (/v1/realtime)")
+                                Toggle("Enable Realtime WebSocket", isOn: $rt.enabled).font(QuackFont.caption())
                                 Toggle("Use shared Local AI Server", isOn: $rt.useSharedServer).font(QuackFont.caption())
                                 if !rt.useSharedServer {
                                     TextField("ws://192.0.2.50:8080/v1/realtime", text: $rt.baseUrl)
@@ -3059,6 +3082,7 @@ private struct LocalVoiceConfigSheet: View {
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
                                 QuackSectionEyebrow(title: "Modular Pipeline (ASR → Brain → TTS)")
+                                Toggle("Enable Modular Pipeline", isOn: $md.enabled).font(QuackFont.caption())
                                 Toggle("Use same local server for all 3 stages", isOn: $md.useSharedServer).font(QuackFont.caption())
                                 TextField("ASR model", text: $md.asrModel)
                                     .textInputAutocapitalization(.never)
@@ -3104,8 +3128,6 @@ private struct LocalVoiceConfigSheet: View {
 
                         QuackActionButton(title: "Save Voice Pipeline", tone: .butter, fullWidth: true, isDisabled: isSaving) {
                             isSaving = true
-                            rt.enabled = true
-                            md.enabled = true
                             Task {
                                 let ok = await coordinator.updateAIVoiceConfig(
                                     unit: unit,

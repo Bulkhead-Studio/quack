@@ -31,7 +31,7 @@ struct DisplayControlsTab: View {
     private var voiceRouteBadgeText: String {
         let actual = VoiceRoutingOption.parse(settings.voiceProvider).shortLabel
         if let audit = voiceAudit {
-            if audit.isRouteDrifted {
+            if audit.hasDrift {
                 return "Out of sync · \(actual)"
             }
             if !audit.isReady {

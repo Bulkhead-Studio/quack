@@ -59,6 +59,7 @@ const TRACKED_ROOT_FILES: &[&str] = &[
     "ha-auth.json",
     "music-accounts.json",
     "ai-auth.json",
+    "ai-config.json",
     "family-events.json",
     "linked-units.json",
     "youtube-policy.json",

@@ -1310,4 +1310,81 @@ struct APIClientTests {
         #expect(tracesOnly.items.allSatisfy { $0.type == .trace })
         #expect(tracesOnly.items.count == 2)
     }
+
+    @Test("Voice audit flags auto + local enablement parity drift and decodes effective_voice_provider")
+    func voiceAuditAutoLocalEnablementDriftAndSkipFlockBroadcast() async throws {
+        let demo = DemoQuackAPIClient()
+        let baseState = try await demo.fetchState(
+            baseURL: URL(string: "http://192.0.2.10:8080")!,
+            bearerToken: "demo"
+        )
+
+        var anchor = baseState
+        anchor.settings.settings.voiceProvider = "auto"
+        anchor.settings.settings.homeOverrides = []
+        anchor.aiConfig = RuntimeAiConfigSnapshot(
+            localServer: LocalServerSnapshot(baseUrl: "http://192.0.2.50:8080"),
+            localRealtime: LocalRealtimeVoiceConfigSnapshot(enabled: true, useSharedServer: true),
+            localModular: LocalModularVoiceConfigSnapshot(enabled: false, useSharedServer: true)
+        )
+
+        // Sibling has the same URL and "auto" route, but localRealtime is disabled -> localDrifted must be true!
+        var kitchen = anchor
+        kitchen.aiConfig?.localRealtime.enabled = false
+        let enablementAudit = kitchen.voiceAudit(against: anchor)
+        #expect(enablementAudit.isRouteDrifted == false)
+        #expect(enablementAudit.isLocalServerDrifted == true)
+        #expect(enablementAudit.hasDrift == true)
+        #expect(enablementAudit.needsAttention == true)
+
+        // Once sibling enables localRealtime with matching URL, drift clears.
+        kitchen.aiConfig?.localRealtime.enabled = true
+        let alignedAudit = kitchen.voiceAudit(against: anchor)
+        #expect(alignedAudit.hasDrift == false)
+        #expect(alignedAudit.needsAttention == false)
+
+        // Sibling on "auto" with mismatched Local Server URL also flags localDrifted.
+        kitchen.aiConfig?.localServer.baseUrl = "http://192.0.2.99:8080"
+        let urlAudit = kitchen.voiceAudit(against: anchor)
+        #expect(urlAudit.isLocalServerDrifted == true)
+        #expect(urlAudit.hasDrift == true)
+
+        // VoiceRuntimeStatusSnapshot decodes effective_voice_provider and updateAIVoiceConfig sends skip_flock_broadcast.
+        let runtimeJSON = Data(#"""
+        {
+          "active_provider": null,
+          "active_model": null,
+          "effective_voice_provider": "local_realtime",
+          "cooldowns_until": {}
+        }
+        """#.utf8)
+        let runtime = try JSONDecoder().decode(VoiceRuntimeStatusSnapshot.self, from: runtimeJSON)
+        #expect(runtime.effectiveVoiceProvider == "local_realtime")
+
+        MockURLProtocol.setHandler { req in
+            #expect(req.url?.path == "/api/ai/voice")
+            let body = Self.readRequestBody(req)
+            let obj = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect(obj["room_override"] == nil)
+            #expect(obj["skip_flock_broadcast"] as? Bool == true)
+            let resp = Data(#"{"ok":true,"ai_config":{"voice_runtime":{"effective_voice_provider":"local_realtime"}}}"#.utf8)
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, resp)
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+
+        let client = makeClient()
+        let updated = try await client.updateAIVoiceConfig(
+            baseURL: URL(string: "http://192.0.2.11:8080")!,
+            bearerToken: "tok-owner",
+            voiceProvider: "local_realtime",
+            codexVoice: nil,
+            xaiVoice: nil,
+            geminiVoice: nil,
+            localRealtime: nil,
+            localModular: nil,
+            roomOverride: false,
+            skipFlockBroadcast: true
+        )
+        #expect(updated.voiceRuntime.effectiveVoiceProvider == "local_realtime")
+    }
 }

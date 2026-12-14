@@ -24,6 +24,7 @@ struct DeviceLogsView: View {
     @State private var response: DeviceLogsResponse?
     @State private var isLoading = false
     @State private var loadError: String?
+    @State private var loadGeneration: Int = 0
 
     init(coordinator: FlockCoordinator, initialUnit: SavedUnit?, homeId: String? = nil) {
         self.coordinator = coordinator
@@ -181,6 +182,10 @@ struct DeviceLogsView: View {
                 .disabled(isLoading || selectedUnit == nil)
                 .accessibilityLabel("Refresh logs")
             }
+        }
+        .onChange(of: selectedUnitId) { _, _ in
+            response = nil
+            loadError = nil
         }
         .task(id: filterTaskKey) {
             if !searchText.isEmpty {
@@ -371,8 +376,12 @@ struct DeviceLogsView: View {
     private func summaryHeader(for res: DeviceLogsResponse) -> some View {
         let errs = res.counts.count(for: .error)
         let warns = res.counts.count(for: .warn)
+        let unitLabel = res.unitName.isEmpty ? (selectedUnit?.friendlyName ?? "Display") : res.unitName
+        let countLabel = (res.truncated || res.totalMatched > res.items.count)
+            ? "\(res.items.count) of \(res.totalMatched) shown"
+            : "\(res.totalMatched) shown"
         return HStack(spacing: 8) {
-            Text("\(res.unitName.isEmpty ? (selectedUnit?.friendlyName ?? "Display") : res.unitName) · \(res.totalMatched) shown")
+            Text("\(unitLabel) · \(countLabel)")
             Spacer()
             if errs > 0 {
                 Text("\(errs) err")
@@ -457,9 +466,12 @@ struct DeviceLogsView: View {
     // MARK: - Fetch
 
     private func loadLogs() async {
+        loadGeneration &+= 1
+        let gen = loadGeneration
         guard let unit = selectedUnit else {
             response = nil
             loadError = nil
+            isLoading = false
             return
         }
         isLoading = true
@@ -471,7 +483,7 @@ struct DeviceLogsView: View {
             search: searchText,
             limit: 200
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, gen == loadGeneration else { return }
         isLoading = false
         switch result {
         case .success(let payload):

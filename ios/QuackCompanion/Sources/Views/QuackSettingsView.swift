@@ -42,7 +42,8 @@ struct QuackSettingsView: View {
         }
         let aiConfig = state?.aiConfig
         let routing = VoiceRoutingOption.parse(state?.settings.settings.voiceProvider)
-        let hasLocal = !(aiConfig?.localServer.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasLocalRt = aiConfig?.hasLocalRealtime ?? false
+        let hasLocalMod = aiConfig?.hasLocalModular ?? false
         let providers = state?.auth.providers ?? []
         let hasCodex = providers.first(where: { $0.id.lowercased() == "openai_codex" })?.configured ?? false
         let hasXai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })?.configured ?? false
@@ -57,8 +58,13 @@ struct QuackSettingsView: View {
             return ("\(names) needs \(firstIssue.audit.actualRoute.shortLabel) setup", "Check", false)
         }
 
-        if hasLocal && (routing == .localRealtime || routing == .localModular || routing == .auto) {
-            let modeLabel = routing == .localModular ? "Local Modular" : "Local Realtime"
+        let localActiveForRoute = (routing == .localRealtime && hasLocalRt)
+            || (routing == .localModular && hasLocalMod)
+            || (routing == .auto && (hasLocalRt || hasLocalMod))
+        if localActiveForRoute {
+            let modeLabel = (routing == .localModular || (routing == .auto && !hasLocalRt && hasLocalMod))
+                ? "Local Modular"
+                : "Local Realtime"
             return ("\(modeLabel) · Shared across \(activeHome.name)", "Local", true)
         }
         var activeNames: [String] = []

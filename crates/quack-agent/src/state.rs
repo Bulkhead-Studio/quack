@@ -729,6 +729,9 @@ pub struct DeviceSettings {
     /// Preferred live voice provider (`"auto" | "gemini" | "openai_codex" | "xai_grok"`, default `"auto"`).
     #[serde(default = "default_voice_provider")]
     pub voice_provider: String,
+    /// Whether `voice_provider` was explicitly chosen via Companion / `settings.patch` (including `"auto"`).
+    #[serde(default)]
+    pub voice_provider_explicit: bool,
     /// Preferred ChatGPT Live voice name (`"sol"`, `"arbor"`, `"breeze"`, etc., default `"sol"`).
     #[serde(default = "default_codex_voice")]
     pub codex_voice: String,
@@ -860,6 +863,7 @@ impl Default for DeviceSettings {
             monthly_budget_usd: None,
             budget_reset_day: default_budget_reset_day(),
             voice_provider: default_voice_provider(),
+            voice_provider_explicit: false,
             codex_voice: default_codex_voice(),
             codex_voice_explicit: false,
             xai_voice: default_xai_voice(),
@@ -1003,6 +1007,46 @@ impl DeviceSettings {
     }
 }
 
+/// Resolve the effective live voice provider for telemetry (`ai_config.voice_runtime.effective_voice_provider`).
+///
+/// Explicit non-`"auto"` routing always resolves to the chosen provider. When set to `"auto"`,
+/// prefers a currently active runtime provider if present, otherwise mirrors live candidate
+/// precedence (`local_realtime` -> `local_modular` -> `openai_codex` -> `xai_grok` -> `gemini` -> `"auto"`).
+pub fn resolve_effective_voice_provider(
+    settings: &DeviceSettings,
+    ai_config: &crate::ai_config::RuntimeAiConfig,
+    saved_auth: &crate::ai_auth_store::PersistedAiAuth,
+    active_provider: Option<&str>,
+) -> String {
+    let pref = settings.voice_provider.trim().to_ascii_lowercase();
+    if !pref.is_empty() && pref != "auto" {
+        return pref;
+    }
+    if let Some(active) = active_provider.map(str::trim).filter(|s| !s.is_empty()) {
+        return active.to_ascii_lowercase();
+    }
+    if ai_config.has_local_realtime() {
+        return "local_realtime".to_string();
+    }
+    if ai_config.has_local_modular() {
+        return "local_modular".to_string();
+    }
+    if saved_auth.providers.contains_key("openai_codex") {
+        return "openai_codex".to_string();
+    }
+    if saved_auth.providers.contains_key("xai_oauth") {
+        return "xai_grok".to_string();
+    }
+    if saved_auth.providers.contains_key("gemini")
+        || std::env::var("GEMINI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        return "gemini".to_string();
+    }
+    "auto".to_string()
+}
+
 /// Keeps `custom_family_group` and `disabled_characters` disjoint so a character explicitly
 /// selected for display can never be silently hidden by a stale `disabled_characters` entry.
 fn sanitize_character_selection(settings: &mut DeviceSettings) {
@@ -1084,6 +1128,9 @@ fn load_persisted_settings_file(path: &Path) -> Result<PersistedSettings, String
                 .unwrap_or_default()
                 .as_str()
                 .to_string();
+        if settings.voice_provider != default_voice_provider() {
+            settings.voice_provider_explicit = true;
+        }
         settings.codex_voice =
             crate::voice_openai_codex::resolve_chatgpt_live_voice(&settings.codex_voice)
                 .to_string();
@@ -1673,6 +1720,7 @@ impl SettingsStore {
             }
             if let Some(provider) = validated_voice_provider {
                 cur.voice_provider = provider;
+                cur.voice_provider_explicit = true;
             }
             if let Some(voice) = validated_codex_voice {
                 cur.codex_voice = voice;
@@ -1787,6 +1835,7 @@ impl SettingsStore {
             previous.monthly_budget_usd = g.current.monthly_budget_usd;
             previous.budget_reset_day = g.current.budget_reset_day;
             previous.voice_provider = g.current.voice_provider.clone();
+            previous.voice_provider_explicit = g.current.voice_provider_explicit;
             previous.codex_voice = g.current.codex_voice.clone();
             previous.codex_voice_explicit = g.current.codex_voice_explicit;
             previous.xai_voice = g.current.xai_voice.clone();

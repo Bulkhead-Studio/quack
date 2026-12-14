@@ -216,6 +216,7 @@ fn is_owner_only_route(method: &str, path: &str) -> bool {
             | ("POST", "/api/ai/system2")
             | ("POST", "/api/ai/probe")
             | ("GET", "/api/logs")
+            | ("GET", "/api/usage")
             | ("POST", "/api/usage/budget")
             | ("GET", "/api/ha/status")
             | ("POST", "/api/ha/oauth/start")
@@ -456,6 +457,7 @@ struct CompanionState {
     auth_file_lock: Arc<Mutex<()>>,
     photos_lock: AsyncMutex<()>,
     backup_op_sem: Arc<Semaphore>,
+    logs_query_sem: Arc<Semaphore>,
     endpoint_probe: Mutex<CachedEndpointProbe>,
 }
 
@@ -653,6 +655,7 @@ pub async fn start_companion_server(
         auth_file_lock: Arc::new(Mutex::new(())),
         photos_lock: AsyncMutex::new(()),
         backup_op_sem: Arc::new(Semaphore::new(1)),
+        logs_query_sem: Arc::new(Semaphore::new(2)),
         endpoint_probe: Mutex::new(CachedEndpointProbe::default()),
     });
 
@@ -2720,8 +2723,23 @@ async fn handle_get_state(
         rt.invoke(CallerPrincipal::TouchUi, "wake.list", json!({})),
         tokio::task::spawn_blocking(move || voice_memory_status(&memory_rt, &principal)),
     );
-    let auth = build_auth_status(&state.ai_auth_path);
-    let home_assistant = if device.role == DeviceRole::Owner {
+    let is_owner = device.role == DeviceRole::Owner;
+    let auth = if is_owner {
+        build_auth_status(&state.ai_auth_path)
+    } else {
+        build_auth_status_redacted(&state.ai_auth_path)
+    };
+    let ai_config_val = if is_owner {
+        build_ai_config_snapshot(state)
+    } else {
+        Value::Null
+    };
+    let api_usage_val = if is_owner {
+        json!(state.runtime.ctx.api_usage.summary())
+    } else {
+        Value::Null
+    };
+    let home_assistant = if is_owner {
         build_ha_status(state)
     } else {
         build_ha_status_redacted(state)
@@ -2751,8 +2769,8 @@ async fn handle_get_state(
             "music": music.output,
             "wake": wake.output,
             "auth": auth,
-            "ai_config": build_ai_config_snapshot(state),
-            "api_usage": state.runtime.ctx.api_usage.summary(),
+            "ai_config": ai_config_val,
+            "api_usage": api_usage_val,
             "home_assistant": home_assistant,
             "current_device": {
                 "id": device.id,
@@ -2938,19 +2956,27 @@ async fn handle_post_tool(
         );
     }
     let args = payload.get("args").cloned().unwrap_or_else(|| json!({}));
+    let touches_voice_prefs = canonical_tool == "settings.patch"
+        && {
+            let clean = crate::policy::sanitize_json(args.clone(), 2048);
+            ["voice_provider", "codex_voice", "xai_voice"]
+                .iter()
+                .any(|k| args.get(*k).is_some() || clean.get(*k).is_some())
+        };
     if canonical_tool == "settings.patch" && device.role != DeviceRole::Owner {
         let clean = crate::policy::sanitize_json(args.clone(), 2048);
-        let touches_owner_budget = [
+        let touches_owner_only = [
             "monthly_budget_usd",
             "monthly_budget_clear",
             "budget_reset_day",
             "voice_provider",
             "codex_voice",
             "xai_voice",
+            "home_overrides",
         ]
         .iter()
         .any(|k| args.get(*k).is_some() || clean.get(*k).is_some());
-        if touches_owner_budget {
+        if touches_owner_only {
             return HttpResponse::json(
                 "403 Forbidden",
                 json!({ "error": "owner role required" }),
@@ -2970,6 +2996,17 @@ async fn handle_post_tool(
         .invoke(CallerPrincipal::TouchUi, canonical_tool, args)
         .await;
     if res.ok {
+        if touches_voice_prefs {
+            let unit_id = state.runtime.ctx.family_link.unit_id();
+            {
+                let _lock = state.auth_file_lock.lock().unwrap();
+                let _ = crate::ai_auth_store::bump_voice_prefs_revision(
+                    &state.config.state_dir,
+                    &unit_id,
+                );
+            }
+            schedule_ai_auth_flock_sync(state);
+        }
         if let Some(slug) = remove_companion_slug {
             let _guard = state.photos_lock.lock().await;
             if let Ok(dir) = canonical_album_dir(&state.photos_root, &slug, false)
@@ -5151,7 +5188,11 @@ async fn handle_get_logs(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         let trimmed = raw.trim().to_ascii_lowercase();
         if !trimmed.is_empty() && trimmed != "all" {
             for part in trimmed.split(',') {
-                match part.trim() {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                match p {
                     "warn+" | "warnings+" | "warn_plus" => {
                         for s in [
                             crate::device_log::LogSeverity::Error,
@@ -5163,9 +5204,13 @@ async fn handle_get_logs(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
                         }
                     }
                     other => {
-                        if let Some(s) = crate::device_log::LogSeverity::parse(other)
-                            && !severities.contains(&s)
-                        {
+                        let Some(s) = crate::device_log::LogSeverity::parse(other) else {
+                            return HttpResponse::json(
+                                "400 Bad Request",
+                                json!({ "error": format!("invalid severity filter: '{other}'") }),
+                            );
+                        };
+                        if !severities.contains(&s) {
                             severities.push(s);
                         }
                     }
@@ -5179,9 +5224,17 @@ async fn handle_get_logs(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         let trimmed = raw.trim().to_ascii_lowercase();
         if !trimmed.is_empty() && trimmed != "all" {
             for part in trimmed.split(',') {
-                if let Some(t) = crate::device_log::LogEntryType::parse(part)
-                    && !types.contains(&t)
-                {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let Some(t) = crate::device_log::LogEntryType::parse(p) else {
+                    return HttpResponse::json(
+                        "400 Bad Request",
+                        json!({ "error": format!("invalid type filter: '{p}'") }),
+                    );
+                };
+                if !types.contains(&t) {
                     types.push(t);
                 }
             }
@@ -5210,6 +5263,15 @@ async fn handle_get_logs(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         timeframe,
         search,
         limit,
+    };
+
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(Duration::from_secs(5), state.logs_query_sem.acquire()).await
+    else {
+        return HttpResponse::json(
+            "503 Service Unavailable",
+            json!({ "error": "Device logs query busy; please retry." }),
+        );
     };
 
     let state_dir = state.config.state_dir.clone();
@@ -5352,6 +5414,30 @@ fn build_auth_status(path: &Path) -> Value {
                     "updated_at": Value::Null,
                 })
             }
+        })
+        .collect();
+    json!({ "providers": providers })
+}
+
+/// Redacted AI auth summary for `DeviceRole::Member` sessions (zero secret hints or sources).
+fn build_auth_status_redacted(path: &Path) -> Value {
+    let saved = load_ai_auth(path).unwrap_or_default();
+    let providers: Vec<Value> = ai_provider_catalog()
+        .into_iter()
+        .map(|(id, label, env_var)| {
+            let configured = saved.providers.contains_key(id)
+                || (!env_var.is_empty()
+                    && std::env::var(env_var)
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty()));
+            json!({
+                "id": id,
+                "label": label,
+                "configured": configured,
+                "source": Value::Null,
+                "hint": Value::Null,
+                "updated_at": Value::Null,
+            })
         })
         .collect();
     json!({ "providers": providers })
@@ -6008,6 +6094,13 @@ fn build_ai_config_snapshot(state: &CompanionState) -> Value {
     let saved_auth = load_ai_auth(&state.ai_auth_path).unwrap_or_default();
     let local_key_entry = saved_auth.providers.get("local_server");
     let voice_runtime = state.runtime.ctx.voice_runtime_status();
+    let current_settings = state.runtime.ctx.settings.get();
+    let effective_voice_provider = crate::state::resolve_effective_voice_provider(
+        &current_settings,
+        &cfg,
+        &saved_auth,
+        voice_runtime.active_provider.as_deref(),
+    );
     let system2_active: Vec<Value> = state
         .runtime
         .ctx
@@ -6029,7 +6122,12 @@ fn build_ai_config_snapshot(state: &CompanionState) -> Value {
         "local_modular": cfg.local_modular,
         "system2": cfg.system2,
         "gemini_voice": cfg.gemini_voice,
-        "voice_runtime": voice_runtime,
+        "voice_runtime": {
+            "active_provider": voice_runtime.active_provider,
+            "active_model": voice_runtime.active_model,
+            "effective_voice_provider": effective_voice_provider,
+            "cooldowns_until": voice_runtime.cooldowns_until,
+        },
         "system2_active": system2_active,
         "system2_revision": state.runtime.ctx.system2.config_revision(),
     })
@@ -6134,6 +6232,19 @@ async fn handle_ai_local_server(
             cfg.local_server.allow_lan_http = allow_lan_http;
             cfg.local_server.allow_loopback = allow_loopback;
             cfg.local_server.allow_tailscale = allow_tailscale;
+            let switches_s2_to_local = matches!(
+                apply_preset.as_deref(),
+                Some(
+                    "voice_and_brain"
+                        | "voice_realtime_and_brain"
+                        | "voice_modular_and_brain"
+                        | "brain_only"
+                )
+            );
+            let s2_currently_local = matches!(
+                cfg.system2.preset.trim().to_ascii_lowercase().as_str(),
+                "" | "auto" | "local_server"
+            );
             if let Some(d) = discovered {
                 if let Some(m) = d.get("realtime").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                     cfg.local_realtime.model = m.trim().to_string();
@@ -6143,7 +6254,9 @@ async fn handle_ai_local_server(
                 }
                 if let Some(m) = d.get("chat").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                     cfg.local_modular.llm_model = m.trim().to_string();
-                    cfg.system2.model = m.trim().to_string();
+                    if switches_s2_to_local || s2_currently_local {
+                        cfg.system2.model = m.trim().to_string();
+                    }
                 }
                 if let Some(m) = d.get("tts").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                     cfg.local_modular.tts_model = m.trim().to_string();
@@ -6292,11 +6405,44 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         }
     }
 
+    let room_override = payload
+        .get("room_override")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let skip_flock_broadcast = payload
+        .get("skip_flock_broadcast")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // Runtime voice configs never accept `api_key_env` (reserved strictly for static `quack.toml`).
+    let parsed_realtime = parsed_realtime.map(|mut rt| {
+        rt.api_key_env.clear();
+        rt
+    });
+    let parsed_modular = parsed_modular.map(|mut md| {
+        md.api_key_env.clear();
+        md
+    });
+
     if voice_provider.is_some() || codex_voice.is_some() || xai_voice.is_some() {
+        let next_home_overrides = if voice_provider.is_some() {
+            let mut overrides = state.runtime.ctx.settings.get().home_overrides;
+            if room_override {
+                overrides.insert("voice_provider".to_string());
+                Some(overrides)
+            } else if overrides.remove("voice_provider") {
+                Some(overrides)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let patch = crate::state::SettingsPatch {
             voice_provider: voice_provider.clone(),
             codex_voice,
             xai_voice,
+            home_overrides: next_home_overrides,
             ..Default::default()
         };
         if let Err(err) = state.runtime.ctx.settings.patch(patch) {
@@ -6307,23 +6453,22 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
     let unit_id = state.runtime.ctx.family_link.unit_id();
     let enable_realtime_from_mode = voice_provider.as_deref() == Some("local_realtime");
     let enable_modular_from_mode = voice_provider.as_deref() == Some("local_modular");
-    if parsed_realtime.is_some()
-        || parsed_modular.is_some()
-        || gemini_voice.is_some()
-        || enable_realtime_from_mode
-        || enable_modular_from_mode
-    {
+    let modifies_shared_ai_config =
+        parsed_realtime.is_some() || parsed_modular.is_some() || gemini_voice.is_some();
+    if modifies_shared_ai_config || (!room_override && (enable_realtime_from_mode || enable_modular_from_mode)) {
         if let Err(err) = crate::ai_config::update_ai_config(
             &state.config.state_dir,
             Some(&unit_id),
             |cfg| {
                 if let Some(mut rt) = parsed_realtime.clone() {
+                    rt.api_key_env.clear();
                     rt.voice = crate::voice_openai_realtime::resolve_local_voice(&rt.voice);
                     rt.silence_duration_ms = rt.silence_duration_ms.clamp(200, 1500);
                     rt.uplink_batch_ms = rt.uplink_batch_ms.clamp(20, 200);
                     cfg.local_realtime = rt;
                 }
                 if let Some(mut md) = parsed_modular.clone() {
+                    md.api_key_env.clear();
                     md.tts_voice = crate::voice_openai_realtime::resolve_local_voice(&md.tts_voice);
                     md.silence_duration_ms = md.silence_duration_ms.clamp(200, 1500);
                     cfg.local_modular = md;
@@ -6342,19 +6487,37 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         ) {
             return HttpResponse::json("500 Internal Server Error", json!({ "error": err }));
         }
+    } else if room_override && (enable_realtime_from_mode || enable_modular_from_mode) {
+        let cur = crate::ai_config::load_ai_config_readonly(&state.config.state_dir);
+        let need_rt = enable_realtime_from_mode && !cur.local_realtime.enabled;
+        let need_md = enable_modular_from_mode && !cur.local_modular.enabled;
+        if need_rt || need_md {
+            if let Err(err) = crate::ai_config::update_ai_config_local_only(
+                &state.config.state_dir,
+                |cfg| {
+                    if need_rt {
+                        cfg.local_realtime.enabled = true;
+                    }
+                    if need_md {
+                        cfg.local_modular.enabled = true;
+                    }
+                    Ok(())
+                },
+            ) {
+                return HttpResponse::json("500 Internal Server Error", json!({ "error": err }));
+            }
+        }
     }
 
-    let room_override = payload
-        .get("room_override")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if !room_override {
         {
             let _lock = state.auth_file_lock.lock().unwrap();
             let _ =
                 crate::ai_auth_store::bump_voice_prefs_revision(&state.config.state_dir, &unit_id);
         }
-        schedule_ai_auth_flock_sync(state);
+        if !skip_flock_broadcast {
+            schedule_ai_auth_flock_sync(state);
+        }
     }
     state.mark_ui_dirty();
 
@@ -6372,13 +6535,30 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
 }
 
 async fn handle_ai_system2(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
-    let Ok(s2_cfg) = serde_json::from_slice::<crate::ai_config::RuntimeSystem2Config>(&req.body)
+    let Ok(mut s2_cfg) = serde_json::from_slice::<crate::ai_config::RuntimeSystem2Config>(&req.body)
     else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid system2 json" }));
     };
 
-    // Validate custom base URLs up front before committing to disk.
-    if !s2_cfg.custom_base_url.trim().is_empty()
+    s2_cfg.preset = s2_cfg.preset.trim().to_ascii_lowercase();
+    if s2_cfg.preset.is_empty() {
+        s2_cfg.preset = "auto".to_string();
+    }
+    if !crate::ai_config::is_valid_system2_preset(&s2_cfg.preset) {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": format!("unsupported system2 preset: '{}'", s2_cfg.preset) }),
+        );
+    }
+    s2_cfg.model = s2_cfg.model.trim().to_string();
+    s2_cfg.custom_base_url = s2_cfg.custom_base_url.trim().to_string();
+
+    crate::ai_config::sanitize_role_override(&mut s2_cfg.boards_override);
+    crate::ai_config::sanitize_role_override(&mut s2_cfg.canvas_override);
+    crate::ai_config::sanitize_role_override(&mut s2_cfg.reasoning_override);
+
+    // Validate custom base URLs and role override providers up front before committing to disk.
+    if !s2_cfg.custom_base_url.is_empty()
         && let Err(err) = crate::system2::validate_provider_url_with_policy(
             &s2_cfg.custom_base_url,
             s2_cfg.allow_loopback,
@@ -6393,8 +6573,14 @@ async fn handle_ai_system2(state: &Arc<CompanionState>, req: &ParsedRequest) -> 
         &s2_cfg.canvas_override,
         &s2_cfg.reasoning_override,
     ] {
+        if !crate::ai_config::is_valid_override_provider(&ov.provider) {
+            return HttpResponse::json(
+                "400 Bad Request",
+                json!({ "error": format!("unsupported role override provider: '{}'", ov.provider) }),
+            );
+        }
         if ov.enabled
-            && !ov.base_url.trim().is_empty()
+            && !ov.base_url.is_empty()
             && let Err(err) = crate::system2::validate_provider_url_with_policy(
                 &ov.base_url,
                 s2_cfg.allow_loopback,
@@ -6408,6 +6594,40 @@ async fn handle_ai_system2(state: &Arc<CompanionState>, req: &ParsedRequest) -> 
 
     let unit_id = state.runtime.ctx.family_link.unit_id();
     let prev = crate::ai_config::load_ai_config_readonly(&state.config.state_dir);
+    let prev_preset = prev.system2.preset.trim().to_ascii_lowercase();
+    let preset_changed = s2_cfg.preset != prev_preset;
+    let model_lower = s2_cfg.model.to_ascii_lowercase();
+    let is_cloud_preset = matches!(s2_cfg.preset.as_str(), "gemini" | "openai" | "anthropic");
+    let is_local_only_model = model_lower.starts_with("qwen")
+        || model_lower.starts_with("llama")
+        || model_lower.starts_with("deepseek");
+    let has_slash_on_non_openrouter_custom = s2_cfg.model.contains('/')
+        && !matches!(s2_cfg.preset.as_str(), "openrouter" | "custom_openai");
+    if (preset_changed && s2_cfg.model == prev.system2.model.trim())
+        || has_slash_on_non_openrouter_custom
+        || (is_cloud_preset && is_local_only_model)
+    {
+        s2_cfg.model = String::new();
+    }
+
+    // Validate candidate RuntimeAiConfig & System 2 router construction BEFORE writing `ai-config.json`.
+    let mut candidate_ai = prev.clone();
+    candidate_ai.system2 = s2_cfg.clone();
+    if let Err(err) = crate::ai_config::validate_runtime_ai_config(&candidate_ai) {
+        return HttpResponse::json("400 Bad Request", json!({ "error": err }));
+    }
+    let effective_candidate = candidate_ai.build_effective_system2_config(
+        &crate::system2::System2Config::default(),
+        &state.config.state_dir,
+        "GEMINI_API_KEY",
+    );
+    if let Err(err) = crate::system2::System2Router::from_config_with_state_dir(
+        &effective_candidate,
+        Some(&state.config.state_dir),
+    ) {
+        return HttpResponse::json("400 Bad Request", json!({ "error": err.to_string() }));
+    }
+
     if let Err(err) = crate::ai_config::update_ai_config(
         &state.config.state_dir,
         Some(&unit_id),
@@ -6479,13 +6699,22 @@ async fn handle_ai_probe(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         .get("allow_tailscale")
         .and_then(Value::as_bool)
         .unwrap_or(saved.local_server.allow_tailscale);
+    let target_origin = crate::security::normalized_url_origin(&base_url);
+    let saved_origin = crate::security::normalized_url_origin(&saved.local_server.base_url);
+    let matches_saved_origin = target_origin.is_some() && target_origin == saved_origin;
     let api_key = payload
         .get("api_key")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| resolve_provider_api_key(&state.config.state_dir, "local_server", ""));
+        .or_else(|| {
+            if matches_saved_origin {
+                resolve_provider_api_key(&state.config.state_dir, "local_server", "")
+            } else {
+                None
+            }
+        });
 
     match crate::ai_config::probe_ai_server(
         &base_url,
@@ -6661,6 +6890,15 @@ async fn handle_ai_auth_flock_update(
         }
     }
 
+    if let Some(ref inc_cfg) = update.ai_config
+        && let Err(err) = crate::ai_config::validate_runtime_ai_config(inc_cfg)
+    {
+        return HttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": format!("invalid synced ai_config: {err}") }),
+        );
+    }
+
     let merge = {
         let _lock = state.auth_file_lock.lock().unwrap();
         match crate::ai_auth_store::merge_flock_update(&state.config.state_dir, &update) {
@@ -6681,6 +6919,7 @@ async fn handle_ai_auth_flock_update(
         }
         crate::ai_auth_store::FlockMergeOutcome::Applied {
             voice_prefs_updated,
+            ai_config_updated,
             applied_providers,
         } => {
             if voice_prefs_updated
@@ -6706,13 +6945,16 @@ async fn handle_ai_auth_flock_update(
                     });
                 }
             }
-            let _ = state.runtime.ctx.reload_system2_from_disk();
+            if ai_config_updated || applied_providers > 0 {
+                let _ = state.runtime.ctx.reload_system2_from_disk();
+            }
             state.mark_ui_dirty();
             schedule_ai_auth_flock_sync(state);
             log::info!(
                 event = "ai_auth_flock_applied",
                 applied_providers = applied_providers,
                 voice_prefs_updated = voice_prefs_updated,
+                ai_config_updated = ai_config_updated,
                 revision_ms = update.revision.timestamp_ms;
                 "applied synced Flock AI subscriptions"
             );
@@ -8345,6 +8587,7 @@ async fn handle_backup_restore(state: &Arc<CompanionState>, req: &ParsedRequest)
                     "backup restore relaxed Kids Mode or widened YouTube allowlist"
                 );
             }
+            let _ = state.runtime.ctx.reload_system2_from_disk();
             state.mark_ui_dirty();
             HttpResponse::json(
                 "200 OK",
@@ -14257,7 +14500,30 @@ mod tests {
         assert!(set_body["api_usage"]["month_cost_usd"].as_f64().unwrap() > 0.0);
         assert!(set_body["api_usage"]["remaining_budget_usd"].as_f64().unwrap() < 10.0);
 
-        // 2. Both Owner and Member can read GET /api/state and GET /api/usage.
+        // 2. Owner reads full GET /api/state and GET /api/usage; Member gets 403 on GET /api/usage
+        //    and redacted `api_usage`/`ai_config`/`auth` hints on GET /api/state.
+        let owner_state: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(owner_state["api_usage"]["estimated"], true);
+        assert_eq!(owner_state["api_usage"]["monthly_budget_usd"], 10.0);
+        assert_eq!(owner_state["api_usage"]["budget_reset_day"], 15);
+        assert_eq!(owner_state["api_usage"]["month"]["turns"], 4);
+
+        let owner_usage = client
+            .get(format!("{base}/api/usage"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_usage.status().as_u16(), 200);
+
         let member_state: Value = client
             .get(format!("{base}/api/state"))
             .bearer_auth(&member_tok)
@@ -14267,10 +14533,8 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(member_state["api_usage"]["estimated"], true);
-        assert_eq!(member_state["api_usage"]["monthly_budget_usd"], 10.0);
-        assert_eq!(member_state["api_usage"]["budget_reset_day"], 15);
-        assert_eq!(member_state["api_usage"]["month"]["turns"], 4);
+        assert!(member_state["api_usage"].is_null());
+        assert!(member_state["ai_config"].is_null());
 
         let member_usage = client
             .get(format!("{base}/api/usage"))
@@ -14278,7 +14542,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(member_usage.status().as_u16(), 200);
+        assert_eq!(member_usage.status().as_u16(), 403);
 
         // 3. Negative control: Member receives 403 on POST /api/usage/budget AND settings.patch budget keys.
         let denied_budget = client

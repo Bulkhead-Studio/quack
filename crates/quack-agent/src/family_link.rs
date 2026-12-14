@@ -226,6 +226,7 @@ pub fn classify_state_file(rel_path: &str) -> SyncScope {
             | "screensaver-albums.json"
             | "companion-photos"
             | "ai-auth.json"
+            | "ai-config.json"
             | "family-events.json"
             | "generated_sound_packs"
             | "ha-setup.json"

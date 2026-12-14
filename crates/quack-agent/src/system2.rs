@@ -229,13 +229,12 @@ pub fn validate_provider_url(raw: &str, allow_loopback: bool) -> Result<reqwest:
     validate_provider_url_with_policy(raw, allow_loopback, false, false)
 }
 
-/// Validate a provider URL with explicit private-LAN HTTP and Tailscale CGNAT toggles.
-pub fn validate_provider_url_with_policy(
-    raw: &str,
+/// Build the [`crate::security::SsrfPolicy`] used for System 2 and Local AI HTTP endpoints.
+pub fn provider_ssrf_policy(
     allow_loopback: bool,
     allow_lan_http: bool,
     allow_tailscale: bool,
-) -> Result<reqwest::Url, System2Error> {
+) -> crate::security::SsrfPolicy {
     let scheme = if allow_lan_http {
         crate::security::HttpSchemePolicy::HttpsOrLocalLanHttp
     } else if allow_loopback {
@@ -243,7 +242,7 @@ pub fn validate_provider_url_with_policy(
     } else {
         crate::security::HttpSchemePolicy::HttpsOnly
     };
-    let policy = crate::security::SsrfPolicy {
+    crate::security::SsrfPolicy {
         scheme,
         allow_loopback,
         allow_private_lan: true,
@@ -252,7 +251,17 @@ pub fn validate_provider_url_with_policy(
         block_local_tld: false,
         block_internal_tld: true,
         block_env_placeholders: true,
-    };
+    }
+}
+
+/// Validate a provider URL with explicit private-LAN HTTP and Tailscale CGNAT toggles.
+pub fn validate_provider_url_with_policy(
+    raw: &str,
+    allow_loopback: bool,
+    allow_lan_http: bool,
+    allow_tailscale: bool,
+) -> Result<reqwest::Url, System2Error> {
+    let policy = provider_ssrf_policy(allow_loopback, allow_lan_http, allow_tailscale);
     crate::security::validate_ssrf_url(raw, policy).map_err(|err| match err {
         crate::security::SsrfError::InvalidUrl(msg) => System2Error::InvalidConfig(msg),
         crate::security::SsrfError::Blocked(msg) => System2Error::SsrfBlocked(msg),
@@ -444,6 +453,35 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, System2Error>
         .map_err(|e| System2Error::InvalidConfig(format!("http client build failed: {e}")))
 }
 
+async fn resolve_pinned_client(
+    fallback_client: &reqwest::Client,
+    url: &str,
+    policy: crate::security::SsrfPolicy,
+    timeout_secs: u64,
+    provider_id: &str,
+) -> Result<reqwest::Client, System2Error> {
+    let (parsed, addrs) = crate::security::resolve_and_validate_ssrf_url(url, policy)
+        .await
+        .map_err(|err| match err {
+            crate::security::SsrfError::InvalidUrl(msg) => System2Error::InvalidConfig(msg),
+            crate::security::SsrfError::Blocked(msg) => System2Error::SsrfBlocked(msg),
+        })?;
+    let host = parsed.host_str().unwrap_or_default();
+    if crate::security::parse_url_host_ip(host).is_some() {
+        return Ok(fallback_client.clone());
+    }
+    ensure_rustls_crypto_provider();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs.clamp(1, MAX_SYSTEM2_TIMEOUT_SECS)))
+        .resolve_to_addrs(host, &addrs)
+        .build()
+        .map_err(|e| System2Error::ProviderFailed {
+            provider_id: provider_id.to_string(),
+            message: format!("pinned http client build failed: {e}"),
+        })
+}
+
 fn build_user_prompt_text(req: &System2Request) -> String {
     let mut parts = Vec::new();
     // Keep the static/shared prompt prefix first and append per-request language/error/prior-HTML
@@ -461,9 +499,12 @@ fn build_user_prompt_text(req: &System2Request) -> String {
     parts.join("\n\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_json_bounded(
     client: &reqwest::Client,
     url: &str,
+    policy: crate::security::SsrfPolicy,
+    timeout_secs: u64,
     headers: HeaderMap,
     body: &Value,
     max_bytes: usize,
@@ -471,7 +512,8 @@ async fn send_json_bounded(
     secret: Option<&str>,
 ) -> Result<Vec<u8>, System2Error> {
     let cap = max_bytes.clamp(1, MAX_SYSTEM2_OUTPUT_BYTES);
-    let mut resp = client
+    let pinned_client = resolve_pinned_client(client, url, policy, timeout_secs, provider_id).await?;
+    let mut resp = pinned_client
         .post(url)
         .headers(headers)
         .header(CONTENT_TYPE, "application/json")
@@ -567,6 +609,8 @@ pub struct GeminiSystem2Provider {
     api_key: String,
     roles: Vec<System2Role>,
     client: reqwest::Client,
+    ssrf_policy: crate::security::SsrfPolicy,
+    timeout_secs: u64,
     usage_sink: UsageSink,
 }
 
@@ -610,6 +654,8 @@ impl GeminiSystem2Provider {
             api_key,
             roles,
             client: build_http_client(timeout_secs)?,
+            ssrf_policy: provider_ssrf_policy(allow_loopback, false, false),
+            timeout_secs,
             usage_sink: empty_usage_sink(),
         })
     }
@@ -661,6 +707,8 @@ impl System2Provider for GeminiSystem2Provider {
         let bytes = send_json_bounded(
             &self.client,
             &self.endpoint,
+            self.ssrf_policy,
+            self.timeout_secs,
             headers,
             &body,
             req.max_output_bytes,
@@ -721,6 +769,9 @@ pub struct OpenAiCompatibleSystem2Provider {
     api_key: Option<String>,
     roles: Vec<System2Role>,
     client: reqwest::Client,
+    ssrf_policy: crate::security::SsrfPolicy,
+    timeout_secs: u64,
+    usage_provider: String,
     usage_sink: UsageSink,
 }
 
@@ -787,8 +838,19 @@ impl OpenAiCompatibleSystem2Provider {
             api_key,
             roles,
             client: build_http_client(timeout_secs)?,
+            ssrf_policy: provider_ssrf_policy(allow_loopback, allow_lan_http, allow_tailscale),
+            timeout_secs,
+            usage_provider: "openai".to_string(),
             usage_sink: empty_usage_sink(),
         })
+    }
+
+    pub fn with_usage_provider(mut self, provider: impl Into<String>) -> Self {
+        let p = provider.into();
+        if !p.trim().is_empty() {
+            self.usage_provider = p;
+        }
+        self
     }
 
     pub fn with_api_usage(self, store: Arc<crate::api_usage::ApiUsageStore>) -> Self {
@@ -844,6 +906,8 @@ impl System2Provider for OpenAiCompatibleSystem2Provider {
         let bytes = match send_json_bounded(
             &self.client,
             &self.endpoint,
+            self.ssrf_policy,
+            self.timeout_secs,
             headers.clone(),
             &body,
             req.max_output_bytes,
@@ -863,6 +927,8 @@ impl System2Provider for OpenAiCompatibleSystem2Provider {
                 send_json_bounded(
                     &self.client,
                     &self.endpoint,
+                    self.ssrf_policy,
+                    self.timeout_secs,
                     headers,
                     &body,
                     req.max_output_bytes,
@@ -880,7 +946,7 @@ impl System2Provider for OpenAiCompatibleSystem2Provider {
         })?;
         record_system2_usage(
             &self.usage_sink,
-            "openai",
+            &self.usage_provider,
             &self.model,
             raw.get("usage")
                 .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage),
@@ -921,6 +987,8 @@ pub struct AnthropicSystem2Provider {
     api_key: String,
     roles: Vec<System2Role>,
     client: reqwest::Client,
+    ssrf_policy: crate::security::SsrfPolicy,
+    timeout_secs: u64,
     usage_sink: UsageSink,
 }
 
@@ -964,6 +1032,8 @@ impl AnthropicSystem2Provider {
             api_key,
             roles,
             client: build_http_client(timeout_secs)?,
+            ssrf_policy: provider_ssrf_policy(allow_loopback, false, false),
+            timeout_secs,
             usage_sink: empty_usage_sink(),
         })
     }
@@ -1009,6 +1079,8 @@ impl System2Provider for AnthropicSystem2Provider {
         let bytes = send_json_bounded(
             &self.client,
             &self.endpoint,
+            self.ssrf_policy,
+            self.timeout_secs,
             headers,
             &body,
             req.max_output_bytes,
@@ -1068,6 +1140,8 @@ pub struct HttpPluginSystem2Provider {
     api_key: Option<String>,
     roles: Vec<System2Role>,
     client: reqwest::Client,
+    ssrf_policy: crate::security::SsrfPolicy,
+    timeout_secs: u64,
     usage_sink: UsageSink,
 }
 
@@ -1102,6 +1176,8 @@ impl HttpPluginSystem2Provider {
             api_key,
             roles,
             client: build_http_client(timeout_secs)?,
+            ssrf_policy: provider_ssrf_policy(allow_loopback, false, false),
+            timeout_secs,
             usage_sink: empty_usage_sink(),
         })
     }
@@ -1150,6 +1226,8 @@ impl System2Provider for HttpPluginSystem2Provider {
         let bytes = send_json_bounded(
             &self.client,
             &self.endpoint,
+            self.ssrf_policy,
+            self.timeout_secs,
             headers,
             &body,
             req.max_output_bytes,
@@ -1559,11 +1637,23 @@ fn resolve_api_key_or_state(
     spec: &str,
     state_dir: Option<&std::path::Path>,
 ) -> Result<String, System2Error> {
-    if let Ok(env_val) = resolve_api_key_env(spec) {
-        return Ok(env_val);
+    let trimmed = spec.trim();
+    let var_name = trimmed
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if var_name.is_empty()
+        || !var_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(System2Error::InvalidConfig(
+            "api_key_env must be a valid environment variable name".into(),
+        ));
     }
     if let Some(dir) = state_dir
-        && let Some(saved) = crate::companion::resolve_provider_api_key(dir, provider_id, spec)
+        && let Some(saved) = crate::companion::resolve_provider_api_key(dir, provider_id, var_name)
     {
         return Ok(saved);
     }
@@ -1628,27 +1718,47 @@ fn build_system2_slots(
                 )
             }
             "openai_compatible" | "openai" | "local_openai" | "openrouter" => {
-                let auth_provider_id = if src.kind.eq_ignore_ascii_case("openrouter") {
-                    "openrouter"
-                } else if src.kind.eq_ignore_ascii_case("local_openai")
+                let is_openrouter = src.kind.eq_ignore_ascii_case("openrouter");
+                let is_local_slot = src.kind.eq_ignore_ascii_case("local_openai")
                     || src.id.eq_ignore_ascii_case("local_server")
-                    || src.id.starts_with("local")
-                {
+                    || src.id.starts_with("local");
+                let auth_provider_id = if is_openrouter {
+                    "openrouter"
+                } else if is_local_slot {
                     "local_server"
                 } else {
                     "openai"
                 };
+                let usage_provider = if is_openrouter {
+                    "openrouter"
+                } else if is_local_slot {
+                    "local_openai"
+                } else {
+                    "openai"
+                };
+                let base_url = src.base_url.as_deref().or_else(|| {
+                    is_openrouter.then_some("https://openrouter.ai/api/v1")
+                });
                 let key = match src.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(env_name) => Some(resolve_api_key_or_state(auth_provider_id, env_name, state_dir)?),
                     None => state_dir.and_then(|dir| {
-                        crate::companion::resolve_provider_api_key(dir, auth_provider_id, "")
+                        if auth_provider_id == "local_server" {
+                            // Only attach the saved local_server Bearer key when the target URL's
+                            // normalized `(scheme, host, port)` origin matches `local_server.base_url`.
+                            let saved_cfg = crate::ai_config::load_ai_config_readonly(dir);
+                            let target_origin = base_url.and_then(crate::security::normalized_url_origin);
+                            let local_origin =
+                                crate::security::normalized_url_origin(&saved_cfg.local_server.base_url);
+                            if target_origin.is_some() && target_origin == local_origin {
+                                crate::companion::resolve_provider_api_key(dir, "local_server", "")
+                            } else {
+                                None
+                            }
+                        } else {
+                            crate::companion::resolve_provider_api_key(dir, auth_provider_id, "")
+                        }
                     }),
                 };
-                let base_url = src.base_url.as_deref().or_else(|| {
-                    src.kind
-                        .eq_ignore_ascii_case("openrouter")
-                        .then_some("https://openrouter.ai/api/v1")
-                });
                 Arc::new(
                     OpenAiCompatibleSystem2Provider::new_with_policy(
                         &src.id,
@@ -1661,6 +1771,7 @@ fn build_system2_slots(
                         src.allow_lan_http,
                         src.allow_tailscale,
                     )?
+                    .with_usage_provider(usage_provider)
                     .with_usage_sink(Arc::clone(usage_sink)),
                 )
             }

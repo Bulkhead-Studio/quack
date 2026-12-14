@@ -11,8 +11,10 @@
 //! - **Brain · System 2** (Boards, Creative Canvas, Repair, Sound Packs, History Cleanup,
 //!   Deep Reasoning) with per-role overrides and zero-restart `System2Router::reload()`.
 
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -22,7 +24,7 @@ use serde_json::Value;
 use crate::family_link::AiAuthFlockRevision;
 use crate::system2::{
     System2Config, System2Role, System2SourceConfig, normalize_openai_endpoint,
-    validate_provider_url_with_policy,
+    provider_ssrf_policy, validate_provider_url_with_policy,
 };
 use crate::voice::ensure_rustls_crypto_provider;
 use crate::voice_modular::{
@@ -34,9 +36,197 @@ use crate::voice_openai_realtime::{
 };
 
 pub const AI_CONFIG_FILE: &str = "ai-config.json";
+const AI_CONFIG_LOCK_FILE: &str = "ai-config.lock";
 const MAX_AI_CONFIG_BYTES: usize = 256 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROBE_BODY_BYTES: usize = 256 * 1024;
+const MAX_URL_LEN: usize = 512;
+const MAX_LABEL_LEN: usize = 128;
+
+/// Allowed primary presets for [`RuntimeSystem2Config::preset`].
+pub const ALLOWED_SYSTEM2_PRESETS: &[&str] = &[
+    "auto",
+    "local_server",
+    "gemini",
+    "openai",
+    "anthropic",
+    "openrouter",
+    "custom_openai",
+];
+
+/// Returns `true` if `raw` (trimmed, case-insensitive) is a supported System 2 primary preset.
+pub fn is_valid_system2_preset(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    ALLOWED_SYSTEM2_PRESETS.contains(&norm.as_str())
+}
+
+/// Returns `true` if `raw` (trimmed, case-insensitive) is empty (inherit default) or a supported
+/// System 2 role-override provider.
+pub fn is_valid_override_provider(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    norm.is_empty()
+        || matches!(
+            norm.as_str(),
+            "local_server" | "gemini" | "openai" | "anthropic" | "openrouter" | "custom_openai"
+        )
+}
+
+/// Normalize a [`System2RoleOverride`], automatically disabling an enabled override whose
+/// `provider`, `model`, and `base_url` are all blank.
+pub fn sanitize_role_override(ov: &mut System2RoleOverride) {
+    ov.provider = ov.provider.trim().to_ascii_lowercase();
+    ov.model = ov.model.trim().to_string();
+    ov.base_url = ov.base_url.trim().to_string();
+    if ov.enabled && ov.provider.is_empty() && ov.model.is_empty() && ov.base_url.is_empty() {
+        ov.enabled = false;
+    }
+}
+
+fn check_bounded_text(label: &str, value: &str, max_len: usize) -> Result<(), String> {
+    if value.len() > max_len {
+        return Err(format!("{label} exceeds maximum length ({max_len})"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label} contains control characters"));
+    }
+    Ok(())
+}
+
+/// Validate a [`RuntimeAiConfig`] before persisting or applying a SameHome Flock sync payload.
+///
+/// Checks:
+/// - `revision` validity (valid UUID, non-zero, not > 1h in the future),
+/// - empty `api_key_env` on both runtime local voice configs (`api_key_env` is `quack.toml`-only),
+/// - SSRF validation on all non-empty URLs,
+/// - allowed System 2 presets and role-override providers,
+/// - string/control-character and numeric bounds.
+pub fn validate_runtime_ai_config(cfg: &RuntimeAiConfig) -> Result<(), String> {
+    if let Some(ref rev) = cfg.revision {
+        let valid_rev = uuid::Uuid::parse_str(&rev.unit_id).is_ok()
+            && rev.timestamp_ms > 0
+            && rev.timestamp_ms <= now_epoch_ms().saturating_add(3_600_000);
+        if !valid_rev {
+            return Err("invalid ai_config revision".into());
+        }
+    }
+
+    if !cfg.local_realtime.api_key_env.trim().is_empty()
+        || !cfg.local_modular.api_key_env.trim().is_empty()
+    {
+        return Err("api_key_env is not permitted in runtime ai_config".into());
+    }
+
+    check_bounded_text("local_server.base_url", &cfg.local_server.base_url, MAX_URL_LEN)?;
+    check_bounded_text("local_realtime.base_url", &cfg.local_realtime.base_url, MAX_URL_LEN)?;
+    check_bounded_text("local_realtime.model", &cfg.local_realtime.model, MAX_LABEL_LEN)?;
+    check_bounded_text("local_realtime.voice", &cfg.local_realtime.voice, MAX_LABEL_LEN)?;
+    check_bounded_text("local_modular.asr_base_url", &cfg.local_modular.asr_base_url, MAX_URL_LEN)?;
+    check_bounded_text("local_modular.asr_model", &cfg.local_modular.asr_model, MAX_LABEL_LEN)?;
+    check_bounded_text("local_modular.llm_base_url", &cfg.local_modular.llm_base_url, MAX_URL_LEN)?;
+    check_bounded_text("local_modular.llm_model", &cfg.local_modular.llm_model, MAX_LABEL_LEN)?;
+    check_bounded_text("local_modular.tts_base_url", &cfg.local_modular.tts_base_url, MAX_URL_LEN)?;
+    check_bounded_text("local_modular.tts_model", &cfg.local_modular.tts_model, MAX_LABEL_LEN)?;
+    check_bounded_text("local_modular.tts_voice", &cfg.local_modular.tts_voice, MAX_LABEL_LEN)?;
+    check_bounded_text(
+        "local_modular.tts_style_mode",
+        &cfg.local_modular.tts_style_mode,
+        MAX_LABEL_LEN,
+    )?;
+    check_bounded_text("system2.preset", &cfg.system2.preset, MAX_LABEL_LEN)?;
+    check_bounded_text("system2.model", &cfg.system2.model, MAX_LABEL_LEN)?;
+    check_bounded_text(
+        "system2.custom_base_url",
+        &cfg.system2.custom_base_url,
+        MAX_URL_LEN,
+    )?;
+    check_bounded_text("gemini_voice", &cfg.gemini_voice, MAX_LABEL_LEN)?;
+
+    if cfg.local_realtime.silence_duration_ms < 100 || cfg.local_realtime.silence_duration_ms > 5_000
+    {
+        return Err("local_realtime.silence_duration_ms out of bounds (100..=5000)".into());
+    }
+    if cfg.local_realtime.uplink_batch_ms < 10 || cfg.local_realtime.uplink_batch_ms > 1_000 {
+        return Err("local_realtime.uplink_batch_ms out of bounds (10..=1000)".into());
+    }
+    if cfg.local_modular.silence_duration_ms < 100 || cfg.local_modular.silence_duration_ms > 5_000 {
+        return Err("local_modular.silence_duration_ms out of bounds (100..=5000)".into());
+    }
+
+    if !cfg.local_server.base_url.trim().is_empty() {
+        validate_provider_url_with_policy(
+            &cfg.local_server.base_url,
+            cfg.local_server.allow_loopback,
+            cfg.local_server.allow_lan_http,
+            cfg.local_server.allow_tailscale,
+        )
+        .map_err(|e| format!("invalid local_server.base_url: {e}"))?;
+    }
+
+    if !cfg.local_realtime.base_url.trim().is_empty() {
+        let rt_policy = provider_ssrf_policy(
+            cfg.local_realtime.allow_loopback,
+            cfg.local_realtime.allow_lan_http,
+            cfg.local_realtime.allow_tailscale,
+        );
+        crate::security::validate_ws_or_http_ssrf_url(&cfg.local_realtime.base_url, rt_policy)
+            .map_err(|e| format!("invalid local_realtime.base_url: {e}"))?;
+    }
+
+    for (name, raw_url) in [
+        ("local_modular.asr_base_url", &cfg.local_modular.asr_base_url),
+        ("local_modular.llm_base_url", &cfg.local_modular.llm_base_url),
+        ("local_modular.tts_base_url", &cfg.local_modular.tts_base_url),
+    ] {
+        if !raw_url.trim().is_empty() {
+            validate_provider_url_with_policy(
+                raw_url,
+                cfg.local_modular.allow_loopback,
+                cfg.local_modular.allow_lan_http,
+                cfg.local_modular.allow_tailscale,
+            )
+            .map_err(|e| format!("invalid {name}: {e}"))?;
+        }
+    }
+
+    let preset = cfg.system2.preset.trim();
+    if !preset.is_empty() && !is_valid_system2_preset(preset) {
+        return Err(format!("unsupported system2.preset: '{preset}'"));
+    }
+
+    if !cfg.system2.custom_base_url.trim().is_empty() {
+        validate_provider_url_with_policy(
+            &cfg.system2.custom_base_url,
+            cfg.system2.allow_loopback,
+            cfg.system2.allow_lan_http,
+            cfg.system2.allow_tailscale,
+        )
+        .map_err(|e| format!("invalid system2.custom_base_url: {e}"))?;
+    }
+
+    for (name, ov) in [
+        ("system2.boards_override", &cfg.system2.boards_override),
+        ("system2.canvas_override", &cfg.system2.canvas_override),
+        ("system2.reasoning_override", &cfg.system2.reasoning_override),
+    ] {
+        check_bounded_text(&format!("{name}.provider"), &ov.provider, MAX_LABEL_LEN)?;
+        check_bounded_text(&format!("{name}.model"), &ov.model, MAX_LABEL_LEN)?;
+        check_bounded_text(&format!("{name}.base_url"), &ov.base_url, MAX_URL_LEN)?;
+        if !is_valid_override_provider(&ov.provider) {
+            return Err(format!("unsupported {name}.provider: '{}'", ov.provider));
+        }
+        if !ov.base_url.trim().is_empty() {
+            validate_provider_url_with_policy(
+                &ov.base_url,
+                cfg.system2.allow_loopback,
+                cfg.system2.allow_lan_http,
+                cfg.system2.allow_tailscale,
+            )
+            .map_err(|e| format!("invalid {name}.base_url: {e}"))?;
+        }
+    }
+
+    Ok(())
+}
 
 fn default_true() -> bool {
     true
@@ -394,7 +584,11 @@ impl RuntimeAiConfig {
             ),
         ];
         for (slot_id, ov, roles) in role_groups {
-            if !ov.enabled {
+            if !ov.enabled
+                || (ov.provider.trim().is_empty()
+                    && ov.model.trim().is_empty()
+                    && ov.base_url.trim().is_empty())
+            {
                 continue;
             }
             let prov = if ov.provider.trim().is_empty() {
@@ -448,8 +642,42 @@ impl RuntimeAiConfig {
             }
         }
 
-        // 3. Static `quack.toml` sources kept as lower-priority fallbacks (priority + 50).
+        // 3. Static `quack.toml` sources kept as lower-priority fallbacks (priority + 50),
+        //    skipping sources whose required `api_key_env` is currently unresolvable in both
+        //    `ai-auth.json` and the process environment so disconnecting a cloud key never wedges
+        //    System 2 hot-reload or leaves a disconnected key live in memory.
         for mut base_src in toml_base.sources.clone() {
+            if let Some(ref env_spec) = base_src.api_key_env
+                && !env_spec.trim().is_empty()
+            {
+                let auth_provider_id = match base_src.kind.trim().to_ascii_lowercase().as_str() {
+                    "gemini" => "gemini",
+                    "anthropic" => "anthropic",
+                    "openrouter" => "openrouter",
+                    "local_openai" => "local_server",
+                    "openai" | "openai_compatible" => {
+                        if base_src.id.eq_ignore_ascii_case("local_server")
+                            || base_src.id.starts_with("local")
+                        {
+                            "local_server"
+                        } else {
+                            "openai"
+                        }
+                    }
+                    _ => "",
+                };
+                let trimmed_env = env_spec.trim();
+                let env_var = trimmed_env
+                    .strip_prefix("${")
+                    .and_then(|s| s.strip_suffix('}'))
+                    .map(str::trim)
+                    .unwrap_or(trimmed_env);
+                if crate::companion::resolve_provider_api_key(state_dir, auth_provider_id, env_var)
+                    .is_none()
+                {
+                    continue;
+                }
+            }
             base_src.priority = base_src.priority.saturating_add(50);
             sources.push(base_src);
         }
@@ -464,8 +692,9 @@ impl RuntimeAiConfig {
         ];
         for (prov, env_name, def_model, prio) in auto_fallbacks {
             let already_present = sources.iter().any(|s| {
-                s.kind.eq_ignore_ascii_case(prov)
-                    || (prov == "openai" && s.id == "s2-primary-openai")
+                !s.id.starts_with("s2-override-")
+                    && (s.kind.eq_ignore_ascii_case(prov)
+                        || (prov == "openai" && s.id == "s2-primary-openai"))
             });
             if already_present {
                 continue;
@@ -535,10 +764,9 @@ impl RuntimeAiConfig {
                     priority,
                     timeout_secs: Some(45),
                     enabled: true,
-                    allow_loopback: self.local_server.allow_loopback || self.system2.allow_loopback,
-                    allow_lan_http: self.local_server.allow_lan_http || self.system2.allow_lan_http,
-                    allow_tailscale: self.local_server.allow_tailscale
-                        || self.system2.allow_tailscale,
+                    allow_loopback: self.local_server.allow_loopback,
+                    allow_lan_http: self.local_server.allow_lan_http,
+                    allow_tailscale: self.local_server.allow_tailscale,
                 })
             }
             "custom_openai" | "openai_compatible" => {
@@ -647,39 +875,85 @@ pub fn ai_config_path(state_dir: &Path) -> PathBuf {
     state_dir.join(AI_CONFIG_FILE)
 }
 
-/// Read `<state_dir>/ai-config.json` cleanly, returning defaults if absent or unreadable.
-pub fn load_ai_config_readonly(state_dir: &Path) -> RuntimeAiConfig {
-    let path = ai_config_path(state_dir);
-    let Ok(meta) = fs::metadata(&path) else {
-        return RuntimeAiConfig::default();
-    };
-    if meta.len() as usize > MAX_AI_CONFIG_BYTES {
-        return RuntimeAiConfig::default();
+fn ai_config_lock_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(AI_CONFIG_LOCK_FILE)
+}
+
+fn in_process_config_lock(state_dir: &Path) -> Arc<StdMutex<()>> {
+    static LOCKS: OnceLock<StdMutex<BTreeMap<PathBuf, Arc<StdMutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(BTreeMap::new()));
+    let key = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let mut guard = map.lock().unwrap();
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(StdMutex::new(()))),
+    )
+}
+
+fn acquire_cross_process_config_lock(state_dir: &Path) -> Result<File, String> {
+    fs::create_dir_all(state_dir).map_err(|e| format!("create state_dir failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
     }
-    let Ok(bytes) = fs::read(&path) else {
+    let lock_path = ai_config_lock_path(state_dir);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    }
+    file.lock()
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn load_ai_config_unlocked(state_dir: &Path) -> RuntimeAiConfig {
+    let path = ai_config_path(state_dir);
+    let Ok(Some(bytes)) = crate::backup::read_private_regular_file(&path, MAX_AI_CONFIG_BYTES)
+    else {
         return RuntimeAiConfig::default();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-/// Atomically persist `<state_dir>/ai-config.json` (`0600` on Unix).
-pub fn save_ai_config(state_dir: &Path, cfg: &RuntimeAiConfig) -> Result<(), String> {
-    fs::create_dir_all(state_dir).map_err(|e| format!("create state_dir failed: {e}"))?;
-    let path = ai_config_path(state_dir);
-    let tmp = state_dir.join(format!(
-        ".{AI_CONFIG_FILE}.tmp.{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+fn save_ai_config_unlocked(state_dir: &Path, cfg: &RuntimeAiConfig) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(cfg)
         .map_err(|e| format!("serialize ai-config.json failed: {e}"))?;
-    fs::write(&tmp, &json).map_err(|e| format!("write ai-config tmp failed: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    crate::backup::write_file_atomic_durable(&ai_config_path(state_dir), &json, 0o600)
+        .map_err(|e| format!("write ai-config.json failed: {e}"))
+}
+
+/// Read `<state_dir>/ai-config.json` cleanly under the cross-process lock, returning defaults if
+/// absent or unreadable.
+pub fn load_ai_config_readonly(state_dir: &Path) -> RuntimeAiConfig {
+    let path = ai_config_path(state_dir);
+    if !path.exists() {
+        return RuntimeAiConfig::default();
     }
-    fs::rename(&tmp, &path).map_err(|e| format!("rename ai-config.json failed: {e}"))?;
-    Ok(())
+    let in_proc = in_process_config_lock(state_dir);
+    let _in_guard = in_proc.lock().unwrap();
+    let _file_lock = acquire_cross_process_config_lock(state_dir).ok();
+    load_ai_config_unlocked(state_dir)
+}
+
+/// Atomically persist `<state_dir>/ai-config.json` (`0600` on Unix) under the two-tier lock.
+pub fn save_ai_config(state_dir: &Path, cfg: &RuntimeAiConfig) -> Result<(), String> {
+    let in_proc = in_process_config_lock(state_dir);
+    let _in_guard = in_proc.lock().unwrap();
+    let _file_lock = acquire_cross_process_config_lock(state_dir)?;
+    save_ai_config_unlocked(state_dir, cfg)
 }
 
 /// Mutate `<state_dir>/ai-config.json` with monotonic Lamport revision stamping for Flock sync.
@@ -691,11 +965,14 @@ pub fn update_ai_config<F>(
 where
     F: FnOnce(&mut RuntimeAiConfig) -> Result<(), String>,
 {
-    let mut cfg = load_ai_config_readonly(state_dir);
+    let in_proc = in_process_config_lock(state_dir);
+    let _in_guard = in_proc.lock().unwrap();
+    let _file_lock = acquire_cross_process_config_lock(state_dir)?;
+    let mut cfg = load_ai_config_unlocked(state_dir);
     f(&mut cfg)?;
     let author = unit_id
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && uuid::Uuid::parse_str(s).is_ok())
         .map(str::to_string)
         .unwrap_or_else(|| crate::ai_auth_store::resolve_local_unit_id(state_dir));
     let prev_ms = cfg.revision.as_ref().map(|r| r.timestamp_ms).unwrap_or(0);
@@ -704,7 +981,26 @@ where
         unit_id: author,
     });
     cfg.updated_at = now_epoch_secs();
-    save_ai_config(state_dir, &cfg)?;
+    save_ai_config_unlocked(state_dir, &cfg)?;
+    Ok(cfg)
+}
+
+/// Mutate `<state_dir>/ai-config.json` locally under the two-tier lock WITHOUT advancing the
+/// shared Flock Lamport `revision` (used for room-local voice overrides).
+pub fn update_ai_config_local_only<F>(
+    state_dir: &Path,
+    f: F,
+) -> Result<RuntimeAiConfig, String>
+where
+    F: FnOnce(&mut RuntimeAiConfig) -> Result<(), String>,
+{
+    let in_proc = in_process_config_lock(state_dir);
+    let _in_guard = in_proc.lock().unwrap();
+    let _file_lock = acquire_cross_process_config_lock(state_dir)?;
+    let mut cfg = load_ai_config_unlocked(state_dir);
+    f(&mut cfg)?;
+    cfg.updated_at = now_epoch_secs();
+    save_ai_config_unlocked(state_dir, &cfg)?;
     Ok(cfg)
 }
 
@@ -717,13 +1013,20 @@ pub fn merge_flock_ai_config(
     let Some(inc_rev) = incoming.revision.as_ref() else {
         return Ok(false);
     };
-    let local = load_ai_config_readonly(state_dir);
+    let mut sanitized = incoming.clone();
+    sanitized.local_realtime.api_key_env.clear();
+    sanitized.local_modular.api_key_env.clear();
+    validate_runtime_ai_config(&sanitized)?;
+    let in_proc = in_process_config_lock(state_dir);
+    let _in_guard = in_proc.lock().unwrap();
+    let _file_lock = acquire_cross_process_config_lock(state_dir)?;
+    let local = load_ai_config_unlocked(state_dir);
     if let Some(cur_rev) = local.revision.as_ref()
         && inc_rev <= cur_rev
     {
         return Ok(false);
     }
-    save_ai_config(state_dir, incoming)?;
+    save_ai_config_unlocked(state_dir, &sanitized)?;
     Ok(true)
 }
 
@@ -803,17 +1106,21 @@ pub async fn probe_ai_server(
     allow_tailscale: bool,
 ) -> Result<AiServerProbeResult, String> {
     ensure_rustls_crypto_provider();
-    let parsed_base = validate_provider_url_with_policy(
-        raw_base_url,
-        allow_loopback,
-        allow_lan_http,
-        allow_tailscale,
-    )
-    .map_err(|e| e.to_string())?;
+    let policy = provider_ssrf_policy(allow_loopback, allow_lan_http, allow_tailscale);
+    let (parsed_base, resolved_addrs) =
+        crate::security::resolve_and_validate_ssrf_url(raw_base_url, policy)
+            .await
+            .map_err(|e| e.to_string())?;
 
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(PROBE_TIMEOUT)
+        .timeout(PROBE_TIMEOUT);
+    if let Some(host) = parsed_base.host_str()
+        && crate::security::parse_url_host_ip(host).is_none()
+    {
+        client_builder = client_builder.resolve_to_addrs(host, &resolved_addrs);
+    }
+    let client = client_builder
         .build()
         .map_err(|e| format!("probe http client failed: {e}"))?;
 
@@ -1013,7 +1320,9 @@ mod tests {
     #[test]
     fn runtime_ai_config_persistence_and_flock_merge() {
         let dir = tempfile::tempdir().unwrap();
-        let updated = update_ai_config(dir.path(), Some("unit-office"), |cfg| {
+        let unit_office = uuid::Uuid::new_v4().to_string();
+        let unit_kitchen = uuid::Uuid::new_v4().to_string();
+        let updated = update_ai_config(dir.path(), Some(&unit_office), |cfg| {
             cfg.local_server.base_url = "http://127.0.0.1:8080".into();
             cfg.local_server.allow_loopback = true;
             cfg.local_realtime.enabled = true;
@@ -1036,7 +1345,7 @@ mod tests {
         newer.local_realtime.voice = "vivian".into();
         newer.revision = Some(AiAuthFlockRevision {
             timestamp_ms: updated.revision.as_ref().unwrap().timestamp_ms + 100,
-            unit_id: "unit-kitchen".into(),
+            unit_id: unit_kitchen,
         });
         assert!(merge_flock_ai_config(dir.path(), &newer).unwrap());
         assert_eq!(load_ai_config_readonly(dir.path()).local_realtime.voice, "vivian");

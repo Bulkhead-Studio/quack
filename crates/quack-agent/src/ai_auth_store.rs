@@ -81,15 +81,19 @@ pub struct PersistedAiAuth {
     /// Independent LWW revision for voice provider / voice name preferences.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_prefs_revision: Option<AiAuthFlockRevision>,
+    /// Last known Lamport revision of `<state_dir>/ai-config.json` for `max_revision()` tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_config_revision: Option<AiAuthFlockRevision>,
 }
 
 impl PersistedAiAuth {
-    /// Highest known revision across all providers, tombstones, and voice preferences.
+    /// Highest known revision across all providers, tombstones, voice preferences, and `ai-config.json`.
     pub fn max_revision(&self) -> Option<AiAuthFlockRevision> {
         self.provider_revisions
             .values()
             .chain(self.tombstones.values())
             .chain(self.voice_prefs_revision.iter())
+            .chain(self.ai_config_revision.iter())
             .max()
             .cloned()
     }
@@ -113,6 +117,7 @@ impl PersistedAiAuth {
             || !self.tombstones.is_empty()
             || !self.provider_revisions.is_empty()
             || self.voice_prefs_revision.is_some()
+            || self.ai_config_revision.is_some()
     }
 }
 
@@ -148,9 +153,10 @@ pub enum RefreshCommitOutcome {
 /// Result of merging an incoming `SameHome` Flock `AiAuthFlockUpdate` into local `ai-auth.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlockMergeOutcome {
-    /// At least one provider entry, disconnect tombstone, or voice preference was strictly newer.
+    /// At least one provider entry, disconnect tombstone, voice preference, or runtime AI config was strictly newer.
     Applied {
         voice_prefs_updated: bool,
+        ai_config_updated: bool,
         applied_providers: usize,
     },
     /// Every component in the incoming snapshot matched local state (duplicate / gossip stop).
@@ -448,6 +454,12 @@ pub fn build_flock_snapshot(
             store.provider_revisions.insert(key, rev);
             dirty = true;
         }
+        if let Some(ref cfg_rev) = local_ai_cfg.revision
+            && store.ai_config_revision.as_ref().is_none_or(|cur| cfg_rev > cur)
+        {
+            store.ai_config_revision = Some(cfg_rev.clone());
+            dirty = true;
+        }
         let overall_rev = store
             .max_revision()
             .unwrap_or_else(|| next_monotonic_revision(store, &uid));
@@ -598,7 +610,11 @@ pub fn merge_flock_update(
 
         // Handle legacy whole-snapshot disconnects (an older peer with no `tombstones` field and
         // no per-provider revisions sending a strictly newer overall revision omitting a provider).
-        let is_legacy_whole_snapshot = update.tombstones.is_empty()
+        // Require `update.ai_config.is_none() && !update.providers.is_empty()` so an `ai_config`-only
+        // Flock snapshot can NEVER wipe/tombstone existing household credentials.
+        let is_legacy_whole_snapshot = update.ai_config.is_none()
+            && !update.providers.is_empty()
+            && update.tombstones.is_empty()
             && update.voice_prefs_revision.is_none()
             && update.providers.values().all(|e| e.revision.is_none());
         if is_legacy_whole_snapshot {
@@ -646,27 +662,42 @@ pub fn merge_flock_update(
         }
 
         // Merge independent runtime Local AI / System 2 configuration if newer.
-        let ai_config_updated = match update.ai_config.as_ref() {
-            Some(inc_cfg) => crate::ai_config::merge_flock_ai_config(state_dir, inc_cfg)
-                .unwrap_or(false),
-            None => false,
-        };
-        if ai_config_updated {
-            voice_prefs_updated = true;
+        let local_ai_cfg = crate::ai_config::load_ai_config_readonly(state_dir);
+        let mut ai_config_updated = false;
+        let mut ai_config_rev_changed = false;
+        if let Some(inc_cfg) = update.ai_config.as_ref() {
+            if let Some(inc_rev) = inc_cfg.revision.as_ref()
+                && let Some(cur_rev) = local_ai_cfg.revision.as_ref()
+                && inc_rev < cur_rev
+            {
+                saw_strictly_older = true;
+            }
+            if crate::ai_config::merge_flock_ai_config(state_dir, inc_cfg)? {
+                ai_config_updated = true;
+                if let Some(inc_rev) = inc_cfg.revision.clone() {
+                    store.ai_config_revision = Some(inc_rev);
+                    ai_config_rev_changed = true;
+                }
+            }
         }
 
-        if applied_providers > 0 || voice_prefs_updated {
+        let effective_max_rev = store
+            .max_revision()
+            .into_iter()
+            .chain(local_ai_cfg.revision)
+            .max();
+
+        if applied_providers > 0 || voice_prefs_updated || ai_config_updated {
             Ok((
-                true,
+                applied_providers > 0 || voice_prefs_updated || ai_config_rev_changed,
                 FlockMergeOutcome::Applied {
                     voice_prefs_updated,
+                    ai_config_updated,
                     applied_providers,
                 },
             ))
         } else if saw_strictly_older
-            || store
-                .max_revision()
-                .is_some_and(|cur| update.revision < cur)
+            || effective_max_rev.is_some_and(|cur| update.revision < cur)
         {
             Ok((false, FlockMergeOutcome::Stale))
         } else {
@@ -827,6 +858,7 @@ mod tests {
             merge_a,
             FlockMergeOutcome::Applied {
                 voice_prefs_updated: true,
+                ai_config_updated: false,
                 applied_providers: 0,
             }
         );
@@ -846,6 +878,7 @@ mod tests {
             merge_b,
             FlockMergeOutcome::Applied {
                 voice_prefs_updated: false,
+                ai_config_updated: false,
                 applied_providers: 1,
             }
         );

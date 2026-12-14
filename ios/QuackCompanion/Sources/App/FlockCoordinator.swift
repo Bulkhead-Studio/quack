@@ -1067,8 +1067,41 @@ final class FlockCoordinator {
     func saveAIProviderKey(unit: SavedUnit, providerId: String, apiKey: String) async -> Bool {
         guard let ctx = connectionContext(for: unit) else { return false }
         do {
-            _ = try await apiClient.saveAIProviderKey(baseURL: ctx.baseURL, bearerToken: ctx.token, provider: providerId, apiKey: apiKey)
-            statusNotice = "Saved \(providerId.capitalized) key directly on \(unit.friendlyName)."
+            let updated = try await apiClient.saveAIProviderKey(baseURL: ctx.baseURL, bearerToken: ctx.token, provider: providerId, apiKey: apiKey)
+            if var state = statesByUnitId[unit.id] {
+                state.auth = updated
+                statesByUnitId[unit.id] = state
+            }
+            var syncedSiblings = 0
+            var skippedSiblings = 0
+            for sibling in ownerSiblings(for: unit) {
+                guard let sibCtx = connectionContext(for: sibling) else {
+                    skippedSiblings += 1
+                    continue
+                }
+                if let sibAuth = try? await apiClient.saveAIProviderKey(
+                    baseURL: sibCtx.baseURL,
+                    bearerToken: sibCtx.token,
+                    provider: providerId,
+                    apiKey: apiKey
+                ) {
+                    if var sibState = statesByUnitId[sibling.id] {
+                        sibState.auth = sibAuth
+                        statesByUnitId[sibling.id] = sibState
+                    }
+                    syncedSiblings += 1
+                    await refreshUnit(sibling, includeSecondary: false, silent: true)
+                } else {
+                    skippedSiblings += 1
+                }
+            }
+            if skippedSiblings > 0 {
+                statusNotice = "Saved \(providerId.capitalized) key on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
+            } else if syncedSiblings > 0 {
+                statusNotice = "Saved \(providerId.capitalized) key across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
+            } else {
+                statusNotice = "Saved \(providerId.capitalized) key directly on \(unit.friendlyName)."
+            }
             await refreshUnit(unit, includeSecondary: false)
             return true
         } catch {
@@ -1085,13 +1118,41 @@ final class FlockCoordinator {
                 state.auth = updated
                 statesByUnitId[unit.id] = state
             }
+            var syncedSiblings = 0
+            var skippedSiblings = 0
+            for sibling in ownerSiblings(for: unit) {
+                guard let sibCtx = connectionContext(for: sibling) else {
+                    skippedSiblings += 1
+                    continue
+                }
+                if let sibAuth = try? await apiClient.disconnectAIProvider(
+                    baseURL: sibCtx.baseURL,
+                    bearerToken: sibCtx.token,
+                    provider: providerId
+                ) {
+                    if var sibState = statesByUnitId[sibling.id] {
+                        sibState.auth = sibAuth
+                        statesByUnitId[sibling.id] = sibState
+                    }
+                    syncedSiblings += 1
+                    await refreshUnit(sibling, includeSecondary: false, silent: true)
+                } else {
+                    skippedSiblings += 1
+                }
+            }
             let displayName = switch providerId.lowercased() {
             case "openai_codex": "ChatGPT"
             case "xai_oauth": "xAI Grok"
             case "gemini": "Google Gemini"
             default: providerId.capitalized
             }
-            statusNotice = "Disconnected \(displayName)."
+            if skippedSiblings > 0 {
+                statusNotice = "Disconnected \(displayName) on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
+            } else if syncedSiblings > 0 {
+                statusNotice = "Disconnected \(displayName) across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
+            } else {
+                statusNotice = "Disconnected \(displayName)."
+            }
             await refreshUnit(unit, includeSecondary: false)
         } catch {
             handleError(error, for: unit.id)
@@ -1352,7 +1413,8 @@ final class FlockCoordinator {
                     geminiVoice: anchorAi?.geminiVoice,
                     localRealtime: anchorAi?.localRealtime,
                     localModular: anchorAi?.localModular,
-                    roomOverride: true
+                    roomOverride: false,
+                    skipFlockBroadcast: true
                 )
                 if var st = statesByUnitId[unit.id] {
                     st.settings.settings.voiceProvider = anchorSettings.voiceProvider
@@ -1528,6 +1590,17 @@ final class FlockCoordinator {
         }
     }
 
+    private static func normalizedAIServerRoot(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        if trimmed.hasSuffix("/v1") {
+            trimmed.removeLast(3)
+        }
+        return trimmed
+    }
+
     func saveLocalAIServer(
         unit: SavedUnit,
         serverURL: String,
@@ -1540,7 +1613,14 @@ final class FlockCoordinator {
         voice: String? = nil
     ) async -> Bool {
         guard let ctx = connectionContext(for: unit) else { return false }
-        let discovered = aiProbeResultsByUnitId[unit.id]?.recommended
+        let discovered: RecommendedAiModelsSnapshot? = {
+            guard let probe = aiProbeResultsByUnitId[unit.id],
+                  probe.ok,
+                  Self.normalizedAIServerRoot(probe.baseUrl) == Self.normalizedAIServerRoot(serverURL) else {
+                return nil
+            }
+            return probe.recommended
+        }()
         do {
             let updated = try await apiClient.saveLocalAIServer(
                 baseURL: ctx.baseURL,
@@ -1631,7 +1711,8 @@ final class FlockCoordinator {
                 geminiVoice: geminiVoice,
                 localRealtime: localRealtime,
                 localModular: localModular,
-                roomOverride: roomOverride
+                roomOverride: roomOverride,
+                skipFlockBroadcast: false
             )
             if var state = statesByUnitId[unit.id] {
                 if let voiceProvider { state.settings.settings.voiceProvider = voiceProvider }
@@ -1659,7 +1740,8 @@ final class FlockCoordinator {
                         geminiVoice: geminiVoice,
                         localRealtime: localRealtime,
                         localModular: localModular,
-                        roomOverride: true
+                        roomOverride: false,
+                        skipFlockBroadcast: true
                     ) {
                         if var sibState = statesByUnitId[sibling.id] {
                             if let voiceProvider { sibState.settings.settings.voiceProvider = voiceProvider }
@@ -2239,12 +2321,18 @@ final class FlockCoordinator {
     }
 
     /// Selects the authoritative anchor display for a Home (prefers online Owner units
-    /// that already hold configured AI accounts, falling back cleanly to the first unit).
+    /// that already hold ready voice routing / configured AI accounts or local servers,
+    /// with deterministic tie-breaking by unit ID).
     func primaryOwnerUnit(in homeId: String) -> SavedUnit? {
         let units = unitStore.units(in: homeId)
         guard !units.isEmpty else { return nil }
         return units.max { lhs, rhs in
-            anchorScore(for: lhs) < anchorScore(for: rhs)
+            let lhsScore = anchorScore(for: lhs)
+            let rhsScore = anchorScore(for: rhs)
+            if lhsScore != rhsScore {
+                return lhsScore < rhsScore
+            }
+            return lhs.id > rhs.id
         }
     }
 
@@ -2256,6 +2344,8 @@ final class FlockCoordinator {
             score += 30
             if state.isOwner { score += 40 }
             if state.auth.providers.contains(where: \.configured) { score += 50 }
+            if state.isVoiceRoutingReady() { score += 60 }
+            if !state.trimmedLocalAIServerUrl.isEmpty { score += 30 }
         }
         return score
     }
@@ -2317,14 +2407,19 @@ final class FlockCoordinator {
             return 0
         }
 
-        let peerBaseURL = anchor.usableRoutes.first(where: { $0.kind == .lan })?.url?.absoluteString
-            ?? anchorCtx.baseURL.absoluteString
+        let anchorTailscaleHTTPS = anchor.usableRoutes.first(where: {
+            $0.kind == .tailscale && $0.isHTTPS
+        })?.url?.absoluteString
+        let anchorLanURL = anchor.usableRoutes.first(where: { $0.kind == .lan })?.url?.absoluteString
+        let fallbackPeerBaseURL = anchorLanURL ?? anchorCtx.baseURL.absoluteString
         var linkedCount = 0
         var linkedUnits: [SavedUnit] = []
         var firstError: Error?
 
         for sibling in summary.unlinked {
             guard let targetCtx = connectionContext(for: sibling) else { continue }
+            let siblingHasTailscale = sibling.usableRoutes.contains { $0.kind == .tailscale }
+            let peerBaseURL = (siblingHasTailscale ? anchorTailscaleHTTPS : nil) ?? fallbackPeerBaseURL
             do {
                 let invite = try await apiClient.createLinkInvite(
                     baseURL: anchorCtx.baseURL,

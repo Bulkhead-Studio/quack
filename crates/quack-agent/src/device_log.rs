@@ -10,12 +10,12 @@
 //! and before serving over HTTP.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,15 @@ const MAX_LOG_FIELD_CHARS: usize = 512;
 
 /// Bounded async channel depth between caller threads (including SCHED_FIFO audio) and disk writer.
 const WRITER_QUEUE_CAPACITY: usize = 512;
+
+/// Minimum interval between full atomic rewrites of active `device-logs.jsonl` during bursts.
+const MIN_FLUSH_INTERVAL: StdDuration = StdDuration::from_secs(1);
+
+/// Maximum per-line byte budget when streaming JSONL log files.
+const MAX_JSONL_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum recursion depth when scrubbing nested JSON log fields.
+const MAX_SCRUB_DEPTH: usize = 16;
 
 /// Normalized log severity shared across daemon logs, voice traces, and wake telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -341,7 +350,7 @@ pub fn classify_log_category(target: &str, event: Option<&str>) -> String {
 }
 
 fn is_sensitive_field_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
+    let norm = key.trim().to_ascii_lowercase().replace('-', "_");
     [
         "secret",
         "token",
@@ -356,9 +365,19 @@ fn is_sensitive_field_key(key: &str) -> bool {
         "recovery_key",
         "jwt",
         "session_id_raw",
+        "access_key",
     ]
     .iter()
-    .any(|needle| lower.contains(needle))
+    .any(|needle| norm.contains(needle))
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let norm = key.trim().to_ascii_lowercase().replace('-', "_");
+    is_sensitive_field_key(&norm)
+        || matches!(
+            norm.as_str(),
+            "key" | "sig" | "signature" | "auth" | "pass" | "pwd" | "code"
+        )
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -371,11 +390,179 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Scrubs credentials, bearer tokens, JWTs, API keys, and sensitive `key=value` assignments from
+/// Scrubs JSON-style `"sensitive_key": "value"` pairs (including `"authorization":"Bearer ..."`
+/// and hyphenated keys such as `"x-api-key"` / `"x-goog-api-key"`).
+fn scrub_json_sensitive_kv(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'"' {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Parse quoted string starting at `i`.
+        let key_start = i + 1;
+        let mut j = key_start;
+        let mut escaped = false;
+        while j < len {
+            if escaped {
+                escaped = false;
+                j += 1;
+            } else if bytes[j] == b'\\' {
+                escaped = true;
+                j += 1;
+            } else if bytes[j] == b'"' {
+                break;
+            } else {
+                j += 1;
+            }
+        }
+        if j >= len {
+            out.push_str(&input[i..]);
+            break;
+        }
+        let key_str = &input[key_start..j];
+        let after_key_quote = j + 1;
+
+        // Check for optional whitespace + `:` + optional whitespace + `"`.
+        let mut k = after_key_quote;
+        while k < len && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k < len && bytes[k] == b':' {
+            k += 1;
+            while k < len && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < len && bytes[k] == b'"' {
+                let val_start = k + 1;
+                let mut v_end = val_start;
+                let mut v_esc = false;
+                while v_end < len {
+                    if v_esc {
+                        v_esc = false;
+                        v_end += 1;
+                    } else if bytes[v_end] == b'\\' {
+                        v_esc = true;
+                        v_end += 1;
+                    } else if bytes[v_end] == b'"' {
+                        break;
+                    } else {
+                        v_end += 1;
+                    }
+                }
+                if v_end < len {
+                    let val_str = &input[val_start..v_end];
+                    if is_sensitive_field_key(key_str) || looks_like_secret_token(val_str) {
+                        out.push_str(&input[i..=k]);
+                        out.push_str("[REDACTED]\"");
+                        i = v_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push_str(&input[i..after_key_quote]);
+        i = after_key_quote;
+    }
+
+    out
+}
+
+/// Scrubs URL userinfo (`scheme://user:pass@host`) and sensitive query parameters
+/// (`?alt=json&key=...&token=...&access_token=...`) inside a single whitespace-delimited token.
+fn scrub_url_token(tok: &str) -> Option<String> {
+    let scheme_sep = tok.find("://")?;
+    let mut scheme_start = scheme_sep;
+    while scheme_start > 0 {
+        let b = tok.as_bytes()[scheme_start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            scheme_start -= 1;
+        } else {
+            break;
+        }
+    }
+    let scheme = &tok[scheme_start..scheme_sep];
+    if scheme.is_empty() {
+        return None;
+    }
+
+    let prefix = &tok[..scheme_start];
+    let rest = &tok[scheme_start..];
+    let trimmed_url = rest.trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '>')
+    });
+    let suffix = &rest[trimmed_url.len()..];
+
+    let after_sep_idx = (scheme_sep - scheme_start) + 3;
+    let mut url_out = String::with_capacity(trimmed_url.len());
+    url_out.push_str(&trimmed_url[..after_sep_idx]);
+    let after_sep = &trimmed_url[after_sep_idx..];
+
+    // 1. Scrub userinfo before the first `/`, `?`, or `#`.
+    let auth_end = after_sep
+        .find(['/', '?', '#'])
+        .unwrap_or(after_sep.len());
+    let authority = &after_sep[..auth_end];
+    let path_and_query = &after_sep[auth_end..];
+    if let Some(at_pos) = authority.rfind('@') {
+        url_out.push_str("[REDACTED]@");
+        url_out.push_str(&authority[at_pos + 1..]);
+    } else {
+        url_out.push_str(authority);
+    }
+
+    // 2. Scrub sensitive query parameters while preserving non-sensitive params (e.g. `alt=json`).
+    if let Some(q_pos) = path_and_query.find('?') {
+        url_out.push_str(&path_and_query[..=q_pos]);
+        let after_q = &path_and_query[q_pos + 1..];
+        let (query_part, frag_part) = match after_q.find('#') {
+            Some(f_pos) => (&after_q[..f_pos], &after_q[f_pos..]),
+            None => (after_q, ""),
+        };
+        for (idx, pair) in query_part.split('&').enumerate() {
+            if idx > 0 {
+                url_out.push('&');
+            }
+            if let Some((k, v)) = pair.split_once('=')
+                && !v.is_empty()
+                && (is_sensitive_query_key(k) || looks_like_secret_token(v))
+            {
+                url_out.push_str(k);
+                url_out.push_str("=[REDACTED]");
+            } else {
+                url_out.push_str(pair);
+            }
+        }
+        url_out.push_str(frag_part);
+    } else {
+        url_out.push_str(path_and_query);
+    }
+
+    Some(format!("{prefix}{url_out}{suffix}"))
+}
+
+fn redact_preserving_trailing_delims(tok: &str) -> String {
+    let trimmed = tok.trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+    });
+    let suffix = &tok[trimmed.len()..];
+    format!("[REDACTED]{suffix}")
+}
+
+/// Scrubs credentials, bearer tokens, JWTs, API keys, URL userinfo, sensitive query strings,
+/// quoted Bearer values, JSON authorization fields, and sensitive `key=value` assignments from
 /// free-form log text before persistence or API delivery.
 pub fn scrub_log_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(MAX_LOG_MESSAGE_CHARS));
-    let mut parts = input.split_whitespace().peekable();
+    let json_scrubbed = scrub_json_sensitive_kv(input);
+    let mut out = String::with_capacity(json_scrubbed.len().min(MAX_LOG_MESSAGE_CHARS));
+    let mut parts = json_scrubbed.split_whitespace().peekable();
     let mut redact_next = false;
 
     while let Some(tok) = parts.next() {
@@ -383,12 +570,20 @@ pub fn scrub_log_text(input: &str) -> String {
             out.push(' ');
         }
         if redact_next {
-            out.push_str("[REDACTED]");
+            out.push_str(&redact_preserving_trailing_delims(tok));
             redact_next = false;
             continue;
         }
-        let lower = tok.to_ascii_lowercase();
-        if lower == "bearer" || lower == "basic" {
+        if let Some(url_clean) = scrub_url_token(tok) {
+            out.push_str(&url_clean);
+            continue;
+        }
+        let bare_auth = tok
+            .trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
+            })
+            .to_ascii_lowercase();
+        if bare_auth == "bearer" || bare_auth == "basic" {
             out.push_str(tok);
             redact_next = true;
             continue;
@@ -398,21 +593,23 @@ pub fn scrub_log_text(input: &str) -> String {
             && (is_sensitive_field_key(lhs) || looks_like_secret_token(rhs))
         {
             out.push_str(lhs);
-            out.push_str("=[REDACTED]");
+            out.push('=');
+            out.push_str(&redact_preserving_trailing_delims(rhs));
             continue;
         }
         if let Some((lhs, rhs)) = tok.split_once(':')
             && !rhs.is_empty()
-            && !tok.starts_with("http://")
-            && !tok.starts_with("https://")
+            && !tok.contains("://")
+            && !tok.starts_with('{')
             && (is_sensitive_field_key(lhs) || looks_like_secret_token(rhs))
         {
             out.push_str(lhs);
-            out.push_str(":[REDACTED]");
+            out.push(':');
+            out.push_str(&redact_preserving_trailing_delims(rhs));
             continue;
         }
         if looks_like_secret_token(tok) {
-            out.push_str("[REDACTED]");
+            out.push_str(&redact_preserving_trailing_delims(tok));
             continue;
         }
         out.push_str(tok);
@@ -445,7 +642,38 @@ fn looks_like_secret_token(raw: &str) -> bool {
     false
 }
 
-/// Scrubs a structured KV field map before storage or API response.
+fn scrub_log_value_depth(val: Value, depth: usize) -> Value {
+    if depth >= MAX_SCRUB_DEPTH {
+        return Value::String("[REDACTED]".to_string());
+    }
+    match val {
+        Value::String(s) => Value::String(truncate_chars(&scrub_log_text(&s), MAX_LOG_FIELD_CHARS)),
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(|v| scrub_log_value_depth(v, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut clean = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_field_key(&k) {
+                    clean.insert(k, Value::String("[REDACTED]".to_string()));
+                } else {
+                    clean.insert(k, scrub_log_value_depth(v, depth + 1));
+                }
+            }
+            Value::Object(clean)
+        }
+        other => other,
+    }
+}
+
+/// Recursively scrubs a JSON [`Value`] (objects, arrays, and strings) before storage or API output.
+pub fn scrub_log_value(val: Value) -> Value {
+    scrub_log_value_depth(val, 0)
+}
+
+/// Recursively scrubs a structured KV field map before storage or API response.
 pub fn scrub_log_fields(raw: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
     let mut clean = BTreeMap::new();
     for (k, v) in raw {
@@ -453,11 +681,7 @@ pub fn scrub_log_fields(raw: BTreeMap<String, Value>) -> BTreeMap<String, Value>
             clean.insert(k, Value::String("[REDACTED]".to_string()));
             continue;
         }
-        let scrubbed = match v {
-            Value::String(s) => Value::String(truncate_chars(&scrub_log_text(&s), MAX_LOG_FIELD_CHARS)),
-            other => other,
-        };
-        clean.insert(k, scrubbed);
+        clean.insert(k, scrub_log_value(v));
     }
     clean
 }
@@ -474,6 +698,7 @@ pub struct DeviceLogStore {
     ring: Arc<Mutex<VecDeque<DeviceLogRecord>>>,
     persist_tx: Option<SyncSender<PersistCmd>>,
     total_records: AtomicU64,
+    flush_count: Arc<AtomicU64>,
 }
 
 impl DeviceLogStore {
@@ -485,6 +710,7 @@ impl DeviceLogStore {
             ring: Arc::new(Mutex::new(VecDeque::with_capacity(capacity.min(256)))),
             persist_tx: None,
             total_records: AtomicU64::new(0),
+            flush_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -498,19 +724,38 @@ impl DeviceLogStore {
         let (tx, rx) = mpsc::sync_channel::<PersistCmd>(WRITER_QUEUE_CAPACITY);
         let worker_path = path.clone();
         let worker_ring = Arc::clone(&ring);
+        let flush_count = Arc::new(AtomicU64::new(0));
+        let worker_flushes = Arc::clone(&flush_count);
 
         let _ = std::thread::Builder::new()
             .name("quack-device-log".into())
             .spawn(move || {
                 let mut pending_daily: Vec<DeviceLogRecord> = Vec::new();
                 let mut dirty_active = false;
+                let mut last_flush: Option<Instant> = None;
+
+                let do_flush = |pending: &mut Vec<DeviceLogRecord>,
+                                dirty: &mut bool,
+                                last: &mut Option<Instant>| {
+                    flush_device_log_files(&worker_path, &worker_ring, pending);
+                    *dirty = false;
+                    *last = Some(Instant::now());
+                    worker_flushes.fetch_add(1, Ordering::Relaxed);
+                };
+
                 loop {
                     let cmd = if dirty_active || !pending_daily.is_empty() {
-                        match rx.recv_timeout(StdDuration::from_millis(500)) {
+                        let wait = match last_flush {
+                            Some(ts) => MIN_FLUSH_INTERVAL
+                                .saturating_sub(ts.elapsed())
+                                .max(StdDuration::from_millis(50))
+                                .min(MIN_FLUSH_INTERVAL),
+                            None => StdDuration::from_millis(500),
+                        };
+                        match rx.recv_timeout(wait) {
                             Ok(c) => Some(c),
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                flush_device_log_files(&worker_path, &worker_ring, &mut pending_daily);
-                                dirty_active = false;
+                                do_flush(&mut pending_daily, &mut dirty_active, &mut last_flush);
                                 continue;
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -527,15 +772,15 @@ impl DeviceLogStore {
                             let urgent = matches!(rec.severity, LogSeverity::Error | LogSeverity::Warn);
                             pending_daily.push(rec);
                             dirty_active = true;
-                            if urgent || pending_daily.len() >= 12 {
-                                flush_device_log_files(&worker_path, &worker_ring, &mut pending_daily);
-                                dirty_active = false;
+                            let interval_elapsed = last_flush
+                                .is_none_or(|t| t.elapsed() >= MIN_FLUSH_INTERVAL);
+                            if interval_elapsed && (urgent || pending_daily.len() >= 12) {
+                                do_flush(&mut pending_daily, &mut dirty_active, &mut last_flush);
                             }
                         }
                         Some(PersistCmd::Flush(ack)) => {
                             if dirty_active || !pending_daily.is_empty() {
-                                flush_device_log_files(&worker_path, &worker_ring, &mut pending_daily);
-                                dirty_active = false;
+                                do_flush(&mut pending_daily, &mut dirty_active, &mut last_flush);
                             }
                             let _ = ack.send(());
                         }
@@ -543,7 +788,7 @@ impl DeviceLogStore {
                     }
                 }
                 if dirty_active || !pending_daily.is_empty() {
-                    flush_device_log_files(&worker_path, &worker_ring, &mut pending_daily);
+                    do_flush(&mut pending_daily, &mut dirty_active, &mut last_flush);
                 }
             });
 
@@ -553,6 +798,7 @@ impl DeviceLogStore {
             ring,
             persist_tx: Some(tx),
             total_records: AtomicU64::new(loaded_len),
+            flush_count,
         }
     }
 
@@ -644,23 +890,44 @@ impl DeviceLogStore {
         self.total_records.load(Ordering::Relaxed)
     }
 
-    /// Reads the newest `limit` records from a single JSONL file (`limit == 0` reads all).
+    pub fn flush_count(&self) -> u64 {
+        self.flush_count.load(Ordering::Relaxed)
+    }
+
+    /// Streams the newest `limit` records from a single JSONL file (`limit == 0` reads all),
+    /// bounded to [`MAX_DAILY_LOG_BYTES`] per file via [`BufReader`].
     pub fn load_jsonl(path: &Path, limit: usize) -> Result<Vec<DeviceLogRecord>, String> {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        let mut entries: Vec<DeviceLogRecord> = raw
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str::<DeviceLogRecord>(l).ok())
-            .collect();
-        if limit > 0 && entries.len() > limit {
-            let drain = entries.len() - limit;
-            entries.drain(0..drain);
+        let file =
+            std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut reader = BufReader::new(file.take(MAX_DAILY_LOG_BYTES));
+        let mut entries: VecDeque<DeviceLogRecord> = VecDeque::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            if line.len() > MAX_JSONL_LINE_BYTES {
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<DeviceLogRecord>(trimmed) {
+                if limit > 0 && entries.len() >= limit {
+                    entries.pop_front();
+                }
+                entries.push_back(rec);
+            }
         }
-        Ok(entries)
+        Ok(entries.into_iter().collect())
     }
 
     /// Reads daemon logs across rotated daily archives + active `device-logs.jsonl` without dupes.
@@ -751,7 +1018,7 @@ pub fn query_device_logs(
                 records.push(rec);
             }
         }
-        for (idx, rec) in records.into_iter().enumerate() {
+        for rec in records {
             let key = (
                 rec.recorded_at.timestamp_millis(),
                 rec.severity.as_str().to_string(),
@@ -760,7 +1027,7 @@ pub fn query_device_logs(
                 rec.message.clone(),
             );
             if seen.insert(key) {
-                all_items.push(device_log_to_unified(rec, idx));
+                all_items.push(device_log_to_unified(rec));
             }
         }
     }
@@ -807,7 +1074,7 @@ pub fn query_device_logs(
                 wakes.push(wk);
             }
         }
-        for (idx, wk) in wakes.into_iter().enumerate() {
+        for wk in wakes {
             let key = (
                 wk.recorded_at.timestamp_millis(),
                 wk.kind.clone(),
@@ -816,7 +1083,7 @@ pub fn query_device_logs(
                 wk.score.map(f32::to_bits),
             );
             if seen.insert(key) {
-                all_items.push(wake_event_to_unified(wk, idx));
+                all_items.push(wake_event_to_unified(wk));
             }
         }
     }
@@ -938,7 +1205,19 @@ fn humanize_snake_identifier(raw: &str) -> String {
     }
 }
 
-fn device_log_to_unified(rec: DeviceLogRecord, seq: usize) -> UnifiedLogItem {
+fn stable_hash12(parts: &[&str]) -> String {
+    let mut payload = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            payload.push(0u8);
+        }
+        payload.extend_from_slice(part.as_bytes());
+    }
+    let hex = crate::security::sha256_hex(&payload);
+    hex[..12].to_string()
+}
+
+fn device_log_to_unified(rec: DeviceLogRecord) -> UnifiedLogItem {
     let title = rec
         .event
         .as_deref()
@@ -973,13 +1252,23 @@ fn device_log_to_unified(rec: DeviceLogRecord, seq: usize) -> UnifiedLogItem {
         }
     };
 
+    let ts_ms = rec.recorded_at.timestamp_millis();
+    let ts_str = ts_ms.to_string();
+    let id_hash = stable_hash12(&[
+        &ts_str,
+        rec.severity.as_str(),
+        &rec.target,
+        rec.event.as_deref().unwrap_or(""),
+        &rec.message,
+    ]);
+
     let mut details = rec.fields;
     if let Some(ref sha) = rec.git_sha {
         details.insert("git_sha".to_string(), Value::String(sha.clone()));
     }
 
     UnifiedLogItem {
-        id: format!("log-{}-{seq}", rec.recorded_at.timestamp_millis()),
+        id: format!("log-{ts_ms}-{id_hash}"),
         timestamp: rec.recorded_at,
         severity: rec.severity,
         entry_type: LogEntryType::Log,
@@ -1199,7 +1488,7 @@ fn turn_trace_to_unified(tr: TurnTrace) -> UnifiedLogItem {
     }
 }
 
-fn wake_event_to_unified(wk: WakeTelemetryEvent, seq: usize) -> UnifiedLogItem {
+fn wake_event_to_unified(wk: WakeTelemetryEvent) -> UnifiedLogItem {
     let severity = if wk.kind == "wake_retracted"
         || matches!(
             wk.feedback,
@@ -1293,8 +1582,22 @@ fn wake_event_to_unified(wk: WakeTelemetryEvent, seq: usize) -> UnifiedLogItem {
         details.insert("git_sha".into(), json!(sha));
     }
 
+    let ts_ms = wk.recorded_at.timestamp_millis();
+    let ts_str = ts_ms.to_string();
+    let score_bits = wk
+        .score
+        .map(|s| s.to_bits().to_string())
+        .unwrap_or_default();
+    let id_hash = stable_hash12(&[
+        &ts_str,
+        &wk.kind,
+        wk.wake_engine.as_deref().unwrap_or(""),
+        wk.wake_phrase_id.as_deref().unwrap_or(""),
+        &score_bits,
+    ]);
+
     UnifiedLogItem {
-        id: format!("wake-{}-{seq}", wk.recorded_at.timestamp_millis()),
+        id: format!("wake-{ts_ms}-{id_hash}"),
         timestamp: wk.recorded_at,
         severity,
         entry_type: LogEntryType::Wake,

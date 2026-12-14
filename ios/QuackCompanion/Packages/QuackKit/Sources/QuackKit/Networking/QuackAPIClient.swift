@@ -333,7 +333,8 @@ public protocol QuackAPIClientProtocol: Sendable {
         geminiVoice: String?,
         localRealtime: LocalRealtimeVoiceConfigSnapshot?,
         localModular: LocalModularVoiceConfigSnapshot?,
-        roomOverride: Bool
+        roomOverride: Bool,
+        skipFlockBroadcast: Bool
     ) async throws -> RuntimeAiConfigSnapshot
     func updateAISystem2Config(
         baseURL: URL,
@@ -481,7 +482,8 @@ public extension QuackAPIClientProtocol {
         geminiVoice: String?,
         localRealtime: LocalRealtimeVoiceConfigSnapshot?,
         localModular: LocalModularVoiceConfigSnapshot?,
-        roomOverride: Bool = false
+        roomOverride: Bool = false,
+        skipFlockBroadcast: Bool = false
     ) async throws -> RuntimeAiConfigSnapshot {
         RuntimeAiConfigSnapshot()
     }
@@ -926,7 +928,8 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
         geminiVoice: String?,
         localRealtime: LocalRealtimeVoiceConfigSnapshot?,
         localModular: LocalModularVoiceConfigSnapshot?,
-        roomOverride: Bool = false
+        roomOverride: Bool = false,
+        skipFlockBroadcast: Bool = false
     ) async throws -> RuntimeAiConfigSnapshot {
         struct Payload: Encodable {
             let voice_provider: String?
@@ -936,6 +939,7 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             let local_realtime: LocalRealtimeVoiceConfigSnapshot?
             let local_modular: LocalModularVoiceConfigSnapshot?
             let room_override: Bool?
+            let skip_flock_broadcast: Bool?
         }
         struct Response: Decodable {
             let ai_config: RuntimeAiConfigSnapshot
@@ -951,7 +955,8 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
                 gemini_voice: geminiVoice,
                 local_realtime: localRealtime,
                 local_modular: localModular,
-                room_override: roomOverride ? true : nil
+                room_override: roomOverride ? true : nil,
+                skip_flock_broadcast: skipFlockBroadcast ? true : nil
             )
         )
         return resp.ai_config

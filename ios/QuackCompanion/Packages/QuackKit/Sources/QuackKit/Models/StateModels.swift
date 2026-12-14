@@ -1438,17 +1438,25 @@ public struct RuntimeSystem2ConfigSnapshot: Codable, Hashable, Sendable {
 public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
     public var activeProvider: String?
     public var activeModel: String?
+    public var effectiveVoiceProvider: String?
     public var cooldownsUntil: [String: UInt64]
 
     enum CodingKeys: String, CodingKey {
         case activeProvider = "active_provider"
         case activeModel = "active_model"
+        case effectiveVoiceProvider = "effective_voice_provider"
         case cooldownsUntil = "cooldowns_until"
     }
 
-    public init(activeProvider: String? = nil, activeModel: String? = nil, cooldownsUntil: [String: UInt64] = [:]) {
+    public init(
+        activeProvider: String? = nil,
+        activeModel: String? = nil,
+        effectiveVoiceProvider: String? = nil,
+        cooldownsUntil: [String: UInt64] = [:]
+    ) {
         self.activeProvider = activeProvider
         self.activeModel = activeModel
+        self.effectiveVoiceProvider = effectiveVoiceProvider
         self.cooldownsUntil = cooldownsUntil
     }
 
@@ -1456,6 +1464,7 @@ public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         activeProvider = try c.decodeIfPresent(String.self, forKey: .activeProvider)
         activeModel = try c.decodeIfPresent(String.self, forKey: .activeModel)
+        effectiveVoiceProvider = try c.decodeIfPresent(String.self, forKey: .effectiveVoiceProvider)
         cooldownsUntil = try c.decodeIfPresent([String: UInt64].self, forKey: .cooldownsUntil) ?? [:]
     }
 }
@@ -1655,10 +1664,21 @@ public extension CompanionStateResponse {
         let ready = isVoiceRoutingReady(actual)
         let routeDrifted = followsHome && homeRoute != nil && homeRoute != actual
         let anchorLocalUrl = anchorState?.trimmedLocalAIServerUrl ?? ""
+        let anchorLocalRt = anchorState?.aiConfig?.hasLocalRealtime ?? false
+        let anchorLocalMod = anchorState?.aiConfig?.hasLocalModular ?? false
+        let anchorUsesLocal = (homeRoute == .localRealtime || homeRoute == .localModular)
+            || (homeRoute == .auto && (anchorLocalRt || anchorLocalMod))
+        let anchorRtEnabled = anchorState?.aiConfig?.localRealtime.enabled ?? false
+        let anchorModEnabled = anchorState?.aiConfig?.localModular.enabled ?? false
+        let localRtEnabled = aiConfig?.localRealtime.enabled ?? false
+        let localModEnabled = aiConfig?.localModular.enabled ?? false
+        let enablementDrifted = (homeRoute == .localRealtime && localRtEnabled != anchorRtEnabled)
+            || (homeRoute == .localModular && localModEnabled != anchorModEnabled)
+            || (homeRoute == .auto && (localRtEnabled != anchorRtEnabled || localModEnabled != anchorModEnabled))
         let localDrifted = followsHome
             && !anchorLocalUrl.isEmpty
-            && (homeRoute == .localRealtime || homeRoute == .localModular)
-            && trimmedLocalAIServerUrl != anchorLocalUrl
+            && anchorUsesLocal
+            && (trimmedLocalAIServerUrl != anchorLocalUrl || enablementDrifted)
         return DisplayVoiceAudit(
             actualRoute: actual,
             homeRoute: homeRoute,

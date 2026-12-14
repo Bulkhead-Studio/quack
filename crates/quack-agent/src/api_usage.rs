@@ -659,6 +659,13 @@ pub fn lookup_model_pricing(model: &str) -> ModelPricing {
 
 /// Compute estimated USD cost for a single API usage event using [`MODEL_PRICING`].
 pub fn estimate_event_cost_usd(event: &ApiUsageEvent) -> f64 {
+    let provider = normalize_provider(&event.provider);
+    if matches!(
+        provider.as_str(),
+        "local_openai" | "local_server" | "local_realtime" | "local_modular"
+    ) {
+        return 0.0;
+    }
     let pricing = lookup_model_pricing(&event.model);
     let t = &event.tokens;
 

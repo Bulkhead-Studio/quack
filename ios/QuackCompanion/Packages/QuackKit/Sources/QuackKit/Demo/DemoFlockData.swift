@@ -808,7 +808,8 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
         geminiVoice: String?,
         localRealtime: LocalRealtimeVoiceConfigSnapshot?,
         localModular: LocalModularVoiceConfigSnapshot?,
-        roomOverride: Bool = false
+        roomOverride: Bool = false,
+        skipFlockBroadcast: Bool = false
     ) async throws -> RuntimeAiConfigSnapshot {
         let key = hostKey(baseURL)
         var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)

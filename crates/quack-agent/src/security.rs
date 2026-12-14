@@ -8,7 +8,8 @@
 //! (such as checking IPv6 `is_loopback`/`is_unspecified` before `to_ipv4*` unwrapping).
 
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use sha2::{Digest, Sha256};
 
@@ -388,6 +389,131 @@ fn validate_parsed_url_with_schemes(
     }
 
     Ok(())
+}
+
+/// Normalize a URL into `(scheme, host, port_or_default)` for strict origin equality checks
+/// (e.g., deciding whether a saved local server API key may be attached to a target URL).
+pub fn normalized_url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let clean_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean_host.is_empty() {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some((url.scheme().to_ascii_lowercase(), clean_host, port))
+}
+
+/// Validate every resolved socket address for `url` against `policy`, blocking DNS-rebind
+/// attacks to forbidden IP ranges and enforcing cleartext LAN/loopback/Tailscale rules against
+/// the resolved IP addresses (not just the unverified hostname string).
+pub fn validate_resolved_ssrf_addrs(
+    url: &reqwest::Url,
+    addrs: &[SocketAddr],
+    policy: SsrfPolicy,
+) -> Result<(), SsrfError> {
+    if addrs.is_empty() {
+        return Err(SsrfError::Blocked(
+            "hostname resolved to no IP addresses".into(),
+        ));
+    }
+    let is_cleartext = matches!(url.scheme(), "http" | "ws");
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_blocked_ip(ip, policy) {
+            return Err(SsrfError::Blocked(format!(
+                "resolved address {ip} is blocked by SSRF policy"
+            )));
+        }
+        if is_cleartext {
+            match policy.scheme {
+                HttpSchemePolicy::HttpsOnly => {
+                    return Err(SsrfError::Blocked("URL requires https://".into()));
+                }
+                HttpSchemePolicy::HttpsOrLoopbackHttp => {
+                    if !is_loopback_ip(ip) {
+                        return Err(SsrfError::Blocked(format!(
+                            "plain http:// resolved to non-loopback address {ip}"
+                        )));
+                    }
+                }
+                HttpSchemePolicy::HttpsOrLocalLanHttp => {
+                    let allowed_local = (is_loopback_ip(ip) && policy.allow_loopback)
+                        || (is_private_lan_ip(ip) && policy.allow_private_lan)
+                        || (is_cgnat_ip(ip) && policy.allow_cgnat);
+                    if !allowed_local {
+                        return Err(SsrfError::Blocked(format!(
+                            "plain http:// resolved to non-local address {ip}"
+                        )));
+                    }
+                }
+                HttpSchemePolicy::HttpAndHttps => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate `raw` against `policy`, resolve its hostname through `resolver`, validate every
+/// resolved IP against `policy`, and return `(parsed_url, pinned_socket_addrs)`.
+pub async fn resolve_and_validate_ssrf_url_with_resolver<F, Fut>(
+    raw: &str,
+    policy: SsrfPolicy,
+    resolver: F,
+) -> Result<(reqwest::Url, Vec<SocketAddr>), SsrfError>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = Result<Vec<SocketAddr>, String>>,
+{
+    let url = validate_ssrf_url(raw, policy)?;
+    let host_str = url
+        .host_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| SsrfError::InvalidUrl("URL missing host".into()))?;
+    let clean_host = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str)
+        .trim_end_matches('.');
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| SsrfError::InvalidUrl("URL missing port".into()))?;
+
+    let addrs = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        resolver(clean_host.to_string(), port)
+            .await
+            .map_err(|e| SsrfError::Blocked(format!("DNS resolution failed: {e}")))?
+    };
+
+    validate_resolved_ssrf_addrs(&url, &addrs, policy)?;
+    Ok((url, addrs))
+}
+
+/// Validate `raw` against `policy`, resolve DNS via `tokio::net::lookup_host`, validate every
+/// resolved IP against `policy`, and return `(parsed_url, pinned_socket_addrs)` for pinning
+/// via `reqwest::ClientBuilder::resolve_to_addrs`.
+pub async fn resolve_and_validate_ssrf_url(
+    raw: &str,
+    policy: SsrfPolicy,
+) -> Result<(reqwest::Url, Vec<SocketAddr>), SsrfError> {
+    resolve_and_validate_ssrf_url_with_resolver(raw, policy, |host, port| async move {
+        let iter = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(iter.collect())
+    })
+    .await
 }
 
 /// Parent-environment keys safely forwarded to helper subprocesses after `.env_clear()`.
