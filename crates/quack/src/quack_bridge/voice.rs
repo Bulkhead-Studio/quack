@@ -1942,20 +1942,56 @@ impl QuackApplianceController {
         })
     }
 
-    /// Resolve effective live voice provider preference: runtime Phone Companion setting overrides
-    /// TOML `"auto"`, while explicit TOML `"gemini"` / `"openai_codex"` / `"xai_grok"` applies when
-    /// settings are `"auto"`.
+    /// Resolve effective live voice provider preference: any explicit runtime Phone Companion
+    /// setting (including `"auto"`, marked via `voice_provider_explicit`) overrides static
+    /// `quack.toml` `voice.provider`; explicit TOML `"gemini"` / `"openai_codex"` / `"xai_grok"`
+    /// applies only when runtime settings are still at default `"auto"` (`!voice_provider_explicit`).
     pub(super) fn effective_voice_provider_preference(
         &self,
     ) -> quack_agent::VoiceProviderPreference {
-        let settings_pref = quack_agent::VoiceProviderPreference::parse(
-            &self.runtime.ctx.settings.get().voice_provider,
-        )
-        .unwrap_or_default();
-        if settings_pref != quack_agent::VoiceProviderPreference::Auto {
+        let settings = self.runtime.ctx.settings.get();
+        let settings_pref = quack_agent::VoiceProviderPreference::parse(&settings.voice_provider)
+            .unwrap_or_default();
+        if settings.voice_provider_explicit
+            || settings_pref != quack_agent::VoiceProviderPreference::Auto
+        {
             return settings_pref;
         }
         quack_agent::VoiceProviderPreference::parse(&self.voice_cfg.provider).unwrap_or_default()
+    }
+
+    /// Resolve a Bearer key for a local voice endpoint while preventing saved `"local_server"`
+    /// credentials from leaking to unrelated third-party origins when `use_shared_server == false`.
+    fn resolve_local_voice_api_key(
+        state_dir: &std::path::Path,
+        shared_server_url: &str,
+        use_shared_server: bool,
+        target_urls: &[&str],
+        static_api_key_env: &str,
+    ) -> Option<String> {
+        let origin_matches_shared = if use_shared_server {
+            true
+        } else {
+            let shared_origin = quack_agent::security::normalized_url_origin(shared_server_url);
+            shared_origin.is_some()
+                && !target_urls.is_empty()
+                && target_urls.iter().all(|raw| {
+                    quack_agent::security::normalized_url_origin(raw) == shared_origin
+                })
+        };
+        if origin_matches_shared {
+            quack_agent::resolve_provider_api_key(state_dir, "local_server", static_api_key_env)
+        } else {
+            let env_name = static_api_key_env.trim();
+            if env_name.is_empty() {
+                None
+            } else {
+                std::env::var(env_name)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            }
+        }
     }
 
     fn voice_provider_cooldown_duration(reason_tag: &str, err_msg: &str) -> Duration {
@@ -2610,10 +2646,12 @@ impl QuackApplianceController {
                             };
                             let local_voice =
                                 quack_agent::resolve_local_voice(&rt_ai.local_realtime.voice);
-                            let local_api_key = quack_agent::resolve_provider_api_key(
+                            let local_api_key = Self::resolve_local_voice_api_key(
                                 &state_dir_bg,
-                                "local_server",
-                                &rt_ai.local_realtime.api_key_env,
+                                &rt_ai.local_server.base_url,
+                                rt_ai.local_realtime.use_shared_server,
+                                &[base_url.as_str()],
+                                &voice_cfg_bg.local_realtime.api_key_env,
                             );
                             voice_model_id = local_model.clone();
                             prompt_sha256 = quack_agent::security::sha256_hex(
@@ -2714,10 +2752,12 @@ impl QuackApplianceController {
                             } else {
                                 rt_ai.local_modular.llm_model.trim().to_string()
                             };
-                            let local_api_key = quack_agent::resolve_provider_api_key(
+                            let local_api_key = Self::resolve_local_voice_api_key(
                                 &state_dir_bg,
-                                "local_server",
-                                &rt_ai.local_modular.api_key_env,
+                                &rt_ai.local_server.base_url,
+                                rt_ai.local_modular.use_shared_server,
+                                &[asr_url.as_str(), llm_url.as_str(), tts_url.as_str()],
+                                &voice_cfg_bg.local_modular.api_key_env,
                             );
                             voice_model_id = llm_model.clone();
                             prompt_sha256 = quack_agent::security::sha256_hex(
@@ -15386,5 +15426,91 @@ mod capture_tests {
         assert_eq!(responses[0].2["superseded"], json!(true));
         assert_eq!(responses[0].2["silent_ack"], json!(true));
         handle.cancel(&controller);
+    }
+
+    #[test]
+    fn voice_provider_explicit_auto_overrides_toml_xai_grok_and_local_key_isolated_by_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.quack.voice.provider = "xai_grok".into();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        // Before any runtime patch, static TOML voice.provider still applies.
+        assert_eq!(
+            controller.effective_voice_provider_preference(),
+            quack_agent::VoiceProviderPreference::XaiGrok
+        );
+
+        // Explicitly choosing "auto" in Phone Companion marks voice_provider_explicit=true
+        // and overrides static TOML xai_grok so LocalRealtime / Auto candidates are used.
+        controller
+            .runtime
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                voice_provider: Some("auto".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(controller.runtime.ctx.settings.get().voice_provider_explicit);
+        assert_eq!(
+            controller.effective_voice_provider_preference(),
+            quack_agent::VoiceProviderPreference::Auto
+        );
+
+        // Origin isolation: saved local_server key attaches only to matching origin.
+        quack_agent::ai_auth_store::save_provider_credential(
+            dir.path(),
+            "local_server",
+            quack_agent::ai_auth_store::StoredAuthCredential {
+                credential: "orin_test_origin_key_1234".into(),
+                refresh_token: None,
+                source: "saved".into(),
+                updated_at: 1_797_000_000,
+                expires_at: None,
+                account_id: None,
+                residency: None,
+                token_endpoint: None,
+                owner_unit_id: Some("unit-test".into()),
+            },
+            Some("unit-test"),
+        )
+        .unwrap();
+        assert_eq!(
+            QuackApplianceController::resolve_local_voice_api_key(
+                dir.path(),
+                "http://192.0.2.10:8080",
+                true,
+                &["http://192.0.2.10:8080"],
+                "",
+            )
+            .as_deref(),
+            Some("orin_test_origin_key_1234")
+        );
+        assert_eq!(
+            QuackApplianceController::resolve_local_voice_api_key(
+                dir.path(),
+                "http://192.0.2.10:8080",
+                false,
+                &["http://192.0.2.10:8080/v1"],
+                "",
+            )
+            .as_deref(),
+            Some("orin_test_origin_key_1234")
+        );
+        assert_eq!(
+            QuackApplianceController::resolve_local_voice_api_key(
+                dir.path(),
+                "http://192.0.2.10:8080",
+                false,
+                &["https://other.example:8443"],
+                "",
+            ),
+            None,
+            "saved local_server key must never leak to a different third-party origin"
+        );
     }
 }

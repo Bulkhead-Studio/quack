@@ -1704,6 +1704,63 @@ def check_airplay_hls_v4l2_and_video_player_cache(root: pathlib.Path) -> list[st
     return errs
 
 
+def check_video_player_no_realtime_cond_wait(root: pathlib.Path) -> list[str]:
+    """Ensure tools/video/quack-video-player.c never uses CLOCK_REALTIME (stalls on backward NTP steps)."""
+    errs: list[str] = []
+    c_path = root / "tools" / "video" / "quack-video-player.c"
+    if c_path.is_file():
+        code = _strip_c_comments(c_path.read_text(encoding="utf-8", errors="replace"))
+        for m in re.finditer(r"\bCLOCK_REALTIME\b", code):
+            errs.append(
+                f"tools/video/quack-video-player.c:{_line_of(code, m.start())}: "
+                "`CLOCK_REALTIME` forbidden in quack-video-player.c (use `CLOCK_MONOTONIC`)"
+            )
+    return errs
+
+
+def check_voice_error_ws_reset_before_tls(root: pathlib.Path) -> list[str]:
+    """Ensure classify_voice_error classifies WS resets before TLS and never matches bare 'handshake'."""
+    errs: list[str] = []
+    voice_rs = root / "crates" / "quack" / "src" / "quack_bridge" / "voice.rs"
+    if not voice_rs.is_file():
+        return errs
+    src = _read_rust_prod_code(voice_rs)
+    fn_m = re.search(r"\bfn\s+classify_voice_error\b[^{]*\{", src, re.DOTALL)
+    if not fn_m:
+        errs.append("crates/quack/src/quack_bridge/voice.rs: missing `fn classify_voice_error`")
+        return errs
+    extracted = _extract_rust_brace_block(src, fn_m.end() - 1)
+    if extracted is None:
+        errs.append(
+            f"crates/quack/src/quack_bridge/voice.rs:{_line_of(src, fn_m.start())}: unterminated `fn classify_voice_error`"
+        )
+        return errs
+    body, _ = extracted
+    ws_reset_m = re.search(r'"ws_reset"', body)
+    tls_m = re.search(r'"tls_handshake"', body)
+    if not ws_reset_m:
+        errs.append(
+            f"crates/quack/src/quack_bridge/voice.rs:{_line_of(src, fn_m.start())}: "
+            "`classify_voice_error` must classify transport resets as `\"ws_reset\"`"
+        )
+    if not tls_m:
+        errs.append(
+            f"crates/quack/src/quack_bridge/voice.rs:{_line_of(src, fn_m.start())}: "
+            "`classify_voice_error` missing `\"tls_handshake\"` branch"
+        )
+    if ws_reset_m and tls_m and ws_reset_m.start() > tls_m.start():
+        errs.append(
+            f"crates/quack/src/quack_bridge/voice.rs:{_line_of(src, fn_m.start())}: "
+            "`classify_voice_error` must check `\"ws_reset\"` before `\"tls_handshake\"`"
+        )
+    if re.search(r'contains\(\s*"handshake"\s*\)', body):
+        errs.append(
+            f"crates/quack/src/quack_bridge/voice.rs:{_line_of(src, fn_m.start())}: "
+            "`classify_voice_error` must not match bare `\"handshake\"` (misclassifies plaintext WS reset as tls_handshake)"
+        )
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -1739,6 +1796,8 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("no_gemini_union_schema_type", check_no_gemini_union_schema_type),
     ("ai_http_clients_no_redirect_and_ssrf", check_ai_http_clients_no_redirect_and_ssrf),
     ("airplay_hls_v4l2_and_video_player_cache", check_airplay_hls_v4l2_and_video_player_cache),
+    ("video_player_no_realtime_cond_wait", check_video_player_no_realtime_cond_wait),
+    ("voice_error_ws_reset_before_tls", check_voice_error_ws_reset_before_tls),
 ]
 
 
@@ -2432,6 +2491,43 @@ def run_self_test() -> int:
             ),
             "cache-pause-initial",
         ),
+        (
+            "video_player_banned_clock_realtime",
+            check_video_player_no_realtime_cond_wait,
+            lambda r: _write_file(
+                r / "tools/video/quack-video-player.c",
+                "static void wait_cond(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); }\n",
+            ),
+            "CLOCK_REALTIME",
+        ),
+        (
+            "voice_error_bare_handshake_match",
+            check_voice_error_ws_reset_before_tls,
+            lambda r: _write_file(
+                r / "crates/quack/src/quack_bridge/voice.rs",
+                'fn classify_voice_error(msg: &str) -> String {\n'
+                '    let lower = msg.to_ascii_lowercase();\n'
+                '    if lower.contains("reset") { "ws_reset".into() }\n'
+                '    else if lower.contains("tls") || lower.contains("handshake") { "tls_handshake".into() }\n'
+                '    else { "provider_error".into() }\n'
+                '}\n',
+            ),
+            'bare `"handshake"`',
+        ),
+        (
+            "voice_error_tls_before_ws_reset",
+            check_voice_error_ws_reset_before_tls,
+            lambda r: _write_file(
+                r / "crates/quack/src/quack_bridge/voice.rs",
+                'fn classify_voice_error(msg: &str) -> String {\n'
+                '    let lower = msg.to_ascii_lowercase();\n'
+                '    if lower.contains("tls") { "tls_handshake".into() }\n'
+                '    else if lower.contains("reset") { "ws_reset".into() }\n'
+                '    else { "provider_error".into() }\n'
+                '}\n',
+            ),
+            'before `"tls_handshake"`',
+        ),
     ]
 
     positive_cases: list[tuple[str, Callable[[pathlib.Path], list[str]], Callable[[pathlib.Path], None]]] = [
@@ -2545,6 +2641,27 @@ def run_self_test() -> int:
                     r / "tools/video/quack-video-player.c",
                     '/* never use cache-pause-initial */\nstatic void init(void) {}\n',
                 ),
+            ),
+        ),
+        (
+            "video_player_monotonic_cond_wait_ok",
+            check_video_player_no_realtime_cond_wait,
+            lambda r: _write_file(
+                r / "tools/video/quack-video-player.c",
+                '/* never use CLOCK_REALTIME */\nstatic void wait_cond(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); }\n',
+            ),
+        ),
+        (
+            "voice_error_ws_reset_before_tls_ok",
+            check_voice_error_ws_reset_before_tls,
+            lambda r: _write_file(
+                r / "crates/quack/src/quack_bridge/voice.rs",
+                'fn classify_voice_error(msg: &str) -> String {\n'
+                '    let lower = msg.to_ascii_lowercase();\n'
+                '    if lower.contains("reset without closing handshake") { "ws_reset".into() }\n'
+                '    else if lower.contains("tls") { "tls_handshake".into() }\n'
+                '    else { "provider_error".into() }\n'
+                '}\n',
             ),
         ),
     ]

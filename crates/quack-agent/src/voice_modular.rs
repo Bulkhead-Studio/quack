@@ -1078,14 +1078,30 @@ impl ModularVoiceSession {
         opts: ModularVoiceConnectOptions,
     ) -> Result<Self, ModularVoiceError> {
         ensure_rustls_crypto_provider();
-        let validate_url = |label: &str, raw: &str| -> Result<reqwest::Url, ModularVoiceError> {
+        let ssrf_policy = crate::security::SsrfPolicy {
+            scheme: if opts.allow_lan_http {
+                crate::security::HttpSchemePolicy::HttpsOrLocalLanHttp
+            } else if opts.allow_loopback {
+                crate::security::HttpSchemePolicy::HttpsOrLoopbackHttp
+            } else {
+                crate::security::HttpSchemePolicy::HttpsOnly
+            },
+            allow_loopback: opts.allow_loopback,
+            allow_private_lan: true,
+            allow_cgnat: opts.allow_tailscale,
+            allow_query_or_fragment: false,
+            block_local_tld: false,
+            block_internal_tld: true,
+            block_env_placeholders: true,
+        };
+        let resolve_url = |label: &'static str, raw: String| async move {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Err(ModularVoiceError::InvalidConfig(format!(
                     "modular {label} base_url is empty"
                 )));
             }
-            validate_provider_url_with_policy(
+            let _ = validate_provider_url_with_policy(
                 trimmed,
                 opts.allow_loopback,
                 opts.allow_lan_http,
@@ -1094,17 +1110,42 @@ impl ModularVoiceSession {
             .map_err(|e| match e {
                 crate::system2::System2Error::SsrfBlocked(m) => ModularVoiceError::UrlBlocked(m),
                 other => ModularVoiceError::InvalidConfig(other.to_string()),
-            })
+            })?;
+            crate::security::resolve_and_validate_ssrf_url(trimmed, ssrf_policy)
+                .await
+                .map_err(|e| match e {
+                    crate::security::SsrfError::Blocked(m) => ModularVoiceError::UrlBlocked(m),
+                    crate::security::SsrfError::InvalidUrl(m) => {
+                        ModularVoiceError::InvalidConfig(m)
+                    }
+                })
         };
 
-        let asr_base = validate_url("asr", &opts.asr_base_url)?;
-        let llm_base = validate_url("llm", &opts.llm_base_url)?;
-        let tts_base = validate_url("tts", &opts.tts_base_url)?;
+        let (asr_base, asr_addrs) = resolve_url("asr", opts.asr_base_url.clone()).await?;
+        let (llm_base, llm_addrs) = resolve_url("llm", opts.llm_base_url.clone()).await?;
+        let (tts_base, tts_addrs) = resolve_url("tts", opts.tts_base_url.clone()).await?;
 
         let connect_timeout = opts.request_timeout.min(Duration::from_secs(10));
-        let client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(connect_timeout)
+            .connect_timeout(connect_timeout);
+        for (url, addrs) in [
+            (&asr_base, &asr_addrs),
+            (&llm_base, &llm_addrs),
+            (&tts_base, &tts_addrs),
+        ] {
+            if let Some(host) = url.host_str() {
+                let clean_host = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(host)
+                    .trim_end_matches('.');
+                if clean_host.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+                    client_builder = client_builder.resolve_to_addrs(clean_host, addrs);
+                }
+            }
+        }
+        let client = client_builder
             .build()
             .map_err(|e| ModularVoiceError::InvalidConfig(format!("http client init failed: {e}")))?;
 

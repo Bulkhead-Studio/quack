@@ -30,7 +30,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-use crate::security::{HttpSchemePolicy, SsrfPolicy, validate_ws_or_http_ssrf_url};
+use crate::security::{
+    HttpSchemePolicy, SsrfPolicy, resolve_and_validate_ssrf_url, validate_ws_or_http_ssrf_url,
+};
 use crate::voice::{
     PcmUplinkBatcher, VoiceEvent, VoiceFrameAuthorizer, VoiceSession, VoiceSessionConfig,
     ensure_rustls_crypto_provider, is_silent_tool_response_payload,
@@ -162,18 +164,8 @@ impl Default for LocalRealtimeConnectOptions {
     }
 }
 
-/// Validate and normalize a local/custom base URL into a WebSocket `/v1/realtime?model=...` URL.
-pub fn build_local_realtime_ws_url(
-    opts: &LocalRealtimeConnectOptions,
-    model: &str,
-) -> Result<String, LocalRealtimeError> {
-    let raw = opts.base_url.trim();
-    if raw.is_empty() {
-        return Err(LocalRealtimeError::InvalidConfig(
-            "local realtime base_url is empty".into(),
-        ));
-    }
-    let policy = SsrfPolicy {
+fn local_realtime_ssrf_policy(opts: &LocalRealtimeConnectOptions) -> SsrfPolicy {
+    SsrfPolicy {
         scheme: if opts.allow_lan_http {
             HttpSchemePolicy::HttpsOrLocalLanHttp
         } else if opts.allow_loopback {
@@ -188,7 +180,21 @@ pub fn build_local_realtime_ws_url(
         block_local_tld: false,
         block_internal_tld: true,
         block_env_placeholders: true,
-    };
+    }
+}
+
+/// Validate and normalize a local/custom base URL into a WebSocket `/v1/realtime?model=...` URL.
+pub fn build_local_realtime_ws_url(
+    opts: &LocalRealtimeConnectOptions,
+    model: &str,
+) -> Result<String, LocalRealtimeError> {
+    let raw = opts.base_url.trim();
+    if raw.is_empty() {
+        return Err(LocalRealtimeError::InvalidConfig(
+            "local realtime base_url is empty".into(),
+        ));
+    }
+    let policy = local_realtime_ssrf_policy(opts);
     let mut url = validate_ws_or_http_ssrf_url(raw, policy).map_err(|err| match err {
         crate::security::SsrfError::InvalidUrl(m) => LocalRealtimeError::InvalidConfig(m),
         crate::security::SsrfError::Blocked(m) => LocalRealtimeError::UrlBlocked(m),
@@ -672,6 +678,33 @@ impl OpenAiRealtimeVoiceSession {
     ) -> Result<Self, LocalRealtimeError> {
         ensure_rustls_crypto_provider();
         let ws_url = build_local_realtime_ws_url(&opts, &cfg.model)?;
+        // Resolve and validate all DNS records under the SSRF policy, then connect directly to the
+        // validated SocketAddrs to prevent DNS-rebinding TOCTOU attacks.
+        let mut http_check_url = reqwest::Url::parse(&ws_url).map_err(|e| {
+            LocalRealtimeError::InvalidConfig(format!("invalid local realtime ws url: {e}"))
+        })?;
+        http_check_url.set_query(None);
+        http_check_url.set_fragment(None);
+        let mapped_scheme = match http_check_url.scheme() {
+            "ws" => "http",
+            "wss" => "https",
+            other => {
+                return Err(LocalRealtimeError::UrlBlocked(format!(
+                    "unsupported scheme '{other}'"
+                )));
+            }
+        };
+        let _ = http_check_url.set_scheme(mapped_scheme);
+        let (_, pinned_addrs) = resolve_and_validate_ssrf_url(
+            http_check_url.as_str(),
+            local_realtime_ssrf_policy(&opts),
+        )
+        .await
+        .map_err(|err| match err {
+            crate::security::SsrfError::InvalidUrl(m) => LocalRealtimeError::InvalidConfig(m),
+            crate::security::SsrfError::Blocked(m) => LocalRealtimeError::UrlBlocked(m),
+        })?;
+
         let mut req = ws_url
             .into_client_request()
             .map_err(|e| LocalRealtimeError::Transport(format!("invalid ws request: {e}")))?;
@@ -684,7 +717,13 @@ impl OpenAiRealtimeVoiceSession {
             req.headers_mut().insert("authorization", auth);
         }
 
-        let connect_fut = tokio_tungstenite::connect_async(req);
+        let connect_fut = async move {
+            let tcp = tokio::net::TcpStream::connect(&pinned_addrs[..])
+                .await
+                .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
+            let _ = tcp.set_nodelay(true);
+            tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None).await
+        };
         let (ws_stream, _) = tokio::time::timeout(opts.setup_timeout, connect_fut)
             .await
             .map_err(|_| {

@@ -10582,6 +10582,500 @@ fn fast_duplicate_tts_and_out_of_household_stamped_on_trace() {
     assert_eq!(app.hw_nonzero_samples, 0);
 }
 
+#[test]
+fn fast_local_modular_closed_loop_split_think_and_zero_hw() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (base_url, srv_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let first_line = head.lines().next().unwrap_or("");
+                    if first_line.contains("/audio/transcriptions") {
+                        let body = r#"{"text":"What time is it?"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/chat/completions") {
+                        // Split `<think>` / `</think>` across SSE deltas plus `[warm]` tone tag.
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"<th\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ink>hidden reasoning</\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"think>[warm]It is three o'clock.\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/audio/speech") {
+                        // 200 ms of 24 kHz mono PCM16 non-zero sine tone (9,600 bytes).
+                        let mut pcm = Vec::with_capacity(4800 * 2);
+                        for i in 0..4800usize {
+                            let sample = ((i as f32 * 0.08).sin() * 4000.0) as i16;
+                            pcm.extend_from_slice(&sample.to_le_bytes());
+                        }
+                        let resp_head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            pcm.len()
+                        );
+                        let _ = sock.write_all(resp_head.as_bytes()).await;
+                        let _ = sock.write_all(&pcm).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    });
+
+    let voice_cfg = quack_agent::voice::VoiceSessionConfig {
+        model: "qwen4-35b-a3b".into(),
+        system_instruction: "Be brief.".into(),
+        voice: "serena".into(),
+        tools: Vec::new(),
+        manual_vad: true,
+    };
+    let mod_opts = quack_agent::ModularVoiceConnectOptions {
+        asr_base_url: base_url.clone(),
+        llm_base_url: base_url.clone(),
+        tts_base_url: base_url,
+        allow_lan_http: true,
+        allow_loopback: true,
+        allow_tailscale: false,
+        ..Default::default()
+    };
+    let session = Arc::new(
+        rt.block_on(quack_agent::ModularVoiceSession::connect(voice_cfg, mod_opts))
+            .expect("connect ModularVoiceSession against loopback mock"),
+    );
+
+    let mut app = ClosedLoopAppliance::new(false);
+    let monitor = Arc::new(SessionMonitor::default());
+    let wrapped = Arc::new(ObservingLiveVoice {
+        inner: session.clone(),
+        monitor: Arc::clone(&monitor),
+    });
+    app.controller.inject_qa_voice(wrapped);
+    app.core_tx
+        .send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection(
+            "hey_quack",
+            "Hey Quack",
+        )))
+        .unwrap();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+
+    // Feed 300 ms of speech PCM16 (16 kHz mono) and commit to trigger Modular ASR -> LLM -> TTS.
+    let speech_pcm: Vec<u8> = (0..4800usize)
+        .flat_map(|i| (((i as f32 * 0.05).sin() * 5000.0) as i16).to_le_bytes())
+        .collect();
+    rt.block_on(async {
+        session.send_pcm16_16k(&speech_pcm).await.unwrap();
+        session.commit_audio().await.unwrap();
+    });
+
+    assert!(app.wait_offline(Duration::from_secs(5), Some(&monitor), |a| {
+        a.controller
+            .runtime()
+            .ctx
+            .traces
+            .snapshot(10)
+            .recent_turns
+            .iter()
+            .any(|t| t.turn_complete_seen && t.audio_chunks_pre_tool > 0)
+    }));
+
+    let trace = &app.controller.runtime().ctx.traces.snapshot(10).recent_turns[0];
+    assert_eq!(trace.status.read_trace_str(), Some("ok"));
+    assert!(trace.saw_input_transcript);
+    assert!(trace.turn_complete_seen);
+    assert!(trace.audio_chunks_pre_tool > 0);
+    let reply_text = monitor.output_transcript.lock().unwrap().clone();
+    assert!(
+        reply_text.contains("It is three o'clock."),
+        "expected spoken reply after split </think>, got {reply_text:?}"
+    );
+    assert!(
+        !reply_text.contains("hidden reasoning")
+            && !reply_text.contains("think")
+            && !reply_text.contains("[warm]"),
+        "think/tone tags leaked into closed-loop caption: {reply_text:?}"
+    );
+
+    app.stop_voice(Some(&monitor));
+    srv_handle.abort();
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
+#[test]
+fn fast_local_realtime_closed_loop_tools_tone_and_ws_reset() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn sha1_digest(data: &[u8]) -> [u8; 20] {
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for (i, b) in chunk.chunks_exact(4).enumerate() {
+                w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                };
+                let tmp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = tmp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    async fn ws_send_text(sock: &mut tokio::net::TcpStream, text: &str) {
+        let bytes = text.as_bytes();
+        let mut frame = Vec::with_capacity(bytes.len() + 10);
+        frame.push(0x81);
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else if bytes.len() <= u16::MAX as usize {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        let _ = sock.write_all(&frame).await;
+    }
+
+    async fn ws_read_text(sock: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).await.ok()?;
+        let opcode = hdr[0] & 0x0f;
+        let masked = (hdr[1] & 0x80) != 0;
+        let mut len = (hdr[1] & 0x7f) as u64;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.ok()?;
+            len = u16::from_be_bytes(ext) as u64;
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            sock.read_exact(&mut ext).await.ok()?;
+            len = u64::from_be_bytes(ext);
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            sock.read_exact(&mut mask).await.ok()?;
+        }
+        let mut payload = vec![0u8; len as usize];
+        sock.read_exact(&mut payload).await.ok()?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        if opcode == 0x8 {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&payload).into_owned())
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (base_url, srv_handle) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = base64_encode(&sha1_digest(
+                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+            ));
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            let _ = ws_read_text(&mut sock).await;
+            ws_send_text(&mut sock, r#"{"type":"session.updated","session":{}}"#).await;
+
+            // Turn 1: server_vad speech_stopped -> tool call clock.now -> tool output -> [warm] + 24 kHz PCM.
+            ws_send_text(&mut sock, r#"{"type":"input_audio_buffer.speech_stopped"}"#).await;
+            ws_send_text(
+                &mut sock,
+                r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"What time is it?"}"#,
+            )
+            .await;
+            ws_send_text(&mut sock, r#"{"type":"response.created","response":{"id":"r1"}}"#).await;
+            ws_send_text(
+                &mut sock,
+                r#"{"type":"response.function_call_arguments.done","call_id":"call_rt_clock_1","name":"clock.now","arguments":"{}"}"#,
+            )
+            .await;
+            ws_send_text(
+                &mut sock,
+                r#"{"type":"response.done","response":{"id":"r1","status":"completed"}}"#,
+            )
+            .await;
+
+            loop {
+                let Some(txt) = ws_read_text(&mut sock).await else {
+                    return;
+                };
+                if txt.contains("function_call_output") && txt.contains("call_rt_clock_1") {
+                    break;
+                }
+            }
+
+            let mut pcm = Vec::with_capacity(4800 * 2);
+            for i in 0..4800usize {
+                let sample = ((i as f32 * 0.08).sin() * 4000.0) as i16;
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+            let b64_pcm = base64_encode(&pcm);
+            ws_send_text(&mut sock, r#"{"type":"response.created","response":{"id":"r2"}}"#).await;
+            ws_send_text(
+                &mut sock,
+                r#"{"type":"response.output_audio_transcript.delta","delta":"[warm]Right now it is afternoon."}"#,
+            )
+            .await;
+            ws_send_text(
+                &mut sock,
+                &format!(r#"{{"type":"response.output_audio.delta","delta":"{b64_pcm}"}}"#),
+            )
+            .await;
+            ws_send_text(
+                &mut sock,
+                r#"{"type":"response.done","response":{"id":"r2","status":"completed"}}"#,
+            )
+            .await;
+
+            // Turn 2: server_vad speech_stopped followed by abrupt TCP drop without closing handshake.
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            ws_send_text(&mut sock, r#"{"type":"input_audio_buffer.speech_stopped"}"#).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(sock);
+        });
+        (format!("http://{addr}"), handle)
+    });
+
+    let voice_cfg = quack_agent::voice::VoiceSessionConfig {
+        model: "orin-voice-trilingual".into(),
+        system_instruction: "Be brief.".into(),
+        voice: "serena".into(),
+        tools: Vec::new(),
+        manual_vad: false,
+    };
+    let rt_opts = quack_agent::LocalRealtimeConnectOptions {
+        base_url,
+        allow_lan_http: true,
+        allow_loopback: true,
+        allow_tailscale: false,
+        ..Default::default()
+    };
+    let session = Arc::new(
+        rt.block_on(quack_agent::OpenAiRealtimeVoiceSession::connect(
+            voice_cfg, rt_opts,
+        ))
+        .expect("connect OpenAiRealtimeVoiceSession against loopback RFC6455 mock"),
+    );
+
+    let mut app = ClosedLoopAppliance::new(false);
+    let monitor = Arc::new(SessionMonitor::default());
+    let wrapped = Arc::new(ObservingLiveVoice {
+        inner: session,
+        monitor: Arc::clone(&monitor),
+    });
+    app.controller.inject_qa_voice(wrapped);
+    app.core_tx
+        .send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection(
+            "hey_quack",
+            "Hey Quack",
+        )))
+        .unwrap();
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
+
+    assert!(app.wait_offline(Duration::from_secs(5), Some(&monitor), |a| {
+        a.controller
+            .runtime()
+            .ctx
+            .traces
+            .snapshot(10)
+            .recent_turns
+            .len()
+            >= 2
+    }));
+
+    let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
+    let turn2 = &traces[0];
+    let turn1 = &traces[1];
+
+    assert_eq!(turn1.status.read_trace_str(), Some("ok"));
+    assert!(turn1.turn_complete_seen);
+    assert!(
+        turn1.tools.iter().any(|t| t.tool == "clock.now" && t.ok),
+        "expected clock.now tool execution in Turn 1 trace: {:?}",
+        turn1.tools
+    );
+    assert!(
+        turn1.audio_chunks_post_tool > 0 || turn1.audio_chunks_pre_tool > 0,
+        "expected audio chunks on Turn 1"
+    );
+
+    assert_eq!(
+        turn2.status.read_trace_str(),
+        Some("error"),
+        "abrupt WS reset after server_vad_eos must record status=error, not ok"
+    );
+    assert_eq!(
+        turn2.error_kind.read_trace_str(),
+        Some("ws_reset"),
+        "plaintext WS drop without closing handshake must classify as ws_reset, never tls_handshake"
+    );
+    assert!(
+        !monitor.output_transcript.lock().unwrap().contains("[warm]"),
+        "tone tag leaked into closed-loop caption"
+    );
+
+    app.stop_voice(Some(&monitor));
+    srv_handle.abort();
+    assert_eq!(app.hw_nonzero_samples, 0);
+}
+
 mod quiet_duplex_and_pragmatics_eval {
     use std::collections::BTreeMap;
     use std::path::Path;

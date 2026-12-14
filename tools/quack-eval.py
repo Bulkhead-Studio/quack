@@ -1831,6 +1831,7 @@ def run_spatial_scorecard_gate(
 MEDIA_TEST_TARGETS: tuple[str, ...] = (
     "quack_media_playback_e2e",
     "quack_media_e2e",
+    "quack_media_arbitration_eval",
     "media_quick_phrase_snr",
     "quack_media_ui_qa",
 )
@@ -3108,6 +3109,16 @@ def run_core_lib_tests_gate(require_runnable: bool = True) -> GateResult:
             "quack-agent-core-lib",
             ["cargo", "test", "--locked", "-p", "quack-agent", "--lib", "--", *CORE_LIB_AGENT_MODULES],
             CORE_LIB_AGENT_MODULES,
+        ),
+        (
+            "quack-agent-ai-flock-security-eval",
+            ["cargo", "test", "--locked", "-p", "quack-agent", "--test", "ai_flock_security_eval"],
+            (),
+        ),
+        (
+            "quack-agent-device-logs-eval",
+            ["cargo", "test", "--locked", "-p", "quack-agent", "--test", "device_logs_eval"],
+            (),
         ),
         (
             "audio-mixer-lib",
@@ -4876,6 +4887,8 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s",
             "     Running tests/quack_media_e2e.rs (/target/debug/deps/quack_media_e2e-4)",
             "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s",
+            "     Running tests/quack_media_arbitration_eval.rs (/target/debug/deps/quack_media_arbitration_eval-5)",
+            "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s",
             "     Running tests/quack_media_playback_e2e.rs (/target/debug/deps/quack_media_playback_e2e-2)",
             "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s",
             "     Running tests/quack_media_ui_qa.rs (/target/debug/deps/quack_media_ui_qa-3)",
