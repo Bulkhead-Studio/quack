@@ -2280,6 +2280,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     (void)mpv_set_option_string(app.mpv, "audio-buffer", "0.5");
+    (void)mpv_set_option_string(app.mpv, "cache", "yes");
+    (void)mpv_set_option_string(app.mpv, "demuxer-readahead-secs", "30");
+    (void)mpv_set_option_string(app.mpv, "cache-pause-initial", "yes");
+    (void)mpv_set_option_string(app.mpv, "cache-pause-wait", "2");
     (void)mpv_set_option_string(app.mpv, "demuxer-max-bytes", "32MiB");
     (void)mpv_set_option_string(app.mpv, "demuxer-max-back-bytes", "8MiB");
     (void)mpv_set_option_string(app.mpv, "keep-open", "no");

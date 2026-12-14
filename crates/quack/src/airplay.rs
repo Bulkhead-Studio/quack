@@ -1184,25 +1184,39 @@ impl Music {
         sent
     }
 
-    fn spawn_uxplay_drop_watchdog(&self, sent: Option<u64>, versioned: bool) {
-        if versioned {
-            return;
-        }
+    fn spawn_uxplay_drop_watchdog(&self, sent: Option<u64>, target_epoch: u64) {
         if let Some(ack_before) = sent {
             let m = self.clone();
             let _ = std::thread::Builder::new()
                 .name("airplay-drop-watchdog".into())
                 .spawn(move || {
-                    let deadline = Instant::now() + Duration::from_millis(1500);
+                    let timeout = if target_epoch == 0 {
+                        Duration::from_millis(1500)
+                    } else {
+                        Duration::from_millis(2000)
+                    };
+                    let deadline = Instant::now() + timeout;
                     while Instant::now() < deadline {
                         if m.0.stop.load(Ordering::Relaxed)
                             || m.0.drop_ack.load(Ordering::Acquire) != ack_before
                         {
                             return;
                         }
+                        if target_epoch != 0
+                            && lock(&m.0.state).latest_uxplay_epoch > target_epoch
+                        {
+                            return;
+                        }
                         std::thread::sleep(Duration::from_millis(25));
                     }
-                    log::warn!(event = "airplay_drop_timeout"; "AirPlay: clean drop timed out, restarting uxplay");
+                    if target_epoch != 0 && lock(&m.0.state).latest_uxplay_epoch > target_epoch {
+                        return;
+                    }
+                    log::warn!(
+                        event = "airplay_drop_timeout",
+                        versioned = target_epoch != 0;
+                        "AirPlay: clean drop timed out, restarting uxplay"
+                    );
                     m.0.quick.store(true, Ordering::Relaxed);
                     m.kill_child();
                 });
@@ -1246,7 +1260,7 @@ impl Music {
     pub fn drop_session_for_gen(&self, expected_gen: u64) -> bool {
         let versioned = expected_gen != 0;
         let _io = lock(&self.0.pcm_io_lock);
-        let sent = {
+        let (sent, target_epoch) = {
             let mut st = lock(&self.0.state);
             if versioned {
                 if st.mirroring {
@@ -1263,10 +1277,13 @@ impl Music {
             self.drain_pcm_pipe_locked(&_io);
             let target_epoch = if versioned { st.session_uxplay_epoch } else { 0 };
             self.clear_active_connection_locked(&mut st);
-            self.write_uxplay_drop_locked(target_epoch, versioned)
+            (
+                self.write_uxplay_drop_locked(target_epoch, versioned),
+                target_epoch,
+            )
         };
         drop(_io);
-        self.spawn_uxplay_drop_watchdog(sent, versioned);
+        self.spawn_uxplay_drop_watchdog(sent, target_epoch);
         true
     }
 
@@ -1297,7 +1314,7 @@ impl Music {
     ) -> bool {
         let versioned = expected_mirror_gen != 0;
         let _io = lock(&self.0.pcm_io_lock);
-        let sent = {
+        let (sent, target_epoch) = {
             let mut st = lock(&self.0.state);
             if versioned {
                 if !st.mirroring {
@@ -1315,10 +1332,13 @@ impl Music {
             self.drain_pcm_pipe_locked(&_io);
             let target_epoch = if versioned { st.mirror_uxplay_epoch } else { 0 };
             self.clear_active_connection_locked(&mut st);
-            self.write_uxplay_drop_locked(target_epoch, versioned)
+            (
+                self.write_uxplay_drop_locked(target_epoch, versioned),
+                target_epoch,
+            )
         };
         drop(_io);
-        self.spawn_uxplay_drop_watchdog(sent, versioned);
+        self.spawn_uxplay_drop_watchdog(sent, target_epoch);
         true
     }
 
@@ -1577,14 +1597,16 @@ impl Music {
         let mut c = Command::new(&self.0.cfg.uxplay);
         apply_safe_subprocess_env(&mut c, &["UXPLAY_"]);
         let pi_uuid = ensure_airplay_pi_uuid(&self.0.dir);
+        let feature_rank = uxplay_gst_plugin_feature_rank(self.0.cfg.hls);
         c.args(&args)
             // GStreamer's warnings and errors on stderr (the RAM debug log), without colours.
             .env("GST_DEBUG", "2")
             .env("GST_DEBUG_NO_COLOR", "1")
-            // Prefer hardware H.264 decode (`v4l2h264dec`, e.g. Qualcomm Venus `/dev/video6`)
-            // while keeping flaky V4L2 codecs (such as `v4l2vp9dec`, which wedges Venus with -110)
-            // disabled. Cleanly falls back to `avdec_h264` when no V4L2 H.264 decoder is present.
-            .env("GST_PLUGIN_FEATURE_RANK", UXPLAY_GST_PLUGIN_FEATURE_RANK)
+            // WHY: Qualcomm Venus `v4l2h264dec` deadlocks inside GStreamer `playbin` on HLS
+            // flushing seeks (`hls_requested_start_position` / scrub) on 1080p streams (`itag/270`),
+            // so HLS autoplugging must use `avdec_h264` while explicit `-vd` mirroring / cameras
+            // keep their configured decoder rank.
+            .env("GST_PLUGIN_FEATURE_RANK", feature_rank)
             .env("QUACK_UXPLAY_PI", &pi_uuid)
             .env("QUACK_UXPLAY_HLS_KEY", &transport_key)
             .stdin(Stdio::piped())
@@ -2592,6 +2614,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// exists (desktop/simulator), GStreamer cleanly autoplugs `avdec_h264`.
 pub const UXPLAY_GST_PLUGIN_FEATURE_RANK: &str = "v4l2h264dec:MAX,v4l2vp9dec:NONE,v4l2h265dec:NONE,v4l2vp8dec:NONE,v4l2mpeg4dec:NONE,v4l2mpeg2dec:NONE,v4l2h263dec:NONE,v4l2vc1dec:NONE";
 
+/// GStreamer feature rank override when UxPlay HLS video (`-hls 2`/`3`) is enabled: disables
+/// `v4l2h264dec` for `playbin` autoplugging so 1080p H.264 HLS flushing seeks use `avdec_h264`
+/// instead of deadlocking Qualcomm Venus V4L2 M2M buffer pools.
+pub const UXPLAY_HLS_GST_PLUGIN_FEATURE_RANK: &str = "v4l2h264dec:NONE,v4l2vp9dec:NONE,v4l2h265dec:NONE,v4l2vp8dec:NONE,v4l2mpeg4dec:NONE,v4l2mpeg2dec:NONE,v4l2h263dec:NONE,v4l2vc1dec:NONE";
+
+/// Select the GStreamer feature rank string for UxPlay based on whether HLS video is enabled.
+pub fn uxplay_gst_plugin_feature_rank(hls: HlsMode) -> &'static str {
+    if matches!(hls, HlsMode::Off) {
+        UXPLAY_GST_PLUGIN_FEATURE_RANK
+    } else {
+        UXPLAY_HLS_GST_PLUGIN_FEATURE_RANK
+    }
+}
+
 /// UxPlay's GStreamer audio sink: raw PCM on fd 3 (UxPlay adds `sync=…` after it).
 pub const AUDIO_SINK: &str = "audio/x-raw,format=S16LE,rate=44100,channels=2 ! fdsink fd=3";
 
@@ -3326,6 +3362,9 @@ mod tests {
         assert!(UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2vp9dec:NONE"));
         assert!(UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2h264dec:MAX"));
         assert!(!UXPLAY_GST_PLUGIN_FEATURE_RANK.contains("v4l2h264dec:NONE"));
+        assert!(uxplay_gst_plugin_feature_rank(HlsMode::Off).contains("v4l2h264dec:MAX"));
+        assert!(uxplay_gst_plugin_feature_rank(HlsMode::Default).contains("v4l2h264dec:NONE"));
+        assert!(uxplay_gst_plugin_feature_rank(HlsMode::Level(3)).contains("v4l2h264dec:NONE"));
 
         let hw = uxplay_args_with_hw_h264(
             "Alfred",

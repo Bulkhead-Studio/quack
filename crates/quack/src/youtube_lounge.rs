@@ -784,14 +784,14 @@ async fn run_lounge_loop(
         }
         ui_wake();
 
-        let mut active_list_id: Option<String> = None;
+        let mut sync_state = LoungePlaybackSyncState::default();
         process_lounge_cmds(
             init_cmds,
             &youtube,
             &player,
             &dial,
             &mut session,
-            &mut active_list_id,
+            &mut sync_state,
             &creds.lounge_token,
             &device_id,
             &screen_name,
@@ -801,6 +801,8 @@ async fn run_lounge_loop(
         )
         .await;
 
+        let mut sync_interval = tokio::time::interval(Duration::from_secs(1));
+        sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rapid_eof_count: u32 = 0;
         'session_loop: loop {
             let now_ms = now_unix_ms();
@@ -882,14 +884,40 @@ async fn run_lounge_loop(
             };
 
             let mut received_any_frame = false;
+            let mut last_stream_activity = tokio::time::Instant::now();
             loop {
+                let remaining_idle =
+                    BIND_STREAM_IDLE_TIMEOUT.saturating_sub(last_stream_activity.elapsed());
+                if remaining_idle.is_zero() {
+                    log::debug!(
+                        event = "yt_lounge_stream_rebind",
+                        reason = "idle_timeout",
+                        aid = session.next_aid;
+                        "YouTube Lounge stream ended; re-binding same SID"
+                    );
+                    break;
+                }
                 let ev_res = tokio::select! {
                     _ = stop.notified() => return,
-                    res = stream.next_event(&mut session, BIND_STREAM_IDLE_TIMEOUT) => res,
+                    _ = sync_interval.tick(), if sync_state.active => {
+                        maybe_sync_lounge_playback(
+                            &youtube,
+                            &player,
+                            &mut session,
+                            &mut sync_state,
+                            &creds.lounge_token,
+                            &device_id,
+                            &screen_name,
+                        )
+                        .await;
+                        continue;
+                    }
+                    res = stream.next_event(&mut session, remaining_idle) => res,
                 };
                 match ev_res {
                     Ok(LoungeStreamEvent::Commands(cmds)) => {
                         received_any_frame = true;
+                        last_stream_activity = tokio::time::Instant::now();
                         rapid_eof_count = 0;
                         process_lounge_cmds(
                             cmds,
@@ -897,7 +925,7 @@ async fn run_lounge_loop(
                             &player,
                             &dial,
                             &mut session,
-                            &mut active_list_id,
+                            &mut sync_state,
                             &creds.lounge_token,
                             &device_id,
                             &screen_name,
@@ -965,6 +993,111 @@ async fn run_lounge_loop(
     }
 }
 
+#[derive(Default)]
+struct LoungePlaybackSyncState {
+    active: bool,
+    active_list_id: Option<String>,
+    last_video_id: Option<String>,
+    last_state_code: u8,
+    last_pos_secs: u64,
+    last_sent_at: Option<tokio::time::Instant>,
+}
+
+fn lounge_state_code(
+    st: &quack_agent::youtube::YouTubePlaybackState,
+    buffering: bool,
+) -> u8 {
+    match st.status {
+        quack_agent::youtube::YouTubeStatus::Playing if buffering => 3,
+        quack_agent::youtube::YouTubeStatus::Playing => 1,
+        quack_agent::youtube::YouTubeStatus::Paused => 2,
+        quack_agent::youtube::YouTubeStatus::Idle
+        | quack_agent::youtube::YouTubeStatus::Browsing => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_lounge_playback_state(
+    youtube: &YouTubeService,
+    player: &YouTubePlayer,
+    session: &mut YouTubeLoungeBindSession,
+    sync_state: &mut LoungePlaybackSyncState,
+    lounge_token: &str,
+    device_id: &str,
+    screen_name: &str,
+) {
+    let st = youtube.playback_state();
+    let buffering = matches!(st.status, quack_agent::youtube::YouTubeStatus::Playing)
+        && !player.has_first_frame();
+    let code = lounge_state_code(&st, buffering);
+    if let Err(err) = youtube
+        .lounge_post_now_playing_state(
+            session,
+            lounge_token,
+            device_id,
+            screen_name,
+            &st,
+            sync_state.active_list_id.as_deref(),
+            buffering,
+        )
+        .await
+    {
+        log::warn!(
+            event = "yt_lounge_post_state_failed";
+            "YouTube Lounge nowPlaying ack failed: {err}"
+        );
+        return;
+    }
+    sync_state.last_video_id = st.video_id;
+    sync_state.last_state_code = code;
+    sync_state.last_pos_secs = st.position_secs;
+    sync_state.last_sent_at = Some(tokio::time::Instant::now());
+    if code == 0 {
+        sync_state.active = false;
+        sync_state.active_list_id = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_sync_lounge_playback(
+    youtube: &YouTubeService,
+    player: &YouTubePlayer,
+    session: &mut YouTubeLoungeBindSession,
+    sync_state: &mut LoungePlaybackSyncState,
+    lounge_token: &str,
+    device_id: &str,
+    screen_name: &str,
+) {
+    let st = youtube.playback_state();
+    let buffering = matches!(st.status, quack_agent::youtube::YouTubeStatus::Playing)
+        && !player.has_first_frame();
+    let code = lounge_state_code(&st, buffering);
+    let elapsed_secs = sync_state
+        .last_sent_at
+        .map_or(u64::MAX, |t| t.elapsed().as_secs());
+    let expected_pos = if sync_state.last_state_code == 1 {
+        sync_state.last_pos_secs.saturating_add(elapsed_secs)
+    } else {
+        sync_state.last_pos_secs
+    };
+    let drift = st.position_secs.abs_diff(expected_pos);
+    let should_send = st.video_id != sync_state.last_video_id
+        || code != sync_state.last_state_code
+        || (code == 1 && (drift >= 3 || elapsed_secs >= 5));
+    if should_send {
+        post_lounge_playback_state(
+            youtube,
+            player,
+            session,
+            sync_state,
+            lounge_token,
+            device_id,
+            screen_name,
+        )
+        .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_lounge_cmds(
     cmds: Vec<YouTubeLoungeCommand>,
@@ -972,7 +1105,7 @@ async fn process_lounge_cmds(
     player: &YouTubePlayer,
     dial: &Arc<Mutex<Option<DialServer>>>,
     session: &mut YouTubeLoungeBindSession,
-    active_list_id: &mut Option<String>,
+    sync_state: &mut LoungePlaybackSyncState,
     lounge_token: &str,
     device_id: &str,
     screen_name: &str,
@@ -997,10 +1130,18 @@ async fn process_lounge_cmds(
         }
         match &cmd {
             YouTubeLoungeCommand::SetPlaylist { list_id, .. } => {
-                *active_list_id = list_id.clone();
+                sync_state.active_list_id = list_id.clone();
+                sync_state.active = true;
+            }
+            YouTubeLoungeCommand::Play
+            | YouTubeLoungeCommand::Pause
+            | YouTubeLoungeCommand::SeekTo { .. }
+            | YouTubeLoungeCommand::Next
+            | YouTubeLoungeCommand::Previous => {
+                sync_state.active = true;
             }
             YouTubeLoungeCommand::StopVideo => {
-                *active_list_id = None;
+                sync_state.active_list_id = None;
             }
             _ => {}
         }
@@ -1019,23 +1160,16 @@ async fn process_lounge_cmds(
         }
     }
     if should_post_state {
-        let st = youtube.playback_state();
-        if let Err(err) = youtube
-            .lounge_post_now_playing_with_list(
-                session,
-                lounge_token,
-                device_id,
-                screen_name,
-                &st,
-                active_list_id.as_deref(),
-            )
-            .await
-        {
-            log::warn!(
-                event = "yt_lounge_post_state_failed";
-                "YouTube Lounge nowPlaying ack failed: {err}"
-            );
-        }
+        post_lounge_playback_state(
+            youtube,
+            player,
+            session,
+            sync_state,
+            lounge_token,
+            device_id,
+            screen_name,
+        )
+        .await;
     }
 }
 
@@ -2294,7 +2428,8 @@ mod tests {
         assert!(ack2.contains("req0__sc=nowPlaying"), "ack2={ack2}");
         assert!(ack2.contains("req0_videoId=dQw4w9WgXcQ"), "ack2={ack2}");
         assert!(ack2.contains("req0_listId=PL_LIVE"), "ack2={ack2}");
-        assert!(ack2.contains("req0_state=1"), "ack2={ack2}");
+        // Before frame #1 renders, Lounge reports state=3 (Buffering) so iOS holds its scrubber.
+        assert!(ack2.contains("req0_state=3"), "ack2={ack2}");
         assert!(ack2.contains("req1__sc=onStateChange"), "ack2={ack2}");
 
         let pb = yt.playback_state();

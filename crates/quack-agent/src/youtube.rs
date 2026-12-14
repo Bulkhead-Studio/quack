@@ -113,7 +113,7 @@ pub const DEFAULT_UNITY_LOUDNESS_GAIN_MILLI: u16 = 1000;
 const YOUTUBE_CONSENT_COOKIE: &str = "CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAI";
 const MAX_INNERTUBE_JSON_DEPTH: usize = 48;
 const YOUTUBE_STREAM_CACHE_TTL: Duration = Duration::from_secs(600);
-const YOUTUBE_STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const YOUTUBE_STREAM_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const YOUTUBE_WEB_REMIX_TIMEOUT: Duration = Duration::from_secs(4);
 const YOUTUBE_CLIENTS_OVERRIDE_FILE: &str = "youtube-clients.json";
 const MAX_YOUTUBE_CLIENTS_FILE_BYTES: usize = 16 * 1024;
@@ -4982,6 +4982,12 @@ impl YouTubeService {
             && !self.is_kids_mode_active()
             && let Some(bin) = ytdlp_bin
         {
+            tracing::warn!(
+                event = "yt_stream_fallback_ytdlp",
+                attempts = errors.len(),
+                saw_bot_wall = saw_bot_wall,
+                "all InnerTube clients failed; falling back to yt-dlp"
+            );
             match resolve_with_yt_dlp_cmd(vid, policy, bin, qjs_override).await {
                 Ok(streams)
                     if (streams.video_url.is_some() && streams.audio_url.is_some())
@@ -5791,6 +5797,32 @@ impl YouTubeService {
         state: &YouTubePlaybackState,
         list_id: Option<&str>,
     ) -> Result<(), String> {
+        self.lounge_post_now_playing_state(
+            session,
+            lounge_token,
+            device_id,
+            screen_name,
+            state,
+            list_id,
+            false,
+        )
+        .await
+    }
+
+    /// Post `nowPlaying` + `onStateChange` back to the mobile YouTube Lounge session.
+    /// When `buffering` is true while `state.status == Playing`, reports Lounge state `3`
+    /// (Buffering) so the mobile scrubber waits instead of racing ahead during initial load.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lounge_post_now_playing_state(
+        &self,
+        session: &mut YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        state: &YouTubePlaybackState,
+        list_id: Option<&str>,
+        buffering: bool,
+    ) -> Result<(), String> {
         let clean_base = self.innertube_base_url.trim_end_matches('/');
         let rid_str = session.rid.to_string();
         session.rid = session.rid.saturating_add(1);
@@ -5809,7 +5841,7 @@ impl YouTubeService {
             ("t", "1"),
         ]);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
-        let body = build_lounge_now_playing_form(session, state, list_id);
+        let body = build_lounge_now_playing_form(session, state, list_id, buffering);
         let resp = self
             .http
             .post(&url)
@@ -7656,6 +7688,7 @@ fn build_lounge_now_playing_form(
     session: &mut YouTubeLoungeBindSession,
     state: &YouTubePlaybackState,
     list_id: Option<&str>,
+    buffering: bool,
 ) -> String {
     let ofs_str = session.ofs.to_string();
     let active_video = state
@@ -7666,6 +7699,7 @@ fn build_lounge_now_playing_form(
     let mut pairs: Vec<(&str, String)> = Vec::with_capacity(16);
     if let Some(vid) = active_video {
         let state_code = match state.status {
+            YouTubeStatus::Playing if buffering => "3",
             YouTubeStatus::Playing => "1",
             YouTubeStatus::Paused => "2",
             YouTubeStatus::Idle | YouTubeStatus::Browsing => "0",
@@ -8832,7 +8866,7 @@ mod tests {
             ofs: 0,
         };
         let idle = YouTubePlaybackState::default();
-        let body_idle = build_lounge_now_playing_form(&mut session, &idle, None);
+        let body_idle = build_lounge_now_playing_form(&mut session, &idle, None, false);
         assert!(body_idle.contains("count=2"));
         assert!(body_idle.contains("ofs=0"));
         assert!(body_idle.contains("req0__sc=nowPlaying"));
@@ -8847,9 +8881,16 @@ mod tests {
             duration_secs: 906,
             ..Default::default()
         };
-        let body_play = build_lounge_now_playing_form(&mut session, &playing, Some("PL_CAST"));
+        let body_buf = build_lounge_now_playing_form(&mut session, &playing, Some("PL_CAST"), true);
+        assert!(body_buf.contains("ofs=2"));
+        assert!(body_buf.contains("req0_state=3"));
+        assert!(body_buf.contains("req1_state=3"));
+        assert_eq!(session.ofs, 4);
+
+        let body_play =
+            build_lounge_now_playing_form(&mut session, &playing, Some("PL_CAST"), false);
         assert!(body_play.contains("count=2"));
-        assert!(body_play.contains("ofs=2"));
+        assert!(body_play.contains("ofs=4"));
         assert!(body_play.contains("req0__sc=nowPlaying"));
         assert!(body_play.contains("req0_videoId=dQw4w9WgXcQ"));
         assert!(body_play.contains("req0_listId=PL_CAST"));
@@ -8858,7 +8899,7 @@ mod tests {
         assert!(body_play.contains("req0_state=1"));
         assert!(body_play.contains("req1__sc=onStateChange"));
         assert!(body_play.contains("req1_state=1"));
-        assert_eq!(session.ofs, 4);
+        assert_eq!(session.ofs, 6);
     }
 
     #[test]

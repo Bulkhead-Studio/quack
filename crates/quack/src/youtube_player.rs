@@ -312,6 +312,7 @@ struct InnerState {
     last_audio_drop_log: Option<Instant>,
     seek_hold: Option<(u64, Instant)>,
     audio_seek_fence_until: Option<Instant>,
+    requested_start_pos_secs: u64,
     last_reported_pos_secs: Option<u64>,
     last_duration_secs: u64,
     last_budget_tick: Option<Instant>,
@@ -432,6 +433,7 @@ impl YouTubePlayer {
                 last_audio_drop_log: None,
                 seek_hold: None,
                 audio_seek_fence_until: None,
+                requested_start_pos_secs: 0,
                 last_reported_pos_secs: None,
                 last_duration_secs: 0,
                 last_budget_tick: None,
@@ -480,6 +482,14 @@ impl YouTubePlayer {
         *lock(&self.0.youtube_policy) = Some(policy);
         *lock(&self.0.youtube_history) = Some(history);
         self
+    }
+
+    /// Returns `true` once the active playback session has rendered its first frame (or started
+    /// audio-only playback) so external receivers like YouTube Lounge can transition from
+    /// Buffering (`3`) to Playing (`1`) without racing the mobile scrubber ahead during load.
+    pub fn has_first_frame(&self) -> bool {
+        let st = lock(&self.0.state);
+        st.had_first_frame || (st.audio_only && st.last_reported_pos_secs.is_some())
     }
 
     fn build_history_entry_from_pb(
@@ -633,6 +643,7 @@ impl YouTubePlayer {
                 st.stats = YouTubePlayerStats::default();
                 st.seek_hold = None;
                 st.audio_seek_fence_until = None;
+                st.requested_start_pos_secs = pb.position_secs;
                 st.last_reported_pos_secs = None;
                 st.last_duration_secs = pb.duration_secs;
                 st.last_budget_tick = (!st.paused).then(Instant::now);
@@ -2757,7 +2768,8 @@ impl YouTubePlayer {
                             stream.abort();
                         }
                         let resume_pos_secs = st.seek_hold.map_or(
-                            st.last_reported_pos_secs.unwrap_or(0),
+                            st.last_reported_pos_secs
+                                .unwrap_or(st.requested_start_pos_secs),
                             |(target, _)| target,
                         );
                         recovery_job = Some(RecoveryJob {
