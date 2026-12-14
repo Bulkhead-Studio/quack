@@ -1283,6 +1283,147 @@ final class FlockCoordinator {
         voiceDeviceSignInStatus = nil
     }
 
+    /// Evaluates whether a single display's live voice route is ready and matches its Home anchor.
+    func voiceAudit(for unit: SavedUnit) -> DisplayVoiceAudit? {
+        guard let unitState = statesByUnitId[unit.id] else { return nil }
+        let anchor = primaryOwnerUnit(in: unit.homeId)
+        let anchorState = (anchor != nil && anchor?.id != unit.id) ? statesByUnitId[anchor!.id] : nil
+        return unitState.voiceAudit(against: anchorState)
+    }
+
+    /// Returns all displays in `homeId` whose live voice route is unconfigured or drifted from Home.
+    func homeVoiceIssues(in homeId: String) -> [(unit: SavedUnit, audit: DisplayVoiceAudit)] {
+        unitStore.units(in: homeId).compactMap { unit in
+            guard let audit = voiceAudit(for: unit), audit.needsAttention else { return nil }
+            return (unit, audit)
+        }
+    }
+
+    /// Re-applies the Home anchor's Local AI Server, Voice route, and Brain config directly to one
+    /// sibling display (works over LAN HTTP even when Tailscale HTTPS Flock sync is unavailable).
+    @discardableResult
+    func syncDisplayAIToHome(unit: SavedUnit) async -> Bool {
+        guard let anchor = primaryOwnerUnit(in: unit.homeId),
+              anchor.id != unit.id,
+              let anchorState = statesByUnitId[anchor.id],
+              let targetCtx = connectionContext(for: unit) else {
+            return false
+        }
+        if let targetState = statesByUnitId[unit.id], !targetState.isOwner {
+            errorMessage = "Owner permissions on \(unit.friendlyName) are required to sync AI settings."
+            return false
+        }
+
+        let anchorSettings = anchorState.settings.settings
+        let anchorAi = anchorState.aiConfig
+        let followsVoice = statesByUnitId[unit.id]?.settings.settings.isFollowingHomeVoice ?? true
+        var syncedAnything = false
+
+        do {
+            if let ls = anchorAi?.localServer,
+               !ls.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let updated = try await apiClient.saveLocalAIServer(
+                    baseURL: targetCtx.baseURL,
+                    bearerToken: targetCtx.token,
+                    serverURL: ls.baseUrl,
+                    apiKey: nil,
+                    clearApiKey: false,
+                    allowLanHttp: ls.allowLanHttp,
+                    allowLoopback: ls.allowLoopback,
+                    allowTailscale: ls.allowTailscale,
+                    applyPreset: nil,
+                    discoveredModels: nil,
+                    voice: nil
+                )
+                if var st = statesByUnitId[unit.id] {
+                    st.aiConfig = updated
+                    statesByUnitId[unit.id] = st
+                }
+                syncedAnything = true
+            }
+
+            if followsVoice {
+                let updated = try await apiClient.updateAIVoiceConfig(
+                    baseURL: targetCtx.baseURL,
+                    bearerToken: targetCtx.token,
+                    voiceProvider: anchorSettings.voiceProvider,
+                    codexVoice: anchorSettings.codexVoice,
+                    xaiVoice: anchorSettings.xaiVoice,
+                    geminiVoice: anchorAi?.geminiVoice,
+                    localRealtime: anchorAi?.localRealtime,
+                    localModular: anchorAi?.localModular,
+                    roomOverride: true
+                )
+                if var st = statesByUnitId[unit.id] {
+                    st.settings.settings.voiceProvider = anchorSettings.voiceProvider
+                    st.settings.settings.codexVoice = anchorSettings.codexVoice
+                    st.settings.settings.xaiVoice = anchorSettings.xaiVoice
+                    st.aiConfig = updated
+                    statesByUnitId[unit.id] = st
+                }
+                syncedAnything = true
+            }
+
+            if let s2 = anchorAi?.system2 {
+                let updated = try await apiClient.updateAISystem2Config(
+                    baseURL: targetCtx.baseURL,
+                    bearerToken: targetCtx.token,
+                    config: s2
+                )
+                if var st = statesByUnitId[unit.id] {
+                    st.aiConfig = updated
+                    statesByUnitId[unit.id] = st
+                }
+                syncedAnything = true
+            }
+
+            if syncedAnything {
+                await refreshUnit(unit, includeSecondary: false, silent: true)
+                let routeLabel = VoiceRoutingOption.parse(anchorSettings.voiceProvider).shortLabel
+                statusNotice = "Synced \(unit.friendlyName) to \(unitStore.home(for: unit).name) AI (\(routeLabel))."
+            }
+            return syncedAnything
+        } catch {
+            handleError(error, for: unit.id)
+            return false
+        }
+    }
+
+    /// Pushes the Home anchor's AI configuration to every drifted sibling display in `homeId`.
+    @discardableResult
+    func syncHomeAI(in homeId: String) async -> Int {
+        guard let anchor = primaryOwnerUnit(in: homeId) else { return 0 }
+        let siblings = unitStore.units(in: homeId).filter { $0.id != anchor.id }
+        var synced = 0
+        var unreachable = 0
+        for sibling in siblings {
+            guard connectionContext(for: sibling) != nil else {
+                unreachable += 1
+                continue
+            }
+            if await syncDisplayAIToHome(unit: sibling) {
+                synced += 1
+            } else {
+                unreachable += 1
+            }
+        }
+        let homeName = unitStore.home(id: homeId)?.name ?? "Home"
+        if unreachable > 0 {
+            statusNotice = "Synced AI to \(synced) display\(synced == 1 ? "" : "s") in \(homeName) (\(unreachable) unreachable)."
+        } else if synced > 0 {
+            statusNotice = "Synced AI settings across all displays in \(homeName)."
+        }
+        return synced
+    }
+
+    private func ownerSiblings(for unit: SavedUnit) -> [SavedUnit] {
+        unitStore.units(in: unit.homeId).filter { sibling in
+            guard sibling.id != unit.id else { return false }
+            if let st = statesByUnitId[sibling.id], !st.isOwner { return false }
+            return true
+        }
+    }
+
     func updateVoiceProviderPreferences(
         unit: SavedUnit,
         voiceProvider: String? = nil,
@@ -1311,7 +1452,41 @@ final class FlockCoordinator {
                 state.settings.settings.xaiVoice = updated.xaiVoice
                 statesByUnitId[unit.id] = state
             }
-            statusNotice = "Updated live voice settings on \(unit.friendlyName)."
+            var syncedSiblings = 0
+            var skippedSiblings = 0
+            for sibling in ownerSiblings(for: unit) {
+                let followsVoice = statesByUnitId[sibling.id]?.settings.settings.isFollowingHomeVoice ?? true
+                guard followsVoice else { continue }
+                guard let sibCtx = connectionContext(for: sibling) else {
+                    skippedSiblings += 1
+                    continue
+                }
+                if let sibUpdated = try? await apiClient.updateVoiceProviderPreferences(
+                    baseURL: sibCtx.baseURL,
+                    bearerToken: sibCtx.token,
+                    voiceProvider: voiceProvider,
+                    codexVoice: codexVoice,
+                    xaiVoice: xaiVoice
+                ) {
+                    if var sibState = statesByUnitId[sibling.id] {
+                        sibState.settings.settings.voiceProvider = sibUpdated.voiceProvider
+                        sibState.settings.settings.codexVoice = sibUpdated.codexVoice
+                        sibState.settings.settings.xaiVoice = sibUpdated.xaiVoice
+                        statesByUnitId[sibling.id] = sibState
+                    }
+                    syncedSiblings += 1
+                    await refreshUnit(sibling, includeSecondary: false, silent: true)
+                } else {
+                    skippedSiblings += 1
+                }
+            }
+            if skippedSiblings > 0 {
+                statusNotice = "Updated live voice on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
+            } else if syncedSiblings > 0 {
+                statusNotice = "Updated live voice across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
+            } else {
+                statusNotice = "Updated live voice settings on \(unit.friendlyName)."
+            }
             await refreshUnit(unit, includeSecondary: false, silent: true)
         } catch {
             if let rollback { statesByUnitId[unit.id] = rollback }
@@ -1384,9 +1559,49 @@ final class FlockCoordinator {
                 state.aiConfig = updated
                 statesByUnitId[unit.id] = state
             }
-            statusNotice = applyPreset != nil
-                ? "Activated Local AI Server for Voice & Brain on \(unit.friendlyName)."
-                : "Saved Local AI Server on \(unit.friendlyName)."
+            var syncedSiblings = 0
+            var skippedSiblings = 0
+            for sibling in ownerSiblings(for: unit) {
+                guard let sibCtx = connectionContext(for: sibling) else {
+                    skippedSiblings += 1
+                    continue
+                }
+                let sibFollowsVoice = statesByUnitId[sibling.id]?.settings.settings.isFollowingHomeVoice ?? true
+                let sibPreset = RuntimeAiConfigSnapshot.siblingLocalAIServerPreset(
+                    anchorPreset: applyPreset,
+                    siblingFollowsHomeVoice: sibFollowsVoice
+                )
+                if let sibUpdated = try? await apiClient.saveLocalAIServer(
+                    baseURL: sibCtx.baseURL,
+                    bearerToken: sibCtx.token,
+                    serverURL: serverURL,
+                    apiKey: apiKey,
+                    clearApiKey: clearApiKey,
+                    allowLanHttp: allowLanHttp,
+                    allowLoopback: allowLoopback,
+                    allowTailscale: allowTailscale,
+                    applyPreset: sibPreset,
+                    discoveredModels: discovered,
+                    voice: voice
+                ) {
+                    if var sibState = statesByUnitId[sibling.id] {
+                        sibState.aiConfig = sibUpdated
+                        statesByUnitId[sibling.id] = sibState
+                    }
+                    syncedSiblings += 1
+                    await refreshUnit(sibling, includeSecondary: false, silent: true)
+                } else {
+                    skippedSiblings += 1
+                }
+            }
+            let verb = applyPreset != nil ? "Activated Local AI Server for Voice & Brain" : "Saved Local AI Server"
+            if skippedSiblings > 0 {
+                statusNotice = "\(verb) on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
+            } else if syncedSiblings > 0 {
+                statusNotice = "\(verb) across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
+            } else {
+                statusNotice = "\(verb) on \(unit.friendlyName)."
+            }
             await refreshUnit(unit, includeSecondary: false, silent: true)
             return true
         } catch {
@@ -1425,9 +1640,50 @@ final class FlockCoordinator {
                 state.aiConfig = updated
                 statesByUnitId[unit.id] = state
             }
-            statusNotice = roomOverride
-                ? "Pinned custom voice route on \(unit.friendlyName)."
-                : "Updated Voice (System 1) settings for \(unitStore.home(for: unit).name)."
+            var syncedSiblings = 0
+            var skippedSiblings = 0
+            if !roomOverride {
+                for sibling in ownerSiblings(for: unit) {
+                    let followsVoice = statesByUnitId[sibling.id]?.settings.settings.isFollowingHomeVoice ?? true
+                    guard followsVoice else { continue }
+                    guard let sibCtx = connectionContext(for: sibling) else {
+                        skippedSiblings += 1
+                        continue
+                    }
+                    if let sibUpdated = try? await apiClient.updateAIVoiceConfig(
+                        baseURL: sibCtx.baseURL,
+                        bearerToken: sibCtx.token,
+                        voiceProvider: voiceProvider,
+                        codexVoice: codexVoice,
+                        xaiVoice: xaiVoice,
+                        geminiVoice: geminiVoice,
+                        localRealtime: localRealtime,
+                        localModular: localModular,
+                        roomOverride: true
+                    ) {
+                        if var sibState = statesByUnitId[sibling.id] {
+                            if let voiceProvider { sibState.settings.settings.voiceProvider = voiceProvider }
+                            if let codexVoice { sibState.settings.settings.codexVoice = codexVoice }
+                            if let xaiVoice { sibState.settings.settings.xaiVoice = xaiVoice }
+                            sibState.aiConfig = sibUpdated
+                            statesByUnitId[sibling.id] = sibState
+                        }
+                        syncedSiblings += 1
+                        await refreshUnit(sibling, includeSecondary: false, silent: true)
+                    } else {
+                        skippedSiblings += 1
+                    }
+                }
+            }
+            if roomOverride {
+                statusNotice = "Pinned custom voice route on \(unit.friendlyName)."
+            } else if skippedSiblings > 0 {
+                statusNotice = "Updated Voice (System 1) on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
+            } else if syncedSiblings > 0 {
+                statusNotice = "Updated Voice (System 1) across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
+            } else {
+                statusNotice = "Updated Voice (System 1) settings for \(unitStore.home(for: unit).name)."
+            }
             await refreshUnit(unit, includeSecondary: false, silent: true)
             return true
         } catch {
@@ -1451,7 +1707,35 @@ final class FlockCoordinator {
                 state.aiConfig = updated
                 statesByUnitId[unit.id] = state
             }
-            statusNotice = "Hot-reloaded Brain (System 2) on \(unit.friendlyName)."
+            var syncedSiblings = 0
+            var skippedSiblings = 0
+            for sibling in ownerSiblings(for: unit) {
+                guard let sibCtx = connectionContext(for: sibling) else {
+                    skippedSiblings += 1
+                    continue
+                }
+                if let sibUpdated = try? await apiClient.updateAISystem2Config(
+                    baseURL: sibCtx.baseURL,
+                    bearerToken: sibCtx.token,
+                    config: config
+                ) {
+                    if var sibState = statesByUnitId[sibling.id] {
+                        sibState.aiConfig = sibUpdated
+                        statesByUnitId[sibling.id] = sibState
+                    }
+                    syncedSiblings += 1
+                    await refreshUnit(sibling, includeSecondary: false, silent: true)
+                } else {
+                    skippedSiblings += 1
+                }
+            }
+            if skippedSiblings > 0 {
+                statusNotice = "Hot-reloaded Brain (System 2) on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
+            } else if syncedSiblings > 0 {
+                statusNotice = "Hot-reloaded Brain (System 2) across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
+            } else {
+                statusNotice = "Hot-reloaded Brain (System 2) on \(unit.friendlyName)."
+            }
             await refreshUnit(unit, includeSecondary: false, silent: true)
             return true
         } catch {
@@ -2210,12 +2494,8 @@ final class FlockCoordinator {
         }
         await patchSettings(unit: unit, args: args)
 
-        if !enabled, keys.contains(.voiceProvider),
-           let anchor = primaryOwnerUnit(in: unit.homeId),
-           anchor.id != unit.id,
-           let anchorVoice = statesByUnitId[anchor.id]?.settings.settings.voiceProvider,
-           !anchorVoice.isEmpty {
-            _ = await updateAIVoiceConfig(unit: unit, voiceProvider: anchorVoice, roomOverride: true)
+        if !enabled, keys.contains(.voiceProvider) {
+            _ = await syncDisplayAIToHome(unit: unit)
         }
     }
 

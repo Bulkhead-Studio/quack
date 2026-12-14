@@ -242,34 +242,76 @@ struct AccountsSyncTab: View {
     @ViewBuilder
     private func homeSyncScopeBanner(for home: QuackHome) -> some View {
         let summary = coordinator.homeSyncSummary(for: home.id)
-        let allSynced = summary.unlinked.isEmpty
+        let aiIssues = coordinator.homeVoiceIssues(in: home.id)
+        let driftedIssues = aiIssues.filter { $0.audit.hasDrift }
+        let allSynced = summary.unlinked.isEmpty && aiIssues.isEmpty
         QuackBentoCard(role: .panel, padding: 14) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Image(systemName: "house.fill")
+                    Image(systemName: aiIssues.isEmpty ? "house.fill" : "exclamationmark.triangle.fill")
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(palette.butter.color)
+                        .foregroundStyle(aiIssues.isEmpty ? palette.butter.color : QuackTokens.Semantic.warn.color)
                     Text(home.name)
                         .font(QuackFont.headline())
                         .foregroundStyle(palette.inkWhite.color)
                     Spacer()
                     QuackStampBadge(
-                        text: summary.total <= 1
-                            ? "1 Display"
-                            : (allSynced ? "\(summary.linked)/\(summary.total) Synced" : "\(summary.linked)/\(summary.total) Linked"),
-                        color: allSynced ? QuackTokens.Semantic.ok.color : palette.butter.color
+                        text: !aiIssues.isEmpty
+                            ? "\(aiIssues.count) Out of Sync"
+                            : (summary.total <= 1
+                                ? "1 Display"
+                                : (allSynced ? "\(summary.linked)/\(summary.total) Synced" : "\(summary.linked)/\(summary.total) Linked")),
+                        color: !aiIssues.isEmpty
+                            ? QuackTokens.Semantic.warn.color
+                            : (allSynced ? QuackTokens.Semantic.ok.color : palette.butter.color)
                     )
                 }
 
                 Text(
                     summary.total <= 1
                         ? "Changes save to \(unit.friendlyName) and automatically sync when you add more displays to \(home.name)."
-                        : (allSynced
-                            ? "Shared across all \(summary.total) displays in \(home.name) via encrypted Same-Home sync (via \(unit.friendlyName))."
-                            : "\(summary.unlinked.count) display\(summary.unlinked.count == 1 ? "" : "s") in \(home.name) not linked yet. Link now so accounts stay in sync.")
+                        : (summary.unlinked.isEmpty
+                            ? "Changes apply directly to reachable displays in \(home.name) (primary: \(unit.friendlyName)). Cloud OAuth tokens also sync peer-to-peer over Tailscale HTTPS."
+                            : "\(summary.unlinked.count) display\(summary.unlinked.count == 1 ? "" : "s") in \(home.name) not linked yet. Link now so displays stay in sync.")
                 )
                 .font(QuackFont.caption())
                 .foregroundStyle(palette.idleInk.color)
+
+                if !aiIssues.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(aiIssues, id: \.unit.id) { item in
+                            Text(
+                                item.audit.hasDrift
+                                    ? "• \(item.unit.friendlyName) is on \(item.audit.actualRoute.shortLabel)\(item.audit.isReady ? "" : " (not connected)") instead of \(item.audit.homeRoute?.shortLabel ?? "Home AI")"
+                                    : "• \(item.unit.friendlyName) is on \(item.audit.actualRoute.shortLabel), which is not connected"
+                            )
+                            .font(QuackFont.caption())
+                            .foregroundStyle(QuackTokens.Semantic.warn.color)
+                        }
+                        if !driftedIssues.isEmpty {
+                            QuackActionButton(
+                                title: isLinkingHomePeers ? "Syncing Displays..." : "Sync \(home.name) AI to All Displays",
+                                systemImage: "arrow.triangle.2.circlepath",
+                                tone: .butter,
+                                fullWidth: true,
+                                compact: true,
+                                isDisabled: isLinkingHomePeers
+                            ) {
+                                isLinkingHomePeers = true
+                                Task {
+                                    defer { isLinkingHomePeers = false }
+                                    _ = await coordinator.syncHomeAI(in: home.id)
+                                }
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        QuackTokens.Semantic.warn.color.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
+                    )
+                }
 
                 if !summary.unlinked.isEmpty {
                     QuackActionButton(

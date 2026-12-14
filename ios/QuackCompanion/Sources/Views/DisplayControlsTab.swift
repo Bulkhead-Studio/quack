@@ -24,11 +24,24 @@ struct DisplayControlsTab: View {
         coordinator.state(for: unit.id)?.settings.settings ?? DeviceSettingsSnapshot()
     }
 
+    private var voiceAudit: DisplayVoiceAudit? {
+        coordinator.voiceAudit(for: unit)
+    }
+
     private var voiceRouteBadgeText: String {
-        if settings.isFollowingHomeVoice {
-            return "Follows \(home.name)"
+        let actual = VoiceRoutingOption.parse(settings.voiceProvider).shortLabel
+        if let audit = voiceAudit {
+            if audit.isRouteDrifted {
+                return "Out of sync · \(actual)"
+            }
+            if !audit.isReady {
+                return "Not connected · \(actual)"
+            }
         }
-        return "Custom · \(VoiceRoutingOption.parse(settings.voiceProvider).shortLabel)"
+        if settings.isFollowingHomeVoice {
+            return "\(home.name) · \(actual)"
+        }
+        return "Custom · \(actual)"
     }
 
     var body: some View {
@@ -416,14 +429,65 @@ private struct RoomVoiceSettingsSheet: View {
                         if state?.isOwner ?? false {
                             let home = coordinator.unitStore.home(for: unit)
                             let followingVoice = settings.isFollowingHomeVoice
+                            let audit = coordinator.voiceAudit(for: unit)
                             QuackBentoCard(role: .panel) {
                                 VStack(alignment: .leading, spacing: 12) {
                                     HStack {
                                         QuackSectionEyebrow(title: "Voice AI Override")
                                         Spacer()
-                                        QuackStampBadge(
-                                            text: followingVoice ? "Follows Home" : "Room Override",
-                                            color: followingVoice ? QuackTokens.Semantic.ok.color : palette.butter.color
+                                        if let audit, audit.hasDrift {
+                                            QuackStampBadge(
+                                                text: "Out of Sync",
+                                                color: QuackTokens.Semantic.warn.color
+                                            )
+                                        } else if let audit, !audit.isReady {
+                                            QuackStampBadge(
+                                                text: "Needs Setup",
+                                                color: QuackTokens.Semantic.warn.color
+                                            )
+                                        } else {
+                                            QuackStampBadge(
+                                                text: followingVoice ? "Follows Home" : "Room Override",
+                                                color: followingVoice ? QuackTokens.Semantic.ok.color : palette.butter.color
+                                            )
+                                        }
+                                    }
+
+                                    if let audit, audit.needsAttention {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            HStack(alignment: .top, spacing: 8) {
+                                                Image(systemName: "exclamationmark.triangle.fill")
+                                                    .font(.system(size: 13, weight: .semibold))
+                                                    .foregroundStyle(QuackTokens.Semantic.warn.color)
+                                                    .padding(.top, 1)
+                                                Text(
+                                                    audit.hasDrift
+                                                        ? "\(unit.friendlyName) is actually on \(audit.actualRoute.shortLabel)\(audit.isReady ? "" : " (not connected)") instead of \(home.name)'s \(audit.homeRoute?.shortLabel ?? "Home AI")."
+                                                        : "\(unit.friendlyName) is on \(audit.actualRoute.shortLabel), which is not connected on this display."
+                                                )
+                                                .font(QuackFont.caption())
+                                                .foregroundStyle(QuackTokens.Semantic.warn.color)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                            if audit.hasDrift, let homeRoute = audit.homeRoute {
+                                                QuackActionButton(
+                                                    title: "Sync to \(home.name) (\(homeRoute.shortLabel))",
+                                                    systemImage: "arrow.triangle.2.circlepath",
+                                                    tone: .butter,
+                                                    fullWidth: true,
+                                                    compact: true
+                                                ) {
+                                                    Task {
+                                                        _ = await coordinator.syncDisplayAIToHome(unit: unit)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            QuackTokens.Semantic.warn.color.opacity(0.12),
+                                            in: RoundedRectangle(cornerRadius: QuackTokens.Radii.track, style: .continuous)
                                         )
                                     }
 
@@ -443,7 +507,7 @@ private struct RoomVoiceSettingsSheet: View {
                                             Text("Follow \(home.name) AI")
                                                 .font(QuackFont.body())
                                             Text(followingVoice
-                                                ? "Uses \(home.name)'s shared Voice AI route"
+                                                ? "Active on \(unit.friendlyName): \(VoiceRoutingOption.parse(settings.voiceProvider).shortLabel)"
                                                 : "Pin a custom voice route just on \(unit.friendlyName)")
                                                 .font(QuackFont.caption())
                                                 .foregroundStyle(palette.idleInk.color)

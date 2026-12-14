@@ -48,6 +48,15 @@ struct QuackSettingsView: View {
         let hasXai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })?.configured ?? false
         let hasGemini = providers.first(where: { $0.id.lowercased() == "gemini" })?.configured ?? false
 
+        let aiIssues = coordinator.homeVoiceIssues(in: activeHome.id)
+        if let firstIssue = aiIssues.first {
+            let names = aiIssues.map { $0.unit.friendlyName }.joined(separator: ", ")
+            if firstIssue.audit.hasDrift {
+                return ("\(names) out of sync · Tap to sync \(activeHome.name) AI", "Sync", false)
+            }
+            return ("\(names) needs \(firstIssue.audit.actualRoute.shortLabel) setup", "Check", false)
+        }
+
         if hasLocal && (routing == .localRealtime || routing == .localModular || routing == .auto) {
             let modeLabel = routing == .localModular ? "Local Modular" : "Local Realtime"
             return ("\(modeLabel) · Shared across \(activeHome.name)", "Local", true)

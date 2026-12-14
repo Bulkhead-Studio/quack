@@ -1160,6 +1160,70 @@ struct APIClientTests {
         #expect(saved.system2.preset == "local_server")
     }
 
+    @Test("Voice audit flags sibling display drifted to unconfigured xAI while following Local AI Home")
+    func voiceAuditDetectsDriftedAndUnconfiguredSiblingDisplay() async throws {
+        let demo = DemoQuackAPIClient()
+        let baseState = try await demo.fetchState(
+            baseURL: URL(string: "http://192.0.2.10:8080")!,
+            bearerToken: "demo"
+        )
+
+        var anchor = baseState
+        anchor.settings.settings.voiceProvider = "local_realtime"
+        anchor.settings.settings.homeOverrides = []
+        anchor.aiConfig = RuntimeAiConfigSnapshot(
+            localServer: LocalServerSnapshot(baseUrl: "http://192.0.2.50:8080"),
+            localRealtime: LocalRealtimeVoiceConfigSnapshot(enabled: true, useSharedServer: true),
+            localModular: LocalModularVoiceConfigSnapshot(enabled: true, useSharedServer: true)
+        )
+        anchor.auth = AIAuthStatusSnapshot(providers: [
+            AIProviderStatus(id: "openai_codex", label: "ChatGPT", configured: true),
+            AIProviderStatus(id: "xai_oauth", label: "xAI", configured: true),
+            AIProviderStatus(id: "local_server", label: "Local AI Server", configured: true),
+        ])
+
+        var kitchen = anchor
+        kitchen.settings.settings.voiceProvider = "xai_grok"
+        kitchen.settings.settings.homeOverrides = [] // Supposedly following Home
+        kitchen.auth = AIAuthStatusSnapshot(providers: [
+            AIProviderStatus(id: "openai_codex", label: "ChatGPT", configured: false),
+            AIProviderStatus(id: "xai_oauth", label: "xAI", configured: false),
+            AIProviderStatus(id: "local_server", label: "Local AI Server", configured: true),
+        ])
+
+        let driftedAudit = kitchen.voiceAudit(against: anchor)
+        #expect(driftedAudit.actualRoute == .xaiGrok)
+        #expect(driftedAudit.homeRoute == .localRealtime)
+        #expect(driftedAudit.followsHome == true)
+        #expect(driftedAudit.isReady == false)
+        #expect(driftedAudit.isRouteDrifted == true)
+        #expect(driftedAudit.isLocalServerDrifted == false)
+        #expect(driftedAudit.needsAttention == true)
+
+        // Once Kitchen is synced to local_realtime, audit clears cleanly.
+        kitchen.settings.settings.voiceProvider = "local_realtime"
+        let syncedAudit = kitchen.voiceAudit(against: anchor)
+        #expect(syncedAudit.isReady == true)
+        #expect(syncedAudit.hasDrift == false)
+        #expect(syncedAudit.needsAttention == false)
+
+        // Explicit room override to a configured provider is NOT treated as Home drift.
+        var bedroom = anchor
+        bedroom.settings.settings.homeOverrides = ["voice_provider"]
+        bedroom.settings.settings.voiceProvider = "openai_codex"
+        let overrideAudit = bedroom.voiceAudit(against: anchor)
+        #expect(overrideAudit.followsHome == false)
+        #expect(overrideAudit.isRouteDrifted == false)
+        #expect(overrideAudit.isReady == true)
+        #expect(overrideAudit.needsAttention == false)
+
+        // Preset adaptation preserves custom room voice overrides while syncing Local Brain.
+        #expect(RuntimeAiConfigSnapshot.siblingLocalAIServerPreset(anchorPreset: "voice_and_brain", siblingFollowsHomeVoice: true) == "voice_and_brain")
+        #expect(RuntimeAiConfigSnapshot.siblingLocalAIServerPreset(anchorPreset: "voice_and_brain", siblingFollowsHomeVoice: false) == "brain_only")
+        #expect(RuntimeAiConfigSnapshot.siblingLocalAIServerPreset(anchorPreset: "voice_only", siblingFollowsHomeVoice: false) == nil)
+        #expect(RuntimeAiConfigSnapshot.siblingLocalAIServerPreset(anchorPreset: "brain_only", siblingFollowsHomeVoice: false) == "brain_only")
+    }
+
     @Test("Decodes unified /api/logs payload, trace timings, and filters demo device logs")
     func decodesAndFiltersUnifiedDeviceLogs() async throws {
         let payload = Data(#"""

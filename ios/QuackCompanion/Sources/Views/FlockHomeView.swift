@@ -356,8 +356,12 @@ struct FlockHomeView: View {
     private var homeSummaryStrip: some View {
         let anchor = coordinator.primaryOwnerUnit(in: activeHome.id)
         let anchorState = anchor.flatMap { coordinator.state(for: $0.id) }
+        let aiIssues = coordinator.homeVoiceIssues(in: activeHome.id)
         let aiLabel: String = {
             guard let state = anchorState else { return "Set Up" }
+            if !aiIssues.isEmpty {
+                return aiIssues.contains(where: { $0.audit.hasDrift }) ? "Out of Sync" : "Needs Setup"
+            }
             let routing = VoiceRoutingOption.parse(state.settings.settings.voiceProvider)
             let hasLocal = !(state.aiConfig?.localServer.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             if hasLocal && (routing == .localRealtime || routing == .localModular) {
@@ -372,8 +376,10 @@ struct FlockHomeView: View {
 
         return HStack(spacing: 8) {
             homeSummaryTile(
-                icon: "waveform.circle.fill",
-                tint: aiLabel == "Set Up" ? palette.butter.color : QuackTokens.Semantic.ok.color,
+                icon: aiIssues.isEmpty ? "waveform.circle.fill" : "exclamationmark.triangle.fill",
+                tint: !aiIssues.isEmpty
+                    ? QuackTokens.Semantic.warn.color
+                    : (aiLabel == "Set Up" ? palette.butter.color : QuackTokens.Semantic.ok.color),
                 title: "Home AI",
                 value: aiLabel
             ) {
@@ -597,12 +603,18 @@ struct FlockHomeView: View {
 
                         if let liveState {
                             let focus = liveState.settings.settings.resolvedFocus
+                            let audit = coordinator.voiceAudit(for: unit)
                             QuackStampBadge(
                                 text: focus == .off ? "Day" : focus.displayName,
                                 color: focus == .off ? nil : palette.orange.color
                             )
 
-                            if hasOverrides {
+                            if let audit, audit.needsAttention {
+                                QuackStampBadge(
+                                    text: audit.hasDrift ? "AI Out of Sync" : "AI Login Needed",
+                                    color: QuackTokens.Semantic.warn.color
+                                )
+                            } else if hasOverrides {
                                 QuackStampBadge(text: "Custom", color: palette.butter.color)
                             } else if liveState.screensaver.photoCount > 0 {
                                 QuackStampBadge(text: "\(liveState.screensaver.photoCount) photos")

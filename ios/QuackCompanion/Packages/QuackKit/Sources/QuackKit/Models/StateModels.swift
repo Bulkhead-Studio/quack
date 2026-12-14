@@ -1522,6 +1522,152 @@ public struct RuntimeAiConfigSnapshot: Codable, Hashable, Sendable {
         system2Active = try c.decodeIfPresent([System2ActiveProviderSummary].self, forKey: .system2Active) ?? []
         system2Revision = try c.decodeIfPresent(UInt64.self, forKey: .system2Revision) ?? 1
     }
+
+    /// Mirrors Rust `RuntimeAiConfig::effective_realtime_base_url`.
+    public var effectiveRealtimeBaseUrl: String {
+        let rtUrl = localRealtime.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if localRealtime.useSharedServer || rtUrl.isEmpty {
+            return localServer.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return rtUrl
+    }
+
+    /// Mirrors Rust `RuntimeAiConfig::effective_modular_urls`.
+    public var effectiveModularUrls: (asr: String, llm: String, tts: String) {
+        let shared = localServer.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        func pick(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (localModular.useSharedServer || trimmed.isEmpty) ? shared : trimmed
+        }
+        return (
+            pick(localModular.asrBaseUrl),
+            pick(localModular.llmBaseUrl),
+            pick(localModular.ttsBaseUrl)
+        )
+    }
+
+    /// Mirrors Rust `RuntimeAiConfig::has_local_realtime`.
+    public var hasLocalRealtime: Bool {
+        localRealtime.enabled && !effectiveRealtimeBaseUrl.isEmpty
+    }
+
+    /// Mirrors Rust `RuntimeAiConfig::has_local_modular`.
+    public var hasLocalModular: Bool {
+        guard localModular.enabled else { return false }
+        let urls = effectiveModularUrls
+        return !urls.asr.isEmpty && !urls.llm.isEmpty && !urls.tts.isEmpty
+    }
+
+    /// Adapts a Home anchor's Local AI Server preset for a sibling display so siblings with a
+    /// custom room voice override receive Local Server URL & Brain updates without losing their
+    /// pinned room voice route.
+    public static func siblingLocalAIServerPreset(
+        anchorPreset: String?,
+        siblingFollowsHomeVoice: Bool
+    ) -> String? {
+        guard let raw = anchorPreset?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return nil
+        }
+        if siblingFollowsHomeVoice {
+            return raw
+        }
+        switch raw {
+        case "voice_and_brain", "voice_realtime_and_brain", "voice_modular_and_brain":
+            return "brain_only"
+        case "voice_only":
+            return nil
+        default:
+            return raw
+        }
+    }
+}
+
+/// Truthful per-display audit comparing a display's actual active voice route & credentials
+/// against its Home anchor, so LAN-only Homes never mask per-display drift behind "Follows Home".
+public struct DisplayVoiceAudit: Hashable, Sendable {
+    public let actualRoute: VoiceRoutingOption
+    public let homeRoute: VoiceRoutingOption?
+    public let followsHome: Bool
+    public let isReady: Bool
+    public let isRouteDrifted: Bool
+    public let isLocalServerDrifted: Bool
+
+    public init(
+        actualRoute: VoiceRoutingOption,
+        homeRoute: VoiceRoutingOption?,
+        followsHome: Bool,
+        isReady: Bool,
+        isRouteDrifted: Bool,
+        isLocalServerDrifted: Bool
+    ) {
+        self.actualRoute = actualRoute
+        self.homeRoute = homeRoute
+        self.followsHome = followsHome
+        self.isReady = isReady
+        self.isRouteDrifted = isRouteDrifted
+        self.isLocalServerDrifted = isLocalServerDrifted
+    }
+
+    public var hasDrift: Bool { isRouteDrifted || isLocalServerDrifted }
+    public var needsAttention: Bool { !isReady || hasDrift }
+}
+
+public extension CompanionStateResponse {
+    var voiceRouting: VoiceRoutingOption {
+        VoiceRoutingOption.parse(settings.settings.voiceProvider)
+    }
+
+    var trimmedLocalAIServerUrl: String {
+        aiConfig?.localServer.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    /// True when this display has endpoints/credentials configured for `route` (or its active
+    /// `voiceRouting` when `route == nil`), matching Rust `resolve_voice_candidates`.
+    func isVoiceRoutingReady(_ route: VoiceRoutingOption? = nil) -> Bool {
+        let target = route ?? voiceRouting
+        let hasLocalRt = aiConfig?.hasLocalRealtime ?? false
+        let hasLocalMod = aiConfig?.hasLocalModular ?? false
+        let hasCodex = auth.providers.first(where: { $0.id.lowercased() == "openai_codex" })?.configured ?? false
+        let hasXai = auth.providers.first(where: { $0.id.lowercased() == "xai_oauth" })?.configured ?? false
+        let hasGemini = auth.providers.first(where: { $0.id.lowercased() == "gemini" })?.configured ?? false
+        switch target {
+        case .auto:
+            return hasLocalRt || hasLocalMod || hasCodex || hasXai || hasGemini
+        case .localRealtime:
+            return hasLocalRt
+        case .localModular:
+            return hasLocalMod
+        case .openaiCodex:
+            return hasCodex
+        case .xaiGrok:
+            return hasXai
+        case .gemini:
+            return hasGemini
+        }
+    }
+
+    /// Evaluates whether this display's live voice route is configured and in sync with `anchorState`.
+    func voiceAudit(against anchorState: CompanionStateResponse?) -> DisplayVoiceAudit {
+        let actual = voiceRouting
+        let followsHome = settings.settings.isFollowingHomeVoice
+        let homeRoute = anchorState?.voiceRouting
+        let ready = isVoiceRoutingReady(actual)
+        let routeDrifted = followsHome && homeRoute != nil && homeRoute != actual
+        let anchorLocalUrl = anchorState?.trimmedLocalAIServerUrl ?? ""
+        let localDrifted = followsHome
+            && !anchorLocalUrl.isEmpty
+            && (homeRoute == .localRealtime || homeRoute == .localModular)
+            && trimmedLocalAIServerUrl != anchorLocalUrl
+        return DisplayVoiceAudit(
+            actualRoute: actual,
+            homeRoute: homeRoute,
+            followsHome: followsHome,
+            isReady: ready,
+            isRouteDrifted: routeDrifted,
+            isLocalServerDrifted: localDrifted
+        )
+    }
 }
 
 public struct AiServerCapabilitiesSnapshot: Codable, Hashable, Sendable {
