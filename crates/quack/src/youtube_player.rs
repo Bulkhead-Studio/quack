@@ -484,12 +484,51 @@ impl YouTubePlayer {
         self
     }
 
-    /// Returns `true` once the active playback session has rendered its first frame (or started
-    /// audio-only playback) so external receivers like YouTube Lounge can transition from
-    /// Buffering (`3`) to Playing (`1`) without racing the mobile scrubber ahead during load.
-    pub fn has_first_frame(&self) -> bool {
+    /// Returns `true` once the active playback session for `video_id` has rendered its first frame
+    /// (or started audio-only playback) so external receivers like YouTube Lounge can transition
+    /// from Buffering (`3`) to Playing (`1`) without leaking a prior video's first-frame latch.
+    pub fn has_first_frame(&self, video_id: Option<&str>) -> bool {
+        let Some(video_id) = video_id else {
+            return false;
+        };
         let st = lock(&self.0.state);
-        st.had_first_frame || (st.audio_only && st.last_reported_pos_secs.is_some())
+        st.active_video_id.as_deref() == Some(video_id)
+            && (st.had_first_frame || (st.audio_only && st.last_reported_pos_secs.is_some()))
+    }
+
+    /// QA helper: activate a synthetic video playback session and return its generation.
+    #[cfg(feature = "qa")]
+    pub fn qa_activate_video(&self, video_id: &str, audio_only: bool) -> u64 {
+        let mut st = lock(&self.0.state);
+        let generation = self.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        st.active_video_id = Some(video_id.to_string());
+        st.active_launch_revision = None;
+        st.active_stop_revision = None;
+        st.paused = false;
+        st.audio_only = audio_only;
+        st.had_first_frame = false;
+        st.last_reported_pos_secs = None;
+        st.audio_stream = None;
+        st.audio_seek_fence_until = None;
+        generation
+    }
+
+    /// QA helper: inject a parsed `quack-video-player` event for `generation`.
+    #[cfg(feature = "qa")]
+    pub fn qa_inject_event(&self, generation: u64, event: YouTubePlayerEvent) {
+        self.on_event_for_child(event, generation, None, None, None);
+    }
+
+    /// QA helper: inject raw 48 kHz stereo PCM bytes for `generation`.
+    #[cfg(feature = "qa")]
+    pub fn qa_inject_pcm(&self, generation: u64, data: &[u8]) {
+        self.on_pcm_for_child(generation, None, data);
+    }
+
+    /// QA helper: whether `YouTubePlayer` currently holds an active MixBus audio stream.
+    #[cfg(feature = "qa")]
+    pub fn qa_has_audio_stream(&self) -> bool {
+        lock(&self.0.state).audio_stream.is_some()
     }
 
     fn build_history_entry_from_pb(
@@ -2288,9 +2327,6 @@ impl YouTubePlayer {
                     if duration_secs > 0 {
                         st.last_duration_secs = duration_secs;
                     }
-                    if position_secs > 0 {
-                        st.had_first_frame = true;
-                    }
                     let pos = match st.seek_hold {
                         Some((target, armed_at)) => {
                             if position_secs.abs_diff(target) <= 2 || armed_at.elapsed() >= SEEK_HOLD {
@@ -3233,6 +3269,7 @@ impl YouTubePlayer {
             }
             st.audio_seek_fence_until = None;
         }
+        let mut preempted = false;
         let mut push_pcm = || {
             if st.audio_stream.is_none() {
                 let player = lock(&self.0.audio).clone();
@@ -3268,12 +3305,37 @@ impl YouTubePlayer {
             if let Err(err) = stream.push(data) {
                 log::warn!(event = "yt_audio_push_failed"; "audio push error: {err}");
                 st.audio_stream = None;
+                if matches!(err, audio::Error::StreamPreempted) {
+                    preempted = true;
+                }
             }
         };
         if let Some((l, s)) = active_revs {
             let _ = self.0.youtube.run_if_revisions(Some(&vid), l, s, push_pcm);
         } else {
             push_pcm();
+        }
+        if preempted {
+            log::info!(
+                event = "yt_audio_preempted",
+                video_id = vid.as_str();
+                "YouTube audio stream preempted by another Media source; stopping playback cleanly"
+            );
+            let history_entry = self.build_history_snapshot_locked(&st, None, None);
+            self.stop_player_locked(&mut st, true);
+            drop(st);
+            if let Some((l, s)) = active_revs {
+                let _ = self.0.youtube.stop_if_revisions_and_current(
+                    Some((l, s)),
+                    |revs_match, commit| {
+                        if revs_match {
+                            commit();
+                        }
+                    },
+                );
+            }
+            self.save_history_entry(history_entry);
+            (self.0.ui_wake)();
         }
     }
 

@@ -1022,29 +1022,13 @@ impl QuackApplianceController {
         let settings_for_vol = Arc::clone(&self.runtime.ctx.settings);
         let lounge_policy = Arc::clone(&self.runtime.ctx.youtube_policy);
         let volume_handler: crate::youtube_lounge::LoungeVolumeHandler =
-            Arc::new(move |volume, delta| {
-                let cur = settings_for_vol.get();
-                let next_vol = if let Some(v) = volume {
-                    Some(v.min(100))
-                } else {
-                    delta.map(|d| (cur.volume as i16 + d as i16).clamp(0, 100) as u8)
-                };
-                if let Some(v) = next_vol {
-                    let muted = v == 0;
-                    if settings_for_vol
-                        .patch(quack_agent::state::SettingsPatch {
-                            volume: Some(v),
-                            muted: Some(muted),
-                            ..Default::default()
-                        })
-                        .is_ok()
-                    {
-                        dirty_for_vol.mark();
-                        return (v, muted);
-                    }
+            Arc::new(move |volume, delta, muted| {
+                let (vol, is_muted, changed) =
+                    apply_lounge_volume_patch(&settings_for_vol, volume, delta, muted);
+                if changed {
+                    dirty_for_vol.mark();
                 }
-                let updated = settings_for_vol.get();
-                (updated.volume, updated.muted)
+                (vol, is_muted)
             });
         let lounge = crate::youtube_lounge::YouTubeLounge::start_with_volume(
             self.state_dir.clone(),
@@ -2321,4 +2305,43 @@ fn discover_ha_ws_credentials(
             .map_err(|err| err.to_string())
     });
     Some((url, provider))
+}
+
+/// Applies a YouTube Lounge `setVolume` command to [`quack_agent::state::SettingsStore`] without
+/// ever persisting `volume = 0` as the saved boot volume: when `volume == Some(0)`, a negative
+/// `delta` reaches `0`, or `muted == Some(true)`, patches `{ volume: None, muted: Some(true) }`
+/// so the previous non-zero volume survives mute/unmute and reboot.
+pub fn apply_lounge_volume_patch(
+    settings: &quack_agent::state::SettingsStore,
+    volume: Option<u8>,
+    delta: Option<i8>,
+    muted: Option<bool>,
+) -> (u8, bool, bool) {
+    let cur = settings.get();
+    let next_vol = if let Some(v) = volume {
+        Some(v.min(100))
+    } else {
+        delta.map(|d| (cur.volume as i16 + d as i16).clamp(0, 100) as u8)
+    };
+    let patch = match (next_vol, muted) {
+        (Some(0), _) | (_, Some(true)) => Some(quack_agent::state::SettingsPatch {
+            volume: None,
+            muted: Some(true),
+            ..Default::default()
+        }),
+        (Some(v), _) => Some(quack_agent::state::SettingsPatch {
+            volume: Some(v),
+            muted: Some(false),
+            ..Default::default()
+        }),
+        (None, Some(false)) => Some(quack_agent::state::SettingsPatch {
+            volume: None,
+            muted: Some(false),
+            ..Default::default()
+        }),
+        (None, None) => None,
+    };
+    let changed = patch.is_some_and(|p| settings.patch(p).is_ok());
+    let updated = settings.get();
+    (updated.volume, updated.muted, changed)
 }

@@ -34,10 +34,10 @@ const WAKE_VAD_HANGOVER_MS: u32 = 650;
 /// bridges brief inter-word pauses while letting `WhisperWakeGroup`'s single post-speech tail
 /// evaluation finish cleanly without burning CPU over 650 ms of trailing silence.
 const WAKE_NEURAL_HANGOVER_MS: u32 = 220;
-/// Extended neural `WhisperWake` hangover window (ms) while external media plays so brief AEC3
-/// residual-echo-suppressor dips between `"Hey"` and `"Quack"` never reset `active_speech_samples`
-/// mid-utterance.
-const WAKE_NEURAL_MEDIA_HANGOVER_MS: u32 = 400;
+/// Bounded neural `WhisperWake` hangover window (ms) while external media plays so brief AEC3
+/// residual-echo-suppressor dips between `"Hey"` and `"Quack"` survive without self-latching over
+/// continuous media bleed.
+const WAKE_NEURAL_MEDIA_HANGOVER_MS: u32 = 260;
 /// Minimum onset SNR margin (dB) above `WakeVadGate`'s adaptive noise floor required before
 /// opening neural `WhisperWake` dispatch, matching `VadConfig::for_wake_gate().voiced_margin_db`
 /// so active-music AEC3 double-talk still dispatches cleanly while keeping ambient duty under 15%.
@@ -46,9 +46,22 @@ const WAKE_NEURAL_ONSET_MARGIN_DB: f32 = 2.5;
 /// bleed lifts `noise_floor_dbfs`, preventing far-field `"Hey Quack"` from being choked off before
 /// reaching `WhisperWake`.
 const WAKE_MEDIA_VOICED_MARGIN_DB: f32 = 1.5;
-/// Relaxed neural onset SNR margin (dB) during active external media playback once `NeuralVad`
-/// has already confirmed consecutive voiced frames.
-const WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB: f32 = 1.0;
+/// Initial neural onset SNR margin (dB) during active external media playback before sustained
+/// low-level media bleed is observed.
+const WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB: f32 = 2.0;
+/// Stronger neural onset SNR margin (dB) above the adaptive media-bleed floor during sustained
+/// low-level media bleed so continuous `-45 dBFS` dialogue bleed stays well below 25% eval duty
+/// while `-26 dBFS` overlaid wake speech still opens `neural_speech_active()` cleanly.
+const WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB: f32 = 6.0;
+/// Cumulative voiced duration (ms) of low-level media bleed before tightening to
+/// [`WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB`].
+const WAKE_MEDIA_SUSTAINED_BLEED_MS: u32 = 600;
+/// Upper/lower bounds (dBFS) for the low-level media-bleed floor tracker so real near/mid-field
+/// wake speech (`-26 dBFS`) never pulls the bleed floor up against itself.
+const WAKE_MEDIA_BLEED_FLOOR_MAX_DBFS: f32 = -36.0;
+const WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS: f32 = -65.0;
+const WAKE_MEDIA_BLEED_ALPHA_UP: f32 = 0.08;
+const WAKE_MEDIA_BLEED_ALPHA_DOWN: f32 = 0.01;
 /// Sentinel quiet-NaN bit pattern representing `None` for atomic `adapt_max_neg_margin` storage.
 const NO_MARGIN_BITS: u32 = 0x7fc0_0000;
 /// Rolling 1.0 s (50 x 20 ms) utterance peak RMS buffer used by high-confidence bypass so
@@ -81,6 +94,8 @@ pub struct WakeVadGate {
     hangover_remaining_ms: u32,
     neural_hangover_remaining_ms: u32,
     media_mode: bool,
+    media_bleed_floor_dbfs: f32,
+    media_voiced_ms: u32,
 }
 
 impl WakeVadGate {
@@ -94,6 +109,8 @@ impl WakeVadGate {
             hangover_remaining_ms: 0,
             neural_hangover_remaining_ms: 0,
             media_mode: false,
+            media_bleed_floor_dbfs: WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS,
+            media_voiced_ms: 0,
         }
     }
 
@@ -103,6 +120,8 @@ impl WakeVadGate {
         self.speech_streak_frames = 0;
         self.hangover_remaining_ms = 0;
         self.neural_hangover_remaining_ms = 0;
+        self.media_bleed_floor_dbfs = WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS;
+        self.media_voiced_ms = 0;
     }
 
     pub fn feed(&mut self, samples: &[i16]) -> bool {
@@ -110,14 +129,18 @@ impl WakeVadGate {
     }
 
     /// Feeds one pre-AGC2 capture frame with awareness of active external media playback.
-    /// When `external_media_playing` is `true`, relaxes the SNR margin above the elevated media
-    /// noise floor and extends neural hangover so AEC3 double-talk dips never starve `WhisperWake`.
+    /// When `external_media_playing` is `true`, tracks low-level media bleed and requires fresh
+    /// `onset_energy_ok` to re-arm bounded (`<= 260 ms`) neural hangover so continuous `-45 dBFS`
+    /// dialogue bleed never self-latches while overlaid wake speech still opens cleanly.
     pub fn feed_with_media(&mut self, samples: &[i16], external_media_playing: bool) -> bool {
         if external_media_playing != self.media_mode {
             self.media_mode = external_media_playing;
             let mut cfg = audio::VadConfig::for_wake_gate();
             if external_media_playing {
                 cfg.voiced_margin_db = WAKE_MEDIA_VOICED_MARGIN_DB;
+            } else {
+                self.media_bleed_floor_dbfs = WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS;
+                self.media_voiced_ms = 0;
             }
             self.vad.set_config(cfg);
         }
@@ -131,14 +154,47 @@ impl WakeVadGate {
             self.neural_hangover_remaining_ms = 0;
             return false;
         }
+        if external_media_playing {
+            if frame_rms_dbfs.is_finite() && frame_rms_dbfs <= WAKE_MEDIA_BLEED_FLOOR_MAX_DBFS {
+                let target = frame_rms_dbfs
+                    .clamp(WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS, WAKE_MEDIA_BLEED_FLOOR_MAX_DBFS);
+                let alpha = if target > self.media_bleed_floor_dbfs {
+                    WAKE_MEDIA_BLEED_ALPHA_UP
+                } else {
+                    WAKE_MEDIA_BLEED_ALPHA_DOWN
+                };
+                self.media_bleed_floor_dbfs = (self.media_bleed_floor_dbfs
+                    + alpha * (target - self.media_bleed_floor_dbfs))
+                    .clamp(WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS, WAKE_MEDIA_BLEED_FLOOR_MAX_DBFS);
+            }
+            if update.voice_active
+                && frame_rms_dbfs.is_finite()
+                && frame_rms_dbfs <= WAKE_MEDIA_BLEED_FLOOR_MAX_DBFS
+            {
+                self.media_voiced_ms = self.media_voiced_ms.saturating_add(frame_ms).min(4_000);
+            } else if !update.voice_active {
+                self.media_voiced_ms = self.media_voiced_ms.saturating_sub(frame_ms / 4);
+            }
+        }
         if update.voice_active {
             self.speech_streak_frames = self.speech_streak_frames.saturating_add(1);
             if self.speech_streak_frames >= WAKE_VAD_MIN_STREAK_FRAMES {
                 self.hangover_remaining_ms = WAKE_VAD_HANGOVER_MS;
+                let sustained_media_bleed =
+                    external_media_playing && self.media_voiced_ms >= WAKE_MEDIA_SUSTAINED_BLEED_MS;
                 let onset_margin_db = if external_media_playing {
-                    WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB
+                    if sustained_media_bleed {
+                        WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB
+                    } else {
+                        WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB
+                    }
                 } else {
                     WAKE_NEURAL_ONSET_MARGIN_DB
+                };
+                let effective_floor_dbfs = if external_media_playing {
+                    self.vad.noise_floor_dbfs().max(self.media_bleed_floor_dbfs)
+                } else {
+                    self.vad.noise_floor_dbfs()
                 };
                 let neural_hangover_ms = if external_media_playing {
                     WAKE_NEURAL_MEDIA_HANGOVER_MS
@@ -146,8 +202,16 @@ impl WakeVadGate {
                     WAKE_NEURAL_HANGOVER_MS
                 };
                 let onset_energy_ok = frame_rms_dbfs.is_finite()
-                    && frame_rms_dbfs >= self.vad.noise_floor_dbfs() + onset_margin_db;
-                if self.neural_hangover_remaining_ms > 0 || onset_energy_ok {
+                    && frame_rms_dbfs >= effective_floor_dbfs + onset_margin_db;
+                // During external media playback, require fresh onset energy above the floor
+                // rather than unconditionally refreshing hangover, preventing self-latching over
+                // continuous low-level dialogue bleed.
+                let rearm_neural = if external_media_playing {
+                    onset_energy_ok
+                } else {
+                    self.neural_hangover_remaining_ms > 0 || onset_energy_ok
+                };
+                if rearm_neural {
                     self.neural_hangover_remaining_ms = neural_hangover_ms;
                 } else {
                     self.neural_hangover_remaining_ms =
@@ -1865,7 +1929,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     Ok(None) => {}
                                     Err(e) => log::warn!("wake manager (stream): {e}"),
                                 }
-                                last_mgr_invocations = m.stats().invocations;
+                                let cur_stats = m.stats();
+                                last_mgr_invocations = cur_stats.invocations;
+                                last_mgr_cpu_s = cur_stats.cpu_s;
                             }
                             if core.send(CoreEvent::MicFrame { frame, wake_preroll: false }).is_err() {
                                 break;
@@ -3741,21 +3807,84 @@ mod tests {
             "media-mode WakeVadGate must open neural_speech_active for +2.2 dB speech over -32 dBFS floor (open={saw_open}, neural={saw_neural})"
         );
 
-        // Verify extended 400 ms neural hangover survives a 300 ms AEC3 double-talk dip between
-        // words and then drops cleanly after 500 ms of silence.
-        for _ in 0..15 {
-            let _ = gate.feed_with_media(&silence, true);
-        }
-        assert!(
-            gate.neural_speech_active(),
-            "media-mode neural_speech_active must survive a 300 ms inter-word AEC3 dip (400 ms hangover)"
-        );
+        // Verify bounded 260 ms neural hangover survives a 200 ms AEC3 double-talk dip between
+        // words and expires cleanly by 300 ms of silence without self-latching.
         for _ in 0..10 {
             let _ = gate.feed_with_media(&silence, true);
         }
         assert!(
+            gate.neural_speech_active(),
+            "media-mode neural_speech_active must survive a 200 ms inter-word AEC3 dip (260 ms hangover)"
+        );
+        for _ in 0..5 {
+            let _ = gate.feed_with_media(&silence, true);
+        }
+        assert!(
             !gate.neural_speech_active(),
-            "media-mode neural_speech_active must expire cleanly after 500 ms of silence"
+            "media-mode neural_speech_active must expire cleanly by 300 ms of silence"
+        );
+    }
+
+    #[test]
+    fn wake_vad_gate_bounds_continuous_45dbfs_media_dialogue_bleed_and_passes_26dbfs_wake() {
+        let speech = load_speech_fixture();
+        let active_samples: Vec<i16> = speech
+            .chunks_exact(audio::FRAME_SAMPLES)
+            .filter(|w| audio::Level::of(w).rms_dbfs > -26.0)
+            .flatten()
+            .copied()
+            .collect();
+        let scale_to_dbfs = |src: &[i16], target_dbfs: f64| -> Vec<i16> {
+            let sq_sum: f64 = src.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            let cur_rms = (sq_sum / src.len().max(1) as f64).sqrt().max(1.0);
+            let target_rms = 10.0f64.powf(target_dbfs / 20.0) * 32768.0;
+            let gain = target_rms / cur_rms;
+            src.iter()
+                .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+
+        // 10 s of continuous -45 dBFS dialogue bleed over a quiet -55 dBFS office floor.
+        let bleed_unit = scale_to_dbfs(&active_samples, -45.0);
+        let wake_burst = scale_to_dbfs(&active_samples, -26.0);
+
+        let mut gate = WakeVadGate::new();
+        let mut total_frames = 0u64;
+        let mut neural_frames = 0u64;
+        let mut offset = 0usize;
+        for _ in 0..500 {
+            if offset + audio::FRAME_SAMPLES > bleed_unit.len() {
+                offset = 0;
+            }
+            let chunk = &bleed_unit[offset..offset + audio::FRAME_SAMPLES];
+            offset += audio::FRAME_SAMPLES;
+            let _ = gate.feed_with_media(chunk, true);
+            total_frames += 1;
+            if gate.neural_speech_active() {
+                neural_frames += 1;
+            }
+        }
+        let duty_pct = (neural_frames as f64 / total_frames as f64) * 100.0;
+        assert!(
+            duty_pct < 25.0,
+            "continuous -45 dBFS dialogue bleed must stay well below 25% neural eval duty, got {duty_pct:.2}% ({neural_frames}/{total_frames})"
+        );
+
+        // Overlaid -26 dBFS wake speech must STILL open neural_speech_active() cleanly.
+        let mut woke_neural = false;
+        for chunk in wake_burst
+            .chunks_exact(audio::FRAME_SAMPLES)
+            .take(40)
+        {
+            let _ = gate.feed_with_media(chunk, true);
+            if gate.neural_speech_active() {
+                woke_neural = true;
+                break;
+            }
+        }
+        assert!(
+            woke_neural,
+            "-26 dBFS overlaid wake speech must still open neural_speech_active() cleanly during sustained media bleed"
         );
     }
 

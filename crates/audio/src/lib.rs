@@ -88,6 +88,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("unsupported: {0}")]
     Unsupported(String),
+    #[error("media stream preempted by another media source")]
+    StreamPreempted,
     #[error("built without feature {0}")]
     Feature(&'static str),
 }

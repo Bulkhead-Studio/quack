@@ -182,7 +182,8 @@ pub type ExternalReceiverBlocker = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Callback handling YouTube Lounge remote volume queries/updates:
 /// `(Some(vol), _)` sets exact volume `0..=100`, `(None, Some(delta))` adjusts relative volume,
 /// and `(None, None)` reads the current `(volume_pct, muted)` state.
-pub type LoungeVolumeHandler = Arc<dyn Fn(Option<u8>, Option<i8>) -> (u8, bool) + Send + Sync>;
+pub type LoungeVolumeHandler =
+    Arc<dyn Fn(Option<u8>, Option<i8>, Option<bool>) -> (u8, bool) + Send + Sync>;
 
 /// Apply one Lounge command cleanly to `YouTubeService`, `YouTubePlayer`, and `DialServer`.
 pub async fn apply_lounge_command(
@@ -823,7 +824,7 @@ async fn run_lounge_loop(
         ui_wake();
 
         let mut sync_state = LoungePlaybackSyncState::default();
-        process_lounge_cmds(
+        if let Some(status) = process_lounge_cmds(
             init_cmds,
             &youtube,
             &player,
@@ -838,7 +839,24 @@ async fn run_lounge_loop(
             kids_mode_blocker.as_ref(),
             volume_handler.as_ref(),
         )
-        .await;
+        .await
+        {
+            log::info!(
+                event = "yt_lounge_session_expired",
+                status = status;
+                "YouTube Lounge initial POST ack returned expired session status; re-opening BrowserChannel"
+            );
+            if matches!(status, 401 | 403) {
+                force_token_refresh = true;
+            }
+            let pub_status = {
+                let mut st = runtime_state.lock().unwrap();
+                st.connected = false;
+                st.public_status()
+            };
+            youtube.set_lounge_public_status(pub_status);
+            continue;
+        }
 
         let mut sync_interval = tokio::time::interval(Duration::from_secs(1));
         sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -922,7 +940,7 @@ async fn run_lounge_loop(
                 }
             };
 
-            let mut received_any_frame = false;
+            let mut received_non_noop_frame = false;
             let mut last_stream_activity = tokio::time::Instant::now();
             loop {
                 let remaining_idle =
@@ -939,7 +957,7 @@ async fn run_lounge_loop(
                 let ev_res = tokio::select! {
                     _ = stop.notified() => return,
                     _ = sync_interval.tick(), if sync_state.active => {
-                        maybe_sync_lounge_playback(
+                        if let Some(status) = maybe_sync_lounge_playback(
                             &youtube,
                             &player,
                             &mut session,
@@ -948,17 +966,44 @@ async fn run_lounge_loop(
                             &device_id,
                             &screen_name,
                         )
-                        .await;
+                        .await
+                        {
+                            log::info!(
+                                event = "yt_lounge_session_expired",
+                                status = status;
+                                "YouTube Lounge playback sync POST returned expired session status; re-opening BrowserChannel"
+                            );
+                            if matches!(status, 401 | 403) {
+                                force_token_refresh = true;
+                            }
+                            let pub_status = {
+                                let mut st = runtime_state.lock().unwrap();
+                                st.connected = false;
+                                st.public_status()
+                            };
+                            youtube.set_lounge_public_status(pub_status);
+                            break 'session_loop;
+                        }
                         continue;
                     }
                     res = stream.next_event(&mut session, remaining_idle) => res,
                 };
                 match ev_res {
                     Ok(LoungeStreamEvent::Commands(cmds)) => {
-                        received_any_frame = true;
+                        let has_substantive = cmds.iter().any(|cmd| {
+                            !matches!(
+                                cmd,
+                                YouTubeLoungeCommand::Noop
+                                    | YouTubeLoungeCommand::SessionInit { .. }
+                                    | YouTubeLoungeCommand::GSessionId { .. }
+                            )
+                        });
+                        if has_substantive {
+                            received_non_noop_frame = true;
+                            rapid_eof_count = 0;
+                        }
                         last_stream_activity = tokio::time::Instant::now();
-                        rapid_eof_count = 0;
-                        process_lounge_cmds(
+                        if let Some(status) = process_lounge_cmds(
                             cmds,
                             &youtube,
                             &player,
@@ -973,7 +1018,24 @@ async fn run_lounge_loop(
                             kids_mode_blocker.as_ref(),
                             volume_handler.as_ref(),
                         )
-                        .await;
+                        .await
+                        {
+                            log::info!(
+                                event = "yt_lounge_session_expired",
+                                status = status;
+                                "YouTube Lounge command POST ack returned expired session status; re-opening BrowserChannel"
+                            );
+                            if matches!(status, 401 | 403) {
+                                force_token_refresh = true;
+                            }
+                            let pub_status = {
+                                let mut st = runtime_state.lock().unwrap();
+                                st.connected = false;
+                                st.public_status()
+                            };
+                            youtube.set_lounge_public_status(pub_status);
+                            break 'session_loop;
+                        }
                     }
                     Ok(LoungeStreamEvent::Ended(reason)) => {
                         let reason_str = match reason {
@@ -987,26 +1049,27 @@ async fn run_lounge_loop(
                             "YouTube Lounge stream ended; re-binding same SID"
                         );
                         if matches!(reason, LoungeStreamEnd::Eof)
-                            && !received_any_frame
                             && stream_opened_at.elapsed() < Duration::from_secs(1)
                         {
-                            rapid_eof_count = rapid_eof_count.saturating_add(1);
-                            if rapid_eof_count >= 3 {
-                                log::warn!(
-                                    event = "yt_lounge_stream_rapid_eof";
-                                    "YouTube Lounge stream closed rapidly 3 times; re-opening SID"
-                                );
-                                let pub_status = {
-                                    let mut st = runtime_state.lock().unwrap();
-                                    st.connected = false;
-                                    st.public_status()
-                                };
-                                youtube.set_lounge_public_status(pub_status);
-                                tokio::select! {
-                                    _ = stop.notified() => return,
-                                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                            if !received_non_noop_frame {
+                                rapid_eof_count = rapid_eof_count.saturating_add(1);
+                                if rapid_eof_count >= 3 {
+                                    log::warn!(
+                                        event = "yt_lounge_stream_rapid_eof";
+                                        "YouTube Lounge stream closed rapidly 3 times; re-opening SID"
+                                    );
+                                    let pub_status = {
+                                        let mut st = runtime_state.lock().unwrap();
+                                        st.connected = false;
+                                        st.public_status()
+                                    };
+                                    youtube.set_lounge_public_status(pub_status);
+                                    tokio::select! {
+                                        _ = stop.notified() => return,
+                                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                    }
+                                    break 'session_loop;
                                 }
-                                break 'session_loop;
                             }
                             tokio::select! {
                                 _ = stop.notified() => return,
@@ -1065,10 +1128,10 @@ async fn post_lounge_playback_state(
     lounge_token: &str,
     device_id: &str,
     screen_name: &str,
-) {
+) -> Option<u16> {
     let st = youtube.playback_state();
     let buffering = matches!(st.status, quack_agent::youtube::YouTubeStatus::Playing)
-        && !player.has_first_frame();
+        && !player.has_first_frame(st.video_id.as_deref());
     let code = lounge_state_code(&st, buffering);
     if let Err(err) = youtube
         .lounge_post_now_playing_state(
@@ -1086,7 +1149,7 @@ async fn post_lounge_playback_state(
             event = "yt_lounge_post_state_failed";
             "YouTube Lounge nowPlaying ack failed: {err}"
         );
-        return;
+        return err.is_session_expired().then(|| err.status_code()).flatten();
     }
     sync_state.last_video_id = st.video_id;
     sync_state.last_state_code = code;
@@ -1096,6 +1159,7 @@ async fn post_lounge_playback_state(
         sync_state.active = false;
         sync_state.active_list_id = None;
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1107,10 +1171,10 @@ async fn maybe_sync_lounge_playback(
     lounge_token: &str,
     device_id: &str,
     screen_name: &str,
-) {
+) -> Option<u16> {
     let st = youtube.playback_state();
     let buffering = matches!(st.status, quack_agent::youtube::YouTubeStatus::Playing)
-        && !player.has_first_frame();
+        && !player.has_first_frame(st.video_id.as_deref());
     let code = lounge_state_code(&st, buffering);
     let elapsed_secs = sync_state
         .last_sent_at
@@ -1125,7 +1189,7 @@ async fn maybe_sync_lounge_playback(
         || code != sync_state.last_state_code
         || (code == 1 && (drift >= 3 || elapsed_secs >= 5));
     if should_send {
-        post_lounge_playback_state(
+        return post_lounge_playback_state(
             youtube,
             player,
             session,
@@ -1136,6 +1200,7 @@ async fn maybe_sync_lounge_playback(
         )
         .await;
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1153,7 +1218,7 @@ async fn process_lounge_cmds(
     ui_wake: &(dyn Fn() + Send + Sync),
     kids_mode_blocker: Option<&ExternalReceiverBlocker>,
     volume_handler: Option<&LoungeVolumeHandler>,
-) {
+) -> Option<u16> {
     let is_blocked = || kids_mode_blocker.is_some_and(|f| f());
     let mut should_post_state = false;
     let mut pending_volume_ack: Option<(u8, bool)> = None;
@@ -1187,15 +1252,19 @@ async fn process_lounge_cmds(
             }
             YouTubeLoungeCommand::GetNowPlaying | YouTubeLoungeCommand::GetVolume => {
                 if let Some(handler) = volume_handler {
-                    pending_volume_ack = Some(handler(None, None));
+                    pending_volume_ack = Some(handler(None, None, None));
                 }
             }
-            YouTubeLoungeCommand::SetVolume { volume, delta } => {
+            YouTubeLoungeCommand::SetVolume {
+                volume,
+                delta,
+                muted,
+            } => {
                 if let Some(handler) = volume_handler {
                     if is_blocked() {
-                        pending_volume_ack = Some(handler(None, None));
+                        pending_volume_ack = Some(handler(None, None, None));
                     } else {
-                        pending_volume_ack = Some(handler(*volume, *delta));
+                        pending_volume_ack = Some(handler(*volume, *delta, *muted));
                     }
                 }
             }
@@ -1215,8 +1284,9 @@ async fn process_lounge_cmds(
             should_post_state = true;
         }
     }
+    let mut expired_status = None;
     if should_post_state {
-        post_lounge_playback_state(
+        expired_status = post_lounge_playback_state(
             youtube,
             player,
             session,
@@ -1227,7 +1297,8 @@ async fn process_lounge_cmds(
         )
         .await;
     }
-    if let Some((vol, muted)) = pending_volume_ack
+    if expired_status.is_none()
+        && let Some((vol, muted)) = pending_volume_ack
         && let Err(err) = youtube
             .lounge_post_volume(session, lounge_token, device_id, screen_name, vol, muted)
             .await
@@ -1236,7 +1307,9 @@ async fn process_lounge_cmds(
             event = "yt_lounge_post_volume_failed";
             "YouTube Lounge onVolumeChanged ack failed: {err}"
         );
+        expired_status = err.is_session_expired().then(|| err.status_code()).flatten();
     }
+    expired_status
 }
 
 fn now_unix_ms() -> u64 {
@@ -2470,14 +2543,25 @@ mod tests {
             Arc::new(|| {}),
             Arc::new(|| {}),
             None,
-            Some(Arc::new(move |vol, delta| {
+            Some(Arc::new(move |vol, delta, muted| {
                 let mut cur = vol_state_cb.lock().unwrap();
-                if let Some(v) = vol {
-                    cur.0 = v.min(100);
-                    cur.1 = cur.0 == 0;
-                } else if let Some(d) = delta {
-                    cur.0 = (cur.0 as i16 + d as i16).clamp(0, 100) as u8;
-                    cur.1 = cur.0 == 0;
+                let next_vol = if let Some(v) = vol {
+                    Some(v.min(100))
+                } else {
+                    delta.map(|d| (cur.0 as i16 + d as i16).clamp(0, 100) as u8)
+                };
+                match (next_vol, muted) {
+                    (Some(0), _) | (_, Some(true)) => {
+                        cur.1 = true;
+                    }
+                    (Some(v), _) => {
+                        cur.0 = v;
+                        cur.1 = false;
+                    }
+                    (None, Some(false)) => {
+                        cur.1 = false;
+                    }
+                    (None, None) => {}
                 }
                 *cur
             })),

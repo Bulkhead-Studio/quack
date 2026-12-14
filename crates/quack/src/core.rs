@@ -2400,8 +2400,6 @@ impl Core {
             ev.wake_engine = Some("whisper_wake".to_string());
             ev.wake_phrase_id = Some(crate::wake_thread::redacted_wake_id(pid).to_string());
             ev.feedback = Some(fb);
-            ev.eval_duty_pct = Some(snap.eval_duty_pct);
-            ev.eval_total_cpu_pct = Some(snap.eval_total_cpu_pct);
             ev.adapt_pos = Some(snap.adapt_pos);
             ev.adapt_fp = Some(snap.adapt_fp);
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
@@ -2976,7 +2974,6 @@ impl Core {
         }
         let yt = self.quack.runtime().ctx.youtube.playback_state();
         matches!(yt.status, quack_agent::youtube::YouTubeStatus::Playing)
-            || crate::ui::webview::youtube_active()
     }
 
     /// The local stop-word detector runs while a timer/alarm rings, a Sound Pack clip plays,
@@ -3231,8 +3228,6 @@ impl Core {
             });
             ev.score = Some(d.score);
             ev.threshold = Some(d.threshold);
-            ev.eval_duty_pct = Some(snap.eval_duty_pct);
-            ev.eval_total_cpu_pct = Some(snap.eval_total_cpu_pct);
             ev.adapt_pos = Some(snap.adapt_pos);
             ev.adapt_fp = Some(snap.adapt_fp);
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;

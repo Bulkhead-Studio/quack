@@ -64,8 +64,10 @@ pub(crate) struct StreamBuf {
     pub finished: bool,
     /// Set by `Stream::flush()`: tells the mixer to restart buffering cleanly on the next push.
     pub flushed: bool,
-    /// Set by `Stream::abort()`: unblocks any bounded voice-stream pusher immediately.
+    /// Set by `Stream::abort()` or mixer stop: unblocks any bounded voice-stream pusher immediately.
     pub closed: bool,
+    /// Set when another `AudioRail::Media` source preempts this voice in `MixBus::add`.
+    pub preempted: bool,
 }
 
 pub(crate) struct StreamShared {
@@ -151,7 +153,24 @@ impl AudioRail {
 struct FadeState {
     left: usize,
     total: usize,
+    start_gain: f32,
     log: bool,
+}
+
+impl FadeState {
+    #[inline]
+    fn current_gain(&self) -> f32 {
+        if self.log {
+            if self.left <= 1 {
+                0.0
+            } else {
+                let progress = 1.0 - (self.left as f32 / self.total.max(1) as f32);
+                self.start_gain * 10f32.powf(-3.0 * progress)
+            }
+        } else {
+            self.start_gain * (self.left as f32 / self.total.max(1) as f32)
+        }
+    }
 }
 
 enum Done {
@@ -182,6 +201,8 @@ struct State {
     acc_alarm: Vec<f32>,
     acc_other: Vec<f32>,
     tmp: Vec<f32>,
+    /// Reusable mono scratch buffer for the silent QA tap (zero per-period heap allocations).
+    tap_scratch: Vec<i16>,
     /// Last applied voice-ducking multiplier on `AudioRail::Media` for click-free per-block ramps.
     voice_media_duck_now: f32,
 }
@@ -195,6 +216,7 @@ impl Default for State {
             acc_alarm: Vec::new(),
             acc_other: Vec::new(),
             tmp: Vec::new(),
+            tap_scratch: Vec::new(),
             voice_media_duck_now: 1.0,
         }
     }
@@ -590,14 +612,25 @@ impl MixBus {
         if rail == AudioRail::Media {
             // System-level single-media invariant: at most one `AudioRail::Media` owner plays at a
             // time (Voice, Alarm, and Earcon rails remain independent). Any prior Media voice
-            // smoothly fades out over 10 ms and closes so competing receivers can never overlap.
+            // smoothly fades out from its instantaneous gain over 10 ms and closes so competing
+            // receivers (including long sleep-timer fades) can never overlap or click.
             for v in st.voices.iter_mut() {
-                if v.rail == AudioRail::Media && v.fade.is_none() {
-                    v.fade = Some(FadeState {
-                        left: fade,
-                        total: fade,
-                        log: false,
-                    });
+                if v.rail == AudioRail::Media {
+                    if let Kind::Stream { shared, .. } = &v.kind {
+                        let mut b = lock(&shared.buf);
+                        b.preempted = true;
+                        drop(b);
+                        shared.space_cond.notify_all();
+                    }
+                    if v.fade.as_ref().is_none_or(|f| f.left > fade) {
+                        let start_gain = v.fade.map_or(1.0, |f| f.current_gain());
+                        v.fade = Some(FadeState {
+                            left: fade,
+                            total: fade,
+                            start_gain,
+                            log: false,
+                        });
+                    }
                 }
             }
         }
@@ -614,11 +647,13 @@ impl MixBus {
         for v in st
             .voices
             .iter_mut()
-            .filter(|v| v.id == id && v.fade.is_none())
+            .filter(|v| v.id == id && v.fade.as_ref().is_none_or(|f| f.left > fade))
         {
+            let start_gain = v.fade.map_or(1.0, |f| f.current_gain());
             v.fade = Some(FadeState {
                 left: fade,
                 total: fade,
+                start_gain,
                 log: false,
             });
         }
@@ -633,11 +668,13 @@ impl MixBus {
         for v in st
             .voices
             .iter_mut()
-            .filter(|v| v.id == id && v.fade.is_none())
+            .filter(|v| v.id == id && v.fade.as_ref().is_none_or(|f| f.left > fade))
         {
+            let start_gain = v.fade.map_or(1.0, |f| f.current_gain());
             v.fade = Some(FadeState {
                 left: fade,
                 total: fade,
+                start_gain,
                 log: true,
             });
         }
@@ -648,10 +685,16 @@ impl MixBus {
     pub fn stop_all(&self) {
         let fade = self.fade_frames();
         let mut st = lock(&self.state);
-        for v in st.voices.iter_mut().filter(|v| v.fade.is_none()) {
+        for v in st
+            .voices
+            .iter_mut()
+            .filter(|v| v.fade.as_ref().is_none_or(|f| f.left > fade))
+        {
+            let start_gain = v.fade.map_or(1.0, |f| f.current_gain());
             v.fade = Some(FadeState {
                 left: fade,
                 total: fade,
+                start_gain,
                 log: false,
             });
         }
@@ -758,6 +801,7 @@ impl MixBus {
             acc_alarm,
             acc_other,
             tmp,
+            tap_scratch,
             voice_media_duck_now,
             ..
         } = &mut *st;
@@ -800,16 +844,7 @@ impl MixBus {
             let mut stopped = false;
             if let Some(fade) = v.fade.as_mut() {
                 for s in buf[..n].iter_mut() {
-                    let g = if fade.log {
-                        if fade.left <= 1 {
-                            0.0
-                        } else {
-                            let progress = 1.0 - (fade.left as f32 / fade.total.max(1) as f32);
-                            10f32.powf(-3.0 * progress)
-                        }
-                    } else {
-                        fade.left as f32 / fade.total.max(1) as f32
-                    };
+                    let g = fade.current_gain();
                     *s *= g;
                     fade.left = fade.left.saturating_sub(1);
                 }
@@ -888,10 +923,13 @@ impl MixBus {
         let silent = self.silent_output.load(Ordering::Acquire);
         let mut sum = 0f64;
         let mut peak = 0i32;
-        let mut tap_mono: Option<Vec<i16>> = {
-            let tap = lock(&self.tap);
-            tap.enabled.then(|| Vec::with_capacity(frames))
-        };
+        let tap_enabled = lock(&self.tap).enabled;
+        if tap_enabled {
+            tap_scratch.clear();
+            if tap_scratch.capacity() < frames {
+                tap_scratch.reserve(frames - tap_scratch.len());
+            }
+        }
         for ((frame, &a_alarm), &a_other) in out
             .chunks_exact_mut(channels)
             .zip(acc_alarm.iter())
@@ -900,8 +938,8 @@ impl MixBus {
             let s = soft_limit_minus_2dbfs(a_alarm * alarm_vol + a_other * other_vol);
             sum += (s as f64) * (s as f64);
             peak = peak.max((s as i32).abs());
-            if let Some(mono) = tap_mono.as_mut() {
-                mono.push(s);
+            if tap_enabled {
+                tap_scratch.push(s);
             }
             if silent {
                 frame.fill(0);
@@ -909,18 +947,11 @@ impl MixBus {
                 frame.fill(s);
             }
         }
-        res.active_audio = !silent && peak > 0;
-        let normal_busy = peak > 0 || !st.voices.is_empty();
-        st.pos = p1;
-        drop(st);
-        if let Some(us) = &self.ultrasonic {
-            us.mix_period(out, channels, self.rate, silent || muted, normal_busy);
-        }
-        if let Some(mono) = tap_mono {
+        if tap_enabled {
             let mut tap = lock(&self.tap);
             if tap.enabled {
                 let cap = tap.capacity.max(1);
-                for s in mono {
+                for &s in tap_scratch.iter() {
                     if tap.samples.len() >= cap {
                         tap.samples.pop_front();
                     }
@@ -933,6 +964,13 @@ impl MixBus {
                     tap.peak = tap.peak.max((s as i32).abs());
                 }
             }
+        }
+        res.active_audio = !silent && peak > 0;
+        let normal_busy = peak > 0 || !st.voices.is_empty();
+        st.pos = p1;
+        drop(st);
+        if let Some(us) = &self.ultrasonic {
+            us.mix_period(out, channels, self.rate, silent || muted, normal_busy);
         }
         self.out_rms.store(
             (crate::stats::dbfs(sum, frames as u64) as f32).to_bits(),

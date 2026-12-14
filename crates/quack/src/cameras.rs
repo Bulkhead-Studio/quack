@@ -1503,9 +1503,23 @@ fn read_audio(mut file: File, shared: &TileShared, player: &Player) {
             stream
         });
         if stream.queued() <= MAX_AUDIO_QUEUE && stream.push(&buf[..n]).is_err() {
+            // Auto-mute the preempted/closed camera tile so subsequent pipe chunks do not
+            // re-open a Media stream every 21 ms and ping-pong the MixBus.
+            audio.gain = 0.0;
             audio.abort();
         }
     }
+}
+
+/// QA helper: drive the production camera audio pipe reader with an initial gain and return
+/// `(final_gain, had_open_stream)` after `file` hits EOF.
+#[cfg(feature = "qa")]
+pub fn qa_run_camera_audio_pipe(file: File, initial_gain: f32, player: &Player) -> (f32, bool) {
+    let shared = TileShared::default();
+    shared.audio.lock().unwrap().gain = initial_gain;
+    read_audio(file, &shared, player);
+    let audio = shared.audio.lock().unwrap();
+    (audio.gain, audio.stream.is_some())
 }
 
 fn read_dma(path: &Path, shared: &TileShared, done: &AtomicBool) {

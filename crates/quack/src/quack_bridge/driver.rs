@@ -791,8 +791,12 @@ impl QuackUiDriver {
         self.project_music(screen);
         self.last_music_revision = self.controller.runtime.ctx.music.state_revision();
         self.project_youtube(screen);
+        let yt_playing = matches!(
+            self.controller.runtime.ctx.youtube.playback_state().status,
+            quack_agent::youtube::YouTubeStatus::Playing
+        );
         let external_media_playing = (self.quack_music_active && !screen.get_music_paused())
-            || crate::ui::webview::youtube_active()
+            || yt_playing
             || screen.get_mirror_active();
         if external_media_playing != self.last_external_media_playing || mirror_entered {
             self.last_external_media_playing = external_media_playing;

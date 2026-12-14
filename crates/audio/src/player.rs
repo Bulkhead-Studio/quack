@@ -535,6 +535,9 @@ impl Stream {
         if let Some(cap) = self.shared.max_frames {
             let mut b = lock(&self.shared.buf);
             while !produced.is_empty() {
+                if b.preempted {
+                    return Err(Error::StreamPreempted);
+                }
                 if b.closed || self.done.load(Ordering::Relaxed) {
                     return Err(Error::Unsupported(
                         "stream closed while waiting for voice queue capacity".into(),
@@ -558,6 +561,9 @@ impl Stream {
             }
         } else {
             let mut b = lock(&self.shared.buf);
+            if b.preempted {
+                return Err(Error::StreamPreempted);
+            }
             if b.closed || self.done.load(Ordering::Relaxed) {
                 return Err(Error::Unsupported("stream closed by mixer".into()));
             }

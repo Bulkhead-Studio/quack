@@ -162,6 +162,7 @@ typedef struct {
     pthread_mutex_t render_lock;
     pthread_cond_t render_cond;
     bool render_dirty;
+    bool render_eos_pending;
     bool render_stop;
 
     pthread_mutex_t audio_lock;
@@ -749,6 +750,8 @@ static bool init_gpu_slots(PlayerApp *app, int w, int h) {
             destroy_frame_slots(app);
             return false;
         }
+        /* Mark slot active immediately so destroy_frame_slots() frees bo/fd/EGL/GL on any partial failure. */
+        s->active = true;
         s->fd = gbm_bo_get_fd(s->bo);
         if (s->fd < 0) {
             destroy_frame_slots(app);
@@ -809,11 +812,9 @@ static bool init_gpu_slots(PlayerApp *app, int w, int h) {
         GLenum fb_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
-            s->active = true;
             destroy_frame_slots(app);
             return false;
         }
-        s->active = true;
     }
     app->slot_w = w;
     app->slot_h = h;
@@ -1070,9 +1071,9 @@ static void *render_thread_main(void *arg) {
     bool frame_retry_needed = false;
     for (;;) {
         pthread_mutex_lock(&app->render_lock);
-        while (!app->render_dirty && !app->render_stop) {
+        while (!app->render_dirty && !app->render_eos_pending && !app->render_stop) {
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 50 * 1000000L;
             if (ts.tv_nsec >= 1000000000L) {
                 ts.tv_sec += 1;
@@ -1082,6 +1083,8 @@ static void *render_thread_main(void *arg) {
             if (rc == ETIMEDOUT) break;
         }
         bool stopping = app->render_stop;
+        bool send_eos = app->render_eos_pending;
+        app->render_eos_pending = false;
         app->render_dirty = false;
         pthread_mutex_unlock(&app->render_lock);
 
@@ -1091,6 +1094,9 @@ static void *render_thread_main(void *arg) {
 
         bool had_client = app->client_fd >= 0;
         accept_or_drain_video_client(app);
+        if (send_eos && app->client_fd >= 0) {
+            (void)send_socket_msg(app, CMD_EOS, NULL, 0, -1);
+        }
         /* Returning to a paused video opens a new socket without an mpv callback. */
         bool new_client = !had_client && app->client_fd >= 0;
         uint64_t flags = mpv_render_context_update(app->render_ctx);
@@ -2070,9 +2076,11 @@ static void process_mpv_events(PlayerApp *app) {
                 fprintf(stdout, "@yt {\"event\":\"eos\",\"pcm_bytes\":%llu}\n", pcm_bytes);
                 fflush(stdout);
                 pthread_mutex_unlock(&app->stdout_lock);
-                if (app->client_fd >= 0) {
-                    (void)send_socket_msg(app, CMD_EOS, NULL, 0, -1);
-                }
+                pthread_mutex_lock(&app->render_lock);
+                app->render_eos_pending = true;
+                app->render_dirty = true;
+                pthread_cond_signal(&app->render_cond);
+                pthread_mutex_unlock(&app->render_lock);
                 emit_state(app, "stopped");
             } else if (ef->reason == MPV_END_FILE_REASON_ERROR) {
                 set_audio_flags(app, 0, 0, 1);
@@ -2215,7 +2223,13 @@ int main(int argc, char **argv) {
     app.apipe[0] = app.apipe[1] = -1;
     pthread_mutex_init(&app.slot_lock, NULL);
     pthread_mutex_init(&app.render_lock, NULL);
-    pthread_cond_init(&app.render_cond, NULL);
+    {
+        pthread_condattr_t render_cond_attr;
+        pthread_condattr_init(&render_cond_attr);
+        (void)pthread_condattr_setclock(&render_cond_attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&app.render_cond, &render_cond_attr);
+        pthread_condattr_destroy(&render_cond_attr);
+    }
     pthread_mutex_init(&app.audio_lock, NULL);
     pthread_mutex_init(&app.stdout_lock, NULL);
     pthread_mutex_init(&app.stats_lock, NULL);

@@ -5807,11 +5807,13 @@ impl YouTubeService {
             false,
         )
         .await
+        .map_err(|e| e.to_string())
     }
 
     /// Post `nowPlaying` + `onStateChange` back to the mobile YouTube Lounge session.
     /// When `buffering` is true while `state.status == Playing`, reports Lounge state `3`
     /// (Buffering) so the mobile scrubber waits instead of racing ahead during initial load.
+    /// Commits `session.rid` and `session.ofs` ONLY after HTTP 2xx success.
     #[allow(clippy::too_many_arguments)]
     pub async fn lounge_post_now_playing_state(
         &self,
@@ -5822,10 +5824,10 @@ impl YouTubeService {
         state: &YouTubePlaybackState,
         list_id: Option<&str>,
         buffering: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), LoungePostError> {
         let clean_base = self.innertube_base_url.trim_end_matches('/');
-        let rid_str = session.rid.to_string();
-        session.rid = session.rid.saturating_add(1);
+        let next_rid = session.rid;
+        let rid_str = next_rid.to_string();
         let query = form_encode(&[
             ("device", "LOUNGE_SCREEN"),
             ("id", device_id),
@@ -5841,7 +5843,8 @@ impl YouTubeService {
             ("t", "1"),
         ]);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
-        let body = build_lounge_now_playing_form(session, state, list_id, buffering);
+        let mut draft = session.clone();
+        let body = build_lounge_now_playing_form(&mut draft, state, list_id, buffering);
         let resp = self
             .http
             .post(&url)
@@ -5853,15 +5856,19 @@ impl YouTubeService {
             .body(body)
             .send()
             .await
-            .map_err(|e| format!("lounge post state error: {}", e.without_url()))?;
-        if !resp.status().is_success() {
-            return Err(format!("lounge post state HTTP {}", resp.status()));
+            .map_err(|e| LoungePostError::Transport(format!("lounge post state error: {}", e.without_url())))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(LoungePostError::HttpStatus(status.as_u16()));
         }
+        session.rid = next_rid.saturating_add(1);
+        session.ofs = draft.ofs;
         Ok(())
     }
 
     /// Post `onVolumeChanged` back to the mobile YouTube Lounge session so hardware volume
     /// buttons on the casting phone stay enabled and synced with the device speaker.
+    /// Commits `session.rid` and `session.ofs` ONLY after HTTP 2xx success.
     pub async fn lounge_post_volume(
         &self,
         session: &mut YouTubeLoungeBindSession,
@@ -5870,10 +5877,10 @@ impl YouTubeService {
         screen_name: &str,
         volume: u8,
         muted: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), LoungePostError> {
         let clean_base = self.innertube_base_url.trim_end_matches('/');
-        let rid_str = session.rid.to_string();
-        session.rid = session.rid.saturating_add(1);
+        let next_rid = session.rid;
+        let rid_str = next_rid.to_string();
         let query = form_encode(&[
             ("device", "LOUNGE_SCREEN"),
             ("id", device_id),
@@ -5889,7 +5896,8 @@ impl YouTubeService {
             ("t", "1"),
         ]);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
-        let body = build_lounge_volume_form(session, volume, muted);
+        let mut draft = session.clone();
+        let body = build_lounge_volume_form(&mut draft, volume, muted);
         let resp = self
             .http
             .post(&url)
@@ -5901,10 +5909,13 @@ impl YouTubeService {
             .body(body)
             .send()
             .await
-            .map_err(|e| format!("lounge post volume error: {}", e.without_url()))?;
-        if !resp.status().is_success() {
-            return Err(format!("lounge post volume HTTP {}", resp.status()));
+            .map_err(|e| LoungePostError::Transport(format!("lounge post volume error: {}", e.without_url())))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(LoungePostError::HttpStatus(status.as_u16()));
         }
+        session.rid = next_rid.saturating_add(1);
+        session.ofs = draft.ofs;
         Ok(())
     }
 }
@@ -7628,6 +7639,36 @@ impl YouTubeLoungeStream {
     }
 }
 
+/// Structured failure returned by YouTube Lounge POST ack calls so callers can distinguish
+/// expired BrowserChannel sessions (`400`/`401`/`403`/`410`) from transient transport/5xx errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoungePostError {
+    HttpStatus(u16),
+    Transport(String),
+}
+
+impl LoungePostError {
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus(code) => Some(*code),
+            Self::Transport(_) => None,
+        }
+    }
+
+    pub fn is_session_expired(&self) -> bool {
+        matches!(self, Self::HttpStatus(400 | 401 | 403 | 410))
+    }
+}
+
+impl std::fmt::Display for LoungePostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus(code) => write!(f, "lounge post HTTP {code}"),
+            Self::Transport(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Decoded remote-control command arriving from a paired mobile YouTube app over Lounge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YouTubeLoungeCommand {
@@ -7648,6 +7689,7 @@ pub enum YouTubeLoungeCommand {
     SetVolume {
         volume: Option<u8>,
         delta: Option<i8>,
+        muted: Option<bool>,
     },
     GetVolume,
     Noop,
@@ -8045,7 +8087,20 @@ fn parse_lounge_command_array(cmd_arr: &[Value]) -> Option<YouTubeLoungeCommand>
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).map(|f| f.round() as i64))
                 })
                 .map(|d| d.clamp(-100, 100) as i8);
-            Some(YouTubeLoungeCommand::SetVolume { volume, delta })
+            let muted = obj.and_then(|o| o.get("muted")).and_then(|v| {
+                v.as_bool().or_else(|| {
+                    v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    })
+                })
+            });
+            Some(YouTubeLoungeCommand::SetVolume {
+                volume,
+                delta,
+                muted,
+            })
         }
         "getVolume" => Some(YouTubeLoungeCommand::GetVolume),
         "noop" => Some(YouTubeLoungeCommand::Noop),
@@ -8950,6 +9005,7 @@ mod tests {
                 YouTubeLoungeCommand::SetVolume {
                     volume: Some(45),
                     delta: Some(-5),
+                    muted: None,
                 },
                 YouTubeLoungeCommand::GetVolume,
             ]

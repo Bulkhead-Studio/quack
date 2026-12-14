@@ -1599,8 +1599,9 @@ impl Music {
         let pi_uuid = ensure_airplay_pi_uuid(&self.0.dir);
         let feature_rank = uxplay_gst_plugin_feature_rank(self.0.cfg.hls);
         c.args(&args)
-            // GStreamer's warnings and errors on stderr (the RAM debug log), without colours.
-            .env("GST_DEBUG", "2")
+            // GStreamer's warnings and errors on stderr (the RAM debug log), without colours,
+            // silencing noisy HLS demux/packetizer WARN floods while preserving ERRORs.
+            .env("GST_DEBUG", "2,adaptivedemux:1,hlsdemux:1,mpegtspacketizer:1")
             .env("GST_DEBUG_NO_COLOR", "1")
             // WHY: Qualcomm Venus `v4l2h264dec` deadlocks inside GStreamer `playbin` on HLS
             // flushing seeks (`hls_requested_start_position` / scrub) on 1080p streams (`itag/270`),
@@ -1934,7 +1935,28 @@ impl Music {
             return;
         }
         if let Some(s) = &st.stream {
-            let _ = s.push(data);
+            if let Err(err) = s.push(data) {
+                log::info!(
+                    event = "airplay_audio_preempted",
+                    preempted = matches!(err, audio::Error::StreamPreempted);
+                    "AirPlay PCM stream closed/preempted; releasing playback cleanly"
+                );
+                if let Some(old) = st.stream.take() {
+                    old.abort();
+                }
+                st.pcm_stopped = true;
+                st.opened = None;
+                st.now.audio_latency_ms = 0;
+                if SPECTRUM {
+                    let (b, p) = st.spectrum.silence();
+                    (self.0.events)(MusicEvent::Spectrum(b, p));
+                }
+                if st.now.playing {
+                    st.now.set_playing(false);
+                    (self.0.events)(MusicEvent::Now(st.now.clone()));
+                }
+                return;
+            }
             let queued_ms = s.queued().as_millis() as u64;
             if queued_ms.abs_diff(st.now.audio_latency_ms) >= 50 {
                 st.now.audio_latency_ms = queued_ms;
@@ -2426,21 +2448,56 @@ fn debug_log_line(line: &str) {
     }
 }
 
-/// Reads `\n`-delimited lines, replacing invalid UTF-8 sequences instead of aborting on decode errors.
-fn for_each_lossy_line<R: std::io::BufRead>(mut reader: R, mut on_line: impl FnMut(String)) {
+/// Maximum buffered length for a single `uxplay` stdout/stderr line before draining to `\n`.
+pub const MAX_UXPLAY_LINE_BYTES: usize = 16 * 1024;
+
+/// Reads `\n`-delimited lines, replacing invalid UTF-8 sequences instead of aborting on decode
+/// errors and capping per-line memory at [`MAX_UXPLAY_LINE_BYTES`] (draining excess bytes until
+/// the next `\n` or EOF so malformed streams cannot OOM the appliance).
+pub fn for_each_lossy_line<R: std::io::BufRead>(mut reader: R, mut on_line: impl FnMut(String)) {
     let mut buf = Vec::new();
+    let mut truncated = false;
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) => {
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
+        let chunk = match reader.fill_buf() {
+            Ok(&[]) => {
+                if !buf.is_empty() || truncated {
+                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                        buf.pop();
+                    }
+                    on_line(String::from_utf8_lossy(&buf).into_owned());
+                    buf.clear();
                 }
-                on_line(String::from_utf8_lossy(&buf).into_owned());
+                break;
             }
+            Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
+        };
+        let (consume_len, saw_newline) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !truncated {
+            let data = if saw_newline {
+                &chunk[..consume_len - 1]
+            } else {
+                &chunk[..consume_len]
+            };
+            let room = MAX_UXPLAY_LINE_BYTES.saturating_sub(buf.len());
+            let take = data.len().min(room);
+            buf.extend_from_slice(&data[..take]);
+            if take < data.len() {
+                truncated = true;
+            }
+        }
+        reader.consume(consume_len);
+        if saw_newline {
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            on_line(String::from_utf8_lossy(&buf).into_owned());
+            buf.clear();
+            truncated = false;
         }
     }
 }
@@ -2463,9 +2520,32 @@ fn log_uxplay(line: &str) {
     }
 }
 
+/// Returns `true` for known harmless GStreamer HLS `WARN` lines that flood stderr during normal
+/// AirPlay HLS playback while still keeping real `ERROR`/`CRITICAL`/`not-negotiated`/`*** ERROR`
+/// lines flagged as problems.
+pub fn is_benign_uxplay_warning(line: &str) -> bool {
+    if line.starts_with("*** ERROR")
+        || [" ERROR ", "CRITICAL", "not-negotiated"]
+            .iter()
+            .any(|w| line.contains(w))
+    {
+        return false;
+    }
+    [
+        "Bitrate for fragment not available",
+        "section discontinuity",
+        "mpegts_packetizer_push_section",
+    ]
+    .iter()
+    .any(|w| line.contains(w))
+}
+
 /// A line worth the journal: UxPlay's `*** ERROR`/`*** WARNING` lines, GStreamer's ERROR, WARN
 /// and CRITICAL ones (`GST_DEBUG=2`), and failure words from the HLS/RAOP code paths.
 pub fn is_problem(line: &str) -> bool {
+    if is_benign_uxplay_warning(line) {
+        return false;
+    }
     if line.starts_with("*** ERROR") || line.starts_with("*** WARNING") {
         return true;
     }

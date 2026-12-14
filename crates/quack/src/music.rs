@@ -285,6 +285,102 @@ pub fn write_librespot_onevent_script(state_dir: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+fn pump_spotify_pcm_pipe(
+    mut pipe: impl Read,
+    stop_pcm: &AtomicBool,
+    music_pcm: &MusicService,
+    pcm_provider_id: &str,
+    player: &Player,
+    blocker_pcm: &Mutex<Option<KidsModeBlocker>>,
+    dirty_pcm: Option<&Arc<AtomicBool>>,
+) {
+    let mut buf = [0u8; 4096];
+    let mut active_stream: Option<Stream> = None;
+    let mut was_audible = false;
+    let mut preempted_until_rearm = false;
+    let mut was_kids_blocked = false;
+    while !stop_pcm.load(Ordering::Relaxed) {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let kids_blocked = is_kids_mode_blocked(blocker_pcm);
+                if kids_blocked {
+                    // Drop incoming Spotify Connect PCM cleanly with zero audio leak while
+                    // continuing to drain the pipe so `librespot` cannot wedge.
+                    if let Some(stream) = active_stream.take() {
+                        stream.abort();
+                    }
+                    was_audible = false;
+                    preempted_until_rearm = false;
+                    if !was_kids_blocked {
+                        was_kids_blocked = true;
+                        let _ = music_pcm.stop_receiver(pcm_provider_id);
+                        if let Some(dirty) = dirty_pcm {
+                            dirty.store(true, Ordering::Release);
+                        }
+                        log::info!(
+                            event = "kids_external_receiver_blocked",
+                            receiver = "spotify";
+                            "blocked Spotify Connect PCM playback due to Kids Mode"
+                        );
+                    }
+                    continue;
+                }
+                was_kids_blocked = false;
+                let np = music_pcm.now_playing();
+                let audible = spotify_pcm_gate_should_play(&np, pcm_provider_id, false);
+                if !audible {
+                    // Drain pipe without holding a MixBus Media stream so muted/inactive
+                    // Spotify never preempts another Media owner.
+                    if let Some(stream) = active_stream.take() {
+                        stream.abort();
+                    }
+                    was_audible = false;
+                    preempted_until_rearm = false;
+                    continue;
+                }
+                if !was_audible {
+                    preempted_until_rearm = false;
+                }
+                was_audible = true;
+                if preempted_until_rearm {
+                    continue;
+                }
+                let stream = active_stream.get_or_insert_with(|| {
+                    let s = player.open_stream(SPOTIFY_PCM);
+                    s.set_gain(1.0);
+                    s
+                });
+                if let Err(err) = stream.push(&buf[..n]) {
+                    log::info!(
+                        event = "spotify_pcm_stream_preempted",
+                        preempted = matches!(err, audio::Error::StreamPreempted);
+                        "Spotify Connect PCM stream closed/preempted; dropping stream while draining pipe"
+                    );
+                    if let Some(stream) = active_stream.take() {
+                        stream.abort();
+                    }
+                    preempted_until_rearm = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// QA helper: pump raw PCM bytes through the production Spotify Connect pipe handler.
+#[cfg(feature = "qa")]
+pub fn qa_pump_spotify_pcm(
+    pipe: impl Read,
+    music: &MusicService,
+    provider_id: &str,
+    player: &Player,
+) {
+    let stop = AtomicBool::new(false);
+    let blocker = Mutex::new(None);
+    pump_spotify_pcm_pipe(pipe, &stop, music, provider_id, player, &blocker, None);
+}
+
 /// Supervised `librespot` child process + PCM drain thread + Unix-socket event listener.
 pub struct SpotifyConnectSupervisor {
     stop: Arc<AtomicBool>,
@@ -388,64 +484,19 @@ impl SpotifyConnectSupervisor {
         let pcm_provider_id = provider_id.clone();
         let blocker_pcm = Arc::clone(&blocker_slot);
         let dirty_pcm = ui_dirty.clone();
-        let pcm_thread = stdout.map(|mut pipe| {
+        let pcm_thread = stdout.map(|pipe| {
             thread::Builder::new()
                 .name("spotify-pcm".into())
                 .spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    let mut active_stream: Option<Stream> = None;
-                    let mut last_audible = true;
-                    let mut was_kids_blocked = false;
-                    while !stop_pcm.load(Ordering::Relaxed) {
-                        match pipe.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                let kids_blocked = is_kids_mode_blocked(&blocker_pcm);
-                                if kids_blocked {
-                                    // Drop incoming Spotify Connect PCM cleanly with zero audio leak
-                                    // while continuing to drain the pipe so `librespot` cannot wedge.
-                                    if let Some(stream) = active_stream.take() {
-                                        stream.abort();
-                                    }
-                                    last_audible = false;
-                                    if !was_kids_blocked {
-                                        was_kids_blocked = true;
-                                        let _ = music_pcm.stop_receiver(&pcm_provider_id);
-                                        if let Some(ref dirty) = dirty_pcm {
-                                            dirty.store(true, Ordering::Release);
-                                        }
-                                        log::info!(
-                                            event = "kids_external_receiver_blocked",
-                                            receiver = "spotify";
-                                            "blocked Spotify Connect PCM playback due to Kids Mode"
-                                        );
-                                    }
-                                    continue;
-                                }
-                                was_kids_blocked = false;
-                                let np = music_pcm.now_playing();
-                                let audible = spotify_pcm_gate_should_play(
-                                    &np,
-                                    &pcm_provider_id,
-                                    false,
-                                );
-                                let stream = active_stream.get_or_insert_with(|| {
-                                    let s = player.open_stream(SPOTIFY_PCM);
-                                    s.set_gain(if audible { 1.0 } else { 0.0 });
-                                    last_audible = audible;
-                                    s
-                                });
-                                if audible != last_audible {
-                                    stream.set_gain(if audible { 1.0 } else { 0.0 });
-                                    last_audible = audible;
-                                }
-                                // Always drain the pipe even if muted/ducked so Spotify clients
-                                // never stall and auto-skip tracks.
-                                let _ = stream.push(&buf[..n]);
-                            }
-                            Err(_) => break,
-                        }
-                    }
+                    pump_spotify_pcm_pipe(
+                        pipe,
+                        &stop_pcm,
+                        &music_pcm,
+                        &pcm_provider_id,
+                        &player,
+                        &blocker_pcm,
+                        dirty_pcm.as_ref(),
+                    );
                 })
                 .expect("spawn spotify-pcm")
         });
@@ -1691,7 +1742,13 @@ impl NativeAudioPlayer {
                         .iter()
                         .flat_map(|v| v.to_le_bytes())
                         .collect();
-                    if stream.push(&pcm).is_err() {
+                    if let Err(err) = stream.push(&pcm) {
+                        log::info!(
+                            event = "native_audio_stream_closed",
+                            preempted = matches!(err, audio::Error::StreamPreempted);
+                            "native Symphonia stream closed/preempted; stopping without EOF"
+                        );
+                        cancel.store(true, Ordering::Release);
                         break;
                     }
                     cursor.store(end, Ordering::Release);
@@ -1967,8 +2024,22 @@ impl NativeAudioPlayer {
                         continue;
                     }
                     let stream = stream_holder.lock().unwrap();
-                    if !stream.as_ref().is_some_and(|s| s.push(&pcm[..n]).is_ok()) {
-                        break;
+                    match stream.as_ref() {
+                        Some(s) => {
+                            if let Err(err) = s.push(&pcm[..n]) {
+                                log::info!(
+                                    event = "native_audio_stream_closed",
+                                    preempted = matches!(err, audio::Error::StreamPreempted);
+                                    "native audio stream closed/preempted; stopping without EOF/Error"
+                                );
+                                cancel.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        None => {
+                            cancel.store(true, Ordering::Release);
+                            break;
+                        }
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
