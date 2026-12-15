@@ -7112,6 +7112,19 @@ You are Quack.\n\n\
                                             false,
                                             br#"{"type":"output_transcript.added","item":{"text":"Fresh reply!"}}"#,
                                         );
+                                    } else if phase == 2 {
+                                        streaming_audio = false;
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"turn.done","turn":{"role":"user","transcript":"Hello again"}}"#,
+                                        );
+                                    } else if phase == 3 {
+                                        streaming_audio = true;
+                                        rtp_tick.reset();
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"output_transcript.added","item":{"text":"Direct reply"}}"#,
+                                        );
                                     }
                                 }
                             }
@@ -7206,6 +7219,37 @@ You are Quack.\n\n\
         }).await.unwrap_or(false);
         assert!(delivered, "fresh commentary was dropped after an interrupted turn");
         assert!(start.elapsed() >= MUTED_TURN_SPEAK_MAX_WAIT);
+
+        // A direct reply needs no outgoing commentary. Finish the user's next
+        // utterance while old audio is still recent, then leave a quiet gap.
+        session.interrupt().await.unwrap();
+        phase_tx.send(2).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = session.next_event(Duration::from_secs(2)).await.unwrap().unwrap();
+                if matches!(event, VoiceEvent::InputSpeechEnded) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("fresh user turn did not end");
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        phase_tx.send(3).await.unwrap();
+        let mut caption = false;
+        let mut audio = false;
+        for _ in 0..20 {
+            match session.next_event(Duration::from_secs(2)).await {
+                Ok(Some(VoiceEvent::OutputTranscript(t))) if t.contains("Direct reply") => caption = true,
+                Ok(Some(VoiceEvent::AudioPcm24k(_))) => audio = true,
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+            if caption && audio {
+                break;
+            }
+        }
+        assert!(caption && audio, "direct reply stayed muted after fresh speech and a quiet gap");
         session.close().await.unwrap();
     }
 }
