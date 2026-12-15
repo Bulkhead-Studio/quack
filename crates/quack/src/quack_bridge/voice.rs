@@ -9157,7 +9157,7 @@ mod capture_tests {
             "exhausted OpenAiCodex must move behind healthy XaiGrok & Gemini while staying as last-resort fallback"
         );
 
-        // Once the cooldown expires, OpenAiCodex automatically returns to #1 priority.
+        // Once the cooldown expires, the caller's original ordering is preserved.
         let mut after_expiry = vec![OpenAiCodex, XaiGrok, Gemini];
         QuackApplianceController::prioritize_non_cooled_providers(
             &mut after_expiry,
@@ -9278,8 +9278,7 @@ mod capture_tests {
             ]
         );
 
-        // Add xAI OAuth alongside ChatGPT + Gemini:
-        // "auto" keeps OpenAiCodex #1 -> XaiGrok #2 -> Gemini #3 (never disturbs GPT-Live priority).
+        // With all three cloud services available, auto prefers Grok.
         quack_agent::save_xai_tokens(
             dir.path(),
             &quack_agent::XaiOAuthTokens {
@@ -9296,8 +9295,8 @@ mod capture_tests {
         assert_eq!(
             candidates,
             vec![
-                quack_agent::VoiceProviderKind::OpenAiCodex,
                 quack_agent::VoiceProviderKind::XaiGrok,
+                quack_agent::VoiceProviderKind::OpenAiCodex,
                 quack_agent::VoiceProviderKind::Gemini,
             ]
         );
@@ -9338,8 +9337,8 @@ mod capture_tests {
             vec![
                 quack_agent::VoiceProviderKind::LocalRealtime,
                 quack_agent::VoiceProviderKind::LocalModular,
-                quack_agent::VoiceProviderKind::OpenAiCodex,
                 quack_agent::VoiceProviderKind::XaiGrok,
+                quack_agent::VoiceProviderKind::OpenAiCodex,
                 quack_agent::VoiceProviderKind::Gemini,
             ]
         );

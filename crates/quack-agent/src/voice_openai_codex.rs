@@ -148,9 +148,8 @@ impl VoiceProviderKind {
 /// (`"auto" | "local_realtime" | "local_modular" | "gemini" | "openai_codex" | "xai_grok"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VoiceProviderPreference {
-    /// Prefer configured Local AI server (`local_realtime` -> `local_modular`), then ChatGPT
-    /// (`openai_codex`), then Sign in with xAI (`xai_grok`), then Gemini Live (`gemini`),
-    /// automatically failing over on unreachable/quota/auth errors.
+    /// Try configured providers in [`ordered_voice_providers_with_local`] order,
+    /// automatically failing over on connection, quota or authentication errors.
     #[default]
     Auto,
     /// Use OpenAI-standard Local / Custom Realtime WebSocket (`WS /v1/realtime`) only.

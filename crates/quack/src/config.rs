@@ -173,8 +173,8 @@ pub struct QuackCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct QuackVoiceCfg {
-    /// Routing preference: `"auto"` (Local → ChatGPT → xAI Grok → Gemini Live with automatic
-    /// fallback), `"local_realtime"`, `"local_modular"`, `"openai_codex"`, `"xai_grok"`, or `"gemini"`.
+    /// Use `"auto"` for automatic failover or pin `"local_realtime"`, `"local_modular"`,
+    /// `"xai_grok"`, `"openai_codex"` or `"gemini"`.
     pub provider: String,
     /// ChatGPT Live model ID (default `"gpt-live-1.1-codex"`).
     pub codex_model: String,
