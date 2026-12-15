@@ -472,6 +472,101 @@ struct QuackInlineNotice: View {
     }
 }
 
+/// Full-width progressive-disclosure row for unit workspace destinations.
+/// Adapts cleanly to large accessibility Dynamic Type sizes by stacking value below title.
+struct QuackDestinationRow: View {
+    @Environment(\.quackPalette) private var palette
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    let title: String
+    let systemImage: String
+    var iconTint: Color? = nil
+    var value: String? = nil
+    var isWarning: Bool = false
+    var showChevron: Bool = true
+
+    var body: some View {
+        let content = Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 12) {
+                        rowIcon
+                        Text(title)
+                            .font(QuackFont.body())
+                            .foregroundStyle(palette.inkWhite.color)
+                        Spacer(minLength: 6)
+                        if showChevron {
+                            chevron
+                        }
+                    }
+                    if let value, !value.isEmpty {
+                        Text(value)
+                            .font(QuackFont.caption())
+                            .foregroundStyle(isWarning ? QuackTokens.Semantic.warn.color : palette.idleInk.color)
+                            .padding(.leading, 36)
+                    }
+                }
+            } else {
+                HStack(spacing: 12) {
+                    rowIcon
+                    Text(title)
+                        .font(QuackFont.body())
+                        .foregroundStyle(palette.inkWhite.color)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if let value, !value.isEmpty {
+                        Text(value)
+                            .font(QuackFont.caption())
+                            .fontWeight(isWarning ? .semibold : .regular)
+                            .foregroundStyle(isWarning ? QuackTokens.Semantic.warn.color : palette.idleInk.color)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    if showChevron {
+                        chevron
+                    }
+                }
+            }
+        }
+        return content
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+    }
+
+    private var rowIcon: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(isWarning ? QuackTokens.Semantic.warn.color : (iconTint ?? palette.panelAccent.color))
+            .frame(width: 24, alignment: .center)
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(palette.idleInk.color)
+    }
+}
+
+/// Shared coordinator notice/error banner stack for pushed workspace detail views.
+struct QuackCoordinatorNotices: View {
+    @Bindable var coordinator: FlockCoordinator
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let notice = coordinator.statusNotice {
+                QuackInlineNotice(message: notice) {
+                    coordinator.statusNotice = nil
+                }
+            }
+            if let error = coordinator.errorMessage {
+                QuackInlineNotice(message: error, isError: true) {
+                    coordinator.errorMessage = nil
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Vector Brand & Service Icons
 
 struct QuackBrandIcon: View {

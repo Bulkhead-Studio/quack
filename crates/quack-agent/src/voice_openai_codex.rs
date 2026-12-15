@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,10 @@ use crate::codex_auth::{
     CODEX_BACKEND_BASE_URL, CodexAuthError, CodexFlockRefreshHook, codex_request_headers,
     resolve_codex_access_token_after_unauthorized, resolve_codex_access_token_with_flock,
 };
-use crate::voice::{ToolDefinition, VoiceEvent, VoiceSession, VoiceSessionConfig, WavStats};
+use crate::voice::{
+    ToolDefinition, ToolReplyPlan, VoiceEvent, VoiceSession, VoiceSessionConfig, WavStats,
+    classify_tool_response_batch,
+};
 
 /// Default ChatGPT subscription live voice model (matches `openai/codex` & Hermes Agent).
 pub const DEFAULT_CODEX_LIVE_MODEL: &str = "gpt-live-1.1-codex";
@@ -58,10 +61,10 @@ const WEBRTC_DOWNLINK_HANG_FRAMES: u32 = 20;
 /// `turn.done { role: "assistant" }` (e.g. after a 1-word spoken acknowledgement); deferring
 /// `TurnComplete` avoids rotating the voice bridge into silent follow-up and dropping the reply.
 const ASSISTANT_TURN_DONE_DEFER: Duration = Duration::from_millis(250);
-/// Parallel missed-delegation recovery delay after `turn.done { role: "user" }` for clear Quack
-/// tool/sound turns: short enough that recovery starts immediately while `suppress_undelegated_downlink`
-/// mutes any un-delegated `"Meow."` / refusal blurt from `gpt-live-1.1-codex`.
-const USER_RECOVERY_DEFER: Duration = Duration::from_millis(200);
+/// Parallel missed-delegation recovery launches immediately on finalized `turn.done { role: "user" }`
+/// for clear Quack tool/sound turns (zero artificial defer); if a late vendor `delegation.created`
+/// arrives ~40–150 ms later, `codex_delegation_joined_recovery` adopts its wire ID seamlessly.
+const USER_RECOVERY_DEFER: Duration = Duration::ZERO;
 /// Upper bound to wait for a muted direct `gpt-live-1.1-codex` turn's `turn.done` before flushing
 /// the backend's speakable reply onto the wire.
 const MUTED_TURN_SPEAK_MAX_WAIT: Duration = Duration::from_millis(1_500);
@@ -218,11 +221,11 @@ pub fn ordered_voice_providers_with_local(
             if has_local_modular {
                 out.push(VoiceProviderKind::LocalModular);
             }
-            if has_codex {
-                out.push(VoiceProviderKind::OpenAiCodex);
-            }
             if has_xai {
                 out.push(VoiceProviderKind::XaiGrok);
+            }
+            if has_codex {
+                out.push(VoiceProviderKind::OpenAiCodex);
             }
             if has_gemini {
                 out.push(VoiceProviderKind::Gemini);
@@ -827,6 +830,7 @@ pub struct BrainStepOutput {
 
 /// Client for `POST {base_url}/responses` used as the tool-calling brain behind `gpt-live-1.1-codex`.
 pub struct CodexResponsesClient {
+    http_client: Result<reqwest::Client, String>,
     base_url: String,
     resolved_model: Mutex<String>,
     access_token: String,
@@ -883,7 +887,9 @@ impl CodexResponsesClient {
         instructions: String,
         tools: &[ToolDefinition],
     ) -> Self {
+        let http_client = build_http_client().map_err(|e| e.to_string());
         Self {
+            http_client,
             base_url,
             resolved_model: Mutex::new(brain_model),
             access_token,
@@ -892,12 +898,18 @@ impl CodexResponsesClient {
         }
     }
 
+    fn client(&self) -> Result<&reqwest::Client, CodexLiveError> {
+        self.http_client
+            .as_ref()
+            .map_err(|e| CodexLiveError::Transport(e.clone()))
+    }
+
     pub fn has_tools(&self) -> bool {
         !self.tools_json.is_empty()
     }
 
     async fn discover_supported_model(&self, failed_model: &str) -> Option<String> {
-        let client = build_http_client().ok()?;
+        let client = self.client().ok()?;
         let mut headers = codex_request_headers(&self.access_token, &self.base_url).ok()?;
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let url = format!(
@@ -918,7 +930,7 @@ impl CodexResponsesClient {
         model: &str,
         input: &[Value],
     ) -> Result<BrainStepOutput, CodexLiveError> {
-        let client = build_http_client()?;
+        let client = self.client()?;
         let mut headers = codex_request_headers(&self.access_token, &self.base_url)?;
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
@@ -938,7 +950,7 @@ impl CodexResponsesClient {
             body["tools"] = Value::Array(self.tools_json.clone());
         }
 
-        let resp = client
+        let mut resp = client
             .post(&url)
             .headers(headers)
             .json(&body)
@@ -953,50 +965,107 @@ impl CodexResponsesClient {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.contains("text/event-stream"));
 
-        let mut raw = Vec::new();
-        let mut resp = resp;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| CodexLiveError::Transport(e.without_url().to_string()))?
-        {
-            let remaining = MAX_RESPONSES_BODY_BYTES.saturating_sub(raw.len());
-            if remaining == 0 {
-                break;
-            }
-            raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-        }
-
-        let body_text = String::from_utf8_lossy(&raw);
-        if status == 429 {
-            return Err(CodexLiveError::QuotaExhausted {
-                status,
-                detail: extract_chatgpt_vendor_detail(&body_text),
-            });
-        }
-        if matches!(status, 400 | 401 | 403) {
-            return Err(CodexLiveError::AuthRefused {
-                status,
-                detail: extract_chatgpt_vendor_detail(&body_text),
-            });
-        }
         if !(200..300).contains(&status) {
+            let mut raw = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| CodexLiveError::Transport(e.without_url().to_string()))?
+            {
+                let remaining = MAX_RESPONSES_BODY_BYTES.saturating_sub(raw.len());
+                if remaining == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            let body_text = String::from_utf8_lossy(&raw);
+            if status == 429 {
+                return Err(CodexLiveError::QuotaExhausted {
+                    status,
+                    detail: extract_chatgpt_vendor_detail(&body_text),
+                });
+            }
+            if matches!(status, 400 | 401 | 403) {
+                return Err(CodexLiveError::AuthRefused {
+                    status,
+                    detail: extract_chatgpt_vendor_detail(&body_text),
+                });
+            }
             return Err(CodexLiveError::Transport(format!(
                 "Codex /responses HTTP {status}: {}",
                 extract_chatgpt_vendor_detail(&body_text)
             )));
         }
 
-        if is_sse || body_text.trim_start().starts_with("event:") || body_text.trim_start().starts_with("data:") {
-            parse_codex_responses_sse(&body_text)
+        if is_sse {
+            let mut parser = CodexSseParser::default();
+            let mut total_bytes = 0usize;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| CodexLiveError::Transport(e.without_url().to_string()))?
+            {
+                let remaining = MAX_RESPONSES_BODY_BYTES.saturating_sub(total_bytes);
+                if remaining == 0 {
+                    return Err(CodexLiveError::Transport(
+                        "Codex /responses SSE body exceeded maximum byte cap".into(),
+                    ));
+                }
+                let slice = &chunk[..chunk.len().min(remaining)];
+                total_bytes += slice.len();
+                parser.push_bytes(slice)?;
+            }
+            parser.finish(true)
         } else {
-            parse_codex_responses_json(&body_text)
+            let mut raw = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| CodexLiveError::Transport(e.without_url().to_string()))?
+            {
+                let remaining = MAX_RESPONSES_BODY_BYTES.saturating_sub(raw.len());
+                if remaining == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            let body_text = String::from_utf8_lossy(&raw);
+            if body_text.trim_start().starts_with("event:")
+                || body_text.trim_start().starts_with("data:")
+            {
+                let mut parser = CodexSseParser::default();
+                parser.push_bytes(body_text.as_bytes())?;
+                parser.finish(true)
+            } else {
+                parse_codex_responses_json(&body_text)
+            }
+        }
+    }
+
+    async fn post_responses_with_retry(
+        &self,
+        model: &str,
+        input: &[Value],
+    ) -> Result<BrainStepOutput, CodexLiveError> {
+        match self.post_responses(model, input).await {
+            Ok(out) => Ok(out),
+            Err(CodexLiveError::Transport(first_err)) => {
+                // Safe single retry before any tool or spoken output is committed.
+                log::warn!(
+                    event = "codex_brain_step_retry",
+                    error = first_err.as_str();
+                    "transient Codex /responses transport error; retrying once"
+                );
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.post_responses(model, input).await
+            }
+            Err(err) => Err(err),
         }
     }
 
     pub async fn run_step(&self, input: &[Value]) -> Result<BrainStepOutput, CodexLiveError> {
         let initial_model = self.resolved_model.lock().await.clone();
-        match self.post_responses(&initial_model, input).await {
+        match self.post_responses_with_retry(&initial_model, input).await {
             Ok(out) => Ok(out),
             Err(CodexLiveError::AuthRefused { status, detail })
                 if is_unsupported_model_error(status, &detail) =>
@@ -1009,7 +1078,7 @@ impl CodexResponsesClient {
                         "Codex brain model unsupported on account; switched to catalog model"
                     );
                     *self.resolved_model.lock().await = fallback.clone();
-                    return self.post_responses(&fallback, input).await;
+                    return self.post_responses_with_retry(&fallback, input).await;
                 }
                 Err(CodexLiveError::AuthRefused { status, detail })
             }
@@ -1018,32 +1087,55 @@ impl CodexResponsesClient {
     }
 }
 
-fn parse_function_call_item(item: &Value) -> Option<BrainFunctionCall> {
+fn parse_function_call_item(item: &Value) -> Result<Option<BrainFunctionCall>, CodexLiveError> {
     if item.get("type").and_then(Value::as_str) != Some("function_call") {
-        return None;
+        return Ok(None);
     }
-    let call_id = item
+    let Some(call_id) = item
         .get("call_id")
         .or_else(|| item.get("id"))
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    let name = item.get("name").and_then(Value::as_str)?.trim().to_string();
-    if call_id.is_empty() || name.is_empty() {
-        return None;
-    }
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    let Some(name) = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
     let raw_arguments = match item.get("arguments") {
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
         None => "{}".to_string(),
     };
-    let arguments = serde_json::from_str::<Value>(&raw_arguments).unwrap_or_else(|_| json!({}));
-    Some(BrainFunctionCall {
+    let arguments = if raw_arguments.trim().is_empty() {
+        json!({})
+    } else {
+        let parsed = serde_json::from_str::<Value>(&raw_arguments).map_err(|e| {
+            CodexLiveError::Protocol(format!(
+                "malformed tool arguments for {name} ({call_id}): {e}"
+            ))
+        })?;
+        if !parsed.is_object() {
+            return Err(CodexLiveError::Protocol(format!(
+                "non-object tool arguments for {name} ({call_id})"
+            )));
+        }
+        parsed
+    };
+    Ok(Some(BrainFunctionCall {
         call_id,
         name,
         arguments,
         raw_arguments,
-    })
+    }))
 }
 
 fn extract_message_text_from_item(item: &Value) -> String {
@@ -1065,67 +1157,111 @@ fn extract_message_text_from_item(item: &Value) -> String {
     out
 }
 
-/// Parse a Codex `/responses` SSE stream into spoken text + function calls.
-pub fn parse_codex_responses_sse(sse: &str) -> Result<BrainStepOutput, CodexLiveError> {
-    let mut text_deltas = String::new();
-    let mut message_done_text = String::new();
-    let mut calls: Vec<BrainFunctionCall> = Vec::new();
-    let mut seen_call_ids: BTreeMap<String, usize> = BTreeMap::new();
+/// Incremental UTF-8-safe SSE stream parser for Codex `/responses`.
+#[derive(Default)]
+struct CodexSseParser {
+    line_buf: Vec<u8>,
+    event_data_lines: Vec<String>,
+    text_deltas: String,
+    message_done_text: String,
+    calls: Vec<BrainFunctionCall>,
+    seen_call_ids: BTreeMap<String, usize>,
+    saw_terminal: bool,
+}
 
-    for line in sse.lines() {
-        let line = line.trim();
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
+impl CodexSseParser {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), CodexLiveError> {
+        for &b in bytes {
+            if b == b'\n' {
+                if self.line_buf.last() == Some(&b'\r') {
+                    self.line_buf.pop();
+                }
+                let line = String::from_utf8_lossy(&self.line_buf).into_owned();
+                self.line_buf.clear();
+                self.handle_line(&line)?;
+            } else {
+                self.line_buf.push(b);
+            }
         }
-        let Ok(ev) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
+        Ok(())
+    }
+
+    fn handle_line(&mut self, line: &str) -> Result<(), CodexLiveError> {
+        if line.is_empty() {
+            return self.flush_event();
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
+            self.event_data_lines.push(trimmed.to_string());
+        }
+        Ok(())
+    }
+
+    fn flush_event(&mut self) -> Result<(), CodexLiveError> {
+        if self.event_data_lines.is_empty() {
+            return Ok(());
+        }
+        let payload = self.event_data_lines.join("\n");
+        self.event_data_lines.clear();
+        let data = payload.trim();
+        if data.is_empty() {
+            return Ok(());
+        }
+        if data == "[DONE]" {
+            self.saw_terminal = true;
+            return Ok(());
+        }
+        let ev = serde_json::from_str::<Value>(data).map_err(|e| {
+            CodexLiveError::Transport(format!("malformed Codex /responses SSE JSON event: {e}"))
+        })?;
         let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
         match ev_type {
             "response.output_text.delta" => {
                 if let Some(d) = ev.get("delta").and_then(Value::as_str) {
-                    text_deltas.push_str(d);
+                    self.text_deltas.push_str(d);
                 }
             }
             "response.output_item.done" => {
                 if let Some(item) = ev.get("item") {
-                    if let Some(fc) = parse_function_call_item(item) {
-                        if let Some(&idx) = seen_call_ids.get(&fc.call_id) {
-                            calls[idx] = fc;
+                    if let Some(fc) = parse_function_call_item(item)? {
+                        if let Some(&idx) = self.seen_call_ids.get(&fc.call_id) {
+                            self.calls[idx] = fc;
                         } else {
-                            seen_call_ids.insert(fc.call_id.clone(), calls.len());
-                            calls.push(fc);
+                            self.seen_call_ids.insert(fc.call_id.clone(), self.calls.len());
+                            self.calls.push(fc);
                         }
                     } else {
                         let msg_text = extract_message_text_from_item(item);
                         if !msg_text.is_empty() {
-                            if !message_done_text.is_empty() {
-                                message_done_text.push(' ');
+                            if !self.message_done_text.is_empty() {
+                                self.message_done_text.push(' ');
                             }
-                            message_done_text.push_str(&msg_text);
+                            self.message_done_text.push_str(&msg_text);
                         }
                     }
                 }
             }
             "response.completed" => {
+                self.saw_terminal = true;
                 if let Some(output) = ev
                     .get("response")
                     .and_then(|r| r.get("output"))
                     .and_then(Value::as_array)
                 {
                     for item in output {
-                        if let Some(fc) = parse_function_call_item(item)
-                            && !seen_call_ids.contains_key(&fc.call_id)
+                        if let Some(fc) = parse_function_call_item(item)?
+                            && !self.seen_call_ids.contains_key(&fc.call_id)
                         {
-                            seen_call_ids.insert(fc.call_id.clone(), calls.len());
-                            calls.push(fc);
+                            self.seen_call_ids.insert(fc.call_id.clone(), self.calls.len());
+                            self.calls.push(fc);
                         }
                     }
                 }
+            }
+            "response.incomplete" => {
+                return Err(CodexLiveError::Transport(
+                    "Codex /responses stream ended with response.incomplete".into(),
+                ));
             }
             "response.failed" | "error" => {
                 let msg = ev
@@ -1139,17 +1275,41 @@ pub fn parse_codex_responses_sse(sse: &str) -> Result<BrainStepOutput, CodexLive
             }
             _ => {}
         }
+        Ok(())
     }
 
-    let spoken_text = if !text_deltas.trim().is_empty() {
-        text_deltas.trim().to_string()
-    } else {
-        message_done_text.trim().to_string()
-    };
-    Ok(BrainStepOutput {
-        spoken_text,
-        function_calls: calls,
-    })
+    fn finish(mut self, require_terminal: bool) -> Result<BrainStepOutput, CodexLiveError> {
+        if !self.line_buf.is_empty() {
+            if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&self.line_buf).into_owned();
+            self.line_buf.clear();
+            self.handle_line(&line)?;
+        }
+        self.flush_event()?;
+        if require_terminal && !self.saw_terminal {
+            return Err(CodexLiveError::Transport(
+                "Codex /responses SSE stream truncated before response.completed".into(),
+            ));
+        }
+        let spoken_text = if !self.text_deltas.trim().is_empty() {
+            self.text_deltas.trim().to_string()
+        } else {
+            self.message_done_text.trim().to_string()
+        };
+        Ok(BrainStepOutput {
+            spoken_text,
+            function_calls: self.calls,
+        })
+    }
+}
+
+/// Parse a Codex `/responses` SSE stream into spoken text + function calls.
+pub fn parse_codex_responses_sse(sse: &str) -> Result<BrainStepOutput, CodexLiveError> {
+    let mut parser = CodexSseParser::default();
+    parser.push_bytes(sse.as_bytes())?;
+    parser.finish(true)
 }
 
 fn parse_codex_responses_json(raw: &str) -> Result<BrainStepOutput, CodexLiveError> {
@@ -1159,7 +1319,7 @@ fn parse_codex_responses_json(raw: &str) -> Result<BrainStepOutput, CodexLiveErr
     let mut calls = Vec::new();
     if let Some(output) = parsed.get("output").and_then(Value::as_array) {
         for item in output {
-            if let Some(fc) = parse_function_call_item(item) {
+            if let Some(fc) = parse_function_call_item(item)? {
                 calls.push(fc);
             } else {
                 let t = extract_message_text_from_item(item);
@@ -1210,30 +1370,29 @@ struct ActiveDelegation {
     brain_input: Vec<Value>,
 }
 
-/// Returns true when a tool response is already complete on-device without needing a follow-up
-/// spoken synthesis round (e.g. `sounds` immediately playing/replaying real audio + photo, or
-/// silent/deduplicated transport/ack actions).
-///
-/// NOTE: Production `tools.rs` `sounds.play` / `sounds.replay` / `sounds.different` responses
-/// omit an `"ok"` boolean and return `{ "status": "playing"|"replaying", "presentation": { "playing": true, ... } }`.
-/// Errors carry `"ok": false` or an `"error"` field.
-pub(crate) fn is_self_sufficient_sound_or_silent_response(name: &str, val: &Value) -> bool {
-    if crate::voice::is_silent_tool_response_payload(val) {
-        return true;
+/// Synchronized downlink gate protecting WebRTC full-duplex audio against stale post-barge-in
+/// Opus RTP frames, output captions, and assistant turn completions.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownlinkGateState {
+    Open = 0,
+    /// Local barge-in/interrupt fired while an assistant response may still be streaming RTP:
+    /// decode Opus to keep decoder state healthy, but discard all downlink PCM/captions/completions
+    /// until the interrupted assistant `turn.done` closes (or fresh user input arrives after RTP goes idle).
+    DiscardingInterruptedResponse = 1,
+    /// Interrupted assistant turn closed (or none was open): keep discarding any stray downlink
+    /// audio/captions until fresh user speech or an explicit outbound `speakable` turn reopens it.
+    AwaitingFreshResponse = 2,
+}
+
+impl DownlinkGateState {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::DiscardingInterruptedResponse,
+            2 => Self::AwaitingFreshResponse,
+            _ => Self::Open,
+        }
     }
-    let is_sounds = matches!(
-        name,
-        "sounds" | "sounds.play" | "sounds.replay" | "sounds.different"
-    );
-    let not_failed = val.get("ok").and_then(Value::as_bool) != Some(false)
-        && val.get("error").is_none();
-    let status = val.get("status").and_then(Value::as_str).unwrap_or("");
-    let pres_playing = val
-        .get("presentation")
-        .and_then(|p| p.get("playing"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    is_sounds && not_failed && pres_playing && matches!(status, "playing" | "replaying")
 }
 
 fn summarize_fast_path_tools(answered: &[(String, String, Value)]) -> String {
@@ -1303,6 +1462,7 @@ pub struct OpenAiCodexLiveSession {
     pending_session_ready: AtomicBool,
     closed: Arc<AtomicBool>,
     interrupt_epoch: Arc<AtomicU64>,
+    downlink_gate: Arc<AtomicU8>,
     wake_notify: Arc<Notify>,
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
     call_id: String,
@@ -1436,11 +1596,13 @@ impl OpenAiCodexLiveSession {
         let (event_tx, mut event_rx) = mpsc::channel::<(u64, VoiceEvent)>(512);
         let closed = Arc::new(AtomicBool::new(false));
         let interrupt_epoch = Arc::new(AtomicU64::new(0));
+        let downlink_gate = Arc::new(AtomicU8::new(DownlinkGateState::Open as u8));
         let wake_notify = Arc::new(Notify::new());
         let pending_batch_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let pump_closed = Arc::clone(&closed);
         let pump_interrupt_epoch = Arc::clone(&interrupt_epoch);
+        let pump_downlink_gate = Arc::clone(&downlink_gate);
         let pump_wake_notify = Arc::clone(&wake_notify);
         let pump_pending_ids = Arc::clone(&pending_batch_ids);
         let pump_handle = tokio::spawn(run_webrtc_pump(
@@ -1453,6 +1615,7 @@ impl OpenAiCodexLiveSession {
             event_tx,
             pump_closed,
             pump_interrupt_epoch,
+            pump_downlink_gate,
             pump_wake_notify,
             pump_pending_ids,
         ));
@@ -1481,6 +1644,7 @@ impl OpenAiCodexLiveSession {
                 pending_session_ready: AtomicBool::new(true),
                 closed,
                 interrupt_epoch,
+                downlink_gate,
                 wake_notify,
                 pending_batch_ids,
                 call_id,
@@ -1566,6 +1730,7 @@ async fn run_webrtc_pump(
     event_tx: mpsc::Sender<(u64, VoiceEvent)>,
     closed: Arc<AtomicBool>,
     interrupt_epoch: Arc<AtomicU64>,
+    downlink_gate: Arc<AtomicU8>,
     wake_notify: Arc<Notify>,
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
 ) {
@@ -1605,6 +1770,10 @@ async fn run_webrtc_pump(
     let mut events_channel_id: Option<ChannelId> = None;
     let mut session_started_emitted = false;
     let mut downlink_silence_gate = WebRtcDownlinkSilenceGate::default();
+    let mut last_seen_interrupt_epoch: u64 = interrupt_epoch.load(Ordering::Acquire);
+    let mut saw_fresh_user_since_interrupt = true;
+    let mut last_downlink_audio_at: Option<Instant> = None;
+    let mut emitted_input_speech_ended_for_turn = false;
     let mut recent_user_transcript = String::new();
     let mut last_user_transcript = String::new();
     let mut recent_assistant_transcript = String::new();
@@ -1631,18 +1800,109 @@ async fn run_webrtc_pump(
     let mut active_brain_task: Option<JoinHandle<()>> = None;
     let (brain_tx, mut brain_rx) = mpsc::channel::<BrainAsyncMsg>(16);
 
-    let send_dc_json = |rtc: &mut Rtc, cid: Option<ChannelId>, payload: Value| {
-        if let Some(id) = cid
-            && let Some(mut ch) = rtc.channel(id)
-            && let Ok(text) = serde_json::to_string(&payload)
-        {
-            let _ = ch.write(false, text.as_bytes());
+    let send_dc_json = |rtc: &mut Rtc, cid: Option<ChannelId>, payload: Value| -> bool {
+        let frame_type = payload
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let Some(id) = cid else {
+            log::warn!(
+                event = "codex_dc_write_failed",
+                reason = "no_channel_id",
+                frame_type = frame_type;
+                "ChatGPT Live DataChannel write skipped: channel not open"
+            );
+            return false;
+        };
+        let Some(mut ch) = rtc.channel(id) else {
+            log::warn!(
+                event = "codex_dc_write_failed",
+                reason = "channel_gone",
+                frame_type = frame_type;
+                "ChatGPT Live DataChannel write skipped: channel missing"
+            );
+            return false;
+        };
+        let Ok(text) = serde_json::to_string(&payload) else {
+            log::warn!(
+                event = "codex_dc_write_failed",
+                reason = "serialize_error",
+                frame_type = frame_type;
+                "ChatGPT Live DataChannel write failed to serialize payload"
+            );
+            return false;
+        };
+        match ch.write(false, text.as_bytes()) {
+            Ok(true) => true,
+            Ok(false) => {
+                log::warn!(
+                    event = "codex_dc_write_backpressure",
+                    frame_type = frame_type,
+                    bytes = text.len() as u64;
+                    "ChatGPT Live DataChannel write rejected due to SCTP backpressure"
+                );
+                false
+            }
+            Err(err) => {
+                log::warn!(
+                    event = "codex_dc_write_failed",
+                    reason = "write_error",
+                    frame_type = frame_type,
+                    error = err.to_string().as_str();
+                    "ChatGPT Live DataChannel write failed"
+                );
+                false
+            }
         }
     };
 
     'pump: loop {
         // 1. Drain all str0m outputs until next Timeout.
         let next_timeout = loop {
+            // Synchronize any atomic local barge-in interrupt BEFORE processing queued str0m
+            // events so stale RTP frames or captions can never slip through under the new epoch.
+            let latest_epoch = interrupt_epoch.load(Ordering::Acquire);
+            if latest_epoch != last_seen_interrupt_epoch {
+                last_seen_interrupt_epoch = latest_epoch;
+                let was_assistant_active = assistant_turn_open
+                    || last_downlink_audio_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(600));
+                let next_gate = if was_assistant_active {
+                    DownlinkGateState::DiscardingInterruptedResponse
+                } else {
+                    DownlinkGateState::AwaitingFreshResponse
+                };
+                downlink_gate.store(next_gate as u8, Ordering::Release);
+                saw_fresh_user_since_interrupt = false;
+                emitted_input_speech_ended_for_turn = false;
+                delegation_generation = delegation_generation.wrapping_add(1);
+                if let Some(task) = active_brain_task.take() {
+                    task.abort();
+                }
+                active_delegation = None;
+                pending_user_recovery_at = None;
+                pending_turn_complete_at = None;
+                assistant_turn_open = false;
+                assistant_turn_closed_since_user = false;
+                saw_user_turn_done_for_current_utterance = false;
+                suppress_undelegated_downlink = false;
+                suppressed_direct_audio_in_turn = false;
+                pending_speak_after_muted_turn = None;
+                last_delegated_user_norm.clear();
+                last_delegated_asr_norm.clear();
+                last_delegated_at = None;
+                last_delegated_was_recovery = false;
+                delegated_turn_saw_user_done = false;
+                delegated_last_user_turn = false;
+                turn_complete_emitted_since_last_user = false;
+                recent_user_transcript.clear();
+                last_user_transcript.clear();
+                recent_assistant_transcript.clear();
+                last_assistant_transcript.clear();
+                pending_batch_ids.lock().unwrap().clear();
+                uplink_pcm_buf.clear();
+                downlink_silence_gate.reset();
+            }
             match rtc.poll_output() {
                 Ok(Output::Timeout(at)) => break at,
                 Ok(Output::Transmit(tx)) => {
@@ -1698,6 +1958,16 @@ async fn run_webrtc_pump(
                                         parsed.get("delta").and_then(Value::as_str)
                                         && !delta.is_empty()
                                     {
+                                        saw_fresh_user_since_interrupt = true;
+                                        if DownlinkGateState::from_u8(
+                                            downlink_gate.load(Ordering::Acquire),
+                                        ) == DownlinkGateState::AwaitingFreshResponse
+                                        {
+                                            downlink_gate.store(
+                                                DownlinkGateState::Open as u8,
+                                                Ordering::Release,
+                                            );
+                                        }
                                         if turn_complete_emitted_since_last_user {
                                             last_delegated_was_recovery = false;
                                             last_delegated_user_norm.clear();
@@ -1705,12 +1975,14 @@ async fn run_webrtc_pump(
                                             last_delegated_at = None;
                                             delegated_turn_saw_user_done = false;
                                             delegated_last_user_turn = false;
+                                            emitted_input_speech_ended_for_turn = false;
                                         }
                                         if recent_user_transcript.is_empty()
                                             && active_delegation.is_none()
                                         {
                                             suppress_undelegated_downlink = false;
                                             suppressed_direct_audio_in_turn = false;
+                                            emitted_input_speech_ended_for_turn = false;
                                         }
                                         pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
@@ -1755,6 +2027,16 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         && !delta.is_empty()
                                     {
+                                        saw_fresh_user_since_interrupt = true;
+                                        if DownlinkGateState::from_u8(
+                                            downlink_gate.load(Ordering::Acquire),
+                                        ) == DownlinkGateState::AwaitingFreshResponse
+                                        {
+                                            downlink_gate.store(
+                                                DownlinkGateState::Open as u8,
+                                                Ordering::Release,
+                                            );
+                                        }
                                         if turn_complete_emitted_since_last_user {
                                             last_delegated_was_recovery = false;
                                             last_delegated_user_norm.clear();
@@ -1762,12 +2044,14 @@ async fn run_webrtc_pump(
                                             last_delegated_at = None;
                                             delegated_turn_saw_user_done = false;
                                             delegated_last_user_turn = false;
+                                            emitted_input_speech_ended_for_turn = false;
                                         }
                                         if recent_user_transcript.is_empty()
                                             && active_delegation.is_none()
                                         {
                                             suppress_undelegated_downlink = false;
                                             suppressed_direct_audio_in_turn = false;
+                                            emitted_input_speech_ended_for_turn = false;
                                         }
                                         pending_user_recovery_at = None;
                                         pending_turn_complete_at = None;
@@ -1806,6 +2090,16 @@ async fn run_webrtc_pump(
                                     }
                                 }
                                 "session.output_transcript.delta" => {
+                                    // Acquire-load epoch BEFORE checking downlink_gate: pairs with
+                                    // interrupt()'s store(gate, Release) -> fetch_add(epoch, AcqRel)
+                                    // so stale captions can never acquire the post-interrupt epoch.
+                                    let ev_epoch = interrupt_epoch.load(Ordering::Acquire);
+                                    if DownlinkGateState::from_u8(
+                                        downlink_gate.load(Ordering::Acquire),
+                                    ) != DownlinkGateState::Open
+                                    {
+                                        continue;
+                                    }
                                     if let Some(delta) =
                                         parsed.get("delta").and_then(Value::as_str)
                                         && !delta.is_empty()
@@ -1824,7 +2118,7 @@ async fn run_webrtc_pump(
                                             if matches!(
                                                 send_control_event(
                                                     &event_tx,
-                                                    interrupt_epoch.load(Ordering::Acquire),
+                                                    ev_epoch,
                                                     VoiceEvent::OutputTranscript(delta.to_string()),
                                                     &interrupt_epoch,
                                                     &closed,
@@ -1839,6 +2133,13 @@ async fn run_webrtc_pump(
                                     }
                                 }
                                 "output_transcript.added" => {
+                                    let ev_epoch = interrupt_epoch.load(Ordering::Acquire);
+                                    if DownlinkGateState::from_u8(
+                                        downlink_gate.load(Ordering::Acquire),
+                                    ) != DownlinkGateState::Open
+                                    {
+                                        continue;
+                                    }
                                     if let Some(delta) = parsed
                                         .get("item")
                                         .and_then(|i| i.get("text"))
@@ -1859,7 +2160,7 @@ async fn run_webrtc_pump(
                                             if matches!(
                                                 send_control_event(
                                                     &event_tx,
-                                                    interrupt_epoch.load(Ordering::Acquire),
+                                                    ev_epoch,
                                                     VoiceEvent::OutputTranscript(delta.to_string()),
                                                     &interrupt_epoch,
                                                     &closed,
@@ -1885,6 +2186,22 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                     if role == "user" {
+                                        saw_fresh_user_since_interrupt = true;
+                                        let gate = DownlinkGateState::from_u8(
+                                            downlink_gate.load(Ordering::Acquire),
+                                        );
+                                        if gate == DownlinkGateState::AwaitingFreshResponse
+                                            || (gate
+                                                == DownlinkGateState::DiscardingInterruptedResponse
+                                                && last_downlink_audio_at.is_none_or(|at| {
+                                                    at.elapsed() >= Duration::from_millis(400)
+                                                }))
+                                        {
+                                            downlink_gate.store(
+                                                DownlinkGateState::Open as u8,
+                                                Ordering::Release,
+                                            );
+                                        }
                                         let trimmed_opt = transcript
                                             .as_deref()
                                             .map(str::trim)
@@ -1988,6 +2305,20 @@ async fn run_webrtc_pump(
                                                         recent_sound_active,
                                                     )
                                                 {
+                                                    // If an earlier delegation is still in flight
+                                                    // when a genuinely new tool-like user turn
+                                                    // completes, supersede it cleanly so recovery
+                                                    // can run immediately without spinning.
+                                                    if active_delegation.is_some() {
+                                                        delegation_generation =
+                                                            delegation_generation.wrapping_add(1);
+                                                        if let Some(prev) = active_brain_task.take()
+                                                        {
+                                                            prev.abort();
+                                                        }
+                                                        active_delegation = None;
+                                                        pending_batch_ids.lock().unwrap().clear();
+                                                    }
                                                     suppress_undelegated_downlink = true;
                                                     pending_user_recovery_at =
                                                         Some(Instant::now() + USER_RECOVERY_DEFER);
@@ -1996,6 +2327,23 @@ async fn run_webrtc_pump(
                                                 }
                                             } else {
                                                 suppress_undelegated_downlink = false;
+                                            }
+                                        }
+                                        if !same_as_recent_delegation {
+                                            emitted_input_speech_ended_for_turn = true;
+                                            if matches!(
+                                                send_control_event(
+                                                    &event_tx,
+                                                    interrupt_epoch.load(Ordering::Acquire),
+                                                    VoiceEvent::InputSpeechEnded,
+                                                    &interrupt_epoch,
+                                                    &closed,
+                                                    &wake_notify,
+                                                )
+                                                .await,
+                                                ControlSendOutcome::Closed
+                                            ) {
+                                                break 'pump;
                                             }
                                         }
                                         if matches!(
@@ -2015,6 +2363,50 @@ async fn run_webrtc_pump(
                                     } else if role == "assistant" {
                                         downlink_silence_gate.reset();
                                         assistant_turn_open = false;
+                                        emitted_input_speech_ended_for_turn = false;
+                                        let gate = DownlinkGateState::from_u8(
+                                            downlink_gate.load(Ordering::Acquire),
+                                        );
+                                        if gate != DownlinkGateState::Open {
+                                            recent_assistant_transcript.clear();
+                                            if gate
+                                                == DownlinkGateState::DiscardingInterruptedResponse
+                                            {
+                                                if saw_fresh_user_since_interrupt {
+                                                    downlink_gate.store(
+                                                        DownlinkGateState::Open as u8,
+                                                        Ordering::Release,
+                                                    );
+                                                    if let Some((wire_del_id, spoken, _)) =
+                                                        pending_speak_after_muted_turn.take()
+                                                    {
+                                                        suppress_undelegated_downlink = false;
+                                                        suppressed_direct_audio_in_turn = false;
+                                                        for chunk in chunk_commentary(
+                                                            &spoken,
+                                                            APPEND_BYTE_LIMIT,
+                                                        ) {
+                                                            send_dc_json(
+                                                                &mut rtc,
+                                                                events_channel_id,
+                                                                build_context_append_frame(
+                                                                    wire_del_id.as_deref(),
+                                                                    "speakable",
+                                                                    &chunk,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                } else {
+                                                    downlink_gate.store(
+                                                        DownlinkGateState::AwaitingFreshResponse
+                                                            as u8,
+                                                        Ordering::Release,
+                                                    );
+                                                }
+                                            }
+                                            continue;
+                                        }
                                         assistant_turn_closed_since_user = true;
                                         saw_user_turn_done_for_current_utterance = false;
                                         let assistant_text = transcript
@@ -2075,6 +2467,13 @@ async fn run_webrtc_pump(
                                     }
                                 }
                                 "session.delegation.created" | "delegation.created" => {
+                                    if DownlinkGateState::from_u8(
+                                        downlink_gate.load(Ordering::Acquire),
+                                    ) != DownlinkGateState::Open
+                                        && !saw_fresh_user_since_interrupt
+                                    {
+                                        continue;
+                                    }
                                     if let Some((del_id, explicit_text)) =
                                         parse_delegation_event(&parsed)
                                     {
@@ -2157,10 +2556,12 @@ async fn run_webrtc_pump(
                                             "ChatGPT Live delegated turn to Quack backend"
                                         );
                                         if !user_request.is_empty() {
-                                            if turn_complete_emitted_since_last_user {
-                                                // Unlock follow-up evidence in the voice bridge so
-                                                // a late delegated reply is never dropped as
-                                                // unprompted phantom audio.
+                                            if !emitted_input_speech_ended_for_turn
+                                                || turn_complete_emitted_since_last_user
+                                            {
+                                                emitted_input_speech_ended_for_turn = true;
+                                                // Enter Thinking uniformly and unlock follow-up
+                                                // evidence so a delegated reply is never dropped.
                                                 if matches!(
                                                     send_control_event(
                                                         &event_tx,
@@ -2319,19 +2720,34 @@ async fn run_webrtc_pump(
                             && n_samples > 0
                             && downlink_silence_gate.should_emit(&dec_samples[..n_samples])
                         {
+                            last_downlink_audio_at = Some(Instant::now());
+                            // Capture epoch BEFORE checking downlink_gate (paired with interrupt()'s
+                            // store(gate, Release) -> fetch_add(epoch, AcqRel)) so stale RTP can
+                            // never be stamped with a post-interrupt epoch.
+                            let ev_epoch = interrupt_epoch.load(Ordering::Acquire);
+                            if DownlinkGateState::from_u8(downlink_gate.load(Ordering::Acquire))
+                                != DownlinkGateState::Open
+                            {
+                                // Opus decoder state stayed synchronized above; discard stale
+                                // post-interrupt downlink PCM so we never re-enter Speaking.
+                                continue;
+                            }
                             if suppress_undelegated_downlink {
                                 if !assistant_turn_closed_since_user {
                                     assistant_turn_open = true;
                                 }
                                 suppressed_direct_audio_in_turn = true;
                             } else {
+                                if !assistant_turn_closed_since_user {
+                                    assistant_turn_open = true;
+                                }
                                 let mut pcm_bytes = Vec::with_capacity(n_samples * 2);
                                 for &s in &dec_samples[..n_samples] {
                                     pcm_bytes.extend_from_slice(&s.to_le_bytes());
                                 }
                                 // Non-blocking audio send prevents WebRTC pump/cmd_rx backpressure deadlock.
                                 match event_tx.try_send((
-                                    interrupt_epoch.load(Ordering::Acquire),
+                                    ev_epoch,
                                     VoiceEvent::AudioPcm24k(pcm_bytes),
                                 )) {
                                     Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -2540,10 +2956,15 @@ async fn run_webrtc_pump(
         }
 
         let mut wake_at = next_timeout;
-        if let Some(due) = pending_turn_complete_at {
+        if let Some(due) = pending_turn_complete_at
+            && !assistant_turn_open
+        {
             wake_at = wake_at.min(due);
         }
-        if let Some(due) = pending_user_recovery_at {
+        if let Some(due) = pending_user_recovery_at
+            && active_delegation.is_none()
+            && !delegated_last_user_turn
+        {
             wake_at = wake_at.min(due);
         }
         if let Some((_, _, due)) = pending_speak_after_muted_turn {
@@ -2618,6 +3039,11 @@ async fn run_webrtc_pump(
                         }
                     }
                     PumpCommand::SendCommentary { delegation_id, text } => {
+                        if DownlinkGateState::from_u8(downlink_gate.load(Ordering::Acquire))
+                            == DownlinkGateState::AwaitingFreshResponse
+                        {
+                            downlink_gate.store(DownlinkGateState::Open as u8, Ordering::Release);
+                        }
                         for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
                             send_dc_json(
                                 &mut rtc,
@@ -2670,63 +3096,119 @@ async fn run_webrtc_pump(
                                         && val.get("error").is_none()
                                         && matches!(
                                             val.get("status").and_then(Value::as_str),
-                                            Some("playing" | "replaying" | "already_playing")
+                                            Some(
+                                                "playing"
+                                                    | "replaying"
+                                                    | "playing_alternate"
+                                                    | "already_playing"
+                                            )
                                         )
                                 }) {
                                     last_sounds_tool_at = Some(Instant::now());
                                 }
-                                let all_self_sufficient = !answered.is_empty()
-                                    && answered.iter().all(|(_, name, val)| {
-                                        is_self_sufficient_sound_or_silent_response(name, val)
-                                    });
-                                if all_self_sufficient {
-                                    let summary = summarize_fast_path_tools(&answered);
-                                    push_unique_history_message(
-                                        &mut brain_history,
-                                        "assistant",
-                                        &summary,
-                                    );
-                                    log::info!(
-                                        event = "codex_tool_fast_path_complete",
-                                        tool_count = answered.len() as u64;
-                                        "completed self-sufficient Sound Pack / silent tool batch without extra LLM round"
-                                    );
-                                    active_delegation = None;
-                                    if !assistant_turn_open {
-                                        suppress_undelegated_downlink = false;
-                                        suppressed_direct_audio_in_turn = false;
+                                match classify_tool_response_batch(&answered) {
+                                    ToolReplyPlan::Silent => {
+                                        let summary = summarize_fast_path_tools(&answered);
+                                        push_unique_history_message(
+                                            &mut brain_history,
+                                            "assistant",
+                                            &summary,
+                                        );
+                                        log::info!(
+                                            event = "codex_tool_fast_path_complete",
+                                            mode = "silent",
+                                            tool_count = answered.len() as u64;
+                                            "completed silent tool batch without extra LLM round"
+                                        );
+                                        active_delegation = None;
+                                        if !assistant_turn_open {
+                                            suppress_undelegated_downlink = false;
+                                            suppressed_direct_audio_in_turn = false;
+                                        }
+                                        turn_complete_emitted_since_last_user = true;
+                                        emit_turn_complete = true;
                                     }
-                                    turn_complete_emitted_since_last_user = true;
-                                    emit_turn_complete = true;
-                                } else {
-                                    for (call_id, _name, val) in answered {
-                                        let output_str = match val {
-                                            Value::String(s) => s,
-                                            other => other.to_string(),
-                                        };
-                                        active.brain_input.push(json!({
-                                            "type": "function_call_output",
-                                            "call_id": call_id,
-                                            "output": output_str,
+                                    ToolReplyPlan::SoundLeadIn { text } => {
+                                        let summary = summarize_fast_path_tools(&answered);
+                                        push_unique_history_message(
+                                            &mut brain_history,
+                                            "assistant",
+                                            &format!("{text} {summary}"),
+                                        );
+                                        let finished = active_delegation.take();
+                                        let wire_del_id = finished
+                                            .as_ref()
+                                            .map(|a| a.delegation_id.clone())
+                                            .filter(|s| !s.is_empty());
+                                        log::info!(
+                                            event = "codex_tool_fast_path_complete",
+                                            mode = "sound_lead_in",
+                                            tool_count = answered.len() as u64,
+                                            lead_in_chars = text.chars().count() as u64;
+                                            "sending deterministic spoken Sound Pack lead-in before audio playback"
+                                        );
+                                        let gate = DownlinkGateState::from_u8(
+                                            downlink_gate.load(Ordering::Acquire),
+                                        );
+                                        if (suppress_undelegated_downlink && assistant_turn_open)
+                                            || gate
+                                                == DownlinkGateState::DiscardingInterruptedResponse
+                                        {
+                                            pending_speak_after_muted_turn = Some((
+                                                wire_del_id,
+                                                text,
+                                                Instant::now() + MUTED_TURN_SPEAK_MAX_WAIT,
+                                            ));
+                                        } else {
+                                            downlink_gate.store(
+                                                DownlinkGateState::Open as u8,
+                                                Ordering::Release,
+                                            );
+                                            suppress_undelegated_downlink = false;
+                                            suppressed_direct_audio_in_turn = false;
+                                            for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
+                                                send_dc_json(
+                                                    &mut rtc,
+                                                    events_channel_id,
+                                                    build_context_append_frame(
+                                                        wire_del_id.as_deref(),
+                                                        "speakable",
+                                                        &chunk,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    ToolReplyPlan::Continue => {
+                                        for (call_id, _name, val) in answered {
+                                            let output_str = match val {
+                                                Value::String(s) => s,
+                                                other => other.to_string(),
+                                            };
+                                            active.brain_input.push(json!({
+                                                "type": "function_call_output",
+                                                "call_id": call_id,
+                                                "output": output_str,
+                                            }));
+                                        }
+                                        let next_input = active.brain_input.clone();
+                                        let del_id = active.delegation_id.clone();
+                                        let gen_id = delegation_generation;
+                                        let started_epoch = interrupt_epoch.load(Ordering::Acquire);
+                                        let client = Arc::clone(&brain_client);
+                                        let tx = brain_tx.clone();
+                                        active_brain_task = Some(tokio::spawn(async move {
+                                            let result = client.run_step(&next_input).await;
+                                            let _ = tx
+                                                .send(BrainAsyncMsg::StepResult {
+                                                    delegation_id: del_id,
+                                                    generation: gen_id,
+                                                    interrupt_epoch: started_epoch,
+                                                    result,
+                                                })
+                                                .await;
                                         }));
                                     }
-                                    let next_input = active.brain_input.clone();
-                                    let del_id = active.delegation_id.clone();
-                                    let gen_id = delegation_generation;
-                                    let started_epoch = interrupt_epoch.load(Ordering::Acquire);
-                                    let client = Arc::clone(&brain_client);
-                                    let tx = brain_tx.clone();
-                                    active_brain_task = Some(tokio::spawn(async move {
-                                        let result = client.run_step(&next_input).await;
-                                        let _ = tx
-                                            .send(BrainAsyncMsg::StepResult {
-                                                delegation_id: del_id,
-                                                generation: gen_id,
-                                                interrupt_epoch: started_epoch,
-                                                result,
-                                            })
-                                            .await;
-                                    }));
                                 }
                             }
                         }
@@ -2779,53 +3261,96 @@ async fn run_webrtc_pump(
                                     .filter_map(|(id, (name, v))| v.map(|val| (id, name, val)))
                                     .collect();
                                 pending_batch_ids.lock().unwrap().clear();
-                                let all_self_sufficient = !answered.is_empty()
-                                    && answered.iter().all(|(_, name, val)| {
-                                        is_self_sufficient_sound_or_silent_response(name, val)
-                                    });
-                                if all_self_sufficient {
-                                    let summary = summarize_fast_path_tools(&answered);
-                                    push_unique_history_message(
-                                        &mut brain_history,
-                                        "assistant",
-                                        &summary,
-                                    );
-                                    active_delegation = None;
-                                    if !assistant_turn_open {
-                                        suppress_undelegated_downlink = false;
-                                        suppressed_direct_audio_in_turn = false;
+                                match classify_tool_response_batch(&answered) {
+                                    ToolReplyPlan::Silent => {
+                                        let summary = summarize_fast_path_tools(&answered);
+                                        push_unique_history_message(
+                                            &mut brain_history,
+                                            "assistant",
+                                            &summary,
+                                        );
+                                        active_delegation = None;
+                                        if !assistant_turn_open {
+                                            suppress_undelegated_downlink = false;
+                                            suppressed_direct_audio_in_turn = false;
+                                        }
+                                        turn_complete_emitted_since_last_user = true;
+                                        emit_turn_complete = true;
                                     }
-                                    turn_complete_emitted_since_last_user = true;
-                                    emit_turn_complete = true;
-                                } else {
-                                    for (call_id, _name, val) in answered {
-                                        let output_str = match val {
-                                            Value::String(s) => s,
-                                            other => other.to_string(),
-                                        };
-                                        active.brain_input.push(json!({
-                                            "type": "function_call_output",
-                                            "call_id": call_id,
-                                            "output": output_str,
+                                    ToolReplyPlan::SoundLeadIn { text } => {
+                                        let summary = summarize_fast_path_tools(&answered);
+                                        push_unique_history_message(
+                                            &mut brain_history,
+                                            "assistant",
+                                            &format!("{text} {summary}"),
+                                        );
+                                        let finished = active_delegation.take();
+                                        let wire_del_id = finished
+                                            .as_ref()
+                                            .map(|a| a.delegation_id.clone())
+                                            .filter(|s| !s.is_empty());
+                                        let gate = DownlinkGateState::from_u8(
+                                            downlink_gate.load(Ordering::Acquire),
+                                        );
+                                        if (suppress_undelegated_downlink && assistant_turn_open)
+                                            || gate
+                                                == DownlinkGateState::DiscardingInterruptedResponse
+                                        {
+                                            pending_speak_after_muted_turn = Some((
+                                                wire_del_id,
+                                                text,
+                                                Instant::now() + MUTED_TURN_SPEAK_MAX_WAIT,
+                                            ));
+                                        } else {
+                                            downlink_gate.store(
+                                                DownlinkGateState::Open as u8,
+                                                Ordering::Release,
+                                            );
+                                            suppress_undelegated_downlink = false;
+                                            suppressed_direct_audio_in_turn = false;
+                                            for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
+                                                send_dc_json(
+                                                    &mut rtc,
+                                                    events_channel_id,
+                                                    build_context_append_frame(
+                                                        wire_del_id.as_deref(),
+                                                        "speakable",
+                                                        &chunk,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    ToolReplyPlan::Continue => {
+                                        for (call_id, _name, val) in answered {
+                                            let output_str = match val {
+                                                Value::String(s) => s,
+                                                other => other.to_string(),
+                                            };
+                                            active.brain_input.push(json!({
+                                                "type": "function_call_output",
+                                                "call_id": call_id,
+                                                "output": output_str,
+                                            }));
+                                        }
+                                        let next_input = active.brain_input.clone();
+                                        let del_id = active.delegation_id.clone();
+                                        let gen_id = delegation_generation;
+                                        let started_epoch = interrupt_epoch.load(Ordering::Acquire);
+                                        let client = Arc::clone(&brain_client);
+                                        let tx = brain_tx.clone();
+                                        active_brain_task = Some(tokio::spawn(async move {
+                                            let result = client.run_step(&next_input).await;
+                                            let _ = tx
+                                                .send(BrainAsyncMsg::StepResult {
+                                                    delegation_id: del_id,
+                                                    generation: gen_id,
+                                                    interrupt_epoch: started_epoch,
+                                                    result,
+                                                })
+                                                .await;
                                         }));
                                     }
-                                    let next_input = active.brain_input.clone();
-                                    let del_id = active.delegation_id.clone();
-                                    let gen_id = delegation_generation;
-                                    let started_epoch = interrupt_epoch.load(Ordering::Acquire);
-                                    let client = Arc::clone(&brain_client);
-                                    let tx = brain_tx.clone();
-                                    active_brain_task = Some(tokio::spawn(async move {
-                                        let result = client.run_step(&next_input).await;
-                                        let _ = tx
-                                            .send(BrainAsyncMsg::StepResult {
-                                                delegation_id: del_id,
-                                                generation: gen_id,
-                                                interrupt_epoch: started_epoch,
-                                                result,
-                                            })
-                                            .await;
-                                    }));
                                 }
                             }
                         }
@@ -2847,33 +3372,48 @@ async fn run_webrtc_pump(
                         }
                     }
                     PumpCommand::Interrupt => {
-                        delegation_generation = delegation_generation.wrapping_add(1);
-                        if let Some(task) = active_brain_task.take() {
-                            task.abort();
+                        let latest_epoch = interrupt_epoch.load(Ordering::Acquire);
+                        if latest_epoch != last_seen_interrupt_epoch {
+                            last_seen_interrupt_epoch = latest_epoch;
+                            let was_assistant_active = assistant_turn_open
+                                || last_downlink_audio_at
+                                    .is_some_and(|at| at.elapsed() < Duration::from_millis(600));
+                            let next_gate = if was_assistant_active {
+                                DownlinkGateState::DiscardingInterruptedResponse
+                            } else {
+                                DownlinkGateState::AwaitingFreshResponse
+                            };
+                            downlink_gate.store(next_gate as u8, Ordering::Release);
+                            saw_fresh_user_since_interrupt = false;
+                            emitted_input_speech_ended_for_turn = false;
+                            delegation_generation = delegation_generation.wrapping_add(1);
+                            if let Some(task) = active_brain_task.take() {
+                                task.abort();
+                            }
+                            active_delegation = None;
+                            pending_user_recovery_at = None;
+                            pending_turn_complete_at = None;
+                            assistant_turn_open = false;
+                            assistant_turn_closed_since_user = false;
+                            saw_user_turn_done_for_current_utterance = false;
+                            suppress_undelegated_downlink = false;
+                            suppressed_direct_audio_in_turn = false;
+                            pending_speak_after_muted_turn = None;
+                            last_delegated_user_norm.clear();
+                            last_delegated_asr_norm.clear();
+                            last_delegated_at = None;
+                            last_delegated_was_recovery = false;
+                            delegated_turn_saw_user_done = false;
+                            delegated_last_user_turn = false;
+                            turn_complete_emitted_since_last_user = false;
+                            recent_user_transcript.clear();
+                            last_user_transcript.clear();
+                            recent_assistant_transcript.clear();
+                            last_assistant_transcript.clear();
+                            pending_batch_ids.lock().unwrap().clear();
+                            uplink_pcm_buf.clear();
+                            downlink_silence_gate.reset();
                         }
-                        active_delegation = None;
-                        pending_user_recovery_at = None;
-                        pending_turn_complete_at = None;
-                        assistant_turn_open = false;
-                        assistant_turn_closed_since_user = false;
-                        saw_user_turn_done_for_current_utterance = false;
-                        suppress_undelegated_downlink = false;
-                        suppressed_direct_audio_in_turn = false;
-                        pending_speak_after_muted_turn = None;
-                        last_delegated_user_norm.clear();
-                        last_delegated_asr_norm.clear();
-                        last_delegated_at = None;
-                        last_delegated_was_recovery = false;
-                        delegated_turn_saw_user_done = false;
-                        delegated_last_user_turn = false;
-                        turn_complete_emitted_since_last_user = false;
-                        recent_user_transcript.clear();
-                        last_user_transcript.clear();
-                        recent_assistant_transcript.clear();
-                        last_assistant_transcript.clear();
-                        pending_batch_ids.lock().unwrap().clear();
-                        uplink_pcm_buf.clear();
-                        downlink_silence_gate.reset();
                     }
                     PumpCommand::Close => {
                         send_dc_json(&mut rtc, events_channel_id, json!({ "type": "session.close" }));
@@ -3544,13 +4084,17 @@ impl VoiceSession for OpenAiCodexLiveSession {
     }
 
     fn post_eos_response_timeout(&self) -> Duration {
-        Duration::from_secs(25)
+        Duration::from_secs(10)
     }
 
     async fn interrupt(&self) -> Result<(), String> {
-        // Advance the interrupt epoch synchronously so any stale queued AudioPcm24k/ToolCall/
-        // TurnComplete events already buffered in `event_rx` are discarded on next read, and
-        // cancel any in-flight delegated Codex brain request inside the pump.
+        // Synchronously close the downlink gate BEFORE advancing the interrupt epoch so in-flight
+        // WebRTC RTP Opus frames from the interrupted assistant response can never re-enter
+        // Speaking under the new epoch, and wake the pump immediately to abort any brain task.
+        self.downlink_gate.store(
+            DownlinkGateState::DiscardingInterruptedResponse as u8,
+            Ordering::Release,
+        );
         self.interrupt_epoch.fetch_add(1, Ordering::AcqRel);
         self.pending_batch_ids.lock().unwrap().clear();
         self.wake_notify.notify_waiters();
@@ -3681,24 +4225,14 @@ pub(crate) fn build_prod_facade_spike_config(
 }
 
 /// Shared strict spike check: returns `true` ONLY when every recorded tool call in a turn is
-/// legitimately silent (`conversation_end` or a successful non-`platypus` Sound Pack play/replay/different).
-/// Any non-silent tool (`home_control`, `timer`, `weather`, `sounds(search)`, `sounds(create)`,
-/// `sounds(close)`, `sounds(play, platypus/cache_miss)`, etc.) returns `false` so spikes require spoken audio.
+/// legitimately silent (`conversation_end`).
+/// Sound Pack plays (`sounds(play/replay/different)`) MUST speak a brief localized lead-in
+/// ("Here's a cat.") before playback, so they require spoken audio just like other tools.
 pub fn is_silent_only_spike_tool_calls(calls: &[Value]) -> bool {
     !calls.is_empty()
-        && calls.iter().all(|tc| {
-            let name = tc["name"].as_str().unwrap_or("");
-            if name == "conversation_end" {
-                return true;
-            }
-            if name == "sounds" {
-                let action = tc["arguments"]["action"].as_str().unwrap_or("play");
-                let subj = tc["arguments"]["subject"].as_str().unwrap_or("");
-                return matches!(action, "play" | "replay" | "different")
-                    && !subj.eq_ignore_ascii_case("platypus");
-            }
-            false
-        })
+        && calls
+            .iter()
+            .all(|tc| tc["name"].as_str().unwrap_or("") == "conversation_end")
 }
 
 /// Safe dry-run responder matching real `tools.rs` JSON shapes across all ~21 production facade
@@ -3757,14 +4291,15 @@ pub(crate) fn mock_prod_facade_tool_response(
                     "presentation": { "playing": false }
                 }),
                 _ => {
-                    let status = if action == "replay" {
-                        "replaying"
-                    } else {
-                        "playing"
+                    let status = match action {
+                        "replay" => "replaying",
+                        "different" => "playing_alternate",
+                        _ => "playing",
                     };
                     json!({
                         "status": status,
                         "presentation": {
+                            "presentation_id": 1,
                             "pack_id": subj,
                             "subject": subj,
                             "title": subj,
@@ -4366,11 +4901,60 @@ You are Quack.\n\n\
             "event: response.output_text.delta\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Kitchen lights \"}\n\n",
             "event: response.output_text.delta\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"are on.\"}\n\n"
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"are on.\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
         );
         let step2 = parse_codex_responses_sse(sse2).unwrap();
         assert_eq!(step2.spoken_text, "Kitchen lights are on.");
         assert!(step2.function_calls.is_empty());
+
+        // Truncated SSE without `response.completed` or `[DONE]` MUST fail as Transport so
+        // `CodexResponsesClient::run_step` retries safely instead of returning an empty reply.
+        let truncated_sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}\n\n"
+        );
+        assert!(matches!(
+            parse_codex_responses_sse(truncated_sse),
+            Err(CodexLiveError::Transport(_))
+        ));
+
+        // Malformed / truncated tool JSON arguments MUST be rejected (never silently coerced to `{}`).
+        let bad_args_sse = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_bad\",\"name\":\"sounds\",\"arguments\":\"{\\\"action\\\":\\\"play\\\",\\\"subject\\\":\\\"ca\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+        );
+        assert!(matches!(
+            parse_codex_responses_sse(bad_args_sse),
+            Err(CodexLiveError::Protocol(_))
+        ));
+
+        // Non-object tool arguments (arrays/scalars) MUST be rejected.
+        let array_args_sse = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_arr\",\"name\":\"sounds\",\"arguments\":\"[1,2,3]\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+        );
+        assert!(matches!(
+            parse_codex_responses_sse(array_args_sse),
+            Err(CodexLiveError::Protocol(_))
+        ));
+
+        // Corrupted SSE JSON event payload MUST fail as Transport (triggering retry), never silently ignored.
+        let bad_json_sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"unterminated\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+        );
+        assert!(matches!(
+            parse_codex_responses_sse(bad_json_sse),
+            Err(CodexLiveError::Transport(_))
+        ));
     }
 
     #[tokio::test]
@@ -5011,28 +5595,60 @@ You are Quack.\n\n\
             &del_norm
         ));
         assert!(!utterance_matches_delegated("What sound does a dog make?", &del_norm));
-        // Self-sufficient fast-path matches playing/replaying sounds and silent acks ONLY
-        // (never cache_miss, ambiguous_miss, or non-sound tools that need spoken replies).
-        assert!(is_self_sufficient_sound_or_silent_response(
-            "sounds",
-            &json!({"ok": true, "status": "playing"})
-        ));
-        assert!(is_self_sufficient_sound_or_silent_response(
-            "sounds",
-            &json!({"ok": true, "status": "replaying"})
-        ));
-        assert!(!is_self_sufficient_sound_or_silent_response(
-            "sounds",
-            &json!({"ok": true, "status": "cache_miss"})
-        ));
-        assert!(!is_self_sufficient_sound_or_silent_response(
-            "clock_now",
-            &json!({"ok": true, "local_time": "12:00 PM"})
-        ));
-        assert!(is_self_sufficient_sound_or_silent_response(
-            "home_control",
-            &json!({"ok": true, "deduplicated": true, "status": "already_applied"})
-        ));
+        // Tool reply plan classifies Sound Pack plays into deterministic SoundLeadIn,
+        // silent/deduped actions into Silent, and everything else into Continue.
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c1".into(),
+                "sounds".into(),
+                json!({
+                    "ok": true,
+                    "status": "playing",
+                    "presentation": { "presentation_id": 1, "subject": "cat", "title": "Cat", "playing": true }
+                })
+            )]),
+            ToolReplyPlan::SoundLeadIn {
+                text: "Here's a cat.".into()
+            }
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c2".into(),
+                "sounds".into(),
+                json!({
+                    "ok": true,
+                    "status": "replaying",
+                    "presentation": { "presentation_id": 2, "subject": "dog", "title": "Dog", "playing": true }
+                })
+            )]),
+            ToolReplyPlan::SoundLeadIn {
+                text: "Here's a dog.".into()
+            }
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c3".into(),
+                "sounds".into(),
+                json!({"ok": true, "status": "cache_miss"})
+            )]),
+            ToolReplyPlan::Continue
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c4".into(),
+                "clock_now".into(),
+                json!({"ok": true, "local_time": "12:00 PM"})
+            )]),
+            ToolReplyPlan::Continue
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c5".into(),
+                "home_control".into(),
+                json!({"ok": true, "deduplicated": true, "status": "already_applied"})
+            )]),
+            ToolReplyPlan::Silent
+        );
     }
 
     #[tokio::test]
@@ -5069,7 +5685,9 @@ You are Quack.\n\n\
                             )
                         }
                         _ => {
-                            // Turn 2 trailing native delegation -> must carry Turn 1 history!
+                            // Turn 2 trailing native delegation -> simulate 80 ms brain RTT so the
+                            // 50 ms trailing `delegation.created` joins the in-flight recovery task!
+                            tokio::time::sleep(Duration::from_millis(80)).await;
                             if req.contains("What sound does a cat make?")
                                 && req.contains("No, use the built-in sounds")
                             {
@@ -5202,6 +5820,7 @@ You are Quack.\n\n\
                                     false,
                                     br#"{"type":"delegation.created","item":{"id":"del_t2","type":"delegation","target":"client","content":[{"type":"input_text","text":"No, use the built-in sounds"}]}}"#,
                                 );
+                                continue;
                             }
                         }
 
@@ -5263,12 +5882,17 @@ You are Quack.\n\n\
         .await
         .unwrap();
 
-        // Turn 1: expect SessionReady -> InputTranscriptComplete -> recovered ToolCall(sounds) -> TurnComplete
-        // with ZERO leaked "Meow." output transcript!
+        // Turn 1: expect SessionReady -> InputSpeechEnded -> InputTranscriptComplete ->
+        // recovered ToolCall(sounds) -> deterministic speakable lead-in -> TurnComplete
+        // with ZERO leaked "Meow." output transcript and ZERO extra `/responses` round!
         let mut saw_recovery_tool = false;
+        let mut saw_input_speech_ended = false;
         let mut saw_turn1_done = false;
         while let Some(ev) = session.next_event(Duration::from_secs(3)).await.unwrap() {
             match ev {
+                VoiceEvent::InputSpeechEnded => {
+                    saw_input_speech_ended = true;
+                }
                 VoiceEvent::OutputTranscript(t) => {
                     panic!("un-delegated direct blurt must be muted on tool/sound turns, leaked: {t:?}");
                 }
@@ -5282,7 +5906,20 @@ You are Quack.\n\n\
                     assert_eq!(arguments["subject"], "cat");
                     saw_recovery_tool = true;
                     session
-                        .send_tool_response(&call_id, &name, json!({"ok": true, "status": "playing"}))
+                        .send_tool_response(
+                            &call_id,
+                            &name,
+                            json!({
+                                "status": "playing",
+                                "presentation": {
+                                    "presentation_id": 1,
+                                    "pack_id": "cat",
+                                    "subject": "cat",
+                                    "title": "Cat",
+                                    "playing": true
+                                }
+                            }),
+                        )
                         .await
                         .unwrap();
                 }
@@ -5297,9 +5934,19 @@ You are Quack.\n\n\
                 _ => {}
             }
         }
-        assert!(saw_recovery_tool && saw_turn1_done);
-        // Zero double-talk context.append sent on silent post-sound recovery!
-        assert!(commentary_rx.try_recv().is_err());
+        assert!(saw_input_speech_ended && saw_recovery_tool && saw_turn1_done);
+        // Deterministic speakable lead-in ("Here's a cat.") MUST be sent without a 2nd `/responses` round!
+        let turn1_lead_in = commentary_rx
+            .recv()
+            .await
+            .expect("Turn 1 Sound Pack play must send spoken lead-in before playback");
+        assert_eq!(turn1_lead_in["type"], "session.context.append");
+        assert_eq!(turn1_lead_in["content"][0]["text"], "Here's a cat.");
+        assert_eq!(
+            brain_step.load(Ordering::SeqCst),
+            1,
+            "SoundLeadIn fast-path must NOT invoke a second /responses round"
+        );
 
         // Turn 2: `turn.done(assistant)` precedes `delegation.created` by 50 ms!
         turn2_trigger_tx.send(()).await.unwrap();
@@ -5327,7 +5974,7 @@ You are Quack.\n\n\
 
     #[test]
     fn fast_path_matches_real_production_sounds_json_and_context_followups() {
-        // Real `tools.rs` `sounds.play` / `sounds.replay` JSON omits `"ok": true`!
+        // Real `tools.rs` `sounds.play` / `sounds.replay` / `sounds.different` JSON omits `"ok": true`!
         let prod_play = json!({
             "status": "playing",
             "cache_hit": true,
@@ -5340,23 +5987,62 @@ You are Quack.\n\n\
                 "playing": true
             }
         });
-        assert!(is_self_sufficient_sound_or_silent_response("sounds", &prod_play));
-        assert!(is_self_sufficient_sound_or_silent_response(
-            "sounds",
-            &json!({ "status": "replaying", "presentation": { "pack_id": "cat", "playing": true } })
-        ));
-        assert!(!is_self_sufficient_sound_or_silent_response(
-            "sounds",
-            &json!({ "status": "cache_miss", "presentation": { "playing": false } })
-        ));
-        assert!(!is_self_sufficient_sound_or_silent_response(
-            "sounds",
-            &json!({ "ok": false, "status": "playing", "error": "failed" })
-        ));
-        assert!(!is_self_sufficient_sound_or_silent_response(
-            "sounds",
-            &json!({ "status": "playing", "presentation": { "playing": false } })
-        ));
+        assert_eq!(
+            classify_tool_response_batch(&[("c1".into(), "sounds".into(), prod_play.clone())]),
+            ToolReplyPlan::SoundLeadIn {
+                text: "Here's a cat.".into()
+            }
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c2".into(),
+                "sounds".into(),
+                json!({
+                    "status": "replaying",
+                    "presentation": { "presentation_id": 7, "pack_id": "cat", "playing": true }
+                })
+            )]),
+            ToolReplyPlan::SoundLeadIn {
+                text: "Here's a cat.".into()
+            }
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c3".into(),
+                "sounds".into(),
+                json!({
+                    "status": "playing_alternate",
+                    "presentation": { "presentation_id": 8, "pack_id": "dog", "title": "Dog", "playing": true }
+                })
+            )]),
+            ToolReplyPlan::SoundLeadIn {
+                text: "Here's a dog.".into()
+            }
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c4".into(),
+                "sounds".into(),
+                json!({ "status": "cache_miss", "presentation": { "playing": false } })
+            )]),
+            ToolReplyPlan::Continue
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c5".into(),
+                "sounds".into(),
+                json!({ "ok": false, "status": "playing", "error": "failed" })
+            )]),
+            ToolReplyPlan::Continue
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[(
+                "c6".into(),
+                "sounds".into(),
+                json!({ "status": "playing", "presentation": { "presentation_id": 7, "playing": false } })
+            )]),
+            ToolReplyPlan::Continue
+        );
         assert_eq!(
             summarize_fast_path_tools(&[("c1".into(), "sounds".into(), prod_play)]),
             "[Played sound: cat]"
@@ -5518,6 +6204,26 @@ You are Quack.\n\n\
                                         }
                                     }
                                 }
+                                Ok(Output::Event(RtcEvent::ChannelData(cd))) => {
+                                    if let Ok(text) = std::str::from_utf8(&cd.data)
+                                        && let Ok(val) = serde_json::from_str::<Value>(text)
+                                        && matches!(
+                                            val["type"].as_str(),
+                                            Some("delegation.context.append" | "session.context.append")
+                                        )
+                                        && let Some(cid) = server_dc
+                                        && let Some(mut ch) = server_rtc.channel(cid)
+                                    {
+                                        let spoken = val["content"][0]["text"]
+                                            .as_str()
+                                            .unwrap_or("Here's a sound.");
+                                        let frame = json!({
+                                            "type": "turn.done",
+                                            "turn": { "role": "assistant", "transcript": spoken }
+                                        });
+                                        let _ = ch.write(false, frame.to_string().as_bytes());
+                                    }
+                                }
                                 Ok(Output::Event(RtcEvent::ChannelClose(_)))
                                 | Ok(Output::Event(RtcEvent::IceConnectionStateChange(
                                     IceConnectionState::Disconnected,
@@ -5621,7 +6327,7 @@ You are Quack.\n\n\
                             &name,
                             json!({
                                 "status": "playing",
-                                "presentation": { "pack_id": "cat", "subject": "cat", "title": "Cat", "playing": true }
+                                "presentation": { "presentation_id": 1, "pack_id": "cat", "subject": "cat", "title": "Cat", "playing": true }
                             }),
                         )
                         .await
@@ -5671,7 +6377,7 @@ You are Quack.\n\n\
                             &name,
                             json!({
                                 "status": "playing",
-                                "presentation": { "pack_id": "dog", "subject": "dog", "title": "Dog", "playing": true }
+                                "presentation": { "presentation_id": 2, "pack_id": "dog", "subject": "dog", "title": "Dog", "playing": true }
                             }),
                         )
                         .await
@@ -5768,7 +6474,7 @@ You are Quack.\n\n\
 
         // P2 #8: Shared spike silent-tool helper agrees with mock_prod_facade_tool_response.
         let mut last_subj = "cat".to_string();
-        for (action, expect_silent) in [
+        for (action, expect_lead_in) in [
             ("play", true),
             ("replay", true),
             ("different", true),
@@ -5780,20 +6486,26 @@ You are Quack.\n\n\
         ] {
             let args = json!({"action": action, "subject": "cat"});
             let mock = mock_prod_facade_tool_response("sounds", &args, &mut last_subj);
+            let plan = classify_tool_response_batch(&[("c1".into(), "sounds".into(), mock)]);
             assert_eq!(
-                is_self_sufficient_sound_or_silent_response("sounds", &mock),
-                expect_silent,
-                "sounds({action}) fast-path silence must match spike contract"
+                matches!(plan, ToolReplyPlan::SoundLeadIn { .. }),
+                expect_lead_in,
+                "sounds({action}) must map cleanly to SoundLeadIn vs Continue"
             );
-            assert_eq!(
-                is_silent_only_spike_tool_calls(&[json!({"name": "sounds", "arguments": args})]),
-                expect_silent,
-                "is_silent_only_spike_tool_calls({action}) must match mock response"
+            assert!(
+                !is_silent_only_spike_tool_calls(&[json!({"name": "sounds", "arguments": args})]),
+                "sounds({action}) must require spoken audio lead-in (never silent spike exemption)"
             );
         }
+        assert!(is_silent_only_spike_tool_calls(&[
+            json!({"name": "conversation_end", "arguments": {}})
+        ]));
         let platypus_args = json!({"action": "play", "subject": "platypus"});
         let platypus_mock = mock_prod_facade_tool_response("sounds", &platypus_args, &mut last_subj);
-        assert!(!is_self_sufficient_sound_or_silent_response("sounds", &platypus_mock));
+        assert_eq!(
+            classify_tool_response_batch(&[("c2".into(), "sounds".into(), platypus_mock)]),
+            ToolReplyPlan::Continue
+        );
         assert!(!is_silent_only_spike_tool_calls(&[
             json!({"name": "sounds", "arguments": platypus_args})
         ]));
@@ -6165,18 +6877,18 @@ You are Quack.\n\n\
         }
         assert!(!is_gemini_fallback_error("1007 invalid field in setup"));
 
-        assert!(is_self_sufficient_sound_or_silent_response(
-            "media.stop",
-            &json!({"silent_ack": true})
-        ));
-        assert!(is_self_sufficient_sound_or_silent_response(
-            "media.play",
-            &json!({"superseded": true})
-        ));
-        assert!(is_self_sufficient_sound_or_silent_response(
-            "home.set",
-            &json!({"suppress_speech": true})
-        ));
+        assert_eq!(
+            classify_tool_response_batch(&[("c1".into(), "media.stop".into(), json!({"silent_ack": true}))]),
+            ToolReplyPlan::Silent
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[("c2".into(), "media.play".into(), json!({"superseded": true}))]),
+            ToolReplyPlan::Silent
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[("c3".into(), "home.set".into(), json!({"suppress_speech": true}))]),
+            ToolReplyPlan::Silent
+        );
     }
 
     #[tokio::test]
@@ -6231,5 +6943,308 @@ You are Quack.\n\n\
         .await
         .expect("send_control_event must wake on close without deadlock");
         assert!(matches!(outcome2, ControlSendOutcome::Closed));
+    }
+
+    #[test]
+    fn auto_voice_provider_order_promotes_grok_ahead_of_codex() {
+        let all = ordered_voice_providers_with_local(
+            VoiceProviderPreference::Auto,
+            true,
+            true,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(
+            all,
+            vec![
+                VoiceProviderKind::LocalRealtime,
+                VoiceProviderKind::LocalModular,
+                VoiceProviderKind::XaiGrok,
+                VoiceProviderKind::OpenAiCodex,
+                VoiceProviderKind::Gemini,
+            ]
+        );
+        let cloud_only = ordered_voice_providers(VoiceProviderPreference::Auto, true, true, true);
+        assert_eq!(
+            cloud_only,
+            vec![
+                VoiceProviderKind::XaiGrok,
+                VoiceProviderKind::OpenAiCodex,
+                VoiceProviderKind::Gemini,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_responses_client_handles_split_utf8_crlf_sse_and_retries_transient_transport_once() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let attempts_c = Arc::clone(&attempts_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let attempt = attempts_c.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Attempt 1: truncated SSE stream without response.completed (simulates body decode failure).
+                        let partial = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Cut\"}\r\n\r\n";
+                        let _ = sock.write_all(partial.as_bytes()).await;
+                        return;
+                    }
+                    // Attempt 2: valid SSE with Hebrew UTF-8 split mid-codepoint across chunks + CRLF.
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let body = concat!(
+                        "event: response.output_text.delta\r\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"הנה חתול.\"}\r\n\r\n",
+                        "event: response.completed\r\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\r\n\r\n",
+                    );
+                    let raw = body.as_bytes();
+                    // Split right inside the multibyte Hebrew UTF-8 sequence.
+                    let split = raw
+                        .iter()
+                        .position(|&b| b >= 0x80)
+                        .expect("Hebrew UTF-8 byte")
+                        + 1;
+                    let _ = sock.write_all(&raw[..split]).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let _ = sock.write_all(&raw[split..]).await;
+                });
+            }
+        });
+
+        let client = CodexResponsesClient::new(
+            format!("http://{addr}"),
+            DEFAULT_CODEX_BRAIN_MODEL.into(),
+            "test-token".into(),
+            "Be brief.".into(),
+            &[],
+        );
+        let step = client
+            .run_step(&[json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "חתול"}]
+            })])
+            .await
+            .expect("transient truncated SSE must retry once and succeed");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(step.spoken_text, "הנה חתול.");
+    }
+
+    #[tokio::test]
+    async fn local_barge_in_gates_continuous_opus_rtp_across_six_interrupts_until_fresh_turn() {
+        ensure_str0m_crypto();
+
+        let (phase_tx, mut phase_rx) = mpsc::channel::<u8>(8);
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_CODEX_LIVE_MODEL.into(),
+            system_instruction: "Be brief.".into(),
+            voice: "sol".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let opts = CodexVoiceConnectOptions {
+            base_url: "http://127.0.0.1:9".into(),
+            ready_timeout: Duration::from_secs(10),
+            loopback_only: true,
+            ..Default::default()
+        };
+
+        let session = OpenAiCodexLiveSession::connect_with_signaler(
+            "test-token",
+            cfg,
+            opts,
+            move |offer_sdp| async move {
+                let server_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let server_addr = server_udp.local_addr().unwrap();
+                let mut server_rtc = RtcConfig::new().build(Instant::now());
+                server_rtc.add_local_candidate(Candidate::host(server_addr, "udp").unwrap());
+
+                let offer = str0m::change::SdpOffer::from_sdp_string(&offer_sdp).unwrap();
+                let answer = server_rtc.sdp_api().accept_offer(offer).unwrap();
+                let answer_sdp = answer.to_sdp_string();
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut server_dc: Option<ChannelId> = None;
+                    let mut audio_mid: Option<Mid> = None;
+                    let mut started = false;
+                    let mut streaming_audio = false;
+                    let mut rtp_ticks: u64 = 0;
+                    let mut enc = OpusEncoder::new(24_000, 1, OpusApplication::Voip).unwrap();
+                    let mut enc_buf = vec![0u8; MAX_PACKET_BYTES];
+                    // Non-silent 440 Hz tone @ 24 kHz (20 ms = 480 samples).
+                    let tone: Vec<i16> = (0..480)
+                        .map(|i| {
+                            let t = i as f32 / 24_000.0;
+                            ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16
+                        })
+                        .collect();
+                    let mut rtp_tick = tokio::time::interval(Duration::from_millis(20));
+
+                    loop {
+                        let timeout = loop {
+                            match server_rtc.poll_output() {
+                                Ok(Output::Timeout(at)) => break at,
+                                Ok(Output::Transmit(tx)) => {
+                                    let _ = server_udp.send_to(&tx.contents, tx.destination).await;
+                                }
+                                Ok(Output::Event(RtcEvent::MediaAdded(m))) => {
+                                    if m.kind == MediaKind::Audio {
+                                        audio_mid = Some(m.mid);
+                                    }
+                                }
+                                Ok(Output::Event(RtcEvent::ChannelOpen(cid, _))) => {
+                                    server_dc = Some(cid);
+                                    if !started {
+                                        started = true;
+                                        streaming_audio = true;
+                                        if let Some(mut ch) = server_rtc.channel(cid) {
+                                            let _ = ch.write(false, br#"{"type":"session.started"}"#);
+                                            let _ = ch.write(
+                                                false,
+                                                br#"{"type":"output_transcript.added","item":{"text":"Long old story..."}}"#,
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(Output::Event(RtcEvent::ChannelClose(_)))
+                                | Ok(Output::Event(RtcEvent::IceConnectionStateChange(
+                                    IceConnectionState::Disconnected,
+                                )))
+                                | Err(_) => return,
+                                _ => {}
+                            }
+                        };
+                        let wait = timeout.saturating_duration_since(Instant::now());
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {
+                                if Instant::now() >= timeout {
+                                    let _ = server_rtc.handle_input(Input::Timeout(Instant::now()));
+                                }
+                            }
+                            _ = rtp_tick.tick(), if streaming_audio => {
+                                if let Some(mid) = audio_mid
+                                    && let Some(writer) = server_rtc.writer(mid)
+                                {
+                                    let opus_pt = writer
+                                        .payload_params()
+                                        .find(|p| p.spec().codec == Codec::Opus)
+                                        .map(|p| p.pt());
+                                    if let Some(pt) = opus_pt
+                                        && let Ok(n) = enc.encode_s16(&tone, 480, &mut enc_buf)
+                                    {
+                                        let mt = MediaTime::new(rtp_ticks, Frequency::FORTY_EIGHT_KHZ);
+                                        rtp_ticks = rtp_ticks.wrapping_add(OPUS_RTP_TICKS_PER_20MS);
+                                        let _ = writer.write(pt, Instant::now(), mt, enc_buf[..n].to_vec());
+                                    }
+                                }
+                            }
+                            Some(phase) = phase_rx.recv() => {
+                                if let Some(cid) = server_dc
+                                    && let Some(mut ch) = server_rtc.channel(cid)
+                                {
+                                    if phase == 1 {
+                                        // Close old interrupted assistant turn, then emit a fresh user turn + fresh assistant reply.
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"turn.done","turn":{"role":"assistant","transcript":"Long old story..."}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"turn.done","turn":{"role":"user","transcript":"Hi again"}}"#,
+                                        );
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"output_transcript.added","item":{"text":"Fresh reply!"}}"#,
+                                        );
+                                    }
+                                }
+                            }
+                            recv = server_udp.recv_from(&mut buf) => {
+                                if let Ok((n, src)) = recv
+                                    && let Ok(contents) = buf[..n].try_into()
+                                {
+                                    let _ = server_rtc.handle_input(Input::Receive(
+                                        Instant::now(),
+                                        Receive {
+                                            proto: Protocol::Udp,
+                                            source: src,
+                                            destination: server_addr,
+                                            contents,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                });
+
+                Ok(("rtc_barge_6x".into(), answer_sdp))
+            },
+        )
+        .await
+        .unwrap();
+
+        // Wait for first live AudioPcm24k frame from the old response.
+        let mut saw_initial_audio = false;
+        for _ in 0..32 {
+            match session.next_event(Duration::from_secs(2)).await.unwrap() {
+                Some(VoiceEvent::AudioPcm24k(_)) => {
+                    saw_initial_audio = true;
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("unexpected EOF"),
+            }
+        }
+        assert!(saw_initial_audio, "must receive initial RTP audio before barge-in");
+
+        // Trigger 6 consecutive local interrupts while remote RTP continues streaming non-stop:
+        // ZERO stale AudioPcm24k, OutputTranscript, or TurnComplete may leak!
+        for i in 0..6 {
+            session.interrupt().await.unwrap();
+            match session.next_event(Duration::from_millis(120)).await {
+                Err(_) => {} // expected silence while old assistant response is gated
+                Ok(Some(ev)) => {
+                    panic!("interrupt #{i} leaked stale downlink event while RTP continued: {ev:?}");
+                }
+                Ok(None) => panic!("unexpected EOF during interrupt #{i}"),
+            }
+        }
+
+        // Now close the interrupted assistant turn and start a fresh user turn -> fresh reply MUST play!
+        phase_tx.send(1).await.unwrap();
+        let mut saw_fresh_eos = false;
+        let mut saw_fresh_caption = false;
+        let mut saw_fresh_audio = false;
+        for _ in 0..32 {
+            match session.next_event(Duration::from_secs(2)).await.unwrap() {
+                Some(VoiceEvent::InputSpeechEnded) => saw_fresh_eos = true,
+                Some(VoiceEvent::OutputTranscript(t)) if t.contains("Fresh reply") => {
+                    saw_fresh_caption = true;
+                }
+                Some(VoiceEvent::AudioPcm24k(_)) => {
+                    saw_fresh_audio = true;
+                    if saw_fresh_eos && saw_fresh_caption {
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("unexpected EOF waiting for fresh reply"),
+            }
+        }
+        assert!(saw_fresh_eos, "fresh turn.done(user) must emit InputSpeechEnded");
+        assert!(saw_fresh_caption, "fresh turn must emit OutputTranscript");
+        assert!(saw_fresh_audio, "fresh turn must reopen downlink AudioPcm24k cleanly");
+        session.close().await.unwrap();
     }
 }

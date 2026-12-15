@@ -460,6 +460,14 @@ pub enum DuplexVadAction<S = MediaSourceId> {
     LocalBargeInMedia { epoch: u64, source_id: S },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SavedListeningWindow {
+    followup: bool,
+    started_at: Instant,
+    deadline: Instant,
+    media_origin: bool,
+}
+
 /// Single-owner duplex turn & media state machine with monotonic `epoch` fencing.
 #[derive(Debug, Clone)]
 pub struct DuplexTurnController<S = MediaSourceId> {
@@ -480,6 +488,9 @@ pub struct DuplexTurnController<S = MediaSourceId> {
     /// transition (never updated by natural follow-up drain or by `on_interrupted` arriving
     /// after `Speaking` already transitioned to `Listening`, `Thinking`, or `Idle`).
     last_interrupted_speaking_epoch: Option<u64>,
+    /// Snapshot of the `Listening` window when `on_thinking()` entered provisional Thinking,
+    /// allowing `on_speech_resumed()` to restore the same utterance's window & absolute cap.
+    saved_listening_for_resume: Option<SavedListeningWindow>,
 }
 
 impl<S: Copy + PartialEq + Eq> Default for DuplexTurnController<S> {
@@ -499,6 +510,7 @@ impl<S: Copy + PartialEq + Eq> DuplexTurnController<S> {
             explicit_mic_pause: false,
             uplink_unmute_at: None,
             last_interrupted_speaking_epoch: None,
+            saved_listening_for_resume: None,
         }
     }
 
@@ -805,9 +817,22 @@ impl<S: Copy + PartialEq + Eq> DuplexTurnController<S> {
 
     /// Transitions `Listening -> Thinking` when the user finished speaking or a tool call began.
     pub fn on_thinking(&mut self) -> Option<u64> {
-        if !matches!(self.state, DuplexState::Listening { .. }) {
+        let DuplexState::Listening {
+            followup,
+            started_at,
+            deadline,
+            media_origin,
+            ..
+        } = self.state
+        else {
             return None;
-        }
+        };
+        self.saved_listening_for_resume = Some(SavedListeningWindow {
+            followup,
+            started_at,
+            deadline,
+            media_origin,
+        });
         let epoch = self.next_epoch();
         self.mic_uplink_paused = false;
         self.explicit_mic_pause = false;
@@ -816,11 +841,58 @@ impl<S: Copy + PartialEq + Eq> DuplexTurnController<S> {
         Some(epoch)
     }
 
+    /// Reverses a provisional `Listening -> Thinking` transition when the user resumes speaking
+    /// before assistant output, tools, or an explicit mic pause have claimed the turn.
+    /// Restores the original utterance's listening window and absolute cap without starting a
+    /// fresh follow-up or replaying pre-roll.
+    pub fn on_speech_resumed(&mut self, now: Instant) -> bool {
+        if !matches!(self.state, DuplexState::Thinking { .. })
+            || self.explicit_mic_pause
+            || self.mic_uplink_paused
+        {
+            return false;
+        }
+        let Some(saved) = self.saved_listening_for_resume.take() else {
+            return false;
+        };
+        let (cap, slide) = if saved.followup {
+            if saved.media_origin {
+                (saved.started_at + self.policy.media_max, self.policy.media_extend)
+            } else {
+                (
+                    saved.started_at + self.policy.conversation_max,
+                    self.policy.conversation_extend,
+                )
+            }
+        } else {
+            (saved.started_at + INITIAL_LISTEN_MAX, INITIAL_LISTEN_EXTEND)
+        };
+        if now >= cap {
+            return false;
+        }
+        let deadline = saved.deadline.max(now + slide).min(cap);
+        let epoch = self.next_epoch();
+        self.mic_uplink_paused = false;
+        self.explicit_mic_pause = false;
+        self.uplink_unmute_at = None;
+        self.state = DuplexState::Listening {
+            epoch,
+            followup: saved.followup,
+            started_at: saved.started_at,
+            deadline,
+            no_speech_deadline: None,
+            media_origin: saved.media_origin,
+            followup_speech_confirmed: true,
+        };
+        true
+    }
+
     /// Transitions into `Speaking` unless an active Sound Pack owns the speaker.
     ///
     /// Returns `true` when `Speaking` was entered, or `false` if `MediaPlaying` kept ownership
     /// (preserving zero mic PCM leak during Sound Pack playback).
     pub fn on_speaking(&mut self, now: Instant, aec_enabled: bool) -> bool {
+        self.saved_listening_for_resume = None;
         if self.is_media_playing() {
             self.mic_uplink_paused = true;
             return false;
@@ -840,6 +912,7 @@ impl<S: Copy + PartialEq + Eq> DuplexTurnController<S> {
 
     /// Pauses Gemini mic uplink (e.g., before a Sound Pack starts playing).
     pub fn on_pause_mic(&mut self) {
+        self.saved_listening_for_resume = None;
         self.mic_uplink_paused = true;
         self.explicit_mic_pause = true;
         if matches!(self.state, DuplexState::Listening { .. }) {
@@ -851,6 +924,7 @@ impl<S: Copy + PartialEq + Eq> DuplexTurnController<S> {
     /// Enters `MediaPlaying` for `source_id`, pausing Gemini mic uplink while keeping local
     /// wake / stop / AEC3-gated barge-in eligible.
     pub fn on_media_started(&mut self, source_id: S, now: Instant) -> u64 {
+        self.saved_listening_for_resume = None;
         let epoch = self.next_epoch();
         self.mic_uplink_paused = true;
         self.explicit_mic_pause = false;
@@ -2036,5 +2110,42 @@ mod tests {
             }
         );
         assert!(ctrl.is_followup_speech_confirmed());
+    }
+
+    #[test]
+    fn provisional_thinking_reverses_to_listening_preserving_cap_and_rejects_after_commit() {
+        let mut ctrl = DuplexTurnController::<u64>::new(FollowupPolicy::default());
+        let t0 = Instant::now();
+        ctrl.start_listening_for(t0, false);
+
+        // Provisional Thinking -> on_speech_resumed restores Listening with original started_at.
+        assert!(ctrl.on_thinking().is_some());
+        assert!(matches!(ctrl.state(), DuplexState::Thinking { .. }));
+        assert!(ctrl.on_speech_resumed(t0 + Duration::from_secs(2)));
+        assert!(matches!(
+            ctrl.state(),
+            DuplexState::Listening {
+                followup: false,
+                followup_speech_confirmed: true,
+                ..
+            }
+        ));
+        assert!(
+            ctrl.listen_deadline().unwrap() <= t0 + INITIAL_LISTEN_MAX,
+            "resumed listening deadline must respect original INITIAL_LISTEN_MAX cap"
+        );
+
+        // Past absolute cap: refusal prevents infinite listening extension.
+        assert!(ctrl.on_thinking().is_some());
+        assert!(!ctrl.on_speech_resumed(t0 + INITIAL_LISTEN_MAX + Duration::from_secs(1)));
+        assert!(matches!(ctrl.state(), DuplexState::Thinking { .. }));
+
+        // After Speaking or PauseMic claims the turn, on_speech_resumed must return false.
+        ctrl.start_listening_for(t0 + Duration::from_secs(40), false);
+        assert!(ctrl.on_thinking().is_some());
+        ctrl.on_pause_mic();
+        assert!(!ctrl.on_speech_resumed(t0 + Duration::from_secs(41)));
+        assert!(ctrl.on_speaking(t0 + Duration::from_secs(42), true));
+        assert!(!ctrl.on_speech_resumed(t0 + Duration::from_secs(43)));
     }
 }

@@ -534,9 +534,16 @@ struct FlockHomeView: View {
         let isOnline = coordinator.unitStore.isOnline(unit, discovered: coordinator.discovery.discoveredUnits)
         let liveState = coordinator.state(for: unit.id)
         let unitPaletteId = coordinator.effectivePalette(for: unit)
-        let unitPalette = QuackTokens.palette(unitPaletteId)
         let expired = coordinator.authExpiredUnitIds.contains(unit.id)
-        let hasOverrides = !(liveState?.settings.settings.homeOverrides.isEmpty ?? true)
+        let audit = coordinator.voiceAudit(for: unit)
+        let summary = unitSummary(
+            unit: unit,
+            state: liveState,
+            audit: audit,
+            paletteId: unitPaletteId,
+            isOnline: isOnline,
+            expired: expired
+        )
 
         return Button {
             if expired, let target = discoveredTarget(for: unit) {
@@ -545,97 +552,40 @@ struct FlockHomeView: View {
                 coordinator.unitStore.activeUnitId = unit.id
             }
         } label: {
-            QuackBentoCard(role: .panel, padding: 16) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .top, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                QuackLiveDot(
-                                    color: expired
-                                        ? QuackTokens.Semantic.warn.color
-                                        : (isOnline ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
-                                )
-                                Text(unit.friendlyName)
-                                    .font(QuackFont.headline())
-                                    .foregroundStyle(palette.inkWhite.color)
-                            }
+            QuackBentoCard(role: .panel, padding: 15) {
+                HStack(alignment: .center, spacing: 12) {
+                    QuackLiveDot(
+                        color: (expired || summary.isWarning)
+                            ? QuackTokens.Semantic.warn.color
+                            : (isOnline ? QuackTokens.Semantic.ok.color : palette.idleInk.color),
+                        size: 9
+                    )
 
-                            Text(unitSummaryLine(unit: unit, state: liveState, paletteId: unitPaletteId, isOnline: isOnline, expired: expired))
-                                .font(QuackFont.subheadline())
-                                .foregroundStyle(expired ? QuackTokens.Semantic.warn.color : palette.idleInk.color)
-                                .lineLimit(1)
-                        }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(unit.friendlyName)
+                            .font(QuackFont.headline())
+                            .foregroundStyle(palette.inkWhite.color)
+                            .lineLimit(1)
 
-                        Spacer(minLength: 8)
-
-                        HStack(spacing: 6) {
-                            if expired {
-                                QuackStampBadge(text: "Re-pair", color: palette.butter.color)
-                            } else {
-                                if unit.hasTailscaleRoute {
-                                    QuackBrandIcon(
-                                        assetName: "brand-tailscale",
-                                        size: 13,
-                                        tint: palette.panelAccent.color
-                                    )
-                                } else if isOnline {
-                                    Image(systemName: "wifi")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(palette.idleInk.color)
-                                }
-                                if let ver = unit.lastKnownVersion {
-                                    QuackStampBadge(text: "v\(ver)", color: isOnline ? QuackTokens.Semantic.ok.color : nil)
-                                }
-                            }
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(palette.idleInk.color)
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        HStack(spacing: 2) {
-                            unitPalette.cream.color
-                            unitPalette.butter.color
-                            unitPalette.sky.color
-                        }
-                        .frame(width: 28, height: 10)
-                        .clipShape(RoundedRectangle(cornerRadius: 2.5, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                .strokeBorder(palette.ruleTop.color, lineWidth: 0.75)
-                        )
-
-                        if let liveState {
-                            let focus = liveState.settings.settings.resolvedFocus
-                            let audit = coordinator.voiceAudit(for: unit)
-                            QuackStampBadge(
-                                text: focus == .off ? "Day" : focus.displayName,
-                                color: focus == .off ? nil : palette.orange.color
+                        Text(summary.text)
+                            .font(QuackFont.subheadline())
+                            .foregroundStyle(
+                                (expired || summary.isWarning)
+                                    ? QuackTokens.Semantic.warn.color
+                                    : palette.idleInk.color
                             )
-
-                            if let audit, audit.needsAttention {
-                                QuackStampBadge(
-                                    text: audit.hasDrift ? "AI Out of Sync" : "AI Login Needed",
-                                    color: QuackTokens.Semantic.warn.color
-                                )
-                            } else if hasOverrides {
-                                QuackStampBadge(text: "Custom", color: palette.butter.color)
-                            } else if liveState.screensaver.photoCount > 0 {
-                                QuackStampBadge(text: "\(liveState.screensaver.photoCount) photos")
-                            }
-                        } else if !isOnline && unit.remoteURL != nil {
-                            QuackStampBadge(text: "Remote")
-                        }
-
-                        Spacer()
-
-                        if let liveState {
-                            Text("\(liveState.settings.settings.brightness)%")
-                                .font(QuackFont.tabular(11.5, bold: false))
-                                .foregroundStyle(palette.idleInk.color)
-                        }
+                            .lineLimit(1)
                     }
+
+                    Spacer(minLength: 8)
+
+                    if expired {
+                        QuackStampBadge(text: "Re-pair", color: palette.butter.color)
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.idleInk.color)
                 }
             }
         }
@@ -670,19 +620,32 @@ struct FlockHomeView: View {
         }
     }
 
-    private func unitSummaryLine(
+    private func unitSummary(
         unit: SavedUnit,
         state: CompanionStateResponse?,
+        audit: DisplayVoiceAudit?,
         paletteId: QuackPaletteID,
         isOnline: Bool,
         expired: Bool
-    ) -> String {
-        if expired { return "Session expired · tap to pair" }
+    ) -> (text: String, isWarning: Bool) {
+        if expired {
+            return ("Session expired · tap to pair", true)
+        }
+        if !isOnline && state == nil {
+            return (unit.hasTailscaleRoute ? "Offline · Tailscale saved" : "Offline", false)
+        }
+        if let audit, audit.needsAttention {
+            return (audit.hasDrift ? "AI out of sync" : "AI needs setup", true)
+        }
         guard let state else {
-            return isOnline ? "Online" : (unit.hasTailscaleRoute ? "Tailscale saved" : "Offline")
+            return ("Syncing…", false)
+        }
+        let focus = state.settings.settings.resolvedFocus
+        if focus != .off {
+            return (focus.displayName, false)
         }
         let clock = state.settings.settings.resolvedClockFace.displayName
-        return "\(clock) · \(paletteId.displayName)"
+        return ("\(clock) · \(paletteId.displayName)", false)
     }
 
     // MARK: - 1-Tap Home Sync Callout & Empty State

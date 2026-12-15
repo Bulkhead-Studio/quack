@@ -42,17 +42,36 @@ struct YouTubeKidsModeSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            youtubeTVLinkCard
+        ZStack {
+            palette.screenBg.color
+                .ignoresSafeArea()
 
-            if isOwner {
-                roomControlsCard
-                householdAllowlistCard
-                pinnedFavoritesCard
-            } else if state != nil {
-                memberNoticeCard
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    QuackCoordinatorNotices(coordinator: coordinator)
+                    youtubeTVLinkCard
+
+                    if isOwner {
+                        roomControlsCard
+                        householdAllowlistCard
+                        pinnedFavoritesCard
+                    } else if state != nil {
+                        memberNoticeCard
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 20)
+            }
+            .refreshable {
+                await coordinator.refreshYouTubeLounge(unit: unit)
+                if isOwner {
+                    await coordinator.refreshYouTubeAndPinnedMusic(unit: unit)
+                }
             }
         }
+        .navigationTitle(isOwner ? "YouTube & Kids Mode" : "YouTube")
+        .navigationBarTitleDisplayMode(.inline)
         .sensoryFeedback(.success, trigger: copyFeedbackTrigger)
         .task(id: unit.id) {
             if coordinator.youtubeLounge(for: unit.id) == nil {
@@ -710,7 +729,7 @@ struct YouTubeKidsModeSection: View {
         String(format: "%02d:00", normalizedHour(hour))
     }
 
-    private static func formatBlockedReason(_ reason: String) -> String {
+    nonisolated static func formatBlockedReason(_ reason: String) -> String {
         switch reason.lowercased() {
         case "bedtime":
             return "Bedtime"

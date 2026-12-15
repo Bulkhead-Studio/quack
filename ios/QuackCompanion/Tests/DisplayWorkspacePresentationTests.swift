@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+import QuackKit
+import SwiftUI
+import Vision
+import XCTest
+@testable import QuackCompanion
+
+@MainActor
+final class DisplayWorkspacePresentationTests: XCTestCase {
+    func testDemoScreenRouteResolvesAllAliases() {
+        XCTAssertEqual(DemoScreenRoute.resolve("display").workspaceTab, .controls)
+        XCTAssertEqual(DemoScreenRoute.resolve("controls").workspaceTab, .controls)
+        XCTAssertEqual(DemoScreenRoute.resolve("photos").workspaceTab, .look)
+        XCTAssertEqual(DemoScreenRoute.resolve("look").workspaceTab, .look)
+        XCTAssertEqual(DemoScreenRoute.resolve("history").workspaceTab, .activity)
+        XCTAssertEqual(DemoScreenRoute.resolve("activity").workspaceTab, .activity)
+        XCTAssertEqual(DemoScreenRoute.resolve("media").workspaceTab, .media)
+        XCTAssertEqual(DemoScreenRoute.resolve("room-voice").workspaceTab, .roomVoice)
+        XCTAssertEqual(DemoScreenRoute.resolve("accounts").rootTab, .settings)
+        XCTAssertEqual(DemoScreenRoute.resolve("settings").rootTab, .settings)
+        XCTAssertEqual(DemoScreenRoute.resolve("voice").rootTab, .talk)
+        XCTAssertTrue(DemoScreenRoute.resolve("licenses").showLicenses)
+        XCTAssertNil(DemoScreenRoute.resolve("flock").activeUnitId)
+    }
+
+    func testWorkspaceSummaryPrecedence() {
+        let offlineVoice = DisplayWorkspaceRowSummary.voice(
+            state: nil,
+            audit: nil,
+            homeName: "My Home",
+            isLoading: false,
+            isOnline: false
+        )
+        XCTAssertEqual(offlineVoice, DisplayWorkspaceRowSummary(text: "Offline", isWarning: false))
+
+        let syncingLook = DisplayWorkspaceRowSummary.look(
+            state: nil,
+            effectivePalette: .citrus,
+            isLoading: true,
+            isOnline: true
+        )
+        XCTAssertEqual(syncingLook, DisplayWorkspaceRowSummary(text: "Syncing…", isWarning: false))
+
+        let autoWeather = DisplayWorkspaceRowSummary.weather(state: nil)
+        XCTAssertEqual(autoWeather, DisplayWorkspaceRowSummary(text: "Automatic", isWarning: false))
+    }
+
+    func testSimplifiedDisplayWorkspaceRendersCleanlyWithoutTabsOrPairingCode() async throws {
+        let window = try XCTUnwrap(
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows)
+                .first { $0.isKeyWindow }
+        )
+        let parent = try XCTUnwrap(window.rootViewController)
+        let coordinator = FlockCoordinator.makeDemo(palette: .citrus)
+        let unit = try XCTUnwrap(coordinator.unitStore.savedUnits.first)
+
+        for size in [CGSize(width: 390, height: 844), CGSize(width: 800, height: 1280), CGSize(width: 1280, height: 800)] {
+            let view = NavigationStack {
+                DisplayWorkspaceView(coordinator: coordinator, unit: unit)
+            }
+            .environment(\.quackPalette, QuackTokens.citrus)
+            .environment(\.quackStill, true)
+
+            let host = UIHostingController(rootView: view)
+            parent.addChild(host)
+            parent.view.addSubview(host.view)
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.didMove(toParent: parent)
+            defer {
+                host.willMove(toParent: nil)
+                host.view.removeFromSuperview()
+                host.removeFromParent()
+            }
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            await Task.yield()
+
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
+            }
+
+            let recognize = VNRecognizeTextRequest()
+            recognize.recognitionLanguages = ["en-US"]
+            let pixels = try XCTUnwrap(image.cgImage)
+            try VNImageRequestHandler(cgImage: pixels).perform([recognize])
+            let labels = (recognize.results ?? []).compactMap { $0.topCandidates(1).first?.string.lowercased() }
+
+            XCTAssertTrue(labels.contains { $0.contains("focus") }, "\(size): \(labels)")
+            XCTAssertTrue(labels.contains { $0.contains("voice & presence") }, "\(size): \(labels)")
+            XCTAssertTrue(labels.contains { $0.contains("look & photos") }, "\(size): \(labels)")
+            XCTAssertTrue(labels.contains { $0.contains("logs & voice traces") }, "\(size): \(labels)")
+            // Clutter that used to live inline on the initial controls screen must be gone.
+            XCTAssertFalse(labels.contains { $0.contains("link with tv code") || $0.contains("copy tv code") }, "\(size): \(labels)")
+            XCTAssertFalse(labels.contains { $0.contains("allowed channels") || $0.contains("pinned morning") }, "\(size): \(labels)")
+        }
+    }
+}

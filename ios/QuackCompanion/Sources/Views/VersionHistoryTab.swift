@@ -28,58 +28,27 @@ struct VersionHistoryTab: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                deviceLogsCard
-                versionIdentityCard
-                recentActivityCard
-                flockSyncHistoryCard
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, 20)
-        }
-        .refreshable {
-            await coordinator.refreshUnit(unit, includeSecondary: true)
-        }
-    }
+        ZStack {
+            palette.screenBg.color
+                .ignoresSafeArea()
 
-    // MARK: - Device Logs & Voice Traces Entry
-
-    private var deviceLogsCard: some View {
-        NavigationLink {
-            DeviceLogsView(
-                coordinator: coordinator,
-                initialUnit: unit,
-                homeId: unit.homeId
-            )
-            .environment(\.quackPalette, palette)
-            .environment(\.quackStill, isStill)
-        } label: {
-            QuackBentoCard(role: .panel, padding: 14) {
-                HStack(spacing: 12) {
-                    QuackIconBadge(
-                        systemImage: "doc.text.magnifyingglass",
-                        tint: QuackTokens.Semantic.cool.color,
-                        size: 34
-                    )
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Logs & Voice Traces")
-                            .font(QuackFont.headline())
-                            .foregroundStyle(palette.inkWhite.color)
-                        Text("Filter warnings, errors, wake events & TurnTraces on \(unit.friendlyName)")
-                            .font(QuackFont.caption())
-                            .foregroundStyle(palette.idleInk.color)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 6)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.idleInk.color)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    QuackCoordinatorNotices(coordinator: coordinator)
+                    recentActivityCard
+                    flockSyncHistoryCard
+                    versionIdentityCard
                 }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 20)
+            }
+            .refreshable {
+                await coordinator.refreshUnit(unit, includeSecondary: true)
             }
         }
-        .buttonStyle(.plain)
+        .navigationTitle("Activity & Device")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     // MARK: - Current Version, Routes & Diagnostics Card
@@ -89,6 +58,8 @@ struct VersionHistoryTab: View {
         let undoDepth = state?.settings.undoDepth ?? 0
         let activeRoute = coordinator.activeRoute(for: unit)
         let routes = unit.usableRoutes
+        let homeName = coordinator.unitStore.home(for: unit).name
+        let versionLabel = unit.lastKnownVersion.map { "v\($0)" } ?? "Unknown"
 
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
@@ -96,7 +67,7 @@ struct VersionHistoryTab: View {
                     VStack(alignment: .leading, spacing: 3) {
                         QuackSectionEyebrow(title: "Display & Connection")
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("v\(unit.lastKnownVersion ?? "0.1.0")")
+                            Text(versionLabel)
                                 .font(QuackFont.tabular(26, bold: true))
                             if rev > 0 {
                                 QuackStampBadge(text: "#\(rev)")
@@ -172,6 +143,7 @@ struct VersionHistoryTab: View {
                     }
                 }
 
+                infoRow("Home", value: homeName)
                 infoRow("Unit ID", value: state?.unit.unitId ?? unit.id)
                 infoRow("Screen", value: (state?.device.activeApp ?? "clock").capitalized)
                 infoRow("Role", value: (state?.currentDevice.role.rawValue ?? "member").capitalized)

@@ -1903,7 +1903,10 @@ impl QuackUiDriver {
             return Err("scripted voice session already closed".into());
         }
         match step {
-            Some("thinking") => voice.push(VoiceEvent::InputTranscriptComplete(Some("What is the time?".into()))),
+            Some("thinking") => {
+                voice.push(VoiceEvent::InputSpeechEnded);
+                voice.push(VoiceEvent::InputTranscriptComplete(Some("What is the time?".into())));
+            }
             Some("speaking") => {
                 voice.push(VoiceEvent::OutputTranscript("It is 2:30 PM.".into()));
                 voice.push(VoiceEvent::AudioPcm24k(vec![0; 4800]));

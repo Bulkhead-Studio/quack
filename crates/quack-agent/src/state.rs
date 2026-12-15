@@ -1011,7 +1011,7 @@ impl DeviceSettings {
 ///
 /// Explicit non-`"auto"` routing always resolves to the chosen provider. When set to `"auto"`,
 /// prefers a currently active runtime provider if present, otherwise mirrors live candidate
-/// precedence (`local_realtime` -> `local_modular` -> `openai_codex` -> `xai_grok` -> `gemini` -> `"auto"`).
+/// precedence (`local_realtime` -> `local_modular` -> `xai_grok` -> `openai_codex` -> `gemini` -> `"auto"`).
 pub fn resolve_effective_voice_provider(
     settings: &DeviceSettings,
     ai_config: &crate::ai_config::RuntimeAiConfig,
@@ -1031,11 +1031,11 @@ pub fn resolve_effective_voice_provider(
     if ai_config.has_local_modular() {
         return "local_modular".to_string();
     }
-    if saved_auth.providers.contains_key("openai_codex") {
-        return "openai_codex".to_string();
-    }
     if saved_auth.providers.contains_key("xai_oauth") {
         return "xai_grok".to_string();
+    }
+    if saved_auth.providers.contains_key("openai_codex") {
+        return "openai_codex".to_string();
     }
     if saved_auth.providers.contains_key("gemini")
         || std::env::var("GEMINI_API_KEY")

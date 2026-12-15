@@ -495,6 +495,8 @@ pub fn parse_local_realtime_frame(
                 && flag.swap(false, Ordering::AcqRel)
             {
                 out.push(VoiceEvent::Interrupted);
+            } else {
+                out.push(VoiceEvent::InputSpeechStarted);
             }
         }
         "input_audio_buffer.speech_stopped" => {
@@ -1017,11 +1019,10 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
             return Ok(());
         }
         let mut recorded = Vec::with_capacity(responses.len());
-        for (call_id, name, mut resp_val) in responses {
-            let silent = is_silent_tool_response_payload(&resp_val)
-                || crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
-                    &name, &resp_val,
-                );
+        for (call_id, _name, mut resp_val) in responses {
+            // Only explicit silent acknowledgements skip `response.create`; Sound Packs speak their
+            // short localized lead-in first so the sound plays strictly after TTS drains.
+            let silent = is_silent_tool_response_payload(&resp_val);
             if silent && let Some(obj) = resp_val.as_object_mut() {
                 obj.entry("silent_ack".to_string())
                     .or_insert(Value::Bool(true));
@@ -1174,10 +1175,11 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
                             }
                         }
                     }
-                    if barge_in_from_thinking_or_tool
-                        && !events.iter().any(|e| matches!(e, VoiceEvent::Interrupted))
-                    {
-                        events.push(VoiceEvent::Interrupted);
+                    if barge_in_from_thinking_or_tool {
+                        events.retain(|e| !matches!(e, VoiceEvent::InputSpeechStarted));
+                        if !events.iter().any(|e| matches!(e, VoiceEvent::Interrupted)) {
+                            events.push(VoiceEvent::Interrupted);
+                        }
                     }
                     if parsed_ev_type == Some("response.done") {
                         let status = parsed
@@ -1591,7 +1593,12 @@ mod tests {
             sess.next_event(Duration::from_secs(2)).await.unwrap(),
             Some(VoiceEvent::SessionReady)
         ));
-        // Idle speech_started ignored; Thinking speech_started emits Interrupted
+        // Idle speech_started emits InputSpeechStarted (NOT Interrupted);
+        // Thinking speech_started emits Interrupted.
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
         assert!(matches!(
             sess.next_event(Duration::from_secs(2)).await.unwrap(),
             Some(VoiceEvent::Interrupted)

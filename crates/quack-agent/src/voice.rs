@@ -280,6 +280,8 @@ pub enum VoiceEvent {
     OutputTranscript(String),
     InputTranscript(String),
     InputTranscriptComplete(Option<String>),
+    /// The provider's VAD detected active user speech onset while listening or in provisional thinking.
+    InputSpeechStarted,
     /// The provider's VAD marked the end of user speech.
     InputSpeechEnded,
     ToolCall {
@@ -910,6 +912,171 @@ pub fn is_silent_tool_response_payload(val: &Value) -> bool {
     val.get("instruction")
         .and_then(Value::as_str)
         .is_some_and(|s| s.to_ascii_lowercase().contains("stay silent"))
+}
+
+/// Typed post-tool reply contract shared across every voice transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolReplyPlan {
+    /// Every tool in the batch explicitly requested silence (`silent_ack`, deduplicated, superseded).
+    Silent,
+    /// Sound-only batch (plus any silent siblings): speak the short localized introduction FIRST
+    /// ("Here's a cat." / "הנה חתול." / "Вот кошка.") so the Sound Pack plays strictly AFTER TTS drains.
+    SoundLeadIn { text: String },
+    /// Normal spoken continuation from the model / brain.
+    Continue,
+}
+
+/// Format a crisp, Google-Nest-style 2-3 word localized Sound Pack introduction without raw slugs
+/// or cheerleader filler.
+pub fn format_sound_lead_in(title: &str, lang: Option<&str>) -> String {
+    let clean: String = title
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | '"' | '\''))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let norm_lang = lang
+        .map(crate::state::normalize_lang_tag)
+        .unwrap_or_else(|| "en".to_string());
+    match norm_lang.as_str() {
+        "he" => {
+            if clean.is_empty() {
+                "הנה הצליל.".to_string()
+            } else {
+                format!("הנה {clean}.")
+            }
+        }
+        "ru" => {
+            if clean.is_empty() {
+                "Вот этот звук.".to_string()
+            } else {
+                format!("Вот {}.", clean.to_lowercase())
+            }
+        }
+        "it" => {
+            if clean.is_empty() {
+                "Ecco il suono.".to_string()
+            } else {
+                format!("Ecco {}.", clean.to_lowercase())
+            }
+        }
+        _ => {
+            if clean.is_empty() {
+                return "Here's that sound.".to_string();
+            }
+            let lower = clean.to_ascii_lowercase();
+            let first_word = lower.split_whitespace().next().unwrap_or("");
+            let already_has_article = matches!(first_word, "a" | "an" | "the" | "some");
+            const MASS_OR_PLURAL_HEADS: &[&str] = &[
+                "rain", "thunder", "wind", "ocean", "fire", "water", "applause", "music",
+                "traffic", "lightning", "snow", "hail", "laughter", "cheering", "whistling",
+                "clapping", "singing", "humming", "purring", "barking", "meowing", "chirping",
+            ];
+            const SINGULAR_S_ENDINGS: &[&str] = &[
+                "bus", "walrus", "octopus", "hippopotamus", "rhinoceros", "platypus", "cactus",
+                "circus", "albatross", "ibis", "mantis", "pelvis", "bass", "glass", "grass",
+                "compass", "chassis", "gas", "moss", "chess", "dress", "press",
+            ];
+            let last_word = lower.split_whitespace().last().unwrap_or("");
+            let is_plural_or_mass = MASS_OR_PLURAL_HEADS.contains(&first_word)
+                || MASS_OR_PLURAL_HEADS.contains(&last_word)
+                || (last_word.len() > 2
+                    && last_word.ends_with('s')
+                    && !last_word.ends_with("ss")
+                    && !SINGULAR_S_ENDINGS.contains(&last_word));
+            if already_has_article || is_plural_or_mass {
+                format!("Here's {lower}.")
+            } else {
+                let starts_vowel_sound = matches!(
+                    first_word.chars().next(),
+                    Some('a' | 'e' | 'i' | 'o' | 'u')
+                ) && !first_word.starts_with("uni")
+                    && !first_word.starts_with("use")
+                    && !first_word.starts_with("eu");
+                let article = if starts_vowel_sound { "an" } else { "a" };
+                format!("Here's {article} {lower}.")
+            }
+        }
+    }
+}
+
+/// Extract a verified Sound Pack spoken lead-in when a `sounds` tool response actually started a
+/// Sound Pack presentation (`status: "playing" | "replaying" | "playing_alternate"` with explicit
+/// `presentation.playing == true` and a non-zero `presentation.presentation_id`). Never matches
+/// ambient streams, errors, cache misses, or creation notices.
+pub fn extract_sound_lead_in_response(name: &str, val: &Value) -> Option<String> {
+    if is_silent_tool_response_payload(val) {
+        return None;
+    }
+    let is_sounds = matches!(
+        name,
+        "sounds" | "sounds.play" | "sounds.replay" | "sounds.different"
+    );
+    if !is_sounds {
+        return None;
+    }
+    if val.get("ok").and_then(Value::as_bool) == Some(false)
+        || val.get("error").is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+    if !matches!(status, "playing" | "replaying" | "playing_alternate") {
+        return None;
+    }
+    let pres = val.get("presentation")?.as_object()?;
+    if pres.get("playing").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let pres_id = pres.get("presentation_id").and_then(Value::as_u64).unwrap_or(0);
+    if pres_id == 0 {
+        return None;
+    }
+    if let Some(explicit) = val
+        .get("lead_in")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_string());
+    }
+    let reply_lang = val.get("reply_lang").and_then(Value::as_str);
+    let title = pres
+        .get("title")
+        .or_else(|| pres.get("subject"))
+        .or_else(|| pres.get("pack_id"))
+        .or_else(|| val.get("subject"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    Some(format_sound_lead_in(title, reply_lang))
+}
+
+/// Classify a settled batch of `(call_id, tool_name, output)` responses into one uniform reply plan:
+/// - `Silent` iff every response is an explicit silent acknowledgement.
+/// - `SoundLeadIn` iff the batch contains at least one playing Sound Pack and every other sibling
+///   (if any) is strictly silent (no substantive non-sound tools that need combined speech).
+/// - `Continue` for every other case (queries, compound tool batches, misses, errors).
+pub fn classify_tool_response_batch(answered: &[(String, String, Value)]) -> ToolReplyPlan {
+    if answered.is_empty() {
+        return ToolReplyPlan::Silent;
+    }
+    let mut sound_lead_in: Option<String> = None;
+    for (_, name, val) in answered {
+        if is_silent_tool_response_payload(val) {
+            continue;
+        }
+        if let Some(lead) = extract_sound_lead_in_response(name, val) {
+            sound_lead_in = Some(lead);
+            continue;
+        }
+        return ToolReplyPlan::Continue;
+    }
+    match sound_lead_in {
+        Some(text) => ToolReplyPlan::SoundLeadIn { text },
+        None => ToolReplyPlan::Silent,
+    }
 }
 
 pub(crate) fn ensure_rustls_crypto_provider() {
@@ -1869,8 +2036,12 @@ impl TungsteniteGeminiLiveSession {
             .get("usageMetadata")
             .or_else(|| v.get("usage_metadata"))
             .and_then(crate::api_usage::TurnTokenUsage::from_gemini_usage_metadata);
-        let speech_ended = v.pointer("/voiceActivity/type").and_then(Value::as_str)
-            == Some("ACTIVITY_END");
+        let va_type = v.pointer("/voiceActivity/type").and_then(Value::as_str);
+        let speech_started = va_type == Some("ACTIVITY_START");
+        let speech_ended = va_type == Some("ACTIVITY_END");
+        if speech_started {
+            events.push(VoiceEvent::InputSpeechStarted);
+        }
         if let Some(sc) = v.get("serverContent") {
             if let Some(parts) = sc
                 .get("modelTurn")
@@ -3444,7 +3615,7 @@ mod tests {
             r#"{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0.3s"}}"#,
         )
         .unwrap();
-        assert!(start.is_empty());
+        assert!(matches!(start.as_slice(), [VoiceEvent::InputSpeechStarted]));
     }
 
     #[test]

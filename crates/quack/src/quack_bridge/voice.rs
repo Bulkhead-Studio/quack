@@ -440,6 +440,61 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
             .get("variant_matched")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let status = output.get("status").and_then(Value::as_str).unwrap_or("");
+        let ok_not_false = output.get("ok").and_then(Value::as_bool) != Some(false)
+            && output.get("error").is_none();
+        let reply_lang = output
+            .get("reply_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en")
+            .to_string();
+        let computed_lead_in = if ok_not_false
+            && matches!(status, "playing" | "replaying" | "playing_alternate")
+        {
+            output.get("presentation").and_then(|pres| {
+                let playing = pres.get("playing").and_then(Value::as_bool) == Some(true);
+                let pres_id = pres
+                    .get("presentation_id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if !playing || pres_id == 0 {
+                    return None;
+                }
+                let base_lang = reply_lang
+                    .split(['-', '_'])
+                    .next()
+                    .unwrap_or("en")
+                    .to_ascii_lowercase();
+                let localized_title = pres
+                    .get("titles")
+                    .and_then(Value::as_object)
+                    .and_then(|titles| {
+                        titles
+                            .get(reply_lang.as_str())
+                            .or_else(|| titles.get(base_lang.as_str()))
+                            .or_else(|| titles.get("en"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| pres.get("title").and_then(Value::as_str))
+                    .or_else(|| pres.get("subject").and_then(Value::as_str))
+                    .or_else(|| pres.get("pack_id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(quack_agent::voice::format_sound_lead_in(
+                    localized_title,
+                    Some(reply_lang.as_str()),
+                ))
+            })
+        } else {
+            None
+        };
+        if let Some(lead_in) = computed_lead_in
+            && let Some(obj) = output.as_object_mut()
+        {
+            obj.insert("lead_in".to_string(), Value::String(lead_in));
+        }
         if let Some(pres) = output.get_mut("presentation").and_then(Value::as_object_mut) {
             for key in [
                 "subtitle",
@@ -3431,6 +3486,7 @@ impl QuackApplianceController {
             let mut answer = String::new();
             let mut speaking_notified = false;
             let mut thinking_notified = false;
+            let mut thinking_from_provisional_eos = false;
             let mut next_input_complete = false;
             let mut pending_sound = None;
             let mut draining_sound = None;
@@ -3461,8 +3517,9 @@ impl QuackApplianceController {
             let mut not_addressed_closed = false;
             let mut idle_timeout_closed = false;
             let mut outcome_ok = true;
-            let mut turn_was_resumed = timer.trace.resumed;
-            was_resumed_bg.store(turn_was_resumed, Ordering::Release);
+            let session_resumed_from_token = timer.trace.resumed;
+            let mut turn_was_resumed = session_resumed_from_token;
+            was_resumed_bg.store(session_resumed_from_token, Ordering::Release);
             let mut provider_responded_in_turn = false;
             let mut saw_user_input_transcript = false;
             let mut spurious_pre_output_interrupt = false;
@@ -3548,6 +3605,7 @@ impl QuackApplianceController {
             let mut silent_ack_request_end: Option<usize> = None;
             let mut silent_ack_uttr_finalized = false;
             let mut pending_sound_release_deadline: Option<tokio::time::Instant> = None;
+            let mut pending_sound_release_cap: Option<tokio::time::Instant> = None;
             let mut sound_post_turn_fence = false;
             let mut post_tool_stray_fence = PostToolStrayTurnFence::default();
             let mut proactive_prompt_sent_in_turn = false;
@@ -3675,9 +3733,11 @@ impl QuackApplianceController {
                             && audio_drain_rx.is_none()
                             && stream_bg.lock().unwrap().is_none()
                         {
-                            pending_sound_release_deadline.get_or_insert_with(||
-                                tokio::time::Instant::now() + Duration::from_millis(1_200)
-                            );
+                            let now = tokio::time::Instant::now();
+                            pending_sound_release_cap
+                                .get_or_insert_with(|| now + Duration::from_millis(5_000));
+                            pending_sound_release_deadline
+                                .get_or_insert_with(|| now + Duration::from_millis(3_000));
                         }
                         if close_on_terminal_turn
                             && silent_ack_request_end.is_some()
@@ -4734,6 +4794,7 @@ impl QuackApplianceController {
                     }
                     LoopAction::PendingSoundReleaseTimeout => {
                         pending_sound_release_deadline = None;
+                        pending_sound_release_cap = None;
                         if pending_sound.is_some()
                             && in_flight_tools.is_empty()
                             && audio_feeder.is_none()
@@ -4882,6 +4943,45 @@ impl QuackApplianceController {
                             }
                             dialogue(DialogueUpdate::Heard(safe_heard));
                         }
+                        Ok(Some(VoiceEvent::InputSpeechStarted)) => {
+                            if runtime.ctx.sessions.is_turn_current(turn_id)
+                                && !turn_complete_pending
+                            {
+                                if thinking_from_provisional_eos
+                                    && thinking_notified
+                                    && !speaking_notified
+                                    && !provider_responded_in_turn
+                                    && in_flight_tools.is_empty()
+                                    && !tool_completed_in_turn
+                                    && audio_drain_rx.is_none()
+                                    && pending_sound.is_none()
+                                    && draining_sound.is_none()
+                                    && silent_ack_close_deadline.is_none()
+                                    && !post_tool_output_suppressed
+                                {
+                                    thinking_notified = false;
+                                    thinking_from_provisional_eos = false;
+                                    post_eos_response_deadline = None;
+                                    {
+                                        let _fence = outbound_fence_bg.lock().unwrap();
+                                        server_input_ended.store(false, Ordering::Release);
+                                    }
+                                    timer.trace.server_vad_eos_ms = None;
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceSpeechResumed);
+                                } else if !thinking_notified
+                                    && !speaking_notified
+                                    && !voice_sound_owning_speaker(
+                                        &runtime,
+                                        pending_sound,
+                                        draining_sound,
+                                        &sound_boundary,
+                                        voice_sound,
+                                    )
+                                {
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceUserActivity);
+                                }
+                            }
+                        }
                         Ok(Some(VoiceEvent::InputSpeechEnded)) => {
                             local_barge_in_suppress_output = false;
                             if runtime.ctx.sessions.is_turn_current(turn_id)
@@ -4900,13 +5000,15 @@ impl QuackApplianceController {
                                 }
                                 stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                                 timer.mark_server_vad_eos();
-                                if !thinking_notified
+                                if audio_drain_rx.is_some() {
+                                    next_input_complete = true;
+                                } else if !thinking_notified
                                     && !speaking_notified
-                                    && audio_drain_rx.is_none()
                                     && silent_ack_close_deadline.is_none()
                                     && !post_tool_output_suppressed
                                 {
                                     thinking_notified = true;
+                                    thinking_from_provisional_eos = true;
                                     begin_current_turn_barge_in_window();
                                     let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
                                 }
@@ -4922,9 +5024,6 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
-                            if audio_drain_rx.is_none() && !turn_complete_pending {
-                                note_server_input_ended();
-                            }
                             local_barge_in_suppress_output = false;
                             if memory_socket_used && finalized_input {
                                 abort_playback = true;
@@ -5037,21 +5136,6 @@ impl QuackApplianceController {
                             }
                             prefetcher.on_transcript_complete(&heard);
                             memory_request.set_final_input(&heard);
-                            if audio_drain_rx.is_some() || turn_complete_pending {
-                                next_input_complete = true;
-                                stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                stamp_end_of_speech_once(&mut timer);
-                            } else if !thinking_notified
-                                && !speaking_notified
-                                && silent_ack_close_deadline.is_none()
-                                && !post_tool_output_suppressed
-                            {
-                                thinking_notified = true;
-                                stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
-                                stamp_end_of_speech_once(&mut timer);
-                                begin_current_turn_barge_in_window();
-                                let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
-                            }
                         }
                         Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
                             post_eos_response_deadline = None;
@@ -5178,8 +5262,18 @@ impl QuackApplianceController {
                                 continue;
                             }
                             provider_responded_in_turn = true;
+                            thinking_from_provisional_eos = false;
                             if tool_completed_in_turn {
                                 saw_post_tool_caption = true;
+                            }
+                            if pending_sound.is_some()
+                                && let Some(existing) = pending_sound_release_deadline
+                            {
+                                let now = tokio::time::Instant::now();
+                                let cap = pending_sound_release_cap
+                                    .unwrap_or_else(|| now + Duration::from_millis(5_000));
+                                pending_sound_release_deadline =
+                                    Some(existing.max(now + Duration::from_millis(2_500)).min(cap));
                             }
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 next_input_complete = true;
@@ -5199,6 +5293,8 @@ impl QuackApplianceController {
                             }
                             dialogue(DialogueUpdate::Answer(safe_live));
                             if let Some(flushed) = flushed_opening_pcm {
+                                pending_sound_release_deadline = None;
+                                pending_sound_release_cap = None;
                                 if tool_completed_in_turn {
                                     timer.trace.audio_chunks_post_tool =
                                         timer.trace.audio_chunks_post_tool.saturating_add(1);
@@ -5237,7 +5333,6 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
                             post_eos_response_deadline = None;
-                            pending_sound_release_deadline = None;
                             if !finalized_input {
                                 capture_bg.lock().unwrap().seal_before_input_final(
                                     audio_drain_rx.is_some() || turn_complete_pending,
@@ -5365,6 +5460,9 @@ impl QuackApplianceController {
                                 continue;
                             }
                             provider_responded_in_turn = true;
+                            thinking_from_provisional_eos = false;
+                            pending_sound_release_deadline = None;
+                            pending_sound_release_cap = None;
                             if tool_completed_in_turn {
                                 timer.trace.audio_chunks_post_tool =
                                     timer.trace.audio_chunks_post_tool.saturating_add(1);
@@ -5729,6 +5827,7 @@ impl QuackApplianceController {
                             silent_ack_request_end = Some(heard.len());
                             silent_ack_uttr_finalized = finalized_input;
                             pending_sound_release_deadline = None;
+                            pending_sound_release_cap = None;
                             let inactive_canvas_misfire = matches!(
                                 canonical_tool.as_str(),
                                 "canvas.interact" | "canvas.close"
@@ -5740,6 +5839,7 @@ impl QuackApplianceController {
                                 suppress_post_tool_noise_output = true;
                             } else {
                                 provider_responded_in_turn = true;
+                                thinking_from_provisional_eos = false;
                                 if audio_drain_rx.is_some() || turn_complete_pending {
                                     sound_job = None;
                                     next_input_complete = true;
@@ -5949,6 +6049,7 @@ impl QuackApplianceController {
                             // session open so Gemini answers the user's interruption seamlessly.
                             silent_ack_close_deadline = None;
                             pending_sound_release_deadline = None;
+                            pending_sound_release_cap = None;
                             sound_post_turn_fence = false;
                             post_tool_stray_fence.lift();
                             proactive_prompt_sent_in_turn = false;
@@ -5969,7 +6070,6 @@ impl QuackApplianceController {
                                 wedged_signal_bg.store(true, Ordering::Release);
                             } else {
                                 turn_was_resumed = true;
-                                was_resumed_bg.store(true, Ordering::Release);
                                 provider_responded_in_turn = false;
                                 saw_user_input_transcript = false;
                                 saw_input_transcript_bg.store(false, Ordering::Release);
@@ -6112,6 +6212,7 @@ impl QuackApplianceController {
                                 }
                             }
                             thinking_notified = false;
+                            thinking_from_provisional_eos = false;
                             speaking_notified = false;
                             restart_confirmation_requested = false;
                             pending_sound = None;
@@ -6178,6 +6279,7 @@ impl QuackApplianceController {
                                 continue;
                             }
                             pending_sound_release_deadline = None;
+                            pending_sound_release_cap = None;
                             mark_setup_ready();
                             local_barge_in_suppress_output = false;
                             memory_socket_used |= memory_request.used_memory();
@@ -6441,7 +6543,7 @@ impl QuackApplianceController {
                             );
                             timer.mark_ws_ready();
                             turn_was_resumed = true;
-                            was_resumed_bg.store(true, Ordering::Release);
+                            thinking_from_provisional_eos = false;
                             let preserve_barge_in_fence = barge_in_fence_until_input
                                 && !saw_user_input_transcript
                                 && !provider_responded_in_turn;
@@ -6776,7 +6878,7 @@ impl QuackApplianceController {
                 && !pcm24k_zero_dropout_triggered
                 && !self_echo_suppressed_in_turn
                 && ((resume_temporarily_unavailable && (!outcome_ok || no_response))
-                    || (turn_was_resumed
+                    || (session_resumed_from_token
                         && no_response
                         && (spurious_pre_output_interrupt || saw_user_input_transcript)));
             if wedged {
@@ -7082,6 +7184,7 @@ impl QuackApplianceController {
                     VoiceEvent::InputTranscript(s) => {
                         input_transcript.push_str(&s);
                     }
+                    VoiceEvent::InputSpeechStarted => {}
                     VoiceEvent::InputSpeechEnded => timer.mark_server_vad_eos(),
                     VoiceEvent::InputTranscriptComplete(transcript) => {
                         if let Some(transcript) = transcript {
@@ -11514,8 +11617,9 @@ mod capture_tests {
             .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
             .unwrap();
 
-        // No provider TurnComplete or lead-in. The bridge must hand the clip to media.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // No provider TurnComplete or lead-in. The bridge must hand the clip to media
+        // after the 3 s first-progress deadline (allow scheduling headroom).
+        let deadline = Instant::now() + Duration::from_millis(4_500);
         while controller.voice_sound_boundary.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -14403,6 +14507,7 @@ mod capture_tests {
         std::thread::sleep(Duration::from_millis(25));
         handle.mark_local_vad_eos();
         std::thread::sleep(Duration::from_millis(60));
+        session.push_ok(VoiceEvent::InputSpeechEnded);
         session.push_ok(VoiceEvent::InputTranscriptComplete(Some("מה השעה?".into())));
         session.push_ok(VoiceEvent::OutputTranscript("השעה עשר.".into()));
         session.push_ok(VoiceEvent::AudioPcm24k(vec![21u8; 4_800]));
@@ -14416,6 +14521,7 @@ mod capture_tests {
         assert!(!traces.is_empty(), "expected TurnTrace");
         let t = &traces[0];
         let local_eos = t.local_vad_eos_ms.expect("local_vad_eos_ms must be stamped");
+        assert!(t.server_vad_eos_ms.is_some(), "server_vad_eos_ms must be stamped");
         let server_eos = t.end_of_speech_ms.expect("end_of_speech_ms must be stamped");
         let drag = t.eos_drag_ms.expect("eos_drag_ms must be computed");
         assert_eq!(drag, server_eos.saturating_sub(local_eos));
@@ -15540,5 +15646,187 @@ mod capture_tests {
             None,
             "saved local_server key must never leak to a different third-party origin"
         );
+    }
+
+    #[test]
+    fn shape_tool_response_stamps_localized_sound_lead_in_before_stripping_titles() {
+        for (lang, expected) in [
+            ("en", "Here's a cat."),
+            ("he", "הנה חתול."),
+            ("ru", "Вот кот."),
+        ] {
+            let raw = json!({
+                "status": "playing",
+                "reply_lang": lang,
+                "presentation": {
+                    "presentation_id": 12,
+                    "pack_id": "cat",
+                    "subject": "cat",
+                    "title": "Cat",
+                    "titles": { "en": "Cat", "he": "חתול", "ru": "Кот" },
+                    "playing": true
+                }
+            });
+            let shaped = shape_tool_response_for_voice("sounds.play", raw);
+            assert_eq!(shaped["lead_in"], expected, "lang={lang}");
+            assert!(
+                shaped["presentation"].get("titles").is_none(),
+                "titles map must still be stripped after lead_in is stamped"
+            );
+        }
+
+        // `sounds.ambient` (no presentation_id) must NOT get a Sound Pack lead_in.
+        let ambient = json!({
+            "ok": true,
+            "status": "playing",
+            "reply_lang": "en",
+            "presentation": { "playing": true }
+        });
+        let shaped_ambient = shape_tool_response_for_voice("sounds.ambient", ambient);
+        assert!(shaped_ambient.get("lead_in").is_none());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn early_input_transcript_complete_stays_listening_and_speech_resumed_reverts_provisional_thinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        // Simulate Grok emitting InputTranscriptComplete 1.5s BEFORE speech_stopped:
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What sound does".into())));
+        controller.inject_qa_voice(session.clone());
+        let player = audio::Player::headless(48_000);
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(120));
+        let early_events: Vec<CoreEvent> = core_rx.try_iter().collect();
+        assert!(
+            !early_events.iter().any(|ev| matches!(ev, CoreEvent::QuackVoiceThinking)),
+            "InputTranscriptComplete alone must NEVER flip Listening (Blue) to Thinking (Yellow)"
+        );
+
+        // Provisional InputSpeechEnded enters Thinking; InputSpeechStarted before any tool/output reverts it!
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        let wait_thinking = Instant::now() + Duration::from_secs(2);
+        let mut saw_thinking = false;
+        while Instant::now() < wait_thinking && !saw_thinking {
+            while let Ok(ev) = core_rx.try_recv() {
+                if matches!(ev, CoreEvent::QuackVoiceThinking) {
+                    saw_thinking = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_thinking, "InputSpeechEnded must emit QuackVoiceThinking");
+
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        let wait_resumed = Instant::now() + Duration::from_secs(2);
+        let mut saw_resumed = false;
+        while Instant::now() < wait_resumed && !saw_resumed {
+            while let Ok(ev) = core_rx.try_recv() {
+                if matches!(ev, CoreEvent::QuackVoiceSpeechResumed) {
+                    saw_resumed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            saw_resumed,
+            "InputSpeechStarted during provisional Thinking must emit QuackVoiceSpeechResumed"
+        );
+
+        // Complete Turn 1 and rotate into follow-up Turn 2: a fresh (non-ResumeToken) session
+        // must STILL report `was_resumed() == false` after follow-up rotation!
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::OutputTranscript("Okay.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![17u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        let wait_followup = Instant::now() + Duration::from_secs(3);
+        let mut saw_resume_listening = false;
+        while Instant::now() < wait_followup && !saw_resume_listening {
+            let _ = player.render_frames(960, 2);
+            while let Ok(ev) = core_rx.try_recv() {
+                if matches!(ev, CoreEvent::QuackVoiceResumeListening) {
+                    saw_resume_listening = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_resume_listening, "Turn 1 must drain and rotate into follow-up listening");
+        assert!(
+            !handle.was_resumed(),
+            "fresh session without ResumeToken must not report was_resumed() after follow-up rotation"
+        );
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn sound_lead_in_caption_extends_release_window_so_late_tts_plays_before_sound_pack() {
+        let (_dir, controller) = duck_sound_controller();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Play a duck".into())));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "duck-leadin-1".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "play", "subject": "duck", "lang": "en" }),
+        });
+        controller.inject_qa_voice(session.clone());
+        let player = audio::Player::headless(48_000);
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        let wait_tool = Instant::now() + Duration::from_secs(2);
+        while session.tool_response_count.load(Ordering::Acquire) < 1 && Instant::now() < wait_tool {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+        {
+            let responses = session.tool_responses.lock().unwrap();
+            assert_eq!(responses[0].2["lead_in"], "Here's a duck.");
+        }
+
+        // Wait 1.3s (past the old 1.2s cliff!): Sound Pack must STILL be held waiting for TTS!
+        std::thread::sleep(Duration::from_millis(1_300));
+        assert_eq!(
+            controller.voice_sound_boundary.load(Ordering::Acquire),
+            0,
+            "pending_sound must NOT release prematurely at 1.3s before lead-in TTS arrives"
+        );
+
+        // Emit lead-in caption + PCM + TurnComplete -> drive headless mixer silently so TTS drains
+        // and Sound Pack releases ONLY after TTS finishes!
+        session.push_ok(VoiceEvent::OutputTranscript("Here's a duck.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let wait_boundary = Instant::now() + Duration::from_secs(3);
+        while controller.voice_sound_boundary.load(Ordering::Acquire) == 0
+            && Instant::now() < wait_boundary
+        {
+            let _ = player.render_frames(960, 2);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(
+            controller.voice_sound_boundary.load(Ordering::Acquire),
+            0,
+            "Sound Pack must release cleanly after lead-in TTS finishes"
+        );
+        handle.cancel(&controller);
     }
 }

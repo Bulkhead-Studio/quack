@@ -202,7 +202,7 @@ GROK VOICE STYLE & TOOL DISCIPLINE:
 - Speak like a calm, concise adult in the room: 1-2 short spoken sentences max unless asked for detail.
 - Call tools SILENTLY first with ZERO pre-tool filler (never say \"Checking\", \"Let me check\", \"One moment\", or \"בודק את זה\" before invoking a tool).
 - For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
-- When `sounds` returns `status: \"playing\"` or `\"replaying\"`, say ONLY a 2-3 word lead-in naming the subject in the user's language (e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately. Never imitate the animal/object sound yourself (no \"Meow\", \"Woof\", or \"מיאו\") and NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
+- When `sounds` returns `status: \"playing\"`, `\"replaying\"`, or `\"playing_alternate\"`, ALWAYS speak ONLY the exact 2-3 word `lead_in` (or a 2-3 word lead-in naming the subject in the user's language, e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately so the real audio clip plays right after your voice. Never imitate the animal/object sound yourself (no \"Meow\", \"Woof\", or \"מיאו\") and NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
     let trimmed = base_instruction.trim();
     if trimmed.is_empty() {
         grok_discipline.to_string()
@@ -787,6 +787,8 @@ fn parse_grok_frame_with_state(
                 && flag.swap(false, Ordering::AcqRel)
             {
                 out.push(VoiceEvent::Interrupted);
+            } else {
+                out.push(VoiceEvent::InputSpeechStarted);
             }
         }
         "input_audio_buffer.speech_stopped" => {
@@ -1103,11 +1105,11 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             return Ok(());
         }
         let mut recorded = Vec::with_capacity(responses.len());
-        for (call_id, name, resp_val) in responses {
-            let silent = crate::voice::is_silent_tool_response_payload(&resp_val)
-                || crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
-                    &name, &resp_val,
-                );
+        for (call_id, _name, resp_val) in responses {
+            // Only explicit silent acknowledgements skip `response.create`. Sound Packs
+            // (`playing`/`replaying`/`playing_alternate`) MUST generate their brief spoken lead-in
+            // ("Here's a cat.") so the device drains TTS and plays the sound strictly afterwards.
+            let silent = crate::voice::is_silent_tool_response_payload(&resp_val);
             let output = match resp_val {
                 Value::String(s) => s,
                 other => other.to_string(),
@@ -1256,10 +1258,11 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             }
                         }
                     }
-                    if barge_in_from_thinking_or_tool
-                        && !events.iter().any(|e| matches!(e, VoiceEvent::Interrupted))
-                    {
-                        events.push(VoiceEvent::Interrupted);
+                    if barge_in_from_thinking_or_tool {
+                        events.retain(|e| !matches!(e, VoiceEvent::InputSpeechStarted));
+                        if !events.iter().any(|e| matches!(e, VoiceEvent::Interrupted)) {
+                            events.push(VoiceEvent::Interrupted);
+                        }
                     }
                     if parsed_ev_type == Some("response.done") {
                         let status = parsed
@@ -1956,32 +1959,50 @@ mod tests {
             "tool sub-turn with pre-tool filler must not emit premature TurnComplete: {evs_filler_done:?}"
         );
 
-        // Silent tool outputs and self-sufficient `sounds(playing)` responses must skip
-        // `response.create` so Grok can never emit "Bark." / "Enjoy!" / "תהנו!" over a Sound Pack,
-        // while `cache_miss` / `weather` / `clock_now` still trigger spoken synthesis.
-        assert!(crate::voice::is_silent_tool_response_payload(&json!({
-            "ok": true,
-            "deduplicated": true,
-            "status": "already_applied",
-            "instruction": "Already applied in this turn; stay silent."
-        })));
-        assert!(
-            crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
-                "sounds",
-                &json!({
-                    "status": "playing",
-                    "presentation": { "pack_id": "dog", "title": "Dog", "playing": true }
+        // Only truly silent tool outputs skip `response.create`; `sounds(playing)` MUST
+        // produce a short spoken lead-in ("Here is a dog.") before the Sound Pack plays,
+        // while `cache_miss` / `weather` / `clock_now` also trigger spoken synthesis.
+        assert_eq!(
+            crate::voice::classify_tool_response_batch(&[(
+                "call_1".to_string(),
+                "display_set_brightness".to_string(),
+                json!({
+                    "ok": true,
+                    "deduplicated": true,
+                    "status": "already_applied",
+                    "instruction": "Already applied in this turn; stay silent."
                 })
-            )
+            )]),
+            crate::voice::ToolReplyPlan::Silent
         );
-        assert!(
-            !crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(
-                "sounds",
-                &json!({
+        assert_eq!(
+            crate::voice::classify_tool_response_batch(&[(
+                "call_2".to_string(),
+                "sounds".to_string(),
+                json!({
+                    "status": "playing",
+                    "presentation": {
+                        "presentation_id": 7,
+                        "pack_id": "dog",
+                        "title": "Dog",
+                        "playing": true
+                    }
+                })
+            )]),
+            crate::voice::ToolReplyPlan::SoundLeadIn {
+                text: "Here's a dog.".to_string()
+            }
+        );
+        assert_eq!(
+            crate::voice::classify_tool_response_batch(&[(
+                "call_3".to_string(),
+                "sounds".to_string(),
+                json!({
                     "status": "cache_miss",
                     "presentation": { "playing": false }
                 })
-            )
+            )]),
+            crate::voice::ToolReplyPlan::Continue
         );
         assert!(!crate::voice::is_silent_tool_response_payload(&json!({
             "location": "Tel Aviv",

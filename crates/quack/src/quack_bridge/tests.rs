@@ -1970,6 +1970,7 @@ mod voice_canvas_tests {
         }
 
         // Enter active thinking state so WHEN_IDLE holds both updates until TurnComplete.
+        session.push(VoiceEvent::InputSpeechEnded);
         session.push(VoiceEvent::InputTranscriptComplete(Some("check".into())));
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {

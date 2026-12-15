@@ -3747,12 +3747,17 @@ def apply_sound_transcript_checks(turn: dict[str, Any], judge: dict[str, Any]) -
     for defect, pattern in patterns:
         if defect not in defects and re.search(pattern, text):
             defects.append(defect)
-    # Apply the lead-in limit only to successful play calls, never to a cache-miss explanation.
+    # Apply the lead-in check only to successful play calls, never to a cache-miss explanation.
     for call in turn.get("tool_calls") or []:
         if not isinstance(call, dict) or call.get("name") not in ("sounds", "sounds_play"):
             continue
-        if call.get("response_status") in ("playing", "replaying", "playing_alternate") and len(words) > 4:
-            judge["conciseness"] = min(2.5, judge["conciseness"])
+        if call.get("response_status") in ("playing", "replaying", "playing_alternate"):
+            if len(words) == 0:
+                if "missing_sound_lead_in" not in defects:
+                    defects.append("missing_sound_lead_in")
+                judge["naturalness_mos"] = min(2.0, judge.get("naturalness_mos", 2.0))
+            elif len(words) > 4:
+                judge["conciseness"] = min(2.5, judge["conciseness"])
 
 
 def judge_turn_audio(

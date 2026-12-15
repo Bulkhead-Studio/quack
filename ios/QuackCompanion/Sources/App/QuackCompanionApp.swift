@@ -42,6 +42,37 @@ enum QuackRootTab: String, CaseIterable, Hashable {
     case settings
 }
 
+/// Unified route resolution shared by `--demo-screen` launch flags and `quack://demo/<screen>` URLs.
+struct DemoScreenRoute: Equatable {
+    let rootTab: QuackRootTab
+    let activeUnitId: String?
+    let workspaceTab: DisplayWorkspaceTab?
+    let showLicenses: Bool
+
+    static func resolve(_ rawScreen: String) -> DemoScreenRoute {
+        switch rawScreen.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "voice":
+            DemoScreenRoute(rootTab: .talk, activeUnitId: nil, workspaceTab: nil, showLicenses: false)
+        case "settings", "accounts":
+            DemoScreenRoute(rootTab: .settings, activeUnitId: nil, workspaceTab: nil, showLicenses: false)
+        case "licenses":
+            DemoScreenRoute(rootTab: .home, activeUnitId: nil, workspaceTab: nil, showLicenses: true)
+        case "display", "controls":
+            DemoScreenRoute(rootTab: .home, activeUnitId: DemoFlockData.kitchenUnitId, workspaceTab: .controls, showLicenses: false)
+        case "photos", "look":
+            DemoScreenRoute(rootTab: .home, activeUnitId: DemoFlockData.kitchenUnitId, workspaceTab: .look, showLicenses: false)
+        case "history", "activity":
+            DemoScreenRoute(rootTab: .home, activeUnitId: DemoFlockData.kitchenUnitId, workspaceTab: .activity, showLicenses: false)
+        case "media", "youtube":
+            DemoScreenRoute(rootTab: .home, activeUnitId: DemoFlockData.kitchenUnitId, workspaceTab: .media, showLicenses: false)
+        case "room-voice", "room_voice":
+            DemoScreenRoute(rootTab: .home, activeUnitId: DemoFlockData.kitchenUnitId, workspaceTab: .roomVoice, showLicenses: false)
+        default:
+            DemoScreenRoute(rootTab: .home, activeUnitId: nil, workspaceTab: nil, showLicenses: false)
+        }
+    }
+}
+
 @main
 struct QuackCompanionApp: App {
     @UIApplicationDelegateAdaptor(QuackAppDelegate.self) private var appDelegate
@@ -52,6 +83,7 @@ struct QuackCompanionApp: App {
     @State private var voiceController: QuackVoiceController
     @State private var selectedTab: QuackRootTab
     @State private var workspaceTabOverride: DisplayWorkspaceTab?
+    @State private var workspaceRouteToken: Int = 0
     @State private var showLicensesSheet = false
     private let demoConfig: DemoLaunchConfig
 
@@ -59,19 +91,14 @@ struct QuackCompanionApp: App {
         let config = DemoLaunchConfig.parse()
         self.demoConfig = config
         if config.enabled {
+            let route = DemoScreenRoute.resolve(config.screen)
             let demo = FlockCoordinator.makeDemo(palette: config.palette)
-            if ["display", "controls", "photos", "look", "history", "activity"].contains(config.screen) {
-                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
-            }
+            demo.unitStore.activeUnitId = route.activeUnitId
             _coordinator = State(initialValue: demo)
             _voiceController = State(initialValue: QuackVoiceController(isDemoMode: true))
-            let initialTab: QuackRootTab = switch config.screen {
-            case "voice": .talk
-            case "settings", "accounts": .settings
-            default: .home
-            }
-            _selectedTab = State(initialValue: initialTab)
-            _showLicensesSheet = State(initialValue: config.screen == "licenses")
+            _selectedTab = State(initialValue: route.rootTab)
+            _workspaceTabOverride = State(initialValue: route.workspaceTab)
+            _showLicensesSheet = State(initialValue: route.showLicenses)
         } else {
             _coordinator = State(initialValue: FlockCoordinator())
             _voiceController = State(initialValue: QuackVoiceController(isDemoMode: false))
@@ -87,6 +114,7 @@ struct QuackCompanionApp: App {
                 selectedTab: $selectedTab,
                 demoConfig: demoConfig,
                 workspaceTabOverride: $workspaceTabOverride,
+                workspaceRouteToken: workspaceRouteToken,
                 onSyncHome: {
                     voiceController.updateFlockContext(from: coordinator)
                     Task { await voiceController.syncFromHomeIfPaired() }
@@ -171,10 +199,12 @@ struct QuackCompanionApp: App {
         if enable {
             coordinator.stopConnectivity()
             workspaceTabOverride = nil
+            workspaceRouteToken &+= 1
             coordinator = FlockCoordinator.makeDemo()
             voiceController = QuackVoiceController(isDemoMode: true)
         } else {
             workspaceTabOverride = nil
+            workspaceRouteToken &+= 1
             let live = FlockCoordinator()
             live.startConnectivity()
             coordinator = live
@@ -216,44 +246,15 @@ struct QuackCompanionApp: App {
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let paletteParam = comps?.queryItems?.first(where: { $0.name == "palette" })?.value?.lowercased()
             let palette = paletteParam.flatMap(QuackPaletteID.init(rawValue:))
+            let route = DemoScreenRoute.resolve(screen)
             coordinator.stopConnectivity()
             let demo = FlockCoordinator.makeDemo(palette: palette)
+            demo.unitStore.activeUnitId = route.activeUnitId
             voiceController = QuackVoiceController(isDemoMode: true)
-            switch screen {
-            case "voice":
-                demo.unitStore.activeUnitId = nil
-                workspaceTabOverride = nil
-                selectedTab = .talk
-            case "settings":
-                demo.unitStore.activeUnitId = nil
-                workspaceTabOverride = nil
-                selectedTab = .settings
-            case "licenses":
-                demo.unitStore.activeUnitId = nil
-                workspaceTabOverride = nil
-                selectedTab = .home
-                showLicensesSheet = true
-            case "display", "controls":
-                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
-                workspaceTabOverride = .controls
-                selectedTab = .home
-            case "photos", "look":
-                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
-                workspaceTabOverride = .look
-                selectedTab = .home
-            case "accounts":
-                demo.unitStore.activeUnitId = nil
-                workspaceTabOverride = nil
-                selectedTab = .settings
-            case "history", "activity":
-                demo.unitStore.activeUnitId = DemoFlockData.kitchenUnitId
-                workspaceTabOverride = .activity
-                selectedTab = .home
-            default:
-                demo.unitStore.activeUnitId = nil
-                workspaceTabOverride = nil
-                selectedTab = .home
-            }
+            workspaceTabOverride = route.workspaceTab
+            workspaceRouteToken &+= 1
+            selectedTab = route.rootTab
+            showLicensesSheet = route.showLicenses
             coordinator = demo
         case "live":
             toggleDemoMode(false)
@@ -272,6 +273,7 @@ private struct RootAppView: View {
     @Binding var selectedTab: QuackRootTab
     let demoConfig: DemoLaunchConfig
     @Binding var workspaceTabOverride: DisplayWorkspaceTab?
+    let workspaceRouteToken: Int
     let onSyncHome: () -> Void
     let onOpenLicenses: () -> Void
     let onToggleDemoMode: (Bool) -> Void
@@ -303,9 +305,9 @@ private struct RootAppView: View {
                     DisplayWorkspaceView(
                         coordinator: coordinator,
                         unit: unit,
-                        initialTab: workspaceTabOverride ?? initialWorkspaceTab
+                        initialTab: workspaceTabOverride ?? .controls,
+                        routeToken: workspaceRouteToken
                     )
-                    .id("\(unit.id)-\(workspaceTabOverride?.rawValue ?? "default")")
                 }
             }
             .tag(QuackRootTab.home)
@@ -343,14 +345,6 @@ private struct RootAppView: View {
         }
         .tint(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
         .modifier(QuackTabBarMinimizeModifier())
-    }
-
-    private var initialWorkspaceTab: DisplayWorkspaceTab {
-        switch demoConfig.screen {
-        case "photos", "look": .look
-        case "history", "activity": .activity
-        default: .controls
-        }
     }
 }
 

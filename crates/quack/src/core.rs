@@ -212,6 +212,10 @@ pub enum CoreEvent {
     /// (end of speech, first tool call). Listening -> Thinking; the microphone keeps streaming
     /// to the realtime session (server VAD and barge-in still need it).
     QuackVoiceThinking,
+    /// Project Quack direct-voice turn: server VAD reported the user resumed speaking after a
+    /// provisional end-of-speech pause (before any tool, caption, or audio claimed the turn).
+    /// Reverts `Thinking -> Listening` while preserving the original utterance window.
+    QuackVoiceSpeechResumed,
     /// Project Quack direct-voice turn began receiving model speech audio.
     QuackVoiceSpeaking,
     /// Project Quack multi-turn voice: pause microphone uplink while non-voice audio (e.g. a
@@ -1994,6 +1998,16 @@ impl Core {
                     self.thinking_started_at = Some(Instant::now());
                 }
             }
+            CoreEvent::QuackVoiceSpeechResumed => {
+                if self.phase == Phase::Thinking
+                    && self.quack_voice.is_some()
+                    && self.duplex.on_speech_resumed(Instant::now())
+                {
+                    self.thinking_started_at = None;
+                    self.set_phase(Phase::Listening);
+                    let _ = self.listening_gate.mark_speech_seen(false);
+                }
+            }
             CoreEvent::QuackVoiceSpeaking => {
                 if self.quack_voice.is_some() {
                     if self.barge_in_vad_epoch == 0
@@ -2083,6 +2097,12 @@ impl Core {
                 if self.quack_voice.is_some() {
                     self.mic_idle();
                     self.wave.clear();
+                    if self.phase == Phase::Thinking {
+                        // Project Sound Pack playback to Speaking so the UI never stays stuck on
+                        // yellow Thinking while audio is playing, while preserving MediaPlaying
+                        // duplex ownership and armed local wake/stop/barge-in.
+                        self.set_phase(Phase::Speaking);
+                    }
                 }
                 self.sync_mic_guards();
             }
@@ -11736,5 +11756,31 @@ mod tests {
                 "queued Turn 1 MicFrame across ResumeListening -> Thinking must NOT escape into Turn 2"
             );
         }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn provisional_speech_resumed_reverts_thinking_to_listening_and_sound_projects_to_speaking() {
+        let (_dir, mut core, voice) = spawn_pcm_tap_core();
+        let _ = voice.tx.send(quack_agent::voice::VoiceEvent::SessionReady);
+
+        core.start_conversation(VoiceTrigger::Wake, Some("en".into()), None);
+        assert_eq!(core.phase, Phase::Listening);
+
+        // Provisional Thinking -> QuackVoiceSpeechResumed returns to Listening (Blue).
+        core.handle(CoreEvent::QuackVoiceThinking);
+        assert_eq!(core.phase, Phase::Thinking);
+        core.handle(CoreEvent::QuackVoiceSpeechResumed);
+        assert_eq!(core.phase, Phase::Listening);
+        assert!(!core.duplex.is_media_playing());
+
+        // Sound Pack starting while still in Thinking must project Phase::Speaking while
+        // preserving MediaPlaying duplex ownership and MicMode::Wake.
+        core.handle(CoreEvent::QuackVoiceThinking);
+        assert_eq!(core.phase, Phase::Thinking);
+        core.handle(CoreEvent::QuackSoundStarted(SourceId(99)));
+        assert_eq!(core.phase, Phase::Speaking);
+        assert!(core.duplex.is_media_playing());
+        assert_eq!(core.d.mic.mode(), MicMode::Wake);
     }
 }

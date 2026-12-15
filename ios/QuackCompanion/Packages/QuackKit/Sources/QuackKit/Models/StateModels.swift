@@ -1093,7 +1093,7 @@ public enum VoiceRoutingOption: String, CaseIterable, Hashable, Identifiable, Se
 
     public var displayName: String {
         switch self {
-        case .auto: "Auto (Local → ChatGPT → Grok → Gemini)"
+        case .auto: "Auto (Local → Grok → ChatGPT → Gemini)"
         case .localRealtime: "Local Realtime (WS /v1/realtime)"
         case .localModular: "Local Modular (ASR → Brain → TTS)"
         case .openaiCodex: "ChatGPT Live only"

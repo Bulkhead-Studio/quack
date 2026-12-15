@@ -30,18 +30,26 @@ struct DisplayLookAndPhotosTab: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                lookOverrideCard
-                screensaverOverrideCard
+        ZStack {
+            palette.screenBg.color
+                .ignoresSafeArea()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    QuackCoordinatorNotices(coordinator: coordinator)
+                    lookOverrideCard
+                    screensaverOverrideCard
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, 20)
+            .refreshable {
+                await coordinator.refreshUnit(unit, includeSecondary: true)
+            }
         }
-        .refreshable {
-            await coordinator.refreshUnit(unit, includeSecondary: true)
-        }
+        .navigationTitle("Look & Photos")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     // MARK: - Theme & Clock Override Card
@@ -96,8 +104,6 @@ struct DisplayLookAndPhotosTab: View {
                             .foregroundStyle(palette.inkWhite.color)
 
                         Spacer()
-
-                        QuackStampBadge(text: "Follows Home", color: QuackTokens.Semantic.ok.color)
                     }
                     .padding(12)
                     .background(
@@ -205,7 +211,6 @@ struct DisplayLookAndPhotosTab: View {
                                     .foregroundStyle(palette.idleInk.color)
                             }
                             Spacer()
-                            QuackStampBadge(text: "Follows Home", color: QuackTokens.Semantic.ok.color)
                         }
                         .padding(12)
                         .background(

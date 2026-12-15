@@ -27,8 +27,8 @@ use tokio::task::AbortHandle;
 
 use crate::system2::{normalize_openai_endpoint, validate_provider_url_with_policy};
 use crate::voice::{
-    VoiceEvent, VoiceFrameAuthorizer, VoiceSession, VoiceSessionConfig,
-    ensure_rustls_crypto_provider, extract_leading_tone_tag, is_silent_tool_response_payload,
+    ToolReplyPlan, VoiceEvent, VoiceFrameAuthorizer, VoiceSession, VoiceSessionConfig,
+    classify_tool_response_batch, ensure_rustls_crypto_provider, extract_leading_tone_tag,
     is_standalone_meta_asr_phrase, sanitize_output_transcript_delta,
 };
 use crate::voice_openai_realtime::{DEFAULT_LOCAL_VOICE, resolve_local_voice};
@@ -310,11 +310,6 @@ fn tone_to_instructions(tone: &str) -> &'static str {
     }
 }
 
-fn is_silent_modular_tool_output(name: &str, val: &Value) -> bool {
-    is_silent_tool_response_payload(val)
-        || crate::voice_openai_codex::is_self_sufficient_sound_or_silent_response(name, val)
-}
-
 fn keep_trailing_bytes_on_boundary(s: &mut String, max_bytes: usize) {
     if s.len() <= max_bytes {
         return;
@@ -497,8 +492,9 @@ impl Drop for AbortOnDrop {
 
 #[derive(Default)]
 struct PendingToolBatch {
+    generation: u64,
     expected_ids: Vec<String>,
-    received: Vec<(String, String, Value, bool)>,
+    received: Vec<(String, String, Value)>,
     cancelled_ids: Vec<String>,
     round: usize,
 }
@@ -563,6 +559,9 @@ impl ModularShared {
         if self.turn_gen.load(Ordering::Acquire) != turn_generation {
             return;
         }
+        // User audio has been finalized and handed to ASR: enter Thinking uniformly
+        // without waiting for ASR HTTP completion.
+        self.push_event(VoiceEvent::InputSpeechEnded).await;
         let wav = encode_pcm16_16k_wav(&pcm);
         let (ct, body) = build_asr_multipart(&self.asr_model, &wav);
         let headers = match self.auth_headers() {
@@ -654,7 +653,6 @@ impl ModularShared {
             self.push_event(VoiceEvent::TurnComplete).await;
             return;
         }
-        self.push_event(VoiceEvent::InputSpeechEnded).await;
         self.push_event(VoiceEvent::InputTranscript(text.to_string()))
             .await;
         self.push_event(VoiceEvent::InputTranscriptComplete(Some(text.to_string())))
@@ -913,6 +911,7 @@ impl ModularShared {
             {
                 let mut batch = self.pending_tools.lock().unwrap();
                 *batch = PendingToolBatch {
+                    generation: turn_generation,
                     expected_ids,
                     received: Vec::new(),
                     cancelled_ids: Vec::new(),
@@ -946,6 +945,88 @@ impl ModularShared {
             trim_history(&mut hist);
         }
         self.push_event(VoiceEvent::TurnComplete).await;
+    }
+
+    async fn speak_direct_reply(self: Arc<Self>, turn_generation: u64, text: String) {
+        if self.turn_gen.load(Ordering::Acquire) != turn_generation {
+            return;
+        }
+        self.push_event(VoiceEvent::OutputTranscript(text.clone()))
+            .await;
+        if let Err(e) = self
+            .stream_tts_clause(turn_generation, &text, Some("playful"))
+            .await
+        {
+            if self.turn_gen.load(Ordering::Acquire) == turn_generation {
+                self.push_event(VoiceEvent::Error(e)).await;
+            }
+            return;
+        }
+        if self.turn_gen.load(Ordering::Acquire) != turn_generation {
+            return;
+        }
+        {
+            let mut hist = self.history.lock().await;
+            hist.push(json!({ "role": "assistant", "content": text }));
+            trim_history(&mut hist);
+        }
+        self.push_event(VoiceEvent::TurnComplete).await;
+    }
+
+    async fn finish_tool_batch(
+        self: &Arc<Self>,
+        batch_generation: u64,
+        rec: Vec<(String, String, Value)>,
+        cancelled: Vec<String>,
+        round: usize,
+    ) {
+        if self.turn_gen.load(Ordering::Acquire) != batch_generation {
+            return;
+        }
+        let plan = classify_tool_response_batch(&rec);
+        {
+            let mut hist = self.history.lock().await;
+            if self.turn_gen.load(Ordering::Acquire) != batch_generation {
+                return;
+            }
+            for (call_id, _name, val) in rec {
+                let content = match val {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                hist.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": content,
+                }));
+            }
+            for call_id in cancelled {
+                hist.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": "{\"ok\":false,\"cancelled\":true}",
+                }));
+            }
+            trim_history(&mut hist);
+        }
+        if self.turn_gen.load(Ordering::Acquire) != batch_generation {
+            return;
+        }
+        match plan {
+            ToolReplyPlan::Silent => {
+                self.push_event(VoiceEvent::TurnComplete).await;
+            }
+            ToolReplyPlan::SoundLeadIn { text } => {
+                let shared = Arc::clone(self);
+                self.spawn_pipeline(shared.speak_direct_reply(batch_generation, text))
+                    .await;
+            }
+            ToolReplyPlan::Continue => {
+                let shared = Arc::clone(self);
+                self.spawn_pipeline(shared.run_brain_round(batch_generation, round + 1))
+                    .await;
+            }
+        }
     }
 
     async fn stream_tts_clause(
@@ -1338,56 +1419,36 @@ impl VoiceSession for ModularVoiceSession {
         if responses.is_empty() {
             return Ok(());
         }
-        let ready: Option<(Vec<(String, String, Value, bool)>, Vec<String>, usize)> = {
+        let ready: Option<(u64, Vec<(String, String, Value)>, Vec<String>, usize)> = {
+            let cur_gen = self.shared.turn_gen.load(Ordering::Acquire);
             let mut batch = self.shared.pending_tools.lock().unwrap();
-            for (call_id, name, val) in responses {
-                let silent = is_silent_modular_tool_output(&name, &val);
-                batch.expected_ids.retain(|id| id != &call_id);
-                batch.received.push((call_id, name, val, silent));
-            }
-            if batch.expected_ids.is_empty() && !batch.received.is_empty() {
-                let rec = std::mem::take(&mut batch.received);
-                let cancelled = std::mem::take(&mut batch.cancelled_ids);
-                let round = batch.round;
-                Some((rec, cancelled, round))
-            } else {
+            if batch.generation != cur_gen || batch.expected_ids.is_empty() {
                 None
+            } else {
+                for (call_id, name, val) in responses {
+                    let before = batch.expected_ids.len();
+                    batch.expected_ids.retain(|id| id != &call_id);
+                    if batch.expected_ids.len() < before {
+                        batch.received.push((call_id, name, val));
+                    }
+                }
+                if batch.expected_ids.is_empty() && !batch.received.is_empty() {
+                    let batch_gen = batch.generation;
+                    let rec = std::mem::take(&mut batch.received);
+                    let cancelled = std::mem::take(&mut batch.cancelled_ids);
+                    let round = batch.round;
+                    batch.generation = 0;
+                    Some((batch_gen, rec, cancelled, round))
+                } else {
+                    None
+                }
             }
         };
 
-        if let Some((rec, cancelled, round)) = ready {
-            let all_silent = rec.iter().all(|(_, _, _, silent)| *silent);
-            {
-                let mut hist = self.shared.history.lock().await;
-                for (call_id, _name, val, _) in rec {
-                    let content = match val {
-                        Value::String(s) => s,
-                        other => other.to_string(),
-                    };
-                    hist.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": content,
-                    }));
-                }
-                for call_id in cancelled {
-                    hist.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": "{\"ok\":false,\"cancelled\":true}",
-                    }));
-                }
-                trim_history(&mut hist);
-            }
-            if all_silent {
-                self.shared.push_event(VoiceEvent::TurnComplete).await;
-            } else {
-                let turn_generation = self.shared.turn_gen.load(Ordering::Acquire);
-                let shared = Arc::clone(&self.shared);
-                self.shared
-                    .spawn_pipeline(shared.run_brain_round(turn_generation, round + 1))
-                    .await;
-            }
+        if let Some((batch_gen, rec, cancelled, round)) = ready {
+            self.shared
+                .finish_tool_batch(batch_gen, rec, cancelled, round)
+                .await;
         }
         Ok(())
     }
@@ -1398,7 +1459,8 @@ impl VoiceSession for ModularVoiceSession {
         }
         enum SettleAction {
             Continue {
-                rec: Vec<(String, String, Value, bool)>,
+                generation: u64,
+                rec: Vec<(String, String, Value)>,
                 cancelled: Vec<String>,
                 round: usize,
             },
@@ -1406,70 +1468,51 @@ impl VoiceSession for ModularVoiceSession {
             Wait,
         }
         let action = {
+            let cur_gen = self.shared.turn_gen.load(Ordering::Acquire);
             let mut batch = self.shared.pending_tools.lock().unwrap();
-            for id in call_ids {
-                let before = batch.expected_ids.len();
-                batch.expected_ids.retain(|exp| exp != id);
-                if batch.expected_ids.len() < before
-                    && !batch.cancelled_ids.iter().any(|c| c == id)
-                {
-                    batch.cancelled_ids.push(id.clone());
-                }
-            }
-            if batch.expected_ids.is_empty() && !batch.received.is_empty() {
-                let rec = std::mem::take(&mut batch.received);
-                let cancelled = std::mem::take(&mut batch.cancelled_ids);
-                let round = batch.round;
-                SettleAction::Continue {
-                    rec,
-                    cancelled,
-                    round,
-                }
-            } else if batch.expected_ids.is_empty() && !batch.cancelled_ids.is_empty() {
-                let cancelled = std::mem::take(&mut batch.cancelled_ids);
-                SettleAction::DropDanglingToolTurn(cancelled)
-            } else {
+            if batch.generation != cur_gen || batch.expected_ids.is_empty() {
                 SettleAction::Wait
+            } else {
+                for id in call_ids {
+                    let before = batch.expected_ids.len();
+                    batch.expected_ids.retain(|exp| exp != id);
+                    if batch.expected_ids.len() < before
+                        && !batch.cancelled_ids.iter().any(|c| c == id)
+                    {
+                        batch.cancelled_ids.push(id.clone());
+                    }
+                }
+                if batch.expected_ids.is_empty() && !batch.received.is_empty() {
+                    let generation = batch.generation;
+                    let rec = std::mem::take(&mut batch.received);
+                    let cancelled = std::mem::take(&mut batch.cancelled_ids);
+                    let round = batch.round;
+                    batch.generation = 0;
+                    SettleAction::Continue {
+                        generation,
+                        rec,
+                        cancelled,
+                        round,
+                    }
+                } else if batch.expected_ids.is_empty() && !batch.cancelled_ids.is_empty() {
+                    let cancelled = std::mem::take(&mut batch.cancelled_ids);
+                    batch.generation = 0;
+                    SettleAction::DropDanglingToolTurn(cancelled)
+                } else {
+                    SettleAction::Wait
+                }
             }
         };
         match action {
             SettleAction::Continue {
+                generation,
                 rec,
                 cancelled,
                 round,
             } => {
-                let all_silent = rec.iter().all(|(_, _, _, silent)| *silent);
-                {
-                    let mut hist = self.shared.history.lock().await;
-                    for (call_id, _name, val, _) in rec {
-                        let content = match val {
-                            Value::String(s) => s,
-                            other => other.to_string(),
-                        };
-                        hist.push(json!({
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "content": content,
-                        }));
-                    }
-                    for call_id in cancelled {
-                        hist.push(json!({
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "content": "{\"ok\":false,\"cancelled\":true}",
-                        }));
-                    }
-                    trim_history(&mut hist);
-                }
-                if all_silent {
-                    self.shared.push_event(VoiceEvent::TurnComplete).await;
-                } else {
-                    let turn_generation = self.shared.turn_gen.load(Ordering::Acquire);
-                    let shared = Arc::clone(&self.shared);
-                    self.shared
-                        .spawn_pipeline(shared.run_brain_round(turn_generation, round + 1))
-                        .await;
-                }
+                self.shared
+                    .finish_tool_batch(generation, rec, cancelled, round)
+                    .await;
             }
             SettleAction::DropDanglingToolTurn(cancelled) => {
                 let mut hist = self.shared.history.lock().await;
@@ -1926,8 +1969,12 @@ mod tests {
             "manual_vad=true must not auto-commit on trailing silence"
         );
 
-        // Explicit commit with empty ASR must emit TurnComplete.
+        // Explicit commit emits InputSpeechEnded immediately before ASR HTTP, then empty ASR emits TurnComplete.
         sess.commit_audio().await.unwrap();
+        assert!(matches!(
+            sess.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
         assert!(matches!(
             sess.next_event(Duration::from_secs(2)).await.unwrap(),
             Some(VoiceEvent::TurnComplete)
