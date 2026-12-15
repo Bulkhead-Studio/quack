@@ -47,6 +47,15 @@ pub async fn load_or_register_credentials_for_screen(
     youtube: &YouTubeService,
     screen_name: &str,
 ) -> Result<YouTubeLoungeScreenCredentials, String> {
+    load_lounge_credentials(state_dir, youtube, screen_name, false).await
+}
+
+async fn load_lounge_credentials(
+    state_dir: &Path,
+    youtube: &YouTubeService,
+    screen_name: &str,
+    force_refresh: bool,
+) -> Result<YouTubeLoungeScreenCredentials, String> {
     let path = state_dir.join(LOUNGE_CREDS_FILE);
     let now_ms = now_unix_ms();
 
@@ -54,7 +63,7 @@ pub async fn load_or_register_credentials_for_screen(
         .ok()
         .and_then(|raw| serde_json::from_str::<YouTubeLoungeScreenCredentials>(&raw).ok());
 
-    if let Some(mut creds) = existing.clone() {
+    if !force_refresh && let Some(mut creds) = existing.clone() {
         let token_fresh = creds
             .expiration_unix_ms
             .map(|exp| exp > now_ms.saturating_add(TOKEN_REFRESH_MARGIN_MS))
@@ -714,6 +723,85 @@ impl Drop for YouTubeLounge {
     }
 }
 
+#[derive(Default)]
+struct LoungeBackoff {
+    streak: u32,
+    forced_refresh_done: bool,
+}
+
+struct LoungeRetry {
+    event: &'static str,
+    status: Option<u16>,
+    streak: u32,
+    delay: Duration,
+}
+
+impl LoungeBackoff {
+    fn failed(&mut self, event: &'static str, error: &str) -> LoungeRetry {
+        // The service returns strings. Keep only the numeric HTTP status for logging.
+        let status = error
+            .split_once(" HTTP ")
+            .and_then(|(_, status)| status.split_ascii_whitespace().next())
+            .and_then(|code| code.parse::<u16>().ok())
+            .filter(|code| (100..=599).contains(code));
+        let delay = Duration::from_secs((5u64 << self.streak.min(4)).min(60));
+        self.streak = self.streak.saturating_add(1);
+        LoungeRetry {
+            event,
+            status,
+            streak: self.streak,
+            delay,
+        }
+    }
+
+    fn stream_connected(&mut self) {
+        *self = Self::default();
+    }
+
+    async fn bind_with_retry<C, B, Load, Open, Wait>(
+        &mut self,
+        session_denied: bool,
+        mut load: impl FnMut(bool) -> Load,
+        mut bind: impl FnMut(C) -> Open,
+        mut wait: impl FnMut(LoungeRetry) -> Wait,
+    ) -> B
+    where
+        Load: Future<Output = Result<C, String>>,
+        Open: Future<Output = Result<B, String>>,
+        Wait: Future<Output = ()>,
+    {
+        // INVARIANT: only a connected stream ends the failure streak. Allow one
+        // successful forced refresh per outage. Normal token expiry still applies.
+        let mut force_refresh = session_denied && !self.forced_refresh_done;
+        loop {
+            let retry = match load(force_refresh).await {
+                Ok(creds) => {
+                    self.forced_refresh_done |= force_refresh;
+                    match bind(creds).await {
+                        Ok(open) => return open,
+                        Err(err) => {
+                            let retry = self.failed("yt_lounge_bind_open_failed", &err);
+                            force_refresh = !self.forced_refresh_done
+                                && matches!(retry.status, Some(401 | 403));
+                            retry
+                        }
+                    }
+                }
+                Err(err) => self.failed("yt_lounge_register_retry", &err),
+            };
+            wait(retry).await;
+        }
+    }
+}
+
+async fn until_stopped<T>(stop: &Notify, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = stop.notified() => None,
+        result = work => Some(result),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_lounge_loop(
     state_dir: PathBuf,
@@ -729,40 +817,10 @@ async fn run_lounge_loop(
     volume_handler: Option<LoungeVolumeHandler>,
     stop: Arc<Notify>,
 ) {
-    let mut backoff = Duration::from_secs(5);
+    let mut backoff = LoungeBackoff::default();
     let mut post_expired_streak: u32 = 0;
     let mut force_token_refresh = false;
-    loop {
-        if force_token_refresh {
-            force_token_refresh = false;
-            let path = state_dir.join(LOUNGE_CREDS_FILE);
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(mut cached) = serde_json::from_str::<YouTubeLoungeScreenCredentials>(&raw)
-            {
-                cached.expiration_unix_ms = Some(0);
-                let _ = persist_credentials(&path, &cached);
-            }
-        }
-        let creds = tokio::select! {
-            _ = stop.notified() => return,
-            res = load_or_register_credentials_for_screen(&state_dir, &youtube, &screen_name) => res,
-        };
-        let mut creds = match creds {
-            Ok(c) => {
-                backoff = Duration::from_secs(5);
-                c
-            }
-            Err(err) => {
-                log::warn!(event = "yt_lounge_register_retry"; "YouTube Lounge registration deferred: {err}");
-                tokio::select! {
-                    _ = stop.notified() => return,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(60));
-                continue;
-            }
-        };
-
+    let open = |creds: YouTubeLoungeScreenCredentials| async {
         {
             let pub_status = {
                 let mut st = runtime_state.lock().unwrap();
@@ -782,35 +840,46 @@ async fn run_lounge_loop(
         }
         ui_wake();
 
-        let open_res = tokio::select! {
-            _ = stop.notified() => return,
-            res = youtube.lounge_bind_open(&creds.screen_id, &creds.lounge_token, &device_id, &screen_name) => res,
+        let session = youtube
+            .lounge_bind_open(
+                &creds.screen_id,
+                &creds.lounge_token,
+                &device_id,
+                &screen_name,
+            )
+            .await?;
+        Ok((creds, session))
+    };
+    let wait = |retry: LoungeRetry| {
+        let pub_status = {
+            let mut st = runtime_state.lock().unwrap();
+            st.connected = false;
+            st.public_status()
         };
-        let (mut session, init_cmds) = match open_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                log::warn!(event = "yt_lounge_bind_open_failed"; "YouTube Lounge bind open failed: {err}");
-                if err.contains("HTTP 401") || err.contains("HTTP 403") {
-                    force_token_refresh = true;
-                }
-                let pub_status = {
-                    let mut st = runtime_state.lock().unwrap();
-                    st.connected = false;
-                    st.public_status()
-                };
-                youtube.set_lounge_public_status(pub_status);
-                tokio::select! {
-                    _ = stop.notified() => return,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(60));
-                continue;
-            }
+        youtube.set_lounge_public_status(pub_status);
+        log::warn!(
+            event = retry.event,
+            status = retry.status,
+            streak = retry.streak,
+            retry_secs = retry.delay.as_secs();
+            "YouTube Lounge disconnected, retry scheduled"
+        );
+        tokio::time::sleep(retry.delay)
+    };
+    loop {
+        let attempt = backoff.bind_with_retry(
+            std::mem::take(&mut force_token_refresh),
+            |refresh| load_lounge_credentials(&state_dir, &youtube, &screen_name, refresh),
+            open,
+            wait,
+        );
+        let Some((mut creds, (mut session, init_cmds))) = until_stopped(&stop, attempt).await
+        else {
+            return;
         };
 
         log::info!(
             event = "yt_lounge_connected",
-            screen_id = creds.screen_id.as_str(),
             aid = session.next_aid;
             "YouTube Lounge BrowserChannel session connected"
         );
@@ -868,7 +937,6 @@ async fn run_lounge_loop(
             }
             continue;
         }
-        post_expired_streak = 0;
 
         let mut sync_interval = tokio::time::interval(Duration::from_secs(1));
         sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -915,7 +983,8 @@ async fn run_lounge_loop(
             };
             let mut stream = match stream_res {
                 Ok(LoungeStreamOpen::Connected(s)) => {
-                    backoff = Duration::from_secs(5);
+                    backoff.stream_connected();
+                    post_expired_streak = 0;
                     s
                 }
                 Ok(LoungeStreamOpen::SessionExpired(status)) => {
@@ -946,18 +1015,10 @@ async fn run_lounge_loop(
                     break 'session_loop;
                 }
                 Err(err) => {
-                    log::warn!(event = "yt_lounge_stream_error"; "YouTube Lounge stream connect failed: {err}");
-                    let pub_status = {
-                        let mut st = runtime_state.lock().unwrap();
-                        st.connected = false;
-                        st.public_status()
-                    };
-                    youtube.set_lounge_public_status(pub_status);
-                    tokio::select! {
-                        _ = stop.notified() => return,
-                        _ = tokio::time::sleep(backoff) => {}
+                    let retry = backoff.failed("yt_lounge_stream_error", &err);
+                    if until_stopped(&stop, wait(retry)).await.is_none() {
+                        return;
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(60));
                     break 'session_loop;
                 }
             };
@@ -1368,9 +1429,129 @@ fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
     use quack_agent::youtube::{FixtureYouTubeProvider, YouTubeStatus, YouTubeViewerBackend};
+    use std::future::ready;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn lounge_bind_denials_back_off_across_successful_credentials() {
+        let mut backoff = LoungeBackoff::default();
+        let mut refreshes = Vec::new();
+        let mut waits = Vec::new();
+        let mut attempts = 0;
+        let result = backoff
+            .bind_with_retry(
+                false,
+                |refresh| {
+                    refreshes.push(refresh);
+                    ready(Ok(refreshes.len()))
+                },
+                |creds| {
+                    attempts += 1;
+                    assert_eq!(creds, attempts);
+                    ready(if attempts <= 6 {
+                        Err("lounge bc/bind open HTTP 403 Forbidden".into())
+                    } else {
+                        Ok(creds)
+                    })
+                },
+                |retry| {
+                    assert_eq!(retry.event, "yt_lounge_bind_open_failed");
+                    assert_eq!(retry.status, Some(403));
+                    waits.push((retry.streak, retry.delay.as_secs()));
+                    ready(())
+                },
+            )
+            .await;
+        assert_eq!(result, 7);
+        assert_eq!(waits, [(1, 5), (2, 10), (3, 20), (4, 40), (5, 60), (6, 60)]);
+        assert_eq!(refreshes, [false, true, false, false, false, false, false]);
+
+        // Another denial before the stream connects must not force another refresh.
+        for expected in [false, true] {
+            let refresh = backoff
+                .bind_with_retry(
+                    true,
+                    |refresh| ready(Ok(refresh)),
+                    |refresh| ready(Ok(refresh)),
+                    |_| async { panic!("unexpected retry") },
+                )
+                .await;
+            assert_eq!(refresh, expected);
+            backoff.stream_connected();
+        }
+    }
+
+    #[tokio::test]
+    async fn lounge_bind_only_resets_after_stream_connects() {
+        let mut backoff = LoungeBackoff::default();
+        let mut loads = [Err("registration unavailable".into()), Ok(()), Ok(())].into_iter();
+        let mut binds = [
+            Err("lounge bc/bind open HTTP 503 Unavailable".into()),
+            Ok(()),
+        ]
+        .into_iter();
+        let mut retries = Vec::new();
+        backoff
+            .bind_with_retry(
+                false,
+                |refresh| {
+                    assert!(!refresh);
+                    ready(loads.next().unwrap())
+                },
+                |()| ready(binds.next().unwrap()),
+                |retry| {
+                    retries.push((retry.event, retry.status, retry.delay.as_secs()));
+                    ready(())
+                },
+            )
+            .await;
+        assert_eq!(
+            retries,
+            [
+                ("yt_lounge_register_retry", None, 5),
+                ("yt_lounge_bind_open_failed", Some(503), 10),
+            ]
+        );
+        let failure = backoff.failed("yt_lounge_stream_error", "timeout");
+        assert_eq!(failure.delay, Duration::from_secs(20));
+        backoff.stream_connected();
+        let failure = backoff.failed("yt_lounge_stream_error", "timeout");
+        assert_eq!(failure.delay, Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn lounge_bind_pending_retry_can_be_cancelled_without_reopening() {
+        let stop = Notify::new();
+        let mut backoff = LoungeBackoff {
+            streak: u32::MAX,
+            ..Default::default()
+        };
+        let mut attempts = 0;
+        let attempt = backoff.bind_with_retry(
+            false,
+            |_| ready(Ok(())),
+            |()| {
+                attempts += 1;
+                assert_eq!(attempts, 1);
+                ready(Err::<(), _>(
+                    "lounge bc/bind open HTTP 401 Unauthorized".into(),
+                ))
+            },
+            |retry| {
+                assert_eq!(retry.streak, u32::MAX);
+                assert_eq!(retry.delay, Duration::from_secs(60));
+                stop.notify_waiters();
+                tokio::time::sleep(retry.delay)
+            },
+        );
+        let result = tokio::time::timeout(Duration::from_secs(1), until_stopped(&stop, attempt))
+            .await
+            .expect("shutdown must interrupt the capped wait");
+        assert_eq!(result, None);
+        assert_eq!(attempts, 1);
+    }
 
     #[tokio::test]
     async fn registers_persists_with_0600_and_dispatches_set_playlist() {
