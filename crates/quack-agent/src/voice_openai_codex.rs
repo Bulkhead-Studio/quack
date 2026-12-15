@@ -7115,6 +7115,17 @@ You are Quack.\n\n\
                                         }
                                     }
                                 }
+                                Ok(Output::Event(RtcEvent::ChannelData(cd))) => {
+                                    if let Ok(frame) = serde_json::from_slice::<Value>(&cd.data)
+                                        && frame["channel"] == "speakable"
+                                        && let Some(mut ch) = server_rtc.channel(cd.id)
+                                    {
+                                        let _ = ch.write(
+                                            false,
+                                            br#"{"type":"output_transcript.added","item":{"text":"New commentary"}}"#,
+                                        );
+                                    }
+                                }
                                 Ok(Output::Event(RtcEvent::ChannelClose(_)))
                                 | Ok(Output::Event(RtcEvent::IceConnectionStateChange(
                                     IceConnectionState::Disconnected,
@@ -7244,6 +7255,21 @@ You are Quack.\n\n\
         assert!(saw_fresh_eos, "fresh turn.done(user) must emit InputSpeechEnded");
         assert!(saw_fresh_caption, "fresh turn must emit OutputTranscript");
         assert!(saw_fresh_audio, "fresh turn must reopen downlink AudioPcm24k cleanly");
+        // Some peers never close the interrupted turn. Once the bounded wait expires,
+        // the next explicit reply must reach the listener even without turn.done.
+        session.interrupt().await.unwrap();
+        session.send_text("New commentary").await.unwrap();
+        let start = Instant::now();
+        let delivered = tokio::time::timeout(Duration::from_secs(4), async {
+            while let Ok(Some(event)) = session.next_event(Duration::from_secs(3)).await {
+                if matches!(event, VoiceEvent::OutputTranscript(t) if t.contains("New commentary")) {
+                    return true;
+                }
+            }
+            false
+        }).await.unwrap_or(false);
+        assert!(delivered, "fresh commentary was dropped after an interrupted turn");
+        assert!(start.elapsed() >= MUTED_TURN_SPEAK_MAX_WAIT);
         session.close().await.unwrap();
     }
 }
