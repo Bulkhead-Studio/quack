@@ -3289,35 +3289,38 @@ impl Core {
                     );
                 }
             }
+            // A Sound Pack can be displayed as Speaking. Its wake policy belongs
+            // to the media owner, independent of the visual phase.
+            Phase::Thinking | Phase::Speaking
+                if self.quack_voice.is_some() && self.duplex.is_media_playing() =>
+            {
+                if let Some(sid) = self.duplex.on_media_barge_in(Instant::now()) {
+                    self.d.player.stop(sid);
+                }
+                self.quack.runtime().ctx.sounds.stop_audio();
+                self.quack.mark_ui_dirty();
+                self.mic_pause_started_at = None;
+                self.vad.reset();
+                self.listening_gate.reset();
+                self.followup_preroll.clear();
+                self.wave.clear();
+                self.set_mic_stream();
+                self.sync_mic_guards();
+                self.set_phase(Phase::Listening);
+                if self.should_play_wake_chime(VoiceTrigger::Wake) {
+                    self.cue("wake");
+                }
+            }
             Phase::Thinking if self.quack_voice.is_some() => {
-                if self.duplex.is_media_playing() {
-                    if let Some(sid) = self.duplex.on_media_barge_in(Instant::now()) {
-                        self.d.player.stop(sid);
-                    }
-                    self.quack.runtime().ctx.sounds.stop_audio();
-                    self.quack.mark_ui_dirty();
-                    self.mic_pause_started_at = None;
-                    self.vad.reset();
-                    self.listening_gate.reset();
-                    self.followup_preroll.clear();
-                    self.wave.clear();
-                    self.set_mic_stream();
-                    self.sync_mic_guards();
-                    self.set_phase(Phase::Listening);
-                    if self.should_play_wake_chime(VoiceTrigger::Wake) {
-                        self.cue("wake");
-                    }
-                } else {
-                    // Active Thinking turn is already in flight (< 1 s to reply): ignore wake word
-                    // detections so stale/echo triggers never destroy the live WebSocket session.
-                    log::debug!(
-                        "wake word {} ignored during active Thinking turn",
-                        d.id
-                    );
-                    if !self.cfg.aec_enabled || self.duplex.is_mic_paused() {
-                        self.mic_idle();
-                        self.d.mic.request_reset();
-                    }
+                // Active Thinking turn is already in flight (< 1 s to reply): ignore wake word
+                // detections so stale/echo triggers never destroy the live WebSocket session.
+                log::debug!(
+                    "wake word {} ignored during active Thinking turn",
+                    d.id
+                );
+                if !self.cfg.aec_enabled || self.duplex.is_mic_paused() {
+                    self.mic_idle();
+                    self.d.mic.request_reset();
                 }
                 return;
             }
@@ -9169,6 +9172,7 @@ mod tests {
         assert_eq!(core.phase, Phase::Thinking);
 
         core.handle(CoreEvent::QuackSoundStarted(SourceId(77)));
+        assert_eq!(core.phase, Phase::Speaking);
         assert!(core.duplex.is_media_playing());
         core.handle(CoreEvent::QuackVoiceUserActivity);
         assert!(

@@ -128,6 +128,7 @@ fn render_projected_screen_matrix() {
     voice.push(VoiceEvent::InputTranscriptComplete(Some(
         "What is the time?".into(),
     )));
+    voice.push(VoiceEvent::InputSpeechEnded);
     capture(
         &mut app,
         "10-voice-thinking",

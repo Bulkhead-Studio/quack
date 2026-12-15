@@ -3360,14 +3360,11 @@ impl QuackApplianceController {
             // event for mocks), then coalesce queued one-shot connect backlog into bursts up to
             // `LIVE_VOICE_MAX_BURST_BYTES` (500 ms), while pacing post-`local_barge_in` pre-roll
             // replays in `BARGE_IN_PREROLL_BURST_BYTES` (60 ms) chunks at ~3x realtime.
-            let setup_ready = Arc::new(AtomicBool::new(false));
-            let setup_ready_notify = Arc::new(tokio::sync::Notify::new());
+            let (setup_tx, setup_rx) = tokio::sync::oneshot::channel::<()>();
             let uplink_session = Arc::clone(&session);
             let uplink_cancel = Arc::clone(&cancel_bg);
             let uplink_memory_blocked = memory_input_blocked_bg.clone();
             let uplink_cancel_wake = Arc::clone(&wake_bg);
-            let uplink_ready = Arc::clone(&setup_ready);
-            let uplink_ready_notify = Arc::clone(&setup_ready_notify);
             let uplink_barge_in_pace = Arc::clone(&barge_in_pace_bg);
             let uplink_user_pcm_admitted = Arc::clone(&user_pcm_admitted_bg);
             let uplink_local_eos = Arc::clone(&local_vad_eos_ms_bg);
@@ -3378,14 +3375,10 @@ impl QuackApplianceController {
             let mut uplink_err_rx_opt = Some(uplink_err_rx);
             let uplink_task = tokio::spawn(async move {
                 let mut uplink_err_tx = Some(uplink_err_tx);
-                while !uplink_ready.load(Ordering::Acquire) {
-                    if uplink_cancel.load(Ordering::Acquire) {
-                        return;
-                    }
-                    tokio::select! {
-                        _ = uplink_ready_notify.notified() => {}
-                        _ = uplink_cancel_wake.notified() => return,
-                    }
+                // A one-shot retains readiness even when setup wins the first poll.
+                tokio::select! {
+                    ready = setup_rx => if ready.is_err() { return; },
+                    _ = uplink_cancel_wake.notified() => return,
                 }
                 let mut pending = None;
                 loop {
@@ -3652,9 +3645,10 @@ impl QuackApplianceController {
             );
             let mut prefetch_deadline: Option<tokio::time::Instant> = None;
 
-            let mark_setup_ready = || {
-                if !setup_ready.swap(true, Ordering::AcqRel) {
-                    setup_ready_notify.notify_waiters();
+            let mut setup_tx = Some(setup_tx);
+            let mut mark_setup_ready = || {
+                if let Some(tx) = setup_tx.take() {
+                    let _ = tx.send(());
                 }
             };
 
@@ -5000,7 +4994,7 @@ impl QuackApplianceController {
                                         let _fence = outbound_fence_bg.lock().unwrap();
                                         server_input_ended.store(false, Ordering::Release);
                                     }
-                                    timer.trace.server_vad_eos_ms = None;
+                                    timer.retract_provisional_eos();
                                     let _ = core_tx.send(CoreEvent::QuackVoiceSpeechResumed);
                                 } else if !thinking_notified
                                     && !speaking_notified

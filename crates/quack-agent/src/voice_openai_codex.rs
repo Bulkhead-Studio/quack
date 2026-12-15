@@ -1783,6 +1783,19 @@ async fn run_webrtc_pump(
     let mut suppress_undelegated_downlink = false;
     let mut suppressed_direct_audio_in_turn = false;
     let mut pending_speak_after_muted_turn: Option<(Option<String>, String, Instant)> = None;
+    // Send every explicit reply through the same bounded wait. The old assistant
+    // turn may close early, never close, or keep delivering RTP after interrupt.
+    let schedule_speech = |id, text, muted_turn_open: bool| {
+        let interrupted = DownlinkGateState::from_u8(downlink_gate.load(Ordering::Acquire))
+            == DownlinkGateState::DiscardingInterruptedResponse;
+        let now = Instant::now();
+        let due = if interrupted || muted_turn_open {
+            now + MUTED_TURN_SPEAK_MAX_WAIT
+        } else {
+            now
+        };
+        Some((id, text, due))
+    };
     let mut delegated_last_user_turn = false;
     let mut last_delegated_user_norm = String::new();
     let mut last_delegated_asr_norm = String::new();
@@ -2770,8 +2783,10 @@ async fn run_webrtc_pump(
         let now = Instant::now();
         if let Some((_, _, deadline)) = pending_speak_after_muted_turn
             && now >= deadline
+            && last_seen_interrupt_epoch == interrupt_epoch.load(Ordering::Acquire)
             && let Some((wire_del_id, spoken, _)) = pending_speak_after_muted_turn.take()
         {
+            downlink_gate.store(DownlinkGateState::Open as u8, Ordering::Release);
             suppress_undelegated_downlink = false;
             suppressed_direct_audio_in_turn = false;
             for chunk in chunk_commentary(&spoken, APPEND_BYTE_LIMIT) {
@@ -3038,22 +3053,11 @@ async fn run_webrtc_pump(
                         }
                     }
                     PumpCommand::SendCommentary { delegation_id, text } => {
-                        if DownlinkGateState::from_u8(downlink_gate.load(Ordering::Acquire))
-                            == DownlinkGateState::AwaitingFreshResponse
-                        {
-                            downlink_gate.store(DownlinkGateState::Open as u8, Ordering::Release);
-                        }
-                        for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
-                            send_dc_json(
-                                &mut rtc,
-                                events_channel_id,
-                                build_context_append_frame(
-                                    delegation_id.as_deref(),
-                                    "speakable",
-                                    &chunk,
-                                ),
-                            );
-                        }
+                        pending_speak_after_muted_turn = schedule_speech(
+                            delegation_id,
+                            text,
+                            suppress_undelegated_downlink && assistant_turn_open,
+                        );
                     }
                     PumpCommand::SendInstructions(text) => {
                         for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
@@ -3146,37 +3150,11 @@ async fn run_webrtc_pump(
                                             lead_in_chars = text.chars().count() as u64;
                                             "sending deterministic spoken Sound Pack lead-in before audio playback"
                                         );
-                                        let gate = DownlinkGateState::from_u8(
-                                            downlink_gate.load(Ordering::Acquire),
+                                        pending_speak_after_muted_turn = schedule_speech(
+                                            wire_del_id,
+                                            text,
+                                            suppress_undelegated_downlink && assistant_turn_open,
                                         );
-                                        if (suppress_undelegated_downlink && assistant_turn_open)
-                                            || gate
-                                                == DownlinkGateState::DiscardingInterruptedResponse
-                                        {
-                                            pending_speak_after_muted_turn = Some((
-                                                wire_del_id,
-                                                text,
-                                                Instant::now() + MUTED_TURN_SPEAK_MAX_WAIT,
-                                            ));
-                                        } else {
-                                            downlink_gate.store(
-                                                DownlinkGateState::Open as u8,
-                                                Ordering::Release,
-                                            );
-                                            suppress_undelegated_downlink = false;
-                                            suppressed_direct_audio_in_turn = false;
-                                            for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
-                                                send_dc_json(
-                                                    &mut rtc,
-                                                    events_channel_id,
-                                                    build_context_append_frame(
-                                                        wire_del_id.as_deref(),
-                                                        "speakable",
-                                                        &chunk,
-                                                    ),
-                                                );
-                                            }
-                                        }
                                     }
                                     ToolReplyPlan::Continue => {
                                         for (call_id, _name, val) in answered {
@@ -3288,37 +3266,11 @@ async fn run_webrtc_pump(
                                             .as_ref()
                                             .map(|a| a.delegation_id.clone())
                                             .filter(|s| !s.is_empty());
-                                        let gate = DownlinkGateState::from_u8(
-                                            downlink_gate.load(Ordering::Acquire),
+                                        pending_speak_after_muted_turn = schedule_speech(
+                                            wire_del_id,
+                                            text,
+                                            suppress_undelegated_downlink && assistant_turn_open,
                                         );
-                                        if (suppress_undelegated_downlink && assistant_turn_open)
-                                            || gate
-                                                == DownlinkGateState::DiscardingInterruptedResponse
-                                        {
-                                            pending_speak_after_muted_turn = Some((
-                                                wire_del_id,
-                                                text,
-                                                Instant::now() + MUTED_TURN_SPEAK_MAX_WAIT,
-                                            ));
-                                        } else {
-                                            downlink_gate.store(
-                                                DownlinkGateState::Open as u8,
-                                                Ordering::Release,
-                                            );
-                                            suppress_undelegated_downlink = false;
-                                            suppressed_direct_audio_in_turn = false;
-                                            for chunk in chunk_commentary(&text, APPEND_BYTE_LIMIT) {
-                                                send_dc_json(
-                                                    &mut rtc,
-                                                    events_channel_id,
-                                                    build_context_append_frame(
-                                                        wire_del_id.as_deref(),
-                                                        "speakable",
-                                                        &chunk,
-                                                    ),
-                                                );
-                                            }
-                                        }
                                     }
                                     ToolReplyPlan::Continue => {
                                         for (call_id, _name, val) in answered {
@@ -3550,27 +3502,11 @@ async fn run_webrtc_pump(
                                         "assistant",
                                         &spoken,
                                     );
-                                    if suppress_undelegated_downlink && assistant_turn_open {
-                                        pending_speak_after_muted_turn = Some((
-                                            wire_del_id.map(str::to_string),
-                                            spoken,
-                                            Instant::now() + MUTED_TURN_SPEAK_MAX_WAIT,
-                                        ));
-                                    } else {
-                                        suppress_undelegated_downlink = false;
-                                        suppressed_direct_audio_in_turn = false;
-                                        for chunk in chunk_commentary(&spoken, APPEND_BYTE_LIMIT) {
-                                            send_dc_json(
-                                                &mut rtc,
-                                                events_channel_id,
-                                                build_context_append_frame(
-                                                    wire_del_id,
-                                                    "speakable",
-                                                    &chunk,
-                                                ),
-                                            );
-                                        }
-                                    }
+                                    pending_speak_after_muted_turn = schedule_speech(
+                                        wire_del_id.map(str::to_owned),
+                                        spoken,
+                                        suppress_undelegated_downlink && assistant_turn_open,
+                                    );
                                 } else if !assistant_turn_open || suppress_undelegated_downlink {
                                     if !assistant_turn_open {
                                         suppress_undelegated_downlink = false;

@@ -592,6 +592,13 @@ impl ActiveTurnTimer {
     pub fn mark_server_vad_eos(&mut self) {
         let eos = self.elapsed_ms();
         self.trace.server_vad_eos_ms.get_or_insert(eos);
+        self.trace.end_of_speech_ms.get_or_insert(eos);
+        self.refresh_eos_drag();
+    }
+
+    pub fn retract_provisional_eos(&mut self) {
+        self.trace.server_vad_eos_ms = None;
+        self.trace.end_of_speech_ms = None;
         self.refresh_eos_drag();
     }
 
@@ -2008,6 +2015,21 @@ mod tests {
         for older in &recent[1..] {
             assert!(older.spatial.is_none());
         }
+    }
+
+    #[test]
+    fn resumed_speech_discards_provisional_endpoint_and_drag() {
+        let mut timer = ActiveTurnTimer::start(1, 1);
+        timer.mark_local_vad_eos_ms(0);
+        timer.mark_server_vad_eos();
+        assert_eq!(timer.trace.end_of_speech_ms, timer.trace.server_vad_eos_ms);
+        assert!(timer.trace.eos_drag_ms.is_some());
+        timer.retract_provisional_eos();
+        assert_eq!(timer.trace.end_of_speech_ms, None);
+        assert_eq!(timer.trace.server_vad_eos_ms, None);
+        assert_eq!(timer.trace.eos_drag_ms, None);
+        timer.mark_server_vad_eos();
+        assert!(timer.trace.end_of_speech_ms.is_some());
     }
 
     #[test]
