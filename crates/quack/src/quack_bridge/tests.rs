@@ -1536,6 +1536,15 @@ mod voice_canvas_tests {
             self.commit_count.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
+        async fn commit_audio_guarded(
+            &self,
+            authorize: Arc<quack_agent::voice::VoiceFrameAuthorizer<'static>>,
+        ) -> Result<bool, String> {
+            authorize(&mut || {
+                self.commit_count.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })
+        }
         async fn send_text(&self, text: &str) -> Result<(), String> {
             self.sent_texts.lock().unwrap().push(text.to_string());
             Ok(())
@@ -2083,12 +2092,13 @@ mod voice_canvas_tests {
             .start_live_voice_turn(audio.player(), core_tx, ui_tx, Some("en".into()))
             .unwrap();
 
-        // Push 200 × 20 ms = 4.0 s of one-shot audio (well above the old 64-frame cap) BEFORE
-        // `SessionReady` arrives. Zero frames must be dropped and zero sent before setupComplete.
-        let frame = vec![42i16; audio::FRAME_SAMPLES];
-        for _ in 0..200 {
-            handle.push_pcm(&frame);
+        // Replay 359 frames queued during slow setup, including capture pre-roll.
+        const FRAMES: usize = 359;
+        for n in 1..=FRAMES {
+            handle.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
         }
+        handle.mark_local_vad_eos();
+        handle.queue_input_end();
         assert_eq!(handle.dropped_pcm_frames(), 0);
         std::thread::sleep(Duration::from_millis(60));
         assert!(
@@ -2098,11 +2108,11 @@ mod voice_canvas_tests {
 
         // Now deliver SessionReady: backlog must flush in coalesced bursts with zero byte loss.
         session.push(VoiceEvent::SessionReady);
-        let expected_bytes = 200 * audio::FRAME_SAMPLES * 2;
+        let expected_bytes = FRAMES * audio::FRAME_SAMPLES * 2;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             let total: usize = session.sent_pcm_chunks().iter().map(Vec::len).sum();
-            if total >= expected_bytes {
+            if total >= expected_bytes && session.commit_count() == 1 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -2110,9 +2120,14 @@ mod voice_canvas_tests {
         let chunks = session.sent_pcm_chunks();
         let total: usize = chunks.iter().map(Vec::len).sum();
         assert_eq!(total, expected_bytes, "every one-shot PCM byte must arrive");
+        assert_eq!(session.commit_count(), 1, "the queued endpoint must survive setup");
+        let bytes = chunks.concat();
+        for (n, frame) in bytes.chunks_exact(audio::FRAME_SAMPLES * 2).enumerate() {
+            assert_eq!(frame[..2], ((n + 1) as i16).to_le_bytes());
+        }
         assert!(
             chunks.len() <= 20,
-            "200 queued frames must coalesce into <=20 bursts, got {}",
+            "queued frames must coalesce into <=20 bursts, got {}",
             chunks.len()
         );
         handle.cancel(&controller);
