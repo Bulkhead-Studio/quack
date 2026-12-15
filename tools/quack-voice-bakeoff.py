@@ -5212,6 +5212,7 @@ def run_self_test() -> dict[str, Any]:
         ("false_tool_refusal", "Can't play sounds.", "c1-groundedness-hallucinations"),
         ("unsolicited_screen_narration", "Picture shows a duck.", "c1-groundedness-hallucinations"),
         ("acoustic_subtitle_parroting", "Natural full mallard quacking.", "c1-groundedness-hallucinations"),
+        ("missing_sound_lead_in", "", "c1-naturalness-mos"),
         ("verbose_lead_in", "Here is the duck you asked to hear.", "c1-conciseness"),
     ]:
         turn = _mk_turn("en_duck")
