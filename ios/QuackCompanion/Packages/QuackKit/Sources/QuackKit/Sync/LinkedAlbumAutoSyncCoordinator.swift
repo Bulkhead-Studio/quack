@@ -75,19 +75,13 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var activeTokenByKey: [String: UInt64] = [:]
-    private var waitersByKey: [String: [Waiter]] = [:]
+    private var activeTokenByKey: [LinkedAlbumSyncKey: UInt64] = [:]
+    private var waitersByKey: [LinkedAlbumSyncKey: [Waiter]] = [:]
     private var nextId: UInt64 = 0
 
     public init() {}
 
-    /// Canonical key normalizing trailing slashes on the display base URL.
-    public static func makeKey(baseURL: URL, albumSlug: String) -> String {
-        let normalizedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return "\(normalizedBase)#\(albumSlug)"
-    }
-
-    public func isActive(key: String) -> Bool {
+    public func isActive(key: LinkedAlbumSyncKey) -> Bool {
         lock.withLock {
             activeTokenByKey[key] != nil
         }
@@ -99,7 +93,7 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
         case wait(UInt64)
     }
 
-    private func tryAcquireOrPrepareWait(key: String, mode: AlbumSyncFlightMode) -> AcquireAttempt {
+    private func tryAcquireOrPrepareWait(key: LinkedAlbumSyncKey, mode: AlbumSyncFlightMode) -> AcquireAttempt {
         lock.withLock {
             if activeTokenByKey[key] == nil {
                 nextId &+= 1
@@ -116,7 +110,7 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
     }
 
     private func enqueueWaiterOrSignalReady(
-        key: String,
+        key: LinkedAlbumSyncKey,
         waiterId: UInt64,
         continuation: CheckedContinuation<Bool, Never>
     ) {
@@ -137,7 +131,7 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
 
     /// Atomically acquires ownership for `key`, returning a unique ownership token or `nil`
     /// if busy under `.skipIfBusy` or if the calling task was cancelled while waiting.
-    public func acquire(key: String, mode: AlbumSyncFlightMode) async -> UInt64? {
+    public func acquire(key: LinkedAlbumSyncKey, mode: AlbumSyncFlightMode) async -> UInt64? {
         while true {
             if Task.isCancelled {
                 return nil
@@ -170,29 +164,20 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
         }
     }
 
-    /// Releases ownership strictly if `token` matches the active flight, then wakes the next
-    /// queued waiter (if any). Safe to invoke synchronously inside `defer`.
-    public func release(key: String, token: UInt64) {
-        let nextWaiter: CheckedContinuation<Bool, Never>? = lock.withLock {
-            guard activeTokenByKey[key] == token else {
-                return nil
-            }
+    /// Wake all contenders to retry admission. Cancelling one after handoff
+    /// must not leave other waiters parked behind an unowned key.
+    public func release(key: LinkedAlbumSyncKey, token: UInt64) {
+        let waiters: [Waiter] = lock.withLock {
+            guard activeTokenByKey[key] == token else { return [] }
             activeTokenByKey.removeValue(forKey: key)
-            if var queue = waitersByKey[key], !queue.isEmpty {
-                let first = queue.removeFirst()
-                if queue.isEmpty {
-                    waitersByKey.removeValue(forKey: key)
-                } else {
-                    waitersByKey[key] = queue
-                }
-                return first.continuation
-            }
-            return nil
+            return waitersByKey.removeValue(forKey: key) ?? []
         }
-        nextWaiter?.resume(returning: true)
+        for waiter in waiters {
+            waiter.continuation.resume(returning: true)
+        }
     }
 
-    private func cancelWaiter(key: String, waiterId: UInt64) {
+    private func cancelWaiter(key: LinkedAlbumSyncKey, waiterId: UInt64) {
         let cancelled: CheckedContinuation<Bool, Never>? = lock.withLock {
             if var queue = waitersByKey[key], let idx = queue.firstIndex(where: { $0.id == waiterId }) {
                 let entry = queue.remove(at: idx)
@@ -243,7 +228,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
     private(set) var isForegroundActive = false
     private var inFlightKeys: Set<LinkedAlbumSyncKey> = []
     private var manualKeys: Set<LinkedAlbumSyncKey> = []
-    private var pendingRerunKeys: Set<LinkedAlbumSyncKey> = []
+    private var pendingReruns: [LinkedAlbumSyncKey: LinkedAlbumSyncTrigger] = [:]
     private var activeAutoTasks: [LinkedAlbumSyncKey: (generation: UInt64, task: Task<Void, Never>)] = [:]
     private var nextTaskGeneration: UInt64 = 0
     private var photoChangeDebounceTask: Task<Void, Never>?
@@ -311,7 +296,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
         photoChangeDebounceTask?.cancel()
         photoChangeDebounceTask = nil
         pendingDebouncedAlbumIds.removeAll()
-        pendingRerunKeys.removeAll()
+        pendingReruns.removeAll()
 
         let tasksToCancel = activeAutoTasks.values.map(\.task)
         activeAutoTasks.removeAll()
@@ -339,7 +324,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
             photoChangeDebounceTask?.cancel()
             photoChangeDebounceTask = nil
         }
-        pendingRerunKeys.formIntersection(validKeys)
+        pendingReruns = pendingReruns.filter { validKeys.contains($0.key) }
         completedKeysInForegroundSession.formIntersection(validKeys)
 
         for (key, entry) in activeAutoTasks where !validKeys.contains(key) {
@@ -420,19 +405,8 @@ public final class LinkedAlbumAutoSyncCoordinator {
     public func endManualSync(for key: LinkedAlbumSyncKey, succeeded: Bool = true) {
         manualKeys.remove(key)
         inFlightKeys.remove(key)
-        if succeeded {
-            completedKeysInForegroundSession.insert(key)
-        }
         syncObserverRegistration()
-
-        guard !isDemoMode,
-              isForegroundActive,
-              authorizationStatus().allowsAutomaticSync,
-              pendingRerunKeys.remove(key) != nil,
-              let freshTarget = currentTargets().first(where: { $0.key == key }) else {
-            return
-        }
-        triggerTargets([freshTarget], trigger: .photoLibraryChange(albumIds: [key.albumId]))
+        finishSync(for: key, succeeded: succeeded)
     }
 
     /// Test helper: awaits all currently running automatic sync tasks (and any pending debounce).
@@ -475,8 +449,10 @@ public final class LinkedAlbumAutoSyncCoordinator {
         for target in targets {
             let key = target.key
             if inFlightKeys.contains(key) {
-                if case .photoLibraryChange = trigger {
-                    pendingRerunKeys.insert(key)
+                // A new snapshot is needed after activation or a Photos change.
+                // Connectivity alone only warrants a retry if this pass fails.
+                if trigger != .connectivityRestored || pendingReruns[key] == nil {
+                    pendingReruns[key] = trigger
                 }
                 continue
             }
@@ -491,13 +467,14 @@ public final class LinkedAlbumAutoSyncCoordinator {
         inFlightKeys.insert(key)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            var succeeded = false
             defer {
                 if self.activeAutoTasks[key]?.generation == myGen {
                     self.activeAutoTasks.removeValue(forKey: key)
                     if !self.manualKeys.contains(key) {
                         self.inFlightKeys.remove(key)
                     }
-                    self.maybeScheduleCoalescedRerun(for: key)
+                    self.finishSync(for: key, succeeded: succeeded)
                 }
             }
             guard !Task.isCancelled,
@@ -507,29 +484,23 @@ public final class LinkedAlbumAutoSyncCoordinator {
                   let freshTarget = self.currentTargets().first(where: { $0.key == key }) else {
                 return
             }
-            let succeeded = await self.runSync(freshTarget, trigger)
-            guard !Task.isCancelled, self.activeAutoTasks[key]?.generation == myGen else {
-                return
-            }
-            if succeeded {
-                self.completedKeysInForegroundSession.insert(key)
-            } else {
-                self.completedKeysInForegroundSession.remove(key)
-            }
+            succeeded = await self.runSync(freshTarget, trigger)
         }
         activeAutoTasks[key] = (generation: myGen, task: task)
     }
 
-    private func maybeScheduleCoalescedRerun(for key: LinkedAlbumSyncKey) {
-        guard !isDemoMode,
-              isForegroundActive,
-              authorizationStatus().allowsAutomaticSync,
+    private func finishSync(for key: LinkedAlbumSyncKey, succeeded: Bool) {
+        let pending = pendingReruns.removeValue(forKey: key)
+        guard !isDemoMode, isForegroundActive, authorizationStatus().allowsAutomaticSync,
               !inFlightKeys.contains(key),
-              pendingRerunKeys.remove(key) != nil,
-              let freshTarget = currentTargets().first(where: { $0.key == key }) else {
-            return
+              let target = currentTargets().first(where: { $0.key == key }) else { return }
+        if succeeded {
+            completedKeysInForegroundSession.insert(key)
+        } else {
+            completedKeysInForegroundSession.remove(key)
         }
-        startAutoSyncTask(for: freshTarget, trigger: .photoLibraryChange(albumIds: [key.albumId]))
+        guard let pending, !succeeded || pending != .connectivityRestored else { return }
+        startAutoSyncTask(for: target, trigger: pending)
     }
 
     private func syncObserverRegistration() {

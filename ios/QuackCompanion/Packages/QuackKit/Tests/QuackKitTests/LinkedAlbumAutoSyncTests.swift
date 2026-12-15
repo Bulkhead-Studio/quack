@@ -405,14 +405,56 @@ struct LinkedAlbumAutoSyncTests {
         #expect(attempts.count == 2)
     }
 
+    @Test("Reconnect during a failed pass retries once, but a successful pass needs no retry")
+    func reconnectWhileSyncing() async {
+        let target = LinkedAlbumSyncTarget(unitId: "display", album: makeAlbum(id: "a", slug: "pets", label: "Pets"))
+        for success in [false, true] {
+            var runs: [LinkedAlbumSyncTrigger] = []
+            let coordinator = LinkedAlbumAutoSyncCoordinator(
+                isDemoMode: false, authorizationStatus: { .authorized }, currentTargets: { [target] },
+                runSync: { _, trigger in
+                    runs.append(trigger)
+                    return success || runs.count > 1
+                },
+                onObservedAlbumIdsChanged: { _ in }
+            )
+            coordinator.handleDidBecomeActive()
+            coordinator.handleConnectivityUpdated(reachableUnitIds: ["display"])
+            coordinator.handleConnectivityUpdated(reachableUnitIds: ["display"])
+            await coordinator.waitForIdle()
+            #expect(runs == (success ? [.foregroundActivation] : [.foregroundActivation, .connectivityRestored]))
+        }
+    }
+
+    @Test("Returning during a manual sync picks up photos added after its snapshot")
+    func activationDuringManualSync() async {
+        let target = LinkedAlbumSyncTarget(unitId: "display", album: makeAlbum(id: "a", slug: "pets", label: "Pets"))
+        var remote: Set<String> = ["first"]
+        let coordinator = LinkedAlbumAutoSyncCoordinator(
+            isDemoMode: false, authorizationStatus: { .authorized }, currentTargets: { [target] },
+            runSync: { _, _ in
+                let delta = PhotoDeltaPlan.compute(localAssetIds: ["first", "new"], remoteAssetIds: remote)
+                remote.formUnion(delta.assetIdsToUpload)
+                return true
+            },
+            onObservedAlbumIdsChanged: { _ in }
+        )
+        #expect(coordinator.beginManualSync(for: target.key))
+        coordinator.handleDidEnterBackground()
+        coordinator.handleDidBecomeActive()
+        coordinator.handleConnectivityUpdated()
+        coordinator.endManualSync(for: target.key)
+        await coordinator.waitForIdle()
+        #expect(remote == ["first", "new"])
+    }
+
     @Test("AlbumSyncFlightGate enforces atomic skipIfBusy for background, serialized foreground handoff, and token-checked release")
     func flightGateAtomicSingleFlightAndCancellationHandoff() async {
         let gate = AlbumSyncFlightGate()
-        let urlWithSlash = URL(string: "http://192.0.2.20:8080/")!
-        let urlWithoutSlash = URL(string: "http://192.0.2.20:8080")!
-        let keyA = AlbumSyncFlightGate.makeKey(baseURL: urlWithSlash, albumSlug: "family")
-        let keyB = AlbumSyncFlightGate.makeKey(baseURL: urlWithoutSlash, albumSlug: "family")
-        #expect(keyA == keyB)
+        let keyA = LinkedAlbumSyncKey(unitId: "display", albumId: "family")
+        let keyB = LinkedAlbumSyncKey(unitId: "display", albumId: "family")
+        let other = LinkedAlbumSyncKey(unitId: "other", albumId: "family")
+        #expect(keyA != other)
 
         // 1. Flight 1 acquires ownership.
         let token1 = await gate.acquire(key: keyA, mode: .waitForTurn)

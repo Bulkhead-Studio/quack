@@ -54,7 +54,7 @@ final class FlockCoordinator {
     @ObservationIgnored private var linkedAlbumAutoSync: LinkedAlbumAutoSyncCoordinator?
     @ObservationIgnored private var photoLibraryObserver: PhotoKitLinkedAlbumObserver?
     @ObservationIgnored private let photoAuthorizationProvider: @MainActor () -> PhotoLibraryAuthorizationState
-    @ObservationIgnored private let photoAlbumSyncExecutor: @MainActor (LinkedAlbum, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary
+    @ObservationIgnored private let photoAlbumSyncExecutor: @MainActor (LinkedAlbum, String, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary
     @ObservationIgnored private let linkedAlbumObserverHandler: (@MainActor (Set<String>) -> Void)?
 
     init(
@@ -65,9 +65,10 @@ final class FlockCoordinator {
         photoAuthorizationProvider: @escaping @MainActor () -> PhotoLibraryAuthorizationState = {
             PhotoKitSyncBridge.authorizationState()
         },
-        photoAlbumSyncExecutor: @escaping @MainActor (LinkedAlbum, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary = { album, baseURL, token, progressHandler in
+        photoAlbumSyncExecutor: @escaping @MainActor (LinkedAlbum, String, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary = { album, unitId, baseURL, token, progressHandler in
             try await PhotoKitSyncBridge.shared.syncAlbum(
                 album,
+                unitId: unitId,
                 baseURL: baseURL,
                 bearerToken: token,
                 progressHandler: progressHandler
@@ -987,6 +988,7 @@ final class FlockCoordinator {
         do {
             let summary = try await photoAlbumSyncExecutor(
                 linked,
+                unit.id,
                 ctx.baseURL,
                 ctx.token
             ) { [weak self] progress in
@@ -1056,6 +1058,7 @@ final class FlockCoordinator {
                 )
                 let summary = try await photoAlbumSyncExecutor(
                     album,
+                    saved.id,
                     ctx.baseURL,
                     ctx.token
                 ) { [weak self] progress in
@@ -1125,6 +1128,7 @@ final class FlockCoordinator {
         do {
             let summary = try await photoAlbumSyncExecutor(
                 freshAlbum,
+                target.unitId,
                 ctx.baseURL,
                 ctx.token
             ) { [weak self] progress in

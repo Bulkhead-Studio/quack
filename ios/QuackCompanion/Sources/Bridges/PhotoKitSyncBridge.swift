@@ -198,10 +198,6 @@ public actor PhotoKitSyncBridge {
         }
     }
 
-    public nonisolated func isSyncInFlight(baseURL: URL, albumSlug: String) -> Bool {
-        flightGate.isActive(key: AlbumSyncFlightGate.makeKey(baseURL: baseURL, albumSlug: albumSlug))
-    }
-
     public init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
@@ -286,6 +282,7 @@ public actor PhotoKitSyncBridge {
                     do {
                         guard let summary = try await PhotoKitSyncBridge.shared.syncAlbumIfIdle(
                             album,
+                            unitId: job.unit.id,
                             baseURL: job.baseURL,
                             bearerToken: job.token,
                             progressHandler: { _ in }
@@ -559,11 +556,12 @@ public actor PhotoKitSyncBridge {
     /// before starting, guaranteeing zero overlapping uploads and token-checked release.
     public func syncAlbum(
         _ album: LinkedAlbum,
+        unitId: String,
         baseURL: URL,
         bearerToken: String,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary {
-        let flightKey = AlbumSyncFlightGate.makeKey(baseURL: baseURL, albumSlug: album.slug)
+        let flightKey = LinkedAlbumSyncKey(unitId: unitId, albumId: album.id)
         guard let token = await flightGate.acquire(key: flightKey, mode: .waitForTurn) else {
             throw CancellationError()
         }
@@ -581,11 +579,12 @@ public actor PhotoKitSyncBridge {
     /// sync already owns `(display, album)`.
     public func syncAlbumIfIdle(
         _ album: LinkedAlbum,
+        unitId: String,
         baseURL: URL,
         bearerToken: String,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary? {
-        let flightKey = AlbumSyncFlightGate.makeKey(baseURL: baseURL, albumSlug: album.slug)
+        let flightKey = LinkedAlbumSyncKey(unitId: unitId, albumId: album.id)
         guard let token = await flightGate.acquire(key: flightKey, mode: .skipIfBusy) else {
             return nil
         }

@@ -46,7 +46,7 @@ final class LinkedAlbumAutoSyncIntegrationTests: XCTestCase {
             apiClient: DemoQuackAPIClient(),
             isDemoMode: false,
             photoAuthorizationProvider: { .authorized },
-            photoAlbumSyncExecutor: { album, _, _, progress in
+            photoAlbumSyncExecutor: { album, _, _, _, progress in
                 syncCalls.append(album.id)
                 // Scanning progress (total == 0) must stay quiet in the UI.
                 progress(SyncProgress(
@@ -110,7 +110,7 @@ final class LinkedAlbumAutoSyncIntegrationTests: XCTestCase {
             apiClient: DemoQuackAPIClient(),
             isDemoMode: false,
             photoAuthorizationProvider: { .authorized },
-            photoAlbumSyncExecutor: { album, _, _, _ in
+            photoAlbumSyncExecutor: { album, _, _, _, _ in
                 if shouldReturn401.value {
                     throw PhotoSyncError.unauthorized
                 }
@@ -146,7 +146,7 @@ final class LinkedAlbumAutoSyncIntegrationTests: XCTestCase {
             apiClient: DemoQuackAPIClient(),
             isDemoMode: false,
             photoAuthorizationProvider: { .authorized },
-            photoAlbumSyncExecutor: { album, _, _, _ in
+            photoAlbumSyncExecutor: { album, _, _, _, _ in
                 syncCount += 1
                 return SyncSummary(
                     albumSlug: album.slug,
@@ -199,7 +199,7 @@ final class LinkedAlbumAutoSyncIntegrationTests: XCTestCase {
             apiClient: DemoQuackAPIClient(),
             isDemoMode: false,
             photoAuthorizationProvider: { .authorized },
-            photoAlbumSyncExecutor: { album, _, _, _ in
+            photoAlbumSyncExecutor: { album, _, _, _, _ in
                 syncAttempts += 1
                 if !onlineBox.isOnline {
                     throw URLError(.cannotConnectToHost)
