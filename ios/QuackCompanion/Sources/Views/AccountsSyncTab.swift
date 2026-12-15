@@ -24,6 +24,7 @@ struct AccountsSyncTab: View {
     var home: QuackHome? = nil
 
     @State private var editingAIProvider: AIProviderStatus?
+    @State private var editingAIProviderUnit: SavedUnit?
     @State private var showLocalAIServerSheet = false
     @State private var showLocalVoiceConfigSheet = false
     @State private var showBrainSystem2Sheet = false
@@ -42,6 +43,15 @@ struct AccountsSyncTab: View {
 
     private var isOwner: Bool {
         state?.isOwner ?? false
+    }
+
+    private var targetVoiceChallengeUnit: SavedUnit? {
+        guard let activeId = coordinator.activeVoiceDeviceChallengeUnitId else { return nil }
+        if activeId == unit.id { return unit }
+        if let home {
+            return coordinator.unitStore.units(in: home.id).first(where: { $0.id == activeId })
+        }
+        return nil
     }
 
     var body: some View {
@@ -138,19 +148,27 @@ struct AccountsSyncTab: View {
             .environment(\.quackPalette, palette)
         }
         .sheet(item: $editingAIProvider) { provider in
+            let targetUnit = editingAIProviderUnit ?? unit
             AIKeyEntrySheet(
                 provider: provider,
                 onSave: { key in
                     Task {
-                        let ok = await coordinator.saveAIProviderKey(unit: unit, providerId: provider.id, apiKey: key)
-                        if ok { editingAIProvider = nil }
+                        let ok = await coordinator.saveAIProviderKey(unit: targetUnit, providerId: provider.id, apiKey: key)
+                        if ok {
+                            editingAIProvider = nil
+                            editingAIProviderUnit = nil
+                        }
                     }
                 },
                 onDisconnect: {
                     editingAIProvider = nil
-                    Task { await coordinator.disconnectAIProvider(unit: unit, providerId: provider.id) }
+                    editingAIProviderUnit = nil
+                    Task { await coordinator.disconnectAIProvider(unit: targetUnit, providerId: provider.id) }
                 },
-                onCancel: { editingAIProvider = nil }
+                onCancel: {
+                    editingAIProvider = nil
+                    editingAIProviderUnit = nil
+                }
             )
             .environment(\.quackPalette, palette)
         }
@@ -194,24 +212,26 @@ struct AccountsSyncTab: View {
         }
         .sheet(item: Binding(
             get: {
-                coordinator.activeVoiceDeviceChallengeUnitId == unit.id
+                targetVoiceChallengeUnit != nil
                     ? coordinator.activeVoiceDeviceChallenge
                     : nil
             },
             set: { if $0 == nil { coordinator.dismissVoiceDeviceChallenge() } }
         )) { challenge in
+            let targetUnit = targetVoiceChallengeUnit ?? unit
             VoiceDeviceSignInSheet(
                 challenge: challenge,
+                unitName: targetUnit.friendlyName,
                 statusText: coordinator.voiceDeviceSignInStatus ?? "Waiting for sign-in...",
                 onPoll: { pollImmediately in
                     await coordinator.pollVoiceDeviceSignIn(
-                        unit: unit,
+                        unit: targetUnit,
                         challenge: challenge,
                         pollImmediately: pollImmediately
                     )
                 },
                 onCheckNow: {
-                    await coordinator.checkVoiceDeviceSignInNow(unit: unit, challenge: challenge)
+                    await coordinator.checkVoiceDeviceSignInNow(unit: targetUnit, challenge: challenge)
                 },
                 onCancel: { coordinator.dismissVoiceDeviceChallenge() }
             )
@@ -282,15 +302,59 @@ struct AccountsSyncTab: View {
                 .foregroundStyle(palette.idleInk.color)
 
                 if !aiIssues.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(aiIssues, id: \.unit.id) { item in
-                            Text(
-                                item.audit.hasDrift
-                                    ? "• \(item.unit.friendlyName) is on \(item.audit.actualRoute.shortLabel)\(item.audit.isReady ? "" : " (not connected)") instead of \(item.audit.homeRoute?.shortLabel ?? "Home AI")"
-                                    : "• \(item.unit.friendlyName) is on \(item.audit.actualRoute.shortLabel), which is not connected"
-                            )
-                            .font(QuackFont.caption())
-                            .foregroundStyle(QuackTokens.Semantic.warn.color)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(
+                                    item.audit.hasDrift
+                                        ? "• \(item.unit.friendlyName) is on \(item.audit.actualRoute.shortLabel)\(item.audit.isReady ? "" : " (not connected)") instead of \(item.audit.homeRoute?.shortLabel ?? "Home AI")"
+                                        : "• \(item.unit.friendlyName) is on \(item.audit.actualRoute.shortLabel), which is not connected"
+                                )
+                                .font(QuackFont.caption())
+                                .foregroundStyle(QuackTokens.Semantic.warn.color)
+
+                                if !item.audit.isReady {
+                                    if item.audit.actualRoute == .openaiCodex {
+                                        QuackActionButton(
+                                            title: "Sign in to ChatGPT on \(item.unit.friendlyName)",
+                                            systemImage: "person.badge.key.fill",
+                                            tone: .butter,
+                                            fullWidth: true,
+                                            compact: true,
+                                            isDisabled: coordinator.isStartingVoiceDeviceSignIn != nil
+                                        ) {
+                                            Task {
+                                                await coordinator.startVoiceDeviceSignIn(unit: item.unit, kind: .openaiCodex)
+                                            }
+                                        }
+                                    } else if item.audit.actualRoute == .xaiGrok {
+                                        QuackActionButton(
+                                            title: "Sign in to xAI Grok on \(item.unit.friendlyName)",
+                                            systemImage: "person.badge.key.fill",
+                                            tone: .butter,
+                                            fullWidth: true,
+                                            compact: true,
+                                            isDisabled: coordinator.isStartingVoiceDeviceSignIn != nil
+                                        ) {
+                                            Task {
+                                                await coordinator.startVoiceDeviceSignIn(unit: item.unit, kind: .xaiOauth)
+                                            }
+                                        }
+                                    } else if item.audit.actualRoute == .gemini {
+                                        QuackActionButton(
+                                            title: "Add Gemini Key for \(item.unit.friendlyName)",
+                                            systemImage: "key.fill",
+                                            tone: .butter,
+                                            fullWidth: true,
+                                            compact: true
+                                        ) {
+                                            editingAIProviderUnit = item.unit
+                                            editingAIProvider = coordinator.state(for: item.unit.id)?.auth.providers.first(where: { $0.id.lowercased() == "gemini" })
+                                                ?? AIProviderStatus(id: "gemini", label: "Google Gemini", configured: false, source: nil, hint: nil, updatedAt: nil)
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if !driftedIssues.isEmpty {
                             QuackActionButton(
@@ -766,75 +830,125 @@ struct AccountsSyncTab: View {
         let isStarting = coordinator.isStartingVoiceDeviceSignIn == kind
         let iconName = kind == .openaiCodex ? "brand-openai" : "brand-grok"
         let connectedSubtitle = kind == .openaiCodex ? "Signed in · Live Voice" : "Signed in · Grok Voice"
+        let homeOwnerUnits: [SavedUnit] = {
+            guard let home else { return [unit] }
+            let owners = coordinator.unitStore.units(in: home.id).filter {
+                coordinator.state(for: $0.id)?.isOwner == true
+            }
+            return owners.isEmpty ? [unit] : owners
+        }()
+        let missingUnits = homeOwnerUnits.filter { member in
+            let configured = coordinator.state(for: member.id)?.auth.providers.first(where: {
+                $0.id.lowercased() == kind.rawValue.lowercased()
+            })?.configured ?? false
+            return !configured
+        }
+        let connectedCount = max(0, homeOwnerUnits.count - missingUnits.count)
+        let partialCoverage = status.configured && !missingUnits.isEmpty
+        let subtitleText: String = {
+            if partialCoverage {
+                let names = missingUnits.map(\.friendlyName).joined(separator: ", ")
+                return "Connected on \(connectedCount)/\(homeOwnerUnits.count) · Missing: \(names)"
+            }
+            return status.configured ? connectedSubtitle : kind.subtitle
+        }()
+        let subtitleColor: Color = {
+            if partialCoverage { return QuackTokens.Semantic.warn.color }
+            return status.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color
+        }()
 
-        HStack(spacing: 12) {
-            QuackBrandIcon(assetName: iconName, size: 20, framed: true)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                QuackBrandIcon(assetName: iconName, size: 20, framed: true)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(kind.displayTitle)
-                    .font(QuackFont.body())
-                    .lineLimit(1)
-                Text(status.configured ? connectedSubtitle : kind.subtitle)
-                    .font(QuackFont.caption())
-                    .foregroundStyle(status.configured ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(kind.displayTitle)
+                        .font(QuackFont.body())
+                        .lineLimit(1)
+                    Text(subtitleText)
+                        .font(QuackFont.caption())
+                        .foregroundStyle(subtitleColor)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                if isOwner {
+                    if isStarting {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(minWidth: 84, minHeight: 36)
+                    } else if status.configured {
+                        Menu {
+                            ForEach(missingUnits) { missing in
+                                Button {
+                                    Task { await coordinator.startVoiceDeviceSignIn(unit: missing, kind: kind) }
+                                } label: {
+                                    Label("Sign In on \(missing.friendlyName)", systemImage: "person.badge.key.fill")
+                                }
+                            }
+                            Button {
+                                Task { await coordinator.startVoiceDeviceSignIn(unit: unit, kind: kind) }
+                            } label: {
+                                Label("Sign In Again on \(unit.friendlyName)", systemImage: "arrow.clockwise")
+                            }
+                            Button(role: .destructive) {
+                                Task { await coordinator.disconnectAIProvider(unit: unit, providerId: kind.rawValue) }
+                            } label: {
+                                Label("Disconnect \(kind.displayTitle)", systemImage: "trash")
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(partialCoverage ? QuackTokens.Semantic.warn.color : QuackTokens.Semantic.ok.color)
+                                    .frame(width: 6, height: 6)
+                                Text("Manage")
+                                    .font(QuackFont.caption())
+                                    .fontWeight(.semibold)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(palette.idleInk.color)
+                            }
+                            .foregroundStyle(palette.inkWhite.color)
+                            .padding(.horizontal, 10)
+                            .frame(minWidth: 84, minHeight: 36)
+                            .background(
+                                RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                    .fill(palette.raisedBg.color)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
+                                            .strokeBorder(palette.ruleTop.color, lineWidth: 1)
+                                    )
+                            )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Manage \(kind.displayTitle)")
+                    } else {
+                        QuackActionButton(
+                            title: "Sign In",
+                            tone: .butter,
+                            compact: true,
+                            minWidth: 84,
+                            isDisabled: coordinator.isStartingVoiceDeviceSignIn != nil
+                        ) {
+                            Task { await coordinator.startVoiceDeviceSignIn(unit: unit, kind: kind) }
+                        }
+                    }
+                }
             }
 
-            Spacer(minLength: 8)
-
-            if isOwner {
-                if isStarting {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(minWidth: 84, minHeight: 36)
-                } else if status.configured {
-                    Menu {
-                        Button {
-                            Task { await coordinator.startVoiceDeviceSignIn(unit: unit, kind: kind) }
-                        } label: {
-                            Label("Sign In Again", systemImage: "arrow.clockwise")
-                        }
-                        Button(role: .destructive) {
-                            Task { await coordinator.disconnectAIProvider(unit: unit, providerId: kind.rawValue) }
-                        } label: {
-                            Label("Disconnect \(kind.displayTitle)", systemImage: "trash")
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(QuackTokens.Semantic.ok.color)
-                                .frame(width: 6, height: 6)
-                            Text("Manage")
-                                .font(QuackFont.caption())
-                                .fontWeight(.semibold)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(palette.idleInk.color)
-                        }
-                        .foregroundStyle(palette.inkWhite.color)
-                        .padding(.horizontal, 10)
-                        .frame(minWidth: 84, minHeight: 36)
-                        .background(
-                            RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                .fill(palette.raisedBg.color)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous)
-                                        .strokeBorder(palette.ruleTop.color, lineWidth: 1)
-                                )
-                        )
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Manage \(kind.displayTitle)")
-                } else {
+            if isOwner && partialCoverage {
+                ForEach(missingUnits) { missing in
                     QuackActionButton(
-                        title: "Sign In",
+                        title: "Sign in to \(kind == .openaiCodex ? "ChatGPT" : "xAI Grok") on \(missing.friendlyName)",
+                        systemImage: "person.badge.key.fill",
                         tone: .butter,
+                        fullWidth: true,
                         compact: true,
-                        minWidth: 84,
                         isDisabled: coordinator.isStartingVoiceDeviceSignIn != nil
                     ) {
-                        Task { await coordinator.startVoiceDeviceSignIn(unit: unit, kind: kind) }
+                        Task { await coordinator.startVoiceDeviceSignIn(unit: missing, kind: kind) }
                     }
                 }
             }
@@ -2162,7 +2276,7 @@ private struct MusicChallengeSheet: View {
     }
 }
 
-private struct AIKeyEntrySheet: View {
+struct AIKeyEntrySheet: View {
     @Environment(\.quackPalette) private var palette
     let provider: AIProviderStatus
     let onSave: (String) -> Void
@@ -2218,12 +2332,13 @@ private struct AIKeyEntrySheet: View {
     }
 }
 
-private struct VoiceDeviceSignInSheet: View {
+struct VoiceDeviceSignInSheet: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
     let challenge: VoiceDeviceCodeChallenge
+    var unitName: String? = nil
     let statusText: String
     let onPoll: (Bool) async -> Void
     let onCheckNow: () async -> Void
@@ -2258,7 +2373,10 @@ private struct VoiceDeviceSignInSheet: View {
                                     framed: true
                                 )
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(challenge.kind.signInTitle)
+                                    Text(
+                                        unitName.map { "\(challenge.kind.signInTitle) · \($0)" }
+                                            ?? challenge.kind.signInTitle
+                                    )
                                         .font(QuackFont.body())
                                     Text(verificationHostDisplay)
                                         .font(QuackFont.caption())

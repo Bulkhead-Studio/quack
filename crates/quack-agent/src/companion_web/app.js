@@ -1518,24 +1518,144 @@
     }
 
     const uncfgBanner = $("ai-voice-unconfigured-banner");
+    const uncfgText = $("ai-voice-unconfigured-text");
+    const uncfgActions = $("ai-voice-unconfigured-actions");
     if (uncfgBanner) {
       let warnMsg = "";
+      const actions = [];
+      const addSwitchLocalBtn = () => {
+        if (!localRtReady && !localModReady) return;
+        const targetMode = localRtReady ? "local_realtime" : "local_modular";
+        const label = localRtReady ? "Use Local Realtime on This Display" : "Use Local Modular on This Display";
+        actions.push({
+          label,
+          cls: "btn btn-secondary btn-sm",
+          onClick: async () => {
+            if (voiceProviderSelect) voiceProviderSelect.value = targetMode;
+            if ($("ai-voice-follow-home")) $("ai-voice-follow-home").checked = false;
+            updateVoiceContextualPanels();
+            await saveVoiceProviderPrefs();
+          },
+        });
+      };
+      const focusProviderCard = (providerId) => {
+        const card = document.querySelector('#auth-providers-list [data-provider-id="' + providerId + '"]');
+        if (card) {
+          if (typeof card.scrollIntoView === "function") {
+            card.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+          const inp = card.querySelector('input[type="password"], input[type="text"]');
+          if (inp) inp.focus();
+        }
+      };
+
+      const vr = (lastRenderedAiConfig && lastRenderedAiConfig.voice_runtime) || {};
       if (mode === "openai_codex" && !hasConfigured("openai_codex")) {
-        warnMsg = "ChatGPT is not signed in on this display. Connect it under Cloud Accounts below, or link units in Same Home Flock Sync.";
+        warnMsg = "ChatGPT is not signed in on this display yet (cloud OAuth signs in per display unless Tailscale HTTPS sync is enabled).";
+        actions.push({
+          label: "Sign in with ChatGPT",
+          cls: "btn btn-primary btn-sm",
+          onClick: (btn) => runAction(btn, () => startCodexDeviceSignIn(), { errorPrefix: "ChatGPT sign-in failed" }),
+        });
+        addSwitchLocalBtn();
       } else if (mode === "xai_grok" && !hasConfigured("xai_oauth")) {
-        warnMsg = "xAI Grok is not signed in on this display. Connect it under Cloud Accounts below, or link units in Same Home Flock Sync.";
+        warnMsg = "xAI Grok is not signed in on this display yet (cloud OAuth signs in per display unless Tailscale HTTPS sync is enabled).";
+        actions.push({
+          label: "Sign in with xAI",
+          cls: "btn btn-primary btn-sm",
+          onClick: (btn) => runAction(btn, () => startXaiDeviceSignIn(), { errorPrefix: "xAI sign-in failed" }),
+        });
+        addSwitchLocalBtn();
       } else if (mode === "gemini" && !hasConfigured("gemini")) {
-        warnMsg = "Google Gemini API key is not configured on this display. Add it under Cloud Accounts below.";
+        warnMsg = "Google Gemini API key is not configured on this display.";
+        actions.push({
+          label: "Add Gemini Key",
+          cls: "btn btn-primary btn-sm",
+          onClick: () => focusProviderCard("gemini"),
+        });
+        addSwitchLocalBtn();
       } else if (mode === "local_realtime" && !localRtReady) {
         warnMsg = localConfigured
-          ? "Local Realtime voice is not enabled yet. Save Realtime Voice settings below to activate it."
+          ? "Local Realtime voice is not enabled yet. Activate it below to route voice to your local server."
           : "No Local AI Server URL is configured on this display. Set it in Local AI Server above.";
+        if (localConfigured) {
+          actions.push({
+            label: "Activate Local Realtime",
+            cls: "btn btn-primary btn-sm",
+            onClick: (btn) => runAction(btn, () => saveVoiceProviderPrefs("realtime"), { errorPrefix: "Save Realtime Voice failed" }),
+          });
+        } else {
+          actions.push({
+            label: "Configure Local Server",
+            cls: "btn btn-primary btn-sm",
+            onClick: () => {
+              const inp = $("ai-local-url");
+              if (inp) {
+                if (typeof inp.scrollIntoView === "function") inp.scrollIntoView({ behavior: "smooth", block: "center" });
+                inp.focus();
+              }
+            },
+          });
+        }
       } else if (mode === "local_modular" && !localModReady) {
         warnMsg = localConfigured
-          ? "Local Modular voice is not enabled yet. Save Modular Pipeline settings below to activate it."
+          ? "Local Modular voice is not enabled yet. Activate it below to route voice through ASR → Brain → TTS."
           : "No Local AI Server URL is configured on this display. Set it in Local AI Server above.";
+        if (localConfigured) {
+          actions.push({
+            label: "Activate Local Modular",
+            cls: "btn btn-primary btn-sm",
+            onClick: (btn) => runAction(btn, () => saveVoiceProviderPrefs("modular"), { errorPrefix: "Save Modular Pipeline failed" }),
+          });
+        } else {
+          actions.push({
+            label: "Configure Local Server",
+            cls: "btn btn-primary btn-sm",
+            onClick: () => {
+              const inp = $("ai-local-url");
+              if (inp) {
+                if (typeof inp.scrollIntoView === "function") inp.scrollIntoView({ behavior: "smooth", block: "center" });
+                inp.focus();
+              }
+            },
+          });
+        }
+      } else if (mode === "auto" && vr.voice_ready === false) {
+        warnMsg = "No voice AI provider is connected on this display yet. Sign in with ChatGPT or configure a Local AI Server.";
+        actions.push({
+          label: "Sign in with ChatGPT",
+          cls: "btn btn-primary btn-sm",
+          onClick: (btn) => runAction(btn, () => startCodexDeviceSignIn(), { errorPrefix: "ChatGPT sign-in failed" }),
+        });
+        actions.push({
+          label: "Configure Local Server",
+          cls: "btn btn-secondary btn-sm",
+          onClick: () => {
+            const inp = $("ai-local-url");
+            if (inp) {
+              if (typeof inp.scrollIntoView === "function") inp.scrollIntoView({ behavior: "smooth", block: "center" });
+              inp.focus();
+            }
+          },
+        });
       }
-      uncfgBanner.textContent = warnMsg;
+      if (uncfgText) {
+        uncfgText.textContent = warnMsg;
+      } else {
+        uncfgBanner.textContent = warnMsg;
+      }
+      if (uncfgActions) {
+        uncfgActions.replaceChildren();
+        actions.forEach((act) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = act.cls;
+          btn.textContent = act.label;
+          btn.addEventListener("click", () => act.onClick(btn));
+          uncfgActions.appendChild(btn);
+        });
+        uncfgActions.classList.toggle("hidden", actions.length === 0);
+      }
       uncfgBanner.classList.toggle("hidden", !warnMsg);
     }
 
@@ -1586,8 +1706,10 @@
   async function saveVoiceProviderPrefs(includeLocalBlocks) {
     if (!voiceProviderSelect) return;
     try {
+      const followHomeEl = $("ai-voice-follow-home");
       const payload = {
         voice_provider: voiceProviderSelect.value,
+        room_override: followHomeEl ? !followHomeEl.checked : false,
       };
       if (codexVoiceSelect) payload.codex_voice = codexVoiceSelect.value;
       if (xaiVoiceSelect) payload.xai_voice = xaiVoiceSelect.value;
@@ -1604,7 +1726,7 @@
         body: JSON.stringify(payload),
       });
       await loadAppState();
-      showToast("Voice settings updated", "ok");
+      showToast(payload.room_override ? "Room voice override saved" : "Voice settings updated", "ok");
     } catch (err) {
       showToast("Voice update failed: " + (err.message || err), "error");
     }
@@ -1693,6 +1815,11 @@
   if (voiceProviderSelect) {
     voiceProviderSelect.addEventListener("change", () => {
       updateVoiceContextualPanels();
+      saveVoiceProviderPrefs();
+    });
+  }
+  if ($("ai-voice-follow-home")) {
+    $("ai-voice-follow-home").addEventListener("change", () => {
       saveVoiceProviderPrefs();
     });
   }
@@ -1808,10 +1935,28 @@
     if ($("ai-mod-silence") && md.silence_duration_ms) $("ai-mod-silence").value = String(md.silence_duration_ms);
     if (geminiVoiceSelect) geminiVoiceSelect.value = aiConfig.gemini_voice || "";
 
+    const overrides = Array.isArray(settings && settings.home_overrides) ? settings.home_overrides : [];
+    const followingHome = !overrides.includes("voice_provider");
+    if ($("ai-voice-follow-home")) {
+      $("ai-voice-follow-home").checked = followingHome;
+    }
+    if ($("ai-voice-scope-pill")) {
+      $("ai-voice-scope-pill").textContent = followingHome ? "Follows Home" : "Room Override";
+      $("ai-voice-scope-pill").className = "pill " + (followingHome ? "pill-sage" : "");
+    }
+    if ($("ai-voice-follow-home-hint")) {
+      $("ai-voice-follow-home-hint").textContent = followingHome
+        ? "Syncs voice mode across linked SameHome displays"
+        : "Pinned to this display only (ignores Home voice changes)";
+    }
+
     const vr = aiConfig.voice_runtime || {};
     const activePill = $("ai-voice-active-pill");
     if (activePill) {
-      if (vr.active_provider) {
+      if (vr.voice_ready === false) {
+        activePill.textContent = "Needs Setup";
+        activePill.className = "pill";
+      } else if (vr.active_provider) {
         activePill.textContent = vr.active_provider.replace(/_/g, " ") + (vr.active_model ? (" · " + vr.active_model) : "");
         activePill.className = "pill pill-sage";
       } else {
@@ -1878,6 +2023,7 @@
     providers.filter((p) => p.id !== "local_server").forEach((p) => {
       const card = document.createElement("div");
       card.className = "list-item";
+      card.dataset.providerId = p.id;
       card.style.flexDirection = "column";
       card.style.alignItems = "stretch";
 
@@ -4252,6 +4398,28 @@
       state.pendingLinkCode = null;
       switchTab("family");
     }
+
+    // Quietly refresh /api/state every 10s (and on tab focus) so MCP or iOS Companion changes
+    // appear automatically without clobbering active text inputs or showing noisy error toasts.
+    let quietRefreshInFlight = false;
+    async function refreshStateQuietly() {
+      if (!state.paired || document.hidden || quietRefreshInFlight) return;
+      const active = document.activeElement;
+      if (active && /^(INPUT|TEXTAREA|SELECT)$/i.test(active.tagName)) return;
+      quietRefreshInFlight = true;
+      try {
+        const data = await apiFetch("/api/state", { _skipAuthReset: true });
+        renderState(data);
+      } catch (_err) {
+        // Silent background poll: keep current view until explicit user action or next tick.
+      } finally {
+        quietRefreshInFlight = false;
+      }
+    }
+    setInterval(refreshStateQuietly, 10000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refreshStateQuietly();
+    });
   }
 
   document.addEventListener("DOMContentLoaded", init);

@@ -325,6 +325,8 @@ private struct RoomVoiceSettingsSheet: View {
     let unit: SavedUnit
     let onDismiss: () -> Void
 
+    @State private var editingAIProvider: AIProviderStatus?
+
     private let supportedLanguages: [(code: String, label: String)] = [
         ("en", "English"),
         ("he", "Hebrew"),
@@ -454,6 +456,10 @@ private struct RoomVoiceSettingsSheet: View {
                                     }
 
                                     if let audit, audit.needsAttention {
+                                        let hasLocalRt = state?.aiConfig?.hasLocalRealtime ?? false
+                                        let hasLocalMod = state?.aiConfig?.hasLocalModular ?? false
+                                        let hasLocalReady = hasLocalRt || hasLocalMod
+                                        let needsOAuthNote = !audit.isReady && (audit.actualRoute == .openaiCodex || audit.actualRoute == .xaiGrok)
                                         VStack(alignment: .leading, spacing: 8) {
                                             HStack(alignment: .top, spacing: 8) {
                                                 Image(systemName: "exclamationmark.triangle.fill")
@@ -463,7 +469,9 @@ private struct RoomVoiceSettingsSheet: View {
                                                 Text(
                                                     audit.hasDrift
                                                         ? "\(unit.friendlyName) is actually on \(audit.actualRoute.shortLabel)\(audit.isReady ? "" : " (not connected)") instead of \(home.name)'s \(audit.homeRoute?.shortLabel ?? "Home AI")."
-                                                        : "\(unit.friendlyName) is on \(audit.actualRoute.shortLabel), which is not connected on this display."
+                                                        : (needsOAuthNote
+                                                            ? "\(unit.friendlyName) is on \(audit.actualRoute.shortLabel), which isn't signed in on this display yet (cloud OAuth signs in per display unless Tailscale HTTPS sync is enabled)."
+                                                            : "\(unit.friendlyName) is on \(audit.actualRoute.shortLabel), which is not connected on this display.")
                                                 )
                                                 .font(QuackFont.caption())
                                                 .foregroundStyle(QuackTokens.Semantic.warn.color)
@@ -479,6 +487,66 @@ private struct RoomVoiceSettingsSheet: View {
                                                 ) {
                                                     Task {
                                                         _ = await coordinator.syncDisplayAIToHome(unit: unit)
+                                                    }
+                                                }
+                                            }
+                                            if !audit.isReady {
+                                                if audit.actualRoute == .openaiCodex || audit.actualRoute == .auto {
+                                                    QuackActionButton(
+                                                        title: coordinator.isStartingVoiceDeviceSignIn == .openaiCodex
+                                                            ? "Starting ChatGPT Sign-In..."
+                                                            : "Sign in to ChatGPT on \(unit.friendlyName)",
+                                                        systemImage: "person.badge.key.fill",
+                                                        tone: .butter,
+                                                        fullWidth: true,
+                                                        compact: true,
+                                                        isDisabled: coordinator.isStartingVoiceDeviceSignIn != nil
+                                                    ) {
+                                                        Task {
+                                                            await coordinator.startVoiceDeviceSignIn(unit: unit, kind: .openaiCodex)
+                                                        }
+                                                    }
+                                                } else if audit.actualRoute == .xaiGrok {
+                                                    QuackActionButton(
+                                                        title: coordinator.isStartingVoiceDeviceSignIn == .xaiOauth
+                                                            ? "Starting xAI Sign-In..."
+                                                            : "Sign in to xAI Grok on \(unit.friendlyName)",
+                                                        systemImage: "person.badge.key.fill",
+                                                        tone: .butter,
+                                                        fullWidth: true,
+                                                        compact: true,
+                                                        isDisabled: coordinator.isStartingVoiceDeviceSignIn != nil
+                                                    ) {
+                                                        Task {
+                                                            await coordinator.startVoiceDeviceSignIn(unit: unit, kind: .xaiOauth)
+                                                        }
+                                                    }
+                                                } else if audit.actualRoute == .gemini {
+                                                    QuackActionButton(
+                                                        title: "Add Gemini Key on \(unit.friendlyName)",
+                                                        systemImage: "key.fill",
+                                                        tone: .butter,
+                                                        fullWidth: true,
+                                                        compact: true
+                                                    ) {
+                                                        editingAIProvider = state?.auth.providers.first(where: { $0.id.lowercased() == "gemini" })
+                                                            ?? AIProviderStatus(id: "gemini", label: "Google Gemini", configured: false, source: nil, hint: nil, updatedAt: nil)
+                                                    }
+                                                }
+
+                                                if hasLocalReady && audit.actualRoute != .localRealtime && audit.actualRoute != .localModular {
+                                                    let localMode = hasLocalRt ? "local_realtime" : "local_modular"
+                                                    let localLabel = hasLocalRt ? "Local Realtime" : "Local Modular"
+                                                    QuackActionButton(
+                                                        title: "Use \(localLabel) on \(unit.friendlyName)",
+                                                        systemImage: "desktopcomputer",
+                                                        tone: .panel,
+                                                        fullWidth: true,
+                                                        compact: true
+                                                    ) {
+                                                        Task {
+                                                            await coordinator.setRoomVoiceOverride(unit: unit, voiceProvider: localMode)
+                                                        }
                                                     }
                                                 }
                                             }
@@ -554,6 +622,49 @@ private struct RoomVoiceSettingsSheet: View {
                     Button("Done", action: onDismiss)
                 }
             }
+        }
+        .sheet(item: Binding(
+            get: {
+                coordinator.activeVoiceDeviceChallengeUnitId == unit.id
+                    ? coordinator.activeVoiceDeviceChallenge
+                    : nil
+            },
+            set: { if $0 == nil { coordinator.dismissVoiceDeviceChallenge() } }
+        )) { challenge in
+            VoiceDeviceSignInSheet(
+                challenge: challenge,
+                unitName: unit.friendlyName,
+                statusText: coordinator.voiceDeviceSignInStatus ?? "Waiting for sign-in...",
+                onPoll: { pollImmediately in
+                    await coordinator.pollVoiceDeviceSignIn(
+                        unit: unit,
+                        challenge: challenge,
+                        pollImmediately: pollImmediately
+                    )
+                },
+                onCheckNow: {
+                    await coordinator.checkVoiceDeviceSignInNow(unit: unit, challenge: challenge)
+                },
+                onCancel: { coordinator.dismissVoiceDeviceChallenge() }
+            )
+            .environment(\.quackPalette, palette)
+        }
+        .sheet(item: $editingAIProvider) { provider in
+            AIKeyEntrySheet(
+                provider: provider,
+                onSave: { key in
+                    Task {
+                        let ok = await coordinator.saveAIProviderKey(unit: unit, providerId: provider.id, apiKey: key)
+                        if ok { editingAIProvider = nil }
+                    }
+                },
+                onDisconnect: {
+                    editingAIProvider = nil
+                    Task { await coordinator.disconnectAIProvider(unit: unit, providerId: provider.id) }
+                },
+                onCancel: { editingAIProvider = nil }
+            )
+            .environment(\.quackPalette, palette)
         }
         .presentationDetents([.large])
         .presentationCornerRadius(QuackTokens.Radii.screen)

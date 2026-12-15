@@ -661,6 +661,21 @@ pub async fn start_companion_server(
 
     maybe_refresh_tailnet_endpoint_async(&state);
 
+    {
+        let weak_state = Arc::downgrade(&state);
+        state
+            .runtime
+            .ctx
+            .set_ai_flock_sync_hook(Arc::new(move |trigger_flock| {
+                if let Some(s) = weak_state.upgrade() {
+                    s.mark_ui_dirty();
+                    if trigger_flock {
+                        schedule_ai_auth_flock_sync(&s);
+                    }
+                }
+            }));
+    }
+
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let srv_state = Arc::clone(&state);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
@@ -1106,12 +1121,33 @@ enum ReadRequestError {
     Io,
 }
 
+/// RFC 7230 §6.6 lingering close on early error responses (401/403/400/413/431):
+/// sends a graceful write-half FIN and drains up to 4 KiB of any already-in-flight
+/// request body into a fixed stack buffer so Linux never emits a TCP RST that races
+/// ahead of the client reading our error status.
+async fn lingering_close_tcp(stream: &mut TcpStream) {
+    let _ = stream.shutdown().await;
+    let mut sink = [0u8; 1024];
+    let mut drained = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    while drained < 4096 {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, stream.read(&mut sink)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => drained += n,
+        }
+    }
+}
+
 async fn write_read_request_error(
     stream: &mut TcpStream,
     err: ReadRequestError,
 ) -> std::io::Result<()> {
-    match err {
-        ReadRequestError::Empty | ReadRequestError::Io => Ok(()),
+    let res = match err {
+        ReadRequestError::Empty | ReadRequestError::Io => return Ok(()),
         ReadRequestError::HeadersTooLarge => {
             write_simple_response(
                 stream,
@@ -1149,7 +1185,11 @@ async fn write_read_request_error(
             )
             .await
         }
+    };
+    if res.is_ok() {
+        lingering_close_tcp(stream).await;
     }
+    res
 }
 
 async fn handle_connection(
@@ -1680,15 +1720,15 @@ impl HttpResponse {
     }
 }
 
-async fn write_json_error<W: AsyncWriteExt + Unpin>(
-    w: &mut W,
+async fn write_json_error(
+    stream: &mut TcpStream,
     status: &'static str,
     msg: &str,
     is_api: bool,
 ) -> std::io::Result<()> {
     let body = json!({ "error": msg }).to_string();
-    write_simple_response(
-        w,
+    let res = write_simple_response(
+        stream,
         status,
         "application/json; charset=utf-8",
         body.as_bytes(),
@@ -1696,7 +1736,11 @@ async fn write_json_error<W: AsyncWriteExt + Unpin>(
         false,
         None,
     )
-    .await
+    .await;
+    if res.is_ok() {
+        lingering_close_tcp(stream).await;
+    }
+    res
 }
 
 async fn write_simple_response<W: AsyncWriteExt + Unpin>(
@@ -5145,7 +5189,7 @@ fn handle_link_shared_albums(state: &Arc<CompanionState>, req: &ParsedRequest) -
     }
 }
 
-fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 7] {
+pub(crate) fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 7] {
     [
         ("local_server", "Local AI Server", ""),
         ("openai_codex", "ChatGPT (Sign in with GPT)", ""),
@@ -5157,7 +5201,7 @@ fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 7] {
     ]
 }
 
-fn redact_secret_hint(secret: &str) -> String {
+pub(crate) fn redact_secret_hint(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
     if chars.len() >= 8 {
         let tail: String = chars[chars.len() - 4..].iter().collect();
@@ -6095,7 +6139,7 @@ fn build_ai_config_snapshot(state: &CompanionState) -> Value {
     let local_key_entry = saved_auth.providers.get("local_server");
     let voice_runtime = state.runtime.ctx.voice_runtime_status();
     let current_settings = state.runtime.ctx.settings.get();
-    let effective_voice_provider = crate::state::resolve_effective_voice_provider(
+    let readiness = crate::state::evaluate_voice_readiness(
         &current_settings,
         &cfg,
         &saved_auth,
@@ -6125,7 +6169,9 @@ fn build_ai_config_snapshot(state: &CompanionState) -> Value {
         "voice_runtime": {
             "active_provider": voice_runtime.active_provider,
             "active_model": voice_runtime.active_model,
-            "effective_voice_provider": effective_voice_provider,
+            "effective_voice_provider": readiness.effective_voice_provider,
+            "voice_ready": readiness.ready,
+            "voice_unready_reason": readiness.unready_reason,
             "cooldowns_until": voice_runtime.cooldowns_until,
         },
         "system2_active": system2_active,
@@ -6307,6 +6353,10 @@ async fn handle_ai_local_server(
     }
 
     let _ = state.runtime.ctx.reload_system2_from_disk();
+    state.runtime.ctx.events.publish(crate::events::QuackEvent::Custom {
+        topic: "ai_config_changed".to_string(),
+        payload: json!({ "source": "companion_local_server" }),
+    });
     state.mark_ui_dirty();
     schedule_ai_auth_flock_sync(state);
 
@@ -6406,10 +6456,8 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         }
     }
 
-    let room_override = payload
-        .get("room_override")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let room_override_explicit = payload.get("room_override").and_then(Value::as_bool);
+    let room_override = room_override_explicit.unwrap_or(false);
     let skip_flock_broadcast = payload
         .get("skip_flock_broadcast")
         .and_then(Value::as_bool)
@@ -6425,8 +6473,12 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
         md
     });
 
-    if voice_provider.is_some() || codex_voice.is_some() || xai_voice.is_some() {
-        let next_home_overrides = if voice_provider.is_some() {
+    if voice_provider.is_some()
+        || codex_voice.is_some()
+        || xai_voice.is_some()
+        || room_override_explicit.is_some()
+    {
+        let next_home_overrides = if voice_provider.is_some() || room_override_explicit.is_some() {
             let mut overrides = state.runtime.ctx.settings.get().home_overrides;
             if room_override {
                 overrides.insert("voice_provider".to_string());
@@ -6521,6 +6573,13 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
             schedule_ai_auth_flock_sync(state);
         }
     }
+    state.runtime.ctx.events.publish(crate::events::QuackEvent::Custom {
+        topic: "ai_config_changed".to_string(),
+        payload: json!({
+            "source": "companion_ai_voice",
+            "room_override": room_override,
+        }),
+    });
     state.mark_ui_dirty();
 
     let updated = state.runtime.ctx.settings.get();
@@ -6531,6 +6590,7 @@ async fn handle_ai_voice(state: &Arc<CompanionState>, req: &ParsedRequest) -> Ht
             "voice_provider": updated.voice_provider,
             "codex_voice": updated.codex_voice,
             "xai_voice": updated.xai_voice,
+            "home_overrides": updated.home_overrides,
             "ai_config": build_ai_config_snapshot(state),
         }),
     )
@@ -6641,6 +6701,13 @@ async fn handle_ai_system2(state: &Arc<CompanionState>, req: &ParsedRequest) -> 
         }
     };
 
+    state.runtime.ctx.events.publish(crate::events::QuackEvent::Custom {
+        topic: "ai_config_changed".to_string(),
+        payload: json!({
+            "source": "companion_system2",
+            "system2_revision": reload_rev,
+        }),
+    });
     state.mark_ui_dirty();
     schedule_ai_auth_flock_sync(state);
 
@@ -9494,6 +9561,8 @@ mod tests {
 
         for blocked in [
             "agent.turn",
+            "ai.status",
+            "ai.configure",
             "home.set",
             "qa.screenshot",
             "device.diagnostics",

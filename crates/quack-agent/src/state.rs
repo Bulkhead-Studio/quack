@@ -1047,6 +1047,96 @@ pub fn resolve_effective_voice_provider(
     "auto".to_string()
 }
 
+/// Canonical voice routing & credential readiness evaluated on-device so MCP, Web Companion,
+/// and native iOS agree on whether the active voice route can actually connect.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceReadiness {
+    pub voice_provider: String,
+    pub voice_provider_explicit: bool,
+    pub effective_voice_provider: String,
+    pub following_home_voice: bool,
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unready_reason: Option<String>,
+    pub has_local_realtime: bool,
+    pub has_local_modular: bool,
+}
+
+/// Evaluate whether this display's selected voice provider has local credentials/endpoints ready.
+pub fn evaluate_voice_readiness(
+    settings: &DeviceSettings,
+    ai_config: &crate::ai_config::RuntimeAiConfig,
+    saved_auth: &crate::ai_auth_store::PersistedAiAuth,
+    active_provider: Option<&str>,
+) -> VoiceReadiness {
+    let has_local_realtime = ai_config.has_local_realtime();
+    let has_local_modular = ai_config.has_local_modular();
+    let has_openai_codex = saved_auth.providers.contains_key("openai_codex");
+    let has_xai_oauth = saved_auth.providers.contains_key("xai_oauth");
+    let has_gemini = saved_auth.providers.contains_key("gemini")
+        || std::env::var("GEMINI_API_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+
+    let pref = {
+        let trimmed = settings.voice_provider.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            "auto".to_string()
+        } else {
+            trimmed
+        }
+    };
+    let effective_voice_provider =
+        resolve_effective_voice_provider(settings, ai_config, saved_auth, active_provider);
+    let following_home_voice = !settings.home_overrides.contains("voice_provider");
+
+    let (ready, unready_reason) = match pref.as_str() {
+        "local_realtime" => (
+            has_local_realtime,
+            (!has_local_realtime).then(|| "local_realtime_not_configured".to_string()),
+        ),
+        "local_modular" => (
+            has_local_modular,
+            (!has_local_modular).then(|| "local_modular_not_configured".to_string()),
+        ),
+        "openai_codex" => (
+            has_openai_codex,
+            (!has_openai_codex).then(|| "openai_codex_not_connected".to_string()),
+        ),
+        "xai_grok" => (
+            has_xai_oauth,
+            (!has_xai_oauth).then(|| "xai_oauth_not_connected".to_string()),
+        ),
+        "gemini" => (
+            has_gemini,
+            (!has_gemini).then(|| "gemini_not_connected".to_string()),
+        ),
+        "auto" => {
+            let any_ready = has_local_realtime
+                || has_local_modular
+                || has_openai_codex
+                || has_xai_oauth
+                || has_gemini;
+            (
+                any_ready,
+                (!any_ready).then(|| "no_voice_provider_configured".to_string()),
+            )
+        }
+        _ => (false, Some("unknown_voice_provider".to_string())),
+    };
+
+    VoiceReadiness {
+        voice_provider: pref,
+        voice_provider_explicit: settings.voice_provider_explicit,
+        effective_voice_provider,
+        following_home_voice,
+        ready,
+        unready_reason,
+        has_local_realtime,
+        has_local_modular,
+    }
+}
+
 /// Keeps `custom_family_group` and `disabled_characters` disjoint so a character explicitly
 /// selected for display can never be silently hidden by a stale `disabled_characters` entry.
 fn sanitize_character_selection(settings: &mut DeviceSettings) {

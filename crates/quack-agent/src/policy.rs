@@ -78,7 +78,12 @@ pub(crate) fn maintainer_only_tool(name: &str) -> bool {
     name.starts_with("character.")
         || matches!(
             name,
-            "agent.turn" | "device.diagnostics" | "device.snapshot" | "display.orientation_set"
+            "agent.turn"
+                | "ai.status"
+                | "ai.configure"
+                | "device.diagnostics"
+                | "device.snapshot"
+                | "display.orientation_set"
         )
 }
 

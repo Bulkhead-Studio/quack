@@ -334,14 +334,27 @@
         <div class="card" id="ai-voice-card">
           <div class="card-head">
             <h2>Voice · Real-Time Talk</h2>
-            <span class="pill" id="ai-voice-active-pill">Auto</span>
+            <div class="row gap-xs wrap">
+              <span class="pill pill-sage" id="ai-voice-scope-pill">Follows Home</span>
+              <span class="pill" id="ai-voice-active-pill">Auto</span>
+            </div>
           </div>
           <p class="muted small m-0 mb-sm">
-            System 1 live conversation engine. Syncs automatically across linked SameHome displays.
+            System 1 live conversation engine. Follows Home AI by default, or turn off Follow Home AI for a room-only override.
           </p>
           <div id="ai-voice-cooldown-banner" class="muted small hidden mb-sm"></div>
-          <div id="ai-voice-unconfigured-banner" class="album-error hidden mb-sm" role="alert"></div>
+          <div id="ai-voice-unconfigured-banner" class="album-error hidden mb-sm stack-xs" role="alert">
+            <div id="ai-voice-unconfigured-text"></div>
+            <div id="ai-voice-unconfigured-actions" class="row gap-xs wrap"></div>
+          </div>
           <div class="stack-sm" id="voice-provider-controls">
+            <div class="row between wrap gap-xs" id="ai-voice-follow-home-row">
+              <label class="row gap-xs small">
+                <input type="checkbox" id="ai-voice-follow-home" checked>
+                <span>Follow Home AI</span>
+              </label>
+              <span class="muted small" id="ai-voice-follow-home-hint">Syncs voice mode across linked SameHome displays</span>
+            </div>
             <div class="row gap-sm wrap">
               <label class="muted small" for="voice-provider-select">Voice Mode:</label>
               <select id="voice-provider-select" aria-label="Live voice provider" style="flex:1; min-width:210px;">

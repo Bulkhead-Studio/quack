@@ -1312,3 +1312,227 @@ async fn system2_preset_switch_preserves_hf_slash_model_for_local_server_and_cle
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn mcp_ai_status_and_configure_reflect_across_companion_and_enforce_policy() {
+    use quack_agent::events::QuackEvent;
+    use quack_agent::mcp_server::handle_payload;
+    use quack_agent::policy::CallerPrincipal;
+
+    let dir = tempdir().unwrap();
+    let (rt, handle) = spawn_unit(dir.path(), "Kitchen", "quack-kitchen", None).await;
+    let state_dir = dir.path().join("state");
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", handle.local_addr());
+    let owner = pair_device(&handle, &client, "OwnerPhone").await;
+
+    // 1. Policy gate: FamilyVoice, TouchUi, and FamilyPeer MUST NOT see or call ai.status / ai.configure.
+    for principal in [
+        CallerPrincipal::FamilyVoice,
+        CallerPrincipal::TouchUi,
+        CallerPrincipal::FamilyPeer,
+    ] {
+        let names: Vec<String> = rt
+            .list_tools(principal)
+            .into_iter()
+            .map(|t| t.name().to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "ai.status" || n == "ai.configure"),
+            "{principal:?} must not list maintainer AI tools"
+        );
+        let denied_status = rt.invoke(principal, "ai.status", json!({})).await;
+        assert!(!denied_status.ok, "{principal:?} must be denied ai.status");
+        let denied_cfg = rt
+            .invoke(principal, "ai.configure", json!({ "voice_provider": "auto" }))
+            .await;
+        assert!(!denied_cfg.ok, "{principal:?} must be denied ai.configure");
+    }
+
+    // 2. Seed a realistic mismatch: display is on openai_codex (not signed in locally),
+    //    while Local AI Server (with a secret key that must never leak) IS configured.
+    let synthetic_local_key = format!("{}-fixture-token-7890", "local");
+    save_provider_credential(
+        &state_dir,
+        "local_server",
+        StoredAuthCredential {
+            credential: synthetic_local_key.clone(),
+            refresh_token: None,
+            source: "saved".to_string(),
+            updated_at: 1_700_000_000,
+            ..Default::default()
+        },
+        Some("unit-a"),
+    )
+    .unwrap();
+    let lan_base = format!("http://{}:8080/v1", Ipv4Addr::new(192, 168, 1, 50));
+    update_ai_config(&state_dir, Some("unit-a"), |cfg| {
+        cfg.local_server.base_url = lan_base.clone();
+        cfg.local_server.allow_lan_http = true;
+        cfg.local_realtime.enabled = false;
+        cfg.local_realtime.use_shared_server = true;
+        Ok(())
+    })
+    .unwrap();
+    rt.ctx
+        .settings
+        .patch(quack_agent::state::SettingsPatch {
+            voice_provider: Some("openai_codex".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 3. ExternalMcp tools/list exposes ai.status & ai.configure, and ai.status reports exact mismatch
+    //    while redacting secrets.
+    let list_resp = handle_payload(
+        &rt,
+        CallerPrincipal::ExternalMcp,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await
+    .unwrap();
+    let listed_tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert!(listed_tools.iter().any(|t| t["name"] == "ai.status"));
+    assert!(listed_tools.iter().any(|t| t["name"] == "ai.configure"));
+
+    let status_resp = handle_payload(
+        &rt,
+        CallerPrincipal::ExternalMcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "ai.status", "arguments": {} }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status_resp["result"]["isError"], json!(false));
+    let status_text = status_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !status_text.contains(&synthetic_local_key),
+        "ai.status must never leak raw API keys"
+    );
+    let status_json: Value = serde_json::from_str(status_text).unwrap();
+    assert_eq!(status_json["voice_provider"], "openai_codex");
+    assert_eq!(status_json["voice_ready"], false);
+    assert_eq!(
+        status_json["voice_unready_reason"],
+        "openai_codex_not_connected"
+    );
+    assert_eq!(status_json["following_home_voice"], true);
+    assert_eq!(status_json["local_server"]["api_key_hint"], "...7890");
+
+    // 4. Reject raw api_key, api_key_env, and SSRF IMDS URL on ai.configure without partial mutation.
+    let imds_url = format!(
+        "http://{}/latest/meta-data",
+        Ipv4Addr::new(169, 254, 169, 254)
+    );
+    for bad_args in [
+        json!({ "api_key": "never-accepted" }),
+        json!({ "api_key_env": "SECRET_ENV" }),
+        json!({ "local_server_url": imds_url }),
+    ] {
+        let bad = rt
+            .invoke(CallerPrincipal::ExternalMcp, "ai.configure", bad_args)
+            .await;
+        assert!(!bad.ok, "unsafe ai.configure payload must be rejected");
+    }
+
+    // 5. Fix mismatch via MCP room override -> local_realtime without bumping shared ai-config rev.
+    let shared_rev_before = load_ai_config_readonly(&state_dir).revision.clone();
+    let mut rx = rt.ctx.events.subscribe();
+    let cfg_resp = handle_payload(
+        &rt,
+        CallerPrincipal::ExternalMcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "ai.configure",
+                "arguments": {
+                    "voice_provider": "local_realtime",
+                    "room_override": true
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let cfg_json: Value =
+        serde_json::from_str(cfg_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cfg_json["voice_provider"], "local_realtime");
+    assert_eq!(cfg_json["effective_voice_provider"], "local_realtime");
+    assert_eq!(cfg_json["voice_ready"], true);
+    assert_eq!(cfg_json["voice_unready_reason"], Value::Null);
+    assert_eq!(cfg_json["following_home_voice"], false);
+    assert_eq!(cfg_json["home_overrides"], json!(["voice_provider"]));
+    assert_eq!(
+        load_ai_config_readonly(&state_dir).revision,
+        shared_rev_before,
+        "room_override via MCP must NOT bump shared ai-config.json revision"
+    );
+
+    // Confirm ai_config_changed event fired.
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+        .await
+        .expect("ai_config_changed event")
+        .unwrap();
+    assert!(matches!(
+        ev.event,
+        QuackEvent::Custom { ref topic, .. } if topic == "ai_config_changed"
+    ));
+
+    // Confirm GET /api/state (Web + iOS wire payload) immediately reflects the MCP edit!
+    let web_state: Value = client
+        .get(format!("{base}/api/state"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        web_state["settings"]["settings"]["voice_provider"],
+        "local_realtime"
+    );
+    assert_eq!(
+        web_state["settings"]["settings"]["home_overrides"],
+        json!(["voice_provider"])
+    );
+    assert_eq!(
+        web_state["ai_config"]["voice_runtime"]["effective_voice_provider"],
+        "local_realtime"
+    );
+    assert_eq!(web_state["ai_config"]["voice_runtime"]["voice_ready"], true);
+
+    // 6. Follow Home AI again + switch System 2 to local_server via MCP -> clears override,
+    //    bumps shared ai-config + voice_prefs_revision, and reloads System 2.
+    let voice_rev_before = read_ai_auth_readonly(&state_dir).unwrap().voice_prefs_revision;
+    let s2_rev_before = rt.ctx.system2.config_revision();
+    let follow_res = rt
+        .invoke(
+            CallerPrincipal::ExternalMcp,
+            "ai.configure",
+            json!({
+                "voice_provider": "auto",
+                "room_override": false,
+                "system2_preset": "local_server"
+            }),
+        )
+        .await;
+    assert!(follow_res.ok, "follow_res failed: {:?}", follow_res.output);
+    let follow_json = follow_res.output;
+    assert_eq!(follow_json["voice_provider"], "auto");
+    assert_eq!(follow_json["following_home_voice"], true);
+    assert_eq!(follow_json["home_overrides"], json!([]));
+    assert_eq!(follow_json["voice_ready"], true);
+    assert_eq!(follow_json["system2"]["preset"], "local_server");
+    assert_ne!(load_ai_config_readonly(&state_dir).revision, shared_rev_before);
+    assert!(read_ai_auth_readonly(&state_dir).unwrap().voice_prefs_revision > voice_rev_before);
+    assert!(rt.ctx.system2.config_revision() > s2_rev_before);
+
+    handle.shutdown();
+}

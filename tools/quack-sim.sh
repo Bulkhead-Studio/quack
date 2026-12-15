@@ -10,6 +10,28 @@ cd "$(dirname "$0")/.."
 source "$PWD/tools/lib/container-runtime.sh"
 
 CONTAINER_RT=$(quack_detect_container_runtime)
+
+# Return "uid:gid" for in-container chown only when container UID 0 maps to host root.
+# Under Apple `container` and rootless Docker/Podman, container UID 0 already maps to
+# the host user; chowning to host uid:gid would remap files to an unreadable subuid.
+sim_host_owner() {
+    case "$CONTAINER_RT" in
+        container)
+            return 0
+            ;;
+        docker)
+            if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
+                return 0
+            fi
+            ;;
+        podman)
+            if podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null | grep -qi '^true$'; then
+                return 0
+            fi
+            ;;
+    esac
+    printf '%s:%s' "$(id -u)" "$(id -g)"
+}
 BUILDER_IMAGE=${QUACK_BUILDER_IMAGE:-quack-gate2-builder:trixie}
 CONTAINER=${QUACK_SIM_CONTAINER:-quack-sim}
 PORT=${QUACK_SIM_PORT:-18765}
@@ -185,7 +207,7 @@ build_sim() {
         -e "QUACK_CONTAINER_RT=$CONTAINER_RT" \
         -e "QUACK_SIM_PROFILE=$SIM_PROFILE" \
         -e "QUACK_BOARD_RUSTFLAGS=$board_rustflags" \
-        -e "OWNER=$(id -u):$(id -g)" \
+        -e "OWNER=$(sim_host_owner)" \
         ${extra_env[@]+"${extra_env[@]}"} \
         "$BUILDER_IMAGE" bash -se <<'BUILDER'
 set -euo pipefail
@@ -198,7 +220,9 @@ if [[ ! -f "$wap_lib" ]]; then
     WEBRTC_WORK_DIR=/webrtc-cache/work WEBRTC_PREFIX=/webrtc-cache/prefix \
         CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}" \
         bash /work/crates/audio/tools/build-webrtc-aarch64.sh
-    chown -R "$OWNER" /webrtc-cache || true
+    if [[ -n "${OWNER:-}" ]]; then
+        chown -R "$OWNER" /webrtc-cache || true
+    fi
 fi
 export PKG_CONFIG_PATH="/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig"
 export CXXFLAGS="-I/webrtc-cache/prefix/include"
@@ -630,10 +654,12 @@ RUNNER
 
     local rt_limits=()
     local owner_env=()
+    local host_owner
+    host_owner="$(sim_host_owner)"
     if [[ "$CONTAINER_RT" == "container" ]]; then
         rt_limits=(-c "${QUACK_SIM_CONTAINER_CPUS:-4}" -m "${QUACK_SIM_CONTAINER_MEM:-3G}")
-    else
-        owner_env=(-e "QUACK_SIM_HOST_OWNER=$(id -u):$(id -g)")
+    elif [[ -n "$host_owner" ]]; then
+        owner_env=(-e "QUACK_SIM_HOST_OWNER=$host_owner")
     fi
     "$CONTAINER_RT" run --rm --name "$cname" --platform linux/arm64 \
         ${rt_limits[@]+"${rt_limits[@]}"} \
@@ -908,13 +934,19 @@ case "$cmd" in
                             "$BUILDER_IMAGE" \
                             python3 /work/tools/quack-e2e.py --merge-shards "${container_shard_dirs[@]}" --out /sim-out || shard_rc=1
                     else
+                        local merge_owner_env=()
+                        local merge_host_owner
+                        merge_host_owner="$(sim_host_owner)"
+                        if [[ -n "$merge_host_owner" ]]; then
+                            merge_owner_env=(-e "QUACK_SIM_HOST_OWNER=$merge_host_owner")
+                        fi
                         "$CONTAINER_RT" run --rm --platform linux/arm64 \
                             -v "$PWD:/work:ro" \
                             -v "$(quack_realpath "$out_dir"):/sim-out" \
                             -w /work \
-                            -e "QUACK_SIM_HOST_OWNER=$(id -u):$(id -g)" \
+                            ${merge_owner_env[@]+"${merge_owner_env[@]}"} \
                             "$BUILDER_IMAGE" \
-                            bash -c 'python3 /work/tools/quack-e2e.py "$@" ; rc=$?; chown -R "$QUACK_SIM_HOST_OWNER" /sim-out 2>/dev/null || true; exit $rc' -- \
+                            bash -c 'python3 /work/tools/quack-e2e.py "$@" ; rc=$?; if [[ -n "${QUACK_SIM_HOST_OWNER:-}" ]]; then chown -R "$QUACK_SIM_HOST_OWNER" /sim-out 2>/dev/null || true; fi; exit $rc' -- \
                             --merge-shards "${container_shard_dirs[@]}" --out /sim-out || shard_rc=1
                     fi
                 fi

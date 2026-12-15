@@ -1367,7 +1367,7 @@ struct APIClientTests {
             let obj = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
             #expect(obj["room_override"] == nil)
             #expect(obj["skip_flock_broadcast"] as? Bool == true)
-            let resp = Data(#"{"ok":true,"ai_config":{"voice_runtime":{"effective_voice_provider":"local_realtime"}}}"#.utf8)
+            let resp = Data(#"{"ok":true,"ai_config":{"voice_runtime":{"effective_voice_provider":"local_realtime","voice_ready":true}}}"#.utf8)
             return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, resp)
         }
         defer { MockURLProtocol.setHandler(nil) }
@@ -1386,5 +1386,13 @@ struct APIClientTests {
             skipFlockBroadcast: true
         )
         #expect(updated.voiceRuntime.effectiveVoiceProvider == "local_realtime")
+        #expect(updated.voiceRuntime.voiceReady == true)
+
+        let unready = try JSONDecoder().decode(
+            VoiceRuntimeStatusSnapshot.self,
+            from: Data(#"{"effective_voice_provider":"openai_codex","voice_ready":false,"voice_unready_reason":"openai_codex_not_connected"}"#.utf8)
+        )
+        #expect(unready.voiceReady == false)
+        #expect(unready.voiceUnreadyReason == "openai_codex_not_connected")
     }
 }

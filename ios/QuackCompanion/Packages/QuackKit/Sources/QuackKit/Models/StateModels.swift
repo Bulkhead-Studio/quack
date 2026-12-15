@@ -1439,12 +1439,16 @@ public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
     public var activeProvider: String?
     public var activeModel: String?
     public var effectiveVoiceProvider: String?
+    public var voiceReady: Bool?
+    public var voiceUnreadyReason: String?
     public var cooldownsUntil: [String: UInt64]
 
     enum CodingKeys: String, CodingKey {
         case activeProvider = "active_provider"
         case activeModel = "active_model"
         case effectiveVoiceProvider = "effective_voice_provider"
+        case voiceReady = "voice_ready"
+        case voiceUnreadyReason = "voice_unready_reason"
         case cooldownsUntil = "cooldowns_until"
     }
 
@@ -1452,11 +1456,15 @@ public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
         activeProvider: String? = nil,
         activeModel: String? = nil,
         effectiveVoiceProvider: String? = nil,
+        voiceReady: Bool? = nil,
+        voiceUnreadyReason: String? = nil,
         cooldownsUntil: [String: UInt64] = [:]
     ) {
         self.activeProvider = activeProvider
         self.activeModel = activeModel
         self.effectiveVoiceProvider = effectiveVoiceProvider
+        self.voiceReady = voiceReady
+        self.voiceUnreadyReason = voiceUnreadyReason
         self.cooldownsUntil = cooldownsUntil
     }
 
@@ -1465,6 +1473,8 @@ public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
         activeProvider = try c.decodeIfPresent(String.self, forKey: .activeProvider)
         activeModel = try c.decodeIfPresent(String.self, forKey: .activeModel)
         effectiveVoiceProvider = try c.decodeIfPresent(String.self, forKey: .effectiveVoiceProvider)
+        voiceReady = try c.decodeIfPresent(Bool.self, forKey: .voiceReady)
+        voiceUnreadyReason = try c.decodeIfPresent(String.self, forKey: .voiceUnreadyReason)
         cooldownsUntil = try c.decodeIfPresent([String: UInt64].self, forKey: .cooldownsUntil) ?? [:]
     }
 }
