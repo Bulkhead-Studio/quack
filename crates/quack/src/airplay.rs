@@ -3918,7 +3918,7 @@ mod tests {
                 Music::new_headless_qa("Quack", epipe_dir.path(), player, |_| ()).unwrap();
             let mut epipe_child = Command::new("sh")
                 .arg("-c")
-                .arg("exec 0<&-; echo READY; sleep 30")
+                .arg("exec 0<&-; echo READY; exec sleep 30")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
