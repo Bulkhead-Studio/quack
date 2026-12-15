@@ -178,7 +178,7 @@ public actor PhotoKitSyncBridge {
     private var placeCache: [String: CachedCoarsePlace] = [:]
     private var lastGeocodeAt: Date = .distantPast
     private var focalSupportByEndpoint: [String: FocalSupportCacheEntry] = [:]
-    private var inFlightSyncKeys: Set<String> = []
+    private let flightGate = AlbumSyncFlightGate()
 
     /// Reads current Photo Library authorization state without ever prompting the user.
     public nonisolated static func authorizationState() -> PhotoLibraryAuthorizationState {
@@ -198,12 +198,8 @@ public actor PhotoKitSyncBridge {
         }
     }
 
-    public func isSyncInFlight(baseURL: URL, albumSlug: String) -> Bool {
-        inFlightSyncKeys.contains(syncFlightKey(baseURL: baseURL, albumSlug: albumSlug))
-    }
-
-    private func syncFlightKey(baseURL: URL, albumSlug: String) -> String {
-        "\(baseURL.absoluteString)#\(albumSlug)"
+    public nonisolated func isSyncInFlight(baseURL: URL, albumSlug: String) -> Bool {
+        flightGate.isActive(key: AlbumSyncFlightGate.makeKey(baseURL: baseURL, albumSlug: albumSlug))
     }
 
     public init() {
@@ -287,19 +283,16 @@ public actor PhotoKitSyncBridge {
                         allSucceeded = false
                         break
                     }
-                    if await PhotoKitSyncBridge.shared.isSyncInFlight(
-                        baseURL: job.baseURL,
-                        albumSlug: album.slug
-                    ) {
-                        continue
-                    }
                     do {
-                        let summary = try await PhotoKitSyncBridge.shared.syncAlbum(
+                        guard let summary = try await PhotoKitSyncBridge.shared.syncAlbumIfIdle(
                             album,
                             baseURL: job.baseURL,
                             bearerToken: job.token,
                             progressHandler: { _ in }
-                        )
+                        ) else {
+                            // Another foreground/manual sync already holds atomic single-flight ownership.
+                            continue
+                        }
                         if summary.failed == 0 {
                             await MainActor.run {
                                 let store = UnitStore()
@@ -561,16 +554,56 @@ public actor PhotoKitSyncBridge {
 
     // MARK: - Incremental Delta & Revocation Sync
 
+    /// Foreground (auto or manual) incremental delta sync with atomic single-flight handoff:
+    /// waits for any cancelling or finishing prior flight on the same `(display, album)` target
+    /// before starting, guaranteeing zero overlapping uploads and token-checked release.
     public func syncAlbum(
         _ album: LinkedAlbum,
         baseURL: URL,
         bearerToken: String,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary {
-        let flightKey = syncFlightKey(baseURL: baseURL, albumSlug: album.slug)
-        inFlightSyncKeys.insert(flightKey)
-        defer { inFlightSyncKeys.remove(flightKey) }
+        let flightKey = AlbumSyncFlightGate.makeKey(baseURL: baseURL, albumSlug: album.slug)
+        guard let token = await flightGate.acquire(key: flightKey, mode: .waitForTurn) else {
+            throw CancellationError()
+        }
+        defer { flightGate.release(key: flightKey, token: token) }
+        return try await syncAlbumLocked(
+            album,
+            baseURL: baseURL,
+            bearerToken: bearerToken,
+            progressHandler: progressHandler
+        )
+    }
 
+    /// Background (`BGProcessingTask`) atomic single-flight entry: checks and claims ownership
+    /// inside one lock turn and returns `nil` immediately if any foreground/manual/background
+    /// sync already owns `(display, album)`.
+    public func syncAlbumIfIdle(
+        _ album: LinkedAlbum,
+        baseURL: URL,
+        bearerToken: String,
+        progressHandler: @escaping @Sendable (SyncProgress) -> Void
+    ) async throws -> SyncSummary? {
+        let flightKey = AlbumSyncFlightGate.makeKey(baseURL: baseURL, albumSlug: album.slug)
+        guard let token = await flightGate.acquire(key: flightKey, mode: .skipIfBusy) else {
+            return nil
+        }
+        defer { flightGate.release(key: flightKey, token: token) }
+        return try await syncAlbumLocked(
+            album,
+            baseURL: baseURL,
+            bearerToken: bearerToken,
+            progressHandler: progressHandler
+        )
+    }
+
+    private func syncAlbumLocked(
+        _ album: LinkedAlbum,
+        baseURL: URL,
+        bearerToken: String,
+        progressHandler: @escaping @Sendable (SyncProgress) -> Void
+    ) async throws -> SyncSummary {
         progressHandler(
             SyncProgress(
                 albumSlug: album.slug,

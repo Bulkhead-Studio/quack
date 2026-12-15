@@ -103,7 +103,8 @@ final class FlockCoordinator {
                     self?.allLinkedAlbumIds() ?? []
                 },
                 runSync: { [weak self] target, trigger in
-                    await self?.runAutoLinkedAlbumSync(target: target, trigger: trigger)
+                    guard let self else { return false }
+                    return await self.runAutoLinkedAlbumSync(target: target, trigger: trigger)
                 },
                 onObservedAlbumIdsChanged: { [weak self] ids in
                     guard let self else { return }
@@ -240,7 +241,6 @@ final class FlockCoordinator {
         if !isDemoMode {
             await refreshUnit(unit, includeSecondary: true)
             _ = await autoLinkSameHomePeers(in: unit.homeId, surfaceNotice: false)
-            linkedAlbumAutoSync?.handleConnectivityUpdated()
         }
     }
 
@@ -373,9 +373,6 @@ final class FlockCoordinator {
                 }
             }
         }
-        if !isDemoMode {
-            linkedAlbumAutoSync?.handleConnectivityUpdated()
-        }
     }
 
     func refreshUnit(_ unit: SavedUnit, includeSecondary: Bool = true, silent: Bool = false) async {
@@ -485,6 +482,7 @@ final class FlockCoordinator {
             if !isDemoMode {
                 let snapshotToCache = statesByUnitId
                 Task { await stateCache.saveStates(snapshotToCache) }
+                linkedAlbumAutoSync?.handleConnectivityUpdated(reachableUnitIds: [effectiveUnitId])
             }
 
             if includeSecondary, let secondaryURL = effectiveURL {
@@ -970,7 +968,8 @@ final class FlockCoordinator {
 
         let syncKey = LinkedAlbumSyncKey(unitId: unit.id, albumId: linked.id)
         guard linkedAlbumAutoSync?.beginManualSync(for: syncKey) ?? true else { return }
-        defer { linkedAlbumAutoSync?.endManualSync(for: syncKey) }
+        var manualSucceeded = false
+        defer { linkedAlbumAutoSync?.endManualSync(for: syncKey, succeeded: manualSucceeded) }
 
         upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: albumInfo.title, photoCount: 0)
         activeSyncByUnitId[unit.id] = SyncProgress(
@@ -997,6 +996,7 @@ final class FlockCoordinator {
             }
             upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: summary.albumLabel, photoCount: summary.totalInAlbum)
             if summary.failed == 0 {
+                manualSucceeded = true
                 unitStore.updateAlbumSyncStats(unitId: unit.id, albumId: linked.id, syncedCount: summary.totalInAlbum)
             } else {
                 errorMessage = "Partially synced \(summary.albumLabel): \(summary.uploaded) uploaded, \(summary.failed) failed."
@@ -1039,7 +1039,8 @@ final class FlockCoordinator {
                 guard linkedAlbumAutoSync?.beginManualSync(for: syncKey) ?? true else {
                     continue
                 }
-                defer { linkedAlbumAutoSync?.endManualSync(for: syncKey) }
+                var albumSucceeded = false
+                defer { linkedAlbumAutoSync?.endManualSync(for: syncKey, succeeded: albumSucceeded) }
 
                 upsertOptimisticAlbum(unitId: unit.id, slug: album.slug, label: album.label, photoCount: album.syncedCount)
                 activeSyncByUnitId[unit.id] = SyncProgress(
@@ -1063,6 +1064,7 @@ final class FlockCoordinator {
                     }
                 }
                 if summary.failed == 0 {
+                    albumSucceeded = true
                     unitStore.updateAlbumSyncStats(unitId: unit.id, albumId: album.id, syncedCount: summary.totalInAlbum)
                 }
                 totalUploaded += summary.uploaded
@@ -1109,7 +1111,7 @@ final class FlockCoordinator {
         return targets
     }
 
-    private func runAutoLinkedAlbumSync(target: LinkedAlbumSyncTarget, trigger: LinkedAlbumSyncTrigger) async {
+    private func runAutoLinkedAlbumSync(target: LinkedAlbumSyncTarget, trigger: LinkedAlbumSyncTrigger) async -> Bool {
         guard !isDemoMode,
               !Task.isCancelled,
               photoAuthorizationProvider().allowsAutomaticSync,
@@ -1117,7 +1119,7 @@ final class FlockCoordinator {
               let freshUnit = unitStore.savedUnits.first(where: { $0.id == target.unitId }),
               let freshAlbum = freshUnit.linkedAlbums.first(where: { $0.id == target.album.id }),
               let ctx = connectionContext(for: freshUnit) else {
-            return
+            return false
         }
 
         do {
@@ -1151,7 +1153,7 @@ final class FlockCoordinator {
             guard !Task.isCancelled,
                   let stillUnit = unitStore.savedUnits.first(where: { $0.id == target.unitId }),
                   stillUnit.linkedAlbums.contains(where: { $0.id == freshAlbum.id }) else {
-                return
+                return false
             }
 
             if summary.failed == 0 {
@@ -1164,6 +1166,7 @@ final class FlockCoordinator {
             if summary.uploaded > 0 || summary.deleted > 0 {
                 await refreshUnit(stillUnit, includeSecondary: true, silent: true)
             }
+            return summary.failed == 0
         } catch {
             if activeSyncByUnitId[target.unitId]?.albumSlug == freshAlbum.slug {
                 activeSyncByUnitId[target.unitId] = nil
@@ -1174,6 +1177,7 @@ final class FlockCoordinator {
             if authExpiredUnitIds.contains(target.unitId) {
                 linkedAlbumAutoSync?.handleLinksChanged()
             }
+            return false
         }
     }
 

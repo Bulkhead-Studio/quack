@@ -186,4 +186,61 @@ final class LinkedAlbumAutoSyncIntegrationTests: XCTestCase {
         XCTAssertNil(demo.statusNotice)
         demo.stopConnectivity()
     }
+
+    func testOfflineCachedUrlRetriesQuietlyWhenUnitReconnectsWithoutScanningHealthyRefreshes() async {
+        @MainActor final class OnlineBox { var isOnline = false }
+        let store = makeTestStore(unitId: DemoFlockData.kitchenUnitId)
+        let unit = store.savedUnits[0]
+        let onlineBox = OnlineBox()
+        var syncAttempts = 0
+
+        let coordinator = FlockCoordinator(
+            unitStore: store,
+            apiClient: DemoQuackAPIClient(),
+            isDemoMode: false,
+            photoAuthorizationProvider: { .authorized },
+            photoAlbumSyncExecutor: { album, _, _, _ in
+                syncAttempts += 1
+                if !onlineBox.isOnline {
+                    throw URLError(.cannotConnectToHost)
+                }
+                return SyncSummary(
+                    albumSlug: album.slug,
+                    albumLabel: album.label,
+                    uploaded: 1,
+                    deleted: 0,
+                    failed: 0,
+                    totalInAlbum: 3
+                )
+            },
+            linkedAlbumObserverHandler: { _ in },
+            photoChangeDebounceNanoseconds: 10_000_000
+        )
+
+        // 1. Activation while offline (with cached URL) fails quietly without updating lastSyncedAt.
+        coordinator.startConnectivity()
+        await coordinator.waitForAutoLinkedAlbumSyncIdleForTesting()
+        XCTAssertEqual(syncAttempts, 1)
+        XCTAssertNil(coordinator.errorMessage)
+        XCTAssertNil(store.savedUnits.first?.linkedAlbums.first?.lastSyncedAt)
+
+        // 2. Display comes back online with the exact same cached URL -> refreshUnit proves reachability
+        //    and triggers ONE quiet retry that uploads the new photo and updates stats!
+        onlineBox.isOnline = true
+        await coordinator.refreshUnit(unit, includeSecondary: false, silent: true)
+        await coordinator.waitForAutoLinkedAlbumSyncIdleForTesting()
+        XCTAssertEqual(syncAttempts, 2)
+        XCTAssertEqual(store.savedUnits.first?.linkedAlbums.first?.syncedCount, 3)
+        XCTAssertNotNil(store.savedUnits.first?.linkedAlbums.first?.lastSyncedAt)
+        XCTAssertNil(coordinator.statusNotice)
+        XCTAssertNil(coordinator.errorMessage)
+
+        // 3. Subsequent normal refreshes while healthy MUST NOT rescan already-completed albums.
+        await coordinator.refreshUnit(unit, includeSecondary: false, silent: true)
+        await coordinator.refreshUnit(unit, includeSecondary: false, silent: true)
+        await coordinator.waitForAutoLinkedAlbumSyncIdleForTesting()
+        XCTAssertEqual(syncAttempts, 2, "Normal healthy refreshes must not re-scan completed linked albums")
+
+        coordinator.stopConnectivity()
+    }
 }

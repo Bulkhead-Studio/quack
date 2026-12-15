@@ -30,7 +30,10 @@ struct LinkedAlbumAutoSyncTests {
                 isDemoMode: false,
                 authorizationStatus: { blockedStatus },
                 currentTargets: { [target] },
-                runSync: { item, _ in synced.append(item.key) },
+                runSync: { item, _ in
+                    synced.append(item.key)
+                    return true
+                },
                 onObservedAlbumIdsChanged: { observedSets.append($0) },
                 photoChangeDebounceNanoseconds: 10_000_000
             )
@@ -53,7 +56,10 @@ struct LinkedAlbumAutoSyncTests {
                 isDemoMode: false,
                 authorizationStatus: { allowedStatus },
                 currentTargets: { [target] },
-                runSync: { item, trigger in synced.append((item.key, trigger)) },
+                runSync: { item, trigger in
+                    synced.append((item.key, trigger))
+                    return true
+                },
                 onObservedAlbumIdsChanged: { observedSets.append($0) },
                 photoChangeDebounceNanoseconds: 10_000_000
             )
@@ -81,7 +87,10 @@ struct LinkedAlbumAutoSyncTests {
             isDemoMode: true,
             authorizationStatus: { .authorized },
             currentTargets: { [target] },
-            runSync: { _, _ in syncedCount += 1 },
+            runSync: { _, _ in
+                syncedCount += 1
+                return true
+            },
             onObservedAlbumIdsChanged: { observedSets.append($0) },
             photoChangeDebounceNanoseconds: 5_000_000
         )
@@ -105,7 +114,10 @@ struct LinkedAlbumAutoSyncTests {
             isDemoMode: false,
             authorizationStatus: { .authorized },
             currentTargets: { [linkedA, linkedB] },
-            runSync: { item, trigger in syncedTriggers.append((item.key, trigger)) },
+            runSync: { item, trigger in
+                syncedTriggers.append((item.key, trigger))
+                return true
+            },
             onObservedAlbumIdsChanged: { _ in },
             photoChangeDebounceNanoseconds: 30_000_000
         )
@@ -155,6 +167,7 @@ struct LinkedAlbumAutoSyncTests {
                     }
                 }
                 activeConcurrent -= 1
+                return true
             },
             onObservedAlbumIdsChanged: { _ in },
             photoChangeDebounceNanoseconds: 5_000_000
@@ -198,7 +211,10 @@ struct LinkedAlbumAutoSyncTests {
             isDemoMode: false,
             authorizationStatus: { .authorized },
             currentTargets: { [target] },
-            runSync: { _, trigger in autoRuns.append(trigger) },
+            runSync: { _, trigger in
+                autoRuns.append(trigger)
+                return true
+            },
             onObservedAlbumIdsChanged: { _ in },
             photoChangeDebounceNanoseconds: 5_000_000
         )
@@ -240,10 +256,12 @@ struct LinkedAlbumAutoSyncTests {
                 startedGate = nil
                 do {
                     try await Task.sleep(nanoseconds: 5_000_000_000)
+                    return true
                 } catch {
                     wasCancelled = true
                     cancelledGate?.resume()
                     cancelledGate = nil
+                    return false
                 }
             },
             onObservedAlbumIdsChanged: { observedHistory.append($0) },
@@ -282,7 +300,10 @@ struct LinkedAlbumAutoSyncTests {
             isDemoMode: false,
             authorizationStatus: { .authorized },
             currentTargets: { [target] },
-            runSync: { _, trigger in runs.append(trigger) },
+            runSync: { _, trigger in
+                runs.append(trigger)
+                return true
+            },
             onObservedAlbumIdsChanged: { observedHistory.append($0) },
             now: { currentTime },
             photoChangeDebounceNanoseconds: 5_000_000,
@@ -324,7 +345,10 @@ struct LinkedAlbumAutoSyncTests {
             authorizationStatus: { .authorized },
             currentTargets: { reachableTargets.value },
             observedAlbumIdsProvider: { Set(["alb-1", "alb-2"]) },
-            runSync: { item, _ in syncedKeys.append(item.key) },
+            runSync: { item, _ in
+                syncedKeys.append(item.key)
+                return true
+            },
             onObservedAlbumIdsChanged: { _ in },
             photoChangeDebounceNanoseconds: 5_000_000
         )
@@ -335,8 +359,104 @@ struct LinkedAlbumAutoSyncTests {
 
         // Bonjour discovers u2 while app is open -> catches up ONLY target2.
         reachableTargets.value = [target1, target2]
-        coordinator.handleConnectivityUpdated()
+        coordinator.handleConnectivityUpdated(reachableUnitIds: ["u1", "u2"])
         await coordinator.waitForIdle()
         #expect(syncedKeys == [target1.key, target2.key])
+    }
+
+    @Test("Offline unit with cached URL retries quietly once reachable while open, and normal refreshes never rescan completed albums")
+    func offlineCachedUrlRetriesOnReconnectWithoutScanningHealthyRefreshes() async {
+        let target = LinkedAlbumSyncTarget(unitId: "u1", album: makeAlbum(id: "alb-1", slug: "family", label: "Family"))
+        let isOnline = TestBox(false)
+        var attempts: [LinkedAlbumSyncTrigger] = []
+
+        let coordinator = LinkedAlbumAutoSyncCoordinator(
+            isDemoMode: false,
+            authorizationStatus: { .authorized },
+            currentTargets: { [target] },
+            runSync: { _, trigger in
+                attempts.append(trigger)
+                return isOnline.value
+            },
+            onObservedAlbumIdsChanged: { _ in },
+            photoChangeDebounceNanoseconds: 5_000_000
+        )
+
+        // 1. Activation while offline (cached URL exists) fails quietly and does NOT mark completed.
+        coordinator.handleDidBecomeActive()
+        await coordinator.waitForIdle()
+        #expect(attempts == [.foregroundActivation])
+
+        // 2. Refresh while u1 is still offline (not in reachableUnitIds) does NOT trigger a redundant retry.
+        coordinator.handleConnectivityUpdated(reachableUnitIds: ["other-unit"])
+        await coordinator.waitForIdle()
+        #expect(attempts.count == 1)
+
+        // 3. u1 comes back online with the exact same cached URL -> triggers ONE quiet catch-up retry!
+        isOnline.value = true
+        coordinator.handleConnectivityUpdated(reachableUnitIds: ["u1"])
+        await coordinator.waitForIdle()
+        #expect(attempts == [.foregroundActivation, .connectivityRestored])
+
+        // 4. Subsequent normal refreshes while healthy MUST NOT rescan already-completed linked albums.
+        coordinator.handleConnectivityUpdated(reachableUnitIds: ["u1"])
+        coordinator.handleConnectivityUpdated(reachableUnitIds: ["u1"])
+        await coordinator.waitForIdle()
+        #expect(attempts.count == 2)
+    }
+
+    @Test("AlbumSyncFlightGate enforces atomic skipIfBusy for background, serialized foreground handoff, and token-checked release")
+    func flightGateAtomicSingleFlightAndCancellationHandoff() async {
+        let gate = AlbumSyncFlightGate()
+        let urlWithSlash = URL(string: "http://192.0.2.20:8080/")!
+        let urlWithoutSlash = URL(string: "http://192.0.2.20:8080")!
+        let keyA = AlbumSyncFlightGate.makeKey(baseURL: urlWithSlash, albumSlug: "family")
+        let keyB = AlbumSyncFlightGate.makeKey(baseURL: urlWithoutSlash, albumSlug: "family")
+        #expect(keyA == keyB)
+
+        // 1. Flight 1 acquires ownership.
+        let token1 = await gate.acquire(key: keyA, mode: .waitForTurn)
+        #expect(token1 != nil)
+        #expect(gate.isActive(key: keyB))
+
+        // 2. Concurrent BG task (`.skipIfBusy`) is rejected atomically with nil.
+        let bgToken = await gate.acquire(key: keyB, mode: .skipIfBusy)
+        #expect(bgToken == nil)
+        #expect(gate.isActive(key: keyA))
+
+        // 3. Foreground Flight 2 waits cleanly for Flight 1 to unwind and release.
+        let flight2Acquired = TestBox<UInt64?>(nil)
+        let flight2Task = Task {
+            let tok = await gate.acquire(key: keyB, mode: .waitForTurn)
+            await MainActor.run { flight2Acquired.value = tok }
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        #expect(flight2Acquired.value == nil, "Flight 2 must wait until Flight 1 releases")
+
+        // 4. A third queued waiter cancelled before Flight 1 finishes returns nil cleanly without blocking Flight 2.
+        let cancelledWaiterTask = Task {
+            await gate.acquire(key: keyB, mode: .waitForTurn)
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        cancelledWaiterTask.cancel()
+        let cancelledResult = await cancelledWaiterTask.value
+        #expect(cancelledResult == nil)
+
+        // 5. Flight 1 releases -> Flight 2 immediately receives a distinct token.
+        gate.release(key: keyA, token: token1!)
+        await flight2Task.value
+        let token2 = flight2Acquired.value
+        #expect(token2 != nil)
+        #expect(token2 != token1)
+        #expect(gate.isActive(key: keyA))
+
+        // 6. Stale duplicate release with token1 MUST NOT clear Flight 2's active ownership!
+        gate.release(key: keyA, token: token1!)
+        #expect(gate.isActive(key: keyA))
+        #expect(await gate.acquire(key: keyA, mode: .skipIfBusy) == nil)
+
+        // 7. Flight 2 releases with its own token -> gate is now idle.
+        gate.release(key: keyB, token: token2!)
+        #expect(!gate.isActive(key: keyA))
     }
 }

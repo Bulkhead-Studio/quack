@@ -53,6 +53,162 @@ public struct LinkedAlbumSyncTarget: Equatable, Sendable {
     }
 }
 
+/// Acquisition policy for [`AlbumSyncFlightGate`].
+public enum AlbumSyncFlightMode: Equatable, Sendable {
+    /// Background (`BGProcessingTask`) skips immediately if any sync for the same key is active.
+    case skipIfBusy
+    /// Foreground (auto or manual) waits for any cancelling or finishing prior flight on the
+    /// same key before acquiring ownership, guaranteeing atomic single-flight handoff.
+    case waitForTurn
+}
+
+/// Atomic single-flight gate shared across foreground auto-sync, manual sync, and
+/// `BGProcessingTask` for the same `(display, album)` target.
+///
+/// Uses token-checked synchronous `release(key:token:)` (safe inside `defer`) so an older
+/// cancelled flight can never clear a newer flight's ownership, and `.skipIfBusy` checks and
+/// claims ownership inside one lock acquisition with zero TOCTOU gap.
+public final class AlbumSyncFlightGate: @unchecked Sendable {
+    private struct Waiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private let lock = NSLock()
+    private var activeTokenByKey: [String: UInt64] = [:]
+    private var waitersByKey: [String: [Waiter]] = [:]
+    private var nextId: UInt64 = 0
+
+    public init() {}
+
+    /// Canonical key normalizing trailing slashes on the display base URL.
+    public static func makeKey(baseURL: URL, albumSlug: String) -> String {
+        let normalizedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "\(normalizedBase)#\(albumSlug)"
+    }
+
+    public func isActive(key: String) -> Bool {
+        lock.withLock {
+            activeTokenByKey[key] != nil
+        }
+    }
+
+    private enum AcquireAttempt {
+        case acquired(UInt64)
+        case busySkip
+        case wait(UInt64)
+    }
+
+    private func tryAcquireOrPrepareWait(key: String, mode: AlbumSyncFlightMode) -> AcquireAttempt {
+        lock.withLock {
+            if activeTokenByKey[key] == nil {
+                nextId &+= 1
+                let token = nextId
+                activeTokenByKey[key] = token
+                return .acquired(token)
+            }
+            if mode == .skipIfBusy {
+                return .busySkip
+            }
+            nextId &+= 1
+            return .wait(nextId)
+        }
+    }
+
+    private func enqueueWaiterOrSignalReady(
+        key: String,
+        waiterId: UInt64,
+        continuation: CheckedContinuation<Bool, Never>
+    ) {
+        let immediate: Bool? = lock.withLock {
+            if Task.isCancelled {
+                return false
+            }
+            if activeTokenByKey[key] == nil {
+                return true
+            }
+            waitersByKey[key, default: []].append(Waiter(id: waiterId, continuation: continuation))
+            return nil
+        }
+        if let immediate {
+            continuation.resume(returning: immediate)
+        }
+    }
+
+    /// Atomically acquires ownership for `key`, returning a unique ownership token or `nil`
+    /// if busy under `.skipIfBusy` or if the calling task was cancelled while waiting.
+    public func acquire(key: String, mode: AlbumSyncFlightMode) async -> UInt64? {
+        while true {
+            if Task.isCancelled {
+                return nil
+            }
+            let waiterId: UInt64
+            switch tryAcquireOrPrepareWait(key: key, mode: mode) {
+            case .acquired(let token):
+                return token
+            case .busySkip:
+                return nil
+            case .wait(let id):
+                waiterId = id
+            }
+
+            let resumedNormally = await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    self.enqueueWaiterOrSignalReady(
+                        key: key,
+                        waiterId: waiterId,
+                        continuation: continuation
+                    )
+                }
+            } onCancel: {
+                self.cancelWaiter(key: key, waiterId: waiterId)
+            }
+
+            if !resumedNormally || Task.isCancelled {
+                return nil
+            }
+        }
+    }
+
+    /// Releases ownership strictly if `token` matches the active flight, then wakes the next
+    /// queued waiter (if any). Safe to invoke synchronously inside `defer`.
+    public func release(key: String, token: UInt64) {
+        let nextWaiter: CheckedContinuation<Bool, Never>? = lock.withLock {
+            guard activeTokenByKey[key] == token else {
+                return nil
+            }
+            activeTokenByKey.removeValue(forKey: key)
+            if var queue = waitersByKey[key], !queue.isEmpty {
+                let first = queue.removeFirst()
+                if queue.isEmpty {
+                    waitersByKey.removeValue(forKey: key)
+                } else {
+                    waitersByKey[key] = queue
+                }
+                return first.continuation
+            }
+            return nil
+        }
+        nextWaiter?.resume(returning: true)
+    }
+
+    private func cancelWaiter(key: String, waiterId: UInt64) {
+        let cancelled: CheckedContinuation<Bool, Never>? = lock.withLock {
+            if var queue = waitersByKey[key], let idx = queue.firstIndex(where: { $0.id == waiterId }) {
+                let entry = queue.remove(at: idx)
+                if queue.isEmpty {
+                    waitersByKey.removeValue(forKey: key)
+                } else {
+                    waitersByKey[key] = queue
+                }
+                return entry.continuation
+            }
+            return nil
+        }
+        cancelled?.resume(returning: false)
+    }
+}
+
 /// Deterministic foreground catch-up & PhotoKit change-triggered scheduler for linked Apple
 /// Photos albums.
 ///
@@ -63,11 +219,16 @@ public struct LinkedAlbumSyncTarget: Equatable, Sendable {
 /// - **Single-flight per `(unitId, albumId)`:** prevents duplicate or reentrant uploads across
 ///   foreground catch-up, PhotoKit change bursts, and manual syncs, while coalescing mid-sync
 ///   changes into one bounded follow-up delta pass.
+/// - **Offline -> reachable retry:** a target whose activation catch-up failed offline (even with
+///   a cached URL) retries quietly once that unit proves reachable again, while already-completed
+///   targets skip normal refreshes.
 /// - **Stale-link cancellation:** immediately cancels pending/in-flight auto-syncs and unregisters
 ///   observation when albums are unlinked, units are forgotten, or the app enters background.
 @MainActor
 public final class LinkedAlbumAutoSyncCoordinator {
-    public typealias RunSyncHandler = @MainActor (LinkedAlbumSyncTarget, LinkedAlbumSyncTrigger) async -> Void
+    /// Returns `true` when the sync completed cleanly, or `false` when it failed transiently
+    /// (e.g. display offline) so a subsequent reconnect can quietly retry.
+    public typealias RunSyncHandler = @MainActor (LinkedAlbumSyncTarget, LinkedAlbumSyncTrigger) async -> Bool
 
     private let isDemoMode: Bool
     private let authorizationStatus: @MainActor () -> PhotoLibraryAuthorizationState
@@ -88,7 +249,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
     private var photoChangeDebounceTask: Task<Void, Never>?
     private var pendingDebouncedAlbumIds: Set<String> = []
     private var lastForegroundCatchUpAt: Date?
-    private var attemptedKeysInForegroundSession: Set<LinkedAlbumSyncKey> = []
+    private var completedKeysInForegroundSession: Set<LinkedAlbumSyncKey> = []
     private var lastReportedObservedIds: Set<String> = []
 
     public init(
@@ -135,7 +296,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
             return
         }
         lastForegroundCatchUpAt = currentTime
-        attemptedKeysInForegroundSession.removeAll()
+        completedKeysInForegroundSession.removeAll()
 
         let targets = currentTargets()
         triggerTargets(targets, trigger: .foregroundActivation)
@@ -146,7 +307,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
     public func handleDidEnterBackground() {
         isForegroundActive = false
         lastForegroundCatchUpAt = nil
-        attemptedKeysInForegroundSession.removeAll()
+        completedKeysInForegroundSession.removeAll()
         photoChangeDebounceTask?.cancel()
         photoChangeDebounceTask = nil
         pendingDebouncedAlbumIds.removeAll()
@@ -179,7 +340,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
             photoChangeDebounceTask = nil
         }
         pendingRerunKeys.formIntersection(validKeys)
-        attemptedKeysInForegroundSession.formIntersection(validKeys)
+        completedKeysInForegroundSession.formIntersection(validKeys)
 
         for (key, entry) in activeAutoTasks where !validKeys.contains(key) {
             entry.task.cancel()
@@ -191,17 +352,27 @@ public final class LinkedAlbumAutoSyncCoordinator {
         syncObserverRegistration()
     }
 
-    /// Called when Bonjour / flock refresh resolves routes while the app is open: catches up
-    /// linked albums on newly reachable units without re-syncing targets already checked in this
-    /// foreground session.
-    public func handleConnectivityUpdated() {
+    /// Called when one or more units prove reachable while the app is open: catches up linked
+    /// albums on those reachable units that have NOT yet completed cleanly in this foreground
+    /// session (covering both newly discovered units AND units with cached URLs whose initial
+    /// catch-up failed while offline), without re-scanning already-completed units on normal
+    /// refreshes.
+    public func handleConnectivityUpdated(reachableUnitIds: Set<String>? = nil) {
         handleLinksChanged()
         guard !isDemoMode, isForegroundActive, authorizationStatus().allowsAutomaticSync else {
             return
         }
-        let newlyReachable = currentTargets().filter { !attemptedKeysInForegroundSession.contains($0.key) }
-        guard !newlyReachable.isEmpty else { return }
-        triggerTargets(newlyReachable, trigger: .connectivityRestored)
+        let pendingForReachableUnits = currentTargets().filter { target in
+            guard !completedKeysInForegroundSession.contains(target.key) else {
+                return false
+            }
+            if let reachableUnitIds {
+                return reachableUnitIds.contains(target.unitId)
+            }
+            return true
+        }
+        guard !pendingForReachableUnits.isEmpty else { return }
+        triggerTargets(pendingForReachableUnits, trigger: .connectivityRestored)
     }
 
     /// Coalesces PhotoKit change notifications strictly for currently linked album IDs while the
@@ -241,15 +412,17 @@ public final class LinkedAlbumAutoSyncCoordinator {
         }
         manualKeys.insert(key)
         inFlightKeys.insert(key)
-        attemptedKeysInForegroundSession.insert(key)
         return true
     }
 
     /// Releases manual sync ownership and runs one quiet follow-up delta pass if a PhotoKit
     /// change arrived while the manual sync was in progress.
-    public func endManualSync(for key: LinkedAlbumSyncKey) {
+    public func endManualSync(for key: LinkedAlbumSyncKey, succeeded: Bool = true) {
         manualKeys.remove(key)
         inFlightKeys.remove(key)
+        if succeeded {
+            completedKeysInForegroundSession.insert(key)
+        }
         syncObserverRegistration()
 
         guard !isDemoMode,
@@ -301,7 +474,6 @@ public final class LinkedAlbumAutoSyncCoordinator {
         }
         for target in targets {
             let key = target.key
-            attemptedKeysInForegroundSession.insert(key)
             if inFlightKeys.contains(key) {
                 if case .photoLibraryChange = trigger {
                     pendingRerunKeys.insert(key)
@@ -335,7 +507,15 @@ public final class LinkedAlbumAutoSyncCoordinator {
                   let freshTarget = self.currentTargets().first(where: { $0.key == key }) else {
                 return
             }
-            await self.runSync(freshTarget, trigger)
+            let succeeded = await self.runSync(freshTarget, trigger)
+            guard !Task.isCancelled, self.activeAutoTasks[key]?.generation == myGen else {
+                return
+            }
+            if succeeded {
+                self.completedKeysInForegroundSession.insert(key)
+            } else {
+                self.completedKeysInForegroundSession.remove(key)
+            }
         }
         activeAutoTasks[key] = (generation: myGen, task: task)
     }
