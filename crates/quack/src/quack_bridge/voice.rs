@@ -1085,10 +1085,12 @@ impl Drop for VoiceActivity {
     }
 }
 
-/// Bounded 20 ms PCM16 frame buffer between the capture/wake thread and the Gemini Live uplink.
-/// 256 frames = 5.12 s (~160 KiB peak), ensuring one-shot wake-word + continuous prompt audio
-/// never drops frames even during slow/cold TLS + WebSocket handshakes.
+/// Steady-state uplink bound (5.12 s at 20 ms per frame).
 pub const LIVE_VOICE_PCM_CHANNEL_CAPACITY: usize = 256;
+const RECOVERY_REPLAY_LIMIT: usize = LIVE_VOICE_PCM_CHANNEL_CAPACITY / 2;
+// One 15 s connection plus 10 s setup, recovery replay, pre-roll and endpoint markers.
+const STARTUP_UPLINK_CAPACITY: usize =
+    25_000 / audio::FRAME_MS as usize + RECOVERY_REPLAY_LIMIT + 32;
 
 /// Maximum PCM16 bytes coalesced into a single uplink burst when draining queued cold-connect
 /// backlog (16,000 B = 500 ms at 16 kHz mono PCM16). Steady-state live frames flush immediately at
@@ -1324,6 +1326,33 @@ enum VoiceUplink {
     EndOfSpeech(u64),
 }
 
+/// A single FIFO keeps endpoints ordered with PCM. As setup audio drains, give
+/// live capture 32 slots of slack and never restore the larger startup budget.
+struct UplinkBudget(std::sync::atomic::AtomicUsize);
+
+impl UplinkBudget {
+    fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(STARTUP_UPLINK_CAPACITY))
+    }
+
+    fn draining(&self, queued: usize) {
+        if self.0.load(Ordering::Relaxed) > LIVE_VOICE_PCM_CHANNEL_CAPACITY {
+            self.0.fetch_min((queued + 32).max(LIVE_VOICE_PCM_CHANNEL_CAPACITY), Ordering::Release);
+        }
+    }
+
+    fn reserve<'a>(
+        &self,
+        tx: &'a tokio::sync::mpsc::Sender<VoiceUplink>,
+    ) -> Result<tokio::sync::mpsc::Permit<'a, VoiceUplink>, tokio::sync::mpsc::error::TrySendError<()>> {
+        let permit = tx.try_reserve()?;
+        if tx.max_capacity() - tx.capacity() > self.0.load(Ordering::Acquire) {
+            return Err(tokio::sync::mpsc::error::TrySendError::Full(()));
+        }
+        Ok(permit)
+    }
+}
+
 /// Ownership state of the active post-AEC barge-in VAD telemetry window across turn boundaries
 /// and post-`TurnComplete` buffered audio drain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1484,6 +1513,7 @@ impl BargeInVadWindowState {
 /// and instant (<1 ms) local Stop / barge-in cancellation.
 pub struct LiveVoiceTurnHandle {
     pcm_tx: tokio::sync::mpsc::Sender<VoiceUplink>,
+    uplink_budget: Arc<UplinkBudget>,
     memory_capture: Arc<Mutex<VoiceCapture>>,
     memory_input_blocked: Arc<AtomicBool>,
     dialogue_tx: std::sync::mpsc::Sender<UiCommand>,
@@ -1722,8 +1752,9 @@ impl LiveVoiceTurnHandle {
         if marker != 0
             && !self.cancel.load(Ordering::Acquire)
             && !self.memory_input_blocked.load(Ordering::Acquire)
+            && let Ok(permit) = self.uplink_budget.reserve(&self.pcm_tx)
         {
-            let _ = self.pcm_tx.try_send(VoiceUplink::EndOfSpeech(marker));
+            permit.send(VoiceUplink::EndOfSpeech(marker));
         }
     }
 
@@ -1731,14 +1762,16 @@ impl LiveVoiceTurnHandle {
     /// Reserves half of [`LIVE_VOICE_PCM_CHANNEL_CAPACITY`] for live capture frames during cold
     /// reconnect so `dropped_pcm_frames` stays strictly `0`.
     pub fn push_recovery_replay(&self, frames: &[audio::CaptureFrame]) -> usize {
-        const RESERVE_HEADROOM: usize = LIVE_VOICE_PCM_CHANNEL_CAPACITY / 2;
+        let replay_slots = || {
+            RECOVERY_REPLAY_LIMIT.saturating_sub(self.pcm_tx.max_capacity() - self.pcm_tx.capacity())
+        };
         if frames.is_empty()
             || self.cancel.load(Ordering::Acquire)
             || self.memory_input_blocked.load(Ordering::Acquire)
         {
             return 0;
         }
-        let available = self.pcm_tx.capacity().saturating_sub(RESERVE_HEADROOM);
+        let available = replay_slots();
         if available == 0 {
             return 0;
         }
@@ -1747,7 +1780,7 @@ impl LiveVoiceTurnHandle {
         let mut pushed = 0usize;
         let mut replay_bytes = 0usize;
         for frame in slice {
-            if self.pcm_tx.capacity() <= RESERVE_HEADROOM {
+            if replay_slots() == 0 {
                 break;
             }
             self.push_capture_frame(frame, true);
@@ -1795,7 +1828,7 @@ impl LiveVoiceTurnHandle {
         for &s in samples {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        match self.pcm_tx.try_reserve() {
+        match self.uplink_budget.reserve(&self.pcm_tx) {
             Ok(admitted) => {
                 // Hold memory_capture lock across input_blocked check, push, and non-blocking
                 // channel send so seal_and_block_input strictly linearizes uplink cutoff.
@@ -2311,8 +2344,9 @@ impl QuackApplianceController {
         };
         let device_room = self.device_room.clone();
 
-        let (pcm_tx, mut pcm_rx) =
-            tokio::sync::mpsc::channel::<VoiceUplink>(LIVE_VOICE_PCM_CHANNEL_CAPACITY);
+        let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::channel::<VoiceUplink>(STARTUP_UPLINK_CAPACITY);
+        let uplink_budget = Arc::new(UplinkBudget::new());
+        let drain_budget = Arc::clone(&uplink_budget);
         let cancel = Arc::new(AtomicBool::new(false));
         let preserve_resume = Arc::new(AtomicBool::new(false));
         let speech_seen_before_idle = Arc::new(AtomicBool::new(false));
@@ -3355,6 +3389,7 @@ impl QuackApplianceController {
                 }
                 let mut pending = None;
                 loop {
+                    drain_budget.draining(pcm_rx.len());
                     let packet = match pending.take() {
                         Some(marker) => marker,
                         None => match pcm_rx.recv().await {
@@ -3518,7 +3553,6 @@ impl QuackApplianceController {
             let mut idle_timeout_closed = false;
             let mut outcome_ok = true;
             let session_resumed_from_token = timer.trace.resumed;
-            let mut turn_was_resumed = session_resumed_from_token;
             was_resumed_bg.store(session_resumed_from_token, Ordering::Release);
             let mut provider_responded_in_turn = false;
             let mut saw_user_input_transcript = false;
@@ -6069,7 +6103,6 @@ impl QuackApplianceController {
                                 spurious_pre_output_interrupt = true;
                                 wedged_signal_bg.store(true, Ordering::Release);
                             } else {
-                                turn_was_resumed = true;
                                 provider_responded_in_turn = false;
                                 saw_user_input_transcript = false;
                                 saw_input_transcript_bg.store(false, Ordering::Release);
@@ -6542,7 +6575,6 @@ impl QuackApplianceController {
                                 wake_mode_owned.as_deref(),
                             );
                             timer.mark_ws_ready();
-                            turn_was_resumed = true;
                             thinking_from_provisional_eos = false;
                             let preserve_barge_in_fence = barge_in_fence_until_input
                                 && !saw_user_input_transcript
@@ -7077,6 +7109,7 @@ impl QuackApplianceController {
 
         Ok(LiveVoiceTurnHandle {
             pcm_tx,
+            uplink_budget,
             memory_capture,
             memory_input_blocked,
             dialogue_tx,
@@ -8743,6 +8776,36 @@ fn build_committed_tool_pill(
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn uplink_capacity_is_bounded_and_only_shrinks_after_setup() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(STARTUP_UPLINK_CAPACITY);
+        let budget = UplinkBudget::new();
+        let fill = || {
+            let mut admitted = 0;
+            while let Ok(slot) = budget.reserve(&tx) {
+                slot.send(VoiceUplink::Pcm(vec![]));
+                admitted += 1;
+            }
+            admitted
+        };
+        assert_eq!(fill(), STARTUP_UPLINK_CAPACITY);
+        for _ in 0..100 {
+            rx.try_recv().unwrap();
+        }
+        budget.draining(rx.len());
+        assert_eq!(fill(), 32, "a stalled drain cannot refill the startup buffer");
+        while rx.try_recv().is_ok() {}
+        budget.draining(0);
+        assert_eq!(fill(), LIVE_VOICE_PCM_CHANNEL_CAPACITY);
+        budget.draining(rx.len());
+        assert_eq!(fill(), 0);
+        drop(rx);
+        assert!(matches!(
+            budget.reserve(&tx),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
+        ));
+    }
 
     #[test]
     fn tool_reply_language_uses_only_unambiguous_current_turn_evidence() {
