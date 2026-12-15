@@ -934,8 +934,7 @@ case "$cmd" in
                             "$BUILDER_IMAGE" \
                             python3 /work/tools/quack-e2e.py --merge-shards "${container_shard_dirs[@]}" --out /sim-out || shard_rc=1
                     else
-                        local merge_owner_env=()
-                        local merge_host_owner
+                        merge_owner_env=()
                         merge_host_owner="$(sim_host_owner)"
                         if [[ -n "$merge_host_owner" ]]; then
                             merge_owner_env=(-e "QUACK_SIM_HOST_OWNER=$merge_host_owner")
