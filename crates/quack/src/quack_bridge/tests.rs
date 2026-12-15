@@ -6427,7 +6427,7 @@ mod wave2_bridge_tests {
                 "DialServer::state must stay locked across inactive stop_revision increment"
             );
             entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         });
         let ctrl_worker = Arc::clone(&controller);
         let worker_1 = std::thread::spawn(move || {
@@ -6440,15 +6440,15 @@ mod wave2_bridge_tests {
                 "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkDuckSng01"
             ),
         ));
-        let mut post_task = post_task;
-        let blocked = controller.tokio_rt.block_on(async {
-            tokio::time::timeout(Duration::from_millis(40), &mut post_task).await
-        });
+        // The DIAL handler can block the Tokio timer driver on the very lock
+        // this test holds. Keep the observation window on the test thread.
+        std::thread::sleep(Duration::from_millis(40));
+        let blocked = !post_task.is_finished();
+        release_tx.send(()).unwrap();
         assert!(
-            blocked.is_err(),
+            blocked,
             "concurrent POST /apps/YouTube must block on DialServer::state until stop_revision bumps"
         );
-        release_tx.send(()).unwrap();
         let stop_res_1 = worker_1.join().unwrap();
         assert_eq!(stop_res_1, Some(s1 + 1));
         let post_resp_1 = controller.tokio_rt.block_on(post_task).unwrap();
@@ -6549,27 +6549,24 @@ mod wave2_bridge_tests {
                 "stop_youtube_receiver must hold DialServer::state across stop_revision bump"
             );
             entered3_tx.send(()).unwrap();
-            release3_rx.recv().unwrap();
+            release3_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         });
         let ctrl_worker_3 = Arc::clone(&controller);
         let worker_3 = std::thread::spawn(move || ctrl_worker_3.stop_youtube_receiver());
         entered3_rx.recv().unwrap();
-        let mut post_task_3 = controller.tokio_rt.spawn(send_dial_http(
+        let post_task_3 = controller.tokio_rt.spawn(send_dial_http(
             dial_addr,
             format!(
                 "POST /apps/YouTube HTTP/1.1\r\nHost: {dial_addr}\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nv=qkPasta0003"
             ),
         ));
+        std::thread::sleep(Duration::from_millis(40));
+        let blocked = !post_task_3.is_finished();
+        release3_tx.send(()).unwrap();
         assert!(
-            controller
-                .tokio_rt
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_millis(40), &mut post_task_3).await
-                })
-                .is_err(),
+            blocked,
             "concurrent POST must block on DialServer::state during stop_youtube_receiver"
         );
-        release3_tx.send(()).unwrap();
         let rev_after_recv_stop = worker_3.join().unwrap();
         assert_eq!(rev_after_recv_stop, s3 + 1);
         assert!(!crate::youtube_player::take_stop_requested());
