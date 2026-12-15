@@ -566,7 +566,16 @@ run_container_e2e_shard() {
         character_mount=(-v "$(quack_realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
     fi
 
-    quack_ensure_apple_volume "${QUACK_WEBRTC_VOL:-quack-webrtc}" "${QUACK_WEBRTC_VOL_SIZE:-512M}"
+    local webrtc_mount=()
+    local webrtc_env=()
+    if [[ "$CONTAINER_RT" == "container" ]]; then
+        quack_ensure_apple_volume "${QUACK_WEBRTC_VOL:-quack-webrtc}" "${QUACK_WEBRTC_VOL_SIZE:-512M}"
+        webrtc_mount=(-v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache:ro")
+        webrtc_env=(-e "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib")
+    elif [[ -d "$WEBRTC_CACHE/prefix/lib" ]]; then
+        webrtc_mount=(-v "$WEBRTC_CACHE:/webrtc-cache:ro")
+        webrtc_env=(-e "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib")
+    fi
     service_env_args
 
     local shard_args=(--mcp "http://127.0.0.1:${cport}/mcp" --out /sim-out --ipc-dir /tmp/sim-ipc --presence-fixture)
@@ -589,6 +598,9 @@ cleanup_in_container() {
     fi
     kill "$sim_pid" 2>/dev/null || true
     wait "$sim_pid" 2>/dev/null || true
+    if [[ -n "${QUACK_SIM_HOST_OWNER:-}" ]]; then
+        chown -R "$QUACK_SIM_HOST_OWNER" /sim-out 2>/dev/null || true
+    fi
     return "$rc"
 }
 trap cleanup_in_container EXIT
@@ -616,17 +628,24 @@ python3 /work/tools/quack-e2e.py "$@"
 RUNNER
 )
 
-    container run --rm --name "$cname" --platform linux/arm64 \
-        -c "${QUACK_SIM_CONTAINER_CPUS:-4}" \
-        -m "${QUACK_SIM_CONTAINER_MEM:-3G}" \
+    local rt_limits=()
+    local owner_env=()
+    if [[ "$CONTAINER_RT" == "container" ]]; then
+        rt_limits=(-c "${QUACK_SIM_CONTAINER_CPUS:-4}" -m "${QUACK_SIM_CONTAINER_MEM:-3G}")
+    else
+        owner_env=(-e "QUACK_SIM_HOST_OWNER=$(id -u):$(id -g)")
+    fi
+    "$CONTAINER_RT" run --rm --name "$cname" --platform linux/arm64 \
+        ${rt_limits[@]+"${rt_limits[@]}"} \
         ${SERVICE_ENV_ARGS[@]+"${SERVICE_ENV_ARGS[@]}"} \
         -v "$PWD:/work:ro" \
         -v "$host_bin:/sim-bin/quack:ro" \
-        -v "${QUACK_WEBRTC_VOL:-quack-webrtc}:/webrtc-cache:ro" \
+        ${webrtc_mount[@]+"${webrtc_mount[@]}"} \
         -v "$(quack_realpath "$shard_out"):/sim-out" \
         ${character_mount[@]+"${character_mount[@]}"} \
         -w /work \
-        -e LD_LIBRARY_PATH=/webrtc-cache/prefix/lib \
+        ${webrtc_env[@]+"${webrtc_env[@]}"} \
+        ${owner_env[@]+"${owner_env[@]}"} \
         -e QUACK_QA_FIXTURES=1 \
         -e QUACK_REPO_ROOT=/work \
         -e QUACK_SIM_PORT="$cport" \
@@ -827,7 +846,14 @@ case "$cmd" in
         mkdir -p "$out_dir"
         rm -f "$out_dir/sim-attestation.json"
 
-        if [[ "$CONTAINER_RT" == "container" ]] && ! "$keep_alive"; then
+        use_in_container_e2e=false
+        if [[ "$CONTAINER_RT" == "container" ]] || [[ "${QUACK_SIM_IN_CONTAINER:-0}" == "1" ]]; then
+            use_in_container_e2e=true
+        elif ! gst-inspect-1.0 vp9enc >/dev/null 2>&1 || ! python3 -c 'from PIL import Image' >/dev/null 2>&1; then
+            use_in_container_e2e=true
+        fi
+
+        if "$use_in_container_e2e" && ! "$keep_alive"; then
             if (( shards == 1 )); then
                 run_container_e2e_shard "$CONTAINER" "$PORT" "$out_dir" "$host_bin"
             else
@@ -873,13 +899,24 @@ case "$cmd" in
                     fi
                 done
                 if "$all_reports_present"; then
-                    container run --rm --platform linux/arm64 \
-                        -c 4 -m 2G \
-                        -v "$PWD:/work:ro" \
-                        -v "$(quack_realpath "$out_dir"):/sim-out" \
-                        -w /work \
-                        "$BUILDER_IMAGE" \
-                        python3 /work/tools/quack-e2e.py --merge-shards "${container_shard_dirs[@]}" --out /sim-out || shard_rc=1
+                    if [[ "$CONTAINER_RT" == "container" ]]; then
+                        container run --rm --platform linux/arm64 \
+                            -c 4 -m 2G \
+                            -v "$PWD:/work:ro" \
+                            -v "$(quack_realpath "$out_dir"):/sim-out" \
+                            -w /work \
+                            "$BUILDER_IMAGE" \
+                            python3 /work/tools/quack-e2e.py --merge-shards "${container_shard_dirs[@]}" --out /sim-out || shard_rc=1
+                    else
+                        "$CONTAINER_RT" run --rm --platform linux/arm64 \
+                            -v "$PWD:/work:ro" \
+                            -v "$(quack_realpath "$out_dir"):/sim-out" \
+                            -w /work \
+                            -e "QUACK_SIM_HOST_OWNER=$(id -u):$(id -g)" \
+                            "$BUILDER_IMAGE" \
+                            bash -c 'python3 /work/tools/quack-e2e.py "$@" ; rc=$?; chown -R "$QUACK_SIM_HOST_OWNER" /sim-out 2>/dev/null || true; exit $rc' -- \
+                            --merge-shards "${container_shard_dirs[@]}" --out /sim-out || shard_rc=1
+                    fi
                 fi
                 if (( shard_rc != 0 )); then
                     exit "$shard_rc"
