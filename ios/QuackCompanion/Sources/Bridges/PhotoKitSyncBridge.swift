@@ -178,6 +178,33 @@ public actor PhotoKitSyncBridge {
     private var placeCache: [String: CachedCoarsePlace] = [:]
     private var lastGeocodeAt: Date = .distantPast
     private var focalSupportByEndpoint: [String: FocalSupportCacheEntry] = [:]
+    private var inFlightSyncKeys: Set<String> = []
+
+    /// Reads current Photo Library authorization state without ever prompting the user.
+    public nonisolated static func authorizationState() -> PhotoLibraryAuthorizationState {
+        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+        case .authorized:
+            return .authorized
+        case .limited:
+            return .limited
+        case .denied:
+            return .denied
+        case .restricted:
+            return .restricted
+        case .notDetermined:
+            return .notDetermined
+        @unknown default:
+            return .notDetermined
+        }
+    }
+
+    public func isSyncInFlight(baseURL: URL, albumSlug: String) -> Bool {
+        inFlightSyncKeys.contains(syncFlightKey(baseURL: baseURL, albumSlug: albumSlug))
+    }
+
+    private func syncFlightKey(baseURL: URL, albumSlug: String) -> String {
+        "\(baseURL.absoluteString)#\(albumSlug)"
+    }
 
     public init() {
         let config = URLSessionConfiguration.default
@@ -227,6 +254,11 @@ public actor PhotoKitSyncBridge {
         let wrappedTask = UncheckedSendableBGTask(task: task)
 
         let syncTask = Task {
+            guard authorizationState().allowsAutomaticSync else {
+                wrappedTask.task.setTaskCompleted(success: true)
+                return
+            }
+
             let jobs: [(unit: SavedUnit, baseURL: URL, token: String)] = await MainActor.run {
                 let store = UnitStore()
                 return store.savedUnits.compactMap { unit in
@@ -254,6 +286,12 @@ public actor PhotoKitSyncBridge {
                     if Task.isCancelled {
                         allSucceeded = false
                         break
+                    }
+                    if await PhotoKitSyncBridge.shared.isSyncInFlight(
+                        baseURL: job.baseURL,
+                        albumSlug: album.slug
+                    ) {
+                        continue
                     }
                     do {
                         let summary = try await PhotoKitSyncBridge.shared.syncAlbum(
@@ -529,6 +567,10 @@ public actor PhotoKitSyncBridge {
         bearerToken: String,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary {
+        let flightKey = syncFlightKey(baseURL: baseURL, albumSlug: album.slug)
+        inFlightSyncKeys.insert(flightKey)
+        defer { inFlightSyncKeys.remove(flightKey) }
+
         progressHandler(
             SyncProgress(
                 albumSlug: album.slug,
@@ -1300,5 +1342,160 @@ public actor PhotoKitSyncBridge {
         let folded = value.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US"))
         let cleaned = sanitizeHeader(folded)
         return String(cleaned.unicodeScalars.filter { $0.isASCII && $0.value >= 32 && $0.value <= 126 })
+    }
+}
+
+/// Scoped `PHPhotoLibraryChangeObserver` that watches ONLY currently linked Apple Photos album
+/// identifiers while the companion app is active and Photo Library access is already granted.
+///
+/// Guarantees:
+/// - Never calls `PHPhotoLibrary.requestAuthorization` (zero permission prompts).
+/// - Unregisters immediately when no linked albums remain, authorization is absent, or `stop()` runs.
+/// - Emits only linked collection identifiers whose image membership changed; logs counts only.
+final class PhotoKitLinkedAlbumObserver: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sendable {
+    private static let logger = Logger(subsystem: "org.projectquack.companion", category: "PhotoKitObserver")
+
+    private struct TrackedCollection {
+        var collection: PHAssetCollection
+        var assets: PHFetchResult<PHAsset>
+    }
+
+    private let lock = NSLock()
+    private let onLinkedAlbumsChanged: @Sendable (Set<String>) -> Void
+    private var isRegistered = false
+    private var trackedAlbumIds: Set<String> = []
+    private var trackedCollections: [String: TrackedCollection] = [:]
+
+    init(onLinkedAlbumsChanged: @escaping @Sendable (Set<String>) -> Void) {
+        self.onLinkedAlbumsChanged = onLinkedAlbumsChanged
+        super.init()
+    }
+
+    deinit {
+        stop()
+    }
+
+    func updateTrackedAlbumIds(_ albumIds: Set<String>) {
+        guard !albumIds.isEmpty, PhotoKitSyncBridge.authorizationState().allowsAutomaticSync else {
+            stop()
+            return
+        }
+
+        let idsToFetch: [String]
+        let needsRegister: Bool
+        lock.lock()
+        trackedAlbumIds = albumIds
+        for staleId in trackedCollections.keys where !albumIds.contains(staleId) {
+            trackedCollections.removeValue(forKey: staleId)
+        }
+        idsToFetch = albumIds.filter { trackedCollections[$0] == nil }
+        needsRegister = !isRegistered
+        if needsRegister {
+            isRegistered = true
+        }
+        lock.unlock()
+
+        if !idsToFetch.isEmpty {
+            let fetched = Self.fetchCollections(for: idsToFetch)
+            lock.lock()
+            for (id, entry) in fetched where trackedAlbumIds.contains(id) {
+                trackedCollections[id] = entry
+            }
+            lock.unlock()
+        }
+
+        if needsRegister {
+            PHPhotoLibrary.shared().register(self)
+            Self.logger.info("Registered linked-album PhotoKit observer (albums=\(albumIds.count, privacy: .public))")
+        }
+    }
+
+    func stop() {
+        let shouldUnregister: Bool
+        lock.lock()
+        shouldUnregister = isRegistered
+        isRegistered = false
+        trackedAlbumIds.removeAll()
+        trackedCollections.removeAll()
+        lock.unlock()
+
+        if shouldUnregister {
+            PHPhotoLibrary.shared().unregisterChangeObserver(self)
+            Self.logger.info("Unregistered linked-album PhotoKit observer")
+        }
+    }
+
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        guard PhotoKitSyncBridge.authorizationState().allowsAutomaticSync else {
+            stop()
+            return
+        }
+
+        var changedIds = Set<String>()
+        let missingIds: [String]
+
+        lock.lock()
+        guard isRegistered, !trackedAlbumIds.isEmpty else {
+            lock.unlock()
+            return
+        }
+        for (albumId, var entry) in trackedCollections {
+            var albumChanged = false
+            if let assetDetails = changeInstance.changeDetails(for: entry.assets) {
+                entry.assets = assetDetails.fetchResultAfterChanges
+                if !assetDetails.hasIncrementalChanges
+                    || !assetDetails.insertedObjects.isEmpty
+                    || !assetDetails.removedObjects.isEmpty
+                    || !assetDetails.changedObjects.isEmpty {
+                    albumChanged = true
+                }
+            }
+            if let collectionDetails = changeInstance.changeDetails(for: entry.collection) {
+                if let updated = collectionDetails.objectAfterChanges {
+                    entry.collection = updated
+                }
+                if collectionDetails.objectWasDeleted || collectionDetails.assetContentChanged {
+                    albumChanged = true
+                }
+            }
+            trackedCollections[albumId] = entry
+            if albumChanged {
+                changedIds.insert(albumId)
+            }
+        }
+        missingIds = trackedAlbumIds.filter { trackedCollections[$0] == nil }
+        lock.unlock()
+
+        if !missingIds.isEmpty {
+            let newlyAccessible = Self.fetchCollections(for: missingIds)
+            if !newlyAccessible.isEmpty {
+                lock.lock()
+                for (id, entry) in newlyAccessible where trackedAlbumIds.contains(id) {
+                    trackedCollections[id] = entry
+                    changedIds.insert(id)
+                }
+                lock.unlock()
+            }
+        }
+
+        if !changedIds.isEmpty {
+            Self.logger.info("Detected PhotoKit change in \(changedIds.count, privacy: .public) linked album(s)")
+            onLinkedAlbumsChanged(changedIds)
+        }
+    }
+
+    private static func fetchCollections(for ids: [String]) -> [String: TrackedCollection] {
+        guard !ids.isEmpty else { return [:] }
+        let collections = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: ids, options: nil)
+        let imageOptions = PHFetchOptions()
+        imageOptions.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+
+        var result: [String: TrackedCollection] = [:]
+        result.reserveCapacity(collections.count)
+        collections.enumerateObjects { collection, _, _ in
+            let assets = PHAsset.fetchAssets(in: collection, options: imageOptions)
+            result[collection.localIdentifier] = TrackedCollection(collection: collection, assets: assets)
+        }
+        return result
     }
 }

@@ -51,12 +51,31 @@ final class FlockCoordinator {
     private var discoveryDebounceTask: Task<Void, Never>?
     private var pathWakeupTask: Task<Void, Never>?
     private var didHydrateCache = false
+    @ObservationIgnored private var linkedAlbumAutoSync: LinkedAlbumAutoSyncCoordinator?
+    @ObservationIgnored private var photoLibraryObserver: PhotoKitLinkedAlbumObserver?
+    @ObservationIgnored private let photoAuthorizationProvider: @MainActor () -> PhotoLibraryAuthorizationState
+    @ObservationIgnored private let photoAlbumSyncExecutor: @MainActor (LinkedAlbum, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary
+    @ObservationIgnored private let linkedAlbumObserverHandler: (@MainActor (Set<String>) -> Void)?
 
     init(
         unitStore: UnitStore = UnitStore(),
         apiClient: any QuackAPIClientProtocol = QuackAPIClient.shared,
         stateCache: UnitStateDiskCache = .shared,
-        isDemoMode: Bool = false
+        isDemoMode: Bool = false,
+        photoAuthorizationProvider: @escaping @MainActor () -> PhotoLibraryAuthorizationState = {
+            PhotoKitSyncBridge.authorizationState()
+        },
+        photoAlbumSyncExecutor: @escaping @MainActor (LinkedAlbum, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary = { album, baseURL, token, progressHandler in
+            try await PhotoKitSyncBridge.shared.syncAlbum(
+                album,
+                baseURL: baseURL,
+                bearerToken: token,
+                progressHandler: progressHandler
+            )
+        },
+        linkedAlbumObserverHandler: (@MainActor (Set<String>) -> Void)? = nil,
+        photoChangeDebounceNanoseconds: UInt64 = 1_200_000_000,
+        foregroundAntiBounceSeconds: TimeInterval = 3.0
     ) {
         self.unitStore = unitStore
         self.apiClient = apiClient
@@ -64,7 +83,39 @@ final class FlockCoordinator {
         self.discovery = BonjourFlockDiscovery(apiClient: apiClient)
         self.haDiscovery = HomeAssistantDiscovery()
         self.isDemoMode = isDemoMode
+        self.photoAuthorizationProvider = photoAuthorizationProvider
+        self.photoAlbumSyncExecutor = photoAlbumSyncExecutor
+        self.linkedAlbumObserverHandler = linkedAlbumObserverHandler
         if !isDemoMode {
+            let observer = PhotoKitLinkedAlbumObserver { [weak self] changedIds in
+                Task { @MainActor [weak self] in
+                    self?.linkedAlbumAutoSync?.handlePhotoLibraryDidChange(changedAlbumIds: changedIds)
+                }
+            }
+            self.photoLibraryObserver = observer
+            self.linkedAlbumAutoSync = LinkedAlbumAutoSyncCoordinator(
+                isDemoMode: false,
+                authorizationStatus: photoAuthorizationProvider,
+                currentTargets: { [weak self] in
+                    self?.eligibleLinkedAlbumTargets() ?? []
+                },
+                observedAlbumIdsProvider: { [weak self] in
+                    self?.allLinkedAlbumIds() ?? []
+                },
+                runSync: { [weak self] target, trigger in
+                    await self?.runAutoLinkedAlbumSync(target: target, trigger: trigger)
+                },
+                onObservedAlbumIdsChanged: { [weak self] ids in
+                    guard let self else { return }
+                    if let customHandler = self.linkedAlbumObserverHandler {
+                        customHandler(ids)
+                    } else {
+                        self.photoLibraryObserver?.updateTrackedAlbumIds(ids)
+                    }
+                },
+                photoChangeDebounceNanoseconds: photoChangeDebounceNanoseconds,
+                foregroundAntiBounceSeconds: foregroundAntiBounceSeconds
+            )
             Task { await self.hydrateDiskCache() }
         }
     }
@@ -121,6 +172,7 @@ final class FlockCoordinator {
                 self?.scheduleNetworkWakeupRefresh()
             }
         }
+        linkedAlbumAutoSync?.handleDidBecomeActive()
     }
 
     func stopConnectivity() {
@@ -128,6 +180,7 @@ final class FlockCoordinator {
         pathWakeupTask?.cancel()
         discovery.stop()
         networkWatcher.stop()
+        linkedAlbumAutoSync?.handleDidEnterBackground()
     }
 
     func scheduleDiscoveryRefresh(units: [DiscoveredUnit]) {
@@ -187,6 +240,7 @@ final class FlockCoordinator {
         if !isDemoMode {
             await refreshUnit(unit, includeSecondary: true)
             _ = await autoLinkSameHomePeers(in: unit.homeId, surfaceNotice: false)
+            linkedAlbumAutoSync?.handleConnectivityUpdated()
         }
     }
 
@@ -202,6 +256,7 @@ final class FlockCoordinator {
         authExpiredUnitIds.remove(unitId)
         activeSyncByUnitId.removeValue(forKey: unitId)
         haStatusesByUnitId.removeValue(forKey: unitId)
+        linkedAlbumAutoSync?.handleLinksChanged()
         if !isDemoMode {
             let snapshotToCache = statesByUnitId
             Task { await stateCache.saveStates(snapshotToCache) }
@@ -317,6 +372,9 @@ final class FlockCoordinator {
                     await self?.refreshUnit(unit, includeSecondary: false)
                 }
             }
+        }
+        if !isDemoMode {
+            linkedAlbumAutoSync?.handleConnectivityUpdated()
         }
     }
 
@@ -795,6 +853,7 @@ final class FlockCoordinator {
                 args: ["album_id": .string(albumId)]
             )
             unitStore.removeAlbum(albumId: albumId, from: unit.id)
+            linkedAlbumAutoSync?.handleLinksChanged()
             await refreshUnit(unit, includeSecondary: false)
         } catch {
             handleError(error, for: unit.id)
@@ -906,7 +965,12 @@ final class FlockCoordinator {
             syncedCount: 0
         )
         unitStore.linkAlbum(linked, to: unit.id)
+        linkedAlbumAutoSync?.handleLinksChanged()
         _ = PhotoKitSyncBridge.scheduleBackgroundSync()
+
+        let syncKey = LinkedAlbumSyncKey(unitId: unit.id, albumId: linked.id)
+        guard linkedAlbumAutoSync?.beginManualSync(for: syncKey) ?? true else { return }
+        defer { linkedAlbumAutoSync?.endManualSync(for: syncKey) }
 
         upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: albumInfo.title, photoCount: 0)
         activeSyncByUnitId[unit.id] = SyncProgress(
@@ -922,16 +986,15 @@ final class FlockCoordinator {
         )
 
         do {
-            let summary = try await PhotoKitSyncBridge.shared.syncAlbum(
+            let summary = try await photoAlbumSyncExecutor(
                 linked,
-                baseURL: ctx.baseURL,
-                bearerToken: ctx.token,
-                progressHandler: { [weak self] progress in
-                    Task { @MainActor [weak self] in
-                        self?.activeSyncByUnitId[unit.id] = progress
-                    }
+                ctx.baseURL,
+                ctx.token
+            ) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    self?.activeSyncByUnitId[unit.id] = progress
                 }
-            )
+            }
             upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: summary.albumLabel, photoCount: summary.totalInAlbum)
             if summary.failed == 0 {
                 unitStore.updateAlbumSyncStats(unitId: unit.id, albumId: linked.id, syncedCount: summary.totalInAlbum)
@@ -972,6 +1035,12 @@ final class FlockCoordinator {
             var totalUploaded = 0
             var totalFailed = 0
             for album in saved.linkedAlbums {
+                let syncKey = LinkedAlbumSyncKey(unitId: unit.id, albumId: album.id)
+                guard linkedAlbumAutoSync?.beginManualSync(for: syncKey) ?? true else {
+                    continue
+                }
+                defer { linkedAlbumAutoSync?.endManualSync(for: syncKey) }
+
                 upsertOptimisticAlbum(unitId: unit.id, slug: album.slug, label: album.label, photoCount: album.syncedCount)
                 activeSyncByUnitId[unit.id] = SyncProgress(
                     albumSlug: album.slug,
@@ -984,16 +1053,15 @@ final class FlockCoordinator {
                     failed: 0,
                     message: nil
                 )
-                let summary = try await PhotoKitSyncBridge.shared.syncAlbum(
+                let summary = try await photoAlbumSyncExecutor(
                     album,
-                    baseURL: ctx.baseURL,
-                    bearerToken: ctx.token,
-                    progressHandler: { [weak self] progress in
-                        Task { @MainActor [weak self] in
-                            self?.activeSyncByUnitId[unit.id] = progress
-                        }
+                    ctx.baseURL,
+                    ctx.token
+                ) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.activeSyncByUnitId[unit.id] = progress
                     }
-                )
+                }
                 if summary.failed == 0 {
                     unitStore.updateAlbumSyncStats(unitId: unit.id, albumId: album.id, syncedCount: summary.totalInAlbum)
                 }
@@ -1011,6 +1079,110 @@ final class FlockCoordinator {
             activeSyncByUnitId[unit.id] = nil
             handleError(error, for: unit.id)
         }
+    }
+
+    // MARK: - Automatic Linked Apple Album Catch-Up
+
+    private func allLinkedAlbumIds() -> Set<String> {
+        guard !isDemoMode else { return [] }
+        var ids = Set<String>()
+        for unit in unitStore.savedUnits where !authExpiredUnitIds.contains(unit.id) && unitStore.hasToken(for: unit.id) {
+            for album in unit.linkedAlbums {
+                ids.insert(album.id)
+            }
+        }
+        return ids
+    }
+
+    private func eligibleLinkedAlbumTargets() -> [LinkedAlbumSyncTarget] {
+        guard !isDemoMode else { return [] }
+        var targets: [LinkedAlbumSyncTarget] = []
+        for unit in unitStore.savedUnits where !unit.linkedAlbums.isEmpty {
+            guard !authExpiredUnitIds.contains(unit.id),
+                  connectionContext(for: unit) != nil else {
+                continue
+            }
+            for album in unit.linkedAlbums {
+                targets.append(LinkedAlbumSyncTarget(unitId: unit.id, album: album))
+            }
+        }
+        return targets
+    }
+
+    private func runAutoLinkedAlbumSync(target: LinkedAlbumSyncTarget, trigger: LinkedAlbumSyncTrigger) async {
+        guard !isDemoMode,
+              !Task.isCancelled,
+              photoAuthorizationProvider().allowsAutomaticSync,
+              !authExpiredUnitIds.contains(target.unitId),
+              let freshUnit = unitStore.savedUnits.first(where: { $0.id == target.unitId }),
+              let freshAlbum = freshUnit.linkedAlbums.first(where: { $0.id == target.album.id }),
+              let ctx = connectionContext(for: freshUnit) else {
+            return
+        }
+
+        do {
+            let summary = try await photoAlbumSyncExecutor(
+                freshAlbum,
+                ctx.baseURL,
+                ctx.token
+            ) { [weak self] progress in
+                // Keep no-op scans completely quiet in the UI; only show progress when real
+                // uploads, focal backfills, or revocations are actively running.
+                guard progress.total > 0 else { return }
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isDemoMode,
+                          self.unitStore.savedUnits
+                              .first(where: { $0.id == target.unitId })?
+                              .linkedAlbums
+                              .contains(where: { $0.id == freshAlbum.id }) == true else {
+                        return
+                    }
+                    self.activeSyncByUnitId[target.unitId] = progress
+                }
+            }
+
+            if activeSyncByUnitId[target.unitId]?.albumSlug == freshAlbum.slug {
+                activeSyncByUnitId[target.unitId] = nil
+            }
+
+            // Re-validate the link after the async sync completes so unlinking mid-sync never
+            // resurrects stale stats or triggers a stray refresh.
+            guard !Task.isCancelled,
+                  let stillUnit = unitStore.savedUnits.first(where: { $0.id == target.unitId }),
+                  stillUnit.linkedAlbums.contains(where: { $0.id == freshAlbum.id }) else {
+                return
+            }
+
+            if summary.failed == 0 {
+                unitStore.updateAlbumSyncStats(
+                    unitId: target.unitId,
+                    albumId: freshAlbum.id,
+                    syncedCount: summary.totalInAlbum
+                )
+            }
+            if summary.uploaded > 0 || summary.deleted > 0 {
+                await refreshUnit(stillUnit, includeSecondary: true, silent: true)
+            }
+        } catch {
+            if activeSyncByUnitId[target.unitId]?.albumSlug == freshAlbum.slug {
+                activeSyncByUnitId[target.unitId] = nil
+            }
+            // Quiet UI policy: never pop intrusive error banners during automatic catch-up,
+            // while still flagging actionable HTTP 401 session-expired displays.
+            handleError(error, for: target.unitId, surfaceError: false)
+            if authExpiredUnitIds.contains(target.unitId) {
+                linkedAlbumAutoSync?.handleLinksChanged()
+            }
+        }
+    }
+
+    func simulatePhotoLibraryChangeForTesting(changedAlbumIds: Set<String>) {
+        linkedAlbumAutoSync?.handlePhotoLibraryDidChange(changedAlbumIds: changedAlbumIds)
+    }
+
+    func waitForAutoLinkedAlbumSyncIdleForTesting() async {
+        await linkedAlbumAutoSync?.waitForIdle()
     }
 
     func uploadPickedPhotos(unit: SavedUnit, results: PickerResultsBox, albumLabel: String) async {
