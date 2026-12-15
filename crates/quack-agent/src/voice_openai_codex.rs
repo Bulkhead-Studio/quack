@@ -68,6 +68,7 @@ const USER_RECOVERY_DEFER: Duration = Duration::ZERO;
 /// Upper bound to wait for a muted direct `gpt-live-1.1-codex` turn's `turn.done` before flushing
 /// the backend's speakable reply onto the wire.
 const MUTED_TURN_SPEAK_MAX_WAIT: Duration = Duration::from_millis(1_500);
+const INTERRUPTED_AUDIO_QUIET: Duration = Duration::from_millis(400);
 /// Window after a `sounds` tool executes during which short follow-ups ("What about a dog?",
 /// "Again", "Another one", "עוד פעם", "ועכשיו כלב") are routed through missed-delegation recovery
 /// unless they are pure social banter/closing ("Thanks", "How are you?", "Bye").
@@ -1771,6 +1772,7 @@ async fn run_webrtc_pump(
     let mut downlink_silence_gate = WebRtcDownlinkSilenceGate::default();
     let mut last_seen_interrupt_epoch: u64 = interrupt_epoch.load(Ordering::Acquire);
     let mut saw_fresh_user_since_interrupt = true;
+    let mut direct_reply_deadline: Option<Instant> = None;
     let mut last_downlink_audio_at: Option<Instant> = None;
     let mut emitted_input_speech_ended_for_turn = false;
     let mut recent_user_transcript = String::new();
@@ -1886,6 +1888,7 @@ async fn run_webrtc_pump(
                 };
                 downlink_gate.store(next_gate as u8, Ordering::Release);
                 saw_fresh_user_since_interrupt = false;
+                direct_reply_deadline = None;
                 emitted_input_speech_ended_for_turn = false;
                 delegation_generation = delegation_generation.wrapping_add(1);
                 if let Some(task) = active_brain_task.take() {
@@ -2198,22 +2201,6 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                     if role == "user" {
-                                        saw_fresh_user_since_interrupt = true;
-                                        let gate = DownlinkGateState::from_u8(
-                                            downlink_gate.load(Ordering::Acquire),
-                                        );
-                                        if gate == DownlinkGateState::AwaitingFreshResponse
-                                            || (gate
-                                                == DownlinkGateState::DiscardingInterruptedResponse
-                                                && last_downlink_audio_at.is_none_or(|at| {
-                                                    at.elapsed() >= Duration::from_millis(400)
-                                                }))
-                                        {
-                                            downlink_gate.store(
-                                                DownlinkGateState::Open as u8,
-                                                Ordering::Release,
-                                            );
-                                        }
                                         let trimmed_opt = transcript
                                             .as_deref()
                                             .map(str::trim)
@@ -2229,6 +2216,26 @@ async fn run_webrtc_pump(
                                             .as_deref()
                                             .map(normalize_utterance_key)
                                             .unwrap_or_default();
+                                        if !incoming_norm.is_empty() {
+                                            saw_fresh_user_since_interrupt = true;
+                                            let gate = DownlinkGateState::from_u8(
+                                                downlink_gate.load(Ordering::Acquire),
+                                            );
+                                            if gate == DownlinkGateState::DiscardingInterruptedResponse
+                                                && last_downlink_audio_at.is_some_and(|at| {
+                                                    at.elapsed() < INTERRUPTED_AUDIO_QUIET
+                                                })
+                                            {
+                                                direct_reply_deadline.get_or_insert_with(|| {
+                                                    Instant::now() + MUTED_TURN_SPEAK_MAX_WAIT
+                                                });
+                                            } else if gate != DownlinkGateState::Open {
+                                                downlink_gate.store(
+                                                    DownlinkGateState::Open as u8,
+                                                    Ordering::Release,
+                                                );
+                                            }
+                                        }
                                         // Only dedup a SINGLE late `turn.done(user)` for an active
                                         // or just-completed native delegation whose normalized
                                         // utterance matches EXACTLY (either the delegated request or
@@ -2781,6 +2788,24 @@ async fn run_webrtc_pump(
         };
 
         let now = Instant::now();
+        // A direct answer has no outgoing commentary to reopen the gate. Recheck
+        // after trailing RTP quiets, even if the old turn never sends its close.
+        let mut direct_reply_wake = None;
+        if let Some(deadline) = direct_reply_deadline {
+            let quiet_at = last_downlink_audio_at.map_or(now, |at| at + INTERRUPTED_AUDIO_QUIET);
+            let due = quiet_at.min(deadline);
+            if downlink_gate.load(Ordering::Acquire) != DownlinkGateState::DiscardingInterruptedResponse as u8
+                || pending_speak_after_muted_turn.is_some()
+                || suppress_undelegated_downlink
+            {
+                direct_reply_deadline = None;
+            } else if now >= due && last_seen_interrupt_epoch == interrupt_epoch.load(Ordering::Acquire) {
+                downlink_gate.store(DownlinkGateState::Open as u8, Ordering::Release);
+                direct_reply_deadline = None;
+            } else {
+                direct_reply_wake = Some(due);
+            }
+        }
         if let Some((_, _, deadline)) = pending_speak_after_muted_turn
             && now >= deadline
             && last_seen_interrupt_epoch == interrupt_epoch.load(Ordering::Acquire)
@@ -2796,6 +2821,9 @@ async fn run_webrtc_pump(
                     build_context_append_frame(wire_del_id.as_deref(), "speakable", &chunk),
                 );
             }
+            // Writing to str0m queues SCTP data. Drain it before waiting on the
+            // timeout computed before the write, even with a paused microphone.
+            continue 'pump;
         }
         let launch_recovery_now = pending_user_recovery_at.is_some_and(|due| now >= due)
             && active_delegation.is_none()
@@ -2969,7 +2997,7 @@ async fn run_webrtc_pump(
             }
         }
 
-        let mut wake_at = next_timeout;
+        let mut wake_at = direct_reply_wake.map_or(next_timeout, |due| due.min(next_timeout));
         if let Some(due) = pending_turn_complete_at
             && !assistant_turn_open
         {
@@ -3336,6 +3364,7 @@ async fn run_webrtc_pump(
                             };
                             downlink_gate.store(next_gate as u8, Ordering::Release);
                             saw_fresh_user_since_interrupt = false;
+                            direct_reply_deadline = None;
                             emitted_input_speech_ended_for_turn = false;
                             delegation_generation = delegation_generation.wrapping_add(1);
                             if let Some(task) = active_brain_task.take() {
