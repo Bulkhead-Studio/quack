@@ -54,6 +54,7 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 /// Minimum 16 kHz mono PCM16 bytes (100 ms) required by Realtime `input_audio_buffer.commit`.
 const MIN_COMMIT_PCM16_BYTES: usize = 3_200;
 mod input;
+mod receipt;
 use input::GrokInputAsrState;
 
 /// Normalize a requested voice name into the Grok Voice catalog (defaulting to `"ara"`).
@@ -233,24 +234,6 @@ pub fn build_grok_session_update(cfg: &VoiceSessionConfig, silence_duration_ms: 
         "type": "session.update",
         "session": session,
     })
-}
-
-/// Never ask the model to infer the response language from English metadata.
-/// Keep silent receipts and provider-specific strings byte-compatible.
-fn grok_receipt(mut data: Value, silent: bool) -> String {
-    if let Value::String(raw) = data { return raw; }
-    if !silent {
-        let cue = match data["reply_lang"].as_str() {
-            Some("he") => Some("ענה בעברית בלבד, כולל מספרים ושעות."),
-            Some("ru") => Some("Ответь только по-русски, включая числа и время."),
-            Some("en") => Some("Reply in English, including numbers and times."),
-            _ => None,
-        };
-        if let Some(cue) = cue {
-            data["spoken_language"] = json!(cue);
-        }
-    }
-    data.to_string()
 }
 
 /// Mint a short-lived realtime client secret via `POST {api_base_url}/realtime/client_secrets`.
@@ -1404,21 +1387,13 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             return Ok(());
         }
         let mut recorded = Vec::with_capacity(responses.len());
-        for (call_id, _name, resp_val) in responses {
+        for (call_id, name, resp_val) in responses {
             // Only explicit silent acknowledgements skip `response.create`. Sound Packs
             // (`playing`/`replaying`/`playing_alternate`) MUST generate their brief spoken lead-in
             // ("Here's a cat.") so the device drains TTS and plays the sound strictly afterwards.
             let silent = crate::voice::is_silent_tool_response_payload(&resp_val);
-            let output = grok_receipt(resp_val, silent);
-            self.send_json(&json!({
-                "type": "conversation.item.create",
-                "item": {
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": output,
-                },
-            }))
-            .await?;
+            self.send_json(&receipt::function_call_output_frame(&call_id, &name, resp_val, silent))
+                .await?;
             recorded.push((call_id, silent));
         }
         let ready = self.tool_batch.lock().unwrap().record_responses(&recorded);
@@ -1863,20 +1838,6 @@ mod tests {
             realtime_ws_url("https://api.x.ai/v1", "models/gemini-4-live"),
             "wss://api.x.ai/v1/realtime?model=grok-voice-latest"
         );
-    }
-
-    #[test]
-    fn localized_grok_receipts_keep_actions_silent_and_preserve_verified_data() {
-        for (tag, cue) in [("he", "בעברית"), ("ru", "по-русски"), ("en", "English")] {
-            let data = json!({"reply_lang":tag, "time_24h":"12:30","instruction":"brief"});
-            let value: Value = serde_json::from_str(&grok_receipt(data.clone(), false)).unwrap();
-            assert!(value["spoken_language"].as_str().unwrap().contains(cue));
-            assert_eq!(value["time_24h"], "12:30");
-            assert_eq!(value["instruction"], "brief");
-            assert_eq!(grok_receipt(data.clone(), true), data.to_string());
-        }
-        assert_eq!(grok_receipt(json!("closed"), false), "closed");
-        assert_eq!(grok_receipt(json!({}), false), "{}");
     }
 
     #[tokio::test]
