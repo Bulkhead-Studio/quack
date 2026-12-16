@@ -208,6 +208,13 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
 pub(crate) fn matches_requested_song(expected: &str, actual: &str) -> bool {
     let mut expected = words(expected);
     let mut actual = words(actual);
+    if actual.len() == expected.len() + 2
+        && let Some(at) = actual.windows(2).position(|p| p == ["в", "исполнении"])
+        && at > 0
+        && at + 2 < actual.len()
+    {
+        actual.drain(at..at + 2);
+    }
     actual.retain(|w| !is_connector(w) || expected.contains(w));
     expected.sort_unstable();
     actual.sort_unstable();
@@ -217,6 +224,23 @@ pub(crate) fn matches_requested_song(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_russian_credit_link_is_syntax_only_at_the_boundary() {
+        assert!(matches_requested_song(
+            "Tide Indigo",
+            "Tide в исполнении Indigo"
+        ));
+        assert!(!matches_requested_song("Tide Indigo", "Tide в Indigo"));
+        assert!(!matches_requested_song(
+            "Tide Indigo",
+            "Tide в исполнении Indigo remix"
+        ));
+        assert!(matches_requested_song(
+            "Путь в горах Лес",
+            "Путь в горах группы Лес"
+        ));
+    }
 
     #[test]
     fn correction_language_is_not_a_recording_title() {

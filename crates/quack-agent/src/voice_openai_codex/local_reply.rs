@@ -56,6 +56,15 @@ fn recording(request: &str) -> Option<Value> {
     }
     let intent = crate::music_cache::extract_play_intent(request)?;
     let (title, link, artist) = crate::music::requested_pair(&intent.query)?;
+    // Mixed-script ASR often spells only one credit phonetically. Let the
+    // delegated model resolve it before spending a lookup. Exclude the
+    // connector so a local-language command with intact credits stays fast.
+    if matches!(
+        crate::classify_transcript_script(&format!("{title} {artist}")),
+        crate::TranscriptClass::Mixed | crate::TranscriptClass::OutOfHousehold
+    ) {
+        return None;
+    }
     let query = format!("{title}{link}{artist}");
     if query.contains([',', '.', '!', '(', ')', '[', ']']) || query.split_whitespace().count() > 12
     {
@@ -468,6 +477,11 @@ mod tests {
                 json!({"action":"play","query":"Northern Skies by Maple Grove"}),
             ),
             (
+                "Включи Northern Skies группы Maple Grove.",
+                "music",
+                json!({"action":"play","query":"Northern Skies группы Maple Grove"}),
+            ),
+            (
                 "תנגן את השיר חלום של אור אביב.",
                 "music",
                 json!({"action":"play","query":"חלום של אור אביב"}),
@@ -516,6 +530,9 @@ mod tests {
         }
         for text in [
             "Don't pause my music",
+            "Включи Северный Ветер группы Green River",
+            "תנגן את Blue Sky של הנהר הירוק",
+            "Play Northern Свет by Maple Grove",
             "Play something by Twin Mountains",
             "Play rain",
             "Play Paper by Pine and set a timer",

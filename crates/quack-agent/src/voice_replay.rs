@@ -494,6 +494,7 @@ impl SpikeCapture {
         };
         let drain = async {
             let mut only_silent = true;
+            let mut unmatched_song = false;
             loop {
                 if let Some(at) = sent.get()
                     && self.finished(wav, at.elapsed())?
@@ -650,12 +651,28 @@ impl SpikeCapture {
                                 record["applied_lang"] = mock["reply_lang"].clone();
                             }
                             if record["selection"] == "no_match" {
-                                mock = json!({"ok":false,"error":"no_confident_match",
-                                    "instruction":"Ask for the title and artist before trying again."});
+                                let refusal =
+                                    crate::music::MusicError::NoConfidentMatch.to_refusal(None);
+                                mock = json!(refusal);
+                                mock["error"] = json!(refusal.remediation);
+                                mock["category"] = json!("invalid_input");
                             }
                         }
+                        // A failed lookup requires clarification until a later play
+                        // succeeds. Keep *both* calls for the strict sequence grade.
+                        // Earlier non-music replies still require speech.
+                        if record["selection"] == "no_match" {
+                            unmatched_song = true;
+                        } else {
+                            if name == "music"
+                                && arguments["action"] == "play"
+                                && mock["ok"] == true
+                            {
+                                unmatched_song = false;
+                            }
+                            only_silent &= crate::voice::is_silent_tool_response_payload(&mock);
+                        }
                         self.tool_calls.push(record);
-                        only_silent &= crate::voice::is_silent_tool_response_payload(&mock);
                         session
                             .send_tool_response(&call_id, &name, mock)
                             .await
@@ -665,7 +682,7 @@ impl SpikeCapture {
                         self.completions += 1;
                         if self.pcm24k.is_empty()
                             && self.output_transcript.is_empty()
-                            && (!only_silent || self.tool_calls.is_empty())
+                            && (unmatched_song || !only_silent || self.tool_calls.is_empty())
                         {
                             if !self.tool_calls.is_empty() {
                                 self.premature_turn_completes += 1;
@@ -1705,6 +1722,78 @@ mod spike_tests {
         assert_eq!(report.input_transcript_class, crate::TranscriptClass::Empty);
         assert_eq!(report.query_match, Some(false));
         assert!(!serde_json::to_string(&report).unwrap().contains("PRIVATE"));
+    }
+
+    #[tokio::test]
+    async fn rejected_recording_followed_by_success_keeps_both_calls_without_losing_the_session() {
+        let tools = [ToolDefinition::new("music").with_parameters(json!({
+            "properties":{"action":{"enum":["play"]}}
+        }))];
+        let (session, mut ws) = loopback(test_session_config(), true).await;
+        let peer = tokio::spawn(async move {
+            let mut calls = 0;
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                match event["type"].as_str() {
+                    Some("input_audio_buffer.append") if calls == 0 => {
+                        ws.send(send(json!({"type":"input_audio_buffer.speech_stopped"})))
+                            .await
+                            .unwrap();
+                    }
+                    Some("response.create") if calls == 1 => {}
+                    Some("conversation.item.create") => {
+                        let result: Value =
+                            serde_json::from_str(event["item"]["output"].as_str().unwrap())
+                                .unwrap();
+                        if calls == 1 {
+                            assert_eq!(result["retryable"], false);
+                            assert_eq!(result["code"], "no_confident_match");
+                        } else {
+                            assert!(crate::voice::is_silent_tool_response_payload(&result));
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
+                let query = ["Unknown", "Peak by Twilight"][calls];
+                calls += 1;
+                for item in [
+                    json!({"type":"response.created"}),
+                    json!({"type":"response.function_call_arguments.done","call_id":format!("call-{calls}"),
+                        "name":"music","arguments":{"action":"play","query":query}}),
+                    json!({"type":"response.done","response":{"status":"completed"}}),
+                ] {
+                    ws.send(send(item)).await.unwrap();
+                }
+            }
+            assert_eq!(calls, 2);
+        });
+        let mut cap = SpikeCapture {
+            dialogue: true,
+            track: Some(catalog::Target {
+                title: "Peak".into(),
+                artist: "Twilight".into(),
+            }),
+            ..Default::default()
+        };
+        let input = SpikeInput::Wav {
+            pcm: &[0; 640],
+            tools: &tools,
+            expected_query: Some("Peak Twilight"),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            cap.run(&session, input, Instant::now(), &mut String::new()),
+        )
+        .await;
+        let _ = session.close().await;
+        peer.await.unwrap();
+        assert_eq!(result.unwrap(), Ok(()));
+        assert_eq!((cap.completions, cap.premature_turn_completes), (1, 0));
+        assert!(cap.turn_complete_at.is_some());
+        assert_eq!(cap.tool_calls.len(), 2);
+        assert_eq!(cap.tool_calls[0]["selection"], "no_match");
+        assert_eq!(cap.tool_calls[1]["selection"], "requested");
     }
 
     #[tokio::test]

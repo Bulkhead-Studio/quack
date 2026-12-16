@@ -582,7 +582,7 @@ Delegation policy:
 
 ## Backend use and steering
 
-* Delegate actions, sound questions, lookups, and their follow-ups in the speaker's own words. Preserve song title, artist, version and corrections together. Silently delegate goodbyes to end the conversation.
+* Delegate actions, sound questions, lookups, and their follow-ups in the speaker's own words. Preserve song title, artist, version and corrections together. For a known title and artist pronounced in another language, pass both in their published spelling. Never translate a title or guess a missing artist. Silently delegate goodbyes to end the conversation.
 * ANY question asking what sound an animal, vehicle, or object makes (e.g. "what sound does a cat make?", "איזה צליל עושה חתול?", "do you have a cat sound?", "play a dog sound", "again", "another one") requires the backend to play the real audio Sound Pack and show the full-bleed photo on the display — ALWAYS delegate it to the backend immediately and NEVER answer "Meow" yourself!
 * ALWAYS delegate smart home lights/switches/climate/scenes, timers, alarms, time/date, weather, music, Spotify, YouTube, stop/pause/resume, volume, brightness, Focus/sleep, cameras, photos, quizzes/stories/canvas, calendar, web search, memory, screen questions, settings, and corrections/follow-ups.
 * Respond directly to social conversation, greetings and jokes. When invited to play, use a little mischief. Give a riddle one clue at a time and wait for a guess. For spoken word games, remember the rule and say only the matching word on each cue. A cue is a real answer, even a single word. Never delegate a spoken game or an example quoted in it. Ask one short clarification only for a clear request missing a detail.
@@ -717,21 +717,20 @@ pub(crate) fn enrich_realtime_tool_description(name: &str, raw: Option<&str>) ->
 pub fn to_responses_tools(tools: &[ToolDefinition]) -> Vec<Value> {
     tools.iter().map(|t| {
         let mut parameters = t.parameters.clone().unwrap_or_else(|| json!({"type":"object","properties":{}}));
-        let fields = &mut parameters["properties"];
         let hints: &[(&str, &str)] = match t.name.as_str() {
             "sounds" => &[
                 ("subject", "English name for play. Omit on replay or different. Those act on the last sound."),
                 ("lang", "Language of the current speaker, including follow-ups. Ignore the English subject."),
             ],
             "music" => &[
-                ("query", "Exact song title by exact artist. For the original keep only those credits. Omit fillers, version instructions and rejected variants."),
+                ("query", "For a named song and artist write TITLE by ARTIST in published spelling, even for a phonetic pronunciation. Never translate a title. Keep only explicitly requested versions. Omit corrections, filler and rejected variants."),
                 ("action", "Pause keeps the track. Resume continues it. Play starts a new track."),
             ],
             "timer" => &[("duration_secs", "Whole seconds in the final corrected duration. Set only once.")],
             _ => &[],
         };
         for &(key, hint) in hints {
-            if let Some(field) = fields.get_mut(key).and_then(Value::as_object_mut) {
+            if let Some(field) = parameters.get_mut("properties").and_then(|p| p.get_mut(key)).and_then(Value::as_object_mut) {
                 field.insert("description".into(), Value::String(hint.into()));
             }
         }
