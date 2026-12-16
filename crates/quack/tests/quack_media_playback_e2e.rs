@@ -701,11 +701,21 @@ async fn media_playback_e2e_itunes_apple_music_handoff_and_plugin() {
     assert_eq!(search.output["tracks"][0]["title"], "Apple Orchard Waltz");
     assert_eq!(search.output["tracks"][0]["artist"], "Quack Ensemble");
 
-    let play_handoff = rt_handoff
+    // A partial title is useful for browsing but must not force a handoff.
+    let partial = rt_handoff
         .invoke(
             CallerPrincipal::FamilyVoice,
             "music.play",
             json!({ "query": "Apple Orchard", "provider": "apple music" }),
+        )
+        .await;
+    assert!(!partial.ok);
+    assert_eq!(partial.output["code"], "no_confident_match");
+    let play_handoff = rt_handoff
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "music.play",
+            json!({ "query": "Apple Orchard Waltz", "provider": "apple music" }),
         )
         .await;
     assert!(play_handoff.ok, "apple play handoff failed: {:?}", play_handoff.output);
@@ -731,11 +741,21 @@ async fn media_playback_e2e_itunes_apple_music_handoff_and_plugin() {
         }],
     };
     let rt_plugin = QuackRuntime::new(cfg_plugin).unwrap();
-    let play_plugin = rt_plugin
+    let partial = rt_plugin
         .invoke(
             CallerPrincipal::FamilyVoice,
             "music.play",
             json!({ "query": "Apple Orchard", "provider": "apple_music" }),
+        )
+        .await;
+    assert!(!partial.ok);
+    assert_eq!(partial.output["code"], "no_confident_match");
+    assert!(plugin.requests().is_empty());
+    let play_plugin = rt_plugin
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "music.play",
+            json!({ "query": "Apple Orchard Waltz by Quack Ensemble", "provider": "apple_music" }),
         )
         .await;
     assert!(play_plugin.ok, "apple plugin play failed: {:?}", play_plugin.output);
@@ -1513,11 +1533,16 @@ async fn media_playback_e2e_real_libmpv_audio_worker_seek_eof_autoplay_and_idle_
         *hw_nz += hw.iter().filter(|&&s| s != 0).count();
     };
 
-    // 1. Play Track 1 (1.5 s 440 Hz) through real quack-video-player libmpv worker at 0 dB.
+    assert!(matches!(
+        rt.ctx.music.play("Track One", Some("youtube_music"), None).await,
+        Err(quack_agent::music::MusicError::NoConfidentMatch)
+    ));
+    assert!(!native.is_active());
+    // 1. Play the complete title through the real libmpv worker at 0 dB.
     let (_track1, dispatch1, np1) = rt
         .ctx
         .music
-        .play("Track One", Some("youtube_music"), None)
+        .play("Track One 440Hz", Some("youtube_music"), None)
         .await
         .expect("Track 1 playback via real libmpv worker must start");
     assert!(dispatch1.started && dispatch1.mode == "native_audio");

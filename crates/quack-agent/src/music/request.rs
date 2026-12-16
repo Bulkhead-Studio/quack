@@ -80,17 +80,14 @@ pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
     }
     let split = raw.to_lowercase();
     let head = [
-        ", without ",
         " without ",
-        ", not ",
-        ", no ",
-        ", בלי ",
+        " not ",
+        " no ",
+        " לא ",
         " בלי ",
-        ", ללא ",
         " ללא ",
-        ", без ",
         " без ",
-        ", не ",
+        " не ",
     ]
     .iter()
     .filter_map(|negation| {
@@ -399,6 +396,21 @@ mod tests {
                 "No, play the original Paper by Pine, without karaoke.",
                 "Paper Pine original studio version",
                 "Paper by Pine",
+            ),
+            (
+                "Play Live Current by Valley not a live version.",
+                "Live Current by Valley",
+                "Live Current by Valley",
+            ),
+            (
+                "Включи Ручей группы Новый День не караоке.",
+                "Ручей группы Новый День",
+                "Ручей группы Новый День",
+            ),
+            (
+                "תנגן שביל של הר ירוק לא קריוקי.",
+                "שביל של הר ירוק",
+                "שביל של הר ירוק",
             ),
             (
                 "Play Paper by Pine, not a cover.",

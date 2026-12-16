@@ -44,7 +44,34 @@ impl WordGame {
                 && let Some((quoted, reply)) = after.split_once(separator)
                 && !reply.is_empty()
             {
-                let cue = quoted.strip_suffix(" you").unwrap_or(quoted);
+                // ASR often omits the comma between the cue and the reply.
+                // Trim only a reply introducer in the language of the rule.
+                let prompts: &[&str] = if intro.starts_with("when") {
+                    &[
+                        " you just",
+                        " you only",
+                        " then you",
+                        " just",
+                        " only",
+                        " then",
+                        " you",
+                    ]
+                } else if intro.starts_with("כש") {
+                    &[" אז אתה", " אתה רק", " את רק", " אתה", " את", " רק", " אז"]
+                } else {
+                    &[
+                        " а ты просто",
+                        " а ты",
+                        " ты просто",
+                        " ты",
+                        " просто",
+                        " тогда",
+                    ]
+                };
+                let cue = prompts
+                    .iter()
+                    .find_map(|prefix| quoted.strip_suffix(prefix))
+                    .unwrap_or(quoted);
                 if !cue.is_empty() && cue.len() <= 128 && cue.split_whitespace().count() <= 12 {
                     return Some(cue);
                 }
@@ -311,23 +338,48 @@ pub fn may_be_revised(text: &str) -> bool {
             || crate::music_cache::extract_play_intent(text).is_some())
 }
 
+/// Use the last correction in a countdown command. A revision may omit
+/// the word "timer" when referring to the same countdown.
+fn timer_revision(normal: &str) -> Option<&str> {
+    [
+        " no ",
+        " actually ",
+        " sorry ",
+        " i mean ",
+        " לא ",
+        " בעצם ",
+        " סליחה ",
+        " нет ",
+        " лучше ",
+        " точнее ",
+    ]
+    .into_iter()
+    .filter_map(|marker| normal.rsplit_once(marker))
+    .filter(|(before, after)| mentions_timer(before) && !after.is_empty())
+    .map(|(_, after)| after)
+    .min_by_key(|after| after.len())
+}
+
+fn negative(normal: &str) -> bool {
+    [
+        "don t ",
+        "do not ",
+        "dont ",
+        "never ",
+        "please don t ",
+        "please do not ",
+        "אל ",
+        "בבקשה אל ",
+        "не ",
+        "пожалуйста не ",
+    ]
+    .iter()
+    .any(|prefix| normal.starts_with(prefix))
+}
+
 pub(crate) fn veto_countdown(text: &str) -> bool {
     let normal = key(text);
-    mentions_timer(&normal)
-        && [
-            "don t ",
-            "do not ",
-            "dont ",
-            "never ",
-            "please don t ",
-            "please do not ",
-            "אל ",
-            "בבקשה אל ",
-            "не ",
-            "пожалуйста не ",
-        ]
-        .iter()
-        .any(|prefix| normal.starts_with(prefix))
+    mentions_timer(&normal) && (negative(&normal) || timer_revision(&normal).is_some_and(negative))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -373,15 +425,53 @@ impl Redirect {
 /// This is a veto on contradictory mutations, never a source of action
 /// arguments. A read-only lookup remains available to resolve references.
 fn timer_conflict(normal: &str, action: &str) -> bool {
-    if !mentions_timer(normal) || matches!(action, "list" | "alarm_list") {
+    if matches!(action, "list" | "alarm_list") {
         return false;
     }
-    let plain = normal
+    let plain = timer_revision(normal).unwrap_or(normal);
+    let plain = plain
         .strip_prefix("please ")
-        .or_else(|| normal.strip_prefix("בבקשה "))
-        .or_else(|| normal.strip_prefix("пожалуйста "))
-        .unwrap_or(normal);
+        .or_else(|| plain.strip_prefix("בבקשה "))
+        .or_else(|| plain.strip_prefix("пожалуйста "))
+        .unwrap_or(plain);
     let words: Vec<_> = plain.split_whitespace().collect();
+    // A proposed duration is not evidence of a request to extend a timer.
+    // In particular, a misheard pause can contain a number with no unit.
+    if action == "add_secs"
+        && !words.iter().any(|w| {
+            matches!(
+                *w,
+                "add"
+                    | "extend"
+                    | "another"
+                    | "more"
+                    | "extra"
+                    | "longer"
+                    | "increase"
+                    | "plus"
+                    | "הוסף"
+                    | "הוסיפי"
+                    | "תוסיף"
+                    | "תוסיפי"
+                    | "הארך"
+                    | "תאריך"
+                    | "עוד"
+                    | "פלוס"
+                    | "продли"
+                    | "добавь"
+                    | "прибавь"
+                    | "увеличь"
+                    | "ещё"
+                    | "еще"
+                    | "плюс"
+            )
+        })
+    {
+        return true;
+    }
+    if !mentions_timer(normal) {
+        return false;
+    }
     if words.iter().any(|w| {
         matches!(
             *w,
@@ -458,11 +548,14 @@ pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
         if action != "list" && !action.starts_with("alarm_") && veto_countdown(heard) {
             return Decision::Withdrawn;
         }
-        if timer_conflict(&key(heard), action) {
+        let countdown = final_countdown(heard);
+        if (countdown.is_some() && !matches!(action, "set" | "list"))
+            || timer_conflict(&key(heard), action)
+        {
             return Decision::TimerConflict;
         }
         if action == "set"
-            && let Some(count) = final_countdown(heard)
+            && let Some(count) = countdown
             && let Some(secs @ 1..=86400) = args["duration_secs"].as_u64()
             && secs != count.seconds
         {
@@ -555,6 +648,18 @@ mod tests {
         let mut game = WordGame::default();
         for (rule, cue) in [
             (
+                "When I say set a timer for seven minutes, just say rainbow.",
+                "Set a timer for seven minutes.",
+            ),
+            (
+                "כשאני אומר שים טיימר לשבע דקות אתה תגיד קשת",
+                "שים טיימר לשבע דקות",
+            ),
+            (
+                "Когда я скажу поставь таймер на семь минут, а ты отвечай радуга.",
+                "Поставь таймер на семь минут.",
+            ),
+            (
                 "When I say pause the music, you say a word.",
                 "Pause the music!",
             ),
@@ -586,6 +691,11 @@ mod tests {
     #[test]
     fn a_spoken_timer_control_cannot_create_or_cancel_a_different_countdown() {
         for (line, allowed) in [
+            ("Cancel the timer, no, resume the timer.", "resume"),
+            ("בטל את הטיימר לא תמשיך את הטיימר", "resume"),
+            ("Отмени таймер нет продолжи таймер", "resume"),
+            ("Resume the timer, no, pause it.", "pause"),
+            ("Resume the timer. Actually cancel it.", "cancel"),
             ("Please pause the tea timer.", "pause"),
             ("Pause that timer.", "pause"),
             ("תשהה את הטיימר הזה", "pause"),
@@ -620,6 +730,9 @@ mod tests {
             }
         }
         for negative in [
+            "Cancel the timer, no, don't cancel it",
+            "בטל את הטיימר בעצם אל תבטל",
+            "Отмени таймер нет не отменяй",
             "Do not cancel my timer",
             "אל תבטל את הטיימר",
             "Не отменяй таймер",
@@ -648,6 +761,38 @@ mod tests {
         ] {
             assert_eq!(
                 reconcile("timer.set", &mut json!({"duration_secs":secs}), legitimate),
+                Decision::Unchanged
+            );
+        }
+    }
+
+    #[test]
+    fn extension_cannot_be_inferred_from_a_number_or_a_corrected_countdown() {
+        for request in [
+            "תשע את הטיימר הזה",
+            "Two minutes",
+            "Две минуты",
+            "Pause that timer",
+            "Set a timer for three minutes, no make it four minutes.",
+        ] {
+            let mut args = json!({"action":"add_secs","id":"timer-1","duration_secs":120});
+            assert_eq!(
+                reconcile("timer", &mut args, request),
+                Decision::TimerConflict
+            );
+        }
+        for request in [
+            "Add two minutes",
+            "Two more minutes",
+            "תוסיף עוד שתי דקות",
+            "Ещё две минуты",
+        ] {
+            assert_eq!(
+                reconcile(
+                    "timer.add_secs",
+                    &mut json!({"id":"timer-1","duration_secs":120}),
+                    request
+                ),
                 Decision::Unchanged
             );
         }

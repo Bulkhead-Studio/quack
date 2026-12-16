@@ -201,6 +201,11 @@ pub(super) fn version(word: &str) -> Option<&'static str> {
 // Never discard a label from the middle of either name.
 fn split_version(words: &[String]) -> Option<(&[String], &'static str)> {
     let (base, label) = match words {
+        [article, v, noun, of, rest @ ..]
+            if article == "the" && noun == "version" && of == "of" && version(v).is_some() =>
+        {
+            (rest, v)
+        }
         [v, noun, of, rest @ ..] if noun == "version" && of == "of" && version(v).is_some() => {
             (rest, v)
         }
@@ -668,6 +673,25 @@ mod tests {
                 ranked(query, source, vec![wrong.clone()]).is_empty(),
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn requested_versions_accept_a_leading_article_without_stripping_it_from_the_song() {
+        for version in ["Live", "Acoustic"] {
+            let variant = song(&format!("The Night ({version})"), "North Sea");
+            let studio = song("The Night", "North Sea");
+            for prefix in ["the ", ""] {
+                let query = format!("{prefix}{version} version of The Night by North Sea");
+                assert_only_recording(&query, &variant, &studio);
+                assert!(
+                    pick(
+                        &query,
+                        vec![song(&format!("Night ({version})"), "North Sea")]
+                    )
+                    .is_none()
+                );
+            }
         }
     }
 
