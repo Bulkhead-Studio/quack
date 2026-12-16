@@ -217,6 +217,20 @@ pub struct SpatialTurnSnapshot {
     pub failover_any: bool,
     #[serde(default)]
     pub rollbacks_delta: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acoustics: Option<AcousticLevels>,
+}
+
+/// Zero-PII peaks and counts. Capture and processed samples may have different rates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct AcousticLevels {
+    pub capture_clip_samples: [u64; 2],
+    pub processed_clip_samples: u64,
+    pub capture_peak: [f32; 2],
+    pub processed_peak: f32,
+    pub peak_imbalance_db: f32,
+    pub peak_capture_rms_dbfs: [f32; 2],
+    pub peak_processed_rms_dbfs: f32,
 }
 
 /// Structural state only. Document text, labels and generated identifiers never enter traces.
@@ -268,6 +282,12 @@ pub struct TurnTrace {
     /// INVARIANT: never counted in `audio_chunks_pre_tool` or `audio_chunks_post_tool`.
     #[serde(default)]
     pub suppressed_audio_chunks: u32,
+    /// Time spent holding an early provider response for this turn's input transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition_wait_ms: Option<u64>,
+    /// No usable input arrived before the response admission limit.
+    #[serde(default)]
+    pub unrecognized_reply_blocked: bool,
     #[serde(default)]
     pub duplicate_leadin_suppressed: bool,
     #[serde(default)]
@@ -498,6 +518,8 @@ impl ActiveTurnTimer {
                 audio_chunks_pre_tool: 0,
                 audio_chunks_post_tool: 0,
                 suppressed_audio_chunks: 0,
+                recognition_wait_ms: None,
+                unrecognized_reply_blocked: false,
                 duplicate_leadin_suppressed: false,
                 dropped_pcm_frames: 0,
                 voice_sound_overlap_ms: 0,
@@ -1889,6 +1911,7 @@ mod tests {
                     aec_active_any: false,
                     failover_any: false,
                     rollbacks_delta: 0,
+                    acoustics: None,
                 })
             }),
             std::sync::Arc::new(|| {
@@ -1909,6 +1932,10 @@ mod tests {
                     aec_active_any: true,
                     failover_any: false,
                     rollbacks_delta: 2,
+                    acoustics: Some(AcousticLevels {
+                        capture_clip_samples: [6,0], processed_clip_samples: 4,
+                        peak_imbalance_db: 15.0, ..Default::default()
+                    }),
                 })
             }),
             std::sync::Arc::new(move || {
@@ -1935,6 +1962,11 @@ mod tests {
         assert!((sp.min_cdr_gain - 0.34).abs() < 1e-5);
         assert!(sp.aec_active_any);
         assert_eq!(sp.rollbacks_delta, 2);
+        let serialized = serde_json::to_value(sp).unwrap();
+        assert_eq!(serialized["acoustics"]["capture_clip_samples"], serde_json::json!([6,0]));
+        assert_eq!(serialized["acoustics"]["processed_clip_samples"], 4);
+        assert_eq!(serialized["acoustics"]["peak_imbalance_db"], 15.0);
+        assert!(serde_json::to_value(legacy_sp).unwrap().get("acoustics").is_none());
     }
 
     #[test]
@@ -1965,6 +1997,7 @@ mod tests {
                     aec_active_any: true,
                     failover_any: false,
                     rollbacks_delta: 0,
+                    acoustics: None,
                 })
             }),
             std::sync::Arc::new(move || {

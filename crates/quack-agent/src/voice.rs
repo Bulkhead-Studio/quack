@@ -753,6 +753,11 @@ pub type VoiceFrameAuthorizer<'guard> = dyn for<'a> Fn(
 #[async_trait]
 pub trait VoiceSession: Send + Sync {
     fn backend_name(&self) -> &'static str;
+    /// True when the provider transcribes user audio separately from response generation.
+    /// These sessions can receive generated replies even when the room contained no words.
+    fn requires_transcribed_input(&self) -> bool {
+        false
+    }
     /// Whether this transport already absorbs Gemini Live's intermediate `turnComplete`
     /// frame emitted right after a `toolCall` (so downstream callers must not absorb a
     /// second `TurnComplete` once tools finish).

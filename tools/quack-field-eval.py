@@ -8,7 +8,7 @@ Only --live runs synthetic, silent spikes. Exit 1 for live failures, 2 for bad i
 """
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
 import math
@@ -82,6 +82,58 @@ def traces(raw):
     return data
 
 
+HOUSEHOLD_SCRIPTS = {"en", "he", "ru"}
+SLOW_REPLY_MS = 2200  # Same endpoint-to-first-audio target as eval/baseline.json.
+
+
+def latency(t, start):
+    a, b = t.get(start), t.get("first_audio_ms")
+    if t["status"] == "ok" and t.get("saw_input_transcript") and None not in (a, b) and b >= a:
+        return b - a
+    return None
+
+
+def distribution(values):
+    values = sorted(x for x in values if x is not None)
+    n = len(values)
+    return {"n": n, **{key: values[math.ceil(n * pct / 100) - 1] if n else None
+                       for key, pct in (("p50", 50), ("p95", 95), ("max", 100))}}
+
+
+def quality(rows):
+    # Never expose timestamps, transcript contents, session IDs or free-form class labels.
+    by_lang = defaultdict(list)
+    streaks = Counter()
+    longest = 0
+    for _, t, counters in sorted(rows, key=lambda item: item[0]):
+        script = t.get("input_transcript_class")
+        if script in HOUSEHOLD_SCRIPTS | {"mixed", "empty"}:
+            by_lang[script].append(t)
+        session = t.get("session_id")
+        if type(session) is int:
+            streaks[session] = (streaks[session] + 1 if counters["audible_empty_said_reply"] else 0)
+            longest = max(longest, streaks[session])
+    return {
+        "cold_connect_ms": distribution(t.get("ws_ready_ms") for _, t, _ in rows
+                                        if t.get("trigger") == "live" and t.get("ws_ready_ms")),
+        "recognition_wait_ms": distribution(t.get("recognition_wait_ms") for _, t, _ in rows),
+        "unrecognized_reply_blocked": sum(t.get("unrecognized_reply_blocked", False) for _, t, _ in rows),
+        "max_empty_reply_streak": longest,
+        "by_language": {
+            name: {
+                "turns": len(turns),
+                "endpoint_to_audio_ms": distribution(latency(t, "end_of_speech_ms") for t in turns),
+                "local_end_to_audio_ms": distribution(latency(t, "local_vad_eos_ms") for t in turns),
+                "endpoint_delay_ms": distribution(t.get("eos_drag_ms") for t in turns),
+                "music_tool_ms": distribution(call.get("duration_ms") for t in turns
+                                              for call in t.get("tools", [])
+                                              if call.get("tool") == "music.play" and call["ok"]),
+            }
+            for name, turns in by_lang.items()
+        },
+    }
+
+
 def issues(t):
     """Mirror the structural detectors in quack-agent/src/health.rs, excluding fenced PCM."""
     c = Counter()
@@ -95,12 +147,13 @@ def issues(t):
 
     for key in ("dropped_pcm_frames", "premature_turn_complete_count", "audio_chunks_pre_tool",
                 "audio_chunks_post_tool", "voice_sound_overlap_ms", "mic_open_during_sound_ms",
-                "first_audio_ms", "barge_in_ms"):
+                "first_audio_ms", "barge_in_ms", "end_of_speech_ms", "local_vad_eos_ms",
+                "eos_drag_ms", "ws_ready_ms", "recognition_wait_ms"):
         value = t.get(key)
         if value is not None and (type(value) is not int or not 0 <= value < 2**64):
             raise ValueError
     for key in ("local_barge_in_retracted", "duplicate_tts_phrase", "wedged_resume_triggered",
-                "saw_input_transcript"):
+                "saw_input_transcript", "unrecognized_reply_blocked"):
         if type(t.get(key, False)) is not bool:
             raise ValueError
     c["pcm_dropped_total"] = t.get("dropped_pcm_frames", 0)
@@ -123,6 +176,10 @@ def issues(t):
             c["self_echo"] = 1
 
     heard, reply = t.get("input_transcript_class"), t.get("output_transcript_class")
+    if status == "ok" and heard in HOUSEHOLD_SCRIPTS and reply in HOUSEHOLD_SCRIPTS and heard != reply:
+        c["reply_language_mismatch"] = 1
+    if (latency(t, "end_of_speech_ms") or 0) > SLOW_REPLY_MS:
+        c["slow_spoken_reply"] = 1
     if "out_of_household" in (heard, reply):
         c["out_of_household_asr"] = 1
     audio, barge = t.get("first_audio_ms"), t.get("barge_in_ms")
@@ -143,6 +200,9 @@ def issues(t):
     for tool in t.get("tools", []):
         name = tool.get("tool")
         names.add(name)
+        ms = tool.get("duration_ms")
+        if ms is not None and (type(ms) is not int or not 0 <= ms < 2**64):
+            raise ValueError
         if type(tool["ok"]) is not bool:
             raise ValueError
         if not tool["ok"]:
@@ -164,6 +224,7 @@ def issues(t):
 def summarize(raw, seconds, now):
     groups = {}
     early_only = Counter()
+    evidence = defaultdict(list)
     for t in traces(raw):
         start = datetime.fromisoformat(t["started_at"].replace("Z", "+00:00"))
         if not 0 <= (now - start).total_seconds() <= seconds:
@@ -175,6 +236,7 @@ def summarize(raw, seconds, now):
         group = groups.setdefault((model, sha), dict(
             voice_model_id=model, git_sha=sha, turns=0, affected_turns=0, counters=Counter()))
         counts = issues(t)
+        evidence[model, sha].append((start, t, counts))
         group["turns"] += 1
         group["counters"].update(counts)
         if counts.keys() == {"sub2s_local_vad_barge_in"}:
@@ -186,6 +248,8 @@ def summarize(raw, seconds, now):
     for key, n in early_only.items():
         if groups[key]["counters"]["sub2s_local_vad_barge_in"] >= 3:
             groups[key]["affected_turns"] += n
+    for key, group in groups.items():
+        group["quality"] = quality(evidence[key])
     rows = list(groups.values())
     anonymous = [g for g in rows if g["voice_model_id"] is None]
     models = {g["voice_model_id"] for g in rows if g["voice_model_id"] and g["affected_turns"]}
@@ -317,6 +381,37 @@ def self_test():
     for issue in ("pcm24k_zero_dropout", "local_barge_in_retracted", "connection_error",
                   "billing_depleted", "audible_empty_said_reply", "tool_errors", "wedged_resume"):
         check.assertEqual(counters[issue], 1)
+    # A release with all tools marked OK can still repeat a reply and be slow.
+    clean_turn = dict(base, voice_model_id=xai, session_id=7, input_transcript_class="he",
+                      output_transcript_class="he", trigger="live", saw_input_transcript=True,
+                      ws_ready_ms=1711, local_vad_eos_ms=970, end_of_speech_ms=1500,
+                      first_audio_ms=1850)
+    late = dict(clean_turn, input_transcript_class="ru", output_transcript_class="en",
+                first_audio_ms=5100, trigger="followup", ws_ready_ms=0)
+    empty = dict(base, voice_model_id=xai, trigger="followup", input_transcript_class="empty",
+                 session_id=7, first_audio_ms=2600, local_vad_eos_ms=1100)
+    blocked = dict(base, voice_model_id=xai, trigger="followup", session_id=7,
+                   status="not_addressed", unrecognized_reply_blocked=True, recognition_wait_ms=800)
+    plays = dict(base, voice_model_id=xai, session_id=9, input_transcript_class="en",
+                 tools=[dict(tool="music.play", ok=True, duration_ms=2150)])
+    batch = [clean_turn, empty, empty, blocked, dict(empty, session_id=8), late, plays]
+    for index, row in enumerate(batch):
+        batch[index] = dict(row, started_at=f"2026-01-01T23:00:{index:02d}Z")
+    stats = summarize(json.dumps(batch[::-1]), 7200, now)["groups"][0]
+    check.assertEqual(stats["counters"]["audible_empty_said_reply"], 3)
+    check.assertEqual(stats["counters"]["slow_spoken_reply"], 1)
+    check.assertEqual(stats["counters"]["reply_language_mismatch"], 1)
+    q = stats["quality"]
+    check.assertEqual(q["max_empty_reply_streak"], 2)
+    check.assertEqual(q["unrecognized_reply_blocked"], 1)
+    check.assertEqual(q["cold_connect_ms"]["n"], 1)
+    check.assertEqual(q["by_language"]["he"]["endpoint_to_audio_ms"]["p50"], 350)
+    check.assertEqual(q["by_language"]["ru"]["local_end_to_audio_ms"]["p95"], 4130)
+    check.assertEqual(q["by_language"]["en"]["music_tool_ms"]["p50"], 2150)
+    check.assertEqual(q["by_language"]["en"]["endpoint_to_audio_ms"]["n"], 0)
+    check.assertNotIn("PRIVATE", json.dumps(q))
+    check.assertEqual(summarize(json.dumps([blocked]), 7200, now)["affected_models"], [])
+    check.assertEqual(summarize(json.dumps([late]), 7200, now)["affected_models"], [xai])
     spoken = dict(base, audio_chunks_pre_tool=2, audio_chunks_post_tool=1)
     sound = dict(tool="sounds.play", ok=True, status="playing")
     check.assertEqual(issues(dict(spoken, tools=[sound, sound])),

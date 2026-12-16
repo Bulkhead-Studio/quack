@@ -486,6 +486,7 @@ pub struct GrokRealtimeVoiceSession {
     tool_batch: std::sync::Mutex<GrokToolBatchState>,
     assistant_speaking: AtomicBool,
     tool_call_in_response: AtomicBool,
+    manual_vad: bool,
     audio_bytes_since_commit: AtomicUsize,
     closed: AtomicBool,
 }
@@ -635,6 +636,7 @@ impl GrokRealtimeVoiceSession {
                     tool_batch: std::sync::Mutex::new(GrokToolBatchState::default()),
                     assistant_speaking: AtomicBool::new(false),
                     tool_call_in_response: AtomicBool::new(false),
+                    manual_vad: cfg.manual_vad,
                     audio_bytes_since_commit: AtomicUsize::new(0),
                     closed: AtomicBool::new(false),
                 })
@@ -768,18 +770,9 @@ fn parse_grok_frame_with_state(
             }
         }
         "conversation.item.input_audio_transcription.failed" => {
-            let detail = parsed
-                .get("error")
-                .and_then(|e| e.get("message").or_else(|| e.get("code")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("input audio transcription failed");
-            // Non-fatal auxiliary ASR failure: speech-to-speech continues from raw audio.
             log::warn!(
-                event = "xai_grok_input_transcription_failed",
-                detail = detail;
-                "Grok Voice input audio transcription failed (non-fatal)"
+                event = "xai_grok_input_transcription_failed";
+                "Grok input transcription failed"
             );
         }
         "input_audio_buffer.speech_started" => {
@@ -953,6 +946,10 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         "xai-grok-realtime-ws"
     }
 
+    fn requires_transcribed_input(&self) -> bool {
+        !self.manual_vad
+    }
+
     fn absorbs_tool_call_subturn_complete(&self) -> bool {
         true
     }
@@ -976,9 +973,11 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         if let Some(chunk) = flushed {
             self.send_pcm_chunk(&chunk).await?;
         }
-        // Only send explicit commit when >= 100 ms of PCM16 is actually buffered since the last
-        // commit/server_vad endpoint; otherwise server_vad already committed and an empty commit
-        // would trigger `input_audio_buffer_commit_empty`.
+        // Server VAD owns both commit and response creation. An explicit response after
+        // an endpoint rejected as noise would answer the previous turn again.
+        if !self.manual_vad {
+            return Ok(());
+        }
         let buffered = self.audio_bytes_since_commit.swap(0, Ordering::AcqRel);
         if buffered < MIN_COMMIT_PCM16_BYTES {
             return Ok(());
@@ -1007,7 +1006,9 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         let mut batcher = self.batcher.lock().await;
         let already_sent = self.audio_bytes_since_commit.load(Ordering::Acquire);
         let total_buffered = already_sent.saturating_add(batcher.buffered_len());
-        if total_buffered < MIN_COMMIT_PCM16_BYTES {
+        if (self.manual_vad && total_buffered < MIN_COMMIT_PCM16_BYTES)
+            || (!self.manual_vad && batcher.buffered_len() == 0)
+        {
             return Ok(false);
         }
         let mut allowed = false;
@@ -1035,6 +1036,9 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             ))
             .await
             .map_err(|e| format!("Grok WebSocket send error: {e}"))?;
+        }
+        if !self.manual_vad {
+            return Ok(false);
         }
         self.audio_bytes_since_commit.store(0, Ordering::Release);
         sink.send(Message::Text(
@@ -2545,6 +2549,20 @@ mod tests {
 
     #[tokio::test]
     async fn grok_commit_audio_guarded_denial_sends_zero_frames_and_allowed_sends_response_create() {
+        assert_eq!(
+            observe_local_endpoint(true).await,
+            ["input_audio_buffer.append", "input_audio_buffer.commit", "response.create"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grok_server_vad_never_prompts_on_a_local_noise_endpoint() {
+        // The device already sent the last audio. No speech_started/stopped or words came back.
+        // The quiet tail must not request another answer to the previous question.
+        assert_eq!(observe_local_endpoint(false).await, ["input_audio_buffer.append"]);
+    }
+
+    async fn observe_local_endpoint(manual_vad: bool) -> Vec<String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let received_types: Arc<std::sync::Mutex<Vec<String>>> =
@@ -2586,7 +2604,7 @@ mod tests {
             system_instruction: "test".into(),
             voice: DEFAULT_XAI_LIVE_VOICE.into(),
             tools: vec![],
-            manual_vad: true,
+            manual_vad,
         };
         let opts = XaiVoiceConnectOptions {
             uplink_batch_ms: 200,
@@ -2618,17 +2636,10 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert!(allowed);
+        assert_eq!(allowed, manual_vad, "only manual mode can claim a local commit");
         tokio::time::sleep(Duration::from_millis(50)).await;
         sess.close().await.unwrap();
         server.await.unwrap();
-        assert_eq!(
-            *received_types.lock().unwrap(),
-            vec![
-                "input_audio_buffer.append",
-                "input_audio_buffer.commit",
-                "response.create"
-            ]
-        );
+        received_types.lock().unwrap().clone()
     }
 }

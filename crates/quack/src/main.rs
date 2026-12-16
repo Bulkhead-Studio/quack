@@ -654,6 +654,15 @@ fn go<S: Screen>(
             aec_active_any: w.aec_active_any,
             failover_any: w.failover_any,
             rollbacks_delta: w.rollbacks_delta(),
+            acoustics: Some(quack_agent::trace::AcousticLevels {
+                capture_clip_samples: [w.cap_ch0_clip_delta(), w.cap_ch1_clip_delta()],
+                processed_clip_samples: w.post_clip_delta(),
+                capture_peak: [w.max_cap_ch0_peak, w.max_cap_ch1_peak],
+                processed_peak: w.max_out_peak,
+                peak_imbalance_db: w.max_cap_imbalance_db,
+                peak_capture_rms_dbfs: [w.max_cap_ch0_rms_dbfs, w.max_cap_ch1_rms_dbfs],
+                peak_processed_rms_dbfs: w.max_out_rms_dbfs,
+            }),
         }
     };
     let qa_spatial_live = Arc::clone(&shared_audio);

@@ -808,6 +808,26 @@ fn has_unconfigured_german_markers(words: &[String], allowed: &AllowedScripts) -
         .any(|pair| pair[0] == "guten" && matches!(pair[1].as_str(), "tag" | "morgen" | "abend"))
 }
 
+/// Reject a whole utterance of non-lexical vocalizations. A single real word (including
+/// a short confirmation or the name of a song) keeps the complete phrase intact.
+fn only_vocalizations(words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    words.iter().all(|word| {
+        let w = word.as_str();
+        let drawn_out = |prefix: &str, end: char| {
+            w.strip_prefix(prefix).is_some_and(|s| !s.is_empty() && s.chars().all(|c| c == end))
+        };
+        drawn_out("mm", 'm') || drawn_out("ah", 'h') || drawn_out("אה", 'ה')
+            || drawn_out("эм", 'м') || drawn_out("мм", 'м')
+            || matches!(w, "uh" | "um" | "erm" | "hmmm" | "uhh" | "agh" | "errr" | "агу")
+            || (words.len() >= 2 && matches!(w,
+                "ba" | "ga" | "goo" | "gah" | "guh" | "aga" | "huh" |
+                "בה" | "גה" | "גא" | "אה" | "אגו" | "агаа" | "гу" | "ба" | "га"))
+    })
+}
+
 /// Suppress 1-character alphabetic fragments (`"A"`, `"g"`) and common 2–3 char non-English noise
 /// tokens (`"Ja."`, `"Oui."`, `"Si."`) when their source locale is not configured, while preserving
 /// real short English words (`"no"`, `"yes"`, `"ok"`, `"go"`, `"on"`, `"up"`, `"hi"`, `"stop"`).
@@ -988,6 +1008,9 @@ pub fn classify_input_transcript(raw: &str, spoken_languages: &[String]) -> AsrF
     if let Some(reason) = locale_suppression_reason(&cleaned, &words, &allowed) {
         return AsrFilterOutcome::Suppressed { reason };
     }
+    if !cleaned.chars().any(|c| c.is_numeric()) && only_vocalizations(&words) {
+        return AsrFilterOutcome::Suppressed { reason: "non_lexical" };
+    }
     if is_short_noise_fragment(&cleaned, &words, &allowed) {
         return AsrFilterOutcome::Suppressed {
             reason: "short_fragment",
@@ -1017,6 +1040,25 @@ mod tests {
 
     fn en_he_ru() -> Vec<String> {
         vec!["en".into(), "he".into(), "ru".into()]
+    }
+
+    #[test]
+    fn kitchen_replay_vocalizations_do_not_authorize_turns_in_three_languages() {
+        let langs = en_he_ru();
+        for noise in [
+            "ba ba ba ba!", "Ga-ga-ga", "goo goo gah gah", "mmm...", "ahhh",
+            "בה בה בה", "אההה", "גא גא גא", "эммм", "агу-агу", "ба ба ба ба",
+            "[baby babbling]", "(background chatter)", "[crying] uh huh uh",
+        ] {
+            assert!(sanitize_input_transcript(noise, &langs).is_none(), "accepted {noise:?}");
+        }
+        for request in [
+            "go", "no", "yes", "mom", "again", "play Gaga", "La La Land", "ba ba black sheep",
+            "stop stop stop", "shh stop", "5", "אה כן", "לא", "די", "כן", "שוב", "עוד", "נגן גאגא",
+            "ага", "да да да", "нет", "стоп", "ещё", "включи Baby Shark", "мама",
+        ] {
+            assert!(sanitize_input_transcript(request, &langs).is_some(), "lost {request:?}");
+        }
     }
 
     #[test]

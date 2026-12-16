@@ -3117,6 +3117,7 @@ mod tests {
             aec_active_any: true,
             failover_any: false,
             rollbacks_delta: 0,
+            acoustics: None,
         });
         he_clock.trace.tools.push(launch_entry("clock.now", "ok", true));
         traces.push(he_clock.finish("ok"));
@@ -3219,6 +3220,7 @@ mod tests {
             aec_active_any: true,
             failover_any: false,
             rollbacks_delta: 0,
+            acoustics: None,
         });
         let mut traces_with_missing = traces.clone();
         traces_with_missing.push(active_missing.finish("ok"));
