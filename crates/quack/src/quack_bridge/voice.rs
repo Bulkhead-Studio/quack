@@ -3751,6 +3751,7 @@ impl QuackApplianceController {
             let mut pending_recognition = PendingRecognition::default();
             let mut admission = Admission::Pending;
             let mut native_revision_until = None;
+            let mut word_game = quack_agent::voice::spoken::WordGame::default();
             let mut asked_a_question = false;
             let mut unprompted_followup_logged_in_turn = false;
             let mut pending_silent_job_notes: Vec<PendingSilentJobNote> = Vec::new();
@@ -5466,6 +5467,9 @@ impl QuackApplianceController {
                                         + session.post_eos_response_timeout(),
                                 );
                             }
+                            if saw_user_input_transcript {
+                                word_game.observe(&heard);
+                            }
                             prefetcher.on_transcript_complete(&heard);
                             memory_request.set_final_input(&heard);
                         }
@@ -5910,6 +5914,16 @@ impl QuackApplianceController {
                             pending_interrupted_turn_complete = false;
                             local_barge_in_generation = None;
                             barge_in_fence_until_input = false;
+                            if word_game.protects(&heard) {
+                                log::info!(event = "quack_voice_game_action_blocked";
+                                    "Kept a quoted cue inside the spoken game");
+                                send_response!(&call_id, &name, json!({
+                                    "ok":false, "error":"word_game",
+                                    "instruction":"This is a word game. Reply only with the agreed word. Do not use tools."
+                                }));
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
                             if name == "memory"
                                 && (memory_request.enabled() || runtime.ctx.voice_memory.enabled())
                             {

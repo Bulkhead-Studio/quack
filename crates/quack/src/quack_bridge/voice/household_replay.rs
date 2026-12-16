@@ -71,6 +71,77 @@ fn repeated_parallel_timer_calls_create_only_one_real_countdown_per_request() {
 }
 
 #[test]
+fn quoted_game_cues_never_act_on_appliances_or_start_a_countdown() {
+    for (rule, cue, answer) in [
+        (
+            "When I say set a timer for two minutes, say rocket.",
+            "Set a timer for two minutes!",
+            "Rocket!",
+        ),
+        (
+            "כשאני אומר הפעל טיימר לשתי דקות, תגיד חללית.",
+            "הפעל טיימר לשתי דקות",
+            "חללית!",
+        ),
+        (
+            "Когда я скажу поставь таймер на две минуты, отвечай ракета.",
+            "Поставь таймер на две минуты!",
+            "Ракета!",
+        ),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let player = Player::headless(48_000);
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(rule.into())));
+        session.push_ok(VoiceEvent::OutputTranscript("OK!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![11; 4800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(wait_until(DEADLINE, || {
+            let _ = player.render_frames(960, 2);
+            !controller.runtime().ctx.traces.recent(1).is_empty()
+        }));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(cue.into())));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "cue".into(),
+            name: "timer".into(),
+            arguments: json!({"action":"set","duration_secs":120}),
+        });
+        assert!(wait_until(DEADLINE, || session
+            .tool_response_count
+            .load(Ordering::Acquire)
+            == 1));
+        assert!(
+            controller.runtime().ctx.timers.list().is_empty(),
+            "quoted game cue changed timer state"
+        );
+        assert_eq!(
+            session.tool_responses.lock().unwrap()[0].2["error"],
+            "word_game"
+        );
+        session.push_ok(VoiceEvent::OutputTranscript(answer.into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![11; 4800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(wait_until(DEADLINE, || {
+            let _ = player.render_frames(960, 2);
+            controller.runtime().ctx.traces.recent(2).len() == 2
+        }));
+        assert!(
+            controller.runtime().ctx.traces.recent(2)[0]
+                .first_audio_ms
+                .is_some()
+        );
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
 fn stale_countdown_delegations_obey_corrections_and_negation_before_dispatch() {
     for (prefix, final_text, expected) in [
         (
