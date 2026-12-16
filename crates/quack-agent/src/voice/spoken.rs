@@ -12,11 +12,15 @@ use serde_json::{Value, json};
 pub const REVISION_WAIT_MS: u64 = 400;
 
 pub fn key(text: &str) -> String {
-    text.split(|c: char| !c.is_alphanumeric())
+    // Pointing and stress belong to the letter. Providers vary both those
+    // marks and Russian е/ё spelling, even within the same spoken request.
+    crate::asr_filter::asr_match_text(text)
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
+        .replace('ё', "е")
 }
 
 mod game;
@@ -563,6 +567,19 @@ mod tests {
         let mut redirect = Redirect::default();
         assert!(redirect.story()["instruction"].is_string());
         assert_eq!(redirect.story()["silent_ack"], true);
+    }
+
+    #[test]
+    fn marked_speech_and_plain_transcripts_have_the_same_action() {
+        for (marked, plain) in [
+            ("תַּעֲצֹר רֶגַע אֶת הַמּוּזִיקָה.", "תעצר רגע את המוזיקה"),
+            ("Поста́вь му́зыку на пау́зу", "Поставь музыку на паузу"),
+        ] {
+            assert_eq!(key(marked), key(plain));
+            assert_eq!(transport(marked).map(|t| t.action()), Some("pause"));
+        }
+        assert_eq!(key("Ещё раз"), key("еще раз"));
+        assert_ne!(key("мой"), key("мои"));
     }
 
     #[test]

@@ -142,11 +142,11 @@ pub fn transport(text: &str) -> Option<Transport> {
         ["השהה" | "השהי" | "תשהה" | "תשהי", rest @ ..] if he_music_object(rest) => {
             Some(Pause)
         }
-        ["תעצור" | "עצור" | "תעצרי" | "עצרי", "רגע", rest @ ..] if he_music_object(rest) => {
+        ["תעצור" | "תעצר" | "עצור" | "תעצרי" | "עצרי", "רגע", rest @ ..] if he_music_object(rest) => {
             Some(Pause)
         }
         [
-            "תעצור" | "עצור" | "תעצרי" | "עצרי",
+            "תעצור" | "תעצר" | "עצור" | "תעצרי" | "עצרי",
             rest @ ..,
             "לרגע" | "רגע",
         ] if he_music_object(rest) => Some(Pause),
@@ -168,7 +168,7 @@ pub fn transport(text: &str) -> Option<Transport> {
         ["תפסיק" | "הפסק" | "תפסיקי" | "הפסיקי", "לנגן", rest @ ..] if he_music_object(rest) => {
             Some(Stop)
         }
-        ["עצור" | "תעצור" | "עצרי" | "תעצרי", "את", "הנגינה"] => {
+        ["עצור" | "תעצור" | "תעצר" | "עצרי" | "תעצרי", "את", "הנגינה"] => {
             Some(Stop)
         }
         ["כבה" | "תכבה" | "כבי" | "תכבי", rest @ ..] if he_music_object(rest) => {

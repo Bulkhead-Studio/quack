@@ -395,6 +395,32 @@ impl SpikeCapture {
         self.response_started_ms = None;
     }
 
+    /// Match the bridge. Replacement captions can measure ASR latency,
+    /// but only a sanitized incremental transcript can extend recognition.
+    fn observe_transcription(&mut self, text: &str, snapshot: bool, ms: u64) {
+        if text.chars().any(char::is_alphanumeric) {
+            self.first_input_text_ms.get_or_insert(ms);
+            self.last_input_text_ms = Some(ms);
+        }
+        if snapshot {
+            return;
+        }
+        self.input_transcript.push_str(text);
+        if self.partial_word_ms.is_none()
+            && self.final_input_text_ms.is_none()
+            && self.input_transcript.len() <= 64 * 1024
+        {
+            let spoken = ["en".to_owned(), "he".to_owned(), "ru".to_owned()];
+            let recognized = |s: &str| {
+                crate::sanitize_input_transcript(s, &spoken)
+                    .is_some_and(|words| !words.trim().is_empty())
+            };
+            if recognized(text) || recognized(&self.input_transcript) {
+                self.partial_word_ms = Some(ms);
+            }
+        }
+    }
+
     fn recognition_budget(&self, start: u64) -> u64 {
         recognition_budget_ms(
             self.partial_word_ms
@@ -621,21 +647,9 @@ impl SpikeCapture {
                         self.end_of_speech_ms.get_or_insert(ms);
                     }
                     VoiceEvent::InputTranscriptSnapshot(text) => {
-                        if text.chars().any(char::is_alphanumeric) {
-                            self.first_input_text_ms.get_or_insert(ms);
-                            self.partial_word_ms.get_or_insert(ms);
-                            self.last_input_text_ms = Some(ms);
-                        }
-                        self.input_transcript = text;
+                        self.observe_transcription(&text, true, ms);
                     }
-                    VoiceEvent::InputTranscript(t) => {
-                        if t.chars().any(char::is_alphanumeric) {
-                            self.first_input_text_ms.get_or_insert(ms);
-                            self.partial_word_ms.get_or_insert(ms);
-                            self.last_input_text_ms = Some(ms);
-                        }
-                        self.input_transcript.push_str(&t);
-                    }
+                    VoiceEvent::InputTranscript(t) => self.observe_transcription(&t, false, ms),
                     VoiceEvent::InputTranscriptComplete(t) => {
                         self.input_finals += 1;
                         if let Some(t) = t.filter(|s| !s.trim().is_empty()) {
@@ -1635,6 +1649,32 @@ mod spike_tests {
             connection_failure("xai_auth_refused", "HTTP 403 quota exhausted"),
             "xai_auth_refused"
         );
+    }
+
+    #[test]
+    fn only_live_recognized_words_can_extend_the_replay_budget() {
+        for (text, snapshot, accepts_late) in [
+            ("What time", true, false),
+            ("[baby crying]", false, false),
+            ("...", false, false),
+            ("Сколько времени", false, true),
+            ("מה השעה", false, true),
+        ] {
+            let mut trace = SpikeCapture::default();
+            trace.observe_response(200);
+            trace.observe_transcription(text, snapshot, 400);
+            if snapshot {
+                assert!(trace.input_transcript.is_empty());
+                assert_eq!(trace.first_input_text_ms, Some(400));
+            }
+            trace.input_transcript = "What time is it?".into();
+            trace.final_input_text_ms = Some(1100);
+            trace.observe_admission(false, 1100);
+            assert_eq!(trace.response_released, accepts_late, "{text}");
+        }
+        assert!(exact_game_reply("ירח", "יָרֵחַ"));
+        assert!(exact_game_reply("радуга", "ра́дуга"));
+        assert_eq!(speech_evidence(Some("Ещё раз"), "еще раз")["edits"], 0);
     }
 
     #[test]
