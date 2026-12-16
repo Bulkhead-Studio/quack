@@ -4,6 +4,7 @@
 //! Scope independently delivered VAD, ASR and response events to one input.
 //! Named items use provider IDs. After an interrupt, anonymous input needs
 //! a new endpoint or commit before it can authorize an assistant action.
+//! A local interrupt keeps an item the provider opened after the latest response.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -179,7 +180,12 @@ impl GrokInputAsrState {
         if let Some(active) = self.active.as_mut()
             && !active.delivered
         {
-            active.response_output_at.get_or_insert(now);
+            let output_at = *active.response_output_at.get_or_insert(now);
+            // WHY: a wordless terminal reply after the endpoint cannot carry the held
+            // final, and the bridge waits only MAX_RECOGNITION_WAIT_MS for words.
+            if let Some(at) = active.fallback_at.as_mut() {
+                *at = (*at).min(output_at + POST_RESPONSE_FALLBACK_BUDGET);
+            }
         }
     }
 
@@ -292,6 +298,23 @@ impl GrokInputAsrState {
 
     pub(super) fn on_local_interrupt(&mut self, speaking: bool) {
         let underway = speaking || matches!(self.response, Response::Running(_));
+        // WHY: provider VAD opened this item after the latest response began, so a
+        // late local barge-in confirms the same utterance. Retiring it would drop the
+        // user's words while Grok still answers them. Pre-interrupt text stays void.
+        if let Some(active) = self.active.as_mut()
+            && active.started
+            && !(active.stopped || active.committed || active.delivered)
+        {
+            active.early_final = None;
+            active.fallback_at = None;
+            if matches!(active.required, Evidence::Any) {
+                active.required = Evidence::IdOrBoundary;
+            }
+            if underway {
+                self.response = Response::Interrupted;
+            }
+            return;
+        }
         let unknown = self.active.is_none() && underway;
         let required = self.retire(true);
         self.after_interrupt = Some(if unknown {
@@ -435,6 +458,121 @@ mod tests {
             }
             assert!(s.take_early_final().is_none(), "{cause}");
         }
+    }
+
+    #[test]
+    fn local_barge_in_keeps_the_open_provider_item_it_confirms() {
+        // Server VAD opened the follow-up before the bridge's local barge-in arrived.
+        for early_asr in [true, false] {
+            let mut s = GrokInputAsrState::default();
+            assert!(s.on_speech_started(Some("prev"), false, false));
+            assert!(s.accept_transcription_completed(Some("prev")));
+            s.finish_transcription();
+            assert!(s.on_speech_stopped(Some("prev")));
+            s.on_response_created();
+            assert!(s.on_speech_started(Some("next"), true, true));
+            assert!(s.accept_transcription_completed(Some("next")));
+            assert!(s.partial(Some("next"), "Stop", true));
+            s.on_local_interrupt(false);
+            // A prefix captured before the interrupt never becomes the request.
+            assert!(s.take_early_final().is_none());
+            assert!(!s.accept_transcription_completed(Some("prev")));
+            assert!(!s.accept_transcription_completed(None));
+            if early_asr {
+                assert!(s.accept_transcription_completed(Some("next")));
+                assert!(s.partial(Some("next"), "Stop the timer", true));
+            }
+            assert!(s.on_speech_stopped(Some("next")), "early_asr={early_asr}");
+            assert!(s.on_committed(Some("next"), Some("prev")));
+            if early_asr {
+                assert_eq!(s.take_early_final().as_deref(), Some("Stop the timer"));
+            } else {
+                assert!(s.take_early_final().is_none());
+                assert!(s.accept_transcription_completed(Some("next")));
+            }
+        }
+
+        // Negative control: an item opened before the interrupted response is retired.
+        let mut old = GrokInputAsrState::default();
+        assert!(old.on_speech_started(Some("old"), false, false));
+        old.on_response_created();
+        old.on_local_interrupt(true);
+        assert!(!old.on_speech_stopped(Some("old")));
+        assert!(!old.accept_transcription_completed(Some("old")));
+
+        // Negative control: anonymous input still needs its own endpoint after an interrupt,
+        // whether or not the provider VAD reported it as a barge-in.
+        for barge in [true, false] {
+            let mut anon = GrokInputAsrState::default();
+            assert!(anon.on_speech_started(None, false, false));
+            assert!(anon.accept_transcription_completed(None));
+            anon.finish_transcription();
+            assert!(anon.on_speech_stopped(None));
+            anon.on_response_created();
+            if !barge {
+                anon.on_response_done(false, true);
+            }
+            assert!(anon.on_speech_started(None, barge, barge));
+            anon.on_local_interrupt(!barge);
+            assert!(!anon.accept_transcription_completed(None), "barge={barge}");
+            assert!(anon.on_speech_stopped(None));
+            assert!(anon.accept_transcription_completed(None), "barge={barge}");
+        }
+    }
+
+    #[test]
+    fn silent_terminal_reply_after_endpoint_delivers_held_words_inside_recognition_budget() {
+        let base = Instant::now();
+        let budget = Duration::from_millis(crate::voice::room::MAX_RECOGNITION_WAIT_MS);
+        let held = |s: &mut GrokInputAsrState| {
+            assert!(s.on_speech_started(Some("q"), false, false));
+            assert!(s.accept_transcription_completed(Some("q")));
+            assert!(s.partial(Some("q"), "Thanks, that's all", true));
+            assert!(s.boundary_at(Some("q"), None, false, base));
+            assert_eq!(s.fallback_at(), Some(base + EARLY_FINAL_FALLBACK_DELAY));
+            s.on_response_created();
+        };
+        // The bridge holds a wordless TurnComplete for only MAX_RECOGNITION_WAIT_MS.
+        for correction in [false, true] {
+            let mut s = GrokInputAsrState::default();
+            held(&mut s);
+            let done_at = base + Duration::from_millis(100);
+            s.on_response_done(false, true);
+            s.on_response_output_at(done_at);
+            let deadline = s.fallback_at().expect("held words stay releasable");
+            assert!(deadline > done_at, "a genuine correction still has time");
+            assert!(
+                deadline < done_at + budget,
+                "words must beat the bridge's wait"
+            );
+            if correction {
+                assert!(s.accept_transcription_completed(Some("q")));
+                assert!(!s.partial(Some("q"), "Thanks, that's all for now", true));
+                s.finish_transcription();
+                assert!(s.take_early_final().is_none());
+            } else {
+                assert_eq!(s.take_early_final().as_deref(), Some("Thanks, that's all"));
+            }
+        }
+
+        // Negative control: an aborted reply retires the input and releases nothing.
+        let mut aborted = GrokInputAsrState::default();
+        held(&mut aborted);
+        aborted.on_response_done(true, false);
+        aborted.on_response_output_at(base + Duration::from_millis(100));
+        assert!(aborted.fallback_at().is_none());
+        assert!(aborted.take_early_final().is_none());
+
+        // Negative control: a wordless reply before the endpoint never arms a release.
+        let mut early = GrokInputAsrState::default();
+        assert!(early.on_speech_started(Some("e"), false, false));
+        assert!(early.accept_transcription_completed(Some("e")));
+        assert!(early.partial(Some("e"), "Turn off", true));
+        early.on_response_created();
+        early.on_response_done(false, true);
+        early.on_response_output_at(base);
+        assert!(early.fallback_at().is_none());
+        assert!(early.take_early_final().is_none());
     }
 
     #[test]

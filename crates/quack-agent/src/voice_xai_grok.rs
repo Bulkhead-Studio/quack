@@ -3903,4 +3903,128 @@ mod tests {
         session.close().await.unwrap();
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn grok_late_local_barge_in_keeps_the_follow_up_item_the_server_already_opened() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            let audio = BASE64_STANDARD.encode([1u8, 2, 3, 4]);
+            send_grok_frames(&mut ws, &[
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "b1"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "b1", "transcript": "Set a pasta timer"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "b1"}),
+                json!({"type": "input_audio_buffer.committed", "item_id": "b1"}),
+                json!({"type": "response.created", "response": {"id": "r_b1"}}),
+                json!({"type": "response.output_audio.delta", "response_id": "r_b1", "delta": audio}),
+                // Server VAD opens the follow-up before the device confirms its local barge-in.
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "b2"}),
+            ]).await;
+            expect_client_types(&mut ws, &["response.cancel"]).await;
+            send_grok_frames(&mut ws, &[
+                json!({"type": "response.done", "response": {"id": "r_b1", "status": "cancelled"}}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "b1", "transcript": "Stale revision of the first turn"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "b2", "transcript": "Make it eight minutes"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "b2"}),
+                json!({"type": "input_audio_buffer.committed", "item_id": "b2", "previous_item_id": "b1"}),
+                json!({"type": "response.created", "response": {"id": "r_b2"}}),
+                json!({"type": "response.output_audio.delta", "response_id": "r_b2", "delta": audio}),
+                json!({"type": "response.done", "response": {"id": "r_b2", "status": "completed", "output": [{"type": "message"}]}}),
+            ]).await;
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::InputSpeechStarted
+        ));
+        assert!(
+            matches!(next_ev(&session).await, VoiceEvent::InputTranscriptSnapshot(ref t) if t == "Set a pasta timer")
+        );
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::InputSpeechEnded
+        ));
+        assert!(
+            matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Set a pasta timer")
+        );
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::AudioPcm24k(_)
+        ));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::Interrupted));
+        // The bridge's explicit local barge-in lands after the server already opened b2.
+        session.interrupt().await.unwrap();
+
+        // The stale b1 revision stays dropped. The follow-up b2 is recognized before its reply.
+        assert!(
+            matches!(next_ev(&session).await, VoiceEvent::InputTranscriptSnapshot(ref t) if t == "Make it eight minutes")
+        );
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::InputSpeechEnded
+        ));
+        assert!(
+            matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Make it eight minutes")
+        );
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::AudioPcm24k(_)
+        ));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_silent_reply_after_endpoint_delivers_held_words_inside_recognition_budget() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            send_grok_frames(&mut ws, &[
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "s1"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "s1", "transcript": "Thanks, that's all"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "s1"}),
+                json!({"type": "input_audio_buffer.committed", "item_id": "s1"}),
+                json!({"type": "response.created", "response": {"id": "r_s1"}}),
+                json!({"type": "response.done", "response": {"id": "r_s1", "status": "completed", "output": []}}),
+            ]).await;
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::InputSpeechStarted
+        ));
+        assert!(
+            matches!(next_ev(&session).await, VoiceEvent::InputTranscriptSnapshot(ref t) if t == "Thanks, that's all")
+        );
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::InputSpeechEnded
+        ));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+        // The bridge holds this wordless reply for only MAX_RECOGNITION_WAIT_MS.
+        let reply_seen = Instant::now();
+        assert!(
+            matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Thanks, that's all")
+        );
+        assert!(
+            reply_seen.elapsed()
+                < Duration::from_millis(crate::voice::room::MAX_RECOGNITION_WAIT_MS),
+            "held words must reach the bridge before it closes the silent reply as unrecognized"
+        );
+
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
 }
