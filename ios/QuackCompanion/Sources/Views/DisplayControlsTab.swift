@@ -232,7 +232,7 @@ struct RoomVoiceSettingsView: View {
 
                     // Surface actionable AI drift / login issues FIRST for owners.
                     if (state?.isOwner ?? false), let audit = voiceAudit, audit.needsAttention {
-                        voiceRouteOverrideCard
+                        providerCards
                     }
 
                     // Spoken languages
@@ -316,7 +316,7 @@ struct RoomVoiceSettingsView: View {
 
                     // Routine owner Voice AI route override (placed below everyday controls when healthy)
                     if (state?.isOwner ?? false), !(voiceAudit?.needsAttention ?? false) {
-                        voiceRouteOverrideCard
+                        providerCards
                     }
                 }
                 .padding(.horizontal, 18)
@@ -371,6 +371,18 @@ struct RoomVoiceSettingsView: View {
                 onCancel: { editingAIProvider = nil }
             )
             .environment(\.quackPalette, palette)
+        }
+    }
+
+    @ViewBuilder
+    private var providerCards: some View {
+        voiceRouteOverrideCard
+        if let raw = settings.imageProvider, let current = ImageProviderOption(rawValue: raw) {
+            QuackBentoCard(role: .panel) {
+                ImageProviderPicker(current: current) { option in
+                    Task { await coordinator.patchSettings(unit: unit, args: option.settingsPatch) }
+                }
+            }
         }
     }
 
@@ -564,5 +576,78 @@ struct RoomVoiceSettingsView: View {
                 Task { await coordinator.patchSettings(unit: unit, args: [key: .bool(newVal)]) }
             }
         )
+    }
+}
+
+private struct ImageProviderPicker: View {
+    @Environment(\.quackPalette) private var palette
+    @Environment(\.locale) private var locale
+    let current: ImageProviderOption
+    let select: (ImageProviderOption) -> Void
+
+    private var copy: (title: String, automatic: String, hint: String) {
+        let title: String
+        let automatic: String
+        let hint: String
+        switch locale.language.languageCode?.identifier {
+        case "he":
+            title = "יצירת תמונות"
+            automatic = "אוטומטי"
+            hint = switch current {
+            case .auto: "הצג משתמש בשירותי התמונות שהוגדרו. כדי להשתמש ב־Grok Imagine יש לבחור בו כאן."
+            case .gemini: "התמונות נוצרות באמצעות מפתח ה־API של Gemini בצג הזה."
+            case .openai: "נדרש מפתח API של OpenAI עם חיוב פעיל, בנפרד מ־ChatGPT Live."
+            case .xai: "יצירת תמונות משתמשת במכסה של חשבון Grok המחובר לצג הזה. הקול לא ישתנה."
+            }
+        case "ru":
+            title = "Изображения"
+            automatic = "Авто"
+            hint = switch current {
+            case .auto: "Экран использует настроенные сервисы. Для Grok Imagine выберите его здесь."
+            case .gemini: "Для изображений нужен ключ API Gemini на этом экране."
+            case .openai: "Нужен ключ OpenAI с оплатой API отдельно от ChatGPT Live."
+            case .xai: "Используется лимит изображений подключённого аккаунта Grok. Голос не изменится."
+            }
+        case "it":
+            title = "Immagini"
+            automatic = "Auto"
+            hint = switch current {
+            case .auto: "Usa i servizi configurati su questo schermo. Seleziona Grok Imagine per usarlo."
+            case .gemini: "Usa la chiave API Gemini di questo schermo per le immagini."
+            case .openai: "Serve una chiave API OpenAI con fatturazione attiva, separata da ChatGPT Live."
+            case .xai: "Usa la quota immagini dell’account Grok collegato a questo schermo. La voce non cambia."
+            }
+        default:
+            title = "Images"
+            automatic = "Auto"
+            hint = switch current {
+            case .auto: "Uses this display’s configured image services. Choose Grok Imagine here to use it."
+            case .gemini: "Uses this display’s Gemini API key for pictures."
+            case .openai: "Requires an OpenAI API key with billing, separate from ChatGPT Live."
+            case .xai: "Uses the connected Grok account’s image allowance on this display. Voice stays the same."
+            }
+        }
+        return (title, automatic, hint)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent(copy.title) {
+                Picker(copy.title, selection: Binding(get: { current }, set: select)) {
+                    Text(copy.automatic).tag(ImageProviderOption.auto)
+                    Text("Gemini").tag(ImageProviderOption.gemini)
+                    Text("OpenAI").tag(ImageProviderOption.openai)
+                    Text("Grok Imagine").tag(ImageProviderOption.xai)
+                }
+                .accessibilityIdentifier("image-provider")
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .tint(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
+            }
+            Text(copy.hint)
+                .font(QuackFont.caption())
+                .foregroundStyle(palette.idleInk.color)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

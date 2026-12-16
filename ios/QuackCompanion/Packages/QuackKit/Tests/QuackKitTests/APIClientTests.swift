@@ -49,6 +49,49 @@ struct APIClientTests {
 
     private let baseURL = URL(string: "http://192.0.2.10:8080/")!
 
+    @Test("Image provider is optional on older displays and round-trips separately from voice")
+    func imageProviderCoding() throws {
+        let decoder = JSONDecoder()
+        let legacy = try decoder.decode(DeviceSettingsSnapshot.self, from: Data("{}".utf8))
+        #expect(legacy.imageProvider == nil)
+        let encoded = try JSONEncoder().encode(legacy)
+        let fields = try decoder.decode([String: JSONValue].self, from: encoded)
+        #expect(fields["image_provider"] == nil)
+
+        let payload = Data(#"{"image_provider":"openai","voice_provider":"xai_grok"}"#.utf8)
+        let settings = try decoder.decode(DeviceSettingsSnapshot.self, from: payload)
+        #expect(settings.imageProvider == "openai")
+        #expect(settings.voiceProvider == "xai_grok")
+        let output = try decoder.decode([String: JSONValue].self, from: JSONEncoder().encode(settings))
+        #expect(output["image_provider"] == .string("openai"))
+    }
+
+    @Test("Image patches leave voice, home overrides and other displays alone")
+    func imageProviderPatch() async throws {
+        let demo = DemoQuackAPIClient()
+        let otherURL = URL(string: "http://192.0.2.11:8080/")!
+        _ = try await demo.updateVoiceProviderPreferences(
+            baseURL: baseURL, bearerToken: "demo", voiceProvider: "openai_codex",
+            codexVoice: "arbor", xaiVoice: "eve"
+        )
+        var expected = try await demo.fetchState(baseURL: baseURL, bearerToken: "demo").settings.settings
+        let other = try await demo.fetchState(baseURL: otherURL, bearerToken: "demo").settings.settings
+        #expect(expected.imageProvider == "auto")
+        #expect(ImageProviderOption.allCases.map(\.rawValue) == ["auto", "gemini", "openai", "xai"])
+        for option in [ImageProviderOption.gemini, .openai, .xai, .auto] {
+            #expect(option.settingsPatch == ["image_provider": .string(option.rawValue)])
+            _ = try await demo.invokeTool(
+                baseURL: baseURL, bearerToken: "demo", tool: "settings.patch", args: option.settingsPatch
+            )
+            expected.imageProvider = option.rawValue
+            expected.revision += 1
+            let updated = try await demo.fetchState(baseURL: baseURL, bearerToken: "demo")
+            let sibling = try await demo.fetchState(baseURL: otherURL, bearerToken: "demo")
+            #expect(updated.settings.settings == expected)
+            #expect(sibling.settings.settings == other)
+        }
+    }
+
     @Test("Spotify links only with a trusted HTTPS PKCE challenge bound to the native redirect")
     func musicSpotifyOriginAndState() throws {
         let query = "response_type=code&code_challenge_method=S256&code_challenge=\(String(repeating: "a", count: 43))&state=abc&redirect_uri=quack-spotify%3A%2F%2Foauth%2Fcallback"

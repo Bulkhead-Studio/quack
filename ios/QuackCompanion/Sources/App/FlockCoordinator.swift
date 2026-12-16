@@ -612,6 +612,7 @@ final class FlockCoordinator {
             current.settings.settings.screensaverOnThisDay = v
             current.screensaver.onThisDayPriority = v
         }
+        if case .string(let v) = args["image_provider"] { current.settings.settings.imageProvider = v }
         if case .bool(let v) = args["presence_auto_wake"] { current.settings.settings.presenceAutoWake = v }
         if case .bool(let v) = args["presence_dark_sleep"] { current.settings.settings.presenceDarkSleep = v }
         if case .bool(let v) = args["presence_wave_gestures"] { current.settings.settings.presenceWaveGestures = v }

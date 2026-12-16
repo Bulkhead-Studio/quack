@@ -341,6 +341,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
     public var monthlyBudgetUsd: Double?
     public var budgetResetDay: Int
     public var voiceProvider: String
+    public var imageProvider: String?
     public var codexVoice: String
     public var xaiVoice: String
     public var homeOverrides: [String]
@@ -371,6 +372,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         case monthlyBudgetUsd = "monthly_budget_usd"
         case budgetResetDay = "budget_reset_day"
         case voiceProvider = "voice_provider"
+        case imageProvider = "image_provider"
         case codexVoice = "codex_voice"
         case xaiVoice = "xai_voice"
         case homeOverrides = "home_overrides"
@@ -407,6 +409,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         monthlyBudgetUsd: Double? = nil,
         budgetResetDay: Int = 1,
         voiceProvider: String = "auto",
+        imageProvider: String? = nil,
         codexVoice: String = "sol",
         xaiVoice: String = "ara",
         homeOverrides: [String] = []
@@ -441,6 +444,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         self.monthlyBudgetUsd = monthlyBudgetUsd
         self.budgetResetDay = budgetResetDay
         self.voiceProvider = voiceProvider
+        self.imageProvider = imageProvider
         self.codexVoice = codexVoice
         self.xaiVoice = xaiVoice
         self.homeOverrides = homeOverrides
@@ -478,6 +482,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         monthlyBudgetUsd = try c.decodeIfPresent(Double.self, forKey: .monthlyBudgetUsd)
         budgetResetDay = try c.decodeIfPresent(Int.self, forKey: .budgetResetDay) ?? 1
         voiceProvider = try c.decodeIfPresent(String.self, forKey: .voiceProvider) ?? "auto"
+        imageProvider = try c.decodeIfPresent(String.self, forKey: .imageProvider)
         codexVoice = try c.decodeIfPresent(String.self, forKey: .codexVoice) ?? "sol"
         xaiVoice = try c.decodeIfPresent(String.self, forKey: .xaiVoice) ?? "ara"
         homeOverrides = try c.decodeIfPresent([String].self, forKey: .homeOverrides) ?? []
@@ -1079,6 +1084,14 @@ public struct VoiceProviderPreferences: Codable, Hashable, Sendable {
     public static let geminiLiveVoices: [String] = [
         "Kore", "Aoede", "Puck", "Charon", "Fenrir"
     ]
+}
+
+public enum ImageProviderOption: String, CaseIterable, Sendable {
+    case auto, gemini, openai, xai
+
+    public var settingsPatch: [String: JSONValue] {
+        ["image_provider": .string(rawValue)]
+    }
 }
 
 public enum VoiceRoutingOption: String, CaseIterable, Hashable, Identifiable, Sendable {

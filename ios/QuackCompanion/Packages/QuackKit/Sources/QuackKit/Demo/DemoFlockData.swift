@@ -170,6 +170,7 @@ public enum DemoFlockData {
             morningWeatherEnabled: true,
             weatherLocationName: "Tel Aviv",
             weatherFahrenheit: false,
+            imageProvider: ImageProviderOption.auto.rawValue,
             homeOverrides: isLiving ? [HomeOverrideKey.palette.rawValue, HomeOverrideKey.clockFace.rawValue] : []
         )
 
@@ -545,6 +546,7 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
         var state = statesByHost[key] ?? DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
         switch tool {
         case "settings.patch":
+            if case .string(let v) = args["image_provider"] { state.settings.settings.imageProvider = v }
             if case .string(let v) = args["clock_face"] { state.settings.settings.clockFace = v; state.device.clockFace = v }
             if case .string(let v) = args["palette"] ?? args["accent"] { state.settings.settings.accent = v; state.device.accent = v; state.device.palette = v }
             if case .int(let v) = args["brightness"] { state.settings.settings.brightness = v; state.device.brightness = v }
