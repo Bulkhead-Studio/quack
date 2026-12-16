@@ -4327,20 +4327,26 @@ pub(crate) fn build_prod_facade_spike_config(
             }],
         ),
     ));
+    // Runtime caches the locale at construction. A later settings patch
+    // alone would leave the prompt and the tools advertising English only.
+    rt_cfg.locale = crate::state::LocaleConfig {
+        ui_language: "en".into(),
+        spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+        follow_spoken_language: true,
+    };
     let runtime = crate::tools::QuackRuntime::new(rt_cfg)?;
-    let _ = runtime.ctx.settings.patch(crate::state::SettingsPatch {
-        locale: Some(crate::state::LocaleConfig {
-            ui_language: "en".into(),
-            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
-            follow_spoken_language: true,
-        }),
-        ..Default::default()
-    });
     let _ = runtime
         .ctx
         .home_entities_cached(Duration::from_secs(60));
     let (system_instruction, _) = runtime.voice_prompt_and_screen(None);
     let tools = crate::voice::voice_tool_definitions(&runtime);
+    let sound = tools.iter().find(|t| t.name == "sounds")
+        .and_then(|t| t.parameters.as_ref());
+    if !system_instruction.contains("(en, he, ru)")
+        || !sound.is_some_and(|schema| schema["properties"]["lang"]["enum"] == json!(["en","he","ru"]))
+    {
+        return Err("fixture locale unavailable".into());
+    }
     Ok((system_instruction, tools))
 }
 
