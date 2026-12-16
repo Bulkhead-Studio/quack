@@ -16789,11 +16789,22 @@ duration_ms = 3200
         assert!(show.ok, "{:?}", show.output);
         assert!(rt.ctx.canvas.take_pending_bridge_commands().is_empty());
 
+        let shown = rt.ctx.canvas.snapshot();
+        rt.ctx
+            .canvas
+            .set_render_state(shown.session_id, shown.round_id, "native");
+        let hint = json!({"command":"show_hint", "args":{}});
+        let unstamped = rt
+            .invoke(CallerPrincipal::FamilyVoice, "canvas.interact", hint)
+            .await;
+        assert!(!unstamped.ok);
+        assert!(rt.ctx.canvas.take_pending_bridge_commands().is_empty());
         let interact = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
                 "canvas.interact",
-                json!({ "command": "show_hint", "args": {} }),
+                json!({ "command":"show_hint", "args":{}, "session_id": shown.session_id,
+                    "round_id": shown.round_id }),
             )
             .await;
         assert!(interact.ok, "{:?}", interact.output);
