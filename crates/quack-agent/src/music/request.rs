@@ -49,10 +49,25 @@ pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
     .iter()
     .filter_map(|negation| {
         let (main, rejected) = split.split_once(negation)?;
-        words(rejected)
-            .iter()
-            .any(|w| version(w).is_some())
-            .then_some(main.len())
+        let rejected = words(rejected);
+        (rejected.iter().any(|w| version(w).is_some())
+            && rejected.iter().all(|w| {
+                version(w).is_some()
+                    || matches!(
+                        w.as_str(),
+                        "a" | "the"
+                            | "version"
+                            | "recording"
+                            | "audiotrack"
+                            | "גרסת"
+                            | "הגרסה"
+                            | "של"
+                            | "версия"
+                            | "версии"
+                            | "версию"
+                    )
+            }))
+        .then_some(main.len())
     })
     .min()
     .map(|i| raw.get(..i))
@@ -65,8 +80,8 @@ pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
     let head = trim_prefix(
         head,
         &[
+            "the original version of ",
             "the original ",
-            "original ",
             "the song ",
             "the track ",
             "הגרסה המקורית של ",
@@ -153,7 +168,30 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
                 && version(w).is_none()
                 && !matches!(
                     w.as_str(),
-                    "original" | "originally" | "version" | "оригинал" | "מקורי"
+                    "original"
+                        | "originally"
+                        | "version"
+                        | "studio"
+                        | "official"
+                        | "audio"
+                        | "recording"
+                        | "without"
+                        | "no"
+                        | "not"
+                        | "the"
+                        | "оригинал"
+                        | "оригинальная"
+                        | "студийная"
+                        | "версия"
+                        | "без"
+                        | "не"
+                        | "מקורי"
+                        | "מקורית"
+                        | "המקורית"
+                        | "גרסה"
+                        | "הגרסה"
+                        | "בלי"
+                        | "ללא"
                 ))
     });
     if model != joined && model != reversed && model != title_words && model != artist_words {
@@ -179,6 +217,46 @@ pub(crate) fn matches_requested_song(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_language_is_not_a_recording_title() {
+        for (heard, model, expected) in [
+            (
+                "No, play the original Paper by Pine, without karaoke.",
+                "Paper Pine original studio version",
+                "Paper by Pine",
+            ),
+            (
+                "Play Paper by Pine, not a cover.",
+                "Pine Paper official audio",
+                "Paper by Pine",
+            ),
+            (
+                "Нет, включи оригинал Ручей группы Новый День, без караоке.",
+                "Ручей Новый День оригинальная версия",
+                "Ручей группы Новый День",
+            ),
+            (
+                "לא, תנגן את הגרסה המקורית של שביל של הר ירוק, בלי קריוקי.",
+                "שביל הר ירוק גרסה מקורית",
+                "שביל של הר ירוק",
+            ),
+            (
+                "Play Original Sin by Meadow.",
+                "Original Sin Meadow",
+                "Original Sin by Meadow",
+            ),
+            (
+                "Play Paper by Pine, without karaoke, then play River.",
+                "River",
+                "River",
+            ),
+        ] {
+            let mut args = serde_json::json!({"action":"play","query":model});
+            ground_song_query("music", &mut args, heard);
+            assert_eq!(args["query"], expected, "{heard}");
+        }
+    }
 
     #[test]
     fn music_grader_rejects_an_extra_version_with_both_names_present() {

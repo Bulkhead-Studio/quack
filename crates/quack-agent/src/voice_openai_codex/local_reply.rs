@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Avoid a network reasoning pass for simple local lookups and verified timer receipts.
-//! Clock and temperature still use real declared read tools. Only the model can set
-//! a timer. Compound, missing-data, correction and error cases stay with the model.
+//! Resolve exact, declared media requests, local lookups and verified receipts
+//! inside an existing delegation. Nothing executes here. The dispatcher still
+//! checks permissions, availability, ownership and interruption before acting.
 
 use super::{BrainFunctionCall, BrainStepOutput, RECOVERY_BRAIN_NOTE, normalize_utterance_key};
 use serde_json::{Value, json};
@@ -45,6 +45,155 @@ fn user_text(item: &Value) -> Option<&str> {
         return None;
     };
     (content["type"] == "input_text").then(|| content["text"].as_str())?
+}
+
+/// A leading verb and an entire title/performer pair are both required.
+/// Leave requests with extra commands, qualifiers or routing to the model.
+fn recording(request: &str) -> Option<Value> {
+    if request.contains(['?', ';', '\n', ':', '/']) {
+        return None;
+    }
+    let intent = crate::music_cache::extract_play_intent(request)?;
+    let (title, link, artist) = crate::music::requested_pair(&intent.query)?;
+    let query = format!("{title}{link}{artist}");
+    if query.contains([',', '.', '!', '(', ')', '[', ']']) || query.split_whitespace().count() > 12
+    {
+        return None;
+    }
+    let key = normalize_utterance_key(&query);
+    if key.split_whitespace().any(|word| {
+        matches!(
+            word,
+            "then"
+                | "and"
+                | "also"
+                | "instead"
+                | "not"
+                | "no"
+                | "without"
+                | "except"
+                | "from"
+                | "play"
+                | "on"
+                | "in"
+                | "for"
+                | "cover"
+                | "karaoke"
+                | "sound"
+                | "volume"
+                | "playlist"
+                | "video"
+                | "youtube"
+                | "spotify"
+                | "ואז"
+                | "וגם"
+                | "אבל"
+                | "לא"
+                | "בלי"
+                | "במקום"
+                | "ותנגן"
+                | "ותפעיל"
+                | "שירים"
+                | "סרטון"
+                | "קאבר"
+                | "и"
+                | "или"
+                | "не"
+                | "без"
+                | "а"
+                | "потом"
+                | "кавер"
+                | "видео"
+                | "на"
+                | "для"
+        )
+    }) {
+        return None;
+    }
+    let mut args = json!({"action":"play","query":query});
+    if let Some(provider) = intent.provider_hint {
+        args["provider"] = json!(provider);
+    }
+    Some(args)
+}
+
+/// Only complete sound questions about known local subjects qualify. New sounds,
+/// remixes, comparisons and imaginary animals stay on the creative path.
+fn sound(key: &str) -> Option<Value> {
+    let words: Vec<_> = key.split_whitespace().collect();
+    let (noun, lang) = match words.as_slice() {
+        ["what", "does", "a" | "an" | "the", noun, "sound", "like"]
+        | [
+            "what",
+            "sound" | "noise",
+            "does",
+            "a" | "an" | "the",
+            noun,
+            "make",
+        ]
+        | ["play", "a" | "the", noun, "sound"]
+        | ["play", "the", "sound", "of", "a" | "an" | "the", noun] => (*noun, "en"),
+        ["איזה", "קול" | "צליל", "עושה", noun]
+        | ["איך", "עושה" | "נשמע" | "נשמעת", noun]
+        | ["תשמיע" | "השמע", "קול" | "צליל", "של", noun]
+        | ["תשמיע" | "השמע", "לי", "קול" | "צליל", "של", noun] => (*noun, "he"),
+        [
+            "как",
+            "говорит" | "звучит" | "кричит" | "мяукает" | "лает",
+            noun,
+        ]
+        | ["какой", "звук", "издаёт" | "издает", noun] => (*noun, "ru"),
+        _ => return None,
+    };
+    let subject = crate::sounds_pipeline::builtin_sound_subject(noun)?;
+    Some(json!({"action":"play","subject":subject,"lang":lang}))
+}
+
+fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str, Value)> {
+    let (name, args) = match key {
+        "pause the music"
+        | "pause my music"
+        | "pause music"
+        | "תעצור רגע את המוזיקה"
+        | "השהה את המוזיקה"
+        | "поставь музыку на паузу"
+        | "приостанови музыку" => ("music", json!({"action":"pause"})),
+        "resume the music"
+        | "resume music"
+        | "resume my music"
+        | "תמשיך את המוזיקה"
+        | "המשך את המוזיקה"
+        | "продолжи музыку"
+        | "возобнови музыку" => ("music", json!({"action":"resume"})),
+        "stop playback"
+        | "stop playing"
+        | "תפסיק את הנגינה"
+        | "עצור את הנגינה"
+        | "останови воспроизведение" => ("media_stop", json!({})),
+        "that s all goodbye"
+        | "goodbye"
+        | "bye"
+        | "זהו להתראות"
+        | "להתראות"
+        | "всё до свидания"
+        | "все до свидания"
+        | "до свидания" => ("conversation_end", json!({"reason":"done"})),
+        _ if let Some(args) = sound(key) => ("sounds", args),
+        _ => ("music", recording(request)?),
+    };
+    let tool = tools.iter().find(|t| t["name"] == name)?;
+    let properties = tool["parameters"]["properties"].as_object()?;
+    for (field, value) in args.as_object()? {
+        let schema = properties.get(field)?;
+        if schema["type"] != "string"
+            || schema["enum"]
+                .as_array()
+                .is_some_and(|v| !v.contains(value))
+        {
+            return None;
+        }
+    }
+    Some((name, args))
 }
 
 fn simple_lookup(key: &str) -> Option<(&'static str, Language)> {
@@ -251,14 +400,20 @@ pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOu
             ..Default::default()
         });
     }
-    let (name, _) = simple_lookup(&key)?;
-    if !declared(name) {
-        return None;
-    }
-    let arguments = if name == "weather" {
-        json!({"action":"get"})
+    let (name, arguments) = if let Some((name, _)) = simple_lookup(&key) {
+        if !declared(name) {
+            return None;
+        }
+        (
+            name,
+            if name == "weather" {
+                json!({"action":"get"})
+            } else {
+                json!({})
+            },
+        )
     } else {
-        json!({})
+        media_call(request, &key, tools)?
     };
     Some(BrainStepOutput {
         function_calls: vec![BrainFunctionCall {
@@ -276,6 +431,93 @@ mod tests {
     use super::super::*;
     fn message(text: &str) -> Value {
         json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
+    }
+
+    #[test]
+    fn a_complete_media_request_needs_one_real_facade_call_and_no_reasoning_round() {
+        let fixture = tempfile::tempdir().unwrap();
+        let (prompt, definitions) = build_prod_facade_spike_config(fixture.path()).unwrap();
+        let tools = to_responses_tools(&definitions);
+        let sound = tools.iter().find(|t|t["name"] == "sounds").unwrap();
+        assert_eq!(sound["parameters"]["properties"]["lang"]["enum"], json!(["en","he","ru"]));
+        assert!(prompt.contains("(en, he, ru)"));
+        for (text, name, args) in [
+            (
+                "Play Northern Skies by Maple Grove.",
+                "music",
+                json!({"action":"play","query":"Northern Skies by Maple Grove"}),
+            ),
+            (
+                "תנגן את השיר חלום של אור אביב.",
+                "music",
+                json!({"action":"play","query":"חלום של אור אביב"}),
+            ),
+            (
+                "Нет, включи оригинал Ручей группы Новый День, без караоке.",
+                "music",
+                json!({"action":"play","query":"Ручей группы Новый День"}),
+            ),
+            ("Pause my music.", "music", json!({"action":"pause"})),
+            ("תמשיך את המוזיקה", "music", json!({"action":"resume"})),
+            ("Останови воспроизведение.", "media_stop", json!({})),
+            (
+                "What does a horse sound like?",
+                "sounds",
+                json!({"action":"play","subject":"horse","lang":"en"}),
+            ),
+            (
+                "איזה צליל עושה צפרדע?",
+                "sounds",
+                json!({"action":"play","subject":"frog","lang":"he"}),
+            ),
+            (
+                "Как говорит корова?",
+                "sounds",
+                json!({"action":"play","subject":"cow","lang":"ru"}),
+            ),
+            (
+                "That's all, goodbye.",
+                "conversation_end",
+                json!({"reason":"done"}),
+            ),
+        ] {
+            let input = [message(text)];
+            let step = super::local_step(&input, &tools).unwrap_or_else(|| panic!("missed {text}"));
+            assert!(step.spoken_text.is_empty());
+            assert_eq!(step.function_calls.len(), 1);
+            let call = &step.function_calls[0];
+            assert_eq!(call.name, name);
+            assert_eq!(call.arguments, args);
+            assert!(
+                crate::voice_facade::resolve_voice_facade_call(&call.name, call.arguments.clone())
+                    .is_ok()
+            );
+            assert!(super::local_step(&input, &[]).is_none());
+        }
+        for text in [
+            "Don't pause my music",
+            "Play something by Twin Mountains",
+            "Play rain",
+            "Play Paper by Pine and set a timer",
+            "Play music by an artist on the bedroom speaker",
+            "When I say pause the music, what do you do?",
+            "Play a cover of Paper by Pine",
+            "I think I'll play Paper by Pine",
+            "Play Paper by Pine, no, play Snow by Lake",
+            "Play Paper by Pine without the drums",
+            "Tell me a joke about a dog sound",
+            "What does a horse sound like in a cave?",
+            "שיר של נחל",
+            "תעצור את המוזיקה ותדליק אור",
+            "Включи Ручей группы Весна и поставь таймер",
+            "Again",
+            "Можешь включить музыку?",
+        ] {
+            assert!(
+                super::local_step(&[message(text)], &tools).is_none(),
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]

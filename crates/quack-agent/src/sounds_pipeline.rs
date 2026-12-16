@@ -45,6 +45,30 @@ use crate::state::{
 };
 use crate::system2::{System2Request, System2Role, System2Router};
 
+/// Share canonical subjects across live requests and creation jobs before a pack is installed.
+pub(crate) fn builtin_sound_subject(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "תרנגול" | "петух" | "rooster" | "cockerel" => Some("rooster"),
+        "תרנגול הודו" | "индейка" | "индюк" | "turkey" => Some("turkey"),
+        "תרנגולת" | "курица" | "hen" | "chicken" => Some("chicken"),
+        "ברווז" | "утка" | "duck" => Some("duck"),
+        "כלב" | "собака" | "dog" => Some("dog"),
+        "חתול" | "חתולה" | "кошка" | "кот" | "cat" => Some("cat"),
+        "פרה" | "корова" | "cow" => Some("cow"),
+        "אריה" | "лев" | "lion" => Some("lion"),
+        "פיל" | "слон" | "elephant" => Some("elephant"),
+        "סוס" | "лошадь" | "horse" => Some("horse"),
+        "כבשה" | "овца" | "sheep" => Some("sheep"),
+        "חזיר" | "свинья" | "pig" => Some("pig"),
+        "צפרדע" | "лягушка" | "frog" => Some("frog"),
+        "ינשוף" | "сова" | "owl" => Some("owl"),
+        "זאב" | "волк" | "wolf" => Some("wolf"),
+        "דוב" | "медведь" | "bear" => Some("bear"),
+        "קוף" | "обезьяна" | "monkey" => Some("monkey"),
+        _ => None,
+    }
+}
+
 pub const TOTAL_BUDGET_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const STAGING_CAP_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 pub const INSTALLED_CAP_BYTES: u64 = 112 * 1024 * 1024; // 112 MiB
@@ -867,32 +891,6 @@ impl SoundsPipeline {
         qualifier: Option<&str>,
         metadata: &CreatePackMetadata,
     ) -> (String, Option<String>) {
-        // 1. Built-in multilingual alias map for common EN/HE/RU subjects so parallel
-        //    requests in Hebrew/Russian & English coalesce into ONE creation job even
-        //    before a pack is installed in packs.db.
-        fn builtin_alias(raw: &str) -> Option<&'static str> {
-            match raw.trim().to_lowercase().as_str() {
-                "תרנגול" | "петух" | "rooster" | "cockerel" => Some("rooster"),
-                "תרנגול הודו" | "индейка" | "индюк" | "turkey" => Some("turkey"),
-                "תרנגולת" | "курица" | "hen" | "chicken" => Some("chicken"),
-                "ברווז" | "утка" | "duck" => Some("duck"),
-                "כלב" | "собака" | "dog" => Some("dog"),
-                "חתול" | "חתולה" | "кошка" | "кот" | "cat" => Some("cat"),
-                "פרה" | "корова" | "cow" => Some("cow"),
-                "אריה" | "лев" | "lion" => Some("lion"),
-                "פיל" | "слон" | "elephant" => Some("elephant"),
-                "סוס" | "лошадь" | "horse" => Some("horse"),
-                "כבשה" | "овца" | "sheep" => Some("sheep"),
-                "חזיר" | "свинья" | "pig" => Some("pig"),
-                "צפרדע" | "лягушка" | "frog" => Some("frog"),
-                "ינשוף" | "сова" | "owl" => Some("owl"),
-                "זאב" | "волк" | "wolf" => Some("wolf"),
-                "דוב" | "медведь" | "bear" => Some("bear"),
-                "קוף" | "обезьяна" | "monkey" => Some("monkey"),
-                _ => None,
-            }
-        }
-
         let trimmed_sub = subject.trim();
         let trimmed_qual = qualifier.map(str::trim).filter(|q| !q.is_empty());
 
@@ -908,7 +906,7 @@ impl SoundsPipeline {
                 let hq = hit.qualifier.filter(|s| !s.trim().is_empty());
                 return (hit.subject, hq);
             }
-            if let Some(canon_q) = builtin_alias(q)
+            if let Some(canon_q) = builtin_sound_subject(q)
                 && self.catalog.find_pack(canon_q, None).is_some()
             {
                 return (canon_q.to_string(), None);
@@ -919,7 +917,7 @@ impl SoundsPipeline {
         {
             return (existing.subject, existing.qualifier);
         }
-        if let Some(canon) = builtin_alias(trimmed_sub) {
+        if let Some(canon) = builtin_sound_subject(trimmed_sub) {
             return (canon.to_string(), trimmed_qual.map(String::from));
         }
         if let Some(en_title) = metadata
