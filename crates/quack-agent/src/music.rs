@@ -48,6 +48,12 @@ mod selection;
 mod request;
 pub use request::ground_song_query;
 pub(crate) use request::matches_requested_song;
+
+/// Final explicit selection after catalog and playback policy filtering.
+pub(crate) fn select_catalog_recording(query: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
+    selection::ranked(query, Source::Catalog, tracks).into_iter().next()
+}
+
 use selection::Source;
 
 pub const DEFAULT_SPOTIFY_ZEROCONF_PORT: u16 = 57621;
@@ -5614,10 +5620,7 @@ impl MusicService {
                 ));
             }
             match recent {
-                None => selection::ranked(query, Source::Catalog, tracks)
-                    .into_iter()
-                    .next()
-                    .ok_or(MusicError::NoConfidentMatch)?,
+                None => select_catalog_recording(query, tracks).ok_or(MusicError::NoConfidentMatch)?,
                 Some(recent) => tracks
                     .into_iter()
                     .enumerate()

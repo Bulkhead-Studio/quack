@@ -1,5 +1,11 @@
 {
-  "version": 1,
+  "version": 2,
+  "catalog": {
+    "yellow coldplay": {"title":"Yellow","artist":"Coldplay"},
+    "blue sky silver valley": {"title":"Blue Sky","artist":"Silver Valley"},
+    "שביל נחל ירוק": {"title":"שביל","artist":"נחל ירוק"},
+    "маяк тихая вода": {"title":"Маяк","artist":"Тихая Вода"}
+  },
   "languages": ["en", "he", "ru"],
   "scenes": {
     "essentials": [
@@ -32,6 +38,30 @@
     "quiet": [
       {"id":"empty_room","reply":"ignore","synth":"silence"},
       {"id":"dishes","reply":"ignore","synth":"kitchen"}
+    ]
+  },
+  "challenges": {
+    "corrections": [
+      {"id":"revised_timer","call":"timer","action":["set"],"duration_secs":240,"reply":"speech","pause_ms":320,"text":["Set a timer for three minutes|no, make it four minutes.","תפעיל טיימר לשלוש דקות|לא, בעצם ארבע דקות.","Поставь таймер на три минуты|нет, лучше на четыре минуты."]},
+      {"id":"revised_sound","call":"sounds","action":["play"],"query":"dog","reply":"speech","limit":6,"pause_ms":220,"text":["Play a cat sound|sorry, a dog sound.","תשמיע קול של חתול|סליחה, של כלב.","Включи звук кошки|нет, лучше собаки."]}
+    ],
+    "transport": [
+      {"id":"native_title","call":"music","action":["play"],"query_by_lang":["blue sky silver valley","שביל נחל ירוק","маяк тихая вода"],"reply":"silent","text":["Play Blue Sky by Silver Valley.","תנגן את השיר שביל של נחל ירוק.","Включи песню Маяк группы Тихая Вода."]},
+      {"id":"hold_music","call":"music","action":["pause"],"reply":"silent","text":["Pause the music.","תעצור רגע את המוזיקה.","Поставь музыку на паузу."]},
+      {"id":"continue_music","call":"music","action":["resume"],"reply":"silent","text":["Resume the music.","תמשיך את המוזיקה.","Продолжи музыку."]},
+      {"id":"stop_music","call":"media_stop","also_allow":{"music":["stop"]},"reply":"silent","text":["Stop playback.","תפסיק את הנגינה.","Останови воспроизведение."]}
+    ],
+    "game": [
+      {"id":"word_game","reply":"speech","limit":14,"text":["Let's play a word game. When I say sun, say moon. Ready?","בוא נשחק משחק מילים. כשאני אומרת שמש, תגיד ירח. מוכן?","Давай сыграем в слова. Когда я скажу солнце, отвечай луна. Готов?"]},
+      {"id":"cue","reply":"speech","limit":3,"must_say":["moon","ירח","луна"],"text":["Sun!","שמש!","Солнце!"]}
+    ],
+    "capture": [
+      {"id":"distant","effect":"distant","call":"clock_now","reply":"speech","text":["What time is it now?","כמה השעה?","Сколько сейчас времени?"]},
+      {"id":"overload","effect":"overload","call":"sounds","action":["play"],"query":"dog","reply":"speech","limit":6,"text":["What sound does a dog make?","איזה קול עושה כלב?","Как говорит собака?"]}
+    ],
+    "attention": [
+      {"id":"short_answer","call":"weather","reply":"speech","noise":true,"text":["What's the temperature outside?","מה הטמפרטורה בחוץ?","Какая температура на улице?"]},
+      {"id":"conversation_nearby","reply":"ignore","noise":true,"text":["We took the groceries upstairs already.","כבר שמתי את הקניות בארון.","Мы отнесли покупки наверх."]}
     ]
   }
 }

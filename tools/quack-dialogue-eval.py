@@ -94,15 +94,29 @@ def self_test():
     spec = json.loads(SPEC.read_bytes())
     scenes = dict(catalogue(spec))
     check.assertEqual(spec["languages"], ["en","he","ru"])
-    check.assertEqual(spec["version"], 1)
-    check.assertEqual(len(scenes), 19)
-    check.assertEqual(sum(map(len, scenes.values())), 47)
-    check.assertEqual({len(ts) for ts in scenes.values()}, {2, 3})
+    check.assertEqual(spec["version"], 2)
+    check.assertEqual(len(scenes), 34)
+    check.assertEqual(sum(map(len, scenes.values())), 83)
+    check.assertEqual({len(ts) for ts in scenes.values()}, {2, 3, 4})
+    check.assertEqual(sum(len(ts) for name, ts in scenes.items() if name.split("-")[0] in spec["scenes"]), 47)
+    ids = set()
+    for turns in scenes.values():
+        for fixture, tag, _ in turns:
+            key = (fixture["id"], tag)
+            check.assertNotIn(key, ids)
+            ids.add(key)
+            if fixture.get("call") == "music" and "play" in fixture["action"]:
+                check.assertTrue(fixture["track"]["artist"] and fixture["track"]["title"])
+    check.assertIn("wrong_spoken_content", grade(dict(reply="speech",must_say="moon"),
+        dict(good, calls=[], first_tool_ms=None, reply_match=False), "en")["issues"])
+    for selection in ("wrong_title", "wrong_artist", "wrong_version", "no_match", None):
+        mismatched = dict(play, calls=[dict(play["calls"][0], selection=selection)])
+        check.assertIn("wrong_recording", grade(dict(song,track=True), mismatched, "en")["issues"])
     for language in spec["languages"]:
         for scene in ("music", "essentials", "sounds", "background", "kitchen", "conversation"):
             check.assertIn(f"{scene}-{language}", scenes)
         check.assertEqual([case["query"] for case, _, _ in scenes["sounds-"+language]], ["duck"] * 3)
-    print(json.dumps(dict(status="pass", scenes=len(scenes), turns=47)))
+    print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids))))
     return 0
 
 
@@ -127,6 +141,11 @@ def valid_turn(turn):
         if name not in turn or (turn[name] is not None and
                                 (type(turn[name]) is not int or not 0 <= turn[name] <= 55000)):
             return False
+    until = turn.get("playout_until_ms")
+    if until is not None and (type(until) is not int or not 0 <= until <= 90000):
+        return False
+    if turn.get("reply_match") is not None and type(turn["reply_match"]) is not bool:
+        return False
     calls = turn.get("calls")
     return (0 < turn["input_ms"] <= 30000 and turn["preroll_ms"] == 200 and
             0 <= turn["voiced_ms"] <= turn["output_ms"] <= 30000 and turn["peak"] <= 32768 and
@@ -150,11 +169,16 @@ def grade(case, result, lang):
     if result["premature"] or result["completions"] > 1:
         issues.append("extra_completion")
     expected = case.get("call")
+    selection = None
+    alternate = case.get("also_allow", {})
     if ignore:
         if any(c["name"] != "conversation_end" or c["arguments"].get("reason") != "not_addressed" for c in calls):
             issues.append("unrequested_tool")
         if len(calls) > 1:
             issues.append("repeated_tool")
+    elif len(calls) == 1 and calls[0]["name"] in alternate:
+        if calls[0]["arguments"].get("action") not in alternate[calls[0]["name"]]:
+            issues.append("wrong_action")
     elif [c["name"] for c in calls] != ([expected] if expected else []):
         issues.append("wrong_tool_sequence")
     elif expected:
@@ -168,11 +192,19 @@ def grade(case, result, lang):
             issues.append("wrong_target")
         if expected == "sounds" and args.get("lang") not in (None, lang):
             issues.append("wrong_tool_language")
+        if case.get("track"):
+            selection = calls[0].get("selection")
+            if selection not in ("requested","wrong_title","wrong_artist","wrong_version","no_match"):
+                selection = "unverified"
+            if selection != "requested":
+                issues.append("wrong_recording")
     if case["reply"] == "speech":
         if not spoken or result["first_voiced_ms"] is None:
             issues.append("no_speech")
         if result["clipped_samples"] > result["output_ms"] * 24 * .001:
             issues.append("output_clipping")
+        if case.get("must_say") and result.get("reply_match") is not True:
+            issues.append("wrong_spoken_content")
         if result["output_class"] != lang:
             issues.append("reply_language")
         if not 0 < result["output_words"] <= case.get("limit", 32):
@@ -191,6 +223,12 @@ def grade(case, result, lang):
     # The raw wire score is never rewritten. This projection only applies the
     # same input decision and wait window as the appliance, without device IO.
     projected = issues.copy()
+    if expected == "sounds" and len(calls) == 1 and calls[0]["name"] == "sounds":
+        applied = calls[0].get("applied_lang")
+        if applied == lang and "wrong_tool_language" in projected:
+            projected.remove("wrong_tool_language")
+        if applied not in (None, lang) and "wrong_tool_language" not in projected:
+            projected.append("wrong_tool_language")
     if expected == "music" and len(calls) == 1 and calls[0]["name"] == "music":
         if calls[0].get("effective_query_match") is True and "wrong_target" in projected:
             projected.remove("wrong_target")
@@ -211,7 +249,7 @@ def grade(case, result, lang):
         ("first_text_ms", "first_input_text_ms"), ("final_text_ms", "final_input_text_ms"),
         ("tool_ms", "first_tool_ms"), ("packet_ms", "first_audio_ms"), ("done_ms", "turn_done_ms"))}
     return dict(issues=issues, input_class=result["input_class"], output_class=result["output_class"],
-                admission=result["admission"], held_back=result["held_back"],
+                admission=result["admission"], held_back=result["held_back"], selection=selection,
                 projected_issues=projected, projected_response_ms=ready,
                 **offsets, error=result["error"], voiced_ms=result["voiced_ms"], peak=result["peak"],
                 playout_ms=result["playout_until_ms"] - start if result.get("playout_until_ms") is not None else None,
@@ -224,7 +262,7 @@ def grade(case, result, lang):
 
 def catalogue(spec):
     languages = spec["languages"]
-    for scene, cases in spec["scenes"].items():
+    for scene, cases in {**spec["scenes"], **spec["challenges"]}.items():
         for n, primary in enumerate(languages if scene != "quiet" else ["none"]):
             turns = []
             subject = None
@@ -235,6 +273,12 @@ def catalogue(spec):
                         raise ValueError("sound follow-up needs a prior subject")
                     case = dict(case, query=subject)
                 k = (n + case.get("switch", 0)) % len(languages)
+                if "query_by_lang" in case:
+                    case = dict(case, query=case["query_by_lang"][k])
+                if case.get("call") == "music" and "query" in case:
+                    case = dict(case, track=spec["catalog"][case["query"]])
+                if "must_say" in case:
+                    case = dict(case, must_say=case["must_say"][k])
                 lang = languages[k] if "text" in case else "none"
                 turns.append((case, lang, case["text"][k] if "text" in case else ""))
             yield f"{scene}-{primary}", turns
@@ -258,7 +302,12 @@ def mix_noise(samples):
 
 
 def render(case, lang, text, path):
-    if text:
+    if "pause_ms" in case:
+        first, second = text.split("|")
+        before = render({}, lang, first, path)
+        after = render({}, lang, second, path)
+        samples = before + array("h", [0]) * (RATE * case["pause_ms"] // 1000) + after
+    elif text:
         # Apple system TTS, always file output. Never route QA to an audio device.
         voice = {"en":"Samantha", "he":"Carmit", "ru":"Milena"}[lang]
         subprocess.run(["say", "-v", voice, "-o", str(path), "--file-format", "WAVE",
@@ -276,11 +325,18 @@ def render(case, lang, text, path):
         samples = array("h", (round(x * factor) for x in samples))
     else:
         samples = array("h", [0]) * (3 * RATE)
+    if case.get("effect") == "distant":
+        # A quiet talker in the same deterministic fan/utensil mix.
+        samples = array("h", (round(x * .18) for x in samples))
+        mix_noise(samples)
+    elif case.get("effect") == "overload":
+        samples = array("h", (max(-32768, min(32767, 5*x)) for x in samples))
     if case.get("noise") or case.get("synth") == "kitchen":
         mix_noise(samples)
     with wave.open(str(path), "wb") as out:
         out.setparams((1, 2, RATE, len(samples), "NONE", "none"))
         out.writeframes(samples.tobytes())
+    return samples
 
 
 def prepare(spec, directory):
@@ -307,7 +363,8 @@ def run_scene(bundle, files, model, cli, state, turns):
             if audio.is_symlink() or digest(audio) != files[name]:
                 raise ValueError("fixture hash mismatch")
             (directory / name).write_bytes(audio.read_bytes())
-            feed.append(dict(wav=name, expected_query=case.get("query")))
+            feed.append(dict(wav=name, expected_query=case.get("query"), track=case.get("track"),
+                             must_say=case.get("must_say")))
         path = directory / "feed.json"
         path.write_text(json.dumps(feed))
         env = {"PATH":"/usr/local/bin:/usr/bin:/bin", "QUACK_0DB_QA":"1", "TMPDIR":tmp}
@@ -351,7 +408,8 @@ def evaluate(args, spec):
     if manifest["spec"] != digest(SPEC):
         raise ValueError("stale fixtures")
     available = dict(catalogue(spec))
-    selected = args.scene or list(available)
+    selected = args.scene or [name for name in available if
+                              args.suite == "all" or name.split("-")[0] in spec[args.suite]]
     if not set(selected) <= set(available) or len(set(selected)) != len(selected):
         raise ValueError("unknown or duplicate scene")
     records, cold = [], []
@@ -416,6 +474,8 @@ def main():
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--quackctl", type=Path)
     parser.add_argument("--fixtures", type=Path)
+    parser.add_argument("--suite", choices=("all","scenes","challenges"), default="all",
+                        help="Choose the 47 core turns (scenes), 36 challenges, or both")
     parser.add_argument("--scene", action="append", help="Limit to this scene, e.g. music-he (repeatable)")
     parser.add_argument("--json", action="store_true", help="Output is always JSON")
     args = parser.parse_args()

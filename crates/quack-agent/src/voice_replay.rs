@@ -5,6 +5,8 @@
 //! and simulated effects. The same PCM clock and event collector run on Grok and GPT.
 //! Tool arguments and transcripts stay private in fixture mode.
 
+mod catalog;
+
 use crate::voice::room::{Admission, MAX_RECOGNITION_WAIT_MS, admit};
 use crate::voice::{
     ToolDefinition, VoiceEvent, VoiceSession, VoiceSessionConfig, WavStats,
@@ -252,6 +254,8 @@ fn localize_fixture_receipt(
             ("cat", "ru") => "кошка",
             ("duck", "he") => "ברווז",
             ("duck", "ru") => "утка",
+            ("dog", "he") => "כלב",
+            ("dog", "ru") => "собака",
             _ => subject,
         };
         mock["lead_in"] = json!(crate::voice::format_sound_lead_in(title, Some(lang)));
@@ -310,6 +314,7 @@ fn fixture_connection_error(mut error: XaiLiveError) -> XaiLiveError {
 
 #[derive(Default)]
 struct SpikeCapture {
+    track: Option<catalog::Target>,
     dialogue: bool,
     playout_until: Option<Instant>,
     followup: bool,
@@ -577,12 +582,17 @@ impl SpikeCapture {
                                             json!(applied["query"].as_str().is_some_and(|s| {
                                                 crate::music::matches_requested_song(expected, s)
                                             }));
+                                        if let Some(target) = &self.track {
+                                            rec["selection"] = json!(target.outcome(
+                                                applied["query"].as_str().unwrap_or_default()
+                                            ));
+                                        }
                                     }
                                 }
                                 rec
                             }
                         };
-                        self.tool_calls.push(record);
+                        let mut record = record;
                         let mut mock = crate::voice_openai_codex::mock_prod_facade_tool_response(
                             &name,
                             &arguments,
@@ -597,6 +607,16 @@ impl SpikeCapture {
                                 last_played_subject,
                             );
                         }
+                        if self.dialogue {
+                            if name == "sounds" {
+                                record["applied_lang"] = mock["reply_lang"].clone();
+                            }
+                            if record["selection"] == "no_match" {
+                                mock = json!({"ok":false,"error":"no_confident_match",
+                                    "instruction":"Ask for the title and artist before trying again."});
+                            }
+                        }
+                        self.tool_calls.push(record);
                         only_silent &= crate::voice::is_silent_tool_response_payload(&mock);
                         session
                             .send_tool_response(&call_id, &name, mock)
@@ -875,6 +895,10 @@ struct Recording {
     wav: String,
     #[serde(default)]
     expected_query: Option<String>,
+    #[serde(default)]
+    track: Option<catalog::Target>,
+    #[serde(default)]
+    must_say: Option<String>,
 }
 
 fn safe_failure(error: &str) -> &'static str {
@@ -896,7 +920,7 @@ fn safe_failure(error: &str) -> &'static str {
     }
 }
 
-fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Option<String>)>, &'static str> {
+fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Recording)>, &'static str> {
     let dir = path.parent().ok_or("invalid_manifest")?;
     let metadata = path.metadata().map_err(|_| "missing_manifest")?;
     if !metadata.is_file() || metadata.len() > 16 * 1024 {
@@ -919,7 +943,21 @@ fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Option<String>)>, &'stat
             {
                 return Err("invalid_fixture_name");
             }
-            let wav = dir.join(case.wav);
+            if case
+                .track
+                .as_ref()
+                .is_some_and(|target| !target.valid() || case.expected_query.is_none())
+            {
+                return Err("invalid_fixture_track");
+            }
+            if case
+                .must_say
+                .as_ref()
+                .is_some_and(|s| s.len() > 128 || !s.chars().any(char::is_alphanumeric))
+            {
+                return Err("invalid_fixture_reply");
+            }
+            let wav = dir.join(&case.wav);
             if wav.is_symlink() {
                 return Err("invalid_fixture_name");
             }
@@ -932,7 +970,7 @@ fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Option<String>)>, &'stat
                 .load_fixture()
                 .map_err(|_| "invalid_wav")?
                 .ok_or("missing_wav")?;
-            Ok((pcm, case.expected_query))
+            Ok((pcm, case))
         })
         .collect()
 }
@@ -995,14 +1033,15 @@ pub async fn replay(
     let mut turns = Vec::new();
     let mut subject = String::new();
     let mut awaiting_answer = false;
-    for (pcm, expected) in recordings {
+    for (pcm, case) in recordings {
         let input = SpikeInput::Wav {
             pcm: &pcm,
             tools: &tools,
-            expected_query: expected.as_deref(),
+            expected_query: case.expected_query.as_deref(),
         };
         let audio_ms = pcm.len().div_ceil(crate::voice::PCM16_16K_BYTES_PER_MS) as u64;
         let mut capture = SpikeCapture {
+            track: case.track,
             dialogue: true,
             followup: !turns.is_empty(),
             awaiting_answer,
@@ -1038,6 +1077,7 @@ pub async fn replay(
             "input_class": crate::classify_transcript_script(&capture.input_transcript),
             "output_class": crate::classify_transcript_script(&capture.output_transcript),
             "output_words": capture.output_transcript.split_whitespace().count(),
+            "reply_match":case.must_say.as_deref().map(|s|spike_query_matches(s, &capture.output_transcript)),
             "output_ms": capture.pcm24k.len() / 48, "peak": peak,
             "calls": capture.tool_calls, "completions":capture.completions,
             "premature": capture.premature_turn_completes, "quiet":capture.silent_observation,
