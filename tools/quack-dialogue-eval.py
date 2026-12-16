@@ -26,6 +26,7 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "eval/dialogue.json"
+CREDITS = ROOT / "eval/dialogue-credits.json"
 MODELS = ("grok-voice-latest", "gpt-live-1.1-codex")
 RATE = 16000
 SCRIPTS = frozenset(("en", "he", "ru", "empty", "mixed", "out_of_household"))
@@ -286,7 +287,16 @@ def self_test():
         for scene in ("music", "essentials", "sounds", "background", "kitchen", "conversation"):
             check.assertIn(f"{scene}-{language}", scenes)
         check.assertEqual([case["query"] for case, _, _ in scenes["sounds-"+language]], ["duck"] * 3)
-    print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids))))
+    credits = dict(catalogue(json.loads(CREDITS.read_bytes())))
+    check.assertEqual(len(credits), 6)
+    for lang in spec["languages"]:
+        literal = credits["literal-" + lang]
+        local = credits["localized-" + lang]
+        check.assertEqual([c["track"] for c, _, _ in literal], [c["track"] for c, _, _ in local])
+        check.assertEqual(len(literal), 3)
+        for left, right in zip(literal, local):
+            check.assertEqual(left[2] == right[2], lang == "en")
+    print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids), pronunciation_turns=18)))
     return 0
 
 
@@ -515,7 +525,7 @@ def render(case, lang, text, path):
     return samples
 
 
-def prepare(spec, directory):
+def prepare(spec, directory, source=SPEC):
     directory.mkdir(parents=True, exist_ok=False, mode=0o700)
     files = {}
     for _, turns in catalogue(spec):
@@ -524,7 +534,7 @@ def prepare(spec, directory):
             render(case, lang, text, directory / name)
             files[name] = digest(directory / name)
     (directory / "manifest.json").write_text(json.dumps(
-        dict(spec=digest(SPEC), files=files), sort_keys=True, indent=2))
+        dict(spec=digest(source), files=files), sort_keys=True, indent=2))
     print(json.dumps(dict(status="ready", fixtures=len(files), digest=digest(directory/"manifest.json"))))
 
 
@@ -585,7 +595,7 @@ def stats(values):
 def evaluate(args, spec):
     bundle = args.fixtures.resolve()
     manifest = json.loads((bundle/"manifest.json").read_bytes())
-    if manifest["spec"] != digest(SPEC):
+    if manifest["spec"] != digest(CREDITS if args.pronunciation else SPEC):
         raise ValueError("stale fixtures")
     checker = check_asr(args.asr_dir) if args.asr_dir or args.audit_inputs else None
     if args.audit_inputs:
@@ -638,6 +648,7 @@ def evaluate(args, spec):
     other = set(counts) - {"passed", "skipped_depleted"}
     status = "fail" if other else "skip" if counts.get("skipped_depleted") else "pass"
     print(json.dumps(dict(suite="quack-dialogue", version=spec["version"], model=args.model,
+                          profile="pronunciation" if args.pronunciation else "household",
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
                           client_sha256=digest(args.quackctl), connect_ms=stats(cold),
                           audio_check_model=ASR_SHA if checker else None,
@@ -661,6 +672,8 @@ def main():
     mode.add_argument("--live", action="store_true", help="Use the specified signed-in test model only")
     mode.add_argument("--audit-inputs", action="store_true", help="Offline speech recognition of the fixture corpus")
     parser.add_argument("--asr-dir", type=Path, help="Local whisper-cli and pinned model for independent audio evidence")
+    parser.add_argument("--pronunciation", action="store_true",
+                        help="Use the separate 18-turn code-switching and recording-credit test")
     parser.add_argument("--model", choices=MODELS)
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--quackctl", type=Path)
@@ -670,13 +683,14 @@ def main():
     parser.add_argument("--scene", action="append", help="Limit to this scene, e.g. music-he (repeatable)")
     parser.add_argument("--json", action="store_true", help="Output is always JSON")
     args = parser.parse_args()
-    spec = json.loads(SPEC.read_bytes())
+    source = CREDITS if args.pronunciation else SPEC
+    spec = json.loads(source.read_bytes())
     if args.self_test:
         return self_test()
     if not args.fixtures:
         parser.error("--fixtures is required")
     if args.prepare:
-        prepare(spec, args.fixtures)
+        prepare(spec, args.fixtures, source)
         return 0
     if args.live and not (args.model and args.quackctl and args.state_dir):
         parser.error("--live requires --model, --state-dir and --quackctl")

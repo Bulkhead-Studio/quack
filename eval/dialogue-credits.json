@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "catalog": {
+    "yellow coldplay": {"title":"Yellow","artist":"Coldplay"},
+    "dancing queen abba": {"title":"Dancing Queen","artist":"ABBA"},
+    "chandelier sia": {"title":"Chandelier","artist":"Sia"}
+  },
+  "languages": ["en","he","ru"],
+  "scenes": {
+    "literal": [
+      {"id":"literal01","query":"yellow coldplay","call":"music","action":["play"],"reply":"silent","text":["Play Yellow by Coldplay.","תנגן את Yellow של Coldplay.","Включи Yellow группы Coldplay."]},
+      {"id":"literal02","query":"dancing queen abba","call":"music","action":["play"],"reply":"silent","text":["Play Dancing Queen by ABBA.","תנגן את Dancing Queen של ABBA.","Включи Dancing Queen группы ABBA."]},
+      {"id":"literal03","query":"chandelier sia","call":"music","action":["play"],"reply":"silent","text":["Play Chandelier by Sia.","תנגן את Chandelier של Sia.","Включи Chandelier в исполнении Sia."]}
+    ]
+  },
+  "challenges": {
+    "localized": [
+      {"id":"spoken01","query":"yellow coldplay","call":"music","action":["play"],"reply":"silent","text":["Play Yellow by Coldplay.","תנגן את ילו של קולדפליי.","Включи Йеллоу группы Колдплей."]},
+      {"id":"spoken02","query":"dancing queen abba","call":"music","action":["play"],"reply":"silent","text":["Play Dancing Queen by ABBA.","תנגן את דנסינג קווין של אבבא.","Включи Дансинг Куин группы Абба."]},
+      {"id":"spoken03","query":"chandelier sia","call":"music","action":["play"],"reply":"silent","text":["Play Chandelier by Sia.","תנגן את שנדליר של סיה.","Включи Шандельер в исполнении Сии."]}
+    ]
+  }
+}
