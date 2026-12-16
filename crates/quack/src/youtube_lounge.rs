@@ -413,6 +413,7 @@ struct LoungeRuntimeState {
     lounge_token: Option<String>,
     pairing_code: Option<String>,
     connected: bool,
+    stopped: bool,
 }
 
 impl LoungeRuntimeState {
@@ -496,6 +497,7 @@ impl YouTubeLounge {
                 .and_then(|c| c.pairing_code.as_deref())
                 .and_then(format_lounge_pairing_code),
             connected: false,
+            stopped: false,
         };
 
         if let Some(ref srv) = *dial.lock().unwrap() {
@@ -704,15 +706,16 @@ impl YouTubeLounge {
     }
 
     pub fn shutdown(&self) {
+        let pub_status = {
+            let mut st = self.runtime_state.lock().unwrap();
+            st.stopped = true;
+            st.connected = false;
+            st.public_status()
+        };
         self.stop.notify_waiters();
         if let Some(task) = self.task.lock().unwrap().take() {
             task.abort();
         }
-        let pub_status = {
-            let mut st = self.runtime_state.lock().unwrap();
-            st.connected = false;
-            st.public_status()
-        };
         self.youtube.set_lounge_public_status(pub_status);
     }
 }
@@ -727,6 +730,8 @@ impl Drop for YouTubeLounge {
 struct LoungeBackoff {
     streak: u32,
     forced_refresh_done: bool,
+    session_expired_streak: u32,
+    awaiting_post_ack_recovery: bool,
 }
 
 struct LoungeRetry {
@@ -734,6 +739,21 @@ struct LoungeRetry {
     status: Option<u16>,
     streak: u32,
     delay: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoungeSessionExpiry {
+    streak: u32,
+    delay: Option<Duration>,
+    force_token_refresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoungePostOutcome {
+    NoPost,
+    Acked,
+    TransientError,
+    SessionExpired(u16),
 }
 
 impl LoungeBackoff {
@@ -754,7 +774,32 @@ impl LoungeBackoff {
         }
     }
 
+    fn session_expired(&mut self, status: u16, from_post_ack: bool) -> LoungeSessionExpiry {
+        self.awaiting_post_ack_recovery |= from_post_ack;
+        self.session_expired_streak = self.session_expired_streak.saturating_add(1);
+        let delay = (self.session_expired_streak > 1).then(|| {
+            Duration::from_secs(1u64 << (self.session_expired_streak - 2).min(5))
+                .min(Duration::from_secs(30))
+        });
+        LoungeSessionExpiry {
+            streak: self.session_expired_streak,
+            delay,
+            force_token_refresh: matches!(status, 401 | 403),
+        }
+    }
+
     fn stream_connected(&mut self) {
+        // INVARIANT: after a POST ack denial, a fresh GET stream alone does not prove
+        // POSTs are accepted; keep forced_refresh_done and session_expired_streak until
+        // a POST ack actually succeeds.
+        if self.awaiting_post_ack_recovery {
+            self.streak = 0;
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    fn post_ack_succeeded(&mut self) {
         *self = Self::default();
     }
 
@@ -802,6 +847,52 @@ async fn until_stopped<T>(stop: &Notify, work: impl Future<Output = T>) -> Optio
     }
 }
 
+fn set_lounge_connected(
+    runtime_state: &Mutex<LoungeRuntimeState>,
+    youtube: &YouTubeService,
+    ui_wake: &(dyn Fn() + Send + Sync),
+    connected: bool,
+) -> bool {
+    let (changed, pub_status) = {
+        let mut st = runtime_state.lock().unwrap();
+        if st.stopped {
+            return false;
+        }
+        let changed = st.connected != connected;
+        st.connected = connected;
+        (changed, st.public_status())
+    };
+    youtube.set_lounge_public_status(pub_status);
+    if changed {
+        ui_wake();
+    }
+    changed
+}
+
+async fn wait_after_session_expired(
+    expiry: LoungeSessionExpiry,
+    status: u16,
+    message: &str,
+    runtime_state: &Mutex<LoungeRuntimeState>,
+    youtube: &YouTubeService,
+    ui_wake: &(dyn Fn() + Send + Sync),
+    stop: &Notify,
+) -> bool {
+    log::info!(
+        event = "yt_lounge_session_expired",
+        status = status,
+        streak = expiry.streak;
+        "{message}"
+    );
+    set_lounge_connected(runtime_state, youtube, ui_wake, false);
+    match expiry.delay {
+        Some(delay) => until_stopped(stop, tokio::time::sleep(delay))
+            .await
+            .is_some(),
+        None => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_lounge_loop(
     state_dir: PathBuf,
@@ -818,12 +909,14 @@ async fn run_lounge_loop(
     stop: Arc<Notify>,
 ) {
     let mut backoff = LoungeBackoff::default();
-    let mut post_expired_streak: u32 = 0;
     let mut force_token_refresh = false;
     let open = |creds: YouTubeLoungeScreenCredentials| async {
         {
             let pub_status = {
                 let mut st = runtime_state.lock().unwrap();
+                if st.stopped {
+                    return Err(String::from("youtube lounge stopped"));
+                }
                 st.screen_id = Some(creds.screen_id.clone());
                 st.lounge_token = Some(creds.lounge_token.clone());
                 st.pairing_code = creds.pairing_code.clone();
@@ -851,12 +944,7 @@ async fn run_lounge_loop(
         Ok((creds, session))
     };
     let wait = |retry: LoungeRetry| {
-        let pub_status = {
-            let mut st = runtime_state.lock().unwrap();
-            st.connected = false;
-            st.public_status()
-        };
-        youtube.set_lounge_public_status(pub_status);
+        set_lounge_connected(&runtime_state, &youtube, ui_wake.as_ref(), false);
         log::warn!(
             event = retry.event,
             status = retry.status,
@@ -878,62 +966,44 @@ async fn run_lounge_loop(
             return;
         };
 
-        log::info!(
-            event = "yt_lounge_connected",
-            aid = session.next_aid;
-            "YouTube Lounge BrowserChannel session connected"
-        );
-        {
-            let pub_status = {
-                let mut st = runtime_state.lock().unwrap();
-                st.connected = true;
-                st.public_status()
-            };
-            youtube.set_lounge_public_status(pub_status);
-        }
-        ui_wake();
-
         let mut sync_state = LoungePlaybackSyncState::default();
-        if let Some(status) = process_lounge_cmds(
-            init_cmds,
-            &youtube,
-            &player,
-            &dial,
-            &mut session,
-            &mut sync_state,
-            &creds.lounge_token,
-            &device_id,
-            &screen_name,
-            stop_competing.as_ref(),
-            ui_wake.as_ref(),
-            kids_mode_blocker.as_ref(),
-            volume_handler.as_ref(),
+        let Some(init_outcome) = until_stopped(
+            &stop,
+            process_lounge_cmds(
+                init_cmds,
+                &youtube,
+                &player,
+                &dial,
+                &mut session,
+                &mut sync_state,
+                &creds.lounge_token,
+                &device_id,
+                &screen_name,
+                stop_competing.as_ref(),
+                ui_wake.as_ref(),
+                kids_mode_blocker.as_ref(),
+                volume_handler.as_ref(),
+            ),
         )
         .await
-        {
-            log::info!(
-                event = "yt_lounge_session_expired",
-                status = status,
-                streak = post_expired_streak.saturating_add(1);
-                "YouTube Lounge initial POST ack returned expired session status; re-opening BrowserChannel"
-            );
-            if matches!(status, 401 | 403) {
-                force_token_refresh = true;
-            }
-            let pub_status = {
-                let mut st = runtime_state.lock().unwrap();
-                st.connected = false;
-                st.public_status()
-            };
-            youtube.set_lounge_public_status(pub_status);
-            post_expired_streak = post_expired_streak.saturating_add(1);
-            if post_expired_streak > 1 {
-                let delay = Duration::from_secs(1u64 << (post_expired_streak - 2).min(5))
-                    .min(Duration::from_secs(30));
-                tokio::select! {
-                    _ = stop.notified() => return,
-                    _ = tokio::time::sleep(delay) => {}
-                }
+        else {
+            return;
+        };
+        if let LoungePostOutcome::SessionExpired(status) = init_outcome {
+            let expiry = backoff.session_expired(status, true);
+            force_token_refresh |= expiry.force_token_refresh;
+            if !wait_after_session_expired(
+                expiry,
+                status,
+                "YouTube Lounge initial POST ack returned expired session status; re-opening BrowserChannel",
+                &runtime_state,
+                &youtube,
+                ui_wake.as_ref(),
+                &stop,
+            )
+            .await
+            {
+                return;
             }
             continue;
         }
@@ -947,70 +1017,87 @@ async fn run_lounge_loop(
                 .expiration_unix_ms
                 .is_some_and(|exp| exp <= now_ms.saturating_add(TOKEN_REFRESH_MARGIN_MS))
             {
+                set_lounge_connected(&runtime_state, &youtube, ui_wake.as_ref(), false);
                 break 'session_loop;
             }
             let pairing_stale = creds.pairing_code.is_none()
                 || creds
                     .pairing_code_fetched_unix_ms
                     .is_none_or(|fetched| now_ms.saturating_sub(fetched) >= PAIRING_CODE_TTL_MS);
-            if pairing_stale
-                && let Ok(code) = youtube
-                    .lounge_get_pairing_code(&creds.screen_id, &creds.lounge_token, &screen_name)
-                    .await
-            {
-                creds.pairing_code = Some(code.clone());
-                creds.pairing_code_fetched_unix_ms = Some(now_ms);
-                let _ = persist_credentials(&state_dir.join(LOUNGE_CREDS_FILE), &creds);
-                let pub_status = {
-                    let mut st = runtime_state.lock().unwrap();
-                    st.pairing_code = Some(code);
-                    st.public_status()
+            if pairing_stale {
+                let Some(pairing_res) = until_stopped(
+                    &stop,
+                    youtube.lounge_get_pairing_code(
+                        &creds.screen_id,
+                        &creds.lounge_token,
+                        &screen_name,
+                    ),
+                )
+                .await
+                else {
+                    return;
                 };
-                youtube.set_lounge_public_status(pub_status);
-                ui_wake();
+                if let Ok(code) = pairing_res {
+                    creds.pairing_code = Some(code.clone());
+                    creds.pairing_code_fetched_unix_ms = Some(now_ms);
+                    let _ = persist_credentials(&state_dir.join(LOUNGE_CREDS_FILE), &creds);
+                    let pub_status = {
+                        let mut st = runtime_state.lock().unwrap();
+                        if st.stopped {
+                            return;
+                        }
+                        st.pairing_code = Some(code);
+                        st.public_status()
+                    };
+                    youtube.set_lounge_public_status(pub_status);
+                    ui_wake();
+                }
             }
 
             let stream_opened_at = tokio::time::Instant::now();
-            let stream_res = tokio::select! {
-                _ = stop.notified() => return,
-                res = youtube.lounge_bind_stream_open(
+            let Some(stream_res) = until_stopped(
+                &stop,
+                youtube.lounge_bind_stream_open(
                     &session,
                     &creds.lounge_token,
                     &device_id,
                     &screen_name,
                     BIND_STREAM_CONNECT_TIMEOUT,
-                ) => res,
+                ),
+            )
+            .await
+            else {
+                return;
             };
             let mut stream = match stream_res {
                 Ok(LoungeStreamOpen::Connected(s)) => {
                     backoff.stream_connected();
-                    post_expired_streak = 0;
+                    // INVARIANT: only report connected once the BrowserChannel GET stream
+                    // itself connects, never on bind_open alone while stream_open can 403.
+                    if set_lounge_connected(&runtime_state, &youtube, ui_wake.as_ref(), true) {
+                        log::info!(
+                            event = "yt_lounge_connected",
+                            aid = session.next_aid;
+                            "YouTube Lounge BrowserChannel session connected"
+                        );
+                    }
                     s
                 }
                 Ok(LoungeStreamOpen::SessionExpired(status)) => {
-                    log::info!(
-                        event = "yt_lounge_session_expired",
-                        status = status,
-                        streak = post_expired_streak.saturating_add(1);
-                        "YouTube Lounge session expired; re-opening BrowserChannel"
-                    );
-                    if matches!(status, 401 | 403) {
-                        force_token_refresh = true;
-                    }
-                    let pub_status = {
-                        let mut st = runtime_state.lock().unwrap();
-                        st.connected = false;
-                        st.public_status()
-                    };
-                    youtube.set_lounge_public_status(pub_status);
-                    post_expired_streak = post_expired_streak.saturating_add(1);
-                    if post_expired_streak > 1 {
-                        let delay = Duration::from_secs(1u64 << (post_expired_streak - 2).min(5))
-                            .min(Duration::from_secs(30));
-                        tokio::select! {
-                            _ = stop.notified() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
+                    let expiry = backoff.session_expired(status, false);
+                    force_token_refresh |= expiry.force_token_refresh;
+                    if !wait_after_session_expired(
+                        expiry,
+                        status,
+                        "YouTube Lounge session expired; re-opening BrowserChannel",
+                        &runtime_state,
+                        &youtube,
+                        ui_wake.as_ref(),
+                        &stop,
+                    )
+                    .await
+                    {
+                        return;
                     }
                     break 'session_loop;
                 }
@@ -1040,44 +1127,46 @@ async fn run_lounge_loop(
                 let ev_res = tokio::select! {
                     _ = stop.notified() => return,
                     _ = sync_interval.tick(), if sync_state.active => {
-                        if let Some(status) = maybe_sync_lounge_playback(
-                            &youtube,
-                            &player,
-                            &mut session,
-                            &mut sync_state,
-                            &creds.lounge_token,
-                            &device_id,
-                            &screen_name,
+                        let Some(sync_outcome) = until_stopped(
+                            &stop,
+                            maybe_sync_lounge_playback(
+                                &youtube,
+                                &player,
+                                &mut session,
+                                &mut sync_state,
+                                &creds.lounge_token,
+                                &device_id,
+                                &screen_name,
+                            ),
                         )
                         .await
-                        {
-                            log::info!(
-                                event = "yt_lounge_session_expired",
-                                status = status,
-                                streak = post_expired_streak.saturating_add(1);
-                                "YouTube Lounge playback sync POST returned expired session status; re-opening BrowserChannel"
-                            );
-                            if matches!(status, 401 | 403) {
-                                force_token_refresh = true;
-                            }
-                            let pub_status = {
-                                let mut st = runtime_state.lock().unwrap();
-                                st.connected = false;
-                                st.public_status()
-                            };
-                            youtube.set_lounge_public_status(pub_status);
-                            post_expired_streak = post_expired_streak.saturating_add(1);
-                            if post_expired_streak > 1 {
-                                let delay = Duration::from_secs(1u64 << (post_expired_streak - 2).min(5))
-                                    .min(Duration::from_secs(30));
-                                tokio::select! {
-                                    _ = stop.notified() => return,
-                                    _ = tokio::time::sleep(delay) => {}
+                        else {
+                            return;
+                        };
+                        match sync_outcome {
+                            LoungePostOutcome::SessionExpired(status) => {
+                                let expiry = backoff.session_expired(status, true);
+                                force_token_refresh |= expiry.force_token_refresh;
+                                if !wait_after_session_expired(
+                                    expiry,
+                                    status,
+                                    "YouTube Lounge playback sync POST returned expired session status; re-opening BrowserChannel",
+                                    &runtime_state,
+                                    &youtube,
+                                    ui_wake.as_ref(),
+                                    &stop,
+                                )
+                                .await
+                                {
+                                    return;
                                 }
+                                break 'session_loop;
                             }
-                            break 'session_loop;
+                            LoungePostOutcome::Acked => {
+                                backoff.post_ack_succeeded();
+                            }
+                            LoungePostOutcome::NoPost | LoungePostOutcome::TransientError => {}
                         }
-                        post_expired_streak = 0;
                         continue;
                     }
                     res = stream.next_event(&mut session, remaining_idle) => res,
@@ -1097,51 +1186,51 @@ async fn run_lounge_loop(
                             rapid_eof_count = 0;
                         }
                         last_stream_activity = tokio::time::Instant::now();
-                        if let Some(status) = process_lounge_cmds(
-                            cmds,
-                            &youtube,
-                            &player,
-                            &dial,
-                            &mut session,
-                            &mut sync_state,
-                            &creds.lounge_token,
-                            &device_id,
-                            &screen_name,
-                            stop_competing.as_ref(),
-                            ui_wake.as_ref(),
-                            kids_mode_blocker.as_ref(),
-                            volume_handler.as_ref(),
+                        let Some(cmd_outcome) = until_stopped(
+                            &stop,
+                            process_lounge_cmds(
+                                cmds,
+                                &youtube,
+                                &player,
+                                &dial,
+                                &mut session,
+                                &mut sync_state,
+                                &creds.lounge_token,
+                                &device_id,
+                                &screen_name,
+                                stop_competing.as_ref(),
+                                ui_wake.as_ref(),
+                                kids_mode_blocker.as_ref(),
+                                volume_handler.as_ref(),
+                            ),
                         )
                         .await
-                        {
-                            log::info!(
-                                event = "yt_lounge_session_expired",
-                                status = status,
-                                streak = post_expired_streak.saturating_add(1);
-                                "YouTube Lounge command POST ack returned expired session status; re-opening BrowserChannel"
-                            );
-                            if matches!(status, 401 | 403) {
-                                force_token_refresh = true;
-                            }
-                            let pub_status = {
-                                let mut st = runtime_state.lock().unwrap();
-                                st.connected = false;
-                                st.public_status()
-                            };
-                            youtube.set_lounge_public_status(pub_status);
-                            post_expired_streak = post_expired_streak.saturating_add(1);
-                            if post_expired_streak > 1 {
-                                let delay = Duration::from_secs(1u64 << (post_expired_streak - 2).min(5))
-                                    .min(Duration::from_secs(30));
-                                tokio::select! {
-                                    _ = stop.notified() => return,
-                                    _ = tokio::time::sleep(delay) => {}
+                        else {
+                            return;
+                        };
+                        match cmd_outcome {
+                            LoungePostOutcome::SessionExpired(status) => {
+                                let expiry = backoff.session_expired(status, true);
+                                force_token_refresh |= expiry.force_token_refresh;
+                                if !wait_after_session_expired(
+                                    expiry,
+                                    status,
+                                    "YouTube Lounge command POST ack returned expired session status; re-opening BrowserChannel",
+                                    &runtime_state,
+                                    &youtube,
+                                    ui_wake.as_ref(),
+                                    &stop,
+                                )
+                                .await
+                                {
+                                    return;
                                 }
+                                break 'session_loop;
                             }
-                            break 'session_loop;
-                        }
-                        if has_substantive {
-                            post_expired_streak = 0;
+                            LoungePostOutcome::Acked => {
+                                backoff.post_ack_succeeded();
+                            }
+                            LoungePostOutcome::NoPost | LoungePostOutcome::TransientError => {}
                         }
                     }
                     Ok(LoungeStreamEvent::Ended(reason)) => {
@@ -1165,22 +1254,26 @@ async fn run_lounge_loop(
                                         event = "yt_lounge_stream_rapid_eof";
                                         "YouTube Lounge stream closed rapidly 3 times; re-opening SID"
                                     );
-                                    let pub_status = {
-                                        let mut st = runtime_state.lock().unwrap();
-                                        st.connected = false;
-                                        st.public_status()
-                                    };
-                                    youtube.set_lounge_public_status(pub_status);
-                                    tokio::select! {
-                                        _ = stop.notified() => return,
-                                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                    set_lounge_connected(
+                                        &runtime_state,
+                                        &youtube,
+                                        ui_wake.as_ref(),
+                                        false,
+                                    );
+                                    if until_stopped(&stop, tokio::time::sleep(Duration::from_secs(2)))
+                                        .await
+                                        .is_none()
+                                    {
+                                        return;
                                     }
                                     break 'session_loop;
                                 }
                             }
-                            tokio::select! {
-                                _ = stop.notified() => return,
-                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            if until_stopped(&stop, tokio::time::sleep(Duration::from_millis(250)))
+                                .await
+                                .is_none()
+                            {
+                                return;
                             }
                         } else {
                             rapid_eof_count = 0;
@@ -1189,12 +1282,7 @@ async fn run_lounge_loop(
                     }
                     Err(err) => {
                         log::warn!(event = "yt_lounge_stream_error"; "YouTube Lounge stream read ended: {err}");
-                        let pub_status = {
-                            let mut st = runtime_state.lock().unwrap();
-                            st.connected = false;
-                            st.public_status()
-                        };
-                        youtube.set_lounge_public_status(pub_status);
+                        set_lounge_connected(&runtime_state, &youtube, ui_wake.as_ref(), false);
                         break 'session_loop;
                     }
                 }
@@ -1235,7 +1323,7 @@ async fn post_lounge_playback_state(
     lounge_token: &str,
     device_id: &str,
     screen_name: &str,
-) -> Option<u16> {
+) -> LoungePostOutcome {
     let st = youtube.playback_state();
     let buffering = matches!(st.status, quack_agent::youtube::YouTubeStatus::Playing)
         && !player.has_first_frame(st.video_id.as_deref());
@@ -1256,7 +1344,10 @@ async fn post_lounge_playback_state(
             event = "yt_lounge_post_state_failed";
             "YouTube Lounge nowPlaying ack failed: {err}"
         );
-        return err.is_session_expired().then(|| err.status_code()).flatten();
+        return match err.is_session_expired().then(|| err.status_code()).flatten() {
+            Some(status) => LoungePostOutcome::SessionExpired(status),
+            None => LoungePostOutcome::TransientError,
+        };
     }
     sync_state.last_video_id = st.video_id;
     sync_state.last_state_code = code;
@@ -1266,7 +1357,7 @@ async fn post_lounge_playback_state(
         sync_state.active = false;
         sync_state.active_list_id = None;
     }
-    None
+    LoungePostOutcome::Acked
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1278,7 +1369,7 @@ async fn maybe_sync_lounge_playback(
     lounge_token: &str,
     device_id: &str,
     screen_name: &str,
-) -> Option<u16> {
+) -> LoungePostOutcome {
     let st = youtube.playback_state();
     let buffering = matches!(st.status, quack_agent::youtube::YouTubeStatus::Playing)
         && !player.has_first_frame(st.video_id.as_deref());
@@ -1307,7 +1398,7 @@ async fn maybe_sync_lounge_playback(
         )
         .await;
     }
-    None
+    LoungePostOutcome::NoPost
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1325,7 +1416,7 @@ async fn process_lounge_cmds(
     ui_wake: &(dyn Fn() + Send + Sync),
     kids_mode_blocker: Option<&ExternalReceiverBlocker>,
     volume_handler: Option<&LoungeVolumeHandler>,
-) -> Option<u16> {
+) -> LoungePostOutcome {
     let is_blocked = || kids_mode_blocker.is_some_and(|f| f());
     let mut should_post_state = false;
     let mut pending_volume_ack: Option<(u8, bool)> = None;
@@ -1391,9 +1482,9 @@ async fn process_lounge_cmds(
             should_post_state = true;
         }
     }
-    let mut expired_status = None;
+    let mut outcome = LoungePostOutcome::NoPost;
     if should_post_state {
-        expired_status = post_lounge_playback_state(
+        outcome = post_lounge_playback_state(
             youtube,
             player,
             session,
@@ -1404,19 +1495,31 @@ async fn process_lounge_cmds(
         )
         .await;
     }
-    if expired_status.is_none()
+    if !matches!(outcome, LoungePostOutcome::SessionExpired(_))
         && let Some((vol, muted)) = pending_volume_ack
-        && let Err(err) = youtube
+    {
+        match youtube
             .lounge_post_volume(session, lounge_token, device_id, screen_name, vol, muted)
             .await
-    {
-        log::warn!(
-            event = "yt_lounge_post_volume_failed";
-            "YouTube Lounge onVolumeChanged ack failed: {err}"
-        );
-        expired_status = err.is_session_expired().then(|| err.status_code()).flatten();
+        {
+            Ok(()) => {
+                if matches!(outcome, LoungePostOutcome::NoPost) {
+                    outcome = LoungePostOutcome::Acked;
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    event = "yt_lounge_post_volume_failed";
+                    "YouTube Lounge onVolumeChanged ack failed: {err}"
+                );
+                outcome = match err.is_session_expired().then(|| err.status_code()).flatten() {
+                    Some(status) => LoungePostOutcome::SessionExpired(status),
+                    None => LoungePostOutcome::TransientError,
+                };
+            }
+        }
     }
-    expired_status
+    outcome
 }
 
 fn now_unix_ms() -> u64 {
@@ -1551,6 +1654,543 @@ mod tests {
             .expect("shutdown must interrupt the capped wait");
         assert_eq!(result, None);
         assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn lounge_post_denials_preserve_backoff_and_refresh_cap_across_stream_reconnects() {
+        let mut backoff = LoungeBackoff::default();
+        let mut refreshes = Vec::new();
+        let mut delays = Vec::new();
+        let mut force_token_refresh = false;
+
+        for _ in 0..8 {
+            let refreshed = backoff
+                .bind_with_retry(
+                    std::mem::take(&mut force_token_refresh),
+                    |refresh| {
+                        refreshes.push(refresh);
+                        ready(Ok(refresh))
+                    },
+                    |refresh| ready(Ok(refresh)),
+                    |_| async { panic!("unexpected bind retry") },
+                )
+                .await;
+            let _ = refreshed;
+            // Re-opening the GET stream succeeds, but POST ack keeps returning 403.
+            backoff.stream_connected();
+            let expiry = backoff.session_expired(403, true);
+            assert!(expiry.force_token_refresh);
+            force_token_refresh |= expiry.force_token_refresh;
+            delays.push(expiry.delay.map(|d| d.as_secs()));
+        }
+
+        assert_eq!(
+            refreshes,
+            [false, true, false, false, false, false, false, false]
+        );
+        assert_eq!(
+            delays,
+            [
+                None,
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(8),
+                Some(16),
+                Some(30),
+                Some(30),
+            ]
+        );
+
+        // Once a POST ack actually succeeds, both the forced-refresh cap and expiry streak reset.
+        backoff.post_ack_succeeded();
+        let refreshed = backoff
+            .bind_with_retry(
+                true,
+                |refresh| ready(Ok(refresh)),
+                |refresh| ready(Ok(refresh)),
+                |_| async { panic!("unexpected bind retry") },
+            )
+            .await;
+        assert!(refreshed);
+        let first_again = backoff.session_expired(403, false);
+        assert_eq!(first_again.streak, 1);
+        assert_eq!(first_again.delay, None);
+
+        // A non-POST stream_open denial resets cleanly once stream_connected succeeds.
+        backoff.stream_connected();
+        let after_stream_recovery = backoff.session_expired(403, false);
+        assert_eq!(after_stream_recovery.streak, 1);
+        assert_eq!(after_stream_recovery.delay, None);
+
+        // Saturated streak caps cleanly at 30 s without overflowing.
+        backoff.session_expired_streak = u32::MAX;
+        let saturated = backoff.session_expired(403, true);
+        assert_eq!(saturated.streak, u32::MAX);
+        assert_eq!(saturated.delay, Some(Duration::from_secs(30)));
+    }
+
+    #[tokio::test]
+    async fn lounge_persistent_bind_open_403_stays_disconnected_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _yt_lock = crate::youtube_player::NATIVE_YT_TEST_LOCK.lock().await;
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let token_fetches = Arc::new(AtomicUsize::new(0));
+        let bind_denials = Arc::new(AtomicUsize::new(0));
+        let first_denial = Arc::new(Notify::new());
+        let token_fetches_srv = Arc::clone(&token_fetches);
+        let bind_denials_srv = Arc::clone(&bind_denials);
+        let first_denial_srv = Arc::clone(&first_denial);
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                let token_fetches = Arc::clone(&token_fetches_srv);
+                let bind_denials = Arc::clone(&bind_denials_srv);
+                let first_denial = Arc::clone(&first_denial_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("GET /api/lounge/pairing/generate_screen_id") {
+                        let body = "screen-bind-403";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/pairing/get_lounge_token_batch")
+                    {
+                        token_fetches.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({
+                            "screens": [{
+                                "screenId": "screen-bind-403",
+                                "loungeToken": "lounge-tok-bind-403",
+                                "expiration": 9_999_999_999_000u64
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/pairing/get_pairing_code") {
+                        let body = "111222333444";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/bc/bind") {
+                        let resp =
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.flush().await;
+                        if bind_denials.fetch_add(1, Ordering::SeqCst) == 0 {
+                            first_denial.notify_one();
+                        }
+                    }
+                });
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(&base_url)
+            .unwrap(),
+        );
+        let dir = TempDir::new().unwrap();
+        let player = YouTubePlayer::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.0,
+            Arc::new(|| {}),
+        );
+        let dial = Arc::new(Mutex::new(None));
+        let ever_connected = Arc::new(AtomicBool::new(false));
+        let ever_connected_cb = Arc::clone(&ever_connected);
+        let yt_cb = Arc::clone(&yt);
+        let lounge = YouTubeLounge::start(
+            dir.path().to_path_buf(),
+            "dev-bind-403".into(),
+            "QuackBind403".into(),
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&yt),
+            player.clone(),
+            dial,
+            Arc::new(|| {}),
+            Arc::new(move || {
+                if yt_cb.lounge_public_status().connected {
+                    ever_connected_cb.store(true, Ordering::SeqCst);
+                }
+            }),
+            None,
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), first_denial.notified())
+            .await
+            .expect("expected initial bind_open HTTP 403");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let pub_st = yt.lounge_public_status();
+        assert!(!pub_st.connected);
+        assert!(!ever_connected.load(Ordering::SeqCst));
+        assert_eq!(pub_st.screen_id.as_deref(), Some("screen-bind-403"));
+        assert_eq!(pub_st.pairing_code.as_deref(), Some("111 222 333 444"));
+        assert_eq!(token_fetches.load(Ordering::SeqCst), 1);
+
+        // Shut down during the 5 s retry sleep; no further bind attempts may occur.
+        lounge.shutdown();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(bind_denials.load(Ordering::SeqCst), 1);
+        assert!(!yt.lounge_public_status().connected);
+
+        srv_task.abort();
+        player.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lounge_persistent_stream_open_403_never_reports_connected_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _yt_lock = crate::youtube_player::NATIVE_YT_TEST_LOCK.lock().await;
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let token_fetches = Arc::new(AtomicUsize::new(0));
+        let stream_denials = Arc::new(AtomicUsize::new(0));
+        let third_denial = Arc::new(Notify::new());
+        let token_fetches_srv = Arc::clone(&token_fetches);
+        let stream_denials_srv = Arc::clone(&stream_denials);
+        let third_denial_srv = Arc::clone(&third_denial);
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                let token_fetches = Arc::clone(&token_fetches_srv);
+                let stream_denials = Arc::clone(&stream_denials_srv);
+                let third_denial = Arc::clone(&third_denial_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("GET /api/lounge/pairing/generate_screen_id") {
+                        let body = "screen-stream-403";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/pairing/get_lounge_token_batch")
+                    {
+                        token_fetches.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({
+                            "screens": [{
+                                "screenId": "screen-stream-403",
+                                "loungeToken": "lounge-tok-stream-403",
+                                "expiration": 9_999_999_999_000u64
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/pairing/get_pairing_code") {
+                        let body = "999888777666";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/bc/bind")
+                        && !first.contains("SID=")
+                    {
+                        let frame =
+                            "[[0,[\"c\",\"sid-stream-403\",\"\",8]],[1,[\"S\",\"gsess-403\"]]]";
+                        let body = format!("{}\n{}", frame.len(), frame);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("GET /api/lounge/bc/bind") {
+                        let resp =
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.flush().await;
+                        if stream_denials.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                            third_denial.notify_one();
+                        }
+                    }
+                });
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(&base_url)
+            .unwrap(),
+        );
+        let dir = TempDir::new().unwrap();
+        let player = YouTubePlayer::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.0,
+            Arc::new(|| {}),
+        );
+        let dial = Arc::new(Mutex::new(None));
+        let ever_connected = Arc::new(AtomicBool::new(false));
+        let ever_connected_cb = Arc::clone(&ever_connected);
+        let yt_cb = Arc::clone(&yt);
+        let lounge = YouTubeLounge::start(
+            dir.path().to_path_buf(),
+            "dev-stream-403".into(),
+            "QuackStream403".into(),
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&yt),
+            player.clone(),
+            dial,
+            Arc::new(|| {}),
+            Arc::new(move || {
+                if yt_cb.lounge_public_status().connected {
+                    ever_connected_cb.store(true, Ordering::SeqCst);
+                }
+            }),
+            None,
+        );
+
+        let yt_watch = Arc::clone(&yt);
+        let ever_connected_watch = Arc::clone(&ever_connected);
+        let watch_task = tokio::spawn(async move {
+            loop {
+                if yt_watch.lounge_public_status().connected {
+                    ever_connected_watch.store(true, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), third_denial.notified())
+            .await
+            .expect("expected 3 stream_open HTTP 403 denials");
+        lounge.shutdown();
+        watch_task.abort();
+
+        let denials_at_shutdown = stream_denials.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert!(
+            !ever_connected.load(Ordering::SeqCst),
+            "connected must stay false when GET /api/lounge/bc/bind persistently returns 403"
+        );
+        assert!(!yt.lounge_public_status().connected);
+        assert_eq!(
+            yt.lounge_public_status().screen_id.as_deref(),
+            Some("screen-stream-403")
+        );
+        assert_eq!(
+            yt.lounge_public_status().pairing_code.as_deref(),
+            Some("999 888 777 666")
+        );
+        assert_eq!(
+            token_fetches.load(Ordering::SeqCst),
+            2,
+            "must force at most one token refresh per outage (1 initial + 1 forced)"
+        );
+        assert_eq!(
+            stream_denials.load(Ordering::SeqCst),
+            denials_at_shutdown,
+            "shutdown must cancel pending backoff without reopening"
+        );
+
+        srv_task.abort();
+        player.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lounge_persistent_post_ack_403_backs_off_without_refresh_storm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _yt_lock = crate::youtube_player::NATIVE_YT_TEST_LOCK.lock().await;
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let token_fetches = Arc::new(AtomicUsize::new(0));
+        let post_denials = Arc::new(AtomicUsize::new(0));
+        let denial_times = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let third_denial = Arc::new(Notify::new());
+        let token_fetches_srv = Arc::clone(&token_fetches);
+        let post_denials_srv = Arc::clone(&post_denials);
+        let denial_times_srv = Arc::clone(&denial_times);
+        let third_denial_srv = Arc::clone(&third_denial);
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                let token_fetches = Arc::clone(&token_fetches_srv);
+                let post_denials = Arc::clone(&post_denials_srv);
+                let denial_times = Arc::clone(&denial_times_srv);
+                let third_denial = Arc::clone(&third_denial_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("GET /api/lounge/pairing/generate_screen_id") {
+                        let body = "screen-post-403";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/pairing/get_lounge_token_batch")
+                    {
+                        token_fetches.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({
+                            "screens": [{
+                                "screenId": "screen-post-403",
+                                "loungeToken": "lounge-tok-post-403",
+                                "expiration": 9_999_999_999_000u64
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/pairing/get_pairing_code") {
+                        let body = "555666777888";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("POST /api/lounge/bc/bind")
+                        && !first.contains("SID=")
+                    {
+                        let frame =
+                            "[[0,[\"c\",\"sid-post-403\",\"\",8]],[1,[\"S\",\"gsess-post\"]]]";
+                        let body = format!("{}\n{}", frame.len(), frame);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first.starts_with("GET /api/lounge/bc/bind") {
+                        let frame = "[[2,[\"getVolume\"]]]";
+                        let wire = format!("{}\n{frame}", frame.len());
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        if sock.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let chunk = format!("{:x}\r\n{wire}\r\n", wire.len());
+                        if sock.write_all(chunk.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else if first.starts_with("POST /api/lounge/bc/bind") {
+                        let resp =
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.flush().await;
+                        denial_times.lock().unwrap().push(tokio::time::Instant::now());
+                        if post_denials.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                            third_denial.notify_one();
+                        }
+                    }
+                });
+            }
+        });
+
+        let yt = Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(FixtureYouTubeProvider::default()),
+                YouTubeViewerBackend::NativeGStreamer,
+                None,
+            )
+            .unwrap()
+            .with_innertube_base_url(&base_url)
+            .unwrap(),
+        );
+        let dir = TempDir::new().unwrap();
+        let player = YouTubePlayer::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&yt),
+            None,
+            tokio::runtime::Handle::current(),
+            0.0,
+            Arc::new(|| {}),
+        );
+        let dial = Arc::new(Mutex::new(None));
+        let lounge = YouTubeLounge::start_with_volume(
+            dir.path().to_path_buf(),
+            "dev-post-403".into(),
+            "QuackPost403".into(),
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&yt),
+            player.clone(),
+            dial,
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+            None,
+            Some(Arc::new(|_, _, _| (50, false))),
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), third_denial.notified())
+            .await
+            .expect("expected 3 POST ack HTTP 403 denials");
+        lounge.shutdown();
+
+        let denials_at_shutdown = post_denials.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(
+            token_fetches.load(Ordering::SeqCst),
+            2,
+            "persistent POST 403 must not trigger a forced token refresh on every reconnect"
+        );
+        {
+            let times = denial_times.lock().unwrap();
+            assert!(times.len() >= 3);
+            let gap = times[2].duration_since(times[1]);
+            assert!(
+                gap >= Duration::from_millis(800),
+                "second POST 403 must back off >= 1 s before third attempt, got {gap:?}"
+            );
+        }
+        assert_eq!(
+            post_denials.load(Ordering::SeqCst),
+            denials_at_shutdown,
+            "shutdown must cancel pending POST expiry backoff without reopening"
+        );
+        assert!(!yt.lounge_public_status().connected);
+
+        srv_task.abort();
+        player.shutdown();
     }
 
     #[tokio::test]
