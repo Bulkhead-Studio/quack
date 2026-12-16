@@ -1943,6 +1943,10 @@ async fn run_webrtc_pump(
     let mut pending_user_recovery_at: Option<Instant> = None;
     let mut pending_turn_complete_at: Option<Instant> = None;
     let mut turn_complete_emitted_since_last_user = false;
+    // A silent tool finishes locally. Its late assistant tail can arrive
+    // during the first words of a correction. Only a completed new request,
+    // a new native delegation or an explicit app response releases this gate.
+    let mut after_silent_action = false;
     let mut brain_history: VecDeque<Value> = VecDeque::new();
     let mut active_delegation: Option<ActiveDelegation> = None;
     let mut delegation_generation: u64 = 0;
@@ -2043,6 +2047,7 @@ async fn run_webrtc_pump(
                 last_delegated_was_recovery = false;
                 delegated_turn_saw_user_done = false;
                 delegated_last_user_turn = false;
+                after_silent_action = false;
                 turn_complete_emitted_since_last_user = false;
                 pending_user = PendingUserTranscript::default();
                 recent_assistant_transcript.clear();
@@ -2101,7 +2106,7 @@ async fn run_webrtc_pump(
                                 // A late provider acknowledgment belongs to the completed
                                 // turn. Do not let it start a new reply or enter history.
                                 "session.output_transcript.delta" | "output_transcript.added"
-                                    if turn_complete_emitted_since_last_user => continue,
+                                    if turn_complete_emitted_since_last_user || after_silent_action => continue,
                                 "session.started" => {
                                     if !session_started_emitted {
                                         session_started_emitted = true;
@@ -2376,6 +2381,7 @@ async fn run_webrtc_pump(
                                             }
                                             pending_user = PendingUserTranscript::default();
                                         } else if let Some(trimmed) = effective_user {
+                                            after_silent_action = false;
                                             if held_prefix {
                                                 // A shorter correction can end with a blank final.
                                                 // The bridge never received its held prefix.
@@ -2474,7 +2480,7 @@ async fn run_webrtc_pump(
                                         let had_output = assistant_turn_open;
                                         assistant_turn_open = false;
                                         emitted_input_speech_ended_for_turn = false;
-                                        if turn_complete_emitted_since_last_user
+                                        if (turn_complete_emitted_since_last_user || after_silent_action)
                                             && pending_speak_after_muted_turn.is_none()
                                         {
                                             recent_assistant_transcript.clear();
@@ -2685,6 +2691,7 @@ async fn run_webrtc_pump(
                                             pending_user_recovery_at = None;
                                             pending_turn_complete_at = None;
                                             assistant_turn_closed_since_user = false;
+                                            after_silent_action = false;
                                             let current = std::mem::take(&mut pending_user);
                                             let user_request = if has_explicit {
                                                 explicit_text
@@ -2882,7 +2889,7 @@ async fn run_webrtc_pump(
                             // store(gate, Release) -> fetch_add(epoch, AcqRel)) so stale RTP can
                             // never be stamped with a post-interrupt epoch.
                             let ev_epoch = interrupt_epoch.load(Ordering::Acquire);
-                            if turn_complete_emitted_since_last_user {
+                            if turn_complete_emitted_since_last_user || after_silent_action {
                                 // Decode to keep Opus synchronized but never carry the tail
                                 // into the next request's recognition buffer.
                                 downlink_silence_gate.reset();
@@ -3252,6 +3259,7 @@ async fn run_webrtc_pump(
                     }
                     PumpCommand::SendCommentary { delegation_id, text } => {
                         // Explicit app speech can start without a microphone transcript.
+                        after_silent_action = false;
                         turn_complete_emitted_since_last_user = false;
                         pending_speak_after_muted_turn = schedule_speech(
                             delegation_id,
@@ -3328,6 +3336,7 @@ async fn run_webrtc_pump(
                                             suppress_undelegated_downlink = false;
                                             suppressed_direct_audio_in_turn = false;
                                         }
+                                        after_silent_action = true;
                                         turn_complete_emitted_since_last_user = true;
                                         emit_turn_complete = true;
                                     }
@@ -3447,6 +3456,7 @@ async fn run_webrtc_pump(
                                             suppress_undelegated_downlink = false;
                                             suppressed_direct_audio_in_turn = false;
                                         }
+                                        after_silent_action = true;
                                         turn_complete_emitted_since_last_user = true;
                                         emit_turn_complete = true;
                                     }
@@ -3548,6 +3558,7 @@ async fn run_webrtc_pump(
                             last_delegated_was_recovery = false;
                             delegated_turn_saw_user_done = false;
                             delegated_last_user_turn = false;
+                            after_silent_action = false;
                             turn_complete_emitted_since_last_user = false;
                             pending_user = PendingUserTranscript::default();
                             recent_assistant_transcript.clear();
@@ -5621,6 +5632,37 @@ You are Quack.\n\n\
             next_loopback_event(session).await,
             VoiceEvent::TurnComplete
         ));
+    }
+
+    #[tokio::test]
+    async fn loopback_stale_silent_action_cannot_complete_the_first_words_of_a_correction() {
+        use VoiceEvent::*;
+        let (session, wire, _) =
+            codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
+        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#,
+        ]).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+        assert!(matches!(next_loopback_event(&session).await, InputTranscriptComplete(_)));
+        let call = next_loopback_event(&session).await;
+        finish_silent_clock(&session, call).await;
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"No,"}"#,
+            r#"{"type":"session.output_transcript.delta","delta":"Stale."}"#,
+            r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"Stale."}}"#,
+        ]).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t == "No,"));
+        assert!(session.next_event(Duration::from_millis(360)).await.is_err(),
+                "the old assistant response reached a new, unfinished request");
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":" tell me the time."}"#,
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"No, tell me the time."}}"#,
+        ]).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(_)));
+        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+        assert!(matches!(next_loopback_event(&session).await, InputTranscriptComplete(Some(t)) if t == "No, tell me the time."));
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@
 //! a new endpoint or commit before it can authorize an assistant action.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 const MAX_TRACKED_INPUT_ITEMS: usize = 64;
 const MAX_ITEM_BYTES: usize = 256;
@@ -26,6 +27,8 @@ struct Input {
     committed: bool,
     transcribed: bool,
     early_final: Option<String>,
+    fallback_at: Option<Instant>,
+    delivered: bool,
     completed: bool,
     required: Evidence,
 }
@@ -148,8 +151,26 @@ impl GrokInputAsrState {
         true
     }
 
+    pub(super) fn fallback_at(&self) -> Option<Instant> {
+        self.active.as_ref()?.fallback_at
+    }
+
+    /// Normally there is a final revision after speech_stopped. A peer that
+    /// supplies only an early completion still needs a bounded path to finish.
     pub(super) fn take_early_final(&mut self) -> Option<String> {
-        self.active.as_mut()?.early_final.take()
+        let active = self.active.as_mut()?;
+        active.fallback_at.take()?;
+        let text = active.early_final.take()?;
+        active.delivered = true;
+        Some(text)
+    }
+
+    pub(super) fn finish_transcription(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.delivered = true;
+            active.fallback_at = None;
+            active.early_final = None;
+        }
     }
 
     pub(super) fn retract_early_final(&mut self, id: Option<&str>) {
@@ -157,6 +178,7 @@ impl GrokInputAsrState {
             && (id.is_none() || active.id.as_deref() == id)
         {
             active.early_final = None;
+            active.fallback_at = None;
         }
     }
 
@@ -210,6 +232,11 @@ impl GrokInputAsrState {
             active.stopped = true;
         }
         active.required = Evidence::Any;
+        if active.early_final.is_some() {
+            active
+                .fallback_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(1500));
+        }
         true
     }
 
@@ -257,7 +284,7 @@ impl GrokInputAsrState {
             self.open(id, Evidence::Any);
         }
         let active = self.active.as_mut().expect("an input was opened");
-        if active.transcribed && active.completed {
+        if active.delivered || (active.transcribed && active.completed) {
             return false;
         }
         match (active.id.as_deref(), id) {
