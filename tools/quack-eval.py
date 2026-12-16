@@ -57,17 +57,28 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "device_log::",
     "health::",
     "trace::",
+    "asr_filter::",
+    "eval::assistant_eval::",
+    "music::selection::",
+    "voice::room::",
+    "voice_replay::",
+    "voice_openai_codex::",
+    "voice_xai_grok::",
     "voice_openai_realtime::",
     "voice_modular::",
     "youtube::",
 )
 CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::",)
+ROOM_VOICE_PREFIX = "quack_bridge::voice::capture_tests::kitchen_replay_"
+ROOM_VOICE_ARGS = ["cargo", "test", "--locked", "-p", "quack", "--lib", "--no-default-features",
+                   "--features", "fbdev,gpu,qa,webrtc-system", "--", ROOM_VOICE_PREFIX]
 CORE_LIB_TESTS_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack-agent --lib -- "
     + " ".join(CORE_LIB_AGENT_MODULES)
     + " && ./tools/quack-cargo.sh cargo test --locked -p quack-agent "
     + "--test ai_flock_security_eval --test device_logs_eval"
     + " && ./tools/quack-cargo.sh cargo test --locked -p audio --lib -- mixer::tests"
+    + " && ./tools/quack-cargo.sh " + shlex.join(ROOM_VOICE_ARGS)
 )
 FAST_VOICE_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack --test quack_voice_closed_loop_eval "
@@ -3114,6 +3125,7 @@ def run_core_lib_tests_gate(require_runnable: bool = True) -> GateResult:
             ["cargo", "test", "--locked", "-p", "audio", "--lib", "--", "mixer::tests"],
             CORE_LIB_AUDIO_FILTERS,
         ),
+        ("room-voice-replays", ROOM_VOICE_ARGS, (ROOM_VOICE_PREFIX,)),
     )
     subchecks: list[dict[str, Any]] = []
     total_passed = 0
@@ -6111,10 +6123,14 @@ def main() -> int:
         )
         hard_failures.append({"invariant": "baseline_contract", "details": baseline_err})
 
+    def _voice_grader_checks() -> None:
+        for name in ("field", "dialogue"):
+            cmd = [sys.executable, f"tools/quack-{name}-eval.py", "--self-test", "--json"]
+            gates.append(run_simple_gate(f"{name}-eval-selftest", cmd, shlex.join(cmd)))
+
     def _run_gate_fast() -> None:
         gates.extend(run_hygiene_gates())
-        field_cmd = [sys.executable, "tools/quack-field-eval.py", "--self-test", "--json"]
-        gates.append(run_simple_gate("field-eval-selftest", field_cmd, shlex.join(field_cmd)))
+        _voice_grader_checks()
         gates.append(run_voice_bakeoff_selftest_gate())
         gates.append(run_quack_qa_selftest_gate())
         gates.append(run_wake_bench_selftest_gate())
@@ -6202,6 +6218,7 @@ def main() -> int:
             gates.append(run_voice_ownership_gate())
 
         if effective_scope in ("voice", "all"):
+            _voice_grader_checks()
             gates.append(run_voice_bakeoff_selftest_gate())
             gates.append(run_quack_qa_selftest_gate())
             gates.append(run_wake_bench_selftest_gate())

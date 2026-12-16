@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "baseline_sha": "55ea2ae",
-  "updated_utc": "2026-12-16T05:15:00Z",
+  "updated_utc": "2026-12-16T07:16:46Z",
   "release_checks": [
     "docs-check", "invariants-check", "invariants-selftest", "spdx-check",
     "private-check", "brand-assets-check", "knowledge-stack",
-    "field-eval-selftest", "voice-bakeoff-selftest", "quack-qa-selftest", "wake-bench-selftest",
+    "field-eval-selftest", "dialogue-eval-selftest", "voice-bakeoff-selftest", "quack-qa-selftest", "wake-bench-selftest",
     "core-lib-tests", "voice-eval", "voice-facade-ab", "voice-fast-closed-loop",
     "quackctl-health-selfcheck", "whisper-wake-bench", "spatial-acoustic-scorecard",
     "stop-tflite-0db-recall", "monotonic-baseline-lock"

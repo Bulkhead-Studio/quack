@@ -100,6 +100,33 @@ def distribution(values):
                        for key, pct in (("p50", 50), ("p95", 95), ("max", 100))}}
 
 
+def room_quality(rows):
+    """Count actual windows only. A missing microphone observation is unknown."""
+    samples = []
+    for _, turn, _ in rows:
+        window = (turn.get("spatial") or {}).get("acoustics")
+        if window is None:
+            continue
+        clips = window["capture_clip_samples"]
+        if not isinstance(clips, list) or len(clips) != 2 or any(
+                type(v) is not int or not 0 <= v < 2**64
+                for v in [*clips, window["processed_clip_samples"]]):
+            raise ValueError
+        db = window["peak_imbalance_db"]
+        if type(db) not in (float, int) or not math.isfinite(db) or not 0 <= db <= 180:
+            raise ValueError
+        samples.append(window)
+    return dict(
+        measured_turns=len(samples), unmeasured_turns=len(rows)-len(samples),
+        input_clip_turns=sum(any(s["capture_clip_samples"]) for s in samples),
+        both_inputs_clip_turns=sum(all(s["capture_clip_samples"]) for s in samples),
+        processed_clip_turns=sum(s["processed_clip_samples"] > 0 for s in samples),
+        input_clip_samples=[sum(s["capture_clip_samples"][i] for s in samples) for i in (0, 1)],
+        processed_clip_samples=sum(s["processed_clip_samples"] for s in samples),
+        peak_imbalance_db=distribution(s["peak_imbalance_db"] for s in samples),
+    )
+
+
 def quality(rows):
     # Never expose timestamps, transcript contents, session IDs or free-form class labels.
     by_lang = defaultdict(list)
@@ -111,9 +138,19 @@ def quality(rows):
             by_lang[script].append(t)
         session = t.get("session_id")
         if type(session) is int:
-            streaks[session] = (streaks[session] + 1 if counters["audible_empty_said_reply"] else 0)
-            longest = max(longest, streaks[session])
+            # Field exports can contain more than one display and reused session IDs.
+            key = t.get("source_index", 0), session
+            if type(key[0]) is not int:
+                raise ValueError
+            if t.get("trigger") == "live":
+                streaks[key] = 0
+            streaks[key] = streaks[key] + 1 if counters["audible_empty_said_reply"] else 0
+            longest = max(longest, streaks[key])
     return {
+        "acoustics": room_quality(rows),
+        "block_reasons": Counter(t.get("room_response_filter") for _, t, _ in rows
+                                 if t.get("unrecognized_reply_blocked") and
+                                 t.get("room_response_filter") in ("aside", "noise", "pending")),
         "cold_connect_ms": distribution(t.get("ws_ready_ms") for _, t, _ in rows
                                         if t.get("trigger") == "live" and t.get("ws_ready_ms")),
         "recognition_wait_ms": distribution(t.get("recognition_wait_ms") for _, t, _ in rows),
@@ -403,6 +440,26 @@ def self_test():
     check.assertEqual(stats["counters"]["reply_language_mismatch"], 1)
     q = stats["quality"]
     check.assertEqual(q["max_empty_reply_streak"], 2)
+    check.assertEqual(q["acoustics"]["measured_turns"], 0)
+    check.assertEqual(q["acoustics"]["unmeasured_turns"], len(batch))
+    check.assertIsNone(q["acoustics"]["peak_imbalance_db"]["p50"])
+    acoustic = dict(capture_clip_samples=[18, 3], processed_clip_samples=7, peak_imbalance_db=15.0)
+    grouped = [dict(empty, source_index=n) for n in [1, 2]]
+    grouped.append(dict(blocked, room_response_filter="aside", spatial=dict(acoustics=acoustic)))
+    grouped.append(dict(blocked, room_response_filter="PRIVATE"))
+    observed = summarize(json.dumps(grouped), 7200, now)["groups"][0]["quality"]
+    check.assertEqual(observed["max_empty_reply_streak"], 1)
+    check.assertEqual(observed["block_reasons"], {"aside": 1})
+    check.assertEqual(observed["acoustics"]["input_clip_samples"], [18, 3])
+    check.assertEqual(observed["acoustics"]["measured_turns"], 1)
+    check.assertEqual(observed["acoustics"]["both_inputs_clip_turns"], 1)
+    check.assertEqual(observed["acoustics"]["processed_clip_samples"], 7)
+    check.assertEqual(observed["acoustics"]["peak_imbalance_db"]["p50"], 15)
+    check.assertNotIn("PRIVATE", json.dumps(observed))
+    for bad in (dict(acoustic, processed_clip_samples=-1), dict(acoustic, capture_clip_samples=[0]),
+                dict(acoustic, peak_imbalance_db=float("nan"))):
+        with check.assertRaises(ValueError):
+            summarize(json.dumps([dict(blocked, spatial=dict(acoustics=bad))]), 7200, now)
     check.assertEqual(q["unrecognized_reply_blocked"], 1)
     check.assertEqual(q["cold_connect_ms"]["n"], 1)
     check.assertEqual(q["by_language"]["he"]["endpoint_to_audio_ms"]["p50"], 350)
