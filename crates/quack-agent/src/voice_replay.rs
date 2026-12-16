@@ -314,6 +314,7 @@ fn fixture_connection_error(mut error: XaiLiveError) -> XaiLiveError {
 
 #[derive(Default)]
 struct SpikeCapture {
+    sounds: Option<std::sync::Arc<catalog::Sounds>>,
     track: Option<catalog::Target>,
     dialogue: bool,
     playout_until: Option<Instant>,
@@ -650,6 +651,14 @@ impl SpikeCapture {
                             }
                         };
                         let mut record = record;
+                        let mut arguments = arguments;
+                        if let Some(sounds) = &self.sounds
+                            && name == "sounds"
+                            && let SpikeInput::Wav { expected_query, .. } = input
+                        {
+                            sounds.apply(&mut arguments, expected_query, &mut record)
+                                .map_err(|_| "fixture_setup_failed")?;
+                        }
                         let mut mock = crate::voice_openai_codex::mock_prod_facade_tool_response(
                             &name,
                             &arguments,
@@ -1108,6 +1117,7 @@ pub async fn replay(
     write_replies: bool,
 ) -> Result<Value, &'static str> {
     let recordings = read_recordings(manifest)?;
+    let sounds = std::sync::Arc::new(catalog::Sounds::new().map_err(|_| "fixture_setup_failed")?);
     let voice = match model {
         DEFAULT_XAI_LIVE_MODEL => crate::DEFAULT_XAI_LIVE_VOICE,
         DEFAULT_CODEX_LIVE_MODEL => DEFAULT_CODEX_LIVE_VOICE,
@@ -1165,6 +1175,7 @@ pub async fn replay(
         };
         let audio_ms = pcm.len().div_ceil(crate::voice::PCM16_16K_BYTES_PER_MS) as u64;
         let mut capture = SpikeCapture {
+            sounds: Some(sounds.clone()),
             track: case.track,
             dialogue: true,
             followup: !turns.is_empty(),

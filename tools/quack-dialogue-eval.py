@@ -33,7 +33,8 @@ SCRIPTS = frozenset(("en", "he", "ru", "empty", "mixed", "out_of_household"))
 TURN_ERRORS = frozenset(("response_timeout", "turn_timeout", "pcm_send_failed", "connection_closed",
                          "receive_failed", "tool_limit", "tool_reply_failed", "undeclared_tool",
                          "invalid_output_audio", "empty_response", "provider_error",
-                         "provider_go_away", "transcript_limit", "skipped_depleted", "rate_limited"))
+                         "provider_go_away", "transcript_limit", "skipped_depleted", "rate_limited",
+                         "fixture_setup_failed"))
 RECORDINGS = ("requested", "wrong_title", "wrong_artist", "wrong_version", "no_match")
 
 
@@ -50,7 +51,7 @@ def summarize_call(call):
             row[key] = args[key]
     if row["name"] == "timer" and type(args.get("duration_secs")) is int and 1 <= args["duration_secs"] <= 86400:
         row["duration_secs"] = args["duration_secs"]
-    for key in ("query_match", "effective_query_match"):
+    for key in ("query_match", "effective_query_match", "sound_match"):
         if type(call.get(key)) is bool:
             row[key] = call[key]
     for key in ("query_shape", "input_shape"):
@@ -235,7 +236,13 @@ def self_test():
     sound = dict(reply="speech", call="sounds", action=["play"], query="duck", limit=6)
     wrong = dict(good, calls=[dict(name="sounds", arguments={"action":"play","lang":"ru"},
                                    query_match=False)])
-    check.assertCountEqual(grade(sound, wrong, "en")["issues"], ["wrong_target", "wrong_tool_language"])
+    check.assertCountEqual(grade(sound, wrong, "en")["issues"], ["wrong_target", "wrong_tool_language", "wrong_sound"])
+    conflict = dict(good, calls=[dict(name="sounds", arguments={"action":"play","lang":"en"},
+                                      query_match=True, effective_query_match=False, sound_match=False)])
+    for metric in ("issues", "projected_issues"):
+        check.assertIn("wrong_sound", grade(sound, conflict, "en")[metric])
+    conflict["calls"][0].update(sound_match=True, effective_query_match=True)
+    check.assertEqual(grade(sound, conflict, "en")["issues"], [])
     correction = dict(play, calls=[dict(name="music", arguments={"action":"play"}, query_match=False,
                                         effective_query_match=True)])
     # A conflicting subject is visible in the raw score. The device uses
@@ -381,6 +388,9 @@ def grade(case, result, lang):
             issues.append("wrong_target")
         if expected == "sounds" and args.get("lang") not in (None, lang):
             issues.append("wrong_tool_language")
+        if expected == "sounds" and args.get("action") == "play" and "query" in case:
+            if calls[0].get("sound_match") is not True:
+                issues.append("wrong_sound")
         if case.get("track"):
             selection = calls[0].get("selection")
             if selection not in RECORDINGS:

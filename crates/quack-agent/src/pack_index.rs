@@ -1170,6 +1170,33 @@ impl PackIndex {
         Ok(loaded)
     }
 
+    /// Shared by the appliance and silent replay. Try the complete request
+    /// first, both compound spellings next, then a canonical subtype such
+    /// as rooster. Never broaden a missing subtype to the bare subject.
+    pub(crate) fn resolve_sound_request(
+        &self,
+        subject: &str,
+        qualifier: Option<&str>,
+        lang: Option<&str>,
+    ) -> Result<Option<PackSearchHit>, String> {
+        let found = self.resolve_for_play_for_lang(subject, qualifier, lang)?;
+        let Some(q) = qualifier.map(str::trim).filter(|q| !q.is_empty()) else {
+            return Ok(found);
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+        let subject = subject.trim();
+        if !subject.is_empty() {
+            for phrase in [format!("{subject} {q}"), format!("{q} {subject}")] {
+                if let Some(hit) = self.resolve_for_play_for_lang(&phrase, None, lang)? {
+                    return Ok(Some(hit));
+                }
+            }
+        }
+        self.resolve_for_play_for_lang(q, None, lang)
+    }
+
     /// Strict exact subject resolution for `sounds.play(subject, qualifier?)`.
     ///
     /// Matches ONLY exact `canonical_id`, normalized exact `subject`, normalized exact `title`,

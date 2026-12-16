@@ -4787,43 +4787,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let presentation_id = c.sessions.begin_presentation();
                     let now_ts = Utc::now().timestamp().max(0) as u64;
 
-                    // 1. Strict exact lookup via PackIndex with qualifier-to-canonical fallback:
-                    //    (a) exact (subject, qualifier),
-                    //    (b) combined "subject qualifier" / "qualifier subject" (so "cuckoo clock" matches before bare "cuckoo"),
-                    //    (c) qualifier alone when it is itself a canonical pack (e.g. ("chicken","rooster") -> "rooster").
-                    //    Never silently fall back to bare `subject` when a specific qualifier missed (e.g. "baby elephant").
-                    let index_hit = {
-                        let mut found = c
-                            .pack_index
-                            .resolve_for_play_for_lang(subject, qualifier, Some(&lang))
-                            .map_err(tool_err)?;
-                        if found.is_none()
-                            && let Some(q) = qualifier.map(str::trim).filter(|q| !q.is_empty())
-                        {
-                            let subj = subject.trim();
-                            if !subj.is_empty() {
-                                let fwd = format!("{subj} {q}");
-                                found = c
-                                    .pack_index
-                                    .resolve_for_play_for_lang(&fwd, None, Some(&lang))
-                                    .map_err(tool_err)?;
-                                if found.is_none() {
-                                    let rev = format!("{q} {subj}");
-                                    found = c
-                                        .pack_index
-                                        .resolve_for_play_for_lang(&rev, None, Some(&lang))
-                                        .map_err(tool_err)?;
-                                }
-                            }
-                            if found.is_none() {
-                                found = c
-                                    .pack_index
-                                    .resolve_for_play_for_lang(q, None, Some(&lang))
-                                    .map_err(tool_err)?;
-                            }
-                        }
-                        found
-                    };
+                    let index_hit = c.pack_index
+                        .resolve_sound_request(subject, qualifier, Some(&lang))
+                        .map_err(tool_err)?;
                     if let Some(hit) = index_hit {
                         if hit.local_cached {
                             // Prefer registered catalog entry, else load ONLY if real files exist on disk!
