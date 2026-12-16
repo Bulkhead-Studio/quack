@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Resolve exact, declared media requests, local lookups and verified receipts
+//! Resolve exact, declared media and timer requests, local lookups and verified receipts
 //! inside an existing delegation. Nothing executes here. The dispatcher still
 //! checks permissions, availability, ownership and interruption before acting.
 
+pub(super) mod timer;
+
 use super::{BrainFunctionCall, BrainStepOutput, RECOVERY_BRAIN_NOTE, normalize_utterance_key};
-use crate::voice::spoken::{final_countdown, sound};
+use crate::voice::spoken::sound;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
@@ -264,47 +266,6 @@ fn format_temperature(data: &Value, language: Language) -> Option<String> {
     Some(format!("{prefix} {}{unit}.", temperature.round() as i32))
 }
 
-/// Confirm a returned countdown only if the original utterance, the actual
-/// submitted call and the committed receipt all agree.
-fn timer_ack(request: &str, args: &Value, data: &Value) -> Option<String> {
-    let timer = &data["timer"];
-    let parsed = final_countdown(request)?;
-    if args["action"] != "set"
-        || args.get("label").is_some_and(|s| {
-            !matches!(
-                s.as_str().map(str::trim).map(str::to_lowercase).as_deref(),
-                Some("" | "timer" | "таймер" | "טיימר")
-            )
-        })
-        || timer["id"].as_str()?.trim().is_empty()
-        || timer["duration_secs"] != args["duration_secs"]
-        || timer["duration_secs"].as_u64()? != parsed.seconds
-    {
-        return None;
-    }
-    let secs = parsed.seconds;
-    let lang = match parsed.language {
-        "en" => Language::English,
-        "he" => Language::Hebrew,
-        "ru" => Language::Russian,
-        _ => return None,
-    };
-    let lang = lang.reply_language(data)?;
-    let (n, unit) = if secs % 3600 == 0 {
-        (secs / 3600, ["hours", "שעות", "ч."])
-    } else if secs % 60 == 0 {
-        (secs / 60, ["minutes", "דקות", "мин."])
-    } else {
-        (secs, ["seconds", "שניות", "сек."])
-    };
-    // Leave complex durations and singular forms to natural language generation.
-    if n == 1 || n > 59 {
-        return None;
-    }
-    let start = lang.select(["Timer set for", "הפעלתי טיימר ל־", "Таймер на"]);
-    Some(format!("{start} {n} {}", lang.select(unit)))
-}
-
 pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOutput> {
     let (messages, receipt) = match input {
         [prefix @ .., call, output]
@@ -339,7 +300,7 @@ pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOu
         }
         let args: Value = serde_json::from_str(call["arguments"].as_str()?).ok()?;
         let text = if name == "timer" {
-            timer_ack(request, &args, &data)?
+            timer::set_ack(request, &args, &data)?
         } else {
             let (tool, lang) = simple_lookup(&key)?;
             if name != tool {
@@ -389,21 +350,95 @@ fn single_call(name: &str, arguments: Value) -> BrainStepOutput {
     }
 }
 
-/// This is called only on an actual model delegation, never on a transcript
-/// fragment, an automatic recovery, or a follow-up reasoning step.
-pub(super) fn delegated_countdown(request: &str, tools: &[Value]) -> Option<BrainStepOutput> {
-    let count = final_countdown(request)?;
-    let tool = tools.iter().find(|t| t["name"] == "timer")?;
-    let props = &tool["parameters"]["properties"];
-    if props["duration_secs"]["type"] != "integer"
-        || !props["action"]["enum"].as_array()?.contains(&json!("set"))
-    {
-        return None;
+/// Only the pump owns timer identity and handles receipts. The asynchronous
+/// first step can wait for final speech, but cannot change session state.
+pub(super) struct TimerHandoff {
+    pub turn: Option<timer::Turn>,
+    pending: Option<tokio::sync::oneshot::Sender<BrainStepOutput>>,
+}
+
+pub(super) struct FirstStep {
+    native_or_final: Option<BrainStepOutput>,
+    revision: Option<tokio::sync::oneshot::Receiver<BrainStepOutput>>,
+}
+
+impl TimerHandoff {
+    pub fn begin(
+        focus: &mut timer::Focus,
+        tools: &[Value],
+        admitted: Option<&str>,
+    ) -> (Self, FirstStep) {
+        let turn = admitted.and_then(|request| focus.delegate(request, tools));
+        let native_or_final = turn.as_ref().map(|t| t.step.clone());
+        (
+            Self {
+                turn,
+                pending: None,
+            },
+            FirstStep {
+                native_or_final,
+                revision: None,
+            },
+        )
     }
-    Some(single_call(
-        "timer",
-        json!({"action":"set", "duration_secs":count.seconds}),
-    ))
+
+    pub fn native(
+        focus: &mut timer::Focus,
+        tools: &[Value],
+        request: &str,
+        explicit_request: bool,
+        input: &super::PendingUserTranscript,
+    ) -> (Self, FirstStep) {
+        let admitted = (explicit_request || input.explicit_final).then_some(request);
+        let (mut handoff, mut first) = Self::begin(focus, tools, admitted);
+        if input.streaming() && timer::is_command(request) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handoff.pending = Some(tx);
+            first.revision = Some(rx);
+        }
+        (handoff, first)
+    }
+
+    pub fn active(&self) -> bool {
+        self.turn.is_some() || self.pending.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
+    pub fn accept_final(&mut self, focus: &mut timer::Focus, tools: &[Value], text: &str) {
+        let Some(tx) = self.pending.take() else {
+            return;
+        };
+        // A matching final releases the native proposal by dropping its sender.
+        // An ID-only handoff needs affirmative final words to supply a proposal.
+        if self.turn.is_none()
+            && !tx.is_closed()
+            && let Some(turn) = focus.delegate(text, tools)
+            && tx.send(turn.step.clone()).is_ok()
+        {
+            self.turn = Some(turn);
+        }
+    }
+}
+
+impl FirstStep {
+    pub async fn run(
+        self,
+        client: &super::CodexResponsesClient,
+        input: &[Value],
+    ) -> Result<BrainStepOutput, super::CodexLiveError> {
+        let mut local = self.native_or_final;
+        if let Some(rx) = self.revision {
+            let wait = std::time::Duration::from_millis(crate::voice::spoken::REVISION_WAIT_MS);
+            if let Ok(Ok(final_step)) = tokio::time::timeout(wait, rx).await {
+                local = Some(final_step);
+            }
+        }
+        if let Some(step) = local {
+            log::info!(event = "codex_countdown_delegated", clarification = step.function_calls.is_empty();
+                "Resolved a timer request inside the current delegation");
+            return Ok(step);
+        }
+        client.run_step(input).await
+    }
 }
 
 #[cfg(test)]
@@ -429,13 +464,14 @@ mod tests {
             ("הפעל טיימר לחמש דקות", 300),
             ("Поставь таймер на три минуты", 180),
         ] {
-            let step = super::delegated_countdown(request, &tools).unwrap();
+            let mut focus = super::timer::Focus::default();
+            let step = focus.delegate(request, &tools).unwrap().step;
             assert!(step.spoken_text.is_empty());
             assert_eq!(
                 step.function_calls[0].arguments,
                 json!({"action":"set","duration_secs":seconds})
             );
-            assert!(super::delegated_countdown(request, &[]).is_none());
+            assert!(focus.delegate(request, &[]).is_none());
             assert!(super::local_step(&[message(request)], &tools).is_none());
         }
         for (text, name, args) in [

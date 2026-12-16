@@ -2325,13 +2325,24 @@ impl TimerStore {
         if inner.timers.contains_key(id_or_label) {
             return Ok(id_or_label.to_string());
         }
-        let needle = id_or_label.trim().to_ascii_lowercase();
-        inner
+        // A delayed control may name a timer that already fired. Never
+        // reinterpret an issued identifier as a different timer's label.
+        let needle = id_or_label.trim().to_lowercase();
+        if needle
+            .strip_prefix("timer-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("timer not found".to_string());
+        }
+        let mut matches = inner
             .timers
             .iter()
-            .find(|(_, t)| t.label.to_ascii_lowercase() == needle)
-            .map(|(k, _)| k.clone())
-            .ok_or_else(|| format!("timer '{id_or_label}' not found"))
+            .filter(|(_, t)| t.label.trim().to_lowercase() == needle);
+        let (id, _) = matches.next().ok_or_else(|| "timer not found".to_string())?;
+        if matches.next().is_some() {
+            return Err("ambiguous timer label, use a timer ID".to_string());
+        }
+        Ok(id.clone())
     }
 
     pub fn pause(&self, id_or_label: &str) -> Result<LocalTimer, String> {
@@ -5896,6 +5907,29 @@ path = "take.wav"
         assert!(empty_reopen.list().is_empty());
         let after_drain = empty_reopen.set_at(30, Some("Final".into()), t0).unwrap();
         assert_eq!(after_drain.id, "timer-6");
+    }
+
+    #[test]
+    fn timer_store_never_retargets_a_stale_id_or_an_ambiguous_label() {
+        let store = TimerStore::default();
+        let old = store.set(120, None).unwrap();
+        store.cancel(&old.id).unwrap();
+        let other = store.set(180, Some(old.id.clone())).unwrap();
+        assert!(store.pause(&old.id).is_err());
+        assert!(store.add_seconds(&old.id, 30).is_err());
+        assert!(store.cancel(&old.id).is_err());
+        assert_eq!(store.list()[0].duration_secs, 180);
+        assert!(!store.list()[0].is_paused());
+        store.pause(&other.id).unwrap();
+        assert!(store.resume(&old.id).is_err());
+        assert!(store.list()[0].is_paused());
+        store.cancel(&other.id).unwrap();
+        let first = store.set(120, Some("Tea".into())).unwrap();
+        let second = store.set(180, Some(" tea ".into())).unwrap();
+        assert!(store.cancel("tea").is_err());
+        assert_eq!(store.list().len(), 2);
+        store.cancel(&first.id).unwrap();
+        assert_eq!(store.cancel("Tea").unwrap().id, second.id);
     }
 
     #[test]
