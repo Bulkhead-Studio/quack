@@ -259,24 +259,63 @@ fn sound_intent(text: &str) -> SoundIntent {
             if quoted {
                 return Withdrawn;
             }
-            if let Some(second) = sound(correction) {
-                return Play(second);
-            }
             // "לא של כלב" excludes the dog. Require a full command or an
             // unambiguous revision marker before supplying an omitted verb.
-            if marker == " לא " {
-                return Withdrawn;
-            }
-            let replacement = match first["lang"].as_str() {
-                Some("en") => format!("play {correction}"),
-                Some("he") => format!("תשמיע קול {correction}"),
-                Some("ru") => format!("включи звук {correction}"),
-                _ => return Other,
-            };
-            return sound(&replacement).map_or(Withdrawn, Play);
+            let elliptical = marker != " לא ";
+            return first["lang"]
+                .as_str()
+                .and_then(|lang| corrected_sound(lang, correction, elliptical))
+                .map_or(Withdrawn, Play);
         }
     }
     Other
+}
+
+/// The words after a revision marker must name one known sound and nothing
+/// else: a full command or, when `elliptical`, its object. Only fillers such
+/// as "wait", "make it" or "can you" may lead, and only politeness or
+/// "instead" may close. Negations and other domains therefore withdraw.
+fn corrected_sound(lang: &str, correction: &str, elliptical: bool) -> Option<Value> {
+    let (lead, close): (&[&[&str]], &[&str]) = match lang {
+        "en" => (
+            &[
+                &["wait"],
+                &["please"],
+                &["i", "mean"],
+                &["i", "meant"],
+                &["make", "it"],
+                &["can", "you"],
+                &["could", "you"],
+            ],
+            &["please", "instead"],
+        ),
+        "he" => (&[&["בבקשה"]], &["בבקשה"]),
+        "ru" => (&[&["давай"], &["лучше"], &["пожалуйста"]], &["пожалуйста"]),
+        _ => return None,
+    };
+    let mut words: Vec<_> = correction.split_whitespace().collect();
+    while words.last().is_some_and(|w| close.contains(w)) {
+        words.pop();
+    }
+    while let Some(filler) = lead.iter().find(|f| words.starts_with(f)) {
+        words.drain(..filler.len());
+    }
+    let rest = words.join(" ");
+    if let Some(args) = sound(&rest) {
+        return Some(args);
+    }
+    if !elliptical {
+        return None;
+    }
+    let replacement = match (lang, words.as_slice()) {
+        ("en", [det @ ("a" | "an" | "the"), noun]) => format!("play {det} {noun} sound"),
+        ("en", _) => format!("play {rest}"),
+        ("he", ["קול" | "צליל", ..]) => format!("תשמיע {rest}"),
+        ("he", _) => format!("תשמיע קול {rest}"),
+        ("ru", ["звук", ..]) => format!("включи {rest}"),
+        _ => format!("включи звук {rest}"),
+    };
+    sound(&replacement)
 }
 
 pub(crate) fn final_sound(text: &str) -> Option<Value> {
@@ -796,6 +835,80 @@ mod tests {
             Decision::Corrected
         );
         assert_eq!(args["subject"], "dog");
+    }
+
+    #[test]
+    fn spoken_corrections_name_the_sound_to_play_on_every_wire_name() {
+        for (text, stale, target) in [
+            ("Play a cat sound, no wait, a dog sound.", "cat", "dog"),
+            ("Play a cat sound, no, make it a dog sound.", "cat", "dog"),
+            (
+                "Play a cat sound, sorry, I meant a dog sound.",
+                "cat",
+                "dog",
+            ),
+            (
+                "Play a cat sound. Actually, play a dog sound instead.",
+                "cat",
+                "dog",
+            ),
+            ("Play a cat sound, actually make it a dog.", "cat", "dog"),
+            (
+                "Play a cat sound, sorry, can you play a dog sound?",
+                "cat",
+                "dog",
+            ),
+            (
+                "Play a cow sound, no, I mean a horse sound please.",
+                "cow",
+                "horse",
+            ),
+            (
+                "תשמיע קול של חתול, סליחה, תשמיע קול של כלב בבקשה.",
+                "cat",
+                "dog",
+            ),
+            ("Включи звук кошки, нет, давай звук собаки.", "cat", "dog"),
+        ] {
+            assert_eq!(final_sound(text).unwrap()["subject"], target, "{text}");
+            assert!(may_be_revised(text), "{text}");
+            for name in ["sounds", "sounds.play", "sounds_play"] {
+                for (proposed, decision) in
+                    [(stale, Decision::Corrected), (target, Decision::Unchanged)]
+                {
+                    let mut args = json!({"subject":proposed});
+                    if name == "sounds" {
+                        args["action"] = json!("play");
+                    }
+                    assert_eq!(reconcile(name, &mut args, text), decision, "{name} {text}");
+                    assert_eq!(args["subject"], target, "{name} {text}");
+                    assert_eq!(args.get("action").is_some(), name == "sounds");
+                }
+            }
+        }
+        for text in [
+            "Play a cat sound, no wait, don't play a dog sound.",
+            "Play a cat sound, sorry, can you play some jazz?",
+            "Play a cat sound, actually make it a timer.",
+            "Play a cat sound, no, make it a dog sound in a cave.",
+            "Play a cat sound, no wait, a dog sound and a cow sound.",
+            "Play a cat sound, I mean, can you not play a dog sound?",
+            "'Play a cat sound, no wait, a dog sound.'",
+            "תשמיע קול של חתול לא של כלב בבקשה",
+            "תשמיע קול של חתול, סליחה, לא של כלב.",
+            "Включи звук кошки, нет, давай не надо.",
+            "Включи звук кошки, нет, не собаки.",
+        ] {
+            assert!(final_sound(text).is_none(), "{text}");
+            for subject in ["cat", "dog"] {
+                let mut args = json!({"action":"play","subject":subject});
+                assert_eq!(
+                    reconcile("sounds", &mut args, text),
+                    Decision::Withdrawn,
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]
