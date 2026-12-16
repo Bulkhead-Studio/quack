@@ -442,8 +442,8 @@ def quiz_labels_clear(elements, photos):
 def check_game_choices(client, dispatch, check, grab, prior):
     frame = game_frame(client, lambda s: s.get("canvas_template_kind") == "choice_quiz"
                        and s["canvas_narration_starts"] > prior.get("canvas_narration_starts", 0))
-    if frame["canvas_face_assets"]:
-        frame = game_frame(client, lambda s: s["canvas_clue_starts"] > prior.get("canvas_clue_starts", 0))
+    frame = game_frame(client, lambda s: s["canvas_clue_starts"] > prior.get("canvas_clue_starts", 0),
+                       timeout=8)
     deadline = time.monotonic() + 4
     while True:
         samples = client.call("qa.audio_tap", action="status").get("nonzero_frames", 0)
@@ -467,6 +467,20 @@ def check_game_choices(client, dispatch, check, grab, prior):
         clue = client.call("qa.audio_tap", action="status")
         check("10d-animal-recording", clue["nonzero_frames"] > 1000,
               f"frames={clue['nonzero_frames']}")
+    else:
+        # With no installed animals the picker offers a real counting game.
+        # A replay must issue exactly one melody, independent of the narration.
+        count = frame["canvas_clue_starts"]
+        client.call("qa.audio_tap", action="clear")
+        game_command(client, frame, "replay_sound")
+        again = game_frame(client, lambda s: s["canvas_clue_starts"] > count)
+        time.sleep(.65)
+        replay = client.call("qa.audio_tap", action="status")
+        check("10d-single-musical-clue", game_frame(client)["canvas_clue_starts"] == count + 1
+              and again["canvas_round_index"] == frame["canvas_round_index"]
+              and replay.get("nonzero_frames", 0) > 0,
+              f"clue_count={count} replay_frames={replay.get('nonzero_frames',0)}")
+        frame = again
     client.call("display.orientation_set", mode="portrait")
     try:
         client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280,
