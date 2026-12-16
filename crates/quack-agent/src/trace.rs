@@ -288,6 +288,9 @@ pub struct TurnTrace {
     /// No usable input arrived before the response admission limit.
     #[serde(default)]
     pub unrecognized_reply_blocked: bool,
+    /// Admission result at a held response's deadline. Never includes speech.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_response_filter: Option<crate::voice::room::Admission>,
     #[serde(default)]
     pub duplicate_leadin_suppressed: bool,
     #[serde(default)]
@@ -520,6 +523,7 @@ impl ActiveTurnTimer {
                 suppressed_audio_chunks: 0,
                 recognition_wait_ms: None,
                 unrecognized_reply_blocked: false,
+                room_response_filter: None,
                 duplicate_leadin_suppressed: false,
                 dropped_pcm_frames: 0,
                 voice_sound_overlap_ms: 0,

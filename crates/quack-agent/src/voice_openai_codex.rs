@@ -2571,6 +2571,19 @@ async fn run_webrtc_pump(
                                                 }
                                                 turn_complete_emitted_since_last_user = false;
                                             }
+                                            if !current.finalized && matches!(
+                                                send_control_event(
+                                                    &event_tx,
+                                                    interrupt_epoch.load(Ordering::Acquire),
+                                                    VoiceEvent::InputDelegated,
+                                                    &interrupt_epoch,
+                                                    &closed,
+                                                    &wake_notify,
+                                                ).await,
+                                                ControlSendOutcome::Closed
+                                            ) {
+                                                break 'pump;
+                                            }
                                             let req_norm = effective_incoming_norm;
                                             delegated_last_user_turn = true;
                                             last_delegated_user_norm = req_norm.clone();
@@ -3892,6 +3905,10 @@ pub fn parse_delegation_event(parsed: &Value) -> Option<(String, String)> {
 impl VoiceSession for OpenAiCodexLiveSession {
     fn backend_name(&self) -> &'static str {
         "openai-codex-webrtc"
+    }
+
+    fn requires_transcribed_input(&self) -> bool {
+        true
     }
 
     fn absorbs_tool_call_subturn_complete(&self) -> bool {

@@ -8,6 +8,8 @@
 //! physical speaker. All PCM16 audio is read from / written to WAV files on disk and inspected
 //! programmatically (sample count, duration, RMS energy).
 
+pub mod room;
+
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -280,6 +282,9 @@ pub enum VoiceEvent {
     OutputTranscript(String),
     InputTranscript(String),
     InputTranscriptComplete(Option<String>),
+    /// The transport accepted a current explicit or streamed backend request before
+    /// a final transcript. An empty handoff or bare VAD boundary cannot emit this.
+    InputDelegated,
     /// The provider's VAD detected active user speech onset while listening or in provisional thinking.
     InputSpeechStarted,
     /// The provider's VAD marked the end of user speech.

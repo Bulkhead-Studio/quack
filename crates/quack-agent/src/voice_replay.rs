@@ -5,6 +5,7 @@
 //! and simulated effects. The same PCM clock and event collector run on Grok and GPT.
 //! Tool arguments and transcripts stay private in fixture mode.
 
+use crate::voice::room::{Admission, MAX_RECOGNITION_WAIT_MS, admit};
 use crate::voice::{
     ToolDefinition, VoiceEvent, VoiceSession, VoiceSessionConfig, WavStats,
     write_and_analyze_pcm16_wav,
@@ -270,10 +271,22 @@ fn fixture_connection_error(mut error: XaiLiveError) -> XaiLiveError {
 
 #[derive(Default)]
 struct SpikeCapture {
+    followup: bool,
+    awaiting_answer: bool,
+    admission: Admission,
+    granted_ms: Option<u64>,
+    response_started_ms: Option<u64>,
+    response_released: bool,
     input_speech_started_ms: Option<u64>,
+    first_input_text_ms: Option<u64>,
+    final_input_text_ms: Option<u64>,
     completions: u32,
     end_of_speech_ms: Option<u64>,
     first_audio_ms: Option<u64>,
+    first_voiced_ms: Option<u64>,
+    voiced_ms: u64,
+    clipped_samples: u64,
+    last_audio_ms: Option<u64>,
     first_tool_ms: Option<u64>,
     turn_complete_at: Option<Instant>,
     silent_observation: bool,
@@ -285,6 +298,62 @@ struct SpikeCapture {
 }
 
 impl SpikeCapture {
+    /// Observe admission without changing the provider's event stream or fake tool
+    /// settlement. A late transcript cannot retroactively suppress an exposed action.
+    fn observe_admission(&mut self, native: bool, ms: u64) {
+        let spoken = ["en".to_owned(), "he".to_owned(), "ru".to_owned()];
+        self.admission = admit(
+            &self.input_transcript,
+            &spoken,
+            self.followup,
+            self.awaiting_answer,
+            native || self.admission == Admission::NativeRequest,
+        );
+        if self.admission.allows_reply() {
+            self.granted_ms.get_or_insert(ms);
+            self.response_released |= self
+                .response_started_ms
+                .is_some_and(|t| ms.saturating_sub(t) < MAX_RECOGNITION_WAIT_MS);
+        }
+    }
+
+    fn observe_response(&mut self, ms: u64) {
+        let first = *self.response_started_ms.get_or_insert(ms);
+        self.response_released |=
+            self.admission.allows_reply() && ms.saturating_sub(first) < MAX_RECOGNITION_WAIT_MS;
+    }
+
+    /// Count complete 10 ms windows above -48 dBFS. Keep packet timing and
+    /// peaks separately so a click or a silent RTP packet cannot earn a fast answer.
+    fn record_audio(&mut self, chunk: &[u8], ms: u64) -> Result<(), &'static str> {
+        if chunk.len() % 2 != 0 || self.pcm24k.len() + chunk.len() > 30 * 48_000 {
+            return Err("invalid_output_audio");
+        }
+        const FRAME: usize = 480;
+        let offset = self.pcm24k.len() / FRAME * FRAME;
+        self.first_audio_ms.get_or_insert(ms);
+        self.last_audio_ms = Some(ms);
+        self.pcm24k.extend_from_slice(chunk);
+        self.clipped_samples += chunk
+            .chunks_exact(2)
+            .filter(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() >= 32_760)
+            .count() as u64;
+        for frame in self.pcm24k[offset..].chunks_exact(FRAME) {
+            let mut above_floor = 0;
+            let mut energy = 0i64;
+            for s in frame.chunks_exact(2) {
+                let sample = i64::from(i16::from_le_bytes([s[0], s[1]]));
+                energy += sample * sample;
+                above_floor += u32::from(sample.abs() >= 65);
+            }
+            if above_floor >= 24 && energy >= 130 * 130 * 240 {
+                self.first_voiced_ms.get_or_insert(ms);
+                self.voiced_ms += 10;
+            }
+        }
+        Ok(())
+    }
+
     fn saw_input_speech(&self) -> bool {
         self.input_speech_started_ms.is_some() || self.end_of_speech_ms.is_some()
     }
@@ -344,27 +413,46 @@ impl SpikeCapture {
                     Err(e) => return Err(if wav { "receive_failed".into() } else { e }),
                 };
                 let ms = started.elapsed().as_millis() as u64;
+                if matches!(
+                    event,
+                    VoiceEvent::AudioPcm24k(_)
+                        | VoiceEvent::OutputTranscript(_)
+                        | VoiceEvent::ToolCall { .. }
+                        | VoiceEvent::TurnComplete
+                ) {
+                    self.observe_response(ms);
+                }
                 match event {
                     VoiceEvent::InputSpeechStarted | VoiceEvent::Interrupted => {
                         self.input_speech_started_ms.get_or_insert(ms);
                         self.turn_complete_at = None;
+                        self.admission = Admission::Pending;
+                        self.granted_ms = None;
+                        self.response_started_ms = None;
                     }
                     VoiceEvent::InputSpeechEnded => {
                         self.end_of_speech_ms.get_or_insert(ms);
                     }
-                    VoiceEvent::InputTranscript(t) => self.input_transcript.push_str(&t),
-                    VoiceEvent::InputTranscriptComplete(Some(t))
-                        if self.input_transcript.is_empty() =>
-                    {
-                        self.input_transcript = t;
-                    }
-                    VoiceEvent::AudioPcm24k(chunk) if !chunk.is_empty() => {
-                        self.first_audio_ms.get_or_insert(ms);
-                        self.turn_complete_at = None;
-                        if chunk.len() % 2 != 0 || self.pcm24k.len() + chunk.len() > 30 * 48_000 {
-                            return Err("invalid_output_audio".into());
+                    VoiceEvent::InputTranscript(t) => {
+                        if t.chars().any(char::is_alphanumeric) {
+                            self.first_input_text_ms.get_or_insert(ms);
                         }
-                        self.pcm24k.extend_from_slice(&chunk);
+                        self.input_transcript.push_str(&t);
+                    }
+                    VoiceEvent::InputTranscriptComplete(t) => {
+                        if let Some(t) = t.filter(|s| !s.trim().is_empty()) {
+                            self.input_transcript = t;
+                        }
+                        if self.input_transcript.chars().any(char::is_alphanumeric) {
+                            self.first_input_text_ms.get_or_insert(ms);
+                            self.final_input_text_ms.get_or_insert(ms);
+                        }
+                        self.observe_admission(false, ms);
+                    }
+                    VoiceEvent::InputDelegated => self.observe_admission(true, ms),
+                    VoiceEvent::AudioPcm24k(chunk) if !chunk.is_empty() => {
+                        self.record_audio(&chunk, ms)?;
+                        self.turn_complete_at = None;
                     }
                     VoiceEvent::OutputTranscript(t) => self.output_transcript.push_str(&t),
                     VoiceEvent::ToolCall {
@@ -392,11 +480,33 @@ impl SpikeCapture {
                             } => fixture_tool_call(tools, &name, &arguments, expected_query)?,
                         };
                         self.tool_calls.push(record);
-                        let mock = crate::voice_openai_codex::mock_prod_facade_tool_response(
+                        let mut mock = crate::voice_openai_codex::mock_prod_facade_tool_response(
                             &name,
                             &arguments,
                             last_played_subject,
                         );
+                        if wav && name == "sounds" && mock["presentation"]["playing"] == true {
+                            let langs = ["en".into(), "he".into(), "ru".into()];
+                            let language = crate::asr_filter::transcript_reply_language(
+                                &self.input_transcript,
+                                &langs,
+                            )
+                            .or_else(|| arguments["lang"].as_str())
+                            .unwrap_or("en");
+                            // Match the appliance's localized pack receipt. The requested
+                            // subject comes only from the actual tool call, never the rubric.
+                            let title =
+                                match (last_played_subject.to_lowercase().as_str(), language) {
+                                    ("cat", "he") => "חתול",
+                                    ("cat", "ru") => "кошка",
+                                    ("duck", "he") => "ברווז",
+                                    ("duck", "ru") => "утка",
+                                    _ => last_played_subject.as_str(),
+                                };
+                            mock["reply_lang"] = json!(language);
+                            mock["lead_in"] =
+                                json!(crate::voice::format_sound_lead_in(title, Some(language)));
+                        }
                         only_silent &= crate::voice::is_silent_tool_response_payload(&mock);
                         session
                             .send_tool_response(&call_id, &name, mock)
@@ -777,6 +887,7 @@ pub async fn replay(
     let connect_ms = start.elapsed().as_millis() as u64;
     let mut turns = Vec::new();
     let mut subject = String::new();
+    let mut awaiting_answer = false;
     for (pcm, expected) in recordings {
         let input = SpikeInput::Wav {
             pcm: &pcm,
@@ -784,15 +895,21 @@ pub async fn replay(
             expected_query: expected.as_deref(),
         };
         let audio_ms = pcm.len().div_ceil(crate::voice::PCM16_16K_BYTES_PER_MS) as u64;
-        let mut capture = SpikeCapture::default();
+        let mut capture = SpikeCapture {
+            followup: !turns.is_empty(),
+            awaiting_answer,
+            ..Default::default()
+        };
         let deadline = Duration::from_millis(audio_ms + 20_000);
+        let turn_started = Instant::now();
         let result = tokio::time::timeout(
             deadline,
-            capture.run(session.as_ref(), input, Instant::now(), &mut subject),
+            capture.run(session.as_ref(), input, turn_started, &mut subject),
         )
         .await
         .unwrap_or_else(|_| Err("turn_timeout".into()));
         let error = result.err();
+        awaiting_answer = capture.output_transcript.trim_end().ends_with('?');
         let peak = capture
             .pcm24k
             .chunks_exact(2)
@@ -801,8 +918,14 @@ pub async fn replay(
             .unwrap_or(0);
         turns.push(json!({
             "input_ms": audio_ms, "preroll_ms": 200,
+            "admission":capture.admission.label(), "grant_ms":capture.granted_ms,
+            "held_back":capture.response_started_ms.is_some() && !capture.response_released,
             "speech_start_ms": capture.input_speech_started_ms, "eos_ms": capture.end_of_speech_ms,
+            "first_input_text_ms":capture.first_input_text_ms, "final_input_text_ms":capture.final_input_text_ms,
             "first_audio_ms": capture.first_audio_ms, "first_tool_ms": capture.first_tool_ms,
+            "first_voiced_ms":capture.first_voiced_ms, "voiced_ms":capture.voiced_ms,
+            "last_audio_ms":capture.last_audio_ms, "clipped_samples":capture.clipped_samples,
+            "turn_done_ms":capture.turn_complete_at.map(|t| t.duration_since(turn_started).as_millis() as u64),
             "input_class": crate::classify_transcript_script(&capture.input_transcript),
             "output_class": crate::classify_transcript_script(&capture.output_transcript),
             "output_words": capture.output_transcript.split_whitespace().count(),
@@ -830,6 +953,49 @@ mod spike_tests {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn admission_projection_never_relabels_a_late_or_already_delivered_reply() {
+        let mut trace = SpikeCapture {
+            followup: true,
+            ..Default::default()
+        };
+        trace.observe_response(260);
+        trace.input_transcript = "I put the groceries away.".into();
+        trace.observe_admission(false, 310);
+        assert!(!trace.response_released);
+        assert_eq!(trace.admission, Admission::Aside);
+        trace.input_transcript = "Again!".into();
+        trace.observe_admission(false, 1200);
+        assert!(!trace.response_released);
+        let mut fresh = SpikeCapture::default();
+        fresh.observe_admission(true, 500);
+        fresh.observe_response(510);
+        assert!(fresh.response_released);
+        fresh.input_transcript = "ba ba ba".into();
+        fresh.observe_admission(false, 520);
+        assert!(fresh.response_released);
+    }
+
+    #[test]
+    fn reply_energy_distinguishes_zeroes_clicks_and_speech_across_packets() {
+        let mut capture = SpikeCapture::default();
+        capture.record_audio(&[0; 480], 100).unwrap();
+        capture.record_audio(&i16::MIN.to_le_bytes(), 110).unwrap();
+        capture.record_audio(&[0; 478], 120).unwrap();
+        assert_eq!(capture.first_audio_ms, Some(100));
+        assert_eq!(capture.clipped_samples, 1);
+        assert_eq!(capture.voiced_ms, 0);
+        let mut speech = SpikeCapture::default();
+        speech.record_audio(&[0; 480], 100).unwrap();
+        speech.record_audio(&[0, 2].repeat(239), 150).unwrap();
+        assert_eq!(speech.first_voiced_ms, None);
+        speech.record_audio(&[0, 2].repeat(241), 160).unwrap();
+        assert_eq!(speech.first_voiced_ms, Some(160));
+        assert_eq!(speech.voiced_ms, 20);
+        assert_eq!(speech.clipped_samples, 0);
+        assert!(speech.record_audio(&[1], 180).is_err());
+    }
 
     #[test]
     fn replay_grade_observes_wrong_timer_and_silent_music_without_private_labels() {

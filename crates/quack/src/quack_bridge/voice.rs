@@ -910,7 +910,7 @@ struct PendingRecognition {
 
 impl PendingRecognition {
     fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.started.map(|at| at + Duration::from_millis(800))
+        self.started.map(|at| at + Duration::from_millis(quack_agent::voice::room::MAX_RECOGNITION_WAIT_MS))
     }
 
     fn hold(&mut self, event: VoiceEvent) -> bool {
@@ -3696,7 +3696,10 @@ impl QuackApplianceController {
             let mut post_tool_stray_fence = PostToolStrayTurnFence::default();
             let mut proactive_prompt_sent_in_turn = false;
             let mut awaiting_unvoiced_tool_rotation_reply = false;
+            use quack_agent::voice::room::{admit, Admission};
             let mut pending_recognition = PendingRecognition::default();
+            let mut admission = Admission::Pending;
+            let mut asked_a_question = false;
             let mut unprompted_followup_logged_in_turn = false;
             let mut pending_silent_job_notes: Vec<PendingSilentJobNote> = Vec::new();
             let prefetcher = crate::quack_bridge::prefetch::SpeculativeMusicPrefetcher::new(
@@ -3951,7 +3954,8 @@ impl QuackApplianceController {
                     break;
                 }
                 let awaiting_words = session.requires_transcribed_input()
-                    && !(saw_user_input_transcript && finalized_input)
+                    && !(admission == Admission::NativeRequest
+                        || (admission.allows_reply() && saw_user_input_transcript && finalized_input))
                     && !proactive_prompt_sent_in_turn
                     && !awaiting_unvoiced_tool_rotation_reply;
                 let recognition_deadline = pending_recognition.deadline();
@@ -4093,6 +4097,7 @@ impl QuackApplianceController {
                         VoiceEvent::Interrupted | VoiceEvent::InputSpeechStarted
                     )))) => {
                         pending_recognition.discard(&mut timer.trace);
+                        admission = Admission::Pending;
                         action
                     }
                     action => action,
@@ -4130,12 +4135,14 @@ impl QuackApplianceController {
                     LoopAction::UnrecognizedReply => {
                         pending_recognition.discard(&mut timer.trace);
                         timer.trace.unrecognized_reply_blocked = true;
+                        timer.trace.room_response_filter = Some(admission);
                         log::info!(
                             event = "quack_voice_unrecognized_reply_blocked",
+                            reason = admission.label(),
                             provider_turn = provider_turn,
                             suppressed_chunks = timer.trace.suppressed_audio_chunks,
                             wait_ms = timer.trace.recognition_wait_ms.unwrap_or(0);
-                            "Closed a response without recognized user input"
+                            "Closed an unaddressed room turn before playback or tool execution"
                         );
                         user_pcm_admitted_bg.store(false, Ordering::Release);
                         preserve_resume_bg.store(true, Ordering::Release);
@@ -5168,6 +5175,12 @@ impl QuackApplianceController {
                                 }
                             }
                         }
+                        Ok(Some(VoiceEvent::InputDelegated)) => {
+                            if !self_echo_suppressed_in_turn && !finalized_input {
+                                admission = admit(&heard, &runtime.ctx.locale().spoken_languages,
+                                    provider_turn > 0, asked_a_question, true);
+                            }
+                        }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
                             local_barge_in_suppress_output = false;
                             if memory_socket_used && finalized_input {
@@ -5274,6 +5287,15 @@ impl QuackApplianceController {
                             }
                             finalized_input = true;
                             prefetch_deadline = None;
+                            if session.requires_transcribed_input() {
+                                admission = admit(&heard, &runtime.ctx.locale().spoken_languages,
+                                    provider_turn > 0, asked_a_question,
+                                    admission == Admission::NativeRequest && !self_echo_suppressed_in_turn);
+                                if !admission.allows_reply() {
+                                    memory_request.cancel();
+                                    continue;
+                                }
+                            }
                             if self_echo_suppressed_in_turn {
                                 memory_request.cancel();
                                 continue;
@@ -6262,6 +6284,8 @@ impl QuackApplianceController {
                             stamp_live_acoustics(&mut timer.trace);
                             turn_complete_pending = false;
                             provider_turn = provider_turn.wrapping_add(1);
+                            admission = Admission::Pending;
+                            asked_a_question = answer.trim_end().ends_with('?');
                             reply_language = TurnReplyLanguage::default();
                             local_barge_in_generation = is_local_barge_in.then_some(provider_turn);
                             barge_in_fence_until_input =
@@ -6583,6 +6607,8 @@ impl QuackApplianceController {
                                 runtime.ctx.clear_resume_token();
                             }
                             provider_turn = provider_turn.wrapping_add(1);
+                            admission = Admission::Pending;
+                            asked_a_question = answer.trim_end().ends_with('?');
                             tool_loop_guard.reset();
                             let playback_pending =
                                 audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
@@ -7336,7 +7362,7 @@ impl QuackApplianceController {
                     VoiceEvent::InputTranscript(s) => {
                         input_transcript.push_str(&s);
                     }
-                    VoiceEvent::InputSpeechStarted => {}
+                    VoiceEvent::InputSpeechStarted | VoiceEvent::InputDelegated => {}
                     VoiceEvent::InputSpeechEnded => timer.mark_server_vad_eos(),
                     VoiceEvent::InputTranscriptComplete(transcript) => {
                         if let Some(transcript) = transcript {
@@ -14862,7 +14888,12 @@ mod capture_tests {
     #[cfg(feature = "qa")]
     #[test]
     fn kitchen_replay_rejects_vad_only_loops_and_unrequested_tools() {
-        for (case, input) in [("local", None), ("server", Some("")), ("babble", Some("ba ba ba ba"))] {
+        for (case, input) in [
+        ("local", None), ("server", Some("")), ("babble", Some("ba ba ba ba")),
+        ("aside-en", Some("I put the towels in the other room.")),
+        ("aside-he", Some("לקחתי את הכביסה לחדר.")),
+        ("aside-ru", Some("Я убрала бельё в шкаф.")),
+    ] {
             let (_dir, controller) = duck_sound_controller();
             let player = audio::Player::headless(48_000);
             let (core_tx, _core_rx) = std::sync::mpsc::channel();

@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Shared-room response admission for the assistant and the synthetic dialogue runner.
+//! One grant per turn. Voice activity and model output alone cannot authorize playback.
+//! Keep the state text-free and let the bridge own the bounded buffer and device effects.
+
+use crate::asr_filter::{AsrFilterOutcome, classify_input_transcript};
+
+pub const MAX_RECOGNITION_WAIT_MS: u64 = 800;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Admission {
+    #[default]
+    Pending,
+    Heard,
+    NativeRequest,
+    Noise,
+    Aside,
+}
+
+impl Admission {
+    pub fn allows_reply(self) -> bool {
+        matches!(self, Self::Heard | Self::NativeRequest)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Heard => "heard",
+            Self::NativeRequest => "delegated",
+            Self::Noise => "noise",
+            Self::Aside => "aside",
+        }
+    }
+}
+
+/// A completed answer is a weaker invitation than a fresh wake or a question.
+/// A native delegation can carry the entire request independently of ASR.
+pub fn admit(
+    text: &str,
+    spoken: &[String],
+    followup: bool,
+    awaiting_answer: bool,
+    native_request: bool,
+) -> Admission {
+    if text.trim().is_empty() {
+        return if native_request {
+            Admission::NativeRequest
+        } else {
+            Admission::Pending
+        };
+    }
+    let AsrFilterOutcome::Accepted(clean) = classify_input_transcript(text, spoken) else {
+        return Admission::Noise;
+    };
+    if followup && !awaiting_answer && likely_room_statement(&clean) {
+        return Admission::Aside;
+    }
+    if native_request {
+        Admission::NativeRequest
+    } else {
+        Admission::Heard
+    }
+}
+
+/// Limit this veto to evidence of a declarative aside. A score based solely on
+/// length, intensity or the absence of a wake word would discard real commands.
+fn likely_room_statement(clean: &str) -> bool {
+    if clean.contains('?') || clean.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let lower = clean.to_lowercase();
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let [first, second, ..] = words.as_slice() else {
+        return false;
+    };
+    if words.len() < 4
+        || words.iter().any(|w| {
+            matches!(
+                *w,
+                "quack"
+                    | "קוואק"
+                    | "квак"
+                    | "please"
+                    | "בבקשה"
+                    | "пожалуйста"
+                    | "you"
+                    | "your"
+                    | "ты"
+                    | "тебя"
+                    | "вы"
+                    | "אתה"
+                    | "אותך"
+                    | "שלך"
+                    | "help"
+                    | "remember"
+                    | "remind"
+                    | "play"
+                    | "set"
+                    | "tell"
+                    | "show"
+                    | "stop"
+                    | "תזכור"
+                    | "תזכיר"
+                    | "תנגן"
+                    | "תשמיע"
+                    | "תראה"
+                    | "תפסיק"
+                    | "תפעיל"
+                    | "תגיד"
+                    | "напомни"
+                    | "запомни"
+                    | "включи"
+                    | "поставь"
+                    | "скажи"
+                    | "покажи"
+                    | "останови"
+            )
+        })
+    {
+        return false;
+    }
+    match *first {
+        "i" | "we" | "they" | "he" | "she" => matches!(
+            *second,
+            "put"
+                | "left"
+                | "went"
+                | "told"
+                | "brought"
+                | "took"
+                | "finished"
+                | "cleaned"
+                | "moved"
+                | "washed"
+                | "sent"
+                | "made"
+                | "packed"
+                | "bought"
+                | "dropped"
+        ),
+        "я" | "мы" | "он" | "она" | "они" => {
+            let stem = second.trim_end_matches(['а', 'и', 'о']);
+            stem.chars().count() >= 3
+                && stem.ends_with('л')
+                && !matches!(stem, "хотел" | "забыл" | "просил" | "сказал" | "имел")
+        }
+        _ => {
+            let verb = if matches!(*first, "אני" | "אנחנו") {
+                second
+            } else {
+                first
+            };
+            verb.chars().all(|c| ('א'..='ת').contains(&c))
+                && verb.chars().count() >= 5
+                && verb.ends_with("תי")
+                && !matches!(
+                    *verb,
+                    "רציתי"
+                        | "התכוונתי"
+                        | "ביקשתי"
+                        | "אמרתי"
+                        | "שאלתי"
+                        | "שכחתי"
+                        | "טעיתי"
+                )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_answer_never_invites_other_peoples_conversation() {
+        let langs = ["en".into(), "he".into(), "ru".into()];
+        for text in [
+            "They brought the bags upstairs.",
+            "אני סידרתי את השולחן.",
+            "Он закрыл окно в спальне.",
+        ] {
+            assert_eq!(admit(text, &langs, true, false, false), Admission::Aside);
+            assert_eq!(admit(text, &langs, true, true, false), Admission::Heard);
+            assert_eq!(admit(text, &langs, false, false, false), Admission::Heard);
+        }
+        for text in [
+            "How do I put this together?",
+            "I left my umbrella, will it rain?",
+            "I need a new timer",
+            "Quack, I put my keys upstairs",
+            "I meant the acoustic recording",
+            "No, the original",
+            "Again",
+            "stop",
+            "רציתי לשמוע שיר אחר",
+            "אני שכחתי מה השעה",
+            "תזכור שסידרתי את השולחן",
+            "טעיתי, זה השיר השני",
+            "כלב",
+            "עוד",
+            "כן",
+            "Я хотел послушать другую версию",
+            "Я забыл который час",
+            "Я купил молоко, запомни это",
+            "Ещё",
+            "да",
+            "нет",
+        ] {
+            assert_eq!(
+                admit(text, &langs, true, false, false),
+                Admission::Heard,
+                "{text}"
+            );
+        }
+        assert_eq!(admit("", &langs, true, false, false), Admission::Pending);
+        assert_eq!(
+            admit("", &langs, true, false, true),
+            Admission::NativeRequest
+        );
+        assert_eq!(
+            admit("ba ba ba", &langs, false, true, true),
+            Admission::Noise
+        );
+    }
+}

@@ -25,6 +25,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "eval/dialogue.json"
 MODELS = ("grok-voice-latest", "gpt-live-1.1-codex")
 RATE = 16000
+SCRIPTS = frozenset(("en", "he", "ru", "empty", "mixed", "out_of_household"))
+TURN_ERRORS = frozenset(("response_timeout", "turn_timeout", "pcm_send_failed", "connection_closed",
+                         "receive_failed", "tool_limit", "tool_reply_failed", "undeclared_tool",
+                         "invalid_output_audio", "empty_response", "provider_error",
+                         "provider_go_away", "transcript_limit", "skipped_depleted"))
 
 
 def self_test():
@@ -33,17 +38,25 @@ def self_test():
     case = dict(call="timer", action=["set"], duration_secs=180, reply="speech")
     good = dict(input_ms=2000, preroll_ms=200, eos_ms=2600, first_audio_ms=3210,
                 first_tool_ms=2930, input_class="en", output_class="en", output_ms=800,
+                first_voiced_ms=3220, voiced_ms=600, clipped_samples=0,
+                first_input_text_ms=1850, final_input_text_ms=2680, turn_done_ms=4230,
+                last_audio_ms=4010, speech_start_ms=330,
+                admission="heard", grant_ms=2680, held_back=False,
                 peak=1900, completions=1, premature=0, complete=True, quiet=False,
                 output_words=4, error=None, calls=[dict(name="timer", arguments={"action":"set","duration_secs":180})])
     check.assertEqual(grade(case, good, "en")["issues"], [])
     for key, wrong in (("calls", []), ("calls", good["calls"] * 2),
                        ("calls", [dict(name="timer", arguments={"action":"set","duration_secs":60})]),
                        ("first_tool_ms", 600), ("output_class", "he"), ("peak", 0),
-                       ("complete", False), ("first_audio_ms", 7000),
+                       ("complete", False), ("first_voiced_ms", 7000), ("voiced_ms", 10),
+                       ("first_voiced_ms", None), ("clipped_samples", 999),
                        ("premature", 1), ("completions", 2), ("error", "provider_error")):
         check.assertTrue(grade(case, dict(good, **{key:wrong}), "en")["issues"], key)
     quiet = dict(good, input_class="empty", output_class="empty", peak=0, calls=[],
+                 admission="pending", grant_ms=None,
                  first_audio_ms=None, first_tool_ms=None, output_words=0, output_ms=0, eos_ms=None,
+                 first_voiced_ms=None, voiced_ms=0, speech_start_ms=None, last_audio_ms=None,
+                 first_input_text_ms=None, final_input_text_ms=None, turn_done_ms=None,
                  completions=0, quiet=True, complete=False)
     check.assertEqual(grade(dict(reply="ignore"), quiet, "ru")["issues"], [])
     for bad in [dict(quiet, quiet=False), dict(quiet, error="timeout"), good,
@@ -55,15 +68,72 @@ def self_test():
     check.assertIn("wrong_target", grade(song, play, "en")["issues"])
     play["calls"][0]["query_match"] = True
     check.assertEqual(grade(song, play, "en")["issues"], [])
-    print(json.dumps(dict(status="pass", negative_controls=16)))
+    check.assertEqual(grade(case, good, "en")["response_ms"], 1020)
+    check.assertEqual(grade(case, good, "en")["first_text_ms"], -350)
+    for bad in [dict(good, output_class="PRIVATE"), dict(good, output_ms=-1),
+                dict(good, error="PRIVATE"), dict(good, completions=True),
+                dict(good, first_voiced_ms=float("nan")), dict(good, calls=[])]:
+        check.assertFalse(valid_turn(bad))
+    check.assertTrue(valid_turn(good))
+    check.assertTrue(valid_turn(quiet))
+    aside = dict(good, admission="aside", held_back=True, grant_ms=None)
+    check.assertIn("unrequested_tool", grade(dict(reply="ignore"), aside, "en")["issues"])
+    check.assertEqual(grade(dict(reply="ignore"), aside, "en")["projected_issues"], [])
+    check.assertIn("false_rejection", grade(case, aside, "en")["projected_issues"])
+    check.assertIn("slow_response", grade(case, dict(good, grant_ms=4900), "en")["projected_issues"])
+    check.assertIn("transport_error", grade(dict(reply="ignore"), dict(aside, error="response_timeout"),
+                                            "en")["projected_issues"])
+    spec = json.loads(SPEC.read_bytes())
+    scenes = dict(catalogue(spec))
+    check.assertEqual(spec["languages"], ["en","he","ru"])
+    check.assertEqual(spec["version"], 1)
+    check.assertEqual(len(scenes), 19)
+    check.assertEqual(sum(map(len, scenes.values())), 47)
+    check.assertEqual({len(ts) for ts in scenes.values()}, {2, 3})
+    for language in spec["languages"]:
+        for scene in ("music", "essentials", "sounds", "background", "kitchen", "conversation"):
+            check.assertIn(f"{scene}-{language}", scenes)
+    print(json.dumps(dict(status="pass", negative_controls=29, scenes=len(scenes), turns=47)))
     return 0
+
+
+def valid_turn(turn):
+    """Reject corrupt reports. Free text from a child process never enters the scorecard."""
+    if not isinstance(turn, dict) or turn.get("error") not in TURN_ERRORS | {None}:
+        return False
+    if any(turn.get(key) not in SCRIPTS for key in ("input_class", "output_class")):
+        return False
+    if turn.get("admission") not in ("pending", "heard", "delegated", "noise", "aside"):
+        return False
+    if any(type(turn.get(key)) is not bool for key in ("complete", "quiet", "held_back")):
+        return False
+    if turn["complete"] and turn["quiet"]:
+        return False
+    for name in ("input_ms", "preroll_ms", "completions", "premature", "output_words",
+                 "output_ms", "voiced_ms", "clipped_samples", "peak"):
+        if type(turn.get(name)) is not int or not 0 <= turn[name] <= 30 * 24000:
+            return False
+    for name in ("speech_start_ms", "first_input_text_ms", "final_input_text_ms", "eos_ms", "grant_ms",
+                 "first_audio_ms", "first_voiced_ms", "first_tool_ms", "turn_done_ms", "last_audio_ms"):
+        if name not in turn or (turn[name] is not None and
+                                (type(turn[name]) is not int or not 0 <= turn[name] <= 55000)):
+            return False
+    calls = turn.get("calls")
+    return (0 < turn["input_ms"] <= 30000 and turn["preroll_ms"] == 200 and
+            0 <= turn["voiced_ms"] <= turn["output_ms"] <= 30000 and turn["peak"] <= 32768 and
+            bool(turn["voiced_ms"]) == (turn["first_voiced_ms"] is not None) and
+            turn["complete"] == (turn["turn_done_ms"] is not None) and
+            isinstance(calls, list) and len(calls) <= 16 and
+            bool(calls) == (turn["first_tool_ms"] is not None) and
+            all(isinstance(c, dict) and isinstance(c.get("name"), str) and
+                isinstance(c.get("arguments"), dict) for c in calls))
 
 
 def grade(case, result, lang):
     issues = []
     calls = result["calls"]
     ignore = case["reply"] == "ignore"
-    spoken = result["output_ms"] > 0 and result["peak"] > 0
+    spoken = result["voiced_ms"] >= 60 and result["peak"] > 0
     if result.get("error"):
         issues.append("transport_error")
     if not result["complete"] and not (ignore and result["quiet"]):
@@ -88,8 +158,10 @@ def grade(case, result, lang):
         if "query" in case and calls[0].get("query_match") is not True:
             issues.append("wrong_target")
     if case["reply"] == "speech":
-        if not spoken or result["first_audio_ms"] is None:
+        if not spoken or result["first_voiced_ms"] is None:
             issues.append("no_speech")
+        if result["clipped_samples"] > result["output_ms"] * 24 * .001:
+            issues.append("output_clipping")
         if result["output_class"] != lang:
             issues.append("reply_language")
         if not 0 < result["output_words"] <= case.get("limit", 32):
@@ -101,15 +173,36 @@ def grade(case, result, lang):
     if events and min(events) < start - 400 and not ignore:
         issues.append("response_before_input_finished")
     end = result["eos_ms"]
-    first = result["first_audio_ms"] if case["reply"] == "speech" else result["first_tool_ms"]
+    first = result["first_voiced_ms"] if case["reply"] == "speech" else result["first_tool_ms"]
     latency = first - start if first is not None and not ignore else None
     if latency is not None and latency > 2200:
         issues.append("slow_response")
+    # The raw wire score is never rewritten. This projection only applies the
+    # same input decision and wait window as the appliance, without device IO.
+    projected = issues.copy()
+    ready = latency
+    if result["held_back"]:
+        ready = None
+        if ignore:
+            projected = [i for i in issues if i in ("transport_error", "incomplete")]
+        else:
+            projected.append("false_rejection")
+    elif latency is not None and result["grant_ms"] is not None:
+        ready = max(latency, result["grant_ms"] - start)
+        if ready > 2200 and "slow_response" not in projected:
+            projected.append("slow_response")
+    offsets = {key:result[source] - start if result[source] is not None else None for key, source in (
+        ("first_text_ms", "first_input_text_ms"), ("final_text_ms", "final_input_text_ms"),
+        ("tool_ms", "first_tool_ms"), ("packet_ms", "first_audio_ms"), ("done_ms", "turn_done_ms"))}
     return dict(issues=issues, input_class=result["input_class"], output_class=result["output_class"],
+                admission=result["admission"], held_back=result["held_back"],
+                projected_issues=projected, projected_response_ms=ready,
+                **offsets, error=result["error"], voiced_ms=result["voiced_ms"], peak=result["peak"],
+                clipped_samples=result["clipped_samples"], output_ms=result["output_ms"],
                 words=result["output_words"], calls=len(calls), response_ms=latency,
                 endpoint_ms=end - start if end is not None else None,
-                audio_after_endpoint_ms=result["first_audio_ms"] - end
-                if result["first_audio_ms"] is not None and end is not None else None)
+                audio_after_endpoint_ms=result["first_voiced_ms"] - end
+                if result["first_voiced_ms"] is not None and end is not None else None)
 
 
 def catalogue(spec):
@@ -214,7 +307,11 @@ def run_scene(bundle, files, model, cli, state, turns):
             return {"error":"missing_credentials"}
         if result.returncode or error:
             return {"error":"connection_failed"}
-        if report.get("model") != model or report.get("closed") is not True:
+        reported = report.get("turns")
+        if (report.get("model") != model or report.get("closed") is not True or
+                type(report.get("connect_ms")) is not int or not 0 <= report["connect_ms"] <= 36000 or
+                not isinstance(reported, list) or not 0 < len(reported) <= len(feed) or
+                not all(valid_turn(turn) for turn in reported)):
             return {"error":"invalid_report"}
         return report
 
@@ -274,6 +371,13 @@ def evaluate(args, spec):
     print(json.dumps(dict(suite="quack-dialogue", version=spec["version"], model=args.model,
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
                           client_sha256=digest(args.quackctl), connect_ms=stats(cold),
+                          response_basis="voiced_audio_or_silent_action",
+                          behavior_passed=sum(row["status"] in ("failed","passed") and
+                                              not set(row["issues"]) - {"slow_response"} for row in records),
+                          projected_passed=sum(row.get("projected_issues") == [] for row in records),
+                          projected_behavior_passed=sum(row["status"] in ("failed","passed") and
+                              not set(row["projected_issues"]) - {"slow_response"} for row in records),
+                          projected_response_ms=stats(row.get("projected_response_ms") for row in records),
                           response_ms=stats(row.get("response_ms") for row in records),
                           turns=records), ensure_ascii=True))
     return int(status == "fail")
