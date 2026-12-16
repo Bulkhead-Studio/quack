@@ -596,7 +596,7 @@ private struct ImageProviderPicker: View {
             hint = switch current {
             case .auto: "הצג משתמש בשירותי התמונות שהוגדרו. כדי להשתמש ב־Grok Imagine יש לבחור בו כאן."
             case .gemini: "התמונות נוצרות באמצעות מפתח ה־API של Gemini בצג הזה."
-            case .openai: "נדרש מפתח API של OpenAI עם חיוב פעיל, בנפרד מ־ChatGPT Live."
+            case .openai: "יצירת תמונות ובדיקת הבטיחות שלהן מחויבות דרך מפתח ה־API של OpenAI, בנפרד מ־ChatGPT Live."
             case .xai: "יצירת תמונות משתמשת במכסה של חשבון Grok המחובר לצג הזה. הקול לא ישתנה."
             }
         case "ru":
@@ -605,7 +605,7 @@ private struct ImageProviderPicker: View {
             hint = switch current {
             case .auto: "Экран использует настроенные сервисы. Для Grok Imagine выберите его здесь."
             case .gemini: "Для изображений нужен ключ API Gemini на этом экране."
-            case .openai: "Нужен ключ OpenAI с оплатой API отдельно от ChatGPT Live."
+            case .openai: "Создание и проверка изображений оплачиваются через API OpenAI отдельно от ChatGPT Live."
             case .xai: "Используется лимит изображений подключённого аккаунта Grok. Голос не изменится."
             }
         case "it":
@@ -614,7 +614,7 @@ private struct ImageProviderPicker: View {
             hint = switch current {
             case .auto: "Usa i servizi configurati su questo schermo. Seleziona Grok Imagine per usarlo."
             case .gemini: "Usa la chiave API Gemini di questo schermo per le immagini."
-            case .openai: "Serve una chiave API OpenAI con fatturazione attiva, separata da ChatGPT Live."
+            case .openai: "La creazione e la verifica delle immagini richiedono una chiave API OpenAI con addebiti separati da ChatGPT Live."
             case .xai: "Usa la quota immagini dell’account Grok collegato a questo schermo. La voce non cambia."
             }
         default:
@@ -623,7 +623,7 @@ private struct ImageProviderPicker: View {
             hint = switch current {
             case .auto: "Uses this display’s configured image services. Choose Grok Imagine here to use it."
             case .gemini: "Uses this display’s Gemini API key for pictures."
-            case .openai: "Requires an OpenAI API key with billing, separate from ChatGPT Live."
+            case .openai: "Uses a billed OpenAI API key for image generation and safety review. ChatGPT Live sign-in is separate."
             case .xai: "Uses the connected Grok account’s image allowance on this display. Voice stays the same."
             }
         }

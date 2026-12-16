@@ -1360,7 +1360,7 @@
   const imageHelp = {
     auto: "Uses configured image services on this display. Grok Imagine requires a separate selection.",
     gemini: "Uses this display’s Gemini API access for pictures.",
-    openai: "Requires an OpenAI API key and image access. A ChatGPT Live sign-in doesn’t include this.",
+    openai: "Uses a billed OpenAI API key for image generation and safety review. ChatGPT Live sign-in is separate.",
     xai: "Uses this display’s connected Grok account, subject to its image limits."
   };
   if (imageProviderSelect) {

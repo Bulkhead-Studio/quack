@@ -473,6 +473,7 @@ async fn generate_image_selection_is_live_and_never_leaks_to_an_unselected_provi
     let openai = Guard::new("openai-images", "yes");
     let xai = Guard::new("xai-images", "yes");
     let xai_judge = Guard::new("xai-images", "yes");
+    let openai_judge = Guard::new("openai-images", "yes");
     let judge = Guard::new("gemini", "yes");
     let stock = Response::new(200);
     let chain = ChainedVisualProvider::new(vec![
@@ -482,7 +483,8 @@ async fn generate_image_selection_is_live_and_never_leaks_to_an_unselected_provi
     ])
     .with_critic(Some(judge.clone()))
     .with_image_providers(Arc::new(move || *read.lock().unwrap()), Some(xai.clone()))
-    .with_alternate_critic(xai_judge.clone());
+    .with_alternate_critic(xai_judge.clone())
+    .with_alternate_critic(openai_judge.clone());
     for (choice, wire, expected) in [
         (Auto, "auto", "openai-images:example"),
         (Gemini, "gemini", "visual_busy"),
@@ -498,7 +500,10 @@ async fn generate_image_selection_is_live_and_never_leaks_to_an_unselected_provi
         (gemini.count(), openai.count(), xai.count(), stock.count()),
         (2, 2, 1, 0)
     );
-    assert_eq!((judge.count(), xai_judge.count()), (2, 1));
+    assert_eq!(
+        (judge.count(), openai_judge.count(), xai_judge.count()),
+        (1, 1, 1)
+    );
 }
 
 #[tokio::test]
@@ -508,6 +513,15 @@ async fn generate_image_subscription_requires_explicit_selection_and_independent
     // generator eligible in Auto, nor may an ordinary generator enable its reviewer.
     for (choice, generator, reviewer, expected, calls) in [
         (Auto, "xai-images", "gemini", "visual_unconfigured", 0),
+        (OpenAi, "openai-images", "gemini", "visual_unconfigured", 0),
+        (Xai, "xai-images", "gemini", "visual_unconfigured", 0),
+        (
+            Gemini,
+            "gemini-image",
+            "openai-images",
+            "visual_unconfigured",
+            0,
+        ),
         (
             Auto,
             "openai-images",

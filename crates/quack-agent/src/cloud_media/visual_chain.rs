@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Image-only, reference-edit and Pack requests share one billing and review gate.
-//! A user pin restricts generation. Independent reviewers are tried only when the
-//! first service is unavailable, never to override a verdict or malformed response.
+//! An explicit service owns generation and review. Auto can try a configured
+//! alternate on service failure, never to override a verdict or malformed response.
 
 use super::visual_config::{ConfiguredVisuals, VisualConfigSource, gemini_entries};
 use super::*;
@@ -23,6 +23,54 @@ pub struct ChainedVisualProvider {
     // Bound simultaneous decoded images and serialize the first post-cooldown probe.
     issuance: tokio::sync::Mutex<()>,
     pub(super) cooldowns: Mutex<BTreeMap<String, (Instant, SoundCreateFailure)>>,
+}
+
+#[test]
+fn explicit_openai_can_review_without_gemini_and_auto_does_not_buy_a_reviewer() {
+    use crate::ai_auth_store::{StoredAuthCredential, save_provider_credential};
+    let dir = tempfile::tempdir().unwrap();
+    let save = |provider| {
+        save_provider_credential(
+            dir.path(),
+            provider,
+            StoredAuthCredential {
+                credential: "synthetic".into(),
+                source: "saved".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+    };
+    save("openai");
+    let chain = ChainedVisualProvider::from_state_dir(dir.path()).unwrap();
+    let hint = MediaFetchHint {
+        require_generated: true,
+        ..Default::default()
+    };
+    let auto = chain.routes(&hint, ImageProviderChoice::Auto);
+    assert!(auto.critics.is_empty());
+    assert_eq!(
+        chain.blocked(&auto),
+        Some(SoundCreateFailure::VisualUnconfigured)
+    );
+    let ready = || {
+        let pinned = chain.routes(&hint, ImageProviderChoice::OpenAi);
+        assert_eq!(pinned.providers.len(), 1);
+        assert_eq!(pinned.critics.len(), 1);
+        assert_eq!(pinned.critics[0].service(), "openai-images");
+        assert_eq!(chain.blocked(&pinned), None);
+    };
+    ready();
+    save("gemini");
+    chain.reload_visual_config();
+    chain.pause("gemini", SoundCreateFailure::VisualCreditsDepleted);
+    ready();
+    let gemini = chain.routes(&hint, ImageProviderChoice::Gemini);
+    assert_eq!(
+        chain.blocked(&gemini),
+        Some(SoundCreateFailure::VisualCreditsDepleted)
+    );
 }
 
 struct Routes {
@@ -236,16 +284,19 @@ impl ChainedVisualProvider {
         if hint.prefer_generated {
             providers.sort_by_key(|(name, _)| generator_service(name).is_none());
         }
-        let mut critics: Vec<_> = configured
+        let critics: Vec<_> = configured
             .critics
             .iter()
             .chain(&self.critics)
-            .filter(|critic| critic.service() != "xai-images" || pin == ImageProviderChoice::Xai)
+            .chain(
+                configured
+                    .pinned_openai
+                    .iter()
+                    .filter(|_| pin == ImageProviderChoice::OpenAi),
+            )
+            .filter(|critic| pin.allows(critic.service()))
             .cloned()
             .collect();
-        if pin == ImageProviderChoice::Xai {
-            critics.sort_by_key(|critic| critic.service() != "xai-images");
-        }
         let require_critic = configured.requires_critic
             || hint.require_generated
             || hint.reference_image_bytes.is_some()

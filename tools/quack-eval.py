@@ -72,6 +72,7 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "tools::tests::image_provider_is_local_to_the_display_",
     "companion::tests::api_usage_state_diagnostics_and_owner_only_budget_controls",
     "cloud_media::xai::",
+    "cloud_media::visual_chain::explicit_openai_",
     "cloud_media::tests::gemini_",
     "cloud_media::tests::visual_critic",
     "cloud_media::tests::openai_images_",

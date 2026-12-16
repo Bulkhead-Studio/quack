@@ -48,6 +48,7 @@ type NamedVisual = (&'static str, Arc<dyn VisualProvider>);
 pub(super) struct ConfiguredVisuals {
     pub providers: Vec<NamedVisual>,
     pub critics: Vec<Arc<dyn VisualCritic>>,
+    pub pinned_openai: Option<Arc<dyn VisualCritic>>,
     pub requires_critic: bool,
     pub account_ids: [Option<String>; 2],
 }
@@ -170,11 +171,15 @@ impl ConfiguredVisuals {
                 )?
                 .with_api_usage(usage.clone());
                 routes.providers.push(("openai-images", Arc::new(provider)));
-                // A configured image generator alone never authorizes paid chat review.
-                if review_enabled
-                    && let Some(critic) = env_non_empty("QUACK_OPENAI_VISUAL_CRITIC_MODEL")
-                {
-                    match OpenAiVisualCritic::new(&key, &critic, usage) {
+                if review_enabled {
+                    // Selecting OpenAI explicitly opts into its separate thumbnail
+                    // check. Auto still needs a separately configured reviewer.
+                    let configured = env_non_empty("QUACK_OPENAI_VISUAL_CRITIC_MODEL");
+                    let model = configured.as_deref().unwrap_or("gpt-4.1-mini-2025-04-14");
+                    match OpenAiVisualCritic::new(&key, model, usage) {
+                        Ok(critic) if configured.is_none() => {
+                            routes.pinned_openai = Some(Arc::new(critic))
+                        }
                         Ok(critic) => routes.critics.push(Arc::new(critic)),
                         Err(_) => {
                             log::warn!(event = "visual_critic_unconfigured", provider = "openai-images";
