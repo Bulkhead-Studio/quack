@@ -2032,6 +2032,7 @@ async fn run_webrtc_pump(
     // A recovered action can settle before its native channel arrives.
     // This is only the exact, already spoken result, never request evidence.
     let mut pending_receipt: Option<String> = None;
+    let mut playback = local_reply::PlaybackBoundary::default();
     let mut delegated_turn_saw_user_done = false;
     let mut last_sounds_tool_at: Option<Instant> = None;
     let mut sound_focus = local_reply::SoundFocus::default();
@@ -2122,6 +2123,7 @@ async fn run_webrtc_pump(
                 last_seen_interrupt_epoch = latest_epoch;
                 timer_focus = Default::default();
                 sound_focus = Default::default();
+                playback = Default::default();
                 pending_receipt = None;
                 playout = None;
                 // A peer close outranks trailing RTP while the speaker drains.
@@ -2425,7 +2427,17 @@ async fn run_webrtc_pump(
                                         .map(str::to_string);
                                     if role == "user" {
                                         input_time.seal(&parsed["turn"]);
-                                        let confirms_followup = after_silent_action.as_ref()
+                                        if let Some(fresh) =
+                                            transcript.as_deref().and_then(|full| {
+                                                playback.current(full, &pending_user.text)
+                                            })
+                                        {
+                                            log::info!(event="codex_playback_prefix_retired";
+                                                "Kept only the independently streamed playback request");
+                                            transcript = Some(fresh);
+                                        }
+                                        let confirms_followup = after_silent_action
+                                            .as_ref()
                                             .is_some_and(|held| !held.events.is_empty())
                                             && pending_user.streaming()
                                             && transcript.as_deref().is_none_or(|text| {
@@ -2802,7 +2814,14 @@ async fn run_webrtc_pump(
                                             suppress_undelegated_downlink = false;
                                             continue;
                                         }
-                                        if pending_user.streaming() && has_explicit
+                                        if pending_user.explicit_final
+                                            && has_explicit
+                                            && local_reply::exact_media(&pending_user.text)
+                                        {
+                                            explicit_text.clone_from(&pending_user.text);
+                                        }
+                                        if pending_user.streaming()
+                                            && has_explicit
                                             && local_reply::timer::is_command(&explicit_text)
                                             && crate::voice::spoken::veto_countdown(&pending_user.text)
                                         {
@@ -3527,6 +3546,7 @@ async fn run_webrtc_pump(
         }
 
         let mut settled_reply = None;
+        let mut media_complete = None;
         tokio::select! {
             biased;
             _ = &mut wake_fut => {
@@ -3625,6 +3645,9 @@ async fn run_webrtc_pump(
                                 }
                                 match classify_tool_response_batch(&answered) {
                                     ToolReplyPlan::Silent => {
+                                        if playback.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
+                                            media_complete = Some(active.delegation_id.clone());
+                                        }
                                         let summary = summarize_fast_path_tools(&answered);
                                         push_unique_history_message(
                                             &mut brain_history,
@@ -3759,6 +3782,9 @@ async fn run_webrtc_pump(
                                 pending_batch_ids.lock().unwrap().clear();
                                 match classify_tool_response_batch(&answered) {
                                     ToolReplyPlan::Silent => {
+                                        if playback.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
+                                            media_complete = Some(active.delegation_id.clone());
+                                        }
                                         let summary = summarize_fast_path_tools(&answered);
                                         push_unique_history_message(
                                             &mut brain_history,
@@ -4022,6 +4048,22 @@ async fn run_webrtc_pump(
                     }
                 }
             }
+        }
+        if let Some(id) = media_complete
+            && last_seen_interrupt_epoch == interrupt_epoch.load(Ordering::Acquire)
+        {
+            // A native handoff needs the outcome even when there is no speech.
+            // Otherwise the next request can be joined to the preceding action.
+            let note =
+                "Media action completed on the device. Stay silent and wait for a new request.";
+            if id.is_empty() && last_delegated_was_recovery {
+                pending_receipt = Some(note.to_owned());
+            }
+            send_dc_json(
+                &mut rtc,
+                events_channel_id,
+                build_context_append_frame(Some(&id), "commentary", note),
+            );
         }
         if let Some((id, text, kind)) = settled_reply {
             let epoch = last_seen_interrupt_epoch;

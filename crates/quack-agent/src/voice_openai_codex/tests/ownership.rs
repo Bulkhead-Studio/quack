@@ -319,3 +319,52 @@ async fn verified_prompts_speak_once_even_when_the_provider_never_speaks() {
         peer.session.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn completed_music_cannot_replay_when_the_provider_merges_a_following_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, tools) = build_prod_facade_spike_config(dir.path()).unwrap();
+    let (session, wire, mut context, _audio) =
+        codex_channel_with_prompts("offline".into(), tools, true).await;
+    assert!(matches!(next_loopback_event(&session).await, SessionReady));
+    wire.send(vec![
+        r#"{"type":"session.input_transcript.delta","delta":"Play Northern Skies by Maple Grove."}"#,
+        r#"{"type":"session.delegation.created","delegation":{"id":"one","request":"Play Northern Skies by Maple Grove."}}"#,
+    ]).await.unwrap();
+    let mut actions = Vec::new();
+    for turn in 0..2 {
+        if turn == 1 {
+            wire.send(vec![
+                r#"{"type":"session.input_transcript.delta","delta":"Pause the music."}"#,
+                r#"{"type":"turn.done","turn":{"role":"user","transcript":"Play Northern Skies by Maple Grove. Pause the music."}}"#,
+                r#"{"type":"session.delegation.created","delegation":{"id":"two","request":"Play Northern Skies by Maple Grove."}}"#,
+            ]).await.unwrap();
+        }
+        for _ in 0..10 {
+            match next_loopback_event(&session).await {
+                ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => {
+                    assert_eq!(name, "music");
+                    actions.push(arguments["action"].as_str().unwrap().to_string());
+                    let ack = json!({"ok":true,"silent_ack":true,"status":"applied"});
+                    session
+                        .send_tool_response(&call_id, &name, ack)
+                        .await
+                        .unwrap();
+                }
+                TurnComplete => break,
+                InputTranscriptComplete(Some(text)) if turn == 1 => {
+                    assert_eq!(normalize_utterance_key(&text), "pause the music");
+                }
+                InputTranscript(_) | InputDelegated | InputSpeechEnded => {}
+                _ => panic!("unrelated event during control"),
+            }
+        }
+    }
+    assert_eq!(actions, ["play", "pause"]);
+    assert_eq!(next_context(&mut context).await["channel"], "commentary");
+    session.close().await.unwrap();
+}

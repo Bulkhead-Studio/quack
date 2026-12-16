@@ -65,7 +65,12 @@ fn strip_polite_prefix(text: &str) -> &str {
         "пожалуйста ",
     ]
     .iter()
-    .find_map(|p| lower.starts_with(p).then(|| trimmed.get(p.len()..)).flatten())
+    .find_map(|p| {
+        lower
+            .starts_with(p)
+            .then(|| trimmed.get(p.len()..))
+            .flatten()
+    })
     .unwrap_or(trimmed)
     .trim_start()
 }
@@ -83,11 +88,20 @@ fn recording(request: &str) -> Option<Value> {
         return None;
     }
     let (title, link, artist) = crate::music::requested_pair(&intent.query)?;
-    // Both credits can be phonetic even when the script is uniform. Let the
-    // existing delegation resolve spelling before the first catalog lookup.
-    // A command in any language can still carry literal Latin credits.
-    if crate::classify_transcript_script(&format!("{title} {artist}")) != crate::TranscriptClass::En
-    {
+    // An explicit request for "the song" with two complete credits
+    // in the local script is a literal catalogue request. A bare phonetic
+    // pair or a mixed-script pair still needs canonical spelling first.
+    let script = crate::classify_transcript_script(&format!("{title} {artist}"));
+    let local = match script {
+        crate::TranscriptClass::He => request
+            .split_whitespace()
+            .any(|w| matches!(w, "השיר" | "שיר")),
+        crate::TranscriptClass::Ru => request
+            .split_whitespace()
+            .any(|w| matches!(w, "песню" | "песни")),
+        _ => false,
+    };
+    if script != crate::TranscriptClass::En && !local {
         return None;
     }
     let query = format!("{title}{link}{artist}");
@@ -159,6 +173,60 @@ fn recording(request: &str) -> Option<Value> {
         args["provider"] = json!(provider);
     }
     Some(args)
+}
+
+pub(super) fn exact_media(request: &str) -> bool {
+    crate::voice::spoken::transport(request).is_some() || recording(request).is_some()
+}
+
+/// Only a verified *silent* media result can own a prefix. The new
+/// utterance must independently agree with the suffix of the cumulative
+/// final. Never infer a command by slicing an uncorroborated transcript.
+#[derive(Default)]
+pub(super) struct PlaybackBoundary(Option<(std::time::Instant, String)>);
+
+impl PlaybackBoundary {
+    pub fn settle(&mut self, calls: &[(String, String, Value)], asr: &str) -> bool {
+        self.0 = None;
+        let [(_, name, result)] = calls else {
+            return false;
+        };
+        if !matches!(
+            name.as_str(),
+            "music" | "music.play" | "music.control" | "media_stop" | "media.stop"
+        ) || result["ok"] == false
+            || result.get("error").is_some_and(|x| !x.is_null())
+            || result["superseded"] == true
+            || result["deduplicated"] == true
+            || !crate::voice::is_silent_tool_response_payload(result)
+            || (result["ok"] != true
+                && !matches!(
+                    result["status"].as_str(),
+                    Some("playing" | "applied" | "paused" | "resumed" | "stopped" | "started")
+                ))
+        {
+            return false;
+        }
+        if asr.len() <= 512 && asr.split_whitespace().count() >= 2 {
+            self.0 = Some((std::time::Instant::now(), asr.to_owned()));
+        }
+        true
+    }
+
+    pub fn current(&self, cumulative: &str, stream: &str) -> Option<String> {
+        let (at, previous) = self.0.as_ref()?;
+        if at.elapsed() > std::time::Duration::from_secs(12)
+            || cumulative.len() > 1024
+            || stream.len() > 512
+            || cumulative.contains(['?', '"', '“', '”', '«', '»', ';'])
+            || !exact_media(stream.trim())
+        {
+            return None;
+        }
+        let full = normalize_utterance_key(cumulative);
+        let rest = full.strip_prefix(previous)?.strip_prefix(' ')?;
+        (rest == normalize_utterance_key(stream)).then(|| stream.trim().to_owned())
+    }
 }
 
 fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str, Value)> {
@@ -694,6 +762,16 @@ mod tests {
                 "music",
                 json!({"action":"play","query":"Northern Skies группы Maple Grove"}),
             ),
+            (
+                "תנגן את השיר חלום של אור אביב.",
+                "music",
+                json!({"action":"play","query":"חלום של אור אביב"}),
+            ),
+            (
+                "Включи песню Ручей группы Новый День.",
+                "music",
+                json!({"action":"play","query":"Ручей группы Новый День"}),
+            ),
             ("Pause my music.", "music", json!({"action":"pause"})),
             ("תמשיך את המוזיקה", "music", json!({"action":"resume"})),
             ("Останови воспроизведение.", "media_stop", json!({})),
@@ -733,7 +811,6 @@ mod tests {
         }
         for text in [
             "Don't pause my music",
-            "תנגן את השיר חלום של אור אביב.",
             "Нет, включи оригинал Ручей группы Новый День, без караоке.",
             "תנגן את נורת'רן סקייז של מייפל גרוב",
             "Включи Нортерн Скайз группы Мейпл Гроув.",
@@ -945,11 +1022,31 @@ mod tests {
         let (_, definitions) = build_prod_facade_spike_config(fixture.path()).unwrap();
         let tools = to_responses_tools(&definitions);
         for (text, name, args) in [
-            ("Please pause the music.", "music", json!({"action":"pause"})),
-            ("Pause the music playback.", "music", json!({"action":"pause"})),
-            ("Pause the current music.", "music", json!({"action":"pause"})),
-            ("Put the music on pause.", "music", json!({"action":"pause"})),
-            ("Pause the music for a moment.", "music", json!({"action":"pause"})),
+            (
+                "Please pause the music.",
+                "music",
+                json!({"action":"pause"}),
+            ),
+            (
+                "Pause the music playback.",
+                "music",
+                json!({"action":"pause"}),
+            ),
+            (
+                "Pause the current music.",
+                "music",
+                json!({"action":"pause"}),
+            ),
+            (
+                "Put the music on pause.",
+                "music",
+                json!({"action":"pause"}),
+            ),
+            (
+                "Pause the music for a moment.",
+                "music",
+                json!({"action":"pause"}),
+            ),
             ("Continue the music.", "music", json!({"action":"resume"})),
             ("Resume playback.", "music", json!({"action":"resume"})),
             ("Unpause the music.", "music", json!({"action":"resume"})),
@@ -960,9 +1057,17 @@ mod tests {
             ("תמשיך לנגן.", "music", json!({"action":"resume"})),
             ("תפסיקי את הנגינה.", "media_stop", json!({})),
             ("תפסיק את המוסיקה.", "media_stop", json!({})),
-            ("Поставь на паузу музыку.", "music", json!({"action":"pause"})),
+            (
+                "Поставь на паузу музыку.",
+                "music",
+                json!({"action":"pause"}),
+            ),
             ("Продолжай музыку.", "music", json!({"action":"resume"})),
-            ("Продолжи воспроизведение.", "music", json!({"action":"resume"})),
+            (
+                "Продолжи воспроизведение.",
+                "music",
+                json!({"action":"resume"}),
+            ),
             ("Сними музыку с паузы.", "music", json!({"action":"resume"})),
             ("Останови музыку.", "media_stop", json!({})),
             ("Выключи музыку.", "media_stop", json!({})),
@@ -1035,4 +1140,63 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn cumulative_transcripts_require_a_verified_action_and_an_agreeing_new_stream() {
+    let mut boundary = PlaybackBoundary::default();
+    let prior = "play green sea by red hill";
+    let merged = "Play Green Sea by Red Hill. Pause the music.";
+    for rejected in [
+        json!({"ok":false,"silent_ack":true}),
+        json!({"superseded":true,"ok":true}),
+        json!({"ok":true,"error":"no_match","silent_ack":true}),
+    ] {
+        assert!(!boundary.settle(&[("a".into(), "music".into(), rejected)], prior));
+        assert!(boundary.current(merged, "Pause the music").is_none());
+    }
+    assert!(boundary.settle(
+        &[(
+            "a".into(),
+            "music".into(),
+            json!({"ok":true,"silent_ack":true})
+        )],
+        prior
+    ));
+    assert_eq!(
+        boundary.current(merged, "Pause the music.").as_deref(),
+        Some("Pause the music.")
+    );
+    for fragment in [
+        "",
+        "Play",
+        "Resume the music",
+        "Pause the music?",
+        "I said pause the music",
+    ] {
+        assert!(boundary.current(merged, fragment).is_none());
+    }
+    assert!(
+        boundary
+            .current(
+                "Play Green Sea by Red Hill. Don't pause the music.",
+                "Pause the music"
+            )
+            .is_none()
+    );
+    assert!(
+        boundary
+            .current("Play Green Sea by Red Hill.", prior)
+            .is_none()
+    );
+    assert!(
+        boundary
+            .current(
+                "Play Green Sea by Red Hill. Play Green Sea by Red Hill.",
+                prior
+            )
+            .is_some()
+    );
+    boundary.0.as_mut().unwrap().0 -= std::time::Duration::from_secs(13);
+    assert!(boundary.current(merged, "Pause the music.").is_none());
 }
