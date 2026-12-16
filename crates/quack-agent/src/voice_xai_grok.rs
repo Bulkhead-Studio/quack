@@ -53,6 +53,8 @@ const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 /// Minimum 16 kHz mono PCM16 bytes (100 ms) required by Realtime `input_audio_buffer.commit`.
 const MIN_COMMIT_PCM16_BYTES: usize = 3_200;
+/// Maximum number of superseded user-input item IDs retained per Grok session.
+const MAX_TRACKED_INPUT_ITEMS: usize = 64;
 
 /// Normalize a requested voice name into the Grok Voice catalog (defaulting to `"ara"`).
 pub fn resolve_xai_live_voice(requested: &str) -> &'static str {
@@ -495,6 +497,403 @@ impl GrokToolBatchState {
     }
 }
 
+fn normalize_item_id<'a>(parsed: &'a Value, field: &str) -> Option<&'a str> {
+    parsed
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_input_item_id(parsed: &Value) -> Option<&str> {
+    normalize_item_id(parsed, "item_id").or_else(|| {
+        parsed
+            .get("item")
+            .and_then(|item| normalize_item_id(item, "id"))
+    })
+}
+
+#[derive(Debug, Default)]
+struct ActiveInputTurn {
+    epoch: u64,
+    item_id: Option<String>,
+    saw_started: bool,
+    saw_stopped: bool,
+    saw_committed: bool,
+    transcribed: bool,
+    response_completed: bool,
+    /// Requires fresh `speech_stopped`/`committed` evidence on this turn before accepting an
+    /// anonymous (no `item_id`) ASR completion after a barge-in, local interrupt, or superseded
+    /// untranscribed turn.
+    anonymous_needs_stop_or_commit: bool,
+    /// Set when an unidentified (no `item_id`) turn was superseded/interrupted without ever
+    /// receiving its ASR; prevents an unseen `item_id` from slipping through before this turn
+    /// binds an `item_id` or sees `speech_stopped`/`committed`.
+    superseded_anonymous_pending: bool,
+}
+
+/// Tracks bounded speech/commit item evidence for one Grok Realtime session so delayed
+/// `conversation.item.input_audio_transcription.completed` events from a previous, barged-in,
+/// locally interrupted, or aborted turn cannot unlock tools or replies on the next turn.
+/// Preserves valid real-server orderings (including raw Grok ASR before `speech_stopped`,
+/// repeated `item_id` across `speech_started`/`speech_stopped`/`committed`, normal post-
+/// `response.done` ASR, and loopback frames that omit `item_id`).
+#[derive(Debug, Default)]
+struct GrokInputAsrState {
+    next_epoch: u64,
+    active: Option<ActiveInputTurn>,
+    superseded_item_ids: VecDeque<String>,
+    awaiting_fresh_input: bool,
+    interrupted_anonymous_pending: bool,
+    in_flight_response_epoch: Option<u64>,
+    in_flight_response_aborted: bool,
+}
+
+impl GrokInputAsrState {
+    fn mark_superseded(&mut self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .superseded_item_ids
+            .iter()
+            .position(|existing| existing == id)
+        {
+            self.superseded_item_ids.remove(pos);
+        } else if self.superseded_item_ids.len() >= MAX_TRACKED_INPUT_ITEMS {
+            self.superseded_item_ids.pop_front();
+        }
+        self.superseded_item_ids.push_back(id.to_string());
+    }
+
+    fn is_superseded(&self, id: &str) -> bool {
+        !id.is_empty()
+            && self
+                .superseded_item_ids
+                .iter()
+                .any(|existing| existing == id)
+    }
+
+    /// Retires the active input turn (recording its `item_id`, if any, as superseded).
+    /// Returns `(needs_anonymous_fence, had_untranscribed_anonymous_turn)`.
+    fn retire_active(&mut self, interrupted: bool) -> (bool, bool) {
+        let Some(prev) = self.active.take() else {
+            return (
+                interrupted || self.awaiting_fresh_input,
+                self.interrupted_anonymous_pending,
+            );
+        };
+        let untranscribed = !prev.transcribed;
+        let had_untranscribed_anonymous = match prev.item_id {
+            Some(prev_id) => {
+                self.mark_superseded(&prev_id);
+                false
+            }
+            None => untranscribed,
+        };
+        (
+            untranscribed || interrupted || self.awaiting_fresh_input,
+            had_untranscribed_anonymous || self.interrupted_anonymous_pending,
+        )
+    }
+
+    /// Records `input_audio_buffer.speech_started`. Returns `false` if `item_id` is already
+    /// superseded so stale out-of-order frames cannot abort or hijack the active turn.
+    fn on_speech_started(
+        &mut self,
+        item_id: Option<&str>,
+        barge_in: bool,
+        response_active: bool,
+    ) -> bool {
+        if let Some(id) = item_id {
+            if self.is_superseded(id) {
+                return false;
+            }
+            if let Some(active) = self.active.as_mut()
+                && active.item_id.as_deref() == Some(id)
+            {
+                active.saw_started = true;
+                self.awaiting_fresh_input = false;
+                if barge_in && (response_active || self.in_flight_response_epoch.is_some()) {
+                    self.in_flight_response_aborted = true;
+                }
+                return true;
+            }
+        }
+        let anon_response_without_active =
+            self.active.is_none() && (response_active || self.in_flight_response_epoch.is_some());
+        let (needs_anon_fence, prev_anon_untranscribed) = self.retire_active(barge_in);
+        if barge_in && (response_active || self.in_flight_response_epoch.is_some()) {
+            self.in_flight_response_aborted = true;
+        }
+        self.awaiting_fresh_input = false;
+        self.interrupted_anonymous_pending = false;
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        self.active = Some(ActiveInputTurn {
+            epoch: self.next_epoch,
+            item_id: item_id.map(str::to_string),
+            saw_started: true,
+            saw_stopped: false,
+            saw_committed: false,
+            transcribed: false,
+            response_completed: false,
+            anonymous_needs_stop_or_commit: needs_anon_fence || anon_response_without_active,
+            superseded_anonymous_pending: prev_anon_untranscribed || anon_response_without_active,
+        });
+        true
+    }
+
+    /// Records `input_audio_buffer.speech_stopped`. Returns `false` if `item_id` is superseded.
+    fn on_speech_stopped(&mut self, item_id: Option<&str>) -> bool {
+        self.on_speech_end_or_commit(false, item_id, None)
+    }
+
+    /// Records `input_audio_buffer.committed`. Returns `false` if `item_id` is superseded.
+    fn on_committed(&mut self, item_id: Option<&str>, previous_item_id: Option<&str>) -> bool {
+        self.on_speech_end_or_commit(true, item_id, previous_item_id)
+    }
+
+    fn on_speech_end_or_commit(
+        &mut self,
+        is_commit: bool,
+        item_id: Option<&str>,
+        previous_item_id: Option<&str>,
+    ) -> bool {
+        if let Some(prev_id) = previous_item_id
+            && item_id != Some(prev_id)
+        {
+            self.mark_superseded(prev_id);
+            if self
+                .active
+                .as_ref()
+                .and_then(|a| a.item_id.as_deref())
+                == Some(prev_id)
+            {
+                let _ = self.retire_active(false);
+            }
+        }
+
+        if let Some(id) = item_id {
+            if self.is_superseded(id) {
+                return false;
+            }
+            if let Some(active) = self.active.as_mut() {
+                if active.item_id.as_deref() == Some(id) {
+                    if is_commit {
+                        active.saw_committed = true;
+                    } else {
+                        active.saw_stopped = true;
+                    }
+                    self.awaiting_fresh_input = false;
+                    return true;
+                }
+                let already_saw_kind = if is_commit {
+                    active.saw_committed
+                } else {
+                    active.saw_stopped
+                };
+                if active.item_id.is_none()
+                    && !self.awaiting_fresh_input
+                    && !already_saw_kind
+                    && !(active.transcribed && active.response_completed)
+                {
+                    active.item_id = Some(id.to_string());
+                    if is_commit {
+                        active.saw_committed = true;
+                    } else {
+                        active.saw_stopped = true;
+                    }
+                    return true;
+                }
+            }
+            let _ = self.retire_active(false);
+            self.awaiting_fresh_input = false;
+            self.interrupted_anonymous_pending = false;
+            self.next_epoch = self.next_epoch.saturating_add(1);
+            self.active = Some(ActiveInputTurn {
+                epoch: self.next_epoch,
+                item_id: Some(id.to_string()),
+                saw_started: false,
+                saw_stopped: !is_commit,
+                saw_committed: is_commit,
+                transcribed: false,
+                response_completed: false,
+                anonymous_needs_stop_or_commit: false,
+                superseded_anonymous_pending: false,
+            });
+            return true;
+        }
+
+        if let Some(active) = self.active.as_mut() {
+            let already_saw_kind = if is_commit {
+                active.saw_committed
+            } else {
+                active.saw_stopped
+            };
+            if !already_saw_kind && !(active.transcribed && active.response_completed) {
+                if is_commit {
+                    active.saw_committed = true;
+                } else {
+                    active.saw_stopped = true;
+                }
+                self.awaiting_fresh_input = false;
+                return true;
+            }
+        }
+        let _ = self.retire_active(false);
+        self.awaiting_fresh_input = false;
+        self.interrupted_anonymous_pending = false;
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        self.active = Some(ActiveInputTurn {
+            epoch: self.next_epoch,
+            item_id: None,
+            saw_started: false,
+            saw_stopped: !is_commit,
+            saw_committed: is_commit,
+            transcribed: false,
+            response_completed: false,
+            anonymous_needs_stop_or_commit: false,
+            superseded_anonymous_pending: false,
+        });
+        true
+    }
+
+    fn on_local_interrupt(&mut self, response_active: bool) {
+        let anon_response_without_active =
+            self.active.is_none() && (response_active || self.in_flight_response_epoch.is_some());
+        let (_, prev_anon_untranscribed) = self.retire_active(true);
+        self.awaiting_fresh_input = true;
+        if prev_anon_untranscribed || anon_response_without_active {
+            self.interrupted_anonymous_pending = true;
+        }
+        if response_active || self.in_flight_response_epoch.is_some() {
+            self.in_flight_response_aborted = true;
+        }
+    }
+
+    fn on_response_created(&mut self) {
+        let epoch = self
+            .active
+            .as_ref()
+            .map(|a| a.epoch)
+            .unwrap_or(self.next_epoch);
+        self.in_flight_response_epoch = Some(epoch);
+        self.in_flight_response_aborted = false;
+    }
+
+    fn on_response_done(&mut self, aborted: bool, normal_turn_completed: bool) {
+        let resp_epoch = self.in_flight_response_epoch.take();
+        let already_aborted = std::mem::replace(&mut self.in_flight_response_aborted, false);
+        if !aborted {
+            if normal_turn_completed
+                && let Some(active) = self.active.as_mut()
+                && resp_epoch.is_none_or(|ep| active.epoch <= ep)
+            {
+                active.response_completed = true;
+            }
+            return;
+        }
+        // Trailing `response.done(cancelled)` for a response already aborted by barge-in or local
+        // `interrupt()` must NOT invalidate a fresher turn that started while it wound down.
+        if already_aborted {
+            return;
+        }
+        let active_belongs_to_aborted_response = match (&self.active, resp_epoch) {
+            (Some(active), Some(ep)) => active.epoch <= ep,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if active_belongs_to_aborted_response {
+            let (_, prev_anon_untranscribed) = self.retire_active(true);
+            self.awaiting_fresh_input = true;
+            if prev_anon_untranscribed {
+                self.interrupted_anonymous_pending = true;
+            }
+        } else if self.active.is_none() {
+            self.awaiting_fresh_input = true;
+            if resp_epoch.is_some() {
+                self.interrupted_anonymous_pending = true;
+            }
+        }
+    }
+
+    fn accept_transcription_completed(&mut self, item_id: Option<&str>) -> bool {
+        match item_id {
+            Some(id) => {
+                if self.is_superseded(id) || self.awaiting_fresh_input {
+                    return false;
+                }
+                match self.active.as_mut() {
+                    Some(active) => match active.item_id.as_deref() {
+                        Some(active_id) => {
+                            if active_id != id
+                                || (active.transcribed && active.response_completed)
+                            {
+                                return false;
+                            }
+                            active.transcribed = true;
+                            true
+                        }
+                        None => {
+                            if active.superseded_anonymous_pending
+                                && !active.saw_stopped
+                                && !active.saw_committed
+                            {
+                                return false;
+                            }
+                            if active.transcribed && active.response_completed {
+                                return false;
+                            }
+                            active.item_id = Some(id.to_string());
+                            active.transcribed = true;
+                            true
+                        }
+                    },
+                    None => {
+                        self.next_epoch = self.next_epoch.saturating_add(1);
+                        self.active = Some(ActiveInputTurn {
+                            epoch: self.next_epoch,
+                            item_id: Some(id.to_string()),
+                            transcribed: true,
+                            ..ActiveInputTurn::default()
+                        });
+                        true
+                    }
+                }
+            }
+            None => {
+                if self.awaiting_fresh_input {
+                    return false;
+                }
+                match self.active.as_mut() {
+                    Some(active) => {
+                        if active.transcribed && active.response_completed {
+                            return false;
+                        }
+                        if active.anonymous_needs_stop_or_commit
+                            && !active.saw_stopped
+                            && !active.saw_committed
+                        {
+                            return false;
+                        }
+                        active.transcribed = true;
+                        true
+                    }
+                    None => {
+                        self.next_epoch = self.next_epoch.saturating_add(1);
+                        self.active = Some(ActiveInputTurn {
+                            epoch: self.next_epoch,
+                            transcribed: true,
+                            ..ActiveInputTurn::default()
+                        });
+                        true
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Pure-Rust `tokio-tungstenite` Grok Voice Realtime session implementing [`VoiceSession`].
 pub struct GrokRealtimeVoiceSession {
     sink: Mutex<WsSink>,
@@ -504,6 +903,7 @@ pub struct GrokRealtimeVoiceSession {
     pending_notify: Notify,
     seen_tool_calls: Mutex<HashSet<String>>,
     tool_batch: std::sync::Mutex<GrokToolBatchState>,
+    input_asr: std::sync::Mutex<GrokInputAsrState>,
     assistant_speaking: AtomicBool,
     tool_call_in_response: AtomicBool,
     manual_vad: bool,
@@ -654,6 +1054,7 @@ impl GrokRealtimeVoiceSession {
                     pending_notify: Notify::new(),
                     seen_tool_calls: Mutex::new(seen_tools),
                     tool_batch: std::sync::Mutex::new(GrokToolBatchState::default()),
+                    input_asr: std::sync::Mutex::new(GrokInputAsrState::default()),
                     assistant_speaking: AtomicBool::new(false),
                     tool_call_in_response: AtomicBool::new(false),
                     manual_vad: cfg.manual_vad,
@@ -1196,10 +1597,16 @@ impl VoiceSession for GrokRealtimeVoiceSession {
     }
 
     async fn interrupt(&self) -> Result<(), String> {
-        self.assistant_speaking.store(false, Ordering::Release);
+        let was_speaking = self.assistant_speaking.swap(false, Ordering::AcqRel);
         self.tool_call_in_response.store(false, Ordering::Release);
         self.audio_bytes_since_commit.store(0, Ordering::Release);
-        self.tool_batch.lock().unwrap().on_barge_in();
+        {
+            let mut batch = self.tool_batch.lock().unwrap();
+            let mut asr = self.input_asr.lock().unwrap();
+            let response_active = was_speaking || batch.response_in_progress;
+            batch.on_barge_in();
+            asr.on_local_interrupt(response_active);
+        }
         {
             let mut batcher = self.batcher.lock().await;
             batcher.clear();
@@ -1242,22 +1649,56 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                     let parsed_ev_type = parsed
                         .as_ref()
                         .and_then(|v| v.get("type").and_then(Value::as_str));
-                    if matches!(
-                        parsed_ev_type,
-                        Some("input_audio_buffer.committed" | "input_audio_buffer.speech_stopped")
-                    ) {
-                        self.audio_bytes_since_commit.store(0, Ordering::Release);
-                    }
+                    let item_id = parsed.as_ref().and_then(extract_input_item_id);
+                    let previous_item_id = parsed
+                        .as_ref()
+                        .and_then(|v| normalize_item_id(v, "previous_item_id"));
                     let mut barge_in_from_thinking_or_tool = false;
-                    if parsed_ev_type == Some("input_audio_buffer.speech_started") {
-                        self.tool_call_in_response.store(false, Ordering::Release);
-                        let mut batch = self.tool_batch.lock().unwrap();
-                        barge_in_from_thinking_or_tool =
-                            batch.response_in_progress || !batch.unanswered_call_ids.is_empty();
-                        batch.on_barge_in();
+                    let mut drop_stale_input_event = false;
+                    match parsed_ev_type {
+                        Some("input_audio_buffer.speech_started") => {
+                            let mut batch = self.tool_batch.lock().unwrap();
+                            let mut asr = self.input_asr.lock().unwrap();
+                            let was_speaking = self.assistant_speaking.load(Ordering::Acquire);
+                            let response_active = was_speaking || batch.response_in_progress;
+                            let barge_in =
+                                response_active || !batch.unanswered_call_ids.is_empty();
+                            if asr.on_speech_started(item_id, barge_in, response_active) {
+                                self.tool_call_in_response.store(false, Ordering::Release);
+                                barge_in_from_thinking_or_tool = batch.response_in_progress
+                                    || !batch.unanswered_call_ids.is_empty();
+                                batch.on_barge_in();
+                            } else {
+                                drop_stale_input_event = true;
+                            }
+                        }
+                        Some("input_audio_buffer.speech_stopped") => {
+                            if self.input_asr.lock().unwrap().on_speech_stopped(item_id) {
+                                self.audio_bytes_since_commit.store(0, Ordering::Release);
+                            } else {
+                                drop_stale_input_event = true;
+                            }
+                        }
+                        Some("input_audio_buffer.committed") => {
+                            if self
+                                .input_asr
+                                .lock()
+                                .unwrap()
+                                .on_committed(item_id, previous_item_id)
+                            {
+                                self.audio_bytes_since_commit.store(0, Ordering::Release);
+                            }
+                        }
+                        Some("response.created") => {
+                            let mut batch = self.tool_batch.lock().unwrap();
+                            let mut asr = self.input_asr.lock().unwrap();
+                            batch.reset_for_new_response();
+                            asr.on_response_created();
+                        }
+                        _ => {}
                     }
-                    if parsed_ev_type == Some("response.created") {
-                        self.tool_batch.lock().unwrap().reset_for_new_response();
+                    if drop_stale_input_event {
+                        continue;
                     }
                     let mut seen = self.seen_tool_calls.lock().await;
                     let raw_events = parse_grok_frame_with_state(
@@ -1267,6 +1708,24 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         Some(&self.tool_call_in_response),
                     );
                     drop(seen);
+                    if parsed_ev_type
+                        == Some("conversation.item.input_audio_transcription.completed")
+                        && !raw_events.is_empty()
+                    {
+                        let accepted = self
+                            .input_asr
+                            .lock()
+                            .unwrap()
+                            .accept_transcription_completed(item_id);
+                        if !accepted {
+                            log::info!(
+                                event = "xai_grok_stale_input_transcript_dropped",
+                                has_item_id = item_id.is_some();
+                                "dropped superseded or late Grok input transcription"
+                            );
+                            continue;
+                        }
+                    }
                     let mut events = Vec::with_capacity(raw_events.len() + 1);
                     {
                         let mut batch = self.tool_batch.lock().unwrap();
@@ -1292,10 +1751,16 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             .and_then(|r| r.get("status"))
                             .and_then(Value::as_str);
                         let aborted = matches!(status, Some("cancelled" | "failed" | "incomplete"));
+                        let is_tool_subturn = parsed
+                            .as_ref()
+                            .is_some_and(response_done_has_function_call)
+                            || !events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete));
                         let (flushed_calls, ready, was_aborted, was_locally_aborted) = {
                             let mut batch = self.tool_batch.lock().unwrap();
+                            let mut asr = self.input_asr.lock().unwrap();
                             let locally_aborted = batch.response_aborted;
                             let (flushed, ready, was_aborted) = batch.on_response_done(aborted);
+                            asr.on_response_done(was_aborted, !was_aborted && !is_tool_subturn);
                             (flushed, ready, was_aborted, locally_aborted)
                         };
                         if was_locally_aborted
@@ -2489,5 +2954,624 @@ mod tests {
         sess.close().await.unwrap();
         server.await.unwrap();
         received_types.lock().unwrap().clone()
+    }
+
+    async fn accept_grok_loopback(
+        listener: TcpListener,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
+            if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                resp.headers_mut()
+                    .insert("sec-websocket-protocol", proto.clone());
+            }
+            Ok(resp)
+        })
+        .await
+        .unwrap();
+        let _update = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({"type": "session.updated"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws
+    }
+
+    async fn connect_grok_loopback(addr: std::net::SocketAddr) -> GrokRealtimeVoiceSession {
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_XAI_LIVE_MODEL.into(),
+            system_instruction: "Be brief.".into(),
+            voice: DEFAULT_XAI_LIVE_VOICE.into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let session = GrokRealtimeVoiceSession::connect_with_client_secret(
+            &format!("ws://{addr}/realtime"),
+            "test-secret",
+            cfg,
+            XaiVoiceConnectOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::SessionReady)
+        ));
+        session
+    }
+
+    #[test]
+    fn grok_input_asr_state_bounds_history_and_handles_item_ordering_and_repeats() {
+        let mut asr = GrokInputAsrState::default();
+
+        // Raw Grok order: ASR arrives before speech_stopped and committed for the same item_id.
+        assert!(asr.on_speech_started(Some("i1"), false, false));
+        assert!(asr.accept_transcription_completed(Some("i1")));
+        assert!(asr.on_speech_stopped(Some("i1")));
+        assert!(asr.on_committed(Some("i1"), None));
+        asr.on_response_created();
+        asr.on_response_done(false, true);
+        // Duplicate completion after normal turn completion must be rejected.
+        assert!(!asr.accept_transcription_completed(Some("i1")));
+
+        // Committed before speech_stopped with repeated item_id + previous_item_id.
+        assert!(asr.on_speech_started(Some("i2"), false, false));
+        assert!(asr.on_committed(Some("i2"), Some("i1")));
+        assert!(asr.on_speech_stopped(Some("i2")));
+        // Late out-of-order frames for superseded i1 cannot revive i1.
+        assert!(!asr.on_speech_stopped(Some("i1")));
+        assert!(!asr.on_committed(Some("i1"), None));
+        assert!(!asr.on_speech_started(Some("i1"), false, false));
+        assert!(!asr.accept_transcription_completed(Some("i1")));
+        // Normal response completion keeps pending ASR for i2 valid.
+        asr.on_response_created();
+        asr.on_response_done(false, true);
+        assert!(asr.accept_transcription_completed(Some("i2")));
+
+        // Server barge-in during response: trailing cancelled response.done must NOT invalidate i4.
+        assert!(asr.on_speech_started(Some("i3"), false, false));
+        assert!(asr.on_speech_stopped(Some("i3")));
+        asr.on_response_created();
+        assert!(asr.on_speech_started(Some("i4"), true, true));
+        asr.on_response_done(true, false);
+        assert!(!asr.accept_transcription_completed(Some("i3")));
+        assert!(asr.accept_transcription_completed(Some("i4")));
+
+        // Bounded superseded history: feeding > 2x cap never exceeds MAX_TRACKED_INPUT_ITEMS,
+        // and even evicted old IDs remain rejected while a newer active ID is tracked.
+        for idx in 0..(MAX_TRACKED_INPUT_ITEMS * 2) {
+            let id = format!("turn_{idx}");
+            assert!(asr.on_speech_started(Some(&id), false, false));
+            assert!(asr.on_speech_stopped(Some(&id)));
+        }
+        assert_eq!(asr.superseded_item_ids.len(), MAX_TRACKED_INPUT_ITEMS);
+        assert!(!asr.accept_transcription_completed(Some("turn_0")));
+        let latest = format!("turn_{}", MAX_TRACKED_INPUT_ITEMS * 2 - 1);
+        assert!(asr.accept_transcription_completed(Some(&latest)));
+    }
+
+    #[tokio::test]
+    async fn grok_barge_in_and_local_interrupt_reject_late_previous_asr_and_accept_fresh_turn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (step_tx, mut step_rx) = tokio::sync::mpsc::channel::<u8>(4);
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            let audio_b64 = BASE64_STANDARD.encode([1u8, 2, 3, 4]);
+
+            // Part A: Server barge-in while Turn 1 response is speaking, followed by delayed
+            // Turn 1 ASR + stale stop/commit, then fresh Turn 2.
+            for frame in [
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "item_1"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item_1"}),
+                json!({"type": "input_audio_buffer.committed", "item_id": "item_1"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio.delta", "delta": audio_b64}),
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "item_2"}),
+                json!({"type": "response.done", "response": {"status": "cancelled"}}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "item_1",
+                    "transcript": "Stale turn one"
+                }),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item_1"}),
+                json!({"type": "input_audio_buffer.committed", "item_id": "item_1"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item_2"}),
+                json!({
+                    "type": "input_audio_buffer.committed",
+                    "item_id": "item_2",
+                    "previous_item_id": "item_1"
+                }),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "item_2",
+                    "transcript": "Fresh turn two"
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            // Part B: Local interrupt() during Turn 3 response, delayed Turn 3 ASR, then fresh
+            // Turn 4 where raw Grok emits ASR before speech_stopped.
+            assert_eq!(step_rx.recv().await, Some(1));
+            for frame in [
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "item_3"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item_3"}),
+                json!({"type": "input_audio_buffer.committed", "item_id": "item_3"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio.delta", "delta": audio_b64}),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            let cancel_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let cancel_json: Value = serde_json::from_str(&cancel_txt).unwrap();
+            assert_eq!(cancel_json["type"], "response.cancel");
+
+            for frame in [
+                json!({"type": "response.done", "response": {"status": "cancelled"}}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "item_3",
+                    "transcript": "Stale interrupted turn three"
+                }),
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "item_4"}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "item_4",
+                    "transcript": "Fresh turn four early"
+                }),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "item_4"}),
+                json!({
+                    "type": "input_audio_buffer.committed",
+                    "item_id": "item_4",
+                    "previous_item_id": "item_3"
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::AudioPcm24k(_))
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::Interrupted)
+        ));
+        // Late Turn 1 ASR + stale Turn 1 speech_stopped must be dropped cleanly before Turn 2.
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscript(ref t)) if t == "Fresh turn two"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscriptComplete(Some(ref t))) if t == "Fresh turn two"
+        ));
+
+        step_tx.send(1).await.unwrap();
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::AudioPcm24k(_))
+        ));
+
+        session.interrupt().await.unwrap();
+
+        // Stale Turn 3 ASR after interrupt() must be dropped; Turn 4 early ASR before
+        // speech_stopped must pass through intact.
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscript(ref t)) if t == "Fresh turn four early"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscriptComplete(Some(ref t))) if t == "Fresh turn four early"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_no_id_loopback_rejects_late_asr_after_barge_in_and_preserves_valid_no_id_turns() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (step_tx, mut step_rx) = tokio::sync::mpsc::channel::<u8>(4);
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            let audio_b64 = BASE64_STANDARD.encode([3u8, 4, 5, 6]);
+
+            // 1. Valid no-ID turn whose ASR arrives AFTER normal response.done(completed).
+            for frame in [
+                json!({"type": "input_audio_buffer.speech_started"}),
+                json!({"type": "input_audio_buffer.speech_stopped"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio.delta", "delta": audio_b64}),
+                json!({"type": "response.done", "response": {"status": "completed"}}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": "Valid post-normal no-id turn"
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            // 2. Server barge-in without IDs: late un-ID'd ASR before Turn 3 speech_stopped
+            //    must be rejected; fresh un-ID'd ASR after speech_stopped must be accepted.
+            for frame in [
+                json!({"type": "input_audio_buffer.speech_started"}),
+                json!({"type": "input_audio_buffer.speech_stopped"}),
+                json!({"type": "input_audio_buffer.committed"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio.delta", "delta": audio_b64}),
+                json!({"type": "input_audio_buffer.speech_started"}),
+                json!({"type": "response.done", "response": {"status": "cancelled"}}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": "Stale no-id after server barge-in"
+                }),
+                json!({"type": "input_audio_buffer.speech_stopped"}),
+                json!({"type": "input_audio_buffer.committed"}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": "Fresh no-id after server barge-in"
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            // 3. Local interrupt() without IDs: late un-ID'd ASR before fresh speech must drop.
+            assert_eq!(step_rx.recv().await, Some(1));
+            for frame in [
+                json!({"type": "input_audio_buffer.speech_started"}),
+                json!({"type": "input_audio_buffer.speech_stopped"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio.delta", "delta": audio_b64}),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let cancel_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&cancel_txt).unwrap()["type"],
+                "response.cancel"
+            );
+            for frame in [
+                json!({"type": "response.done", "response": {"status": "cancelled"}}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": "Stale no-id after local interrupt"
+                }),
+                json!({"type": "input_audio_buffer.speech_started"}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": "Stale no-id before fresh speech_stopped"
+                }),
+                json!({"type": "input_audio_buffer.speech_stopped"}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": "Fresh no-id after local interrupt"
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+
+        // 1. Valid post-normal no-ID turn.
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::AudioPcm24k(_))
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::TurnComplete)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscript(ref t)) if t == "Valid post-normal no-id turn"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscriptComplete(Some(ref t)))
+                if t == "Valid post-normal no-id turn"
+        ));
+
+        // 2. Server barge-in without IDs.
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::AudioPcm24k(_))
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::Interrupted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscript(ref t)) if t == "Fresh no-id after server barge-in"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscriptComplete(Some(ref t)))
+                if t == "Fresh no-id after server barge-in"
+        ));
+
+        // 3. Local interrupt without IDs.
+        step_tx.send(1).await.unwrap();
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::AudioPcm24k(_))
+        ));
+        session.interrupt().await.unwrap();
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscript(ref t)) if t == "Fresh no-id after local interrupt"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscriptComplete(Some(ref t)))
+                if t == "Fresh no-id after local interrupt"
+        ));
+
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_aborted_vs_normal_response_cancellation_and_valid_early_asr_sequences() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+
+            for frame in [
+                // 1. Server-cancelled response (no prior speech_started barge-in) must invalidate
+                //    late ASR for c1.
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "c1"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "c1"}),
+                json!({"type": "input_audio_buffer.committed", "item_id": "c1"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.done", "response": {"status": "cancelled"}}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "c1",
+                    "transcript": "Cancelled turn stale"
+                }),
+                // 2. Valid raw Grok turn where ASR arrives BEFORE speech_stopped and committed.
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "v1"}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "v1",
+                    "transcript": "Early raw Grok turn"
+                }),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "v1"}),
+                json!({
+                    "type": "input_audio_buffer.committed",
+                    "item_id": "v1",
+                    "previous_item_id": "c1"
+                }),
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio_transcript.delta", "delta": "Reply one"}),
+                json!({"type": "response.done", "response": {"status": "completed"}}),
+                // 3. Failed response must also reject late ASR for f1.
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "f1"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "f1"}),
+                json!({"type": "response.created"}),
+                json!({
+                    "type": "response.done",
+                    "response": {
+                        "status": "failed",
+                        "status_details": {"error": {"message": "upstream failure"}}
+                    }
+                }),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "f1",
+                    "transcript": "Failed turn stale"
+                }),
+                // 4. Valid turn with committed BEFORE speech_stopped and ASR AFTER normal
+                //    response.done(completed); duplicate late v1 must be dropped.
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "v2"}),
+                json!({
+                    "type": "input_audio_buffer.committed",
+                    "item_id": "v2",
+                    "previous_item_id": "v1"
+                }),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "v2"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio_transcript.delta", "delta": "Reply two"}),
+                json!({"type": "response.done", "response": {"status": "completed"}}),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "v1",
+                    "transcript": "Duplicate superseded v1"
+                }),
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "v2",
+                    "transcript": "Valid post-normal v2"
+                }),
+            ] {
+                ws.send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+
+        // 1. Cancelled turn c1: no "Cancelled turn stale" transcript leaks.
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::TurnComplete)
+        ));
+
+        // 2. Valid early ASR turn v1.
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscript(ref t)) if t == "Early raw Grok turn"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscriptComplete(Some(ref t))) if t == "Early raw Grok turn"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::OutputTranscript(ref t)) if t == "Reply one"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::TurnComplete)
+        ));
+
+        // 3. Failed turn f1: error surfaces, late ASR dropped.
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::Error(ref msg)) if msg == "upstream failure"
+        ));
+
+        // 4. Valid turn v2 (committed before speech_stopped, ASR after normal response.done).
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechStarted)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputSpeechEnded)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::OutputTranscript(ref t)) if t == "Reply two"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::TurnComplete)
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscript(ref t)) if t == "Valid post-normal v2"
+        ));
+        assert!(matches!(
+            session.next_event(Duration::from_secs(2)).await.unwrap(),
+            Some(VoiceEvent::InputTranscriptComplete(Some(ref t))) if t == "Valid post-normal v2"
+        ));
+
+        session.close().await.unwrap();
+        server.await.unwrap();
     }
 }
