@@ -54,13 +54,15 @@ python3 tools/quack-room-eval.py --self-test --json
 
 For a signed-in synthetic test add `--live --quackctl "$ctl" --state-dir "$state" --dialogue-fixtures "$fixtures"` to field evaluation. It selects an affected model and scene from the counters. Report `skipped_depleted` separately, keep evaluating other models and never turn an unavailable test into a pass.
 
-The [dialogue runner](../../../tools/quack-dialogue-eval.py) uses real transports, a virtual speaker and isolated tools. Prepare each profile once on macOS. Keep its manifest and WAV files together. Use different directories for the default suite, `--interactions` and `--pronunciation`. Apply the same profile flag when preparing, auditing and replaying. Only synthetic material belongs in these directories.
+The [dialogue runner](../../../tools/quack-dialogue-eval.py) uses real transports, a virtual speaker and isolated tools. Prepare each profile once on macOS. Keep its manifest and WAV files together. Use different directories for the default suite, `--interactions`, `--pronunciation` and `--choices`. Apply the same profile flag when preparing, auditing and replaying. Only synthetic material belongs in these directories.
 
 ```sh
 python3 tools/quack-dialogue-eval.py --prepare --fixtures "$fixtures"
 python3 tools/quack-dialogue-eval.py --audit-inputs --fixtures "$fixtures" --asr-dir "$whisper" --json
 python3 tools/quack-dialogue-eval.py --live --model "$model" --quackctl "$ctl" --state-dir "$state" --fixtures "$fixtures" --json
 ```
+
+Use [`--choices`](../../../eval/dialogue-choices.json) to isolate spoken selections. A fresh connection sees only the numbered labels of the current synthetic frame. Score the first final transcript with the actual game resolver, including an unrelated timer request. Measure the time to final words separately from narration and playback, which the simulator verifies through its silent mixer.
 
 Compare `grok-voice-latest` and `gpt-live-1.1-codex` on identical fixture digests. Inspect raw actions, projected outcomes, missing turns, actual timer state, selected recording and time from the last input sample to the first voiced frame or action. Add `--asr-dir` to check generated speech independently. A tool receipt alone cannot verify the result heard in a room.
 

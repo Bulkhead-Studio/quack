@@ -4048,9 +4048,12 @@ impl QuackApplianceController {
                     !finalized_input && admission == Admission::NativeRequest
                         && *at > tokio::time::Instant::now()
                 });
-                let awaiting_words = (session.requires_transcribed_input() || activity_input.presented())
+                let quoted = word_game.awaiting_cue()
+                    || (!heard.is_empty() && !finalized_input
+                        && quack_agent::voice::spoken::WordGame::setup_prefix(&heard));
+                let awaiting_words = (session.requires_transcribed_input() || activity_input.presented() || quoted)
                     && !((admission == Admission::NativeRequest && revision_deadline.is_none()
-                            && !activity_input.presented())
+                            && !activity_input.presented() && !quoted)
                         || (admission.allows_reply() && saw_user_input_transcript && finalized_input))
                     && !proactive_prompt_sent_in_turn
                     && !awaiting_unvoiced_tool_rotation_reply;
@@ -5493,7 +5496,9 @@ impl QuackApplianceController {
                             }
                             finalized_input = true;
                             prefetch_deadline = None;
-                            if session.requires_transcribed_input() || activity_input.presented() {
+                            if session.requires_transcribed_input() || activity_input.presented()
+                                || word_game.awaiting_cue() || quack_agent::voice::spoken::WordGame::setup_prefix(&heard)
+                            {
                                 admission = admit(&heard, &runtime.ctx.locale().spoken_languages,
                                     provider_turn > 0, asked_a_question,
                                     admission == Admission::NativeRequest && !self_echo_suppressed_in_turn);

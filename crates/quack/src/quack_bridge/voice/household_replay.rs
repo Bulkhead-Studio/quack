@@ -126,17 +126,17 @@ fn quoted_game_cues_never_act_on_appliances_or_start_a_countdown() {
     for (rule, cue, answer) in [
         (
             "When I say set a timer for two minutes, say rocket.",
-            "Set a timer for two minutes!",
+            "Set a timer for 2 minutes!",
             "Rocket!",
         ),
         (
             "כשאני אומר הפעל טיימר לשתי דקות, תגיד חללית.",
-            "הפעל טיימר לשתי דקות",
+            "הפעל טיימר ל-2 דקות",
             "חללית!",
         ),
         (
             "Когда я скажу поставь таймер на две минуты, отвечай ракета.",
-            "Поставь таймер на две минуты!",
+            "Поставь таймер на 2 минуты!",
             "Ракета!",
         ),
     ] {
@@ -158,12 +158,14 @@ fn quoted_game_cues_never_act_on_appliances_or_start_a_countdown() {
             let _ = player.render_frames(960, 2);
             !controller.runtime().ctx.traces.recent(1).is_empty()
         }));
-        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(cue.into())));
+        // A speculative native handoff can precede the final transcript.
+        session.push_ok(VoiceEvent::InputDelegated);
         session.push_ok(VoiceEvent::ToolCall {
             call_id: "cue".into(),
             name: "timer".into(),
             arguments: json!({"action":"set","duration_secs":120}),
         });
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(cue.into())));
         assert!(wait_until(DEADLINE, || session
             .tool_response_count
             .load(Ordering::Acquire)

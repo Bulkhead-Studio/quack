@@ -15,20 +15,58 @@ pub struct WordGame {
 const MAX_CUE_BYTES: usize = 128;
 const MAX_CUE_WORDS: usize = 12;
 
-// Remove points before tokenizing so Hebrew vowels stay inside words.
 fn normalize(text: &str) -> Option<String> {
-    if text.len() > 1024 {
-        return None;
+    (text.len() <= 1024).then(|| super::key(text))
+}
+
+// Recognizers freely alternate cardinals and digits. Use the countdown
+// vocabulary so a command the appliance understands stays a quoted cue.
+// Preserve separate numeric fields, including decimal components. Never
+// fuzzy-match a changed quantity, verb, unit, label or negation.
+fn numeric_cue(text: &str) -> String {
+    use crate::voice::countdown::quantity;
+    let mut input = text.split_whitespace().peekable();
+    let mut output = Vec::new();
+    let mut timer = false;
+    while let Some(mut word) = input.next() {
+        if timer && word == "ל" && input.peek().is_some_and(|w| quantity(w).is_some()) {
+            word = input.next().unwrap();
+        }
+        if timer
+            && let Some(n) = word.strip_prefix('ל')
+            && quantity(n).is_some()
+        {
+            word = n;
+        }
+        timer = word == "טיימר";
+        if matches!(word, "a" | "an" | "the") && input.peek() == Some(&"timer") {
+            continue;
+        }
+        let value = if matches!(word, "a" | "an")
+            && !matches!(input.peek(), Some(&"second" | &"minute" | &"hour"))
+        {
+            None
+        } else {
+            quantity(word)
+        };
+        if let Some(mut n) = value {
+            if (20..=90).contains(&n)
+                && n % 10 == 0
+                && word.chars().all(char::is_alphabetic)
+                && let Some(&next) = input.peek()
+                && !matches!(next, "a" | "an")
+                && next.chars().all(char::is_alphabetic)
+                && let Some(unit @ 1..=9) = quantity(next.strip_prefix('ו').unwrap_or(next))
+            {
+                n += unit;
+                input.next();
+            }
+            output.push(n.to_string());
+        } else {
+            output.push(word.to_owned());
+        }
     }
-    let mut plain = text.to_owned();
-    plain.retain(|ch| {
-        !matches!(
-            ch,
-            '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}'
-                | '\u{05c4}'..='\u{05c5}' | '\u{05c7}' | '\u{0301}' | '\u{0308}'
-        )
-    });
-    Some(super::key(&plain).replace('ё', "е"))
+    output.join(" ")
 }
 
 enum Rule {
@@ -235,6 +273,8 @@ impl WordGame {
                 || (prefix && (a.starts_with(&b) || a.replace("מוזיקה", "מוסיקה").starts_with(&b)))
         };
         agrees(spoken, normal)
+            || ((spoken.chars().any(char::is_numeric) || normal.chars().any(char::is_numeric))
+                && agrees(&numeric_cue(spoken), &numeric_cue(normal)))
             || matches!((control(spoken, false), control(normal, prefix)),
                 (Some((a, left)), Some((b, right))) if a == b && agrees(left, right))
     }
@@ -257,6 +297,14 @@ impl WordGame {
         })
     }
 
+    /// Native calls can race the first transcript. Until the rule expires,
+    /// a quoted command and a genuine request need words to distinguish them.
+    pub fn awaiting_cue(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(60))
+    }
+
     pub fn holds_prefix(&self, text: &str) -> bool {
         self.active.is_some() && normalize(text).is_some_and(|s| self.matches(&s, true))
     }
@@ -271,6 +319,63 @@ impl WordGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_cue_equivalence_never_applies_the_example_command() {
+        for (rule, same, different) in [
+            (
+                "When I say set a timer for seven minutes, just say rainbow.",
+                "Set a timer for 7 minutes",
+                "Set a timer for 17 minutes",
+            ),
+            (
+                "When I say set a timer for 7 minutes, say rainbow.",
+                "Set a timer for seven minutes",
+                "Set a timer for seven seconds",
+            ),
+            (
+                "כשאני אומר שים טיימר לשבע דקות אתה תגיד קשת",
+                "שים טיימר ל-7 דקות",
+                "שים טיימר ל-8 דקות",
+            ),
+            (
+                "כשאני אומר שים טיימר ל7 דקות, תגיד קשת",
+                "שים טיימר לשבע דקות",
+                "שים טיימר לשבע דקות וחצי",
+            ),
+            (
+                "Когда я скажу поставь таймер на семь минут, а ты отвечай радуга.",
+                "Поставь таймер на 7 минут.",
+                "Поставь таймер на 7 минут для чая",
+            ),
+            (
+                "Когда я скажу поставь таймер на 7 минут, скажи радуга.",
+                "Поставь таймер на семь минут",
+                "Не поставь таймер на семь минут",
+            ),
+            (
+                "When I say set a timer for 1.5 minutes, say rainbow.",
+                "Set a timer for 1.5 minutes",
+                "Set a timer for 15 minutes",
+            ),
+            (
+                "When I say set a timer for twenty five minutes, say rainbow.",
+                "Set a timer for 25 minutes",
+                "Set a timer for twenty minutes",
+            ),
+        ] {
+            let mut game = WordGame::default();
+            assert!(!game.protects(same));
+            game.observe(rule);
+            assert!(game.holds_prefix(same), "{same}");
+            assert!(game.protects(same), "{same}");
+            game.observe(same);
+            assert!(game.protects(same));
+            assert!(!game.protects(different));
+            game.observe(different);
+            assert!(!game.protects(same));
+        }
+    }
 
     #[test]
     fn a_word_game_guards_only_its_own_cue_until_a_real_request_or_timeout() {

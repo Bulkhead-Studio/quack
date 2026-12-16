@@ -2525,6 +2525,11 @@ async fn run_webrtc_pump(
                                                         &a.asr_norm,
                                                     )
                                             });
+                                        if let Some(trimmed) = effective_user {
+                                            // A native handoff can finish before ASR. Retire
+                                            // an unrelated rule on either completion path.
+                                            word_game.observe(trimmed);
+                                        }
                                         if !revised_timer && (matches_recent || matches_active) {
                                             // Late `turn.done { role: "user" }` for the already
                                             // delegated native turn: preserve `pending_turn_complete_at`,
@@ -2547,7 +2552,6 @@ async fn run_webrtc_pump(
                                             pending_user = PendingUserTranscript::default();
                                         } else if let Some(trimmed) = effective_user {
                                             playout = None;
-                                            word_game.observe(trimmed);
                                             sound_focus.observe(trimmed);
                                             let withdrawn = crate::voice::spoken::veto_countdown(trimmed);
                                             if withdrawn {
@@ -2609,7 +2613,7 @@ async fn run_webrtc_pump(
                                             // A fresh withdrawal can retire a pending timer even
                                             // when the new turn needs no tool recovery of its own.
                                             if active_delegation.as_ref().is_some_and(|a|
-                                                recover || a.timer.active())
+                                                recover || a.timer.active() || word_game.protects(trimmed))
                                             {
                                                 delegation_generation = delegation_generation.wrapping_add(1);
                                                 if let Some(prev) = active_brain_task.take() {
@@ -2819,6 +2823,10 @@ async fn run_webrtc_pump(
                                             PendingUserTranscript::has_text(&explicit_text);
                                         if word_game.protects(&pending_user.text)
                                             || word_game.protects(&explicit_text)
+                                            || (pending_user.streaming()
+                                                && crate::voice::spoken::WordGame::setup_prefix(
+                                                    &pending_user.text,
+                                                ))
                                         {
                                             // A game cue may literally be a delegated command.
                                             // Leave the direct reply open and skip all tools.

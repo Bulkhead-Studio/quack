@@ -433,6 +433,13 @@ impl SpikeCapture {
     /// Observe admission without changing the provider's event stream or fake tool
     /// settlement. A late transcript cannot retroactively suppress an exposed action.
     fn observe_admission(&mut self, native: bool, ms: u64) {
+        if native
+            && self.final_input_text_ms.is_none()
+            && (self.word_game.awaiting_cue()
+                || crate::voice::spoken::WordGame::setup_prefix(&self.input_transcript))
+        {
+            return;
+        }
         let spoken = ["en".to_owned(), "he".to_owned(), "ru".to_owned()];
         self.admission = if native && self.final_input_text_ms.is_none() {
             Admission::delegated_prefix(
@@ -1753,6 +1760,25 @@ mod spike_tests {
                 "{partial:?} -> {final_at}"
             );
         }
+    }
+
+    #[test]
+    fn game_handoffs_remain_provisional_until_the_quoted_words_arrive() {
+        let mut trace = SpikeCapture {
+            dialogue: true,
+            ..Default::default()
+        };
+        trace
+            .word_game
+            .observe("When I say set a timer for seven minutes, say rainbow");
+        trace.observe_admission(true, 400);
+        trace.observe_response(500);
+        assert!(!trace.response_released);
+        trace.input_transcript = "Set a timer for 7 minutes".into();
+        trace.final_input_text_ms = Some(660);
+        trace.observe_admission(false, 660);
+        assert_eq!(trace.granted_ms, Some(660));
+        assert!(trace.word_game.protects(&trace.input_transcript));
     }
 
     #[test]
