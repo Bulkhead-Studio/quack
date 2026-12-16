@@ -8,6 +8,7 @@
 //! physical speaker. All PCM16 audio is read from / written to WAV files on disk and inspected
 //! programmatically (sample count, duration, RMS energy).
 
+pub(crate) mod countdown;
 pub mod room;
 
 use std::collections::{HashSet, VecDeque};

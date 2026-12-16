@@ -2783,6 +2783,12 @@ async fn run_webrtc_pump(
                                             );
                                             let input_items: Vec<Value> =
                                                 brain_history.iter().cloned().collect();
+                                            // Only an actual, complete native handoff can request
+                                            // a local countdown. ID-only partials still need a brain.
+                                            let countdown = (has_explicit || current.finalized)
+                                                .then(|| local_reply::delegated_countdown(
+                                                    &user_request, &brain_client.tools_json,
+                                                )).flatten();
 
                                             active_delegation = Some(ActiveDelegation {
                                                 delegation_id: del_id.clone(),
@@ -2798,7 +2804,13 @@ async fn run_webrtc_pump(
                                             let client = Arc::clone(&brain_client);
                                             let tx = brain_tx.clone();
                                             active_brain_task = Some(tokio::spawn(async move {
-                                                let result = client.run_step(&input_items).await;
+                                                let result = if let Some(step) = countdown {
+                                                    log::info!(event = "codex_countdown_delegated";
+                                                        "Submitted one declared countdown without an extra reasoning step");
+                                                    Ok(step)
+                                                } else {
+                                                    client.run_step(&input_items).await
+                                                };
                                                 let _ = tx
                                                     .send(BrainAsyncMsg::StepResult {
                                                         delegation_id: del_id,

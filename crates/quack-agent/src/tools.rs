@@ -10940,13 +10940,9 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
         return Some(("sounds.play".into(), json!({ "subject": "lion" })));
     }
 
-    // Timers (EN / HE / RU)
-    if lower.contains("timer") || lower.contains("טיימר") || lower.contains("таймер") {
-        let secs = parse_timer_seconds(&lower).unwrap_or(180);
-        return Some((
-            "timer.set".into(),
-            json!({ "duration_secs": secs, "label": "timer" }),
-        ));
+    // Mentions, cancellations and incomplete commands cannot create timers.
+    if let Some(timer) = crate::voice::countdown::explicit_countdown(&lower) {
+        return Some(("timer.set".into(), json!({"duration_secs":timer.seconds})));
     }
 
     // Settings undo / patch
@@ -11023,43 +11019,6 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
     }
 
     None
-}
-
-fn parse_timer_seconds(lower: &str) -> Option<u64> {
-    if let Some(n) = extract_first_u64(lower) {
-        if lower.contains("sec") || lower.contains("שני") || lower.contains("секунд") {
-            return Some(n);
-        }
-        return Some(n.saturating_mul(60));
-    }
-    for (word, mins) in [
-        ("one", 1),
-        ("two", 2),
-        ("three", 3),
-        ("five", 5),
-        ("ten", 10),
-        ("שלוש", 3),
-        ("חמש", 5),
-        ("три", 3),
-        ("пять", 5),
-    ] {
-        if lower.contains(word) {
-            return Some(mins * 60);
-        }
-    }
-    None
-}
-
-fn extract_first_u64(s: &str) -> Option<u64> {
-    let mut digits = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else if !digits.is_empty() {
-            break;
-        }
-    }
-    digits.parse().ok()
 }
 
 fn summarize_tool_reply(tool: &str, res: &ToolInvocationResult, lang: &str) -> String {
@@ -12099,6 +12058,28 @@ mod tests {
     #[test]
     fn offline_volume_mention_does_not_mutate_settings() {
         assert!(route_utterance_to_tool("I was reading volume 7", false).is_none());
+    }
+
+    #[test]
+    fn a_timer_mention_is_not_permission_to_start_a_default_countdown() {
+        for phrase in [
+            "Is my timer running?", "I left the timer by the stove", "Cancel my timer",
+            "Set a timer", "Don't set a timer for three minutes", "Set a timer for 0 minutes",
+            "Set a timer for 1.5 hours", "Start a timer for 3 minutes, no make it four",
+            "תבטל את הטיימר", "כמה זמן נשאר בטיימר", "Отмени таймер", "Таймер уже закончился",
+        ] {
+            assert!(!matches!(route_utterance_to_tool(phrase, false), Some((t, _)) if t == "timer.set"),
+                "fabricated a timer for {phrase}");
+        }
+        for (phrase, duration) in [
+            ("Start a seven minute timer",420), ("Set a timer for 2 hours",7200),
+            ("Set a timer for 42 seconds",42), ("תפעיל טיימר לארבע דקות",240),
+            ("Поставь таймер на восемь секунд",8),
+        ] {
+            let (tool, args) = route_utterance_to_tool(phrase, false).unwrap();
+            assert_eq!(tool, "timer.set");
+            assert_eq!(args["duration_secs"], duration);
+        }
     }
 
     #[tokio::test]

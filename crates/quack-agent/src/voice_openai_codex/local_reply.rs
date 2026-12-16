@@ -6,6 +6,7 @@
 //! checks permissions, availability, ownership and interruption before acting.
 
 use super::{BrainFunctionCall, BrainStepOutput, RECOVERY_BRAIN_NOTE, normalize_utterance_key};
+use crate::voice::countdown::explicit_countdown;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
@@ -279,57 +280,31 @@ fn format_temperature(data: &Value, language: Language) -> Option<String> {
     Some(format!("{prefix} {}{unit}.", temperature.round() as i32))
 }
 
-// No model bypass for mutations. Confirm one successful anonymous countdown
-// after the returned duration agrees with the model's actual submitted call.
-fn timer_ack(key: &str, args: &Value, data: &Value) -> Option<String> {
+/// Confirm a returned countdown only if the original utterance, the actual
+/// submitted call and the committed receipt all agree.
+fn timer_ack(request: &str, args: &Value, data: &Value) -> Option<String> {
     let timer = &data["timer"];
+    let parsed = explicit_countdown(request)?;
     if args["action"] != "set"
-        || args.get("label").is_some()
-        || timer["id"].as_str()?.trim().is_empty()
-        || timer["duration_secs"] != args["duration_secs"]
-    {
-        return None;
-    }
-    let secs = timer["duration_secs"].as_u64()?;
-    if !(1..=86_400).contains(&secs) || key.split_whitespace().count() > 9 {
-        return None;
-    }
-    let words: Vec<_> = key.split_whitespace().collect();
-    let (lang, units) = match words.as_slice() {
-        ["set" | "start", "a" | "the", "timer", ..] | ["set" | "start", "timer", ..] => (
-            Language::English,
-            &["minute", "minutes", "second", "seconds", "hour", "hours"][..],
-        ),
-        ["תפעיל" | "שים" | "הפעל" | "תתחיל", "טיימר", ..] => (
-            Language::Hebrew,
-            &["דקה", "דקות", "שניות", "שעה", "שעות"][..],
-        ),
-        ["поставь" | "установи" | "запусти", "таймер", ..] => (
-            Language::Russian,
-            &[
-                "секунд",
-                "секунды",
-                "секунду",
-                "минут",
-                "минуты",
-                "минуту",
-                "час",
-                "часа",
-                "часов",
-            ][..],
-        ),
-        _ => return None,
-    };
-    if !units.contains(words.last()?)
-        || words.iter().any(|w| {
-            matches!(
-                *w,
-                "and" | "then" | "also" | "и" | "потом" | "וגם" | "ואז" | "עוד" | "но" | "but"
+        || args.get("label").is_some_and(|s| {
+            !matches!(
+                s.as_str().map(str::trim).map(str::to_lowercase).as_deref(),
+                Some("" | "timer" | "таймер" | "טיימר")
             )
         })
+        || timer["id"].as_str()?.trim().is_empty()
+        || timer["duration_secs"] != args["duration_secs"]
+        || timer["duration_secs"].as_u64()? != parsed.seconds
     {
         return None;
     }
+    let secs = parsed.seconds;
+    let lang = match parsed.language {
+        "en" => Language::English,
+        "he" => Language::Hebrew,
+        "ru" => Language::Russian,
+        _ => return None,
+    };
     let lang = lang.reply_language(data)?;
     let (n, unit) = if secs % 3600 == 0 {
         (secs / 3600, ["hours", "שעות", "ч."])
@@ -380,7 +355,7 @@ pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOu
         }
         let args: Value = serde_json::from_str(call["arguments"].as_str()?).ok()?;
         let text = if name == "timer" {
-            timer_ack(&key, &args, &data)?
+            timer_ack(request, &args, &data)?
         } else {
             let (tool, lang) = simple_lookup(&key)?;
             if name != tool {
@@ -415,7 +390,11 @@ pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOu
     } else {
         media_call(request, &key, tools)?
     };
-    Some(BrainStepOutput {
+    Some(single_call(name, arguments))
+}
+
+fn single_call(name: &str, arguments: Value) -> BrainStepOutput {
+    BrainStepOutput {
         function_calls: vec![BrainFunctionCall {
             call_id: format!("local_{}", uuid::Uuid::new_v4().simple()),
             name: name.into(),
@@ -423,7 +402,24 @@ pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOu
             arguments,
         }],
         ..Default::default()
-    })
+    }
+}
+
+/// This is called only on an actual model delegation, never on a transcript
+/// fragment, an automatic recovery, or a follow-up reasoning step.
+pub(super) fn delegated_countdown(request: &str, tools: &[Value]) -> Option<BrainStepOutput> {
+    let count = explicit_countdown(request)?;
+    let tool = tools.iter().find(|t| t["name"] == "timer")?;
+    let props = &tool["parameters"]["properties"];
+    if props["duration_secs"]["type"] != "integer"
+        || !props["action"]["enum"].as_array()?.contains(&json!("set"))
+    {
+        return None;
+    }
+    Some(single_call(
+        "timer",
+        json!({"action":"set", "duration_secs":count.seconds}),
+    ))
 }
 
 #[cfg(test)]
@@ -438,9 +434,26 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let (prompt, definitions) = build_prod_facade_spike_config(fixture.path()).unwrap();
         let tools = to_responses_tools(&definitions);
-        let sound = tools.iter().find(|t|t["name"] == "sounds").unwrap();
-        assert_eq!(sound["parameters"]["properties"]["lang"]["enum"], json!(["en","he","ru"]));
+        let sound = tools.iter().find(|t| t["name"] == "sounds").unwrap();
+        assert_eq!(
+            sound["parameters"]["properties"]["lang"]["enum"],
+            json!(["en", "he", "ru"])
+        );
         assert!(prompt.contains("(en, he, ru)"));
+        for (request, seconds) in [
+            ("Start a seven minute timer.", 420),
+            ("הפעל טיימר לחמש דקות", 300),
+            ("Поставь таймер на три минуты", 180),
+        ] {
+            let step = super::delegated_countdown(request, &tools).unwrap();
+            assert!(step.spoken_text.is_empty());
+            assert_eq!(
+                step.function_calls[0].arguments,
+                json!({"action":"set","duration_secs":seconds})
+            );
+            assert!(super::delegated_countdown(request, &[]).is_none());
+            assert!(super::local_step(&[message(request)], &tools).is_none());
+        }
         for (text, name, args) in [
             (
                 "Play Northern Skies by Maple Grove.",
@@ -679,6 +692,7 @@ mod tests {
             }
         }
         for request in [
+            "Set a timer for ten minutes",
             "Cancel the timer",
             "Set a timer for five minutes and another for two minutes",
             "Set a timer for five minutes and tell me a joke",
