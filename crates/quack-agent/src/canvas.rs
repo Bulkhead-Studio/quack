@@ -1393,13 +1393,24 @@ impl CanvasService {
             pack_id,
             BUILTIN_GUESS_SOUND_ID | BUILTIN_SOUND_MEMORY_ID | BUILTIN_DUCK_STORY_ID
         ) {
-            let sound_hits = self.sounds_index.list_library(12).unwrap_or_default();
+            let game = self.inner.lock().unwrap().next_session_id as usize;
+            let mut sound_hits = self.sounds_index.list_library(12).unwrap_or_default();
+            // Draw from beyond the first few installed packs on a replay.
+            if !sound_hits.is_empty() {
+                let start = game % sound_hits.len();
+                sound_hits.rotate_left(start);
+            }
             let mut payload = match pack_id {
                 BUILTIN_GUESS_SOUND_ID => build_sounds_quiz_pack(&sound_hits, lang),
                 BUILTIN_SOUND_MEMORY_ID => build_sounds_memory_pack(&sound_hits, lang),
                 BUILTIN_DUCK_STORY_ID => build_default_story_pack(lang),
                 _ => unreachable!(),
             };
+            // Bundled rounds and cards need variety too when there is no library.
+            if sound_hits.len() < 2 && let FastPackPayload::ChoiceQuiz(quiz) = &mut payload {
+                let start = game % quiz.rounds.len();
+                quiz.rounds.rotate_left(start);
+            }
             if char_id.is_some() {
                 payload.set_character_id(char_id);
             }
@@ -3079,30 +3090,24 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
 }
 
 fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
-    let lower = brief.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "guess the sound" | "sound quiz" | "animal sound quiz" | "נחשו את הקול" | "угадай звук"
-    ) {
-        return Some(BUILTIN_GUESS_SOUND_ID);
+    // Only a named activity is eligible. Descriptive requests still take the
+    // normal creation path. Unicode folding matters at the start of Russian speech.
+    let lower = brief.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let title = ["let's play ", "let’s play ", "play ", "open ", "tell me ",
+        "בוא נשחק ב", "בוא נשחק ", "ספר לי את ", "תפתח ",
+        "давай сыграем в ", "сыграем в ", "открой ", "расскажи "]
+        .iter().find_map(|prefix| lower.strip_prefix(prefix)).unwrap_or(&lower)
+        .trim_matches([' ', '"', '«', '»', '“', '”']);
+    match title {
+        "guess the sound" | "sound quiz" | "animal sound quiz" | "נחשו את הקול"
+        | "חידון צלילים" | "חידון קולות" | "угадай звук" | "угадай звуки"
+        | "звуковая викторина" => Some(BUILTIN_GUESS_SOUND_ID),
+        "sound memory" | "memory game" | "זיכרון קולות" | "משחק זיכרון קולות"
+        | "זכרון קולות" | "звуковая память" | "игра звуковая память" => Some(BUILTIN_SOUND_MEMORY_ID),
+        "duck story" | "little duck story" | "the little duck story" | "the little duck's adventure"
+        | "הרפתקת הברווזון" | "приключение утёнка" | "приключение утенка" => Some(BUILTIN_DUCK_STORY_ID),
+        _ => None,
     }
-    if matches!(
-        lower.as_str(),
-        "sound memory" | "memory game" | "זיכרון קולות" | "звуковая память"
-    ) {
-        return Some(BUILTIN_SOUND_MEMORY_ID);
-    }
-    if matches!(
-        lower.as_str(),
-        "duck story"
-            | "little duck story"
-            | "the little duck's adventure"
-            | "הרפתקת הברווזון"
-            | "приключение утёнка"
-    ) {
-        return Some(BUILTIN_DUCK_STORY_ID);
-    }
-    None
 }
 
 fn build_memory_deck(pairs: &[MemoryPair], seed: u64) -> Vec<MemoryCardSlot> {
@@ -3505,6 +3510,37 @@ mod tests {
         let sink = Arc::new(RecordingCanvasVoiceSink::default());
         svc.set_voice_sink(sink.clone());
         (dir, svc, sink)
+    }
+
+    #[tokio::test]
+    async fn spoken_game_requests_open_localized_offline_games_and_rotate_the_first_challenge() {
+        for (lang, quiz, memory, story) in [
+            ("en", "Let's play Guess the Sound!", "Play sound memory", "Tell me the little duck story"),
+            ("he", "בוא נשחק בחידון צלילים", "משחק זיכרון קולות", "ספר לי את הרפתקת הברווזון"),
+            ("ru", "Давай сыграем в угадай звук!", "Игра звуковая память", "Расскажи приключение утёнка"),
+        ] {
+            let (_dir, svc, _) = make_service();
+            for (name, id) in [(quiz,BUILTIN_GUESS_SOUND_ID),(memory,BUILTIN_SOUND_MEMORY_ID),
+                                (story,BUILTIN_DUCK_STORY_ID)] {
+                assert_eq!(match_builtin_shortcut(name),Some(id));
+            }
+            let mut last = None;
+            for _ in 0..4 {
+                let result = svc.show(CanvasShowRequest { brief:Some(quiz.into()),lang:Some(lang.into()),
+                    ..Default::default() }).await.unwrap();
+                assert_eq!(result["cached"], true);
+                let snapshot=svc.snapshot();
+                let Some(FastPackPayload::ChoiceQuiz(q)) = snapshot.payload else { panic!("missing quiz") };
+                assert_eq!(q.lang,lang);
+                let round=&q.rounds[0];
+                assert_ne!(last.as_ref(),Some(&round.correct_choice_id));
+                assert_eq!(round.choices.iter().filter(|c| c.id == round.correct_choice_id).count(),1);
+                last=Some(round.correct_choice_id.clone());
+            }
+            for brief in ["Tell me a new story about a duck", "I heard a sound quiz on TV", "Play the sound of a dog"] {
+                assert!(match_builtin_shortcut(brief).is_none());
+            }
+        }
     }
 
     #[test]
