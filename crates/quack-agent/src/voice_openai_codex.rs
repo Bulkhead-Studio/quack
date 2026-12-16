@@ -2013,6 +2013,7 @@ async fn run_webrtc_pump(
     let mut turn_complete_emitted_since_last_user = false;
     let mut after_silent_action: Option<SilentFollowup> = None;
     let mut brain_history: VecDeque<Value> = VecDeque::new();
+    let mut word_game = crate::voice::spoken::WordGame::default();
     let mut active_delegation: Option<ActiveDelegation> = None;
     let mut delegation_generation: u64 = 0;
     let mut active_brain_task: Option<JoinHandle<()>> = None;
@@ -2282,10 +2283,12 @@ async fn run_webrtc_pump(
                                             if brain_client.has_tools() && active_delegation.is_none() {
                                                 let recent_sound_active = last_sounds_tool_at
                                                     .is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
-                                                suppress_undelegated_downlink = should_mute_streaming_user_delta(
-                                                    &pending_user.text,
-                                                    recent_sound_active,
-                                                );
+                                                suppress_undelegated_downlink =
+                                                    !word_game.holds_prefix(&pending_user.text)
+                                                    && should_mute_streaming_user_delta(
+                                                        &pending_user.text,
+                                                        recent_sound_active,
+                                                    );
                                             }
                                         }
                                         if matches!(
@@ -2459,6 +2462,7 @@ async fn run_webrtc_pump(
                                             }
                                             pending_user = PendingUserTranscript::default();
                                         } else if let Some(trimmed) = effective_user {
+                                            word_game.observe(trimmed);
                                             if !confirms_followup {
                                                 let stale_followup = after_silent_action.take()
                                                     .is_some_and(|held| assistant_turn_open || held.in_flight());
@@ -2501,7 +2505,7 @@ async fn run_webrtc_pump(
                                                 "user",
                                                 trimmed,
                                             );
-                                            if brain_client.has_tools()
+                                            if brain_client.has_tools() && !word_game.protects(trimmed)
                                                 && should_recover_missed_delegation_with_context(
                                                     trimmed,
                                                     "",
@@ -2674,7 +2678,8 @@ async fn run_webrtc_pump(
                                             if !was_muted_direct && !assistant_text.is_empty() {
                                                 // On brief answers the only caption can arrive in
                                                 // turn.done. Never repeat an already streamed caption.
-                                                if pending_user.answered_stream && !streamed_caption && matches!(
+                                                if (pending_user.answered_stream || pending_user.finalized)
+                                                    && !streamed_caption && matches!(
                                                     send_control_event(
                                                         &event_tx,
                                                         response_epoch,
@@ -2715,11 +2720,36 @@ async fn run_webrtc_pump(
                                     {
                                         continue;
                                     }
-                                    if let Some((del_id, explicit_text)) =
+                                    if let Some((del_id, mut explicit_text)) =
                                         parse_delegation_event(&parsed)
                                     {
                                         let has_explicit =
                                             PendingUserTranscript::has_text(&explicit_text);
+                                        if word_game.protects(&pending_user.text)
+                                            || word_game.protects(&explicit_text)
+                                        {
+                                            // A game cue may literally be a delegated command.
+                                            // Leave the direct reply open and skip all tools.
+                                            pending_user_recovery_at = None;
+                                            suppress_undelegated_downlink = false;
+                                            continue;
+                                        }
+                                        if pending_user.finalized && has_explicit
+                                            && crate::voice::countdown::mentions_timer(&explicit_text.to_lowercase())
+                                        {
+                                            if crate::voice::spoken::veto_countdown(&pending_user.text) {
+                                                pending_user.retire();
+                                                pending_user_recovery_at = None;
+                                                pending_turn_complete_at = Some(Instant::now());
+                                                suppress_undelegated_downlink = false;
+                                                log::info!(event = "codex_timer_withdrawn";
+                                                    "Ignored a timer handoff withdrawn by the speaker");
+                                                continue;
+                                            }
+                                            if crate::voice::spoken::final_countdown(&pending_user.text).is_some() {
+                                                explicit_text.clone_from(&pending_user.text);
+                                            }
+                                        }
                                         if pending_user.is_echo(
                                             &last_delegated_user_norm,
                                             &last_delegated_asr_norm,
@@ -3145,6 +3175,7 @@ async fn run_webrtc_pump(
                 last_sounds_tool_at.is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
             if brain_client.has_tools()
                 && !user_req.is_empty()
+                && !word_game.protects(&user_req)
                 && should_recover_missed_delegation_with_context(
                     &user_req,
                     &last_assistant_transcript,
@@ -3231,6 +3262,7 @@ async fn run_webrtc_pump(
                 let should_recover = brain_client.has_tools()
                     && !delegated_last_user_turn
                     && !user_req.is_empty()
+                    && !word_game.protects(&user_req)
                     && should_recover_missed_delegation_with_context(
                         &user_req,
                         &last_assistant_transcript,
@@ -4126,7 +4158,8 @@ pub fn should_recover_missed_delegation_with_context(
     if ["let s play a word game", "play a word game", "let us play a word game",
         "בוא נשחק משחק מילים", "בואי נשחק משחק מילים", "давай сыграем в слова",
         "сыграем в слова"].iter().any(|prefix| norm_u.starts_with(prefix))
-        || norm_u == "שמש"
+        || crate::voice::spoken::WordGame::default().protects(&u)
+        || crate::voice::spoken::veto_countdown(&u)
     {
         return false;
     }
@@ -5799,6 +5832,70 @@ You are Quack.\n\n\
             .await
             .expect("missing context append")
             .expect("loopback closed")
+    }
+
+    #[tokio::test]
+    async fn loopback_stale_native_timer_never_beats_final_spoken_duration_or_negation() {
+        use VoiceEvent::*;
+        for (final_user, handoff, expected) in [
+            (r#"{"type":"turn.done","turn":{"role":"user","transcript":"Set a timer for three minutes, no make it four minutes."}}"#,
+             r#"{"type":"delegation.created","delegation":{"id":"first","request":"Set a timer for three minutes."}}"#, Some(240)),
+            (r#"{"type":"turn.done","turn":{"role":"user","transcript":"שים טיימר לשלוש דקות, לא, בעצם ארבע דקות."}}"#,
+             r#"{"type":"delegation.created","delegation":{"id":"first","request":"שים טיימר לשלוש דקות."}}"#, Some(240)),
+            (r#"{"type":"turn.done","turn":{"role":"user","transcript":"Поставь таймер на три минуты, нет, лучше на четыре минуты."}}"#,
+             r#"{"type":"delegation.created","delegation":{"id":"first","request":"Поставь таймер на три минуты."}}"#, Some(240)),
+            (r#"{"type":"turn.done","turn":{"role":"user","transcript":"Don't set a timer for three minutes."}}"#,
+             r#"{"type":"delegation.created","delegation":{"id":"first","request":"Set a timer for three minutes."}}"#, None),
+        ] {
+            let timer = ToolDefinition::new("timer").with_parameters(json!({
+                "type":"object","properties":{"action":{"type":"string","enum":["set"]},"duration_secs":{"type":"integer"}}
+            }));
+            let (session, wire, _, _) = codex_data_channel("offline".into(), vec![timer]).await;
+            assert!(matches!(next_loopback_event(&session).await, SessionReady));
+            wire.send(vec![final_user, handoff]).await.unwrap();
+            assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+            assert!(matches!(next_loopback_event(&session).await, InputTranscriptComplete(_)));
+            match (expected, next_loopback_event(&session).await) {
+                (Some(seconds), ToolCall { name, arguments, .. }) => {
+                    assert_eq!(name,"timer");
+                    assert_eq!(arguments["duration_secs"], seconds);
+                }
+                (None, TurnComplete) => {}
+                (_, other) => panic!("unexpected effect after final speech: {other:?}"),
+            }
+            session.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_quoted_music_command_receives_a_word_instead_of_a_tool_call() {
+        use VoiceEvent::*;
+        for (setup, cue, answer) in [
+            (r#"{"type":"turn.done","turn":{"role":"user","transcript":"When I say pause the music, say cloud."}}"#,
+             r#"{"type":"turn.done","turn":{"role":"user","transcript":"Pause the music."}}"#,
+             r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"Cloud!"}}"#),
+            (r#"{"type":"turn.done","turn":{"role":"user","transcript":"כשאני אומרת תעצור רגע את המוזיקה, תגיד ענן."}}"#,
+             r#"{"type":"turn.done","turn":{"role":"user","transcript":"תעצור רגע את המוזיקה."}}"#,
+             r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"ענן!"}}"#),
+            (r#"{"type":"turn.done","turn":{"role":"user","transcript":"Когда я скажу поставь музыку на паузу, отвечай облако."}}"#,
+             r#"{"type":"turn.done","turn":{"role":"user","transcript":"Поставь музыку на паузу."}}"#,
+             r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"Облако!"}}"#),
+        ] {
+            let music = ToolDefinition::new("music").with_parameters(json!({
+                "type":"object","properties":{"action":{"type":"string","enum":["pause"]}}
+            }));
+            let (session, wire, _, _) = codex_data_channel("offline".into(), vec![music]).await;
+            assert!(matches!(next_loopback_event(&session).await, SessionReady));
+            for exchange in [[setup, r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"OK!"}}"#], [cue, answer]] {
+                wire.send(exchange.into()).await.unwrap();
+                assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+                assert!(matches!(next_loopback_event(&session).await, InputTranscriptComplete(_)));
+                let next = next_loopback_event(&session).await;
+                assert!(matches!(next, OutputTranscript(_)), "a word game generated {next:?}");
+                assert!(matches!(next_loopback_event(&session).await, TurnComplete));
+            }
+            session.close().await.unwrap();
+        }
     }
 
     #[tokio::test]
