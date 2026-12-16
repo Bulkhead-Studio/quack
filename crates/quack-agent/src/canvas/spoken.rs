@@ -96,15 +96,22 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
         | "play it again"
         | "replay the sound"
         | "play the sound again"
+        | "play that sound again"
+        | "let me hear it again"
         | "שוב"
         | "עוד פעם"
         | "השמע שוב"
         | "שמע שוב"
         | "תשמיע שוב"
         | "תשמיע לי שוב"
+        | "תשמיע שוב את הצליל"
+        | "השמע שוב את הצליל"
+        | "תשמיע את הצליל שוב"
         | "повтори"
         | "еще раз"
         | "повтори звук"
+        | "повтори этот звук"
+        | "проиграй еще раз"
         | "включи еще раз" => Some(Action::Replay),
         "next"
         | "next round"
@@ -125,6 +132,10 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
         | "продолжай" => Some(Action::Next),
         _ => None,
     };
+    let request = phrase != words
+        || ["i want ", "אני רוצה ", "я хочу "]
+            .iter()
+            .any(|prefix| phrase.starts_with(prefix));
     let answer = trim_prefix(
         phrase,
         &[
@@ -137,6 +148,7 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
             "its",
             "i choose",
             "i pick",
+            "i want to",
             "i want",
             "ill take",
             "choose",
@@ -152,6 +164,7 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
             "זאת",
             "זו",
             "я выбираю",
+            "я хочу",
             "я думаю это",
             "выбираю",
             "выбери",
@@ -231,12 +244,34 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
         }
     };
     let position = trim_prefix(position, &["number", "מספר", "במספר", "номер", "the"]);
+    let position = if crate::canvas_templates::is_counting_quiz(labels) {
+        match trim_prefix(position, &["i heard", "i hear", "שמעתי", "я слышу"]) {
+            "צליל אחד" => "אחד",
+            count => trim_suffix(
+                count,
+                &[
+                    "note",
+                    "notes",
+                    "צלילים",
+                    "нота",
+                    "ноту",
+                    "ноты",
+                    "звук",
+                    "звука",
+                ],
+            ),
+        }
+    } else {
+        position
+    };
     let position = position
         .strip_suffix(" one")
         .filter(|n| ["st", "nd", "rd", "th"].iter().any(|s| n.ends_with(s)))
         .unwrap_or(position);
     let number = ordinal(&normalize_exact_phrase(position))
         .or_else(|| attached.as_deref().and_then(ordinal));
+    // Check before Hebrew spelling normalization collapses the yods in טיימר.
+    let timer = crate::voice::countdown::mentions_timer(phrase);
     let key = normalize_exact_phrase(answer);
     let subject = builtin_sound_subject(answer).or_else(|| builtin_sound_subject(&key));
     let parts: Vec<_> = key.split_whitespace().collect();
@@ -250,6 +285,7 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
             return 3;
         }
         if key.is_empty()
+            || timer
             || control.is_some()
             || number.is_some()
             || matches!(
@@ -275,14 +311,20 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
         }
         // Match a known synonym only through the displayed name, never
         // through a pack ID, cue, solution or another round.
+        let replies = narrated_replies(label);
         if attached.as_ref() == Some(&name)
             || subject.is_some_and(|id| builtin_sound_subject(label) == Some(id))
+            || replies.contains(&answer)
         {
             return 2;
         }
+        // “I want water” isn't an answer just because Water Buffalo is visible.
+        let words: Vec<_> = name.split_whitespace().collect();
+        if request && replies.is_empty() && parts.len() == 1 && words.len() > 1 {
+            return 0;
+        }
         // A whole distinguishing part of a branch such as “Lily Pad Island”
         // also works, but never a shared fragment or a substring of a word.
-        let words: Vec<_> = name.split_whitespace().collect();
         if !parts
             .iter()
             .any(|w| w.chars().count() >= 3 && !matches!(*w, "the" | "and" | "one" | "under"))
@@ -321,6 +363,65 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
         .then_some(Action::Pick(i));
     }
     control.or_else(|| number.filter(|&n| n <= count).map(|n| Action::Pick(n - 1)))
+}
+
+/// The recorded duck story uses shorter destinations and different verb
+/// forms. Bind each whole reply to its visible button, never a fixed slot.
+fn narrated_replies(label: &str) -> &'static [&'static str] {
+    match label {
+        "Swim to Lily Pad Island" => &[
+            "swim to the island",
+            "swim to island",
+            "to the island",
+            "to island",
+        ],
+        "Explore the Golden Meadow" => &["explore the meadow", "explore meadow"],
+        "Sail Home Under the Stars" => &["sail home"],
+        "Walk Home Under the Stars" => &["walk home"],
+        "לשחות אל אי החבצלות" => &[
+            "אי",
+            "האי",
+            "לאי",
+            "באי",
+            "לאי החבצלות",
+            "באי החבצלות",
+            "נלך לאי",
+        ],
+        "לטייל באחו הפרחים" => &[
+            "שדה",
+            "לשדה",
+            "בשדה",
+            "שדה הפרחים",
+            "לשדה הפרחים",
+            "בשדה הפרחים",
+            "נלך לשדה הפרחים",
+            "אחו",
+            "לאחו",
+            "אחו הפרחים",
+            "לאחו הפרחים",
+        ],
+        "לחזור הביתה אל הכוכבים" => &["נחזור הביתה"],
+        "Поплыть к острову кувшинок" => &[
+            "остров",
+            "остров кувшинок",
+            "на остров",
+            "поплывем к острову",
+        ],
+        "Погулять по цветочному лугу" => &[
+            "луг",
+            "на луг",
+            "цветочный луг",
+            "на цветочный луг",
+            "пойдем на луг",
+        ],
+        "Вернуться домой под звёзды" => &[
+            "поплывем домой",
+            "пойдем домой",
+            "пойдем домой под звездами",
+            "домой под звездами",
+        ],
+        _ => &[],
+    }
 }
 
 fn trim_prefix<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
@@ -467,40 +568,45 @@ fn near(a: &str, b: &str) -> bool {
     close_spelling(a, b)
 }
 
+// One vowel, doubled letter or adjacent transposition can reflect a familiar
+// pronunciation or spelling. An arbitrary edit turns “lamp” into “lamb”.
 fn close_spelling(a: &str, b: &str) -> bool {
     let a: Vec<_> = a.chars().collect();
     let b: Vec<_> = b.chars().collect();
-    let limit = match a.len().max(b.len()) {
-        0..=3 => return false,
-        4..=7 => 1,
-        _ => 2,
-    };
-    if a.len().abs_diff(b.len()) > limit || a.first() != b.first() {
+    let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if a.len() < 4 || a.len() - b.len() > 1 || a.first() != b.first() {
         return false;
     }
-    let mut row: Vec<_> = (0..=b.len()).collect();
-    let mut prev = row.clone();
-    let mut next = row.clone();
-    for (i, x) in a.iter().enumerate() {
-        next[0] = i + 1;
-        for (j, y) in b.iter().enumerate() {
-            let mut cost = (next[j] + 1)
-                .min(row[j + 1] + 1)
-                .min(row[j] + usize::from(x != y));
-            if i > 0 && j > 0 && a[i - 1] == *y && b[j - 1] == *x {
-                cost = cost.min(prev[j - 1] + 1);
-            }
-            next[j + 1] = cost;
-        }
-        std::mem::swap(&mut prev, &mut row);
-        std::mem::swap(&mut row, &mut next);
+    let i = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if i == a.len() {
+        return true;
     }
-    row[b.len()] <= limit
+    if a.len() != b.len() {
+        return (a[i] == a[i - 1] || matches!(a[i], 'e' | 'י' | 'ו' | 'ь')) && a[i + 1..] == b[i..];
+    }
+    let vowels = ["aeiouy", "аеёиоуыэюя", "יו"];
+    if a[i + 1..] == b[i + 1..] {
+        // Allow lion / lyon, but a short vowel swap also turns ball into bull.
+        return matches!((a[i], b[i]), ('i', 'y') | ('y', 'i'))
+            || a.len() >= 5
+                && vowels
+                    .iter()
+                    .any(|set| set.contains(a[i]) && set.contains(b[i]));
+    }
+    a.len() >= 5
+        && i + 1 < a.len()
+        && a[i] == b[i + 1]
+        && a[i + 1] == b[i]
+        && a[i + 2..] == b[i + 2..]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas_templates::{
+        FastPackPayload, build_default_story_pack, build_sounds_quiz_pack, deal_sound_quiz,
+        sound_opening,
+    };
 
     #[test]
     fn game_spoken_controls_are_whole_requests_in_all_three_languages() {
@@ -579,6 +685,8 @@ mod tests {
             ("Elephant", "an elefant"),
             ("Elephant", "elefent"),
             ("Lion", "Lyon"),
+            ("Tiger", "I want a tyger please"),
+            ("Tiger", "tigre"),
             ("ברווז", "זֶה הַבַּרְוָז"),
             ("כלב", "אני בוחר בכלב"),
             ("סוס", "אני בוחרת את הסוס"),
@@ -588,7 +696,10 @@ mod tests {
             ("Котёнок", "это котенок"),
             ("Swim to Lily Pad Island", "lily pad island"),
             ("Explore the Golden Meadow", "meaddow"),
+            ("Explore the Golden Meadow", "Meaddow, please"),
             ("לשחות אל אי החבצלות", "לשחות אל אי החבצלות"),
+            ("לשחות אל אי החבצלות", "אני בוחר באי"),
+            ("לטייל באחו הפרחים", "אני בוחרת בשדה הפרחים"),
             ("Погулять по цветочному лугу", "по цветочному лугу"),
         ] {
             assert_eq!(
@@ -612,6 +723,155 @@ mod tests {
                 Some(Action::Pick(1)),
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    fn game_spoken_near_names_leave_household_requests_alone() {
+        for (label, request) in [
+            ("Tiger", "I want a timer please"),
+            ("Tamer", "Timer!"),
+            ("Lamb", "I want a lamp please"),
+            ("Bull", "I want a ball please"),
+            ("Water Buffalo", "I want water"),
+            ("Portuguese Water Dog", "water please"),
+            ("Bear", "beer"),
+            ("Horse", "the house"),
+            ("טיגר", "אני רוצה טיימר, בבקשה"),
+            ("יונק דבש", "אני רוצה דבש"),
+            ("אורז", "אני רוצה אור"),
+            ("Тайгер", "таймер, пожалуйста"),
+            ("Слон", "сон"),
+        ] {
+            assert_eq!(
+                resolve(request, Targets::Labels(&[label])),
+                None,
+                "{request}"
+            );
+        }
+    }
+
+    fn assert_pick(labels: &[&str], phrase: &str, index: usize) {
+        assert_eq!(
+            resolve(phrase, Targets::Labels(labels)),
+            Some(Action::Pick(index)),
+            "{phrase}"
+        );
+    }
+
+    #[test]
+    fn game_spoken_counts_match_the_cue_and_button_on_every_deal() {
+        for (lang, counts, replies) in [
+            (
+                "en",
+                ["one", "two", "three", "four"],
+                ["one note", "two notes", "three notes", "four notes"],
+            ),
+            (
+                "he",
+                ["אחד", "שניים", "שלושה", "ארבעה"],
+                ["צליל אחד", "שני צלילים", "שלושה צלילים", "ארבעה צלילים"],
+            ),
+            (
+                "ru",
+                ["одна", "две", "три", "четыре"],
+                ["Я слышу одну ноту", "две ноты", "три ноты", "четыре ноты"],
+            ),
+        ] {
+            let FastPackPayload::ChoiceQuiz(mut quiz) = build_sounds_quiz_pack(&[], lang) else {
+                panic!()
+            };
+            for _ in 0..4 {
+                assert_eq!(quiz.rounds.len(), counts.len());
+                for (i, cue) in ["tap", "flip", "correct", "win"].into_iter().enumerate() {
+                    let round = quiz
+                        .rounds
+                        .iter()
+                        .find(|r| r.audio_cue.as_deref() == Some(cue))
+                        .unwrap();
+                    let labels: Vec<_> = round.choices.iter().map(|c| c.label.as_str()).collect();
+                    assert_eq!(round.choices[i].id, round.correct_choice_id, "{lang} {cue}");
+                    for (j, count) in counts.iter().enumerate() {
+                        for phrase in [*count, replies[j], &(j + 1).to_string(), labels[j]] {
+                            assert_pick(&labels, phrase, j);
+                        }
+                    }
+                }
+                let previous = sound_opening(&quiz).unwrap();
+                deal_sound_quiz(&mut quiz, Some(&previous));
+                assert_ne!(sound_opening(&quiz).unwrap().0, previous.0);
+            }
+            for reply in replies {
+                assert_eq!(
+                    resolve(reply, Targets::Labels(&["Dog", "Cat", "Duck", "Cow"])),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn game_spoken_duck_story_accepts_narrated_and_visible_choices_only_while_offered() {
+        for (lang, separator, destinations, request) in [
+            (
+                "en",
+                " or ",
+                ["island", "meadow"],
+                "I want to explore the meadow",
+            ),
+            (
+                "he",
+                " או ",
+                ["לאי", "לשדה הפרחים"],
+                "נלך לשדה הפרחים, בבקשה",
+            ),
+            ("ru", " или ", ["к острову", "на луг"], "Я хочу на луг!"),
+        ] {
+            let FastPackPayload::SpotlightStory(story) = build_default_story_pack(lang) else {
+                panic!()
+            };
+            for scene in &story.scenes {
+                let labels: Vec<_> = scene.choices.iter().map(|c| c.label.as_str()).collect();
+                if scene.id != "start" {
+                    for stale in [destinations[0], destinations[1], request] {
+                        assert_eq!(resolve(stale, Targets::Labels(&labels)), None, "{stale}");
+                    }
+                }
+                if labels.is_empty() {
+                    continue;
+                }
+                // Exercise the actual question from the shipped narration manifest.
+                let question = scene.body.rsplit_once(". ").unwrap().1;
+                let answers: Vec<_> = trim_prefix(question, &["Should we", "Shall we"])
+                    .trim_end_matches('?')
+                    .split(separator)
+                    .collect();
+                assert_eq!(answers.len(), labels.len());
+                for (i, label) in labels.iter().enumerate() {
+                    for phrase in [*label, answers[i], &(i + 1).to_string()] {
+                        assert_pick(&labels, phrase, i);
+                    }
+                    if scene.id == "start" {
+                        assert_pick(&labels, destinations[i], i);
+                        assert_pick(&[labels[1], labels[0]], answers[i], 1 - i);
+                        assert_eq!(resolve(answers[i], Targets::Labels(&[label, label])), None);
+                    }
+                }
+                if scene.id == "start" {
+                    assert_pick(&labels, request, 1);
+                    for bad in [
+                        question,
+                        "home",
+                        "הביתה",
+                        "домой",
+                        "не на луг",
+                        "לא לאי",
+                        "probably the meadow",
+                    ] {
+                        assert_eq!(resolve(bad, Targets::Labels(&labels)), None, "{bad}");
+                    }
+                }
+            }
         }
     }
 

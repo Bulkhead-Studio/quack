@@ -1229,30 +1229,40 @@ fn local<'a>(lang: &str, en: &'a str, he: &'a str, ru: &'a str) -> &'a str {
     }
 }
 
-/// The picker still has a listening game on a fresh install. These are
-/// the actual one-, two-, three- and four-note native cues, never animals.
+/// INVARIANT: The native cues have one through four notes in button order.
+const MUSIC_PATTERNS: [(&str, &str, &str, &str); 4] = [
+    ("tap", "Single beep", "צליל יחיד", "Один звук"),
+    ("flip", "Quick pair", "זוג מהיר", "Два коротких звука"),
+    ("correct", "Rising trio", "שלישייה עולה", "Три звука вверх"),
+    (
+        "win",
+        "Four-note fanfare",
+        "ארבעה צלילי ניצחון",
+        "Четыре звука фанфар",
+    ),
+];
+
+/// Only interpret “two notes” as a button number on this visible board.
+pub(crate) fn is_counting_quiz(labels: &[&str]) -> bool {
+    labels.len() == MUSIC_PATTERNS.len()
+        && labels
+            .iter()
+            .zip(MUSIC_PATTERNS)
+            .all(|(label, (_, en, he, ru))| [en, he, ru].contains(label))
+}
+
 fn music_patterns(lang: &str) -> Vec<MemoryPair> {
-    [
-        ("tap", "Single beep", "צליל יחיד", "Один звук"),
-        ("flip", "Quick pair", "זוג מהיר", "Два коротких звука"),
-        ("correct", "Rising trio", "שלישייה עולה", "Три звука вверх"),
-        (
-            "win",
-            "Four-note fanfare",
-            "ארבעה צלילי ניצחון",
-            "Четыре звука фанфар",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, (cue, en, he, ru))| MemoryPair {
-        id: format!("pattern-{}", i + 1),
-        label: local(lang, en, he, ru).into(),
-        emoji: "🎵".into(),
-        image_uri: None,
-        audio_cue: Some(cue.into()),
-    })
-    .collect()
+    MUSIC_PATTERNS
+        .into_iter()
+        .enumerate()
+        .map(|(i, (cue, en, he, ru))| MemoryPair {
+            id: format!("pattern-{}", i + 1),
+            label: local(lang, en, he, ru).into(),
+            emoji: "🎵".into(),
+            image_uri: None,
+            audio_cue: Some(cue.into()),
+        })
+        .collect()
 }
 
 fn animal_hint(pair: &MemoryPair, lang: &str) -> String {
@@ -1318,24 +1328,30 @@ pub(crate) fn sound_opening(quiz: &ChoiceQuizPack) -> Option<(String, usize)> {
     Some((first.correct_choice_id.clone(), slot))
 }
 
-/// Each position is correct once per set. Shuffle the questions, the slots
-/// and the distractors independently so the next answer is never a fixed shift.
+/// Shuffle questions on both initial play and restart. Only animal names
+/// move between buttons: in the counting game button N means N notes.
 pub(crate) fn deal_sound_quiz(quiz: &mut ChoiceQuizPack, previous: Option<&(String, usize)>) {
+    let count = quiz.rounds.len();
+    if count < 2 {
+        return;
+    }
     let shuffle = RandomState::new();
     quiz.rounds
         .sort_by_cached_key(|r| shuffle.hash_one(&r.correct_choice_id));
-    let count = quiz.rounds.len();
+    if previous.is_some_and(|(id, _)| quiz.rounds[0].correct_choice_id == *id) {
+        quiz.rounds.swap(0, 1);
+    }
+    if !quiz.rounds[0]
+        .audio_cue
+        .as_deref()
+        .is_some_and(|cue| cue.starts_with("sound:"))
+    {
+        return;
+    }
     let mut slots: Vec<_> = (0..count).collect();
     slots.sort_by_cached_key(|slot| shuffle.hash_one(slot));
-    if let Some((id, slot)) = previous
-        && count > 1
-    {
-        if quiz.rounds[0].correct_choice_id == *id {
-            quiz.rounds.swap(0, 1);
-        }
-        if slots[0] == *slot {
-            slots.swap(0, 1);
-        }
+    if previous.is_some_and(|(_, slot)| slots[0] == *slot) {
+        slots.swap(0, 1);
     }
     for (round, slot) in quiz.rounds.iter_mut().zip(slots) {
         round
