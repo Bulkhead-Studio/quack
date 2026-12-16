@@ -13,6 +13,72 @@ use super::*;
 const DEADLINE: Duration = Duration::from_secs(4);
 const MIXER_CHUNK_FRAMES: usize = 960;
 
+#[test]
+fn repeated_parallel_timer_calls_create_only_one_real_countdown_per_request() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let (core_tx, _core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(Player::headless(48_000), core_tx, ui_tx, None)
+        .unwrap();
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "Поставь таймер на три минуты".into(),
+    )));
+    for (id, label) in ["", "Таймер", "Timer"].iter().enumerate() {
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: format!("countdown-{id}"),
+            name: "timer".into(),
+            arguments: json!({"action":"set","duration_secs":180,"label":label}),
+        });
+    }
+    assert!(wait_until(DEADLINE, || session
+        .tool_response_count
+        .load(Ordering::Acquire)
+        == 3));
+    let timers = controller.runtime().ctx.timers.list();
+    assert_eq!(timers.len(), 1, "each duplicate created a countdown");
+    assert_eq!(timers[0].duration_secs, 180);
+    assert_eq!(
+        session
+            .tool_responses
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, res)| res["deduplicated"] == true)
+            .count(),
+        2
+    );
+    handle.cancel(&controller);
+}
+
+#[test]
+fn countdown_receipts_preserve_independent_names_durations_and_followups() {
+    let mut guard = TurnToolLoopGuard::default();
+    let first = json!({"duration_secs":180, "label":"TEA"});
+    let echo = json!({"duration_secs":180, "label":" tea "});
+    assert!(guard.check_and_record("timer.set", &first).is_none());
+    let pending = guard
+        .check_and_record("timer.set", &echo)
+        .expect("second pending call");
+    assert_ne!(pending["ok"], true);
+    guard.record_success("timer.set", &first);
+    let done = guard
+        .check_and_record("timer.set", &echo)
+        .expect("second committed call");
+    assert_eq!(done["status"], "already_applied");
+    for other in [
+        json!({"duration_secs":180,"label":"rice"}),
+        json!({"duration_secs":240,"label":"tea"}),
+    ] {
+        assert!(guard.check_and_record("timer.set", &other).is_none());
+    }
+    guard.reset();
+    assert!(guard.check_and_record("timer.set", &first).is_none());
+}
+
 #[derive(Clone, Copy)]
 enum PostSoundEndpoint {
     LocalVad,
@@ -219,7 +285,11 @@ fn run_turn1_duck_sound_and_drain(
     pres_id
 }
 
-fn push_four_repeated_phantom_turns(session: &ScriptedResultVoiceSession, tag: &str, caption: &str) {
+fn push_four_repeated_phantom_turns(
+    session: &ScriptedResultVoiceSession,
+    tag: &str,
+    caption: &str,
+) {
     for i in 0..4 {
         session.push_ok(VoiceEvent::OutputTranscript(caption.into()));
         session.push_ok(VoiceEvent::AudioPcm24k(vec![26u8; 4_800]));
@@ -986,8 +1056,15 @@ fn post_sound_leadin_survives_stray_audio_and_tools_during_slow_mixer_drain() {
         .unwrap();
     let id = request_duck(&controller, &session, "slow handoff");
     send_duck_intro(&session);
-    assert!(wait_until(DEADLINE, || !controller.runtime().ctx.traces.recent(1).is_empty()
-        && core_rx.try_iter().any(|e| matches!(e, CoreEvent::QuackVoicePauseMic))));
+    assert!(wait_until(DEADLINE, || !controller
+        .runtime()
+        .ctx
+        .traces
+        .recent(1)
+        .is_empty()
+        && core_rx
+            .try_iter()
+            .any(|e| matches!(e, CoreEvent::QuackVoicePauseMic))));
     // The legitimate lead-in caption may settle while its audio drains.
     // Use distinct captions so any late output is unambiguously attributable.
     push_four_repeated_phantom_turns(&session, "tail", "A stray intro.");
@@ -998,7 +1075,10 @@ fn post_sound_leadin_survives_stray_audio_and_tools_during_slow_mixer_drain() {
     );
     assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
     let captions = drain_non_empty_captions(&ui_rx);
-    assert!(captions.iter().all(|s| s.trim() == "Here's a duck."), "{captions:?}");
+    assert!(
+        captions.iter().all(|s| s.trim() == "Here's a duck."),
+        "{captions:?}"
+    );
     drain_leadin_to_sound_boundary(&controller, &player, 1, id, "slow handoff");
     play_and_drain_sound_pack(&controller, &player, id, "slow handoff");
     handle.cancel(&controller);

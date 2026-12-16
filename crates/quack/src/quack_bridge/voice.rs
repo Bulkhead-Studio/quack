@@ -701,6 +701,26 @@ struct TurnToolLoopGuard {
 }
 
 impl TurnToolLoopGuard {
+    /// Providers can reissue the same countdown with a new call ID, or
+    /// translate the generic label after receiving the first result.
+    fn effect_key(tool: &str, args: &Value) -> (String, String) {
+        if tool == "timer.set" {
+            let duration = args.get("duration_secs").or_else(|| args.get("seconds"))
+                .and_then(Value::as_u64)
+                .or_else(|| args.get("minutes")?.as_u64()?.checked_mul(60));
+            if let Some(secs @ 1..=86400) = duration {
+                let label = args["label"].as_str().unwrap_or_default()
+                    .split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+                let label = match label.as_str() {
+                    "timer" | "таймер" | "טיימר" => "",
+                    other => other,
+                };
+                return (tool.to_owned(), format!("{secs}/{label}"));
+            }
+        }
+        (tool.to_owned(), args.to_string())
+    }
+
     fn reset(&mut self) {
         self.committed_ok.clear();
         self.launches.clear();
@@ -708,7 +728,7 @@ impl TurnToolLoopGuard {
     }
 
     fn record_success(&mut self, tool: &str, args: &Value) {
-        if let Some(committed) = self.committed_ok.get_mut(&(tool.to_owned(), args.to_string())) {
+        if let Some(committed) = self.committed_ok.get_mut(&Self::effect_key(tool, args)) {
             *committed = true;
         }
     }
@@ -781,6 +801,9 @@ impl TurnToolLoopGuard {
                 | "music.control"
                 | "media.stop"
                 | "speaker.volume"
+                | "timer.set"
+                | "timer.add_secs"
+                | "alarm.set"
                 | "clock.now"
                 | "weather.get"
                 | "calendar.next"
@@ -788,7 +811,7 @@ impl TurnToolLoopGuard {
         if !is_guarded {
             return None;
         }
-        let key = (canonical_tool.to_owned(), canonical_args.to_string());
+        let key = Self::effect_key(canonical_tool, canonical_args);
         let is_media_transport = matches!(canonical_tool, "youtube.control" | "music.control");
         let is_readonly_query = matches!(
             canonical_tool,
@@ -806,6 +829,8 @@ impl TurnToolLoopGuard {
             if is_readonly_query {
                 receipt["instruction"] =
                     json!("Already answered in this turn; do not repeat the confirmation.");
+            } else if matches!(canonical_tool, "timer.set" | "timer.add_secs" | "alarm.set") {
+                receipt["instruction"] = json!("Do not repeat this action. Use the first call's result for one confirmation.");
             }
             return Some(receipt);
         }
@@ -7908,6 +7933,26 @@ struct PendingSilentJobNote {
 /// Maps raw provider/pipeline error strings to a fixed allowlisted reason so arbitrary HTTP error
 /// bodies, URLs, credentials, or PII never reach Gemini Live `clientContent`.
 fn classify_silent_sound_create_failure_reason(raw: Option<&str>) -> &'static str {
+    use quack_agent::sounds_pipeline::SoundCreateFailure;
+    if let Some(reason) = raw.and_then(SoundCreateFailure::from_job_error) {
+        return match reason {
+            SoundCreateFailure::VisualCreditsDepleted => "image generation credits depleted",
+            SoundCreateFailure::VisualUnavailable => "image unavailable",
+            SoundCreateFailure::VisualRejected => "no approved image",
+            SoundCreateFailure::PolicyBlocked => "blocked by safety policy",
+            SoundCreateFailure::AudioUnavailable => "audio unavailable",
+            SoundCreateFailure::AudioNotFound => "no matching audio found",
+            SoundCreateFailure::AudioDecodeFailed => "audio decode failed",
+            SoundCreateFailure::AudioAndVisualUnavailable => "audio and image unavailable",
+            SoundCreateFailure::TimedOut => "timed out",
+            SoundCreateFailure::RateLimited => "rate limited",
+            SoundCreateFailure::NetworkError => "network error",
+            SoundCreateFailure::ChecksumMismatch => "checksum mismatch",
+            SoundCreateFailure::StorageLimit => "not enough storage",
+            SoundCreateFailure::InstallFailed => "installation failed",
+            SoundCreateFailure::Cancelled => "cancelled",
+        };
+    }
     let lower = raw.unwrap_or_default().to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {
         "timed out"
@@ -13235,6 +13280,14 @@ mod capture_tests {
 
     #[test]
     fn format_silent_sound_create_failure_omits_free_form_label_and_raw_error_pii() {
+        for (code, expected) in [
+            ("visual_credits_depleted", "image generation credits depleted"),
+            ("rate_limited", "rate limited"),
+            ("audio_not_found", "no matching audio found"),
+            ("checksum_mismatch", "checksum mismatch"),
+        ] {
+            assert_eq!(classify_silent_sound_create_failure_reason(Some(code)), expected);
+        }
         let job = quack_agent::jobs::JobRecord {
             job_id: "job-pii".into(),
             kind: "sounds.create".into(),
