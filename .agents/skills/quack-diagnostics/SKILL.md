@@ -44,6 +44,36 @@ python3 tools/quack-voice-bakeoff.py --score-dir <dir> --json
 python3 tools/quack-voice-bakeoff.py --calibrate-judge <gold.json> --json
 ```
 
+Use the [offline release gate](../../../tools/quack-eval.py) for deployment. Keep paid probes separate. Pipe the [field evaluator](../../../tools/quack-field-eval.py) the active trace file or the last 2,000 turns, without saving or echoing raw rows. Assign a distinct numeric `source_index` when combining units. Missing acoustic windows and unknown model IDs stay unknown.
+
+```sh
+quackctl traces --last 2000 --json | python3 tools/quack-field-eval.py --since 24h --json
+python3 tools/quack-dialogue-eval.py --self-test --json
+python3 tools/quack-room-eval.py --self-test --json
+```
+
+For a signed-in synthetic test add `--live --quackctl "$ctl" --state-dir "$state" --dialogue-fixtures "$fixtures"` to field evaluation. It selects an affected model and scene from the counters. Report `skipped_depleted` separately, keep evaluating other models and never turn an unavailable test into a pass.
+
+The [dialogue runner](../../../tools/quack-dialogue-eval.py) uses real transports, a virtual speaker and isolated tools. Prepare each profile once on macOS. Keep its manifest and WAV files together. Use different directories for the default suite, `--interactions` and `--pronunciation`. Apply the same profile flag when preparing, auditing and replaying. Only synthetic material belongs in these directories.
+
+```sh
+python3 tools/quack-dialogue-eval.py --prepare --fixtures "$fixtures"
+python3 tools/quack-dialogue-eval.py --audit-inputs --fixtures "$fixtures" --asr-dir "$whisper" --json
+python3 tools/quack-dialogue-eval.py --live --model "$model" --quackctl "$ctl" --state-dir "$state" --fixtures "$fixtures" --json
+```
+
+Compare `grok-voice-latest` and `gpt-live-1.1-codex` on identical fixture digests. Inspect raw actions, projected outcomes, missing turns, actual timer state, selected recording and time from the last input sample to the first voiced frame or action. Add `--asr-dir` to check generated speech independently. A tool receipt alone cannot verify the result heard in a room.
+
+Build the [room probe](../../../crates/quack/src/bin/room_probe.rs) with `./tools/quack-cargo.sh cargo build --locked -p quack --bin quack-room-probe --no-default-features --features fbdev,gpu,qa,webrtc-system`. Use [the room runner](../../../tools/quack-room-eval.py) with local public data. Compare `--earshot` and `--require-silero`. Repeat at several levels. The mixed conditions count unrelated activations on the noise-only twins separately.
+
+```sh
+python3 tools/quack-room-eval.py --probe "$probe" --esc "$esc" --fixtures "$fixtures" --level -24 --require-silero
+python3 tools/quack-room-eval.py --probe "$probe" --esc "$esc" --fixtures "$fixtures" --mix-snr 5 --require-silero
+uv run --script tools/quack-room-eval.py --probe "$probe" --fleurs "$wake_cache/data" --require-silero
+```
+
+For echo or interruption regressions, set `QUACK_QA_FULL_OVERLAP=1` inside the builder and run the `closed_loop_interruptions_at_echo_cancellation_boundaries` and `closed_loop_near_speech_still_interrupts_over_continuous_kitchen_noise` tests. Both exercise playback, capture and the real appliance controller. Distinguish interruption candidates, local follow-up admission, wake scores, actual wake dispatches and addressed replies.
+
 ## 4. `0 dB` Local Acoustic Judge — Sound Packs & Household Triage
 
 [`tools/quack-audio-judge.py`](../../../tools/quack-audio-judge.py) runs 100% locally on Apple Silicon MPS / CPU (`$0` API, zero cloud upload), fusing DSP + 2" speaker-band physics (`220 Hz–16 kHz`) + Meta Audiobox Aesthetics (`PQ/PC/CE/CU`) + AudioSet 527-class AST + CLAP retrieval margin & near-duplicate embeddings:

@@ -66,6 +66,7 @@ Code, Rust schemas, [`brand/tokens.json`](brand/tokens.json), [`os/boards/`](os/
 | [`DECISIONS.md`](DECISIONS.md) | Append-only ledger of architectural decisions and rejected alternatives |
 | [`SECURITY.md`](SECURITY.md) | Security control pointers and vulnerability reporting policy |
 | [`packaging/INSTALL.md`](packaging/INSTALL.md) | Release bundle installation, pairing, and upgrade steps |
+| [Voice diagnostics](.agents/skills/quack-diagnostics/SKILL.md) | Reproduce a field issue with [turn counters](tools/quack-field-eval.py), [room audio](tools/quack-room-eval.py) and [spoken dialogues](tools/quack-dialogue-eval.py) in English, Hebrew and Russian |
 
 Compile live `/llms.txt`, crate SVG, and launch the read-only Docs MCP / grounded Q&A agent directly from Git:
 

@@ -32,6 +32,8 @@ META = "ca660da60191a97de289983a05821c9382d852a38a2ba8428980816b68cf6246"
 AUDIO = "cf52d3c7e3603f419a261474a652ed392551165743eb281c0e25e2c326ec438d"
 SPEC = Path(__file__).resolve().parents[1] / "eval/dialogue.json"
 PRESETS = ("hey_quack", "shalom_quack", "privet_kvak")
+BACKGROUNDS = ("pouring_water", "washing_machine", "clapping", "crying_baby")
+LEAD_MS = 640
 
 
 def require(cond, message):
@@ -138,6 +140,80 @@ def summarize(rows):
     }
 
 
+def mix(speech, background, snr):
+    """Paired scenes at a specified ratio across the complete speech clip."""
+    lead = 16 * LEAD_MS
+    count = lead + len(speech) + 8000
+    bed = (background * math.ceil(count / len(background)))[:count]
+    noise_power = sum(x*x for x in bed[lead:lead+len(speech)])
+    speech_power = sum(x*x for x in speech)
+    require(noise_power and speech_power, "silent control")
+    ratio = math.sqrt(speech_power/noise_power) * 10**(-snr/20)
+    joined = [s * ratio for s in bed]
+    for i, sample in enumerate(speech, lead):
+        joined[i] += sample
+    gain = min(1., 32000/max(max(map(abs, joined)), ratio*max(map(abs, bed))))
+    return (array("h", (round(x*gain) for x in joined)),
+            array("h", (round(x*ratio*gain) for x in bed)), gain < 1.)
+
+
+def paired_counts(rows):
+    def outcomes(key):
+        hit, early, confounded, miss = [], 0, 0, 0
+        for speech, room, _, _ in rows:
+            if room[key] is not None:
+                confounded += 1
+            elif speech[key] is None:
+                miss += 1
+            elif speech[key] < LEAD_MS:
+                early += 1
+            else:
+                hit.append(speech[key] - LEAD_MS)
+        hit.sort()
+        return dict(attributed=len(hit), background_alone=confounded, early=early, missed=miss,
+                    p50_ms=hit[(len(hit)-1)//2] if hit else None,
+                    p95_ms=hit[math.ceil(.95*len(hit))-1] if hit else None)
+    return dict(pairs=len(rows), headroom_limited=sum(row[2] for row in rows),
+                speaking=outcomes("barge_ms"), conversation=outcomes("conversation_ms"),
+                post_media=outcomes("post_media_ms"))
+
+
+def measure_mixtures(probe, args, detector):
+    # Fold 4 and 5 background clips are kept out of tuning. Give each clean
+    # prompt the same background at both detectors and at every test level.
+    candidates = defaultdict(list)
+    speech = []
+    for group, path in corpus(args.esc, args.fixtures):
+        if group in BACKGROUNDS and path.name[0] in "45":
+            candidates[group].append(path)
+        elif group.startswith("prompt_"):
+            speech.append((group.removeprefix("prompt_"), path))
+    require(all(len(candidates[k]) == 16 for k in BACKGROUNDS) and len(speech) == 72,
+            "incomplete paired corpus")
+    by_noise = defaultdict(list)
+    cache, sha = {}, hashlib.sha256()
+    for index, (lang, path) in enumerate(speech):
+        clean, capped = level(decode(path), args.level)
+        for category in BACKGROUNDS:
+            bed = sorted(candidates[category])[index % 16]
+            if bed not in cache:
+                cache[bed] = decode(bed)
+            pair, negative, limited = mix(clean, cache[bed], args.mix_snr)
+            for data in (pair, negative):
+                sha.update(struct.pack("<I", len(data)))
+                sha.update(data.tobytes())
+            pos, neg = send(probe, pair), send(probe, negative)
+            require(pos["detector"] == neg["detector"] == detector, "inconsistent detector")
+            by_noise[category].append((pos, neg, limited or capped, lang))
+    rows = [r for values in by_noise.values() for r in values]
+    return dict(suite="room-mixtures", version=1, detector=detector, silence_ok=True,
+                probe_digest=digest(args.probe), pcm_digest=sha.hexdigest(),
+                prompt_digest=digest(args.fixtures/"manifest.json"), esc_digest=AUDIO,
+                target_p90_dbfs=args.level, snr_db=args.mix_snr, lead_ms=LEAD_MS,
+                all=paired_counts(rows), groups={k:paired_counts(v) for k,v in by_noise.items()},
+                by_language={k:paired_counts([r for r in rows if r[3] == k]) for k in ("en","he","ru")})
+
+
 def held_out_speech(root):
     # Fixed tail of each public validation split. Limit leading silence and
     # duration so a late hit halfway through a long sentence cannot pass.
@@ -216,6 +292,8 @@ def run(args):
                         "no positive wake control detected")
             if args.fleurs:
                 speech = measure_speech(probe, args, control["detector"])
+            elif args.mix_snr is not None:
+                speech = measure_mixtures(probe, args, control["detector"])
             else:
                 check = {}
                 for category, path in corpus(args.esc, args.fixtures):
@@ -236,7 +314,7 @@ def run(args):
         finally:
             if probe.poll() is None:
                 probe.kill()
-    if args.fleurs:
+    if args.fleurs or args.mix_snr is not None:
         return speech
     require(all(len(groups[name]) == 40 for name in ROOMS), "incomplete classes")
     negatives = [r for name, rows in groups.items() if name in ROOMS for r in rows]
@@ -255,6 +333,8 @@ def main():
     for arg in ("probe", "esc", "fixtures", "wake-pack", "ort-lib", "positives", "fleurs"):
         parser.add_argument("--" + arg, type=Path)
     parser.add_argument("--level", type=int, choices=range(-40,-15))
+    parser.add_argument("--mix-snr", type=int, choices=range(-5,21),
+                        help="Pair every spoken prompt with four public noise beds and noise-only controls")
     parser.add_argument("--self-test", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--require-silero", action="store_true", help="Fail on unavailability or fallback")
@@ -268,6 +348,14 @@ def main():
         pcm[0]=32767
         hot, capped = level(pcm, -20)
         require(capped and max(hot)==32000,"clip")
+        joined, noise, limited = mix(array("h",[3000])*16000, array("h",[-500])*400, 0)
+        require(not limited and joined[:16*LEAD_MS] == noise[:16*LEAD_MS]
+                and joined[16*LEAD_MS] == 0 and noise[16*LEAD_MS] == -3000, "paired control")
+        silent = dict(barge_ms=None, conversation_ms=None, post_media_ms=None)
+        pos = dict(silent, barge_ms=LEAD_MS+200)
+        pairs = paired_counts([(pos,silent,False,"en"),(pos,pos,False,"he"),(silent,silent,False,"ru")])
+        require(pairs["speaking"] == dict(attributed=1,background_alone=1,early=0,missed=1,
+                                          p50_ms=200,p95_ms=200), "credited a distraction")
         raw = dict(barge_ms=None, media_ms=None, follow_ms=320, conversation_ms=140, post_media_ms=280, limited=False, windows=0,
                    wake_gate_ms=120, wake_hits=None)
         raw.update(conversation_trim_ms=0, post_media_trim_ms=0)
@@ -279,10 +367,12 @@ def main():
         print('{"status":"pass"}')
         return
     if args.fleurs:
-        if not args.probe or args.level is not None or any((args.esc, args.fixtures, args.wake_pack, args.ort_lib, args.positives)):
+        if not args.probe or args.level is not None or args.mix_snr is not None or any((args.esc, args.fixtures, args.wake_pack, args.ort_lib, args.positives)):
             parser.error("--fleurs requires only --probe and uses fixed levels")
     elif not all((args.esc,args.fixtures,args.probe)) or sum(map(bool,[args.wake_pack,args.ort_lib,args.positives])) not in (0,3):
         parser.error("specify --probe, --esc, --fixtures and optionally all three wake inputs")
+    if args.wake_pack and args.mix_snr is not None:
+        parser.error("score wake controls separately from mixed speech")
     if args.level is None:
         args.level = -24
     print(json.dumps(run(args)))
