@@ -71,6 +71,121 @@ fn repeated_parallel_timer_calls_create_only_one_real_countdown_per_request() {
 }
 
 #[test]
+fn stale_countdown_delegations_obey_corrections_and_negation_before_dispatch() {
+    for (prefix, final_text, expected) in [
+        (
+            "Start a timer for five minutes",
+            "Start a timer for five minutes, actually seven minutes.",
+            Some(420),
+        ),
+        (
+            "שים טיימר לשתי דקות",
+            "שים טיימר לשתי דקות, לא, בעצם תשע דקות.",
+            Some(540),
+        ),
+        (
+            "Поставь таймер на пять минут",
+            "Поставь таймер на пять минут, нет, лучше на семь минут.",
+            Some(420),
+        ),
+        ("", "Don't set a timer for five minutes", None),
+        ("", "אל תפעיל טיימר לחמש דקות", None),
+        ("", "Не ставь таймер на пять минут", None),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        if prefix.is_empty() {
+            session.push_ok(VoiceEvent::InputTranscriptComplete(Some(final_text.into())));
+        } else {
+            session.push_ok(VoiceEvent::InputTranscript(prefix.into()));
+            session.push_ok(VoiceEvent::InputSpeechEnded);
+            session.push_ok(VoiceEvent::InputDelegated);
+        }
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "partial".into(),
+            name: "timer".into(),
+            arguments: json!({"action":"set","duration_secs":300}),
+        });
+        if !prefix.is_empty() {
+            assert!(
+                !wait_until(Duration::from_millis(90), || !controller
+                    .runtime()
+                    .ctx
+                    .timers
+                    .list()
+                    .is_empty()),
+                "a provisional delegation escaped before the correction"
+            );
+            session.push_ok(VoiceEvent::InputTranscriptComplete(Some(final_text.into())));
+        }
+        assert!(wait_until(DEADLINE, || session
+            .tool_response_count
+            .load(Ordering::Acquire)
+            == 1));
+        let timers = controller.runtime().ctx.timers.list();
+        assert_eq!(timers.len(), usize::from(expected.is_some()));
+        assert_eq!(timers.first().map(|t| t.duration_secs), expected);
+        if expected.is_none() {
+            let replies = session.tool_responses.lock().unwrap();
+            assert_eq!(replies[0].2["ok"], false);
+            assert_eq!(replies[0].2["superseded"], true);
+        }
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn spoken_sound_correction_wins_before_an_early_call_claims_the_speaker() {
+    for (prefix, final_text) in [
+        ("Play a cat sound", "Play a cat sound, sorry, a duck sound."),
+        ("תשמיע קול של חתול", "תשמיע קול של חתול, סליחה, של ברווז."),
+        ("Включи звук кошки", "Включи звук кошки, нет, лучше утки."),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        session.push_ok(VoiceEvent::InputTranscript(prefix.into()));
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::InputDelegated);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "early-sound".into(),
+            name: "sounds".into(),
+            arguments: json!({"action":"play","subject":"cat"}),
+        });
+        assert!(
+            !wait_until(Duration::from_millis(90), || session
+                .tool_response_count
+                .load(Ordering::Acquire)
+                > 0),
+            "provisional sound played before the correction"
+        );
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(final_text.into())));
+        assert!(wait_until(DEADLINE, || session
+            .tool_response_count
+            .load(Ordering::Acquire)
+            == 1));
+        assert_eq!(
+            controller.runtime().ctx.sounds.active().unwrap().pack_id,
+            "duck"
+        );
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
 fn partial_delegation_waits_for_the_complete_request_without_losing_the_tool() {
     for (prefix, rest) in [
         ("I", " want a three minute timer"),

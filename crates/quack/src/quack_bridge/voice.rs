@@ -3750,6 +3750,7 @@ impl QuackApplianceController {
             use quack_agent::voice::room::{admit, Admission};
             let mut pending_recognition = PendingRecognition::default();
             let mut admission = Admission::Pending;
+            let mut native_revision_until = None;
             let mut asked_a_question = false;
             let mut unprompted_followup_logged_in_turn = false;
             let mut pending_silent_job_notes: Vec<PendingSilentJobNote> = Vec::new();
@@ -4004,8 +4005,12 @@ impl QuackApplianceController {
                 {
                     break;
                 }
+                let revision_deadline = native_revision_until.filter(|at| {
+                    !finalized_input && admission == Admission::NativeRequest
+                        && *at > tokio::time::Instant::now()
+                });
                 let awaiting_words = session.requires_transcribed_input()
-                    && !(admission == Admission::NativeRequest
+                    && !((admission == Admission::NativeRequest && revision_deadline.is_none())
                         || (admission.allows_reply() && saw_user_input_transcript && finalized_input))
                     && !proactive_prompt_sent_in_turn
                     && !awaiting_unvoiced_tool_rotation_reply;
@@ -4083,6 +4088,11 @@ impl QuackApplianceController {
                             }
                         }, if recognition_deadline.is_some() => LoopAction::UnrecognizedReply,
                         event = session.next_event(Duration::from_secs(25)) => LoopAction::Voice(event),
+                        _ = async {
+                            if let Some(at) = revision_deadline {
+                                tokio::time::sleep_until(at).await;
+                            }
+                        }, if revision_deadline.is_some() => continue,
                         _ = async {
                             if let Some(deadline) = opening_flush_deadline {
                                 tokio::time::sleep_until(deadline).await;
@@ -5270,6 +5280,15 @@ impl QuackApplianceController {
                             {
                                 admission = Admission::delegated_prefix(&heard, &runtime.ctx.locale().spoken_languages,
                                     provider_turn > 0, asked_a_question);
+                                // A native handoff can land mid-correction. Keep proposed
+                                // effects behind the final ASR for one bounded revision
+                                // window. Explicit handoffs without ASR stay immediate.
+                                if quack_agent::voice::spoken::may_be_revised(&heard) {
+                                    native_revision_until.get_or_insert_with(|| {
+                                        tokio::time::Instant::now() + Duration::from_millis(
+                                            quack_agent::voice::spoken::REVISION_WAIT_MS)
+                                    });
+                                }
                             }
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
@@ -5925,6 +5944,22 @@ impl QuackApplianceController {
                                 continue;
                             }
                             if finalized_input && saw_user_input_transcript {
+                                use quack_agent::voice::spoken::{reconcile, Decision};
+                                match reconcile(&name, &mut arguments, &heard) {
+                                    Decision::Withdrawn => {
+                                        log::info!(event = "quack_voice_withdrawn_request";
+                                            "Rejected a proposed action negated in the final request");
+                                        send_response!(&call_id, &name, json!({
+                                            "ok":false, "superseded":true, "silent_ack":true,
+                                            "reason":"withdrawn"
+                                        }));
+                                        settle_pending_not_addressed_if_ready!();
+                                        continue;
+                                    }
+                                    Decision::Corrected => log::info!(event = "quack_voice_final_correction";
+                                        "Applied a complete spoken correction before tool dispatch"),
+                                    Decision::Unchanged => {}
+                                }
                                 super::prefetch::ground_song_query(&name, &mut arguments, &heard);
                             }
                             let started_ms = timer.elapsed_ms();
@@ -6443,6 +6478,7 @@ impl QuackApplianceController {
                             barge_in_fence_until_input =
                                 is_local_barge_in || preserve_barge_in_fence;
                             tool_loop_guard.reset();
+                            native_revision_until = None;
                             for (_, tool) in in_flight_tools.drain() {
                                 tool.handle.abort();
                             }
@@ -6764,6 +6800,7 @@ impl QuackApplianceController {
                             admission = Admission::Pending;
                             asked_a_question = answer.trim_end().ends_with('?');
                             tool_loop_guard.reset();
+                            native_revision_until = None;
                             let playback_pending =
                                 audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
 

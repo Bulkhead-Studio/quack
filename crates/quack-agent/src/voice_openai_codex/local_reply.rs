@@ -6,7 +6,7 @@
 //! checks permissions, availability, ownership and interruption before acting.
 
 use super::{BrainFunctionCall, BrainStepOutput, RECOVERY_BRAIN_NOTE, normalize_utterance_key};
-use crate::voice::countdown::explicit_countdown;
+use crate::voice::spoken::{final_countdown, sound};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
@@ -125,38 +125,6 @@ fn recording(request: &str) -> Option<Value> {
         args["provider"] = json!(provider);
     }
     Some(args)
-}
-
-/// Only complete sound questions about known local subjects qualify. New sounds,
-/// remixes, comparisons and imaginary animals stay on the creative path.
-fn sound(key: &str) -> Option<Value> {
-    let words: Vec<_> = key.split_whitespace().collect();
-    let (noun, lang) = match words.as_slice() {
-        ["what", "does", "a" | "an" | "the", noun, "sound", "like"]
-        | [
-            "what",
-            "sound" | "noise",
-            "does",
-            "a" | "an" | "the",
-            noun,
-            "make",
-        ]
-        | ["play", "a" | "the", noun, "sound"]
-        | ["play", "the", "sound", "of", "a" | "an" | "the", noun] => (*noun, "en"),
-        ["איזה", "קול" | "צליל", "עושה", noun]
-        | ["איך", "עושה" | "נשמע" | "נשמעת", noun]
-        | ["תשמיע" | "השמע", "קול" | "צליל", "של", noun]
-        | ["תשמיע" | "השמע", "לי", "קול" | "צליל", "של", noun] => (*noun, "he"),
-        [
-            "как",
-            "говорит" | "звучит" | "кричит" | "мяукает" | "лает",
-            noun,
-        ]
-        | ["какой", "звук", "издаёт" | "издает", noun] => (*noun, "ru"),
-        _ => return None,
-    };
-    let subject = crate::sounds_pipeline::builtin_sound_subject(noun)?;
-    Some(json!({"action":"play","subject":subject,"lang":lang}))
 }
 
 pub(super) fn transport(key: &str) -> Option<(&'static str, Value)> {
@@ -300,7 +268,7 @@ fn format_temperature(data: &Value, language: Language) -> Option<String> {
 /// submitted call and the committed receipt all agree.
 fn timer_ack(request: &str, args: &Value, data: &Value) -> Option<String> {
     let timer = &data["timer"];
-    let parsed = explicit_countdown(request)?;
+    let parsed = final_countdown(request)?;
     if args["action"] != "set"
         || args.get("label").is_some_and(|s| {
             !matches!(
@@ -424,7 +392,7 @@ fn single_call(name: &str, arguments: Value) -> BrainStepOutput {
 /// This is called only on an actual model delegation, never on a transcript
 /// fragment, an automatic recovery, or a follow-up reasoning step.
 pub(super) fn delegated_countdown(request: &str, tools: &[Value]) -> Option<BrainStepOutput> {
-    let count = explicit_countdown(request)?;
+    let count = final_countdown(request)?;
     let tool = tools.iter().find(|t| t["name"] == "timer")?;
     let props = &tool["parameters"]["properties"];
     if props["duration_secs"]["type"] != "integer"

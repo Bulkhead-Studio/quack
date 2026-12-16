@@ -10,6 +10,7 @@
 
 pub(crate) mod countdown;
 pub mod room;
+pub mod spoken;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};

@@ -385,17 +385,31 @@ impl SpikeCapture {
             )
         };
         if self.admission.allows_reply() {
-            self.granted_ms.get_or_insert(ms);
+            let wait = native
+                && self.final_input_text_ms.is_none()
+                && crate::voice::spoken::may_be_revised(&self.input_transcript);
+            let grant = ms
+                + if wait {
+                    crate::voice::spoken::REVISION_WAIT_MS
+                } else {
+                    0
+                };
+            let earliest = self.granted_ms.map_or(grant, |old| old.min(grant));
+            self.granted_ms = Some(earliest);
             self.response_released |= self
                 .response_started_ms
-                .is_some_and(|t| ms.saturating_sub(t) < MAX_RECOGNITION_WAIT_MS);
+                .is_some_and(|t| earliest.saturating_sub(t) < MAX_RECOGNITION_WAIT_MS);
+        } else if self.granted_ms.is_some_and(|at| at > ms) {
+            self.granted_ms = None;
+            self.response_released = false;
         }
     }
 
     fn observe_response(&mut self, ms: u64) {
         let first = *self.response_started_ms.get_or_insert(ms);
-        self.response_released |=
-            self.admission.allows_reply() && ms.saturating_sub(first) < MAX_RECOGNITION_WAIT_MS;
+        self.response_released |= self.admission.allows_reply()
+            && ms.max(self.granted_ms.unwrap_or(ms)).saturating_sub(first)
+                < MAX_RECOGNITION_WAIT_MS;
     }
 
     /// Count complete 10 ms windows above -48 dBFS. Keep packet timing and
@@ -652,12 +666,39 @@ impl SpikeCapture {
                         };
                         let mut record = record;
                         let mut arguments = arguments;
+                        let mut decision = crate::voice::spoken::Decision::Unchanged;
+                        let mut applied = arguments.clone();
+                        if dialogue
+                            && self.final_input_text_ms.is_some()
+                            && self.admission.allows_reply()
+                        {
+                            decision = crate::voice::spoken::reconcile(
+                                &name,
+                                &mut applied,
+                                &self.input_transcript,
+                            );
+                        }
                         if let Some(sounds) = &self.sounds
                             && name == "sounds"
                             && let SpikeInput::Wav { expected_query, .. } = input
                         {
-                            sounds.apply(&mut arguments, expected_query, &mut record)
+                            sounds
+                                .apply(&mut arguments, expected_query, &mut record)
                                 .map_err(|_| "fixture_setup_failed")?;
+                            if decision == crate::voice::spoken::Decision::Corrected {
+                                let mut resolved = json!({});
+                                sounds
+                                    .apply(&mut applied, expected_query, &mut resolved)
+                                    .map_err(|_| "fixture_setup_failed")?;
+                                record["effective_query_match"] = resolved["sound_match"].clone();
+                            }
+                        }
+                        if decision == crate::voice::spoken::Decision::Corrected {
+                            arguments = applied;
+                            if name == "timer" {
+                                record["applied_duration_secs"] =
+                                    arguments["duration_secs"].clone();
+                            }
                         }
                         let mut mock = crate::voice_openai_codex::mock_prod_facade_tool_response(
                             &name,
@@ -674,6 +715,10 @@ impl SpikeCapture {
                             );
                         }
                         if self.dialogue {
+                            if decision == crate::voice::spoken::Decision::Withdrawn {
+                                record["withdrawn"] = json!(true);
+                                mock = json!({"ok":false,"superseded":true,"silent_ack":true,"reason":"withdrawn"});
+                            }
                             if name == "sounds" {
                                 record["applied_lang"] = mock["reply_lang"].clone();
                             }
@@ -1365,6 +1410,29 @@ mod spike_tests {
         fresh.input_transcript = "ba ba ba".into();
         fresh.observe_admission(false, 520);
         assert!(fresh.response_released);
+    }
+
+    #[test]
+    fn provisional_actions_include_the_revision_window_in_projected_timing() {
+        let mut cap = SpikeCapture {
+            input_transcript: "Play a duck sound".into(),
+            ..Default::default()
+        };
+        cap.observe_admission(true, 200);
+        assert_eq!(cap.granted_ms, Some(600));
+        cap.observe_response(230);
+        cap.observe_admission(false, 310);
+        assert_eq!(cap.granted_ms, Some(310));
+        let mut cap = SpikeCapture {
+            input_transcript: "Set a timer for two minutes".into(),
+            ..Default::default()
+        };
+        cap.observe_admission(true, 100);
+        cap.observe_response(120);
+        cap.input_transcript = "ba ba ba".into();
+        cap.observe_admission(false, 200);
+        assert!(!cap.response_released);
+        assert_eq!(cap.granted_ms, None);
     }
 
     #[test]

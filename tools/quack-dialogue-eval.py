@@ -51,7 +51,9 @@ def summarize_call(call):
             row[key] = args[key]
     if row["name"] == "timer" and type(args.get("duration_secs")) is int and 1 <= args["duration_secs"] <= 86400:
         row["duration_secs"] = args["duration_secs"]
-    for key in ("query_match", "effective_query_match", "sound_match"):
+    if row["name"] == "timer" and type(call.get("applied_duration_secs")) is int and 1 <= call["applied_duration_secs"] <= 86400:
+        row["applied_duration_secs"] = call["applied_duration_secs"]
+    for key in ("query_match", "effective_query_match", "sound_match", "withdrawn"):
         if type(call.get(key)) is bool:
             row[key] = call[key]
     for key in ("query_shape", "input_shape"):
@@ -202,6 +204,10 @@ def self_test():
                 output_words=4, error=None, calls=[dict(name="timer", arguments={"action":"set","duration_secs":180})])
     check.assertEqual(grade(case, good, "en")["issues"], [])
     check.assertEqual(grade(case, good, "en")["actions"][0]["duration_secs"], 180)
+    wrong_duration = dict(good, calls=[dict(name="timer", arguments={"action":"set","duration_secs":90},
+                                           applied_duration_secs=180)])
+    check.assertEqual(grade(case, wrong_duration, "en")["issues"], ["wrong_duration_secs"])
+    check.assertEqual(grade(case, wrong_duration, "en")["projected_issues"], [])
     check.assertNotIn("duration_secs", summarize_call(dict(name="timer", arguments={"duration_secs":"PRIVATE"})))
     check.assertNotIn("duration_secs", summarize_call(dict(name="other", arguments={"duration_secs":10})))
     dirty = dict(name="music", arguments=dict(action="play", query="PRIVATE", lang="PRIVATE"),
@@ -422,7 +428,18 @@ def grade(case, result, lang):
     # The raw wire score is never rewritten. This projection only applies the
     # same input decision and wait window as the appliance, without device IO.
     projected = issues.copy()
+    if expected == "timer" and len(calls) == 1 and calls[0]["name"] == "timer":
+        settled = calls[0].get("applied_duration_secs")
+        if type(settled) is int and "duration_secs" in case:
+            if settled == case["duration_secs"] and "wrong_duration_secs" in projected:
+                projected.remove("wrong_duration_secs")
+            elif settled != case["duration_secs"] and "wrong_duration_secs" not in projected:
+                projected.append("wrong_duration_secs")
+        if calls[0].get("withdrawn") is True:
+            projected.append("withdrawn")
     if expected == "sounds" and len(calls) == 1 and calls[0]["name"] == "sounds":
+        if calls[0].get("effective_query_match") is True and "wrong_sound" in projected:
+            projected.remove("wrong_sound")
         applied = calls[0].get("applied_lang")
         if applied == lang and "wrong_tool_language" in projected:
             projected.remove("wrong_tool_language")

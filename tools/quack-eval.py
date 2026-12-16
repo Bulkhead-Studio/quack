@@ -66,6 +66,7 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "music::tests::stalled_prefetch",
     "voice::room::",
     "voice::countdown::",
+    "voice::spoken::",
     "tools::tests::a_timer_mention_is_not",
     "tools::tests::cancellation_only_targets",
     "sounds_pipeline::credit_tests::",
