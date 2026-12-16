@@ -18,6 +18,11 @@ path = "src/lib.rs"
 name = "quack"
 path = "src/main.rs"
 
+[[bin]]
+name = "quack-room-probe"
+path = "src/bin/room_probe.rs"
+required-features = ["qa"]
+
 [features]
 qa = ["audio/qa", "quack-ui/qa", "dep:i-slint-backend-testing", "i-slint-backend-linuxkms?/quack-qa-frame-cpu"]
 qa-render-detail = ["qa", "i-slint-backend-linuxkms?/quack-qa-render-detail"]
