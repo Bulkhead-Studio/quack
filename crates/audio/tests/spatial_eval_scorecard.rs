@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use audio::spatial::{
     DualMicSpatialProcessor, MicArrayHealth, SPATIAL_LATENCY_SAMPLES, SPATIAL_SAMPLE_RATE,
-    SpatialConfig,
+    SpatialConfig, SpatialTurnWindow,
 };
 use audio::virtual_room::{
     VirtualSpatialKitchen, db_to_linear, double_talk_correlation_and_retention,
@@ -582,6 +582,7 @@ fn run_gate4_barge_in_aec3_first_vs_das(kitchen: &VirtualSpatialKitchen) -> (Gat
         .collect();
 
     let mut spatial = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+    let mut spatial_win: Option<SpatialTurnWindow> = None;
     let mut out_all = Vec::with_capacity(total_16k);
     let mut dt_tdoas = Vec::new();
     let mut frame_l = [0i16; FRAME_SAMPLES];
@@ -610,11 +611,28 @@ fn run_gate4_barge_in_aec3_first_vs_das(kitchen: &VirtualSpatialKitchen) -> (Gat
             aec_active,
             &mut frame_out,
         );
+        let telem = spatial.telemetry();
+        match &mut spatial_win {
+            Some(w) => w.observe(telem),
+            None => spatial_win = Some(SpatialTurnWindow::from_telemetry(telem)),
+        }
         out_all.extend_from_slice(&frame_out);
         if start >= dt_start + CAPTURE_RATE as usize / 2 {
             dt_tdoas.push(spatial.last_lag_samples());
         }
     }
+    let dt_win = spatial_win.expect("gate4 spatial turn window");
+    let dt_telemetry_clean_ok = dt_win.aec_active_any
+        && dt_win.latest.cap_ch0_rms_dbfs.is_finite()
+        && dt_win.latest.cap_ch1_rms_dbfs.is_finite()
+        && dt_win.latest.out_rms_dbfs.is_finite()
+        && dt_win.max_cap_ch0_peak.is_finite()
+        && dt_win.max_cap_ch1_peak.is_finite()
+        && dt_win.max_out_peak.is_finite()
+        && dt_win.max_cap_imbalance_db.is_finite()
+        && dt_win.latest.cap_ch0_clip_samples == 0
+        && dt_win.latest.cap_ch1_clip_samples == 0
+        && dt_win.latest.post_clip_samples == 0;
 
     let erle = erle_db(&mic_echo_avg[erle_start..dt_start], &out_all[erle_start..dt_start]);
     let (near_corr, near_ret) =
@@ -674,14 +692,15 @@ fn run_gate4_barge_in_aec3_first_vs_das(kitchen: &VirtualSpatialKitchen) -> (Gat
         && human_tdoa_err <= 1.2
         && max_tdoa_jump < 2.5
         && near_corr > legacy_corr
-        && legacy_echo_tdoa > 3.0;
+        && legacy_echo_tdoa > 3.0
+        && dt_telemetry_clean_ok;
 
     (
         GateEntry {
             id: "gate4_barge_in_aec3_first_vs_das".to_string(),
             passed,
             details: format!(
-                "ERLE={erle:.2} dB (>=20.0), near_corr={near_corr:.3} (>=0.70 vs legacy={legacy_corr:.3}), human_tdoa={mean_dt_tdoa:.2} (err={human_tdoa_err:.2}<=1.2), max_jump={max_tdoa_jump:.2} (<2.5), legacy_speaker_pull={legacy_echo_tdoa:+.2}"
+                "ERLE={erle:.2} dB (>=20.0), near_corr={near_corr:.3} (>=0.70 vs legacy={legacy_corr:.3}), human_tdoa={mean_dt_tdoa:.2} (err={human_tdoa_err:.2}<=1.2), max_jump={max_tdoa_jump:.2} (<2.5), legacy_speaker_pull={legacy_echo_tdoa:+.2}, telemetry_clean={dt_telemetry_clean_ok}"
             ),
             metrics: serde_json::json!({
                 "idle_aec_cpu_bypass_ok": idle_bypass_ok,
@@ -695,6 +714,11 @@ fn run_gate4_barge_in_aec3_first_vs_das(kitchen: &VirtualSpatialKitchen) -> (Gat
                 "legacy_das_near_corr": r3(legacy_corr as f64),
                 "legacy_das_near_ret": r3(legacy_ret as f64),
                 "legacy_das_playback_tdoa": r3(legacy_echo_tdoa as f64),
+                "barge_in_telemetry_clean_ok": dt_telemetry_clean_ok,
+                "barge_in_cap_ch0_clips": dt_win.latest.cap_ch0_clip_samples,
+                "barge_in_cap_ch1_clips": dt_win.latest.cap_ch1_clip_samples,
+                "barge_in_post_clips": dt_win.latest.post_clip_samples,
+                "barge_in_max_out_peak": r3(dt_win.max_out_peak as f64),
             }),
         },
         idle_bypass_ok,
@@ -933,7 +957,13 @@ fn run_gate5_fault_failover_and_polarity() -> GateEntry {
     for frame in tone.chunks_exact(FRAME_SAMPLES) {
         proc.process_stereo_16k_into(frame, &zeros, true, false, &mut out);
     }
-    let dead_mic_ok = proc.health() == MicArrayHealth::LeftFallback && rms_dbfs_i16(&out) > -25.0;
+    let dead_telem = proc.telemetry();
+    let dead_mic_ok = proc.health() == MicArrayHealth::LeftFallback
+        && rms_dbfs_i16(&out) > -25.0
+        && dead_telem.cap_ch0_rms_dbfs > -25.0
+        && dead_telem.cap_ch1_rms_dbfs <= -115.0
+        && dead_telem.cap_ch0_clip_samples == 0
+        && dead_telem.cap_ch1_clip_samples == 0;
 
     // 5b. Direct RightFallback -> LeftFallback switch without getting stuck on dead channel.
     let mut proc_sw = DualMicSpatialProcessor::new();
@@ -988,8 +1018,12 @@ fn run_gate5_fault_failover_and_polarity() -> GateEntry {
             acc_r.drain(..FRAME_SAMPLES);
         }
     }
-    let raw_48k_nyquist_clip_ok =
-        proc_nyq.health() == MicArrayHealth::RightFallback && rms_dbfs_i16(&out) > -25.0;
+    let nyq_telem = proc_nyq.telemetry();
+    let raw_48k_nyquist_clip_ok = proc_nyq.health() == MicArrayHealth::RightFallback
+        && rms_dbfs_i16(&out) > -25.0
+        && nyq_telem.cap_ch0_clip_samples >= 960 * 35
+        && nyq_telem.cap_ch1_clip_samples == 0
+        && nyq_telem.cap_ch0_peak >= 0.999;
 
     // 5d. Narrowband inverted polarity (8-bin tone cluster negated on ch1) -> warning + no sidelobe snap.
     let mut proc_pol = DualMicSpatialProcessor::new();
@@ -1016,21 +1050,69 @@ fn run_gate5_fault_failover_and_polarity() -> GateEntry {
     let narrowband_polarity_guard_ok =
         proc_pol.inverted_polarity_suspected() && proc_pol.last_lag_samples().abs() < 1.0;
 
+    // 5e. Acoustic distortion/imbalance telemetry evidence: dual-mic overload clipping (stays
+    //     DualSteered so single-mic failover alone would miss it) + 15 dB partial mic occlusion.
+    let mut proc_dual_clip = DualMicSpatialProcessor::new();
+    let mut clip_l = [0i16; FRAME_SAMPLES];
+    let mut clip_r = [0i16; FRAME_SAMPLES];
+    for blk in 0..10 {
+        for i in 0..FRAME_SAMPLES {
+            let n = (blk * FRAME_SAMPLES + i) as f32;
+            let v = f32_to_i16(2.0 * (2.0 * std::f32::consts::PI * 620.0 * n / 16_000.0).sin());
+            clip_l[i] = v;
+            clip_r[i] = v;
+        }
+        proc_dual_clip.process_stereo_16k_into(&clip_l, &clip_r, true, false, &mut out);
+    }
+    let dual_clip_telem = proc_dual_clip.telemetry();
+
+    let mut proc_imb = DualMicSpatialProcessor::new();
+    let mut imb_win: Option<SpatialTurnWindow> = None;
+    let atten_15db = db_to_linear(-15.0);
+    for frame in tone.chunks_exact(FRAME_SAMPLES).take(20) {
+        let right_att: Vec<i16> = frame
+            .iter()
+            .map(|&s| ((s as f32) * atten_15db).round() as i16)
+            .collect();
+        proc_imb.process_stereo_16k_into(frame, &right_att, true, false, &mut out);
+        let t = proc_imb.telemetry();
+        match &mut imb_win {
+            Some(w) => w.observe(t),
+            None => imb_win = Some(SpatialTurnWindow::from_telemetry(t)),
+        }
+    }
+    let imb_w = imb_win.expect("imbalance window");
+    let acoustic_telemetry_evidence_ok = dual_clip_telem.health == MicArrayHealth::DualSteered
+        && dual_clip_telem.cap_ch0_clip_samples > 500
+        && dual_clip_telem.cap_ch1_clip_samples > 500
+        && dual_clip_telem.cap_ch0_peak >= 0.999
+        && dual_clip_telem.cap_ch1_peak >= 0.999
+        && imb_w.latest.health == MicArrayHealth::DualSteered
+        && (13.0..=17.0).contains(&imb_w.max_cap_imbalance_db)
+        && imb_w.latest.cap_ch0_clip_samples == 0
+        && imb_w.latest.cap_ch1_clip_samples == 0
+        && imb_w.latest.post_clip_samples == 0;
+
     let passed = dead_mic_ok
         && direct_lr_switch_ok
         && raw_48k_nyquist_clip_ok
-        && narrowband_polarity_guard_ok;
+        && narrowband_polarity_guard_ok
+        && acoustic_telemetry_evidence_ok;
     GateEntry {
         id: "gate5_fault_failover_and_polarity".to_string(),
         passed,
         details: format!(
-            "dead_mic={dead_mic_ok}, direct_lr_switch={direct_lr_switch_ok}, raw_48k_nyquist_clip={raw_48k_nyquist_clip_ok}, polarity_guard={narrowband_polarity_guard_ok}"
+            "dead_mic={dead_mic_ok}, direct_lr_switch={direct_lr_switch_ok}, raw_48k_nyquist_clip={raw_48k_nyquist_clip_ok}, polarity_guard={narrowband_polarity_guard_ok}, acoustic_telemetry={acoustic_telemetry_evidence_ok}"
         ),
         metrics: serde_json::json!({
             "dead_mic_ok": dead_mic_ok,
             "direct_lr_switch_ok": direct_lr_switch_ok,
             "raw_48k_nyquist_clip_ok": raw_48k_nyquist_clip_ok,
             "narrowband_polarity_guard_ok": narrowband_polarity_guard_ok,
+            "acoustic_telemetry_evidence_ok": acoustic_telemetry_evidence_ok,
+            "dual_clip_ch0_samples": dual_clip_telem.cap_ch0_clip_samples,
+            "dual_clip_ch1_samples": dual_clip_telem.cap_ch1_clip_samples,
+            "partial_occlusion_imbalance_db": r3(imb_w.max_cap_imbalance_db as f64),
         }),
     }
 }
@@ -1218,4 +1300,83 @@ fn spatial_eval_negative_control_rejects_pure_das_in_roaring_hood() {
         "negative control: pure DAS must FAIL Gate 2 roaring hood evaluation (details={})",
         das_gate.details
     );
+}
+
+#[test]
+fn spatial_eval_acoustic_telemetry_negative_controls_cover_quiet_noise_clip_and_post_clip() {
+    let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+    let mut out = [0i16; FRAME_SAMPLES];
+
+    // 1. Quiet negative control: zero clips, <= -55 dBFS, zero imbalance.
+    let mut quiet_proc = DualMicSpatialProcessor::new();
+    let mut quiet_win: Option<SpatialTurnWindow> = None;
+    let q_l = kitchen.synth_range_hood(FRAME_SAMPLES * 20, 0x7100_0001, db_to_linear(-62.0));
+    let q_r = kitchen.synth_range_hood(FRAME_SAMPLES * 20, 0x7100_0002, db_to_linear(-62.0));
+    for blk in 0..20 {
+        let base = blk * FRAME_SAMPLES;
+        let fl = i16_slice_from_f32(&q_l[base..base + FRAME_SAMPLES]);
+        let fr = i16_slice_from_f32(&q_r[base..base + FRAME_SAMPLES]);
+        quiet_proc.process_stereo_16k_into(&fl, &fr, false, false, &mut out);
+        let t = quiet_proc.telemetry();
+        match &mut quiet_win {
+            Some(w) => w.observe(t),
+            None => quiet_win = Some(SpatialTurnWindow::from_telemetry(t)),
+        }
+    }
+    let qw = quiet_win.unwrap();
+    assert_eq!(qw.latest.cap_ch0_clip_samples, 0);
+    assert_eq!(qw.latest.cap_ch1_clip_samples, 0);
+    assert_eq!(qw.latest.post_clip_samples, 0);
+    assert_eq!(qw.max_cap_imbalance_db, 0.0);
+    assert!(qw.max_cap_ch0_rms_dbfs <= -52.0 && qw.max_cap_ch1_rms_dbfs <= -52.0);
+
+    // 2. Unclipped noisy directional kitchen negative control: elevated balanced capture, zero
+    //    capture/post clips, and MVDR+CDR lowers output RMS below capture RMS.
+    let mut noise_proc = DualMicSpatialProcessor::new();
+    let hood = kitchen.synth_range_hood(FRAME_SAMPLES * 40, 0x7100_0003, db_to_linear(-24.0));
+    let (hl, hr) = kitchen.place_point_source(&hood, -55.0);
+    for blk in 0..40 {
+        let base = blk * FRAME_SAMPLES;
+        let fl = i16_slice_from_f32(&hl[base..base + FRAME_SAMPLES]);
+        let fr = i16_slice_from_f32(&hr[base..base + FRAME_SAMPLES]);
+        noise_proc.process_stereo_16k_into(&fl, &fr, false, false, &mut out);
+    }
+    let nt = noise_proc.telemetry();
+    assert_eq!(nt.cap_ch0_clip_samples, 0);
+    assert_eq!(nt.cap_ch1_clip_samples, 0);
+    assert_eq!(nt.post_clip_samples, 0);
+    assert!(nt.out_rms_dbfs < nt.cap_ch0_rms_dbfs - 3.0);
+
+    // 3. Post-processing WOLA clipping with strictly unclipped capture: proves attribution
+    //    between capture clipping (0) and DSP post-processing clipping (>0).
+    let mut post_proc = DualMicSpatialProcessor::with_config(SpatialConfig {
+        mvdr_enabled: true,
+        cdr_enabled: false,
+        wng_min_db: -3.0,
+        ..SpatialConfig::default()
+    });
+    for blk in 0..35 {
+        let base = blk * FRAME_SAMPLES;
+        let fl = i16_slice_from_f32(&hl[base..base + FRAME_SAMPLES]);
+        let fr = i16_slice_from_f32(&hr[base..base + FRAME_SAMPLES]);
+        post_proc.process_stereo_16k_into(&fl, &fr, false, false, &mut out);
+    }
+    let mut hot_l = [0i16; FRAME_SAMPLES];
+    let mut hot_r = [0i16; FRAME_SAMPLES];
+    let mut post_win = SpatialTurnWindow::from_telemetry(post_proc.telemetry());
+    for blk in 0..10 {
+        for i in 0..FRAME_SAMPLES {
+            let n = (blk * FRAME_SAMPLES + i) as f32;
+            let ph = 2.0 * std::f32::consts::PI * 500.0 * n / 16_000.0;
+            hot_l[i] = f32_to_i16(0.88 * ph.sin());
+            hot_r[i] = f32_to_i16(0.88 * ph.cos());
+        }
+        post_proc.process_stereo_16k_into(&hot_l, &hot_r, true, false, &mut out);
+        post_win.observe(post_proc.telemetry());
+    }
+    let pt = post_proc.telemetry();
+    assert_eq!(pt.cap_ch0_clip_samples, 0);
+    assert_eq!(pt.cap_ch1_clip_samples, 0);
+    assert!(post_win.max_cap_ch0_peak < 0.92 && post_win.max_cap_ch1_peak < 0.92);
+    assert!(post_win.post_clip_delta() > 0 && post_win.max_out_peak >= 0.999);
 }

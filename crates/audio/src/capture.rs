@@ -7,7 +7,10 @@
 use crate::apm::{Aec3, AecRefBus, Agc};
 use crate::backend::Capture;
 use crate::beamform::DualMicBeamformer;
-use crate::spatial::{MicArrayHealth, SpatialTelemetry, SpatialTurnWindow};
+use crate::spatial::{
+    MicArrayHealth, RAIL_CLIP_THRESHOLD, SpatialTelemetry, SpatialTurnWindow, active_imbalance_db,
+    dbfs_from_ms, sanitize_dbfs, sanitize_peak,
+};
 use crate::stats::{StatsShared, thread_cpu_seconds, try_realtime};
 use crate::wav::pick_frame;
 use crate::{
@@ -22,17 +25,107 @@ use std::time::{Duration, Instant};
 const SPATIAL_LOG_ACTIVE_INTERVAL: Duration = Duration::from_secs(5);
 const SPATIAL_LOG_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Bounded per-log-interval acoustic rollup reset cleanly on every `spatial_telemetry` emit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SpatialLogWindow {
+    max_cap_ch0_peak: f32,
+    max_cap_ch1_peak: f32,
+    max_out_peak: f32,
+    max_cap_ch0_rms_dbfs: f32,
+    max_cap_ch1_rms_dbfs: f32,
+    max_out_rms_dbfs: f32,
+    max_cap_imbalance_db: f32,
+    start_cap_ch0_clips: u64,
+    start_cap_ch1_clips: u64,
+    start_post_clips: u64,
+    cap_ch0_clips_delta: u64,
+    cap_ch1_clips_delta: u64,
+    post_clips_delta: u64,
+    frames: u64,
+}
+
+impl SpatialLogWindow {
+    fn new_with_baselines(c0: u64, c1: u64, post: u64) -> Self {
+        Self {
+            max_cap_ch0_peak: 0.0,
+            max_cap_ch1_peak: 0.0,
+            max_out_peak: 0.0,
+            max_cap_ch0_rms_dbfs: -120.0,
+            max_cap_ch1_rms_dbfs: -120.0,
+            max_out_rms_dbfs: -120.0,
+            max_cap_imbalance_db: 0.0,
+            start_cap_ch0_clips: c0,
+            start_cap_ch1_clips: c1,
+            start_post_clips: post,
+            cap_ch0_clips_delta: 0,
+            cap_ch1_clips_delta: 0,
+            post_clips_delta: 0,
+            frames: 0,
+        }
+    }
+
+    fn from_single(telem: &SpatialTelemetry) -> Self {
+        let mut w = Self::new_with_baselines(0, 0, 0);
+        w.observe(telem);
+        w
+    }
+
+    fn observe(&mut self, telem: &SpatialTelemetry) {
+        let ch0_peak = sanitize_peak(telem.cap_ch0_peak);
+        let ch1_peak = sanitize_peak(telem.cap_ch1_peak);
+        let out_peak = sanitize_peak(telem.out_peak);
+        let ch0_rms = sanitize_dbfs(telem.cap_ch0_rms_dbfs);
+        let ch1_rms = sanitize_dbfs(telem.cap_ch1_rms_dbfs);
+        let out_rms = sanitize_dbfs(telem.out_rms_dbfs);
+        if self.frames == 0 {
+            self.max_cap_ch0_peak = ch0_peak;
+            self.max_cap_ch1_peak = ch1_peak;
+            self.max_out_peak = out_peak;
+            self.max_cap_ch0_rms_dbfs = ch0_rms;
+            self.max_cap_ch1_rms_dbfs = ch1_rms;
+            self.max_out_rms_dbfs = out_rms;
+            self.max_cap_imbalance_db = active_imbalance_db(ch0_rms, ch1_rms);
+        } else {
+            self.max_cap_ch0_peak = self.max_cap_ch0_peak.max(ch0_peak);
+            self.max_cap_ch1_peak = self.max_cap_ch1_peak.max(ch1_peak);
+            self.max_out_peak = self.max_out_peak.max(out_peak);
+            self.max_cap_ch0_rms_dbfs = self.max_cap_ch0_rms_dbfs.max(ch0_rms);
+            self.max_cap_ch1_rms_dbfs = self.max_cap_ch1_rms_dbfs.max(ch1_rms);
+            self.max_out_rms_dbfs = self.max_out_rms_dbfs.max(out_rms);
+            self.max_cap_imbalance_db = self
+                .max_cap_imbalance_db
+                .max(active_imbalance_db(ch0_rms, ch1_rms));
+        }
+        self.cap_ch0_clips_delta = telem
+            .cap_ch0_clip_samples
+            .saturating_sub(self.start_cap_ch0_clips);
+        self.cap_ch1_clips_delta = telem
+            .cap_ch1_clip_samples
+            .saturating_sub(self.start_cap_ch1_clips);
+        self.post_clips_delta = telem
+            .post_clip_samples
+            .saturating_sub(self.start_post_clips);
+        self.frames = self.frames.saturating_add(1);
+    }
+
+    fn has_clips(&self) -> bool {
+        self.cap_ch0_clips_delta > 0 || self.cap_ch1_clips_delta > 0 || self.post_clips_delta > 0
+    }
+}
+
 /// Rate-limits zero-PII `spatial_telemetry` logs to every 5 s when active (playback/AEC3,
-/// external speech, or non-`DualSteered` array health), 60 s when idle (including steady
-/// directional fan/AC MVDR nulling in an idle room), plus immediate emission on
-/// `MicArrayHealth` failover/recovery, `aec_active`, first finite `aec_erle_db` in an active
-/// playback burst, or polarity latch.
+/// external speech, non-`DualSteered` array health, or un-emitted clipping in the current
+/// window), 60 s when idle (including steady directional fan/AC MVDR nulling in an idle room),
+/// plus immediate emission on `MicArrayHealth` failover/recovery, `aec_active`, first finite
+/// `aec_erle_db` in an active playback burst, or polarity latch. Rolls over peak/clipping
+/// window accumulators cleanly on every emitted log line.
 struct SpatialLogGate {
     last_emit: Option<Instant>,
     last_health: Option<MicArrayHealth>,
     last_aec_active: Option<bool>,
     last_polarity_inverted: Option<bool>,
     emitted_erle_in_burst: bool,
+    window: SpatialLogWindow,
 }
 
 impl SpatialLogGate {
@@ -43,6 +136,7 @@ impl SpatialLogGate {
             last_aec_active: None,
             last_polarity_inverted: None,
             emitted_erle_in_burst: false,
+            window: SpatialLogWindow::new_with_baselines(0, 0, 0),
         }
     }
 
@@ -52,11 +146,25 @@ impl SpatialLogGate {
         telem: &SpatialTelemetry,
         ext_speech: bool,
     ) -> Option<&'static str> {
+        self.poll_with_window(now, telem, ext_speech)
+            .map(|(reason, _)| reason)
+    }
+
+    fn poll_with_window(
+        &mut self,
+        now: Instant,
+        telem: &SpatialTelemetry,
+        ext_speech: bool,
+    ) -> Option<(&'static str, SpatialLogWindow)> {
+        self.window.observe(telem);
         if !telem.aec_active {
             self.emitted_erle_in_burst = false;
         }
         let has_finite_erle = telem.aec_erle_db.is_some_and(|v| v.is_finite());
-        let active = telem.aec_active || ext_speech || telem.health != MicArrayHealth::DualSteered;
+        let active = telem.aec_active
+            || ext_speech
+            || telem.health != MicArrayHealth::DualSteered
+            || self.window.has_clips();
 
         let reason = if self
             .last_polarity_inverted
@@ -92,24 +200,67 @@ impl SpatialLogGate {
             })
         };
 
-        if reason.is_some() {
+        let out = reason.map(|r| {
             self.last_emit = Some(now);
             if telem.aec_active && has_finite_erle {
                 self.emitted_erle_in_burst = true;
             }
-        }
+            let emitted_win = self.window;
+            self.window = SpatialLogWindow::new_with_baselines(
+                telem.cap_ch0_clip_samples,
+                telem.cap_ch1_clip_samples,
+                telem.post_clip_samples,
+            );
+            (r, emitted_win)
+        });
         self.last_health = Some(telem.health);
         self.last_aec_active = Some(telem.aec_active);
         self.last_polarity_inverted = Some(telem.polarity_inverted);
-        reason
+        out
     }
 }
 
+#[inline]
+fn round_dbfs_1(v: f32) -> f64 {
+    (f64::from(sanitize_dbfs(v)) * 10.0).round() / 10.0
+}
+
+#[inline]
+fn round_peak_3(v: f32) -> f64 {
+    (f64::from(sanitize_peak(v)) * 1000.0).round() / 1000.0
+}
+
+#[inline]
+fn round_imb_1(v: f32) -> f64 {
+    let clamped = if v.is_finite() {
+        v.clamp(0.0, 120.0)
+    } else {
+        0.0
+    };
+    (f64::from(clamped) * 10.0).round() / 10.0
+}
+
 fn log_spatial_telemetry(reason: &str, telem: &SpatialTelemetry) {
+    let win = SpatialLogWindow::from_single(telem);
+    log_spatial_telemetry_window(reason, telem, &win);
+}
+
+fn log_spatial_telemetry_window(
+    reason: &str,
+    telem: &SpatialTelemetry,
+    win: &SpatialLogWindow,
+) {
     let tdoa = (telem.tdoa_samples * 100.0).round() / 100.0;
     let coh = (telem.coherence * 1000.0).round() / 1000.0;
     let mvdr = (telem.mvdr_suppression_db * 100.0).round() / 100.0;
     let cdr = (telem.cdr_avg_gain * 1000.0).round() / 1000.0;
+    let ch0_rms = round_dbfs_1(win.max_cap_ch0_rms_dbfs);
+    let ch1_rms = round_dbfs_1(win.max_cap_ch1_rms_dbfs);
+    let ch0_peak = round_peak_3(win.max_cap_ch0_peak);
+    let ch1_peak = round_peak_3(win.max_cap_ch1_peak);
+    let imb_db = round_imb_1(win.max_cap_imbalance_db);
+    let out_rms = round_dbfs_1(win.max_out_rms_dbfs);
+    let out_peak = round_peak_3(win.max_out_peak);
     if let Some(erle) = telem.aec_erle_db.filter(|v| v.is_finite()) {
         let erle_rounded = (f64::from(erle) * 100.0).round() / 100.0;
         log::info!(
@@ -125,8 +276,21 @@ fn log_spatial_telemetry(reason: &str, telem: &SpatialTelemetry) {
             aec_erle_db = erle_rounded,
             polarity_inverted = telem.polarity_inverted,
             noise_hops = telem.noise_hops,
-            rollbacks = telem.rollbacks;
-            "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} aec_erle_db={:.2} dB pol_inv={} hops={} rollbacks={}",
+            rollbacks = telem.rollbacks,
+            cap_ch0_rms_dbfs = ch0_rms,
+            cap_ch1_rms_dbfs = ch1_rms,
+            cap_ch0_peak = ch0_peak,
+            cap_ch1_peak = ch1_peak,
+            cap_imbalance_db = imb_db,
+            out_rms_dbfs = out_rms,
+            out_peak = out_peak,
+            cap_ch0_clips = win.cap_ch0_clips_delta,
+            cap_ch1_clips = win.cap_ch1_clips_delta,
+            post_clips = win.post_clips_delta,
+            cap_ch0_clips_total = telem.cap_ch0_clip_samples,
+            cap_ch1_clips_total = telem.cap_ch1_clip_samples,
+            post_clips_total = telem.post_clip_samples;
+            "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} aec_erle_db={:.2} dB pol_inv={} hops={} rollbacks={} cap_rms=[{:.1},{:.1}] dBFS cap_pk=[{:.3},{:.3}] imb={:.1} dB out={:.1} dBFS/{:.3} clips=[{},{},post:{}] total=[{},{},post:{}]",
             reason,
             telem.health.as_str(),
             telem.tdoa_samples,
@@ -138,7 +302,20 @@ fn log_spatial_telemetry(reason: &str, telem: &SpatialTelemetry) {
             erle,
             telem.polarity_inverted,
             telem.noise_hops,
-            telem.rollbacks
+            telem.rollbacks,
+            ch0_rms,
+            ch1_rms,
+            ch0_peak,
+            ch1_peak,
+            imb_db,
+            out_rms,
+            out_peak,
+            win.cap_ch0_clips_delta,
+            win.cap_ch1_clips_delta,
+            win.post_clips_delta,
+            telem.cap_ch0_clip_samples,
+            telem.cap_ch1_clip_samples,
+            telem.post_clip_samples
         );
     } else {
         log::info!(
@@ -153,8 +330,21 @@ fn log_spatial_telemetry(reason: &str, telem: &SpatialTelemetry) {
             aec_active = telem.aec_active,
             polarity_inverted = telem.polarity_inverted,
             noise_hops = telem.noise_hops,
-            rollbacks = telem.rollbacks;
-            "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} aec_erle_db=none pol_inv={} hops={} rollbacks={}",
+            rollbacks = telem.rollbacks,
+            cap_ch0_rms_dbfs = ch0_rms,
+            cap_ch1_rms_dbfs = ch1_rms,
+            cap_ch0_peak = ch0_peak,
+            cap_ch1_peak = ch1_peak,
+            cap_imbalance_db = imb_db,
+            out_rms_dbfs = out_rms,
+            out_peak = out_peak,
+            cap_ch0_clips = win.cap_ch0_clips_delta,
+            cap_ch1_clips = win.cap_ch1_clips_delta,
+            post_clips = win.post_clips_delta,
+            cap_ch0_clips_total = telem.cap_ch0_clip_samples,
+            cap_ch1_clips_total = telem.cap_ch1_clip_samples,
+            post_clips_total = telem.post_clip_samples;
+            "spatial: reason={} health={} tdoa={:+.2} coh={:.3} mvdr={:.2} dB cdr={:.3} frozen={} aec={} aec_erle_db=none pol_inv={} hops={} rollbacks={} cap_rms=[{:.1},{:.1}] dBFS cap_pk=[{:.3},{:.3}] imb={:.1} dB out={:.1} dBFS/{:.3} clips=[{},{},post:{}] total=[{},{},post:{}]",
             reason,
             telem.health.as_str(),
             telem.tdoa_samples,
@@ -165,16 +355,40 @@ fn log_spatial_telemetry(reason: &str, telem: &SpatialTelemetry) {
             telem.aec_active,
             telem.polarity_inverted,
             telem.noise_hops,
-            telem.rollbacks
+            telem.rollbacks,
+            ch0_rms,
+            ch1_rms,
+            ch0_peak,
+            ch1_peak,
+            imb_db,
+            out_rms,
+            out_peak,
+            win.cap_ch0_clips_delta,
+            win.cap_ch1_clips_delta,
+            win.post_clips_delta,
+            telem.cap_ch0_clip_samples,
+            telem.cap_ch1_clip_samples,
+            telem.post_clip_samples
         );
     }
 }
 
-#[derive(Default)]
 struct SpatialCaptureState {
     latest: Option<SpatialTelemetry>,
     turn_window: Option<SpatialTurnWindow>,
     pending_start_rollbacks: Option<u64>,
+    pending_start_clips: Option<(u64, u64, u64)>,
+}
+
+impl Default for SpatialCaptureState {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            turn_window: None,
+            pending_start_rollbacks: Some(0),
+            pending_start_clips: Some((0, 0, 0)),
+        }
+    }
 }
 
 pub(crate) struct CaptureShared {
@@ -251,6 +465,11 @@ impl CaptureShared {
                 if let Some(base_rollbacks) = st.pending_start_rollbacks.take() {
                     w.start_rollbacks = base_rollbacks;
                 }
+                if let Some((c0, c1, post)) = st.pending_start_clips.take() {
+                    w.start_cap_ch0_clip_samples = c0;
+                    w.start_cap_ch1_clip_samples = c1;
+                    w.start_post_clip_samples = post;
+                }
                 st.turn_window = Some(w);
             }
         }
@@ -264,12 +483,26 @@ impl CaptureShared {
         let mut st = lock(&self.spatial_state);
         st.turn_window = None;
         st.pending_start_rollbacks = st.latest.map(|t| t.rollbacks);
+        st.pending_start_clips = Some(st.latest.map_or((0, 0, 0), |t| {
+            (
+                t.cap_ch0_clip_samples,
+                t.cap_ch1_clip_samples,
+                t.post_clip_samples,
+            )
+        }));
     }
 
     pub fn take_spatial_turn_window(&self) -> Option<SpatialTurnWindow> {
         let mut st = lock(&self.spatial_state);
         let out = st.turn_window.take();
         st.pending_start_rollbacks = st.latest.map(|t| t.rollbacks);
+        st.pending_start_clips = Some(st.latest.map_or((0, 0, 0), |t| {
+            (
+                t.cap_ch0_clip_samples,
+                t.cap_ch1_clip_samples,
+                t.post_clip_samples,
+            )
+        }));
         out
     }
 
@@ -487,10 +720,11 @@ impl Rechunker {
     }
 }
 
-/// Bit-packed queue tracking raw per-channel rail clipping (`>= 32_760`) aligned with
-/// `FRAME_SAMPLES * ratio` raw input frames per 20 ms 16 kHz output frame.
+/// Bit-packed queue tracking raw per-channel rail clipping (`>= 32_760`) and raw sample peaks
+/// aligned with `FRAME_SAMPLES * ratio` raw input frames per 20 ms 16 kHz output frame.
 struct RawClipQueue {
     bits: std::collections::VecDeque<u8>,
+    peaks: std::collections::VecDeque<(u16, u16)>,
     max_backlog: usize,
 }
 
@@ -499,6 +733,7 @@ impl RawClipQueue {
         let max_backlog = raw_per_frame.max(FRAME_SAMPLES) * 16;
         Self {
             bits: std::collections::VecDeque::with_capacity(max_backlog),
+            peaks: std::collections::VecDeque::with_capacity(max_backlog),
             max_backlog,
         }
     }
@@ -512,25 +747,137 @@ impl RawClipQueue {
         let keep = incoming - skip;
         let total = self.bits.len() + keep;
         if total > self.max_backlog {
-            self.bits.drain(..(total - self.max_backlog));
+            let drop_n = total - self.max_backlog;
+            self.bits.drain(..drop_n);
+            self.peaks.drain(..drop_n);
         }
         for f in interleaved[skip * channels..].chunks_exact(channels) {
-            let b0 = u8::from(f[0].unsigned_abs() >= 32_760);
-            let b1 = u8::from(f[1].unsigned_abs() >= 32_760);
+            let a0 = f[0].unsigned_abs();
+            let a1 = f[1].unsigned_abs();
+            let b0 = u8::from(a0 >= RAIL_CLIP_THRESHOLD);
+            let b1 = u8::from(a1 >= RAIL_CLIP_THRESHOLD);
             self.bits.push_back(b0 | (b1 << 1));
+            self.peaks.push_back((a0, a1));
         }
     }
 
     fn take_counts(&mut self, max_frames: usize) -> (usize, usize, usize) {
+        let (c0, c1, take, _, _) = self.take_counts_and_peaks(max_frames);
+        (c0, c1, take)
+    }
+
+    fn take_counts_and_peaks(&mut self, max_frames: usize) -> (usize, usize, usize, u16, u16) {
         let take = self.bits.len().min(max_frames);
         let mut c0 = 0usize;
         let mut c1 = 0usize;
-        for b in self.bits.drain(..take) {
+        let mut p0 = 0u16;
+        let mut p1 = 0u16;
+        for (b, (a0, a1)) in self.bits.drain(..take).zip(self.peaks.drain(..take)) {
             c0 += usize::from(b & 1);
             c1 += usize::from((b >> 1) & 1);
+            if a0 > p0 {
+                p0 = a0;
+            }
+            if a1 > p1 {
+                p1 = a1;
+            }
         }
-        (c0, c1, take)
+        (c0, c1, take, p0, p1)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChannelMeasure {
+    rms_dbfs: f32,
+    peak_u16: u16,
+    peak_norm: f32,
+    clips: usize,
+}
+
+/// Computes DC-stripped AC RMS (dBFS), raw sample peak, and rail-clip count in one pass.
+#[inline]
+fn measure_channel_ac(samples: &[i16]) -> ChannelMeasure {
+    if samples.is_empty() {
+        return ChannelMeasure {
+            rms_dbfs: -120.0,
+            peak_u16: 0,
+            peak_norm: 0.0,
+            clips: 0,
+        };
+    }
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0u16;
+    let mut clips = 0usize;
+    for &s in samples {
+        let a = s.unsigned_abs();
+        if a >= RAIL_CLIP_THRESHOLD {
+            clips += 1;
+        }
+        if a > peak {
+            peak = a;
+        }
+        let f = s as f64 / 32768.0;
+        sum += f;
+        sum_sq += f * f;
+    }
+    let n = samples.len() as f64;
+    let mean = sum / n;
+    let ac_ms = (sum_sq / n - mean * mean).max(0.0);
+    ChannelMeasure {
+        rms_dbfs: dbfs_from_ms(ac_ms),
+        peak_u16: peak,
+        peak_norm: (peak as f32 / 32768.0).min(1.0),
+        clips,
+    }
+}
+
+#[inline]
+fn count_rail_clips(samples: &[i16]) -> u64 {
+    let mut clips = 0u64;
+    for &s in samples {
+        if s.unsigned_abs() >= RAIL_CLIP_THRESHOLD {
+            clips += 1;
+        }
+    }
+    clips
+}
+
+struct PreparedFrame {
+    pre_agc_samples: Option<Arc<[i16]>>,
+    pre_agc_level: Level,
+    post_level: Level,
+    post_clips: u64,
+}
+
+/// Runs optional WebRTC AGC2 in-place and returns pre/post levels and unified post-processing
+/// rail-clipping count (`max(pre_agc_clips, post_agc_clips)` so neither spatial WOLA clipping
+/// attenuated by AGC2's limiter nor AGC2 overdrive clipping can be hidden or double-counted).
+fn prepare_output_frame(
+    samples: &mut [i16],
+    agc: &mut Option<Agc>,
+) -> Result<PreparedFrame, crate::Error> {
+    let pre_clips = count_rail_clips(samples);
+    let (pre_agc_samples, pre_agc_level) = if agc.is_some() {
+        let pre: Arc<[i16]> = Arc::from(&*samples);
+        let lvl = Level::of(&pre);
+        (Some(pre), lvl)
+    } else {
+        (None, Level::default())
+    };
+    let post_clips = if let Some(agc_proc) = agc.as_mut() {
+        agc_proc.process(samples)?;
+        pre_clips.max(count_rail_clips(samples))
+    } else {
+        pre_clips
+    };
+    let post_level = Level::of(samples);
+    Ok(PreparedFrame {
+        pre_agc_samples,
+        pre_agc_level,
+        post_level,
+        post_clips,
+    })
 }
 
 fn capture_loop(
@@ -578,36 +925,33 @@ fn capture_loop(
     let mut last_overruns = 0u64;
     let mut inject = Injector::from_env();
     let mut spatial_log = SpatialLogGate::new();
+    let mut cap_ch0_clip_total = 0u64;
+    let mut cap_ch1_clip_total = 0u64;
+    let mut post_clip_total = 0u64;
 
-    let mut emit_frame = |samples: &mut [i16],
-                          coherence: f32,
-                          tdoa_samples: f32,
-                          mvdr_suppression_db: f32,
-                          agc: &mut Option<Agc>|
-     -> Result<(), crate::Error> {
-        let (pre_agc_samples, pre_agc_level) = if agc.is_some() {
-            let pre: Arc<[i16]> = Arc::from(&*samples);
-            let lvl = Level::of(&pre);
-            (Some(pre), lvl)
-        } else {
-            (None, Level::default())
-        };
-        if let Some(agc_proc) = agc.as_mut() {
-            agc_proc.process(samples)?;
-        }
-        let level = Level::of(samples);
+    let mut fan_out_prepared = |samples: &[i16],
+                                prep: PreparedFrame,
+                                coherence: f32,
+                                tdoa_samples: f32,
+                                mvdr_suppression_db: f32| {
+        let level = prep.post_level;
         if let Some(r) = recorder {
             r.tap(samples);
         }
-        let samples_arc: Arc<[i16]> = Arc::from(&*samples);
+        let samples_arc: Arc<[i16]> = Arc::from(samples);
         let frame = CaptureFrame {
             samples: Arc::clone(&samples_arc),
             index,
             level,
         };
+        let has_pre_agc = prep.pre_agc_samples.is_some();
         let wake_frame = WakeCaptureFrame {
-            pre_agc_samples: pre_agc_samples.unwrap_or(samples_arc),
-            pre_agc_level: if agc.is_some() { pre_agc_level } else { level },
+            pre_agc_samples: prep.pre_agc_samples.unwrap_or(samples_arc),
+            pre_agc_level: if has_pre_agc {
+                prep.pre_agc_level
+            } else {
+                level
+            },
             coherence,
             tdoa_samples,
             mvdr_suppression_db,
@@ -631,7 +975,6 @@ fn capture_loop(
         if index % 25 == 0 {
             stats.capture_cpu_s.set(thread_cpu_seconds());
         }
-        Ok(())
     };
 
     while !stop.load(Ordering::Relaxed) {
@@ -667,6 +1010,28 @@ fn capture_loop(
                 acc_l.drain(..FRAME_SAMPLES);
                 acc_r.drain(..FRAME_SAMPLES);
 
+                // Measure true pre-AEC3 per-channel capture AC RMS, peaks, and rail clipping
+                // before AEC3 mutates `frame_l`/`frame_r` in place.
+                let cap0 = measure_channel_ac(&frame_l);
+                let cap1 = measure_channel_ac(&frame_r);
+                let (cap0_peak, cap1_peak, cap0_clips, cap1_clips, raw_note) = if dec_l.is_some() {
+                    let (raw_c0, raw_c1, raw_take, raw_p0, raw_p1) =
+                        raw_clips.take_counts_and_peaks(raw_per_frame);
+                    let p0 = (raw_p0.max(cap0.peak_u16) as f32 / 32768.0).min(1.0);
+                    let p1 = (raw_p1.max(cap1.peak_u16) as f32 / 32768.0).min(1.0);
+                    (
+                        p0,
+                        p1,
+                        raw_c0.max(cap0.clips),
+                        raw_c1.max(cap1.clips),
+                        (raw_take > 0).then_some((raw_c0, raw_c1, raw_take)),
+                    )
+                } else {
+                    (cap0.peak_norm, cap1.peak_norm, cap0.clips, cap1.clips, None)
+                };
+                cap_ch0_clip_total = cap_ch0_clip_total.saturating_add(cap0_clips as u64);
+                cap_ch1_clip_total = cap_ch1_clip_total.saturating_add(cap1_clips as u64);
+
                 // 2. Per-mic 16 kHz playback-gated AEC3 sharing one AecRefBus (0% CPU when idle).
                 let (aec_active, aec_erle_db) = if let Some((aec_l, aec_r_opt, bus)) = cfg.aec.as_mut() {
                     if let Some(aec_r) = aec_r_opt.as_mut() {
@@ -694,11 +1059,8 @@ fn capture_loop(
                 shared.set_latest_aec_erle_db(aec_erle_db);
 
                 // 3. Unified 16 kHz STFT spatial front-end (GCC-PHAT + VAD-frozen MVDR + CDR).
-                if dec_l.is_some() {
-                    let (c0, c1, take) = raw_clips.take_counts(raw_per_frame);
-                    if take > 0 {
-                        bf.note_raw_clip_counts(c0, c1, take);
-                    }
+                if let Some((c0, c1, take)) = raw_note {
+                    bf.note_raw_clip_counts(c0, c1, take);
                 }
                 let ext_speech = shared.wake_speech_active.load(Ordering::Acquire);
                 bf.set_external_speech_active(ext_speech);
@@ -707,19 +1069,37 @@ fn capture_loop(
                 if let Some(i) = inject.as_mut() {
                     i.replace(&mut out_frame);
                 }
+
+                // 4. Optional WebRTC AGC2 runs before recording spatial telemetry so post-AGC2
+                //    clipping and output levels are visible in `spatial_telemetry` & turn windows,
+                //    while `record_spatial` still completes strictly before subscriber fan-out.
+                let prep = prepare_output_frame(&mut out_frame, &mut cfg.agc)?;
+                post_clip_total = post_clip_total.saturating_add(prep.post_clips);
+
                 let mut telem = bf.telemetry();
                 telem.aec_erle_db = aec_erle_db;
+                telem.cap_ch0_rms_dbfs = cap0.rms_dbfs;
+                telem.cap_ch1_rms_dbfs = cap1.rms_dbfs;
+                telem.cap_ch0_peak = cap0_peak;
+                telem.cap_ch1_peak = cap1_peak;
+                telem.out_rms_dbfs = prep.post_level.rms_dbfs;
+                telem.out_peak = prep.post_level.peak;
+                telem.cap_ch0_clip_samples = cap_ch0_clip_total;
+                telem.cap_ch1_clip_samples = cap_ch1_clip_total;
+                telem.post_clip_samples = post_clip_total;
                 shared.record_spatial(telem);
-                if let Some(reason) = spatial_log.poll(Instant::now(), &telem, ext_speech) {
-                    log_spatial_telemetry(reason, &telem);
+                if let Some((reason, win)) =
+                    spatial_log.poll_with_window(Instant::now(), &telem, ext_speech)
+                {
+                    log_spatial_telemetry_window(reason, &telem, &win);
                 }
-                emit_frame(
-                    &mut out_frame,
+                fan_out_prepared(
+                    &out_frame,
+                    prep,
                     telem.coherence,
                     telem.tdoa_samples,
                     telem.mvdr_suppression_db,
-                    &mut cfg.agc,
-                )?;
+                );
             }
         } else {
             if let Some(dec) = dec_l.as_mut() {
@@ -757,7 +1137,8 @@ fn capture_loop(
                         *s = (y * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
                     }
                 }
-                emit_frame(&mut samples, 1.0, 0.0, 0.0, &mut cfg.agc)?;
+                let prep = prepare_output_frame(&mut samples, &mut cfg.agc)?;
+                fan_out_prepared(&samples, prep, 1.0, 0.0, 0.0);
             }
         }
         let xr = be.xruns();
@@ -881,6 +1262,7 @@ mod tests {
             aec_active: false,
             aec_erle_db: None,
             polarity_inverted: false,
+            ..SpatialTelemetry::default()
         };
 
         assert_eq!(gate.poll(t0, &idle, false), Some("idle_heartbeat"));
@@ -950,6 +1332,7 @@ mod tests {
             aec_active: false,
             aec_erle_db: None,
             polarity_inverted: false,
+            ..SpatialTelemetry::default()
         };
 
         assert_eq!(gate.poll(t0, &idle_mvdr, false), Some("idle_heartbeat"));
@@ -1029,6 +1412,7 @@ mod tests {
             aec_active: false,
             aec_erle_db: None,
             polarity_inverted: false,
+            ..SpatialTelemetry::default()
         };
         shared.record_spatial(base);
         shared.reset_spatial_turn_window();
@@ -1105,23 +1489,45 @@ mod tests {
         // oversized bursts without ever reallocating the underlying VecDeque buffer.
         let mut q = RawClipQueue::new(FRAME_SAMPLES * 3);
         let init_cap = q.bits.capacity();
+        let init_peaks_cap = q.peaks.capacity();
         assert!(init_cap >= 15_360, "init_cap={init_cap}");
+        assert!(init_peaks_cap >= 15_360, "init_peaks_cap={init_peaks_cap}");
 
         let mut period_200ms = vec![100i16; 9_600 * 2];
         period_200ms[9_599 * 2] = 32_767;
+        period_200ms[9_599 * 2 + 1] = -24_000;
         q.push_interleaved(&period_200ms, 2);
         assert_eq!(q.bits.capacity(), init_cap, "reallocated on first 200 ms period");
+        assert_eq!(
+            q.peaks.capacity(),
+            init_peaks_cap,
+            "peaks reallocated on first 200 ms period"
+        );
 
         // Second 200 ms period exceeds 15,360 total; bounded drain before push prevents growth.
         q.push_interleaved(&period_200ms, 2);
         assert_eq!(q.bits.capacity(), init_cap, "reallocated on second 200 ms period");
+        assert_eq!(
+            q.peaks.capacity(),
+            init_peaks_cap,
+            "peaks reallocated on second 200 ms period"
+        );
         assert!(q.bits.len() <= 15_360);
+        assert_eq!(q.peaks.len(), q.bits.len());
 
-        // Extreme burst (> max_backlog) also never reallocates.
+        // Extreme burst (> max_backlog) also never reallocates and preserves peaks.
         let burst = vec![-32_768i16; 20_000 * 2];
         q.push_interleaved(&burst, 2);
         assert_eq!(q.bits.capacity(), init_cap, "reallocated on oversized burst");
+        assert_eq!(
+            q.peaks.capacity(),
+            init_peaks_cap,
+            "peaks reallocated on oversized burst"
+        );
         assert_eq!(q.bits.len(), 15_360);
+        assert_eq!(q.peaks.len(), 15_360);
+        let (c0, c1, take, p0, p1) = q.take_counts_and_peaks(960);
+        assert_eq!((c0, c1, take, p0, p1), (960, 960, 960, 32_768, 32_768));
     }
 
     #[test]
@@ -1249,5 +1655,324 @@ mod tests {
             "idle spatial message must report aec_erle_db=none: {}",
             entries[1].msg
         );
+        for key in [
+            "cap_ch0_rms_dbfs",
+            "cap_ch1_rms_dbfs",
+            "cap_ch0_peak",
+            "cap_ch1_peak",
+            "cap_imbalance_db",
+            "out_rms_dbfs",
+            "out_peak",
+            "cap_ch0_clips",
+            "cap_ch1_clips",
+            "post_clips",
+            "cap_ch0_clips_total",
+            "cap_ch1_clips_total",
+            "post_clips_total",
+        ] {
+            assert!(
+                entries[0].kvs.iter().any(|(k, _)| k == key)
+                    && entries[1].kvs.iter().any(|(k, _)| k == key),
+                "spatial_telemetry log must carry structured acoustic key `{key}`"
+            );
+        }
+    }
+
+    #[test]
+    fn spatial_log_gate_rolls_over_peaks_and_clip_deltas_across_heartbeats() {
+        let mut gate = SpatialLogGate::new();
+        let t0 = Instant::now();
+        let quiet = SpatialTelemetry {
+            cap_ch0_rms_dbfs: -58.0,
+            cap_ch1_rms_dbfs: -58.5,
+            cap_ch0_peak: 0.01,
+            cap_ch1_peak: 0.01,
+            out_rms_dbfs: -60.0,
+            out_peak: 0.008,
+            ..SpatialTelemetry::default()
+        };
+
+        let (r0, w0) = gate
+            .poll_with_window(t0, &quiet, false)
+            .expect("first idle heartbeat");
+        assert_eq!(r0, "idle_heartbeat");
+        assert_eq!(w0.cap_ch0_clips_delta, 0);
+        assert_eq!(w0.cap_ch1_clips_delta, 0);
+        assert_eq!(w0.post_clips_delta, 0);
+        assert_eq!(w0.max_cap_imbalance_db, 0.0);
+
+        // Transient burst at t0 + 1 s clips ch0 & post-processing with 14 dB imbalance, then
+        // settles back to quiet before the 5 s active heartbeat fires.
+        let burst = SpatialTelemetry {
+            cap_ch0_rms_dbfs: -10.0,
+            cap_ch1_rms_dbfs: -24.0,
+            cap_ch0_peak: 1.0,
+            cap_ch1_peak: 0.25,
+            out_rms_dbfs: -6.0,
+            out_peak: 1.0,
+            cap_ch0_clip_samples: 42,
+            cap_ch1_clip_samples: 0,
+            post_clip_samples: 19,
+            ..quiet
+        };
+        assert!(gate.poll_with_window(t0 + Duration::from_secs(1), &burst, false).is_none());
+
+        let settled = SpatialTelemetry {
+            cap_ch0_clip_samples: 42,
+            cap_ch1_clip_samples: 0,
+            post_clip_samples: 19,
+            ..quiet
+        };
+        assert!(gate.poll_with_window(t0 + Duration::from_secs(4), &settled, false).is_none());
+        let (r1, w1) = gate
+            .poll_with_window(t0 + Duration::from_secs(5), &settled, false)
+            .expect("clipping in window must accelerate cadence to bounded 5 s active_heartbeat");
+        assert_eq!(r1, "active_heartbeat");
+        assert_eq!(w1.cap_ch0_clips_delta, 42);
+        assert_eq!(w1.cap_ch1_clips_delta, 0);
+        assert_eq!(w1.post_clips_delta, 19);
+        assert!((w1.max_cap_ch0_peak - 1.0).abs() < 1e-6);
+        assert!((w1.max_out_peak - 1.0).abs() < 1e-6);
+        assert!((w1.max_cap_imbalance_db - 14.0).abs() < 1e-4);
+
+        // After clean rollover, no new clips -> returns to quiet 60 s idle_heartbeat cadence and
+        // reports zero deltas and quiet peaks (never leaking prior burst's peak or clip delta).
+        assert!(gate.poll_with_window(t0 + Duration::from_secs(10), &settled, false).is_none());
+        assert!(gate.poll_with_window(t0 + Duration::from_secs(64), &settled, false).is_none());
+        let (r2, w2) = gate
+            .poll_with_window(t0 + Duration::from_secs(65), &settled, false)
+            .expect("quiet post-rollover window must resume 60 s idle_heartbeat");
+        assert_eq!(r2, "idle_heartbeat");
+        assert_eq!(w2.cap_ch0_clips_delta, 0);
+        assert_eq!(w2.cap_ch1_clips_delta, 0);
+        assert_eq!(w2.post_clips_delta, 0);
+        assert!(w2.max_cap_ch0_peak < 0.02);
+        assert!(w2.max_out_peak < 0.02);
+        assert_eq!(w2.max_cap_imbalance_db, 0.0);
+    }
+
+    struct VecCapture {
+        samples: Vec<i16>,
+        pos: usize,
+        channels: usize,
+        period: usize,
+        rate: u32,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Capture for VecCapture {
+        fn channels(&self) -> usize {
+            self.channels
+        }
+        fn period_frames(&self) -> usize {
+            self.period
+        }
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn read(&mut self, buf: &mut [i16]) -> std::io::Result<()> {
+            let n = buf.len().min(self.samples.len().saturating_sub(self.pos));
+            buf[..n].copy_from_slice(&self.samples[self.pos..self.pos + n]);
+            buf[n..].fill(0);
+            self.pos += n;
+            if self.pos >= self.samples.len() {
+                self.stop.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+        fn xruns(&self) -> crate::backend::Xruns {
+            crate::backend::Xruns::default()
+        }
+    }
+
+    fn run_production_capture_loop(
+        interleaved: Vec<i16>,
+        rate: u32,
+        period_frames: usize,
+        aec: Option<(Aec3, Option<Aec3>, Arc<AecRefBus>)>,
+        agc: Option<Agc>,
+    ) -> (SpatialTelemetry, SpatialTurnWindow, Vec<WakeCaptureFrame>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(CaptureShared::new(false));
+        let rx = shared.subscribe_wake(256);
+        let stats = Arc::new(StatsShared::new());
+        let events: EventSink = Arc::new(|_| {});
+        let mut be = VecCapture {
+            samples: interleaved,
+            pos: 0,
+            channels: 2,
+            period: period_frames,
+            rate,
+            stop: Arc::clone(&stop),
+        };
+        let mut cfg = CapThreadCfg {
+            pick: ChannelPick::Beamform,
+            agc,
+            aec,
+            ultrasonic: None,
+            realtime_prio: false,
+        };
+        capture_loop(&mut be, &shared, &mut cfg, None, &stats, &stop, &events)
+            .expect("capture_loop must succeed on deterministic synthetic buffer");
+        let frames: Vec<WakeCaptureFrame> = rx.try_iter().collect();
+        let latest = shared
+            .latest_spatial()
+            .expect("stereo Beamform must record spatial telemetry");
+        let win = shared
+            .take_spatial_turn_window()
+            .expect("stereo Beamform must record spatial turn window");
+        (latest, win, frames)
+    }
+
+    #[test]
+    fn capture_loop_production_path_covers_quiet_48k_nyquist_clip_dual_clip_imbalance_and_noise() {
+        use std::f32::consts::PI;
+
+        // 1. Quiet 48 kHz stereo room: zero clips, low RMS/peaks, zero imbalance.
+        let quiet48 = vec![0i16; 960 * 2 * 15];
+        let (ql, qw, qframes) = run_production_capture_loop(quiet48, 48_000, 960, None, None);
+        assert_eq!(qframes.len(), 15);
+        assert_eq!(ql.health, MicArrayHealth::DualSteered);
+        assert_eq!(qw.cap_ch0_clip_delta(), 0);
+        assert_eq!(qw.cap_ch1_clip_delta(), 0);
+        assert_eq!(qw.post_clip_delta(), 0);
+        assert_eq!(qw.max_cap_ch0_rms_dbfs, -120.0);
+        assert_eq!(qw.max_cap_ch1_rms_dbfs, -120.0);
+        assert_eq!(qw.max_cap_imbalance_db, 0.0);
+
+        // 2. 48 kHz Nyquist alternating rail fault on DMIC1 + clean 700 Hz speech on DMIC2:
+        //    must capture raw 48 kHz clips & peak >= 0.999 AND failover to RightFallback despite
+        //    63-tap Kaiser FIR attenuation!
+        let mut nyq48 = Vec::with_capacity(960 * 2 * 40);
+        for n in 0..(960 * 40) {
+            let s0 = if n % 2 == 0 { 32_767i16 } else { -32_768i16 };
+            let s1 = ((2.0 * PI * 700.0 * n as f32 / 48_000.0).sin() * 8_000.0) as i16;
+            nyq48.push(s0);
+            nyq48.push(s1);
+        }
+        let (nl, nw, _) = run_production_capture_loop(nyq48, 48_000, 960, None, None);
+        assert_eq!(nl.health, MicArrayHealth::RightFallback);
+        assert!(nw.failover_any);
+        assert!(nw.cap_ch0_clip_delta() >= 960 * 35, "ch0 raw 48k clips={}", nw.cap_ch0_clip_delta());
+        assert_eq!(nw.cap_ch1_clip_delta(), 0);
+        assert!(nw.max_cap_ch0_peak >= 0.999);
+        assert!(nw.max_cap_ch1_peak < 0.35);
+
+        // 3. 16 kHz dual-channel overload clipping (starting on frame 0!):
+        //    frame-0 turn-window baseline ensures delta == total (no lost frame-0 clips).
+        let mut clip16 = Vec::with_capacity(320 * 2 * 10);
+        for n in 0..(320 * 10) {
+            let v = (2.0 * (2.0 * PI * 600.0 * n as f32 / 16_000.0).sin() * 32_768.0)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+            clip16.push(v);
+            clip16.push(v);
+        }
+        let (cl, cw, _) = run_production_capture_loop(clip16, 16_000, 320, None, None);
+        assert_eq!(cl.health, MicArrayHealth::DualSteered);
+        assert_eq!(cw.cap_ch0_clip_delta(), cl.cap_ch0_clip_samples);
+        assert_eq!(cw.cap_ch1_clip_delta(), cl.cap_ch1_clip_samples);
+        assert!(cw.cap_ch0_clip_delta() > 500 && cw.cap_ch1_clip_delta() > 500);
+        assert!(cw.max_cap_ch0_peak >= 0.999 && cw.max_cap_ch1_peak >= 0.999);
+
+        // 4. 16 kHz 15 dB mic imbalance (healthy DualSteered, zero clipping):
+        let mut imb16 = Vec::with_capacity(320 * 2 * 15);
+        let atten = 10.0f32.powf(-15.0 / 20.0);
+        for n in 0..(320 * 15) {
+            let s = (2.0 * PI * 800.0 * n as f32 / 16_000.0).sin() * 9_000.0;
+            imb16.push(s.round() as i16);
+            imb16.push((s * atten).round() as i16);
+        }
+        let (il, iw, _) = run_production_capture_loop(imb16, 16_000, 320, None, None);
+        assert_eq!(il.health, MicArrayHealth::DualSteered);
+        assert!((14.0..=16.0).contains(&iw.max_cap_imbalance_db), "imb={}", iw.max_cap_imbalance_db);
+        assert_eq!(iw.cap_ch0_clip_delta(), 0);
+        assert_eq!(iw.cap_ch1_clip_delta(), 0);
+        assert_eq!(iw.post_clip_delta(), 0);
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn capture_loop_preserves_pre_aec3_clipping_and_tracks_post_agc2_levels() {
+        use crate::apm::Decimator48To16;
+        use crate::virtual_room::{VirtualSpatialKitchen, db_to_linear, synth_speech_band_16k};
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let n = FRAME_SAMPLES * 30;
+        let far_16k = synth_speech_band_16k(n, 0xAEC3_0001, 0.70);
+        let mut far_48k = Vec::with_capacity(n * 3 * 2);
+        for &s in &far_16k {
+            for _ in 0..3 {
+                far_48k.push(s);
+                far_48k.push(s);
+            }
+        }
+        let (echo_l, echo_r) = kitchen.render_asymmetric_speaker_echo(&far_16k, 250, 0xAEC3_0002);
+        let near_16k = synth_speech_band_16k(n, 0xAEC3_0003, 0.35);
+
+        // 1. Unclipped playback + near-talk negative control through real WebRTC AEC3 + AGC2.
+        let bus = Arc::new(AecRefBus::new(48_000));
+        let mut dec = Decimator48To16::new(48_000);
+        bus.push_playback(&far_48k[..FRAME_SAMPLES * 3 * 2], 2, true, Some(1920), &mut dec);
+        let mut clean_interleaved = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let nl = near_16k[i] as f32 / 32_768.0 * 0.4;
+            let l = ((echo_l[i] * 0.4 + nl) * 32_768.0)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+            let r = ((echo_r[i] * 0.4 + nl) * 32_768.0)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+            clean_interleaved.push(l);
+            clean_interleaved.push(r);
+        }
+        let aec_l = Aec3::new(crate::CAPTURE_RATE).expect("aec_l");
+        let aec_r = Aec3::new(crate::CAPTURE_RATE).expect("aec_r");
+        let agc = Agc::new(crate::CAPTURE_RATE).expect("agc");
+        let (cl, cw, frames) = run_production_capture_loop(
+            clean_interleaved,
+            16_000,
+            FRAME_SAMPLES,
+            Some((aec_l, Some(aec_r), Arc::clone(&bus))),
+            Some(agc),
+        );
+        assert!(cw.aec_active_any, "playback must activate AEC3 in telemetry");
+        assert_eq!(cw.cap_ch0_clip_delta(), 0);
+        assert_eq!(cw.cap_ch1_clip_delta(), 0);
+        assert!(cl.out_rms_dbfs.is_finite() && cl.out_peak.is_finite());
+        let last_f = frames.last().expect("emitted wake frame");
+        assert!(
+            (cl.out_peak - last_f.frame.level.peak).abs() < 1e-4,
+            "SpatialTelemetry out_peak ({}) must match post-AGC CaptureFrame peak ({})",
+            cl.out_peak,
+            last_f.frame.level.peak
+        );
+
+        // 2. Clipped playback + loud near-talk: pre-AEC3 capture clipping must stay recorded
+        //    even while real WebRTC AEC3 actively suppresses the frame before spatial DSP.
+        let bus2 = Arc::new(AecRefBus::new(48_000));
+        let mut dec2 = Decimator48To16::new(48_000);
+        bus2.push_playback(&far_48k[..FRAME_SAMPLES * 3 * 2], 2, true, Some(1920), &mut dec2);
+        let mut clipped_interleaved = Vec::with_capacity(n * 2);
+        let gain = db_to_linear(12.0);
+        for i in 0..n {
+            let s = ((echo_l[i] + near_16k[i] as f32 / 32_768.0) * gain * 32_768.0)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+            clipped_interleaved.push(s);
+            clipped_interleaved.push(s);
+        }
+        let aec_l2 = Aec3::new(crate::CAPTURE_RATE).expect("aec_l2");
+        let aec_r2 = Aec3::new(crate::CAPTURE_RATE).expect("aec_r2");
+        let (_, cw2, _) = run_production_capture_loop(
+            clipped_interleaved,
+            16_000,
+            FRAME_SAMPLES,
+            Some((aec_l2, Some(aec_r2), bus2)),
+            None,
+        );
+        assert!(cw2.aec_active_any);
+        assert!(cw2.cap_ch0_clip_delta() > 0 && cw2.cap_ch1_clip_delta() > 0);
+        assert!(cw2.max_cap_ch0_peak >= 0.999 && cw2.max_cap_ch1_peak >= 0.999);
     }
 }

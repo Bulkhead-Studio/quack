@@ -124,6 +124,54 @@ const CDR_GAIN_ATTACK_ALPHA: f32 = 0.35;
 const CDR_GAIN_RELEASE_ALPHA: f32 = 0.78;
 /// Minimum `|Γ_s - Γ_n|^2` before trusting CDR separation (protects `< 250 Hz` warmth).
 const CDR_MIN_DENOM_SQ: f32 = 0.06;
+/// Sample magnitude threshold (`|s| >= 32_760`, ~`-0.002 dBFS`) counted as rail clipping.
+pub(crate) const RAIL_CLIP_THRESHOLD: u16 = 32_760;
+/// Minimum active channel RMS (`-50.0 dBFS`) before measuring inter-channel level imbalance so
+/// quiet-room MEMS sensor-floor jitter never fabricates mic imbalance.
+const IMBALANCE_ACTIVE_RMS_FLOOR_DBFS: f32 = -50.0;
+
+#[inline]
+pub(crate) fn dbfs_from_ms(ms: f64) -> f32 {
+    if !ms.is_finite() || ms <= 1e-12 {
+        -120.0
+    } else {
+        (10.0 * ms.log10()).clamp(-120.0, 0.0) as f32
+    }
+}
+
+#[inline]
+pub(crate) fn sanitize_dbfs(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-120.0, 0.0)
+    } else {
+        -120.0
+    }
+}
+
+#[inline]
+pub(crate) fn sanitize_peak(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Absolute inter-channel capture level imbalance in dB on active frames
+/// (`max(ch0, ch1) >= -50.0 dBFS`), returning `0.0` during quiet idle or non-finite inputs.
+#[inline]
+pub(crate) fn active_imbalance_db(ch0_rms_dbfs: f32, ch1_rms_dbfs: f32) -> f32 {
+    if !ch0_rms_dbfs.is_finite() || !ch1_rms_dbfs.is_finite() {
+        return 0.0;
+    }
+    let c0 = ch0_rms_dbfs.clamp(-120.0, 0.0);
+    let c1 = ch1_rms_dbfs.clamp(-120.0, 0.0);
+    if c0.max(c1) < IMBALANCE_ACTIVE_RMS_FLOOR_DBFS {
+        0.0
+    } else {
+        (c0 - c1).abs().min(120.0)
+    }
+}
 
 /// Health status of the dual-microphone array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -235,7 +283,7 @@ impl SpatialConfig {
 }
 
 /// Zero-PII telemetry snapshot from [`DualMicSpatialProcessor`].
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpatialTelemetry {
     /// Band-limited GCC-PHAT inter-mic directional coherence (`0.0..=1.0`).
     pub coherence: f32,
@@ -260,11 +308,57 @@ pub struct SpatialTelemetry {
     pub aec_erle_db: Option<f32>,
     /// True when sustained inverted inter-channel polarity was confirmed and ch1 inversion latched.
     pub polarity_inverted: bool,
+    /// Capture channel 0 (`DMIC1`/Left) AC RMS level in dBFS (`-120.0..=0.0`, pre-AEC3 in capture).
+    pub cap_ch0_rms_dbfs: f32,
+    /// Capture channel 1 (`DMIC2`/Right) AC RMS level in dBFS (`-120.0..=0.0`, pre-AEC3 in capture).
+    pub cap_ch1_rms_dbfs: f32,
+    /// Capture channel 0 (`DMIC1`/Left) raw peak (`0.0..=1.0`, pre-FIR/pre-AEC3 in capture).
+    pub cap_ch0_peak: f32,
+    /// Capture channel 1 (`DMIC2`/Right) raw peak (`0.0..=1.0`, pre-FIR/pre-AEC3 in capture).
+    pub cap_ch1_peak: f32,
+    /// Post-processing output RMS level in dBFS (`-120.0..=0.0`; post-AGC2 when enabled, else post-spatial).
+    pub out_rms_dbfs: f32,
+    /// Post-processing output peak (`0.0..=1.0`; post-AGC2 when enabled, else post-spatial).
+    pub out_peak: f32,
+    /// Cumulative rail-clipped (`|s| >= 32_760`) capture samples on channel 0 (`DMIC1`/Left).
+    pub cap_ch0_clip_samples: u64,
+    /// Cumulative rail-clipped (`|s| >= 32_760`) capture samples on channel 1 (`DMIC2`/Right).
+    pub cap_ch1_clip_samples: u64,
+    /// Cumulative rail-clipped (`|s| >= 32_760`) post-processing output samples (spatial WOLA / AGC2).
+    pub post_clip_samples: u64,
 }
 
-/// Bounded per-turn rollup tracking peak/worst-case spatial DSP metrics across an entire voice
-/// turn so turn completion preserves barge-in AEC3 activity, peak MVDR nulling, TDOA at peak
-/// coherence, minimum CDR gain, and hardware failovers even if quiet settles before turn finish.
+impl Default for SpatialTelemetry {
+    fn default() -> Self {
+        Self {
+            coherence: 0.0,
+            tdoa_samples: 0.0,
+            mvdr_suppression_db: 0.0,
+            cdr_avg_gain: 0.0,
+            noise_frozen: false,
+            health: MicArrayHealth::DualSteered,
+            noise_hops: 0,
+            rollbacks: 0,
+            aec_active: false,
+            aec_erle_db: None,
+            polarity_inverted: false,
+            cap_ch0_rms_dbfs: -120.0,
+            cap_ch1_rms_dbfs: -120.0,
+            cap_ch0_peak: 0.0,
+            cap_ch1_peak: 0.0,
+            out_rms_dbfs: -120.0,
+            out_peak: 0.0,
+            cap_ch0_clip_samples: 0,
+            cap_ch1_clip_samples: 0,
+            post_clip_samples: 0,
+        }
+    }
+}
+
+/// Bounded per-turn rollup tracking peak/worst-case spatial DSP and acoustic level/clipping
+/// metrics across an entire voice turn so turn completion preserves barge-in AEC3 activity, peak
+/// MVDR nulling, TDOA at peak coherence, minimum CDR gain, hardware failovers, capture/post-DSP
+/// clipping deltas, and peak per-channel levels/imbalance even if quiet settles before turn finish.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpatialTurnWindow {
     pub latest: SpatialTelemetry,
@@ -277,11 +371,23 @@ pub struct SpatialTurnWindow {
     pub failover_any: bool,
     pub start_rollbacks: u64,
     pub frames: u64,
+    pub max_cap_ch0_peak: f32,
+    pub max_cap_ch1_peak: f32,
+    pub max_out_peak: f32,
+    pub max_cap_ch0_rms_dbfs: f32,
+    pub max_cap_ch1_rms_dbfs: f32,
+    pub max_out_rms_dbfs: f32,
+    pub max_cap_imbalance_db: f32,
+    pub start_cap_ch0_clip_samples: u64,
+    pub start_cap_ch1_clip_samples: u64,
+    pub start_post_clip_samples: u64,
 }
 
 impl SpatialTurnWindow {
     /// Seeds a new turn rollup window from the first observed [`SpatialTelemetry`] sample.
     pub fn from_telemetry(t: SpatialTelemetry) -> Self {
+        let ch0_rms = sanitize_dbfs(t.cap_ch0_rms_dbfs);
+        let ch1_rms = sanitize_dbfs(t.cap_ch1_rms_dbfs);
         Self {
             latest: t,
             peak_mvdr_suppression_db: t.mvdr_suppression_db,
@@ -293,6 +399,16 @@ impl SpatialTurnWindow {
             failover_any: t.health != MicArrayHealth::DualSteered,
             start_rollbacks: t.rollbacks,
             frames: 1,
+            max_cap_ch0_peak: sanitize_peak(t.cap_ch0_peak),
+            max_cap_ch1_peak: sanitize_peak(t.cap_ch1_peak),
+            max_out_peak: sanitize_peak(t.out_peak),
+            max_cap_ch0_rms_dbfs: ch0_rms,
+            max_cap_ch1_rms_dbfs: ch1_rms,
+            max_out_rms_dbfs: sanitize_dbfs(t.out_rms_dbfs),
+            max_cap_imbalance_db: active_imbalance_db(ch0_rms, ch1_rms),
+            start_cap_ch0_clip_samples: t.cap_ch0_clip_samples,
+            start_cap_ch1_clip_samples: t.cap_ch1_clip_samples,
+            start_post_clip_samples: t.post_clip_samples,
         }
     }
 
@@ -314,12 +430,61 @@ impl SpatialTurnWindow {
             self.aec_erle_db = Some(erle);
         }
         self.failover_any |= t.health != MicArrayHealth::DualSteered;
+        let ch0_peak = sanitize_peak(t.cap_ch0_peak);
+        let ch1_peak = sanitize_peak(t.cap_ch1_peak);
+        let out_peak = sanitize_peak(t.out_peak);
+        let ch0_rms = sanitize_dbfs(t.cap_ch0_rms_dbfs);
+        let ch1_rms = sanitize_dbfs(t.cap_ch1_rms_dbfs);
+        let out_rms = sanitize_dbfs(t.out_rms_dbfs);
+        if ch0_peak > self.max_cap_ch0_peak {
+            self.max_cap_ch0_peak = ch0_peak;
+        }
+        if ch1_peak > self.max_cap_ch1_peak {
+            self.max_cap_ch1_peak = ch1_peak;
+        }
+        if out_peak > self.max_out_peak {
+            self.max_out_peak = out_peak;
+        }
+        if ch0_rms > self.max_cap_ch0_rms_dbfs {
+            self.max_cap_ch0_rms_dbfs = ch0_rms;
+        }
+        if ch1_rms > self.max_cap_ch1_rms_dbfs {
+            self.max_cap_ch1_rms_dbfs = ch1_rms;
+        }
+        if out_rms > self.max_out_rms_dbfs {
+            self.max_out_rms_dbfs = out_rms;
+        }
+        let imb = active_imbalance_db(ch0_rms, ch1_rms);
+        if imb > self.max_cap_imbalance_db {
+            self.max_cap_imbalance_db = imb;
+        }
         self.frames = self.frames.saturating_add(1);
     }
 
     /// Additional 80 ms pre-onset covariance rollbacks triggered during this turn window.
     pub fn rollbacks_delta(&self) -> u64 {
         self.latest.rollbacks.saturating_sub(self.start_rollbacks)
+    }
+
+    /// Additional channel 0 (`DMIC1`/Left) capture rail-clipped samples during this turn window.
+    pub fn cap_ch0_clip_delta(&self) -> u64 {
+        self.latest
+            .cap_ch0_clip_samples
+            .saturating_sub(self.start_cap_ch0_clip_samples)
+    }
+
+    /// Additional channel 1 (`DMIC2`/Right) capture rail-clipped samples during this turn window.
+    pub fn cap_ch1_clip_delta(&self) -> u64 {
+        self.latest
+            .cap_ch1_clip_samples
+            .saturating_sub(self.start_cap_ch1_clip_samples)
+    }
+
+    /// Additional post-processing rail-clipped samples during this turn window.
+    pub fn post_clip_delta(&self) -> u64 {
+        self.latest
+            .post_clip_samples
+            .saturating_sub(self.start_post_clip_samples)
     }
 }
 
@@ -499,8 +664,13 @@ pub struct DualMicSpatialProcessor {
     hops_in_block: usize,
     block_e0: f64,
     block_e1: f64,
+    block_peak0: u16,
+    block_peak1: u16,
     block_clip0: usize,
     block_clip1: usize,
+    block_out_e: f64,
+    block_out_peak: u16,
+    block_out_clip: usize,
     block_samples: usize,
     raw_clip0: usize,
     raw_clip1: usize,
@@ -545,6 +715,15 @@ pub struct DualMicSpatialProcessor {
     polarity_warned: bool,
     invert_ch1: bool,
     rollback_count: u64,
+    last_cap_ch0_rms_dbfs: f32,
+    last_cap_ch1_rms_dbfs: f32,
+    last_cap_ch0_peak: f32,
+    last_cap_ch1_peak: f32,
+    last_out_rms_dbfs: f32,
+    last_out_peak: f32,
+    cap_ch0_clip_samples: u64,
+    cap_ch1_clip_samples: u64,
+    post_clip_samples: u64,
 }
 
 impl Default for DualMicSpatialProcessor {
@@ -633,8 +812,13 @@ impl DualMicSpatialProcessor {
             hops_in_block: 0,
             block_e0: 0.0,
             block_e1: 0.0,
+            block_peak0: 0,
+            block_peak1: 0,
             block_clip0: 0,
             block_clip1: 0,
+            block_out_e: 0.0,
+            block_out_peak: 0,
+            block_out_clip: 0,
             block_samples: 0,
             raw_clip0: 0,
             raw_clip1: 0,
@@ -675,6 +859,15 @@ impl DualMicSpatialProcessor {
             polarity_warned: false,
             invert_ch1: false,
             rollback_count: 0,
+            last_cap_ch0_rms_dbfs: -120.0,
+            last_cap_ch1_rms_dbfs: -120.0,
+            last_cap_ch0_peak: 0.0,
+            last_cap_ch1_peak: 0.0,
+            last_out_rms_dbfs: -120.0,
+            last_out_peak: 0.0,
+            cap_ch0_clip_samples: 0,
+            cap_ch1_clip_samples: 0,
+            post_clip_samples: 0,
         }
     }
 
@@ -701,6 +894,15 @@ impl DualMicSpatialProcessor {
             aec_active: self.last_playback_active,
             aec_erle_db: None,
             polarity_inverted: self.invert_ch1,
+            cap_ch0_rms_dbfs: self.last_cap_ch0_rms_dbfs,
+            cap_ch1_rms_dbfs: self.last_cap_ch1_rms_dbfs,
+            cap_ch0_peak: self.last_cap_ch0_peak,
+            cap_ch1_peak: self.last_cap_ch1_peak,
+            out_rms_dbfs: self.last_out_rms_dbfs,
+            out_peak: self.last_out_peak,
+            cap_ch0_clip_samples: self.cap_ch0_clip_samples,
+            cap_ch1_clip_samples: self.cap_ch1_clip_samples,
+            post_clip_samples: self.post_clip_samples,
         }
     }
 
@@ -770,13 +972,32 @@ impl DualMicSpatialProcessor {
         {
             out[i..i + STFT_HOP].copy_from_slice(&self.out_fifo);
             for j in 0..STFT_HOP {
+                let out_s = self.out_fifo[j];
+                let out_a = out_s.unsigned_abs();
+                if out_a >= RAIL_CLIP_THRESHOLD {
+                    self.block_out_clip += 1;
+                }
+                if out_a > self.block_out_peak {
+                    self.block_out_peak = out_a;
+                }
+                let out_f = out_s as f64 / 32768.0;
+                self.block_out_e += out_f * out_f;
+
                 let s0 = left[i + j];
                 let s1 = right[i + j];
-                if s0.unsigned_abs() >= 32_760 {
+                let a0 = s0.unsigned_abs();
+                let a1 = s1.unsigned_abs();
+                if a0 >= RAIL_CLIP_THRESHOLD {
                     self.block_clip0 += 1;
                 }
-                if s1.unsigned_abs() >= 32_760 {
+                if a1 >= RAIL_CLIP_THRESHOLD {
                     self.block_clip1 += 1;
+                }
+                if a0 > self.block_peak0 {
+                    self.block_peak0 = a0;
+                }
+                if a1 > self.block_peak1 {
+                    self.block_peak1 = a1;
                 }
                 let y0 = self.dc0.step(s0 as f32 / 32768.0);
                 let y1_raw = self.dc1.step(s1 as f32 / 32768.0);
@@ -794,11 +1015,19 @@ impl DualMicSpatialProcessor {
         while i < n {
             let s0 = left[i];
             let s1 = right[i];
-            if s0.unsigned_abs() >= 32_760 {
+            let a0 = s0.unsigned_abs();
+            let a1 = s1.unsigned_abs();
+            if a0 >= RAIL_CLIP_THRESHOLD {
                 self.block_clip0 += 1;
             }
-            if s1.unsigned_abs() >= 32_760 {
+            if a1 >= RAIL_CLIP_THRESHOLD {
                 self.block_clip1 += 1;
+            }
+            if a0 > self.block_peak0 {
+                self.block_peak0 = a0;
+            }
+            if a1 > self.block_peak1 {
+                self.block_peak1 = a1;
             }
             let y0 = self.dc0.step(s0 as f32 / 32768.0);
             let y1_raw = self.dc1.step(s1 as f32 / 32768.0);
@@ -807,7 +1036,17 @@ impl DualMicSpatialProcessor {
             self.block_e1 += (y1 as f64) * (y1 as f64);
             self.block_samples += 1;
 
-            out[i] = self.out_fifo[self.out_read];
+            let out_s = self.out_fifo[self.out_read];
+            let out_a = out_s.unsigned_abs();
+            if out_a >= RAIL_CLIP_THRESHOLD {
+                self.block_out_clip += 1;
+            }
+            if out_a > self.block_out_peak {
+                self.block_out_peak = out_a;
+            }
+            let out_f = out_s as f64 / 32768.0;
+            self.block_out_e += out_f * out_f;
+            out[i] = out_s;
             self.out_read += 1;
             self.out_avail -= 1;
 
@@ -856,9 +1095,44 @@ impl DualMicSpatialProcessor {
         let ch = channels.max(1);
         if ch == 1 {
             out.reserve(interleaved.len());
+            let mut e_in = 0.0f64;
+            let mut e_out = 0.0f64;
+            let mut p_in = 0u16;
+            let mut p_out = 0u16;
+            let mut c_in = 0u64;
+            let mut c_out = 0u64;
             for &s in interleaved {
+                let a_in = s.unsigned_abs();
+                if a_in >= RAIL_CLIP_THRESHOLD {
+                    c_in += 1;
+                }
+                if a_in > p_in {
+                    p_in = a_in;
+                }
                 let y = self.dc0.step(s as f32 / 32768.0);
-                out.push(f32_to_i16(y));
+                e_in += (y as f64) * (y as f64);
+                let o = f32_to_i16(y);
+                let a_out = o.unsigned_abs();
+                if a_out >= RAIL_CLIP_THRESHOLD {
+                    c_out += 1;
+                }
+                if a_out > p_out {
+                    p_out = a_out;
+                }
+                let of = o as f64 / 32768.0;
+                e_out += of * of;
+                out.push(o);
+            }
+            if !interleaved.is_empty() {
+                let n_f = interleaved.len() as f64;
+                self.last_cap_ch0_rms_dbfs = dbfs_from_ms(e_in / n_f);
+                self.last_cap_ch1_rms_dbfs = -120.0;
+                self.last_cap_ch0_peak = (p_in as f32 / 32768.0).min(1.0);
+                self.last_cap_ch1_peak = 0.0;
+                self.last_out_rms_dbfs = dbfs_from_ms(e_out / n_f);
+                self.last_out_peak = (p_out as f32 / 32768.0).min(1.0);
+                self.cap_ch0_clip_samples = self.cap_ch0_clip_samples.saturating_add(c_in);
+                self.post_clip_samples = self.post_clip_samples.saturating_add(c_out);
             }
             self.last_coherence = 1.0;
             return;
@@ -877,14 +1151,33 @@ impl DualMicSpatialProcessor {
         {
             out.extend_from_slice(&self.out_fifo);
             for j in 0..STFT_HOP {
+                let out_s = self.out_fifo[j];
+                let out_a = out_s.unsigned_abs();
+                if out_a >= RAIL_CLIP_THRESHOLD {
+                    self.block_out_clip += 1;
+                }
+                if out_a > self.block_out_peak {
+                    self.block_out_peak = out_a;
+                }
+                let out_f = out_s as f64 / 32768.0;
+                self.block_out_e += out_f * out_f;
+
                 let base = (i + j) * ch;
                 let s0 = interleaved[base];
                 let s1 = interleaved[base + 1];
-                if s0.unsigned_abs() >= 32_760 {
+                let a0 = s0.unsigned_abs();
+                let a1 = s1.unsigned_abs();
+                if a0 >= RAIL_CLIP_THRESHOLD {
                     self.block_clip0 += 1;
                 }
-                if s1.unsigned_abs() >= 32_760 {
+                if a1 >= RAIL_CLIP_THRESHOLD {
                     self.block_clip1 += 1;
+                }
+                if a0 > self.block_peak0 {
+                    self.block_peak0 = a0;
+                }
+                if a1 > self.block_peak1 {
+                    self.block_peak1 = a1;
                 }
                 let y0 = self.dc0.step(s0 as f32 / 32768.0);
                 let y1_raw = self.dc1.step(s1 as f32 / 32768.0);
@@ -901,11 +1194,19 @@ impl DualMicSpatialProcessor {
         for chunk in interleaved[i * ch..].chunks_exact(ch) {
             let s0 = chunk[0];
             let s1 = chunk[1];
-            if s0.unsigned_abs() >= 32_760 {
+            let a0 = s0.unsigned_abs();
+            let a1 = s1.unsigned_abs();
+            if a0 >= RAIL_CLIP_THRESHOLD {
                 self.block_clip0 += 1;
             }
-            if s1.unsigned_abs() >= 32_760 {
+            if a1 >= RAIL_CLIP_THRESHOLD {
                 self.block_clip1 += 1;
+            }
+            if a0 > self.block_peak0 {
+                self.block_peak0 = a0;
+            }
+            if a1 > self.block_peak1 {
+                self.block_peak1 = a1;
             }
             let y0 = self.dc0.step(s0 as f32 / 32768.0);
             let y1_raw = self.dc1.step(s1 as f32 / 32768.0);
@@ -914,7 +1215,17 @@ impl DualMicSpatialProcessor {
             self.block_e1 += (y1 as f64) * (y1 as f64);
             self.block_samples += 1;
 
-            out.push(self.out_fifo[self.out_read]);
+            let out_s = self.out_fifo[self.out_read];
+            let out_a = out_s.unsigned_abs();
+            if out_a >= RAIL_CLIP_THRESHOLD {
+                self.block_out_clip += 1;
+            }
+            if out_a > self.block_out_peak {
+                self.block_out_peak = out_a;
+            }
+            let out_f = out_s as f64 / 32768.0;
+            self.block_out_e += out_f * out_f;
+            out.push(out_s);
             self.out_read += 1;
             self.out_avail -= 1;
 
@@ -1573,8 +1884,42 @@ impl DualMicSpatialProcessor {
     /// TDOA steering (smoothed 512-pt GCC-PHAT + noise-subtracted excess-SNR GCC-PHAT).
     fn finish_20ms_block(&mut self, mvdr_ready: bool, speech_active: bool, playback_active: bool) {
         let samples = self.block_samples.max(1);
-        let ms0 = (self.block_e0 / samples as f64) as f32;
-        let ms1 = (self.block_e1 / samples as f64) as f32;
+        let ms0_f64 = self.block_e0 / samples as f64;
+        let ms1_f64 = self.block_e1 / samples as f64;
+        let ms0 = ms0_f64 as f32;
+        let ms1 = ms1_f64 as f32;
+        self.last_cap_ch0_rms_dbfs = dbfs_from_ms(ms0_f64);
+        self.last_cap_ch1_rms_dbfs = dbfs_from_ms(ms1_f64);
+        let eff_clip0 = if self.raw_clip_frames > 0 {
+            self.raw_clip0.max(self.block_clip0)
+        } else {
+            self.block_clip0
+        };
+        let eff_clip1 = if self.raw_clip_frames > 0 {
+            self.raw_clip1.max(self.block_clip1)
+        } else {
+            self.block_clip1
+        };
+        self.cap_ch0_clip_samples = self.cap_ch0_clip_samples.saturating_add(eff_clip0 as u64);
+        self.cap_ch1_clip_samples = self.cap_ch1_clip_samples.saturating_add(eff_clip1 as u64);
+        self.post_clip_samples = self
+            .post_clip_samples
+            .saturating_add(self.block_out_clip as u64);
+        let eff_peak0 = if self.raw_clip0 > 0 {
+            self.block_peak0.max(RAIL_CLIP_THRESHOLD)
+        } else {
+            self.block_peak0
+        };
+        let eff_peak1 = if self.raw_clip1 > 0 {
+            self.block_peak1.max(RAIL_CLIP_THRESHOLD)
+        } else {
+            self.block_peak1
+        };
+        self.last_cap_ch0_peak = (eff_peak0 as f32 / 32768.0).min(1.0);
+        self.last_cap_ch1_peak = (eff_peak1 as f32 / 32768.0).min(1.0);
+        self.last_out_rms_dbfs = dbfs_from_ms(self.block_out_e / samples as f64);
+        self.last_out_peak = (self.block_out_peak as f32 / 32768.0).min(1.0);
+
         self.update_health(
             ms0,
             ms1,
@@ -1747,8 +2092,13 @@ impl DualMicSpatialProcessor {
         self.hops_in_block = 0;
         self.block_e0 = 0.0;
         self.block_e1 = 0.0;
+        self.block_peak0 = 0;
+        self.block_peak1 = 0;
         self.block_clip0 = 0;
         self.block_clip1 = 0;
+        self.block_out_e = 0.0;
+        self.block_out_peak = 0;
+        self.block_out_clip = 0;
         self.block_samples = 0;
         self.raw_clip0 = 0;
         self.raw_clip1 = 0;
@@ -2880,5 +3230,230 @@ mod tests {
             p.telemetry().noise_frozen,
             "speech onset after digital silence must freeze within first 20 ms frame"
         );
+    }
+
+    #[test]
+    fn acoustic_telemetry_distinguishes_quiet_clipping_imbalance_noise_and_post_clip() {
+        use crate::virtual_room::{db_to_linear, synth_speech_band_16k};
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut out = [0i16; 320];
+
+        // 1. Quiet room negative control (-62 dBFS floor): zero clips, low RMS/peaks, 0 imbalance.
+        let mut quiet_proc = DualMicSpatialProcessor::new();
+        let mut quiet_win: Option<SpatialTurnWindow> = None;
+        let q_l = kitchen.synth_range_hood(320 * 25, 0x0A1E_0001, db_to_linear(-62.0));
+        let q_r = kitchen.synth_range_hood(320 * 25, 0x0A1E_0002, db_to_linear(-62.0));
+        for blk in 0..25 {
+            let base = blk * 320;
+            let fl: Vec<i16> = q_l[base..base + 320].iter().map(|&x| f32_to_i16(x)).collect();
+            let fr: Vec<i16> = q_r[base..base + 320].iter().map(|&x| f32_to_i16(x)).collect();
+            quiet_proc.process_stereo_16k_into(&fl, &fr, false, false, &mut out);
+            let t = quiet_proc.telemetry();
+            match &mut quiet_win {
+                Some(w) => w.observe(t),
+                None => quiet_win = Some(SpatialTurnWindow::from_telemetry(t)),
+            }
+        }
+        let qw = quiet_win.unwrap();
+        assert_eq!(qw.latest.health, MicArrayHealth::DualSteered);
+        assert_eq!(qw.latest.cap_ch0_clip_samples, 0);
+        assert_eq!(qw.latest.cap_ch1_clip_samples, 0);
+        assert_eq!(qw.latest.post_clip_samples, 0);
+        assert!(qw.max_cap_ch0_rms_dbfs <= -52.0, "quiet ch0={}", qw.max_cap_ch0_rms_dbfs);
+        assert!(qw.max_cap_ch1_rms_dbfs <= -52.0, "quiet ch1={}", qw.max_cap_ch1_rms_dbfs);
+        assert!(qw.max_cap_ch0_peak < 0.03 && qw.max_cap_ch1_peak < 0.03);
+        assert_eq!(qw.max_cap_imbalance_db, 0.0);
+
+        // 2. Dual-channel capture overload (+6 dB over full scale on both mics):
+        //    both channels report rail clipping while health stays DualSteered, and turn window
+        //    preserves peak & clip deltas even after settling back to quiet.
+        let mut dual_clip = DualMicSpatialProcessor::new();
+        let zeros = [0i16; 320];
+        dual_clip.process_stereo_16k_into(&zeros, &zeros, false, false, &mut out);
+        let mut clip_win = SpatialTurnWindow::from_telemetry(dual_clip.telemetry());
+        for blk in 0..10 {
+            let mut fl = [0i16; 320];
+            let mut fr = [0i16; 320];
+            for i in 0..320 {
+                let n = (blk * 320 + i) as f32;
+                let v = 2.0 * (2.0 * PI * 620.0 * n / 16_000.0).sin();
+                fl[i] = f32_to_i16(v);
+                fr[i] = f32_to_i16(v);
+            }
+            dual_clip.process_stereo_16k_into(&fl, &fr, true, false, &mut out);
+            clip_win.observe(dual_clip.telemetry());
+        }
+        for _ in 0..10 {
+            dual_clip.process_stereo_16k_into(&zeros, &zeros, false, false, &mut out);
+            clip_win.observe(dual_clip.telemetry());
+        }
+        assert_eq!(clip_win.latest.health, MicArrayHealth::DualSteered);
+        assert!(clip_win.cap_ch0_clip_delta() > 500, "ch0 clips={}", clip_win.cap_ch0_clip_delta());
+        assert!(clip_win.cap_ch1_clip_delta() > 500, "ch1 clips={}", clip_win.cap_ch1_clip_delta());
+        assert!(clip_win.max_cap_ch0_peak >= 0.999);
+        assert!(clip_win.max_cap_ch1_peak >= 0.999);
+        assert!(clip_win.latest.cap_ch0_peak < 0.01, "settled frame must be quiet");
+
+        // 3. Stereo one-channel fail (dead right mic) AND partial 15 dB mic occlusion:
+        let mut dead_r = DualMicSpatialProcessor::new();
+        let mut dead_win: Option<SpatialTurnWindow> = None;
+        let speech = synth_speech_band_16k(320 * 35, 0x1010_0001, 0.35);
+        for chunk in speech.chunks_exact(320) {
+            dead_r.process_stereo_16k_into(chunk, &zeros, true, false, &mut out);
+            let t = dead_r.telemetry();
+            match &mut dead_win {
+                Some(w) => w.observe(t),
+                None => dead_win = Some(SpatialTurnWindow::from_telemetry(t)),
+            }
+        }
+        let dw = dead_win.unwrap();
+        assert_eq!(dw.latest.health, MicArrayHealth::LeftFallback);
+        assert!(dw.failover_any);
+        assert!(dw.max_cap_ch0_rms_dbfs > -28.0);
+        assert!(dw.max_cap_ch1_rms_dbfs <= -115.0);
+        assert!(dw.max_cap_imbalance_db >= 80.0, "imb={}", dw.max_cap_imbalance_db);
+        assert_eq!(dw.latest.cap_ch0_clip_samples, 0);
+        assert_eq!(dw.latest.cap_ch1_clip_samples, 0);
+
+        let mut imb_proc = DualMicSpatialProcessor::new();
+        let mut imb_win: Option<SpatialTurnWindow> = None;
+        let atten_15db = db_to_linear(-15.0);
+        for chunk in speech.chunks_exact(320).take(25) {
+            let right_att: Vec<i16> = chunk
+                .iter()
+                .map(|&s| ((s as f32) * atten_15db).round() as i16)
+                .collect();
+            imb_proc.process_stereo_16k_into(chunk, &right_att, true, false, &mut out);
+            let t = imb_proc.telemetry();
+            match &mut imb_win {
+                Some(w) => w.observe(t),
+                None => imb_win = Some(SpatialTurnWindow::from_telemetry(t)),
+            }
+        }
+        let iw = imb_win.unwrap();
+        assert_eq!(iw.latest.health, MicArrayHealth::DualSteered);
+        assert!(
+            (13.0..=17.0).contains(&iw.max_cap_imbalance_db),
+            "expected ~15 dB partial mic occlusion imbalance, got {:.2} dB",
+            iw.max_cap_imbalance_db
+        );
+        assert_eq!(iw.latest.cap_ch0_clip_samples, 0);
+        assert_eq!(iw.latest.cap_ch1_clip_samples, 0);
+        assert_eq!(iw.latest.post_clip_samples, 0);
+
+        // 4. Unclipped noisy family room (directional range hood at -24 dBFS):
+        //    elevated balanced capture RMS, zero capture/post clips, and MVDR+CDR lowers out RMS.
+        let mut noisy_proc = DualMicSpatialProcessor::new();
+        let mut noisy_win: Option<SpatialTurnWindow> = None;
+        let hood = kitchen.synth_range_hood(320 * 40, 0x400D_0001, db_to_linear(-24.0));
+        let (hl, hr) = kitchen.place_point_source(&hood, -55.0);
+        for blk in 0..40 {
+            let base = blk * 320;
+            let fl: Vec<i16> = hl[base..base + 320].iter().map(|&x| f32_to_i16(x)).collect();
+            let fr: Vec<i16> = hr[base..base + 320].iter().map(|&x| f32_to_i16(x)).collect();
+            noisy_proc.process_stereo_16k_into(&fl, &fr, false, false, &mut out);
+            let t = noisy_proc.telemetry();
+            match &mut noisy_win {
+                Some(w) => w.observe(t),
+                None => noisy_win = Some(SpatialTurnWindow::from_telemetry(t)),
+            }
+        }
+        let nw = noisy_win.unwrap();
+        assert_eq!(nw.latest.health, MicArrayHealth::DualSteered);
+        assert_eq!(nw.latest.cap_ch0_clip_samples, 0);
+        assert_eq!(nw.latest.cap_ch1_clip_samples, 0);
+        assert_eq!(nw.latest.post_clip_samples, 0);
+        assert!(nw.max_cap_imbalance_db < 4.0, "imb={}", nw.max_cap_imbalance_db);
+        assert!(
+            nw.latest.out_rms_dbfs < nw.latest.cap_ch0_rms_dbfs - 3.0,
+            "MVDR+CDR should lower idle hood out_rms ({:.1}) below cap_ch0_rms ({:.1})",
+            nw.latest.out_rms_dbfs,
+            nw.latest.cap_ch0_rms_dbfs
+        );
+
+        // 5. Post-processing WOLA clipping with clean unclipped capture:
+        //    train directional MVDR noise covariance on -55 deg hood, then feed hot unclipped
+        //    (peak <= 0.90, 0 capture clips) out-of-phase transient so WNG-bounded MVDR weights
+        //    (||w||_2 <= sqrt(2)) push WOLA output past rail while capture remains strictly unclipped.
+        let mut post_proc = DualMicSpatialProcessor::with_config(SpatialConfig {
+            mvdr_enabled: true,
+            cdr_enabled: false,
+            wng_min_db: -3.0,
+            ..SpatialConfig::default()
+        });
+        for blk in 0..35 {
+            let base = blk * 320;
+            let fl: Vec<i16> = hl[base..base + 320].iter().map(|&x| f32_to_i16(x)).collect();
+            let fr: Vec<i16> = hr[base..base + 320].iter().map(|&x| f32_to_i16(x)).collect();
+            post_proc.process_stereo_16k_into(&fl, &fr, false, false, &mut out);
+        }
+        let mut hot_l = [0i16; 320];
+        let mut hot_r = [0i16; 320];
+        let mut post_win = SpatialTurnWindow::from_telemetry(post_proc.telemetry());
+        for blk in 0..10 {
+            for i in 0..320 {
+                let n = (blk * 320 + i) as f32;
+                let ph = 2.0 * PI * 500.0 * n / 16_000.0;
+                // Quadrature hot unclipped stereo (peak 0.88 < rail) maximizes MVDR's
+                // WNG-bounded conjugate weight projection (`||w||_2 <= sqrt(2)` -> gain ~1.35x).
+                hot_l[i] = f32_to_i16(0.88 * ph.sin());
+                hot_r[i] = f32_to_i16(0.88 * ph.cos());
+            }
+            post_proc.process_stereo_16k_into(&hot_l, &hot_r, true, false, &mut out);
+            post_win.observe(post_proc.telemetry());
+        }
+        let pt = post_proc.telemetry();
+        assert_eq!(pt.cap_ch0_clip_samples, 0, "capture ch0 must be unclipped");
+        assert_eq!(pt.cap_ch1_clip_samples, 0, "capture ch1 must be unclipped");
+        assert!(post_win.max_cap_ch0_peak < 0.92 && post_win.max_cap_ch1_peak < 0.92);
+        assert!(
+            post_win.post_clip_delta() > 0 && post_win.max_out_peak >= 0.999,
+            "expected post-processing WOLA clipping on hot unclipped input, got post_clips={} max_out_peak={}",
+            post_win.post_clip_delta(),
+            post_win.max_out_peak
+        );
+    }
+
+    #[test]
+    fn spatial_turn_window_sanitizes_nonfinite_and_handles_counter_rollover() {
+        let dirty = SpatialTelemetry {
+            cap_ch0_rms_dbfs: f32::NAN,
+            cap_ch1_rms_dbfs: f32::INFINITY,
+            cap_ch0_peak: f32::NAN,
+            cap_ch1_peak: f32::NEG_INFINITY,
+            out_rms_dbfs: f32::NAN,
+            out_peak: 9.0,
+            cap_ch0_clip_samples: u64::MAX - 5,
+            cap_ch1_clip_samples: 100,
+            post_clip_samples: 50,
+            ..SpatialTelemetry::default()
+        };
+        let mut w = SpatialTurnWindow::from_telemetry(dirty);
+        assert_eq!(w.max_cap_ch0_rms_dbfs, -120.0);
+        assert_eq!(w.max_cap_ch1_rms_dbfs, -120.0);
+        assert_eq!(w.max_cap_ch0_peak, 0.0);
+        assert_eq!(w.max_cap_ch1_peak, 0.0);
+        assert_eq!(w.max_out_peak, 1.0);
+        assert_eq!(w.max_cap_imbalance_db, 0.0);
+
+        // Saturating high boundary + simulated counter reset/rollover (latest < start -> delta 0).
+        let rolled = SpatialTelemetry {
+            cap_ch0_rms_dbfs: -18.0,
+            cap_ch1_rms_dbfs: -30.0,
+            cap_ch0_peak: 0.5,
+            cap_ch1_peak: 0.125,
+            out_rms_dbfs: -20.0,
+            out_peak: 0.4,
+            cap_ch0_clip_samples: u64::MAX,
+            cap_ch1_clip_samples: 10,
+            post_clip_samples: 5,
+            ..SpatialTelemetry::default()
+        };
+        w.observe(rolled);
+        assert_eq!(w.cap_ch0_clip_delta(), 5);
+        assert_eq!(w.cap_ch1_clip_delta(), 0, "counter reset must saturate to 0, never underflow");
+        assert_eq!(w.post_clip_delta(), 0, "counter reset must saturate to 0, never underflow");
+        assert!((w.max_cap_imbalance_db - 12.0).abs() < 1e-4);
     }
 }

@@ -122,3 +122,45 @@ fn a_slow_subscriber_loses_frames_and_they_are_counted() {
     ));
     audio.stop();
 }
+
+#[test]
+fn stereo_beamform_file_capture_populates_acoustic_telemetry_and_turn_window() {
+    let dir = tmpdir("beamform-telem");
+    let wav = dir.join("stereo-clip-imb.wav");
+    // 20 frames (400 ms): frames 0..10 clip DMIC1 with 15 dB quieter DMIC2, frames 10..20 quiet.
+    let mut stereo = Vec::with_capacity(320 * 2 * 20);
+    for n in 0..(320 * 10) {
+        let base = (2.0 * std::f64::consts::PI * 700.0 * n as f64 / 16_000.0).sin();
+        let ch0 = (base * 2.0 * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        let ch1 = (base * 0.12 * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        stereo.push(ch0);
+        stereo.push(ch1);
+    }
+    stereo.resize(320 * 2 * 20, 0);
+    write_wav(&wav, 16_000, 2, &stereo);
+
+    let mut cfg = file_cfg(Some(wav), None, false);
+    cfg.capture_channels = 2;
+    cfg.capture_channel = ChannelPick::Beamform;
+    cfg.period_ms = 20;
+    let (audio, _rx) = start(&cfg);
+    let frames_rx = audio.subscribe(64);
+    let got = take(&frames_rx, 20);
+    assert_eq!(got.len(), 20);
+
+    let telem = audio
+        .spatial_telemetry()
+        .expect("stereo Beamform must expose SpatialTelemetry");
+    let win = audio
+        .take_spatial_turn_window()
+        .expect("stereo Beamform must expose SpatialTurnWindow");
+    audio.stop();
+
+    assert!(telem.cap_ch0_clip_samples > 500, "ch0 clips={}", telem.cap_ch0_clip_samples);
+    assert_eq!(telem.cap_ch1_clip_samples, 0);
+    assert!(win.cap_ch0_clip_delta() > 500);
+    assert_eq!(win.cap_ch1_clip_delta(), 0);
+    assert!(win.max_cap_ch0_peak >= 0.999);
+    assert!(win.max_cap_ch1_peak < 0.25);
+    assert!(win.max_cap_imbalance_db >= 12.0, "imb={}", win.max_cap_imbalance_db);
+}
