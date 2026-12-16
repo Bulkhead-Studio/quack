@@ -378,6 +378,11 @@ def self_test():
                        calls=[], first_tool_ms=None, first_audio_ms=None, output_ms=0,
                        input_words=2, input_finals=1, last_input_text_ms=2680)
         check.assertEqual(grade(choice, matched, lang)["projected_issues"], [])
+        early = grade(choice, dict(matched, native_ms=2800, streamed_replay=True,
+                                  input_finals=0, final_input_text_ms=None), lang)
+        check.assertEqual((early["endpoint_ms"], early["native_ms"], early["streamed_replay"]),
+                          (400, 600, True))
+        check.assertIn("no_final_words", early["projected_issues"])
         for change in [dict(choice=None), dict(choice=dict(command="select_answer",number=4)),
                        dict(input_finals=0), dict(held_back=True), dict(final_input_text_ms=5000),
                        dict(error="response_timeout"), dict(admission="noise")]:
@@ -469,6 +474,10 @@ def grade_choice(case, result):
     return dict(issues=errors, projected_issues=projected, error=result.get("error"),
                 admission=result["admission"], input_class=result["input_class"],
                 move_matched="wrong_game_move" not in projected,
+                endpoint_ms=result["eos_ms"] - start if result["eos_ms"] is not None else None,
+                native_ms=result["native_ms"] - start if type(result.get("native_ms")) is int
+                        and 0 <= result["native_ms"] <= 55000 else None,
+                streamed_replay=result.get("streamed_replay") is True,
                 input_words=result.get("input_words"), input_finals=result.get("input_finals"),
                 response_ms=ms, projected_response_ms=ms)
 

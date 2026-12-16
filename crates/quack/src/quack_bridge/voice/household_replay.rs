@@ -1697,6 +1697,66 @@ fn game_local_turn_ignores_a_late_provider_launch_and_keeps_listening() {
 }
 
 #[test]
+fn new_speech_after_a_display_move_keeps_early_tools_until_the_words_arrive() {
+    for requires_transcript in [true, false] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let (core, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _ui_rx) = std::sync::mpsc::channel();
+        let mut mock = ScriptedResultVoiceSession::new();
+        mock.requires_transcript = requires_transcript;
+        mock.absorbs_subturn = true;
+        let session = Arc::new(mock);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(Player::headless(48_000), core, ui, None)
+            .unwrap();
+        let svc = &controller.runtime().ctx.canvas;
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Tell me the little duck story".into(),
+        )));
+        assert!(wait_until(DEADLINE, || !controller
+            .runtime()
+            .ctx
+            .traces
+            .recent(1)
+            .is_empty()));
+        let first = svc.snapshot();
+        svc.set_render_state(first.session_id, first.round_id, "native");
+        if requires_transcript {
+            session.push_ok(VoiceEvent::InputSpeechStarted);
+        } else {
+            session.push_ok(VoiceEvent::InputTranscriptSnapshot("What time".into()));
+        }
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "clock".into(),
+            name: "clock_now".into(),
+            arguments: json!({}),
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 0);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it?".into(),
+        )));
+        assert!(
+            wait_until(Duration::from_millis(1300), || session
+                .tool_response_count
+                .load(Ordering::Acquire)
+                == 1),
+            "a fresh clock request overtook ASR and was dropped"
+        );
+        assert_eq!(session.tool_responses.lock().unwrap()[0].1, "clock_now");
+        assert_eq!(
+            svc.game_revision(),
+            Some((first.session_id, first.round_id))
+        );
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
 fn game_spoken_answer_cannot_spill_onto_a_new_question_after_touch() {
     let (_dir, controller) = duck_sound_controller();
     configure_household_locale(&controller);

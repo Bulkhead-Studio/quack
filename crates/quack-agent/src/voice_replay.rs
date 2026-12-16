@@ -348,6 +348,7 @@ struct SpikeCapture {
     track: Option<catalog::Target>,
     dialogue: bool,
     choice_only: bool,
+    native_ms: Option<u64>,
     playout_until: Option<Instant>,
     playout_samples: u64,
     followup: bool,
@@ -685,8 +686,11 @@ impl SpikeCapture {
                             return Ok(());
                         }
                     }
-                    VoiceEvent::InputDelegated if !self.choice_only => {
-                        self.observe_admission(true, ms)
+                    VoiceEvent::InputDelegated => {
+                        self.native_ms.get_or_insert(ms);
+                        if !self.choice_only {
+                            self.observe_admission(true, ms);
+                        }
                     }
                     VoiceEvent::AudioPcm24k(chunk) if !chunk.is_empty() => {
                         self.record_audio(&chunk, ms)?;
@@ -1533,6 +1537,10 @@ pub async fn replay(
             render_fixture(out_dir, turns.len(), &capture.pcm24k)?;
         }
         turns.push(json!({
+            "native_ms":capture.native_ms,
+            "streamed_replay":game.as_ref().is_some_and(|frame|
+                frame.resolve_spoken_choice(&capture.input_transcript)
+                    .is_some_and(|(command, _)| command == "replay_sound")),
             "choice":game.as_ref().filter(|_| capture.admission.allows_reply()
                 && capture.final_input_text_ms.is_some()).map(|f|choice::resolve(f,&capture.input_transcript)),
             "device_prompt":session.device_prompt_count() > prompt_count,

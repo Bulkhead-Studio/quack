@@ -9,6 +9,8 @@
 
 ## Voice, AI & Agentic Decisions
 
+- **2026-12-16 · Separate the last display reply from the next request.** After a local move, [the live bridge](crates/quack/src/quack_bridge/voice.rs) discards the old answer up to fresh speech. It then holds early audio and tool calls for recognition. A permanent discard flag lost real follow-ups. The [spoken-choice tests](tools/quack-dialogue-eval.py) record early handoffs but require a final transcript to score a move. Sending visible labels as additional recognition hints left the same three misses in 18 Grok probes, so the extra context updates were removed.
+
 - **2026-12-16 · Keep provider pins through image review.** An explicit [image selection](crates/quack-agent/src/cloud_media/visual_chain.rs) covers generation and the separate thumbnail review. Requiring Gemini even on an OpenAI-only display inherited the wrong billing failure. An explicit OpenAI choice uses its API key and [GPT-4.1 mini](https://developers.openai.com/api/docs/models/gpt-4.1-mini) by default. Auto cannot purchase that check unless the operator configures it independently. Never approve unreviewed images or retry a rejected verdict.
 
 - **2026-12-16 · The current game frame owns the clue and the answer.** Reusing a score or chapter index replayed hidden cards after a flip. [Game audio](crates/quack/src/canvas_ui/cue_audio.rs) and [spoken choices](crates/quack-agent/src/voice/activity.rs) use the displayed session and revision. A long question preserves the player's [bounded answer window](crates/quack-agent/src/duplex.rs). A local move retires speculative output even when the server has yet to acknowledge the interruption.

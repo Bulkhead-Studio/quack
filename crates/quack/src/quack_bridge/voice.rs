@@ -3789,7 +3789,13 @@ impl QuackApplianceController {
             let mut prompt_base = session.device_prompt_count();
             let mut activity_input = quack_agent::voice::activity::ActivityInput::default();
             let mut activity_completed_locally = false;
-            let mut display_output_retired = false;
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum AfterDisplay {
+                Ordinary,
+                RetiringReply,
+                WaitingForWords,
+            }
+            let mut after_display = AfterDisplay::Ordinary;
             let mut asked_a_question = false;
             let mut unprompted_followup_logged_in_turn = false;
             let mut pending_silent_job_notes: Vec<PendingSilentJobNote> = Vec::new();
@@ -4051,7 +4057,8 @@ impl QuackApplianceController {
                 let quoted = word_game.awaiting_cue()
                     || (!heard.is_empty() && !finalized_input
                         && quack_agent::voice::spoken::WordGame::setup_prefix(&heard));
-                let awaiting_words = (session.requires_transcribed_input() || activity_input.presented() || quoted)
+                let awaiting_words = (session.requires_transcribed_input() || activity_input.presented() || quoted
+                    || after_display == AfterDisplay::WaitingForWords)
                     && !((admission == Admission::NativeRequest && revision_deadline.is_none()
                             && !activity_input.presented() && !quoted)
                         || (admission.allows_reply() && saw_user_input_transcript && finalized_input))
@@ -4189,7 +4196,7 @@ impl QuackApplianceController {
                 // An interrupt can race response.created or be a no-op on
                 // this transport. The retired response must never enter the
                 // next user's recognition queue, even after a long clue.
-                let display_tail = display_output_retired && !saw_user_input_transcript
+                let display_tail = after_display == AfterDisplay::RetiringReply && !saw_user_input_transcript
                     && !proactive_prompt_sent_in_turn && admission != Admission::NativeRequest;
                 let action = match action {
                     LoopAction::Voice(Ok(Some(ev @ (VoiceEvent::AudioPcm24k(_)
@@ -5106,6 +5113,19 @@ impl QuackApplianceController {
                     if matches!(&event, Ok(Some(VoiceEvent::AudioPcm24k(_) | VoiceEvent::TurnComplete))) {
                         timer.trace.device_prompt |= session.device_prompt_count() > prompt_base;
                     }
+                    if after_display == AfterDisplay::RetiringReply {
+                        let onset = match &event {
+                            Ok(Some(VoiceEvent::InputSpeechStarted | VoiceEvent::InputSpeechEnded)) => true,
+                            Ok(Some(VoiceEvent::InputTranscriptSnapshot(s) | VoiceEvent::InputTranscript(s))) =>
+                                s.chars().any(char::is_alphanumeric),
+                            _ => false,
+                        };
+                        if onset {
+                            // A new onset owns a bounded queue. It does not authorize
+                            // output or a tool until this utterance has words.
+                            after_display = AfterDisplay::WaitingForWords;
+                        }
+                    }
                     if matches!(&event, Ok(Some(
                         VoiceEvent::InputSpeechStarted | VoiceEvent::InputTranscript(_)
                         | VoiceEvent::InputTranscriptSnapshot(_) | VoiceEvent::InputTranscriptComplete(_)
@@ -5497,6 +5517,7 @@ impl QuackApplianceController {
                             finalized_input = true;
                             prefetch_deadline = None;
                             if session.requires_transcribed_input() || activity_input.presented()
+                                || after_display == AfterDisplay::WaitingForWords
                                 || word_game.awaiting_cue() || quack_agent::voice::spoken::WordGame::setup_prefix(&heard)
                             {
                                 admission = admit(&heard, &runtime.ctx.locale().spoken_languages,
@@ -6645,6 +6666,9 @@ impl QuackApplianceController {
                             prompt_base = session.device_prompt_count();
                             activity_input = Default::default();
                             activity_completed_locally = false;
+                            if after_display != AfterDisplay::Ordinary {
+                                after_display = AfterDisplay::WaitingForWords;
+                            }
                             provider_turn = provider_turn.wrapping_add(1);
                             asked_a_question = answer.trim_end().ends_with('?');
                             reply_language = TurnReplyLanguage::default();
@@ -6973,7 +6997,11 @@ impl QuackApplianceController {
                             prompt_base = session.device_prompt_count();
                             activity_input = Default::default();
                             activity_completed_locally = false;
-                            display_output_retired = local_display_complete;
+                            after_display = if local_display_complete {
+                                AfterDisplay::RetiringReply
+                            } else {
+                                AfterDisplay::Ordinary
+                            };
                             provider_turn = provider_turn.wrapping_add(1);
                             admission = Admission::Pending;
                             asked_a_question = answer.trim_end().ends_with('?');

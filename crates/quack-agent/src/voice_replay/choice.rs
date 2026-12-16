@@ -32,7 +32,7 @@ impl Screen {
         let lang = self.lang.as_str();
         let choices = match lang {
             "en" => ["Tiger", "Duck", "Lion", "Elephant"],
-            "he" => ["נמר", "ברווז", "אריה", "פיל"],
+            "he" => ["טיגריס", "ברווז", "אריה", "פיל"],
             "ru" => ["Тигр", "Утка", "Лев", "Слон"],
             _ => return Err("invalid_manifest"),
         };
