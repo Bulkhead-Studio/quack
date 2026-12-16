@@ -7902,7 +7902,7 @@ mod wave2_bridge_tests {
                     track_id: "track-native-stale".into(),
                     provider_id: self.id().into(),
                     provider_kind: self.kind(),
-                    title: format!("Title {query}"),
+                    title: query.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
@@ -8285,7 +8285,7 @@ mod wave2_bridge_tests {
                     track_id: "track-native-1".into(),
                     provider_id: self.id().into(),
                     provider_kind: self.kind(),
-                    title: format!("Title {query}"),
+                    title: query.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
@@ -8479,7 +8479,7 @@ mod wave2_bridge_tests {
             "mock_native",
             MusicProviderKind::Spotify,
             "Mock Native",
-            "Title part2 song",
+            "part2 song",
             "Quack",
             None,
             None,
@@ -8494,7 +8494,7 @@ mod wave2_bridge_tests {
             "mock_native",
             MusicProviderKind::Spotify,
             "Mock Native",
-            "Title part2 song",
+            "part2 song",
             "Quack",
             None,
             None,
@@ -8612,7 +8612,7 @@ mod wave2_bridge_tests {
                     track_id: format!("t-{query}"),
                     provider_id: self.id().into(),
                     provider_kind: self.kind(),
-                    title: format!("Song {query}"),
+                    title: query.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
@@ -8920,7 +8920,7 @@ mod wave2_bridge_tests {
                     track_id: format!("id-{query}"),
                     provider_id: self.id().into(),
                     provider_kind: self.kind(),
-                    title: format!("Title {query}"),
+                    title: query.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
@@ -9304,7 +9304,7 @@ mod wave2_bridge_tests {
                     track_id: format!("id-{query}"),
                     provider_id: self.id().into(),
                     provider_kind: self.kind(),
-                    title: format!("Title {query}"),
+                    title: query.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
@@ -10034,7 +10034,7 @@ mod wave2_bridge_tests {
                     track_id: format!("id-{query}"),
                     provider_id: self.id().into(),
                     provider_kind: self.kind(),
-                    title: format!("Title {query}"),
+                    title: query.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
@@ -10137,7 +10137,7 @@ mod wave2_bridge_tests {
         );
         assert!(ok_res.ok, "{:?}", ok_res.output);
         assert!(native.is_active());
-        assert_eq!(music.now_playing().title, "Title track1");
+        assert_eq!(music.now_playing().title, "track1");
         assert!(music.now_playing().playing);
         player.clear_tap();
         let _ = player.render_frames(960, 1);
@@ -10161,7 +10161,7 @@ mod wave2_bridge_tests {
             );
             let np = music.now_playing();
             assert!(np.playing && !np.paused, "{bad_query}: metadata playing lost");
-            assert_eq!(np.title, "Title track1");
+            assert_eq!(np.title, "track1");
             player.clear_tap();
             let _ = player.render_frames(960, 1);
             assert!(
@@ -10196,7 +10196,7 @@ mod wave2_bridge_tests {
             )
         });
         let c_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while music.now_playing().title != "Title missing" {
+        while music.now_playing().title != "missing" {
             assert!(
                 std::time::Instant::now() < c_deadline,
                 "timed out waiting for C(missing) to commit provisional state"
@@ -10217,7 +10217,7 @@ mod wave2_bridge_tests {
             np_abc.playing && !np_abc.paused,
             "A -> B(fail) -> C(fail): Track 1 metadata playing lost: {np_abc:?}"
         );
-        assert_eq!(np_abc.title, "Title track1");
+        assert_eq!(np_abc.title, "track1");
         player.clear_tap();
         let _ = player.render_frames(960, 1);
         assert!(
@@ -10922,7 +10922,7 @@ mod wave2_bridge_tests {
         let res = controller.invoke_sync(
             CallerPrincipal::FamilyVoice,
             "music.play",
-            json!({ "query": "yt_track" }),
+            json!({ "query": "YT Music Track" }),
         );
         assert!(res.ok, "{:?}", res.output);
         let yt_state = youtube.playback_state();

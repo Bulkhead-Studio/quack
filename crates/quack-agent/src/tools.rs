@@ -14493,7 +14493,7 @@ mod tests {
 
             async fn search(
                 &self,
-                _query: &str,
+                query: &str,
                 _limit: usize,
                 _account: Option<&MusicAccount>,
             ) -> Result<Vec<MusicTrack>, MusicError> {
@@ -14501,7 +14501,7 @@ mod tests {
                     track_id: "qkDuckSng01".into(),
                     provider_id: self.id.into(),
                     provider_kind: self.kind,
-                    title: "Mock Song".into(),
+                    title: query.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
@@ -15455,7 +15455,7 @@ mod tests {
                     track_id: format!("track-{query}"),
                     provider_id: self.id().into(),
                     provider_kind: self.kind(),
-                    title: format!("Song {query}"),
+                    title: query.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
@@ -15876,7 +15876,7 @@ mod tests {
                     provider_id: self.id().into(),
                     provider_kind: self.kind(),
                     track_id: "qkWpeSong01".into(),
-                    title: format!("WPE Track {q}"),
+                    title: q.to_string(),
                     artist: "Quack".into(),
                     channel_id: None,
                     album: None,
