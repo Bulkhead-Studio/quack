@@ -663,6 +663,9 @@ fn already_applied_launch_receipt() -> Value {
 fn launch_applied(tool: &str, ok: bool, output: &Value) -> bool {
     if !ok
         || output.get("ok") == Some(&Value::Bool(false))
+        || output["superseded"] == true
+        || output["status"] == "superseded"
+        || (tool == "music.play" && output["dispatch"]["started"] == false)
         || crate::duplex::receipt_needs_confirmation(output)
     {
         return false;
@@ -696,6 +699,7 @@ fn is_clean_action_launch(tool: &str, ok: bool, output: &Value) -> bool {
 struct TurnToolLoopGuard {
     redirect: quack_agent::voice::spoken::Redirect,
     recording_retry: quack_agent::music::RecordingRetry,
+    timers: quack_agent::voice::TimerEffects,
     committed_ok: HashMap<(String, String), bool>,
     /// Launch family -> (canonical args of the admitted call, applied) for this provider turn.
     launches: HashMap<&'static str, (String, bool)>,
@@ -703,27 +707,8 @@ struct TurnToolLoopGuard {
 }
 
 impl TurnToolLoopGuard {
-    /// Providers can reissue the same countdown with a new call ID, or
-    /// translate the generic label after receiving the first result.
-    fn effect_key(tool: &str, args: &Value) -> (String, String) {
-        if tool == "timer.set" {
-            let duration = args.get("duration_secs").or_else(|| args.get("seconds"))
-                .and_then(Value::as_u64)
-                .or_else(|| args.get("minutes")?.as_u64()?.checked_mul(60));
-            if let Some(secs @ 1..=86400) = duration {
-                let label = args["label"].as_str().unwrap_or_default()
-                    .split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-                let label = match label.as_str() {
-                    "timer" | "таймер" | "טיימר" => "",
-                    other => other,
-                };
-                return (tool.to_owned(), format!("{secs}/{label}"));
-            }
-        }
-        (tool.to_owned(), args.to_string())
-    }
-
     fn reset(&mut self) {
+        self.timers = Default::default();
         self.committed_ok.clear();
         self.launches.clear();
         self.media_control_count = 0;
@@ -732,17 +717,13 @@ impl TurnToolLoopGuard {
     }
 
     fn record_success(&mut self, tool: &str, args: &Value, receipt: &Value) {
-        if let Some(committed) = self.committed_ok.get_mut(&Self::effect_key(tool, args)) {
+        if matches!(tool, "timer.set" | "timer.add_secs") {
+            self.timers.record_success(tool, args, receipt);
+        } else if let Some(committed) = self
+            .committed_ok
+            .get_mut(&(tool.to_owned(), args.to_string()))
+        {
             *committed = true;
-            // Only the receipt can bind a generated label to an anonymous
-            // countdown. Distinct explicitly named timers remain independent.
-            if tool == "timer.set" && args["label"].as_str().unwrap_or_default().trim().is_empty()
-                && let Some(label) = receipt["timer"]["label"].as_str()
-            {
-                let mut named = args.clone();
-                named["label"] = json!(label);
-                self.committed_ok.insert(Self::effect_key(tool, &named), true);
-            }
         }
     }
 
@@ -795,18 +776,24 @@ impl TurnToolLoopGuard {
                 .map(|(pending, applied)| (*applied, *pending == args));
             return match state {
                 Some((true, _)) => Some(already_applied_launch_receipt()),
-                Some((false, true)) => Some(json!({
-                    "ok": true,
+                // Audio and video contend for the same player. Prevent a
+                // speculative second launch even before the first settles.
+                Some((false, same)) if same || family == "media.play" => Some(json!({
+                    "ok": same,
                     "deduplicated": true,
                     "status": "already_in_progress",
                     "retryable": false,
-                    "instruction": "Already handled in this turn; stay silent.",
+                    "instruction": "Wait for the pending request. Do not launch another player.",
                 })),
                 _ => {
-                    if canonical_tool == "music.play"
-                        && let Some(receipt) = self.recording_retry.block(canonical_args)
-                    {
-                        log::info!(event="quack_voice_recording_retry_blocked";
+                    let blocked = match canonical_tool {
+                        "music.play" => self.recording_retry.block(canonical_args),
+                        "youtube.play" => self.recording_retry.block_video(),
+                        _ => None,
+                    };
+                    if let Some(receipt) = blocked {
+                        log::info!(event="quack_voice_recording_retry_blocked",
+                            video = canonical_tool == "youtube.play";
                             "Refused to broaden a failed recording search");
                         return Some(receipt);
                     }
@@ -815,14 +802,15 @@ impl TurnToolLoopGuard {
                 }
             };
         }
+        if matches!(canonical_tool, "timer.set" | "timer.add_secs") {
+            return self.timers.check_and_record(canonical_tool, canonical_args);
+        }
         let is_guarded = matches!(
             canonical_tool,
             "youtube.control"
                 | "music.control"
                 | "media.stop"
                 | "speaker.volume"
-                | "timer.set"
-                | "timer.add_secs"
                 | "alarm.set"
                 | "clock.now"
                 | "weather.get"
@@ -831,7 +819,7 @@ impl TurnToolLoopGuard {
         if !is_guarded {
             return None;
         }
-        let key = Self::effect_key(canonical_tool, canonical_args);
+        let key = (canonical_tool.to_owned(), canonical_args.to_string());
         let is_media_transport = matches!(canonical_tool, "youtube.control" | "music.control");
         let is_readonly_query = matches!(
             canonical_tool,
@@ -849,7 +837,7 @@ impl TurnToolLoopGuard {
             if is_readonly_query {
                 receipt["instruction"] =
                     json!("Already answered in this turn; do not repeat the confirmation.");
-            } else if matches!(canonical_tool, "timer.set" | "timer.add_secs" | "alarm.set") {
+            } else if canonical_tool == "alarm.set" {
                 receipt["instruction"] = json!("Do not repeat this action. Use the first call's result for one confirmation.");
             }
             return Some(receipt);
@@ -2694,11 +2682,13 @@ impl QuackApplianceController {
             let mut prompt_sha256 = quack_agent::security::sha256_hex(prefix.as_bytes());
             let mut voice_model_id = model.clone();
             let mut active_usage_provider = "gemini";
-            let flush_turn_usage = |usage: &mut quack_agent::api_usage::TurnTokenUsage,
+            let flush_turn_usage = |session: &dyn VoiceSession,
+                                    usage: &mut quack_agent::api_usage::TurnTokenUsage,
                                     step: &mut quack_agent::api_usage::TurnTokenUsage,
                                     timer: &mut ActiveTurnTimer,
                                     provider_name: &str,
                                     model_id: &str| {
+                timer.trace.reasoning = session.take_reasoning_activity();
                 usage.add(&std::mem::take(step));
                 if !usage.is_empty() {
                     let taken = std::mem::take(usage);
@@ -3094,11 +3084,9 @@ impl QuackApplianceController {
                             }
                         }
                         quack_agent::VoiceProviderKind::OpenAiCodex => {
-                            let codex_model = if voice_cfg_bg.codex_model.trim().is_empty() {
-                                quack_agent::DEFAULT_CODEX_LIVE_MODEL.to_string()
-                            } else {
-                                voice_cfg_bg.codex_model.trim().to_string()
-                            };
+                            let codex_model = quack_agent::voice_openai_codex::requested_live_model(
+                                &voice_cfg_bg.codex_model,
+                            ).to_string();
                             let settings_snap = runtime.ctx.settings.get();
                             let codex_voice = resolve_provider_voice_selection(
                                 settings_snap.codex_voice_explicit,
@@ -6700,6 +6688,7 @@ impl QuackApplianceController {
 
                             stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                             flush_turn_usage(
+                                session.as_ref(),
     &mut turn_usage,
     &mut step_usage,
     &mut timer,
@@ -7103,6 +7092,7 @@ impl QuackApplianceController {
                             };
                             stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                             flush_turn_usage(
+                                session.as_ref(),
     &mut turn_usage,
     &mut step_usage,
     &mut timer,
@@ -7640,6 +7630,7 @@ impl QuackApplianceController {
             timer.trace.go_away = go_away_received;
             stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
             flush_turn_usage(
+                session.as_ref(),
                 &mut turn_usage,
                 &mut step_usage,
                 &mut timer,
@@ -11800,6 +11791,70 @@ mod capture_tests {
     }
 
     #[test]
+    fn kitchen_replay_one_media_choice_even_for_simultaneous_calls() {
+        for (first, second) in [
+            ("music.play", "youtube.play"),
+            ("youtube.play", "music.play"),
+        ] {
+            let mut guard = TurnToolLoopGuard::default();
+            let request = json!({"query":"Harbor by Coastline"});
+            let other = json!({"query":"Harbor"});
+            assert!(guard.check_and_record(first, &request).is_none());
+            let pending = guard.check_and_record(second, &other).unwrap();
+            assert_ne!(pending["status"], "already_applied");
+            guard.record_launch_outcome(first, &request, true);
+            assert!(guard.check_and_record(second, &other).is_some());
+            guard.reset();
+            assert!(guard.check_and_record(second, &other).is_none());
+        }
+        let mut guard = TurnToolLoopGuard::default();
+        let args = json!({"query":"Harbor"});
+        assert!(guard.check_and_record("music.play", &args).is_none());
+        guard.record_launch_outcome("music.play", &args, false);
+        guard
+            .recording_retry
+            .observe(&json!({"ok":false,"code":"backend_error"}));
+        assert!(guard.check_and_record("youtube.play", &args).is_some());
+        assert!(!launch_applied(
+            "youtube.play",
+            true,
+            &json!({"status":"superseded"})
+        ));
+        assert!(!launch_applied(
+            "music.play",
+            true,
+            &json!({"dispatch":{"started":false}})
+        ));
+    }
+
+    #[test]
+    fn kitchen_replay_failed_song_search_does_not_start_a_video_or_loop() {
+        let mut guard = TurnToolLoopGuard::default();
+        let song = json!({"query":"The Beacon on the Bay by Coastline"});
+        let video = json!({"query":"The Beacon on the Bay"});
+        assert!(guard.check_and_record("music.play", &song).is_none());
+        guard.record_launch_outcome("music.play", &song, false);
+        guard
+            .recording_retry
+            .observe(&json!({"ok":false,"code":"no_confident_match"}));
+        let response = guard
+            .check_and_record("youtube.play", &video)
+            .expect("keep the music request on audio");
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["retryable"], false);
+        assert_eq!(
+            guard.check_and_record("youtube.play", &video).unwrap()["silent_ack"],
+            true
+        );
+        assert_eq!(
+            guard.check_and_record("music.play", &song).unwrap()["silent_ack"],
+            true
+        );
+        guard.reset();
+        assert!(guard.check_and_record("youtube.play", &video).is_none());
+    }
+
+    #[test]
     fn turn_tool_loop_guard_blocks_repeated_and_excess_media_calls_per_turn() {
         let mut guard = TurnToolLoopGuard::default();
         // First pause runs; identical pause calls 2..15 in the same turn are blocked.
@@ -11864,7 +11919,7 @@ mod capture_tests {
             .expect("same-turn sounds.close right after sounds.play must be rejected");
         assert_eq!(self_close["status"], "already_applied");
 
-        // Independent launch families (canvas.show, youtube.play, music.play) each cap at 1.
+        // A canvas and a media player can each launch once.
         let canvas_a = json!({"title": "a"});
         assert!(guard.check_and_record("canvas.show", &canvas_a).is_none());
         guard.record_launch_outcome(

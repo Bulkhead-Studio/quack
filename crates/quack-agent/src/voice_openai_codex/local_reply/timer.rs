@@ -342,16 +342,20 @@ impl Focus {
 impl Turn {
     /// The actual dispatcher, including its silence and cancellation decisions,
     /// owns the result. A failed mutation must never be retried against a new ID.
-    pub fn finish(self, focus: &mut Focus, answered: &[(String, String, Value)]) -> String {
+    pub fn finish(
+        self,
+        focus: &mut Focus,
+        answered: &[(String, String, Value)],
+    ) -> Result<String, String> {
         match self.verify(answered) {
             Some((next, reply)) => {
                 *focus = next;
-                reply
+                Ok(reply)
             }
-            None => self
+            None => Err(self
                 .language
                 .select(["I couldn't verify the timer.", "לא הצלחתי לבדוק את הטיימר.", "Не удалось проверить таймер."])
-                .into(),
+                .into()),
         }
     }
 
@@ -535,6 +539,7 @@ mod tests {
     fn apply(turn: Turn, data: Value, focus: &mut Focus) -> String {
         let id = turn.step.function_calls[0].call_id.clone();
         turn.finish(focus, &[(id, "timer".into(), data)])
+            .unwrap_or_else(|failure| failure)
     }
 
     #[test]

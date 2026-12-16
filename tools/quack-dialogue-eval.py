@@ -58,7 +58,7 @@ def summarize_call(call):
     if row["name"] == "timer" and type(call.get("applied_duration_secs")) is int and 1 <= call["applied_duration_secs"] <= 86400:
         row["applied_duration_secs"] = call["applied_duration_secs"]
     for key in ("query_match", "effective_query_match", "sound_match", "withdrawn", "blocked_game",
-                "timer_conflict", "blocked_retry", "blocked_story"):
+                "timer_conflict", "deduplicated", "blocked_retry", "blocked_story"):
         if type(call.get(key)) is bool:
             row[key] = call[key]
     for key in ("query_shape", "input_shape"):
@@ -218,6 +218,11 @@ def self_test():
                 output_words=4, error=None, calls=[dict(name="timer", arguments={"action":"set","duration_secs":180})])
     check.assertEqual(grade(case, good, "en")["issues"], [])
     check.assertEqual(grade(case, good, "en")["actions"][0]["duration_secs"], 180)
+    second = dict(good["calls"][0], deduplicated=True)
+    duplicate = grade(case, dict(good, calls=[*good["calls"], second], timer_state="running"), "en")
+    check.assertTrue(duplicate["actions"][1]["deduplicated"])
+    for layer in ("issues", "projected_issues"):
+        check.assertIn("wrong_tool_sequence", duplicate[layer])
     wrong_duration = dict(good, calls=[dict(name="timer", arguments={"action":"set","duration_secs":90},
                                            applied_duration_secs=180)])
     check.assertEqual(grade(case, wrong_duration, "en")["issues"], ["wrong_duration_secs"])
@@ -261,8 +266,13 @@ def self_test():
                                       query_match=True, effective_query_match=False, sound_match=False)])
     for metric in ("issues", "projected_issues"):
         check.assertIn("wrong_sound", grade(sound, conflict, "en")[metric])
-    conflict["calls"][0].update(sound_match=True, effective_query_match=True)
+    conflict["calls"][0].update(sound_match=True, effective_query_match=True, take="initial")
     check.assertEqual(grade(sound, conflict, "en")["issues"], [])
+    for missing in ("unknown", None):
+        absent = dict(conflict, calls=[dict(conflict["calls"][0], take=missing)])
+        check.assertIn("wrong_take", grade(sound, absent, "en")["projected_issues"])
+    withdrawn = dict(conflict, calls=[dict(conflict["calls"][0], withdrawn=True)])
+    check.assertIn("withdrawn", grade(sound, withdrawn, "en")["projected_issues"])
     correction = dict(play, calls=[dict(name="music", arguments={"action":"play"}, query_match=False,
                                         effective_query_match=True)])
     # A conflicting subject is visible in the raw score. The device uses
@@ -283,6 +293,20 @@ def self_test():
     check.assertIn("wrong_target", grade(song, correction, "en")["issues"])
     check.assertEqual(grade(song, correction, "en")["projected_issues"], [])
     check.assertEqual(grade(case, good, "en")["response_ms"], 1020)
+    check.assertIsNone(grade(case, good, "en").get("reasoning"))
+    for requests, ms in [(0, 0), (2, 1790)]:
+        activity = dict(requests=requests, active_ms=ms)
+        measured = dict(good, reasoning=activity)
+        check.assertTrue(valid_turn(measured))
+        check.assertEqual(grade(case, measured, "en")["reasoning"], activity)
+    for invalid in [False, "PRIVATE", dict(requests=True, active_ms=3),
+                    dict(requests=1, active_ms=-1), dict(requests=1, active_ms=50000),
+                    dict(requests=1, active_ms=3, prompt="PRIVATE")]:
+        check.assertFalse(valid_turn(dict(good, reasoning=invalid)))
+    for duplicate in ['{"reasoning":null,"reasoning":{}}',
+                      '{"reasoning":{"requests":1,"requests":0,"active_ms":0}}']:
+        with check.assertRaises(ValueError):
+            decode_report(duplicate)
     control = dict(good,calls=[dict(name="music", arguments=dict(action="play"), applied_action="pause")],
                    recognition=dict(edits=1, private="PRIVATE",control="PRIVATE"))
     judged = grade(dict(call="music",action=["pause"],reply="silent"), control, "en")
@@ -392,9 +416,25 @@ def self_test():
     return 0
 
 
+def decode_report(data):
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(pairs) != len(obj):
+            raise ValueError("duplicate report key")
+        return obj
+
+    return json.loads(data, object_pairs_hook=unique_object)
+
+
 def valid_turn(turn):
     """Reject corrupt reports. Free text from a child process never enters the scorecard."""
     if not isinstance(turn, dict) or turn.get("error") not in TURN_ERRORS | {None}:
+        return False
+    activity = turn.get("reasoning")
+    if activity is not None and (not isinstance(activity, dict)
+            or activity.keys() != {"requests", "active_ms"}
+            or any(type(n) is not int or not 0 <= n <= 65536 for n in activity.values())
+            or (not activity["requests"] and activity["active_ms"])):
         return False
     if any(turn.get(key) not in SCRIPTS for key in ("input_class", "output_class")):
         return False
@@ -418,6 +458,9 @@ def valid_turn(turn):
                  "output_ms", "voiced_ms", "clipped_samples", "peak"):
         if type(turn.get(name)) is not int or not 0 <= turn[name] <= 30 * 24000:
             return False
+    # Audio duration plus the replay deadline and scheduler headroom.
+    if turn["input_ms"] > 30000 or (activity and activity["active_ms"] > turn["input_ms"] + 21000):
+        return False
     for name in ("speech_start_ms", "first_input_text_ms", "final_input_text_ms", "eos_ms", "grant_ms",
                  "first_audio_ms", "first_tool_ms", "turn_done_ms", "last_audio_ms"):
         if name not in turn or (turn[name] is not None and
@@ -472,6 +515,7 @@ def grade_choice(case, result):
             or type(decision["number"]) is not type(expected["number"])):
         projected.append("wrong_game_move")
     return dict(issues=errors, projected_issues=projected, error=result.get("error"),
+                reasoning=result.get("reasoning"),
                 admission=result["admission"], input_class=result["input_class"],
                 move_matched="wrong_game_move" not in projected,
                 endpoint_ms=result["eos_ms"] - start if result["eos_ms"] is not None else None,
@@ -539,6 +583,9 @@ def grade(case, result, lang):
             wanted = "same" if "replay" in actions else "changed" if "different" in actions else None
             if wanted and calls[0].get("take") != wanted:
                 issues.append("wrong_take")
+            elif (not wanted and args.get("action") == "play" and calls[0].get("sound_match") is True
+                  and calls[0].get("take") not in ("initial", "same", "changed")):
+                issues.append("wrong_take")
         if case.get("track"):
             selection = calls[0].get("selection")
             if selection not in RECORDINGS:
@@ -590,8 +637,8 @@ def grade(case, result, lang):
                 projected.remove("wrong_duration_secs")
             elif settled != case["duration_secs"] and "wrong_duration_secs" not in projected:
                 projected.append("wrong_duration_secs")
-        if calls[0].get("withdrawn") is True:
-            projected.append("withdrawn")
+    if any(c.get("withdrawn") is True for c in calls):
+        projected.append("withdrawn")
     if expected == "sounds" and len(calls) == 1 and calls[0]["name"] == "sounds":
         if calls[0].get("effective_query_match") is True and "wrong_sound" in projected:
             projected.remove("wrong_sound")
@@ -631,7 +678,8 @@ def grade(case, result, lang):
              if type(recognized.get(k)) is int and 0 <= recognized[k] <= 128}
     if recognized.get("control") in ("pause", "resume", "stop"):
         shape["control"] = recognized["control"]
-    return dict(issues=issues, recognition=shape, input_class=result["input_class"], output_class=result["output_class"],
+    return dict(issues=issues, recognition=shape, reasoning=result.get("reasoning"),
+                input_class=result["input_class"], output_class=result["output_class"],
                 interrupt_delay_ms=cut-onset if cut is not None and onset is not None else None,
                 timer_state=result.get("timer_state"), timer_ok=result.get("timer_ok"),
                 actions=[summarize_call(c) for c in calls], input_words=result.get("input_words"),
@@ -767,10 +815,12 @@ def run_scene(bundle, files, model, cli, state, turns, checker=None):
                                      *(["--write-fixture-replies"] if checker else [])],
                                     env=env, capture_output=True, stdin=subprocess.DEVNULL, cwd=tmp,
                                     timeout=40+len(turns)*51)
-            report = json.loads(result.stdout)
+            report = decode_report(result.stdout)
         except subprocess.TimeoutExpired:
             return {"error":"timeout"}
-        except (OSError, ValueError):
+        except (ValueError, RecursionError):
+            return {"error":"invalid_report"}
+        except OSError:
             return {"error":"unavailable"}
         if not isinstance(report, dict):
             return {"error":"invalid_report"}

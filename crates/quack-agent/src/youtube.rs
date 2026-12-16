@@ -4546,7 +4546,7 @@ impl YouTubeService {
             &self.http,
             &self.innertube_base_url,
             visitor.as_deref(),
-            query,
+            MusicSearch::General(query),
             limit,
         )
         .await?;
@@ -6394,7 +6394,21 @@ fn is_music_subtitle_noise(seg: &str) -> bool {
     let lower = seg.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "" | "•" | "·" | "|" | "song" | "video" | "album" | "single" | "ep" | "artist"
+        "" | "•"
+            | "·"
+            | "|"
+            | "song"
+            | "video"
+            | "album"
+            | "single"
+            | "ep"
+            | "artist"
+            | "שיר"
+            | "סרטון"
+            | "אלבום"
+            | "Песня"
+            | "Видео"
+            | "Альбом"
     ) || lower.ends_with(" plays")
         || lower.ends_with(" views")
         || lower.ends_with(" subscribers")
@@ -6405,16 +6419,22 @@ fn is_music_subtitle_noise(seg: &str) -> bool {
 struct ParsedWebRemixSubtitle {
     artist: Option<String>,
     artist_channel_id: Option<String>,
+    single_artist_page: bool,
     album: Option<String>,
     duration_secs: Option<u64>,
     album_browse_id: Option<String>,
     is_song_label: bool,
 }
 
+fn is_song_label(text: &str) -> bool {
+    text.eq_ignore_ascii_case("song") || matches!(text, "שיר" | "Песня" | "песня")
+}
+
 fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
     let mut out = ParsedWebRemixSubtitle {
         artist: None,
         artist_channel_id: None,
+        single_artist_page: false,
         album: None,
         duration_secs: None,
         album_browse_id: None,
@@ -6430,7 +6450,7 @@ fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
             if text.is_empty() || text == "•" || text == "·" || text == "|" {
                 continue;
             }
-            if text.eq_ignore_ascii_case("song") {
+            if is_song_label(text) && extract_browse_id(run).is_none() {
                 out.is_song_label = true;
                 continue;
             }
@@ -6441,6 +6461,15 @@ fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
             match extract_browse_page_type(run) {
                 Some("MUSIC_PAGE_TYPE_ARTIST") | Some("MUSIC_PAGE_TYPE_USER_CHANNEL") => {
                     let clean = sanitize_text(text, 96);
+                    // A loose channel link, a user upload, or a second billed
+                    // artist cannot prove equivalence of two artist spellings.
+                    out.single_artist_page = out.artist.is_none()
+                        && out.artist_channel_id.is_none()
+                        && !clean.is_empty()
+                        && extract_browse_page_type(run) == Some("MUSIC_PAGE_TYPE_ARTIST")
+                        && extract_browse_id(run).is_some_and(|id| {
+                            id.starts_with("UC") && crate::youtube_policy::is_valid_channel_id(id)
+                        });
                     if !clean.is_empty() && out.artist.is_none() {
                         out.artist = Some(clean);
                     }
@@ -6464,6 +6493,9 @@ fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
                 }
                 _ => {
                     if let Some(bid) = extract_browse_id(run) {
+                        if bid.starts_with("UC") {
+                            out.single_artist_page = false;
+                        }
                         if out.album_browse_id.is_none() && bid.starts_with("MPREb_") {
                             out.album_browse_id = Some(bid.to_string());
                         } else if out.artist_channel_id.is_none()
@@ -6486,7 +6518,7 @@ fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
             if text.is_empty() {
                 continue;
             }
-            if text.eq_ignore_ascii_case("song") {
+            if is_song_label(text) {
                 out.is_song_label = true;
                 continue;
             }
@@ -6542,14 +6574,11 @@ fn extract_watch_endpoint_video_and_type(obj: &Value) -> Option<(String, Option<
             .map(ToString::to_string);
         return Some((vid.to_string(), mv_type));
     }
-    if let Some(vid) = obj
+    let playlist_id = obj
         .pointer("/playlistItemData/videoId")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|v| is_valid_youtube_video_id(v))
-    {
-        return Some((vid.to_string(), None));
-    }
+        .filter(|v| is_valid_youtube_video_id(v));
     if let Some(runs) = obj
         .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs")
         .or_else(|| obj.pointer("/title/runs"))
@@ -6562,6 +6591,7 @@ fn extract_watch_endpoint_video_and_type(obj: &Value) -> Option<(String, Option<
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|v| is_valid_youtube_video_id(v))
+                    .filter(|v| playlist_id.is_none_or(|id| id == *v))
             {
                 let mv_type = w
                     .pointer(
@@ -6573,13 +6603,19 @@ fn extract_watch_endpoint_video_and_type(obj: &Value) -> Option<(String, Option<
             }
         }
     }
-    None
+    playlist_id.map(|id| (id.to_owned(), None))
+}
+
+fn studio_recording(mv_type: Option<&str>, labeled_song: bool) -> bool {
+    // Explicit video metadata wins over translated or misleading text labels.
+    mv_type.map_or(labeled_song, |kind| kind == "MUSIC_VIDEO_TYPE_ATV")
 }
 
 #[derive(Debug, Clone)]
 struct WebRemixCandidate {
     track: crate::music::MusicTrack,
     is_atv: bool,
+    single_artist_page: bool,
     from_album_browse: bool,
     order: usize,
 }
@@ -6656,9 +6692,10 @@ fn parse_web_remix_list_item(
     let cover_url = pick_music_renderer_thumbnail(obj)
         .or_else(|| default_cover.map(ToString::to_string))
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
-    let is_atv = from_album_browse
-        || mv_type.as_deref() == Some("MUSIC_VIDEO_TYPE_ATV")
-        || parsed_sub.is_song_label;
+    let is_atv = studio_recording(
+        mv_type.as_deref(),
+        from_album_browse || parsed_sub.is_song_label,
+    );
 
     Some(WebRemixCandidate {
         track: crate::music::MusicTrack {
@@ -6676,6 +6713,7 @@ fn parse_web_remix_list_item(
             play_uri: format!("https://music.youtube.com/watch?v={video_id}"),
         },
         is_atv,
+        single_artist_page: parsed_sub.single_artist_page,
         from_album_browse,
         order,
     })
@@ -6722,8 +6760,7 @@ fn parse_web_remix_card_shelf(
     }
     let cover_url = pick_music_renderer_thumbnail(obj)
         .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
-    let is_atv =
-        mv_type.as_deref() == Some("MUSIC_VIDEO_TYPE_ATV") || parsed_sub.is_song_label;
+    let is_atv = studio_recording(mv_type.as_deref(), parsed_sub.is_song_label);
     Some(WebRemixCandidate {
         track: crate::music::MusicTrack {
             track_id: video_id.clone(),
@@ -6741,6 +6778,7 @@ fn parse_web_remix_card_shelf(
             play_uri: format!("https://music.youtube.com/watch?v={video_id}"),
         },
         is_atv,
+        single_artist_page: parsed_sub.single_artist_page,
         from_album_browse: false,
         order,
     })
@@ -6983,14 +7021,70 @@ fn score_web_remix_candidate(
     score
 }
 
+pub(crate) enum MusicSearch<'a> {
+    General(&'a str),
+    Songs(&'a str),
+}
+
+// WEB_REMIX localizes performer credits. Request the spelling the user
+// supplied instead of guessing whether two names are transliterations.
+fn music_metadata_language(query: &str) -> &'static str {
+    let credit = crate::music::requested_pair(query).map_or(query, |(_, _, artist)| artist);
+    match crate::classify_transcript_script(credit) {
+        crate::TranscriptClass::He => "he",
+        crate::TranscriptClass::Ru => "ru",
+        _ => "en",
+    }
+}
+
+/// Some official recordings use Latin credits even in a localized response.
+/// Borrow a localized spelling only within this result set, for a unique
+/// artist page. The title, edition, track and policy identifiers never change.
+fn localize_song_credit(rows: &mut [WebRemixCandidate], credit: &str) {
+    use crate::TranscriptClass::{En, He, Ru};
+    let requested = crate::classify_transcript_script(credit);
+    if !matches!(requested, En | He | Ru) {
+        return;
+    }
+    let key = crate::music::requested_artist_name(credit);
+    let mut matches = rows.iter().filter(|row| {
+        row.single_artist_page
+            && crate::music::unqualified_artist_name(&row.track.artist).as_ref() == Some(&key)
+    });
+    let Some(first) = matches.next() else { return };
+    let Some(channel) = first.track.channel_id.clone() else {
+        return;
+    };
+    if matches.any(|row| row.track.channel_id.as_ref() != Some(&channel)) {
+        return;
+    }
+    let label = first.track.artist.clone();
+    for row in rows {
+        if row.single_artist_page
+            && row.track.channel_id.as_ref() == Some(&channel)
+            && let script @ (En | He | Ru) = crate::classify_transcript_script(&row.track.artist)
+            && script != requested
+            && crate::music::unqualified_artist_name(&row.track.artist).is_some()
+        {
+            row.track.artist.clone_from(&label);
+        }
+    }
+}
+
 pub(crate) async fn query_web_remix_studio_tracks(
     client: &reqwest::Client,
     innertube_base_url: &str,
     visitor_data: Option<&str>,
-    query: &str,
+    query: MusicSearch<'_>,
     limit: usize,
 ) -> Result<(Vec<crate::music::MusicTrack>, Option<String>), String> {
-    let q = query.trim();
+    let (original, songs_only) = match query {
+        MusicSearch::General(text) => (text.trim(), false),
+        MusicSearch::Songs(text) => (text.trim(), true),
+    };
+    let pair = crate::music::requested_pair(original).filter(|_| songs_only);
+    let terms = pair.map(|(title, _, artist)| format!("{title} {artist}"));
+    let q = terms.as_deref().unwrap_or(original);
     if q.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -7008,7 +7102,7 @@ pub(crate) async fn query_web_remix_studio_tracks(
     let mut client_obj = serde_json::json!({
         "clientName": "WEB_REMIX",
         "clientVersion": YOUTUBE_WEB_REMIX_CLIENT_VERSION,
-        "hl": "en",
+        "hl": music_metadata_language(original),
         "gl": "US"
     });
     if let Some(vd) = visitor_data.filter(|v| is_valid_visitor_data(v))
@@ -7028,10 +7122,15 @@ pub(crate) async fn query_web_remix_studio_tracks(
     }
 
     let search_url = format!("{base}/youtubei/v1/search?prettyPrint=false");
-    let search_body = serde_json::json!({
+    let mut search_body = serde_json::json!({
         "context": context,
         "query": q
     });
+    if songs_only {
+        // WEB_REMIX search filter for songs. A changed or ignored filter
+        // must still pass the response type and recording checks below.
+        search_body["params"] = Value::from("EgWKAQIIAWoMEA4QChADEAQQCRAF");
+    }
     let resp = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
         post_json_with_safe_redirects(
@@ -7064,6 +7163,13 @@ pub(crate) async fn query_web_remix_studio_tracks(
     let mut candidates = Vec::new();
     let mut album_hints = Vec::new();
     collect_web_remix_search_candidates_depth(&val, 0, &mut candidates, &mut album_hints);
+    if songs_only {
+        candidates.retain(|item| item.is_atv);
+        if let Some((_, _, artist)) = pair {
+            localize_song_credit(&mut candidates, artist);
+        }
+        album_hints.clear(); // One search only. No further album fetch.
+    }
     if candidates.is_empty() && album_hints.is_empty() {
         return Ok((Vec::new(), extracted_visitor));
     }
@@ -10142,6 +10248,86 @@ mod tests {
             1,
             "concurrent resolves for the same video_id must coalesce to 1 network request"
         );
+    }
+
+    #[test]
+    fn song_index_trusts_structured_media_type_and_only_unique_single_performer_pages() {
+        let artist = |name: &str, id: &str| {
+            serde_json::json!({
+                "text":name, "navigationEndpoint":{"browseEndpoint":{"browseId":id,
+                    "browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{
+                        "pageType":"MUSIC_PAGE_TYPE_ARTIST"
+                    }}
+                }}
+            })
+        };
+        let page = "UC0000000000000000000001";
+        let other = "UC0000000000000000000002";
+        let item = |label: &str, kind: &str, credit: Value| {
+            let row = serde_json::json!({
+                "playlistItemData":{"videoId":"qkStudio001"},
+                "flexColumns":[
+                    {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{
+                        "text":"Harbor", "navigationEndpoint":{"watchEndpoint":{
+                            "videoId":"qkStudio001", "watchEndpointMusicSupportedConfigs":{
+                                "watchEndpointMusicConfig":{"musicVideoType":kind}
+                            }
+                        }}
+                    }]}}},
+                    {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":label},credit]}}}
+                ]
+            });
+            parse_web_remix_list_item(&row, None, None, None, false, 0, &mut vec![]).unwrap()
+        };
+        let song = "MUSIC_VIDEO_TYPE_ATV";
+        for lang in ["Song", "שיר", "Песня"] {
+            assert!(item(lang, song, artist("Coastline", page)).is_atv);
+            for video in ["MUSIC_VIDEO_TYPE_OMV", "MUSIC_VIDEO_TYPE_UGC", "unknown"] {
+                assert!(!item(lang, video, artist("Coastline", page)).is_atv);
+            }
+        }
+        for extra in [
+            artist("Other", other),
+            serde_json::json!({
+                "text":"Other", "navigationEndpoint":{"browseEndpoint":{"browseId":other}}
+            }),
+        ] {
+            let subtitle = serde_json::json!({"runs":[artist("Coastline", page), extra]});
+            assert!(!parse_web_remix_subtitle(Some(&subtitle)).single_artist_page);
+        }
+        let pair = [
+            item("שיר", song, artist("קו החוף", page)),
+            item("Song", song, artist("Coastline", page)),
+            item("Song", song, artist("Coastline Karaoke", page)),
+        ];
+        let mut ambiguous = pair.to_vec();
+        ambiguous.push(item("שיר", song, artist("קו החוף", other)));
+        localize_song_credit(&mut ambiguous, "קו החוף");
+        assert_eq!(ambiguous[1].track.artist, "Coastline");
+        for requested in ["קו החוף", "קו החוף לייב"] {
+            let mut localized = pair.clone();
+            localize_song_credit(&mut localized, requested);
+            assert_eq!(localized[1].track.artist, "קו החוף");
+            assert_eq!(localized[2].track.artist, "Coastline Karaoke");
+        }
+    }
+
+    #[test]
+    fn song_language_follows_the_requested_performer_and_parses_localized_results() {
+        for (query, language, label) in [
+            ("The Harbor by North Bay", "en", "Song"),
+            ("שיר של אור אביב", "he", "שיר"),
+            ("Январь группы Тихая река", "ru", "Песня"),
+            ("North Star של אור אביב", "he", "שיר"),
+            ("ספינה של North Bay", "en", "Song"),
+        ] {
+            assert_eq!(music_metadata_language(query), language);
+            let rendered =
+                serde_json::json!({"runs":[{"text":label},{"text":" • "},{"text":"Artist Name"}]});
+            let parsed = parse_web_remix_subtitle(Some(&rendered));
+            assert!(parsed.is_song_label);
+            assert_eq!(parsed.artist.as_deref(), Some("Artist Name"));
+        }
     }
 
     #[tokio::test]

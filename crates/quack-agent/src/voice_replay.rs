@@ -615,6 +615,7 @@ impl SpikeCapture {
             Ok::<(), String>(())
         };
         let drain = async {
+            let mut timer_effects = crate::voice::TimerEffects::default();
             let mut only_silent = true;
             let mut unmatched_song = false;
             loop {
@@ -795,6 +796,20 @@ impl SpikeCapture {
                         };
                         let mut record = record;
                         let mut arguments = arguments;
+                        if self.dialogue
+                            && name == "youtube"
+                            && arguments["action"] == "play"
+                            && let Some(receipt) = self.recording_retry.block_video()
+                        {
+                            record["blocked_retry"] = json!(true);
+                            only_silent &= crate::voice::is_silent_tool_response_payload(&receipt);
+                            self.tool_calls.push(record);
+                            session
+                                .send_tool_response(&call_id, &name, receipt)
+                                .await
+                                .map_err(|_| "tool_reply_failed")?;
+                            continue;
+                        }
                         if dialogue
                             && self.admission.allows_reply()
                             && (self.word_game.protects(&self.input_transcript)
@@ -877,7 +892,13 @@ impl SpikeCapture {
                         } else if let Some(timers) = &self.timers
                             && name == "timer"
                         {
-                            catalog::timer_reply(timers, &arguments).unwrap_or_else(|| {
+                            catalog::timer_reply(
+                                timers,
+                                &mut timer_effects,
+                                &arguments,
+                                &mut record,
+                            )
+                            .unwrap_or_else(|| {
                                 self.timer_failed = true;
                                 json!({"ok":false,"error":"invalid_timer_or_target"})
                             })
@@ -1224,13 +1245,28 @@ struct Recording {
 
 fn safe_failure(error: &str) -> &'static str {
     let lower = error.to_lowercase().replace(['_', '-'], " ");
-    if lower.contains("http 403") || lower.contains("http 401") {
+    if [
+        "http 403",
+        "http 401",
+        "unauthorized",
+        "unauthenticated",
+        "forbidden",
+        "invalid api key",
+        "api key not valid",
+        "permission denied",
+        "refused sign in",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
         return "provider_error";
     }
     if [
         "credits are depleted",
         "credits depleted",
         "credit balance is too low",
+        "credit balance exhausted",
+        "credit balance is exhausted",
         "insufficient credits",
         "insufficient quota",
         "exceeded your current quota",
@@ -1544,6 +1580,7 @@ pub async fn replay(
             "choice":game.as_ref().filter(|_| capture.admission.allows_reply()
                 && capture.final_input_text_ms.is_some()).map(|f|choice::resolve(f,&capture.input_transcript)),
             "device_prompt":session.device_prompt_count() > prompt_count,
+            "reasoning":session.take_reasoning_activity(),
             "recognition":speech_evidence(case.reference.as_deref(),&capture.input_transcript),
             "input_ms": audio_ms, "preroll_ms": 200,
             "interrupt_ms":capture.interrupt_ms,
@@ -1707,6 +1744,8 @@ mod spike_tests {
         for depleted in [
             "HTTP 402",
             "insufficient_quota",
+            "credit_balance_exhausted",
+            "ChatGPT Live voice quota exhausted (HTTP 429): credit balance is exhausted",
             "HTTP 429: credits depleted",
         ] {
             assert_eq!(connection_failure(kind, depleted), "skipped_depleted");
@@ -1714,6 +1753,10 @@ mod spike_tests {
         assert_eq!(
             connection_failure("xai_auth_refused", "HTTP 403 quota exhausted"),
             "xai_auth_refused"
+        );
+        assert_eq!(
+            safe_failure("forbidden credit_balance_exhausted"),
+            "provider_error"
         );
     }
 

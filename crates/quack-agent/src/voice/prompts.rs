@@ -102,7 +102,14 @@ mod tests {
 
     #[test]
     fn exact_receipts_only_and_game_scripts_are_disjoint() {
-        for text in ["Here's a duck.", "הנה ברווז.", "Вот утка."] {
+        for text in [
+            "Here's a duck.",
+            "הנה ברווז.",
+            "Вот утка.",
+            "Here's a dog.",
+            "הנה כלב.",
+            "Вот собака.",
+        ] {
             let pcm = receipt(Kind::Sound, text).unwrap();
             assert!((12000..=144000).contains(&pcm.len()));
             assert!(

@@ -12,6 +12,7 @@
 
 mod local_reply;
 mod playout;
+mod reasoning;
 
 use crate::voice::prompts;
 
@@ -55,7 +56,9 @@ pub const DEFAULT_CODEX_LIVE_MODEL: &str = "gpt-live-1.1-codex";
 /// [`CodexResponsesClient`] automatically discovers an accepted model via `GET /models` and retries.
 pub const DEFAULT_CODEX_BRAIN_MODEL: &str = "gpt-6.2-sol";
 
-const CODEX_MODELS_CLIENT_VERSION: &str = "0.114.0";
+// Catalog compatibility version. A stale version may return HTTP 200 with
+// only a hidden entry. This endpoint lists delegated models, not voices.
+const CODEX_MODELS_CLIENT_VERSION: &str = "0.177.4";
 /// Peak sample threshold (~ -62.7 dBFS) separating real speech from WebRTC idle digital zeros / DTX.
 const WEBRTC_DOWNLINK_SILENCE_PEAK: i16 = 24;
 /// 400 ms hang time (20 × 20 ms Opus frames) preserving natural intra-sentence pauses while
@@ -492,13 +495,19 @@ pub fn extract_chatgpt_vendor_detail(raw: &str) -> String {
     raw.trim().chars().take(400).collect()
 }
 
-/// Build the `session` JSON object for `POST /backend-api/codex/realtime/calls`.
-pub fn build_chatgpt_live_session_json(cfg: &VoiceSessionConfig) -> Value {
-    let model = if cfg.model.trim().is_empty() || cfg.model.starts_with("models/gemini") {
+/// Normalize the model sent to ChatGPT and attributed to this transport's trace.
+pub fn requested_live_model(input: &str) -> &str {
+    let model = input.trim();
+    if model.is_empty() || model.starts_with("models/gemini") {
         DEFAULT_CODEX_LIVE_MODEL
     } else {
-        cfg.model.trim()
-    };
+        model
+    }
+}
+
+/// Build the `session` JSON object for `POST /backend-api/codex/realtime/calls`.
+pub fn build_chatgpt_live_session_json(cfg: &VoiceSessionConfig) -> Value {
+    let model = requested_live_model(&cfg.model);
     let voice = resolve_chatgpt_live_voice(&cfg.voice);
     let instructions = build_delegation_voice_instructions(&cfg.system_instruction);
     json!({
@@ -868,6 +877,7 @@ pub struct BrainStepOutput {
 
 /// Client for `POST {base_url}/responses` used as the tool-calling brain behind `gpt-live-1.1-codex`.
 pub struct CodexResponsesClient {
+    reasoning: Arc<reasoning::Meter>,
     http_client: Result<reqwest::Client, String>,
     base_url: String,
     resolved_model: Mutex<String>,
@@ -878,7 +888,7 @@ pub struct CodexResponsesClient {
 
 fn pick_preferred_codex_model(catalog: &Value, exclude_slug: &str) -> Option<String> {
     let models = catalog.get("models").and_then(Value::as_array)?;
-    let mut candidates: Vec<(bool, bool, u64, String)> = Vec::new();
+    let mut candidates: Vec<(bool, u64, String)> = Vec::new();
     for item in models {
         let Some(slug) = item
             .get("slug")
@@ -891,18 +901,19 @@ fn pick_preferred_codex_model(catalog: &Value, exclude_slug: &str) -> Option<Str
         if slug.eq_ignore_ascii_case(exclude_slug) {
             continue;
         }
-        let vis = item
-            .get("visibility")
-            .and_then(Value::as_str)
-            .unwrap_or("list");
-        let is_hidden = vis.eq_ignore_ascii_case("hide");
+        if item.get("visibility").and_then(Value::as_str) != Some("list") {
+            continue;
+        }
         let lower = slug.to_ascii_lowercase();
-        let is_fast_tier = !(lower.contains("sol") || lower.contains("luna") || lower.contains("mini"));
+        let nonpreferred =
+            !(lower.contains("sol") || lower.contains("luna") || lower.contains("mini"));
         let priority = item.get("priority").and_then(Value::as_u64).unwrap_or(999);
-        candidates.push((is_hidden, is_fast_tier, priority, slug.to_string()));
+        candidates.push((nonpreferred, priority, slug.to_string()));
     }
-    candidates.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-    candidates.into_iter().next().map(|(_, _, _, slug)| slug)
+    candidates
+        .into_iter()
+        .min_by_key(|c| (c.0, c.1))
+        .map(|c| c.2)
 }
 
 fn is_unsupported_model_error(status: u16, detail: &str) -> bool {
@@ -927,6 +938,7 @@ impl CodexResponsesClient {
     ) -> Self {
         let http_client = build_http_client().map_err(|e| e.to_string());
         Self {
+            reasoning: Arc::default(),
             http_client,
             base_url,
             resolved_model: Mutex::new(brain_model),
@@ -988,6 +1000,7 @@ impl CodexResponsesClient {
             body["tools"] = Value::Array(self.tools_json.clone());
         }
 
+        let _request = self.reasoning.start();
         let mut resp = client
             .post(&url)
             .headers(headers)
@@ -1663,6 +1676,7 @@ fn select_local_host_ip(loopback_only: bool) -> IpAddr {
 
 /// Pure-Rust WebRTC + Opus + Codex `/responses` live voice session implementing [`VoiceSession`].
 pub struct OpenAiCodexLiveSession {
+    reasoning: Arc<reasoning::Meter>,
     device_prompts: Arc<AtomicU64>,
     cmd_tx: mpsc::Sender<PumpCommand>,
     event_rx: Mutex<mpsc::Receiver<(u64, VoiceEvent)>>,
@@ -1807,6 +1821,7 @@ impl OpenAiCodexLiveSession {
         let wake_notify = Arc::new(Notify::new());
         let pending_batch_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
 
+        let reasoning = Arc::clone(&brain_client.reasoning);
         let device_prompts = Arc::new(AtomicU64::new(0));
         let pump_closed = Arc::clone(&closed);
         let pump_interrupt_epoch = Arc::clone(&interrupt_epoch);
@@ -1846,6 +1861,7 @@ impl OpenAiCodexLiveSession {
 
         match ready {
             Ok(Ok(())) => Ok(Self {
+                reasoning,
                 device_prompts,
                 cmd_tx,
                 event_rx: Mutex::new(event_rx),
@@ -2434,10 +2450,11 @@ async fn run_webrtc_pump(
                                         .map(str::to_string);
                                     if role == "user" {
                                         input_time.seal(&parsed["turn"]);
-                                        if let Some(fresh) =
-                                            transcript.as_deref().and_then(|full| {
-                                                playback.current(full, &pending_user.text)
-                                            })
+                                        if pending_user.streaming()
+                                            && let Some(fresh) =
+                                                transcript.as_deref().and_then(|full| {
+                                                    playback.current(full, &pending_user.text)
+                                                })
                                         {
                                             log::info!(event="codex_playback_prefix_retired";
                                                 "Kept only the independently streamed playback request");
@@ -2551,6 +2568,7 @@ async fn run_webrtc_pump(
                                             }
                                             pending_user = PendingUserTranscript::default();
                                         } else if let Some(trimmed) = effective_user {
+                                            playback = Default::default();
                                             playout = None;
                                             sound_focus.observe(trimmed);
                                             let withdrawn = crate::voice::spoken::veto_countdown(trimmed);
@@ -2956,6 +2974,7 @@ async fn run_webrtc_pump(
                                             continue;
                                         }
                                         if !effective_incoming_norm.is_empty() {
+                                            playback = Default::default();
                                             playout = None;
                                             pending_user_recovery_at = None;
                                             pending_turn_complete_at = None;
@@ -3711,7 +3730,17 @@ async fn run_webrtc_pump(
                                         settled_reply = Some((wire_del_id, text, prompts::Kind::Sound));
                                     }
                                     ToolReplyPlan::Continue if let Some(timer) = active.timer.turn.take() => {
-                                        let text = timer.finish(&mut timer_focus, &answered);
+                                        let text = match timer.finish(&mut timer_focus, &answered) {
+                                            Ok(reply) => {
+                                                // A native timer can settle without a user final.
+                                                // Only the actual stream can identify it later.
+                                                if !delegated_turn_saw_user_done {
+                                                    playback.remember(&active.asr_norm);
+                                                }
+                                                reply
+                                            }
+                                            Err(failure) => failure,
+                                        };
                                         let id = (!active.delegation_id.is_empty()).then(|| active.delegation_id.clone());
                                         active_delegation = None;
                                         push_unique_history_message(&mut brain_history, "assistant", &text);
@@ -4516,6 +4545,10 @@ pub fn parse_delegation_event(parsed: &Value) -> Option<(String, String)> {
 
 #[async_trait]
 impl VoiceSession for OpenAiCodexLiveSession {
+    fn take_reasoning_activity(&self) -> Option<crate::trace::ReasoningActivity> {
+        Some(self.reasoning.take())
+    }
+
     fn device_prompt_count(&self) -> u64 {
         self.device_prompts.load(Ordering::Acquire)
     }
@@ -4702,7 +4735,10 @@ impl VoiceSession for OpenAiCodexLiveSession {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CodexVoiceSpikeReport {
     pub call_id: String,
+    /// The WebRTC handshake can succeed even for an unrecognized alias.
+    /// This identifies the request, never an attestation from the server.
     pub model: String,
+    pub model_source: &'static str,
     pub voice: String,
     pub connected: bool,
     pub input_transcript: String,
@@ -5051,12 +5087,7 @@ pub async fn run_codex_voice_spike_with_options(
         .map_err(|e| CodexLiveError::Transport(format!("create out_dir: {e}")))?;
 
     let resolved_voice = resolve_chatgpt_live_voice(voice).to_string();
-    let resolved_model = spike_opts
-        .model
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_CODEX_LIVE_MODEL)
-        .to_string();
+    let requested_model = requested_live_model(spike_opts.model.unwrap_or_default());
 
     let (system_instruction, tools) = if spike_opts.prod_facade {
         build_prod_facade_spike_config(out_dir).map_err(CodexLiveError::Transport)?
@@ -5110,7 +5141,7 @@ pub async fn run_codex_voice_spike_with_options(
     };
 
     let cfg = VoiceSessionConfig {
-        model: resolved_model.clone(),
+        model: requested_model.to_string(),
         system_instruction,
         voice: resolved_voice.clone(),
         tools,
@@ -5293,7 +5324,8 @@ pub async fn run_codex_voice_spike_with_options(
         .map_err(CodexLiveError::Transport)?;
     Ok(CodexVoiceSpikeReport {
         call_id,
-        model: resolved_model,
+        model: requested_model.to_string(),
+        model_source: "request",
         voice: resolved_voice,
         connected: true,
         input_transcript: input_transcript.trim().to_string(),
@@ -5332,6 +5364,14 @@ mod tests {
         };
         let payload = build_chatgpt_live_session_json(&cfg);
         assert_eq!(payload["model"], DEFAULT_CODEX_LIVE_MODEL);
+        let padded = VoiceSessionConfig {
+            model: "  models/gemini-4-live  ".into(),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            build_chatgpt_live_session_json(&padded)["model"],
+            DEFAULT_CODEX_LIVE_MODEL
+        );
         assert_eq!(payload["audio"]["output"]["voice"], "sol");
         assert_eq!(payload["delegation"]["type"], "client");
         assert_eq!(payload["delegation"]["ack_filler"], false);
@@ -6610,6 +6650,27 @@ You are Quack.\n\n\
         assert!(!gate.should_emit(&zeros));
     }
 
+    #[test]
+    fn an_unlisted_catalog_cannot_choose_a_delegated_model() {
+        let catalog = json!({"models": [
+            {"slug":"retired-model","visibility":"list"},
+            {"slug":"hidden-model","visibility":"hide","priority":0},
+        ]});
+        assert_eq!(pick_preferred_codex_model(&catalog, "retired-model"), None);
+        for mut unknown in [
+            json!({}),
+            json!({"visibility":null}),
+            json!({"visibility":1}),
+        ] {
+            unknown["slug"] = json!("unknown-mini");
+            let catalog = json!({"models":[unknown,{"slug":"visible","visibility":"list"}]});
+            assert_eq!(
+                pick_preferred_codex_model(&catalog, "other").as_deref(),
+                Some("visible")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn codex_brain_recovers_from_unsupported_model_400_via_models_catalog() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6627,7 +6688,15 @@ You are Quack.\n\n\
                     let mut buf = vec![0u8; 32768];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if req.starts_with("GET /models") {
+                    if req.starts_with("GET /models?client_version=0.114.0 ") {
+                        // This legacy catalog returns HTTP 200 with no listed models.
+                        let body = r#"{"models":[{"slug":"hidden-model","visibility":"hide"}]}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    } else if req.starts_with("GET /models?client_version=") {
                         let body = json!({
                             "models": [
                                 {"slug": "gpt-6.3-astra", "visibility": "list", "priority": 1},
@@ -6684,6 +6753,12 @@ You are Quack.\n\n\
             .expect("must auto-fallback to catalog model and succeed");
         assert_eq!(out.spoken_text, "Lights are on.");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Count both Responses requests, excluding the catalog lookup.
+        assert_eq!(client.reasoning.take().requests, 2);
+        assert_eq!(
+            client.reasoning.take(),
+            crate::trace::ReasoningActivity::default()
+        );
         assert_eq!(*client.resolved_model.lock().await, "gpt-6.2-sol");
     }
 

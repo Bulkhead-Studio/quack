@@ -75,6 +75,91 @@ fn runtime(dir: &Path) -> Arc<QuackRuntime> {
 }
 
 #[tokio::test]
+async fn loopback_verified_timer_without_a_final_cannot_replay_in_the_next_sound_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path());
+    let (_, tools) = build_prod_facade_spike_config(dir.path()).unwrap();
+    let (session, wire, replies, _audio) =
+        codex_channel_with_prompts("offline".into(), tools, true).await;
+    let mut peer = Peer {
+        session,
+        wire,
+        replies,
+    };
+    assert!(matches!(peer.next().await, SessionReady));
+    // The actual ASR includes a revision. The native handoff names only
+    // the corrected duration and no user final precedes the device reply.
+    peer.wire.send(vec![
+        r#"{"type":"session.input_transcript.delta","delta":"תפעיל טיימר לשלוש דקות, לא, בעצם ארבע דקות."}"#,
+        r#"{"type":"session.delegation.created","delegation":{"id":"timer","request":"שים טיימר לארבע דקות."}}"#,
+    ]).await.unwrap();
+    assert!(matches!(peer.next().await, InputTranscript(_)));
+    assert!(matches!(peer.next().await, InputSpeechEnded));
+    assert!(matches!(peer.next().await, InputDelegated));
+    let (id, args) = peer.call(json!({"action":"set","duration_secs":240})).await;
+    let result = rt.invoke(CallerPrincipal::FamilyVoice, "timer", args).await;
+    assert!(result.ok);
+    peer.session
+        .send_tool_response(&id, "timer", result.output)
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, OutputTranscript(_)));
+    assert!(matches!(peer.next().await, AudioPcm24k(_)));
+    assert!(matches!(peer.next().await, TurnComplete));
+    assert_eq!(
+        next_context(&mut peer.replies).await["channel"],
+        "commentary"
+    );
+    let original = rt.ctx.timers.list().pop().unwrap();
+    assert_eq!(original.duration_secs, 240);
+
+    peer.wire
+        .send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"תשמיע קול של חתול,"}"#,
+            r#"{"type":"input_transcript.added","item":{"text":" סליחה, של כלב."}}"#,
+            user!("תפעיל טיימר לשלוש דקות, לא, בעצם ארבע דקות. תשמיע קול של חתול, סליחה, של כלב."),
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputTranscript(_)));
+    assert!(matches!(peer.next().await, InputTranscript(_)));
+    assert!(matches!(peer.next().await, InputSpeechEnded));
+    assert!(matches!(peer.next().await, InputTranscriptComplete(Some(t))
+        if t == "תשמיע קול של חתול, סליחה, של כלב."));
+    let ToolCall {
+        call_id,
+        name,
+        arguments,
+    } = peer.next().await
+    else {
+        panic!("expected the corrected sound as the only new action");
+    };
+    assert_eq!(name, "sounds");
+    assert_eq!(
+        arguments,
+        json!({"action":"play","subject":"dog","lang":"he"})
+    );
+    peer.session
+        .send_tool_response(
+            &call_id,
+            &name,
+            json!({
+                "status":"playing", "reply_lang":"he",
+                "presentation":{"title":"כלב","playing":true,"presentation_id":1}
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, OutputTranscript(t) if t == "הנה כלב."));
+    assert!(matches!(peer.next().await, AudioPcm24k(_)));
+    assert!(matches!(peer.next().await, TurnComplete));
+    assert_eq!(peer.session.device_prompt_count(), 2);
+    assert_eq!(peer.session.take_reasoning_activity().unwrap().requests, 0);
+    assert!(matches!(rt.ctx.timers.list().as_slice(), [same] if same.id == original.id));
+    peer.session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn loopback_timer_lifecycle_uses_one_real_call_per_finalized_turn() {
     // Match the countdown scene in eval/dialogue-interactions.json. No native
     // handoff arrives, so only finalized, admitted recovery can propose a call.

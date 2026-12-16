@@ -8,7 +8,7 @@
 pub(super) mod timer;
 
 use super::{BrainFunctionCall, BrainStepOutput, RECOVERY_BRAIN_NOTE, normalize_utterance_key};
-use crate::voice::spoken::sound;
+use crate::voice::spoken::final_sound;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
@@ -179,9 +179,9 @@ pub(super) fn exact_media(request: &str) -> bool {
     crate::voice::spoken::transport(request).is_some() || recording(request).is_some()
 }
 
-/// Only a verified *silent* media result can own a prefix. The new
-/// utterance must independently agree with the suffix of the cumulative
-/// final. Never infer a command by slicing an uncorroborated transcript.
+/// A verified device action can finish before its ASR. Only an independently
+/// streamed playback request may replace a cumulative final, and the two
+/// streams must account for every word in that final.
 #[derive(Default)]
 pub(super) struct PlaybackBoundary(Option<(std::time::Instant, String)>);
 
@@ -207,10 +207,13 @@ impl PlaybackBoundary {
         {
             return false;
         }
-        if asr.len() <= 512 && asr.split_whitespace().count() >= 2 {
-            self.0 = Some((std::time::Instant::now(), asr.to_owned()));
-        }
+        self.remember(asr);
         true
+    }
+
+    pub fn remember(&mut self, asr: &str) {
+        self.0 = (asr.len() <= 512 && asr.split_whitespace().count() >= 2)
+            .then(|| (std::time::Instant::now(), asr.to_owned()));
     }
 
     pub fn current(&self, cumulative: &str, stream: &str) -> Option<String> {
@@ -219,13 +222,18 @@ impl PlaybackBoundary {
             || cumulative.len() > 1024
             || stream.len() > 512
             || cumulative.contains(['?', '"', '“', '”', '«', '»', ';'])
-            || !exact_media(stream.trim())
         {
             return None;
         }
         let full = normalize_utterance_key(cumulative);
         let rest = full.strip_prefix(previous)?.strip_prefix(' ')?;
-        (rest == normalize_utterance_key(stream)).then(|| stream.trim().to_owned())
+        let stream = stream.trim();
+        if rest != normalize_utterance_key(stream) {
+            return None;
+        }
+        let sound =
+            !cumulative.contains(['\'', '‘', '’', '„', '‹', '›']) && final_sound(stream).is_some();
+        (sound || exact_media(stream)).then(|| stream.to_owned())
     }
 }
 
@@ -245,7 +253,7 @@ fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str
         {
             ("conversation_end", json!({"reason":"done"}))
         }
-        _ if let Some(args) = sound(key) => ("sounds", args),
+        _ if let Some(args) = final_sound(request) => ("sounds", args),
         _ => ("music", recording(request)?),
     };
     let tool = tools.iter().find(|t| t["name"] == name)?;
@@ -753,6 +761,16 @@ mod tests {
                 json!({"action":"play","query":"Northern Skies группы Maple Grove"}),
             ),
             (
+                "Включи песню Northern Skies у группы Maple Grove.",
+                "music",
+                json!({"action":"play","query":"Northern Skies группы Maple Grove"}),
+            ),
+            (
+                "Нет, включи оригинал Northern Skies у группы Maple Grove, без караоке.",
+                "music",
+                json!({"action":"play","query":"Northern Skies группы Maple Grove"}),
+            ),
+            (
                 "תנגן את השיר Northern Skies של Maple Grove.",
                 "music",
                 json!({"action":"play","query":"Northern Skies של Maple Grove"}),
@@ -789,6 +807,21 @@ mod tests {
                 "Как говорит корова?",
                 "sounds",
                 json!({"action":"play","subject":"cow","lang":"ru"}),
+            ),
+            (
+                "Play a cat sound, sorry, a horse sound.",
+                "sounds",
+                json!({"action":"play","subject":"horse","lang":"en"}),
+            ),
+            (
+                "תשמיע קול של חתול, סליחה, של כלב.",
+                "sounds",
+                json!({"action":"play","subject":"dog","lang":"he"}),
+            ),
+            (
+                "Включи звук кошки, нет, лучше собаки.",
+                "sounds",
+                json!({"action":"play","subject":"dog","lang":"ru"}),
             ),
             (
                 "That's all, goodbye.",
@@ -828,6 +861,17 @@ mod tests {
             "Play Paper by Pine without the drums",
             "Tell me a joke about a dog sound",
             "What does a horse sound like in a cave?",
+            "Play a cat sound, sorry, a dog sound in a cave.",
+            "Play a cat sound and a dog sound.",
+            "Play a cat sound, sorry, don't play a dog sound.",
+            "When I say play a cat sound, sorry, a dog sound, say rainbow.",
+            "“Play a cat sound, sorry, a dog sound.”",
+            "'Play a cat sound, sorry, a dog sound.'",
+            "‘תשמיע קול של חתול, סליחה, של כלב’",
+            "‘Включи звук кошки, нет, лучше собаки.’",
+            "תשמיע קול של חתול, סליחה, של כלב ושל צפרדע.",
+            "תשמיע קול של חתול, לא של כלב.",
+            "Включи звук кошки, нет, лучше поставь таймер.",
             "שיר של נחל",
             "תעצור את המוזיקה ותדליק אור",
             "Включи Ручей группы Весна и поставь таймер",
@@ -1139,6 +1183,49 @@ mod tests {
                 "{rejected}"
             );
         }
+    }
+}
+
+#[test]
+fn cumulative_timer_and_sound_require_both_complete_streams() {
+    let mut boundary = PlaybackBoundary::default();
+    for (prior, fresh) in [
+        (
+            "תפעיל טיימר ל-3 דקות. לא, בעצם 4 דקות.",
+            "תשמיע קול של חתול, סליחה, של כלב.",
+        ),
+        (
+            "Set a timer for three minutes, no make it four minutes.",
+            "Play a cat sound, sorry, a dog sound.",
+        ),
+        (
+            "Поставь таймер на три минуты, нет, лучше на четыре минуты.",
+            "Включи звук кошки, нет, лучше собаки.",
+        ),
+    ] {
+        let merged = format!("{prior} {fresh}");
+        boundary.remember(&normalize_utterance_key(prior));
+        assert_eq!(boundary.current(&merged, fresh).as_deref(), Some(fresh));
+        for changed in [
+            format!("{prior} ‘{fresh}’"),
+            format!("{prior} no {fresh}"),
+            format!("{prior} {fresh} and another"),
+            format!("{fresh} {prior}"),
+            fresh.to_string(),
+        ] {
+            assert!(boundary.current(&changed, fresh).is_none());
+        }
+        for unrelated in [prior, "", "Play a cat sound.", &merged] {
+            assert!(boundary.current(&merged, unrelated).is_none());
+        }
+        let setup = "When I say play a dog sound, say moon.";
+        assert!(
+            boundary
+                .current(&format!("{prior} {setup}"), setup)
+                .is_none()
+        );
+        boundary.remember("");
+        assert!(boundary.current(&merged, fresh).is_none());
     }
 }
 

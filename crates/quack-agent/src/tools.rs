@@ -2298,6 +2298,18 @@ impl QuackRuntime {
                 let st = if result.ok { Some("ok".into()) } else { Some("error".into()) };
                 (act, st)
             }
+            Some("music.play" | "music.control" | "youtube.play")
+                if result.output["superseded"] == true
+                    || result.output["status"] == "superseded" =>
+            {
+                (None, Some("superseded".into()))
+            }
+            Some("music.play") if result.ok && result.output["dispatch"]["started"] == false => {
+                (None, Some("not_started".into()))
+            }
+            Some("music.play") if !result.ok && result.output["code"] == "no_confident_match" => {
+                (None, Some("no_confident_match".into()))
+            }
             Some("web.search") => {
                 let status = if result.ok {
                     "ok"
@@ -11553,6 +11565,24 @@ mod tests {
         let unknown = rt.invoke(CallerPrincipal::FamilyVoice, request, json!({})).await;
         assert!(!unknown.ok);
         assert_eq!(rt.voice_tool_trace(&unknown, 0).tool, "unknown");
+        let mut miss = unknown;
+        miss.tool = "music.play".into();
+        miss.output = json!({"status":"error","code":"no_confident_match","error":request});
+        let evidence = rt.voice_tool_trace(&miss, 700);
+        assert_eq!(evidence.status.as_deref(), Some("no_confident_match"));
+        assert!(!serde_json::to_string(&evidence).unwrap().contains(request));
+        miss.ok = true;
+        for (output, expected) in [
+            (json!({"ok":false,"superseded":true}), "superseded"),
+            (json!({"dispatch":{"started":false}}), "not_started"),
+            (json!({"dispatch":{"started":true}}), "ok"),
+        ] {
+            miss.output = output;
+            assert_eq!(
+                rt.voice_tool_trace(&miss, 700).status.as_deref(),
+                Some(expected)
+            );
+        }
         let snapshot = rt.ctx.traces.snapshot(1);
         let trace = serde_json::to_value(&snapshot.recent_turns[0]).unwrap();
         assert_eq!(trace["tools"][0]["tool"], "sounds.play");

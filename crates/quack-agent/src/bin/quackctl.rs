@@ -82,6 +82,7 @@ USAGE:
   quackctl codex-login [--state-dir <dir>]
   quackctl voice-replay --model <id> --state-dir <dir> --cases <synthetic-manifest.json> --out-dir <new-dir> [--write-fixture-replies]
   quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>] [--input-wav <path>] [--followup-wav <path>] [--prod-facade]
+    The reported model is the requested alias. A successful connection does not verify model access.
   quackctl xai-login [--state-dir <dir>]
   quackctl xai-image-status [--state-dir <dir>] [--verify-image]  # verify generates and reviews one synthetic image
   quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>] [--prompt <text> | --input-wav <path> [--expected-query <words>]] [--with-sounds] [--prod-facade]

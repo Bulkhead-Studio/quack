@@ -48,6 +48,7 @@ mod selection;
 mod request;
 pub use request::{RecordingRetry, ground_song_query};
 pub(crate) use request::{matches_requested_song, requested_pair};
+pub(crate) use selection::{requested_artist_name, unqualified_artist_name};
 
 /// Final explicit selection after catalog and playback policy filtering.
 pub(crate) fn select_catalog_recording(query: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
@@ -64,6 +65,10 @@ pub const DEFAULT_ITUNES_SEARCH_URL: &str = "https://itunes.apple.com/search";
 pub const DEFAULT_MUSIC_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 pub const OAUTH_REFRESH_LEAD_SECS: u64 = 120;
 pub const UNFILTERED_SEARCH_TIMEOUT: Duration = Duration::from_millis(2_500);
+// Explicit recording lookups share one deadline across prefetch join, song
+// index and general search. Discovery and player startup have separate budgets.
+const RECORDING_LOOKUP_BUDGET: Duration = Duration::from_millis(2200);
+const SONG_INDEX_LIMIT: Duration = Duration::from_millis(1200);
 pub const YOUTUBE_MUSIC_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
 pub const SPOTIFY_OAUTH_SCOPES: &str =
     "user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-read";
@@ -130,7 +135,7 @@ impl MusicError {
             Self::NoConfidentMatch => (
                 "no_confident_match",
                 false,
-                "Ask for the song title and artist before trying again.".into(),
+                "No verified recording matched. Ask only for missing details. If the speaker already named the title and artist, offer a different version and wait for their answer. Do not substitute a video.".into(),
             ),
             Self::Unsupported { detail, .. } => ("unsupported_operation", false, detail.clone()),
             Self::Backend(msg) => ("backend_error", true, msg.clone()),
@@ -1136,6 +1141,20 @@ pub trait MusicProvider: Send + Sync {
         account: Option<&MusicAccount>,
     ) -> Result<Vec<MusicTrack>, MusicError>;
 
+    /// Optional focused lookup on the selected provider. Never switch
+    /// provider or open a player here.
+    fn has_song_index(&self) -> bool {
+        false
+    }
+
+    async fn search_songs(
+        &self,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<MusicTrack>, MusicError> {
+        Ok(Vec::new())
+    }
+
     async fn play(
         &self,
         track: &MusicTrack,
@@ -2115,7 +2134,7 @@ impl MusicProvider for YouTubeMusicProvider {
                 &self.client,
                 &self.innertube_base_url,
                 None,
-                query,
+                crate::youtube::MusicSearch::General(query),
                 limit,
             )
             .await
@@ -2153,6 +2172,38 @@ impl MusicProvider for YouTubeMusicProvider {
                 }
             })
             .collect())
+    }
+
+    fn has_song_index(&self) -> bool {
+        self.kind() == MusicProviderKind::YouTubeMusic
+            && self.cfg.enabled
+            && (self.innertube_enabled
+                || self
+                    .cfg
+                    .innertube_base_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    async fn search_songs(&self, query: &str, limit: usize) -> Result<Vec<MusicTrack>, MusicError> {
+        if !self.has_song_index() {
+            return Ok(Vec::new());
+        }
+        validate_http_endpoint(&self.innertube_base_url, "youtube innertube_base_url")?;
+        let (mut tracks, _) = query_web_remix_studio_tracks(
+            &self.client,
+            &self.innertube_base_url,
+            None,
+            crate::youtube::MusicSearch::Songs(query),
+            limit,
+        )
+        .await
+        .map_err(MusicError::Backend)?;
+        for track in &mut tracks {
+            track.provider_id = self.id().to_string();
+            track.provider_kind = self.kind();
+        }
+        Ok(tracks)
     }
 
     async fn play(
@@ -3613,6 +3664,34 @@ impl MusicService {
                 && self.is_track_allowed_by_policy(track)
         });
         selection::ranked(query, source, tracks).into_iter().next()
+    }
+
+    /// Prefer a recording to a video for complete credits. For less specific
+    /// requests this is a bounded second chance after general search.
+    async fn song_index_match(
+        &self,
+        original: &str,
+        provider: &dyn MusicProvider,
+        started: Instant,
+    ) -> Option<MusicTrack> {
+        let remaining = RECORDING_LOOKUP_BUDGET.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return None;
+        }
+        let lookup = provider.search_songs(original, selection::search_limit(provider.kind()));
+        let (status, track) =
+            match tokio::time::timeout(remaining.min(SONG_INDEX_LIMIT), lookup).await {
+                Ok(Ok(rows)) => {
+                    let hit = self.cached_music_match(original, provider, Source::Songs, rows);
+                    (if hit.is_some() { "matched" } else { "no_match" }, hit)
+                }
+                Ok(Err(_)) => ("unavailable", None),
+                Err(_) => ("timeout", None),
+            };
+        log::info!(event = "music_song_index", status = status,
+            search_ms = started.elapsed().as_millis() as u64;
+            "Checked the song index for a requested recording");
+        track
     }
 
     fn resolve_youtube_audio_resolver(
@@ -5246,11 +5325,22 @@ impl MusicService {
             return;
         };
         let limit = selection::search_limit(provider.kind());
-        let Ok(mut tracks) = provider.search(trimmed, limit, fresh_acc.as_ref()).await else {
-            return;
+        // Speculation gets just one lookup. Use the same first index as play.
+        let tracks = if provider.has_song_index()
+            && selection::can_search_songs(trimmed)
+            && requested_pair(trimmed).is_some()
+        {
+            self.song_index_match(trimmed, provider.as_ref(), Instant::now())
+                .await
+                .into_iter()
+                .collect()
+        } else {
+            let Ok(mut tracks) = provider.search(trimmed, limit, fresh_acc.as_ref()).await else {
+                return;
+            };
+            tracks.retain(|t| self.is_track_allowed_by_policy(t));
+            selection::ranked(trimmed, Source::Prefetch, tracks)
         };
-        tracks.retain(|t| self.is_track_allowed_by_policy(t));
-        let tracks = selection::ranked(trimmed, Source::Prefetch, tracks);
         if tracks.is_empty() {
             return;
         }
@@ -5576,7 +5666,15 @@ impl MusicService {
         };
         let account_id = fresh_account.as_ref().map(|a| a.account_id.as_str());
 
+        let superseded = || {
+            self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
+                || self.playback_session_epoch.load(Ordering::Acquire) != start_session_epoch
+        };
         let mut pinned_ogg_path: Option<PathBuf> = None;
+        let search_started = Instant::now();
+        let targeted =
+            recent.is_none() && provider.has_song_index() && selection::can_search_songs(query);
+        let songs_first = targeted && requested_pair(query).is_some();
         let track = if recent.is_none()
             && let Some(hit) =
                 self.prefetch_cache
@@ -5605,15 +5703,37 @@ impl MusicService {
                 self.cached_music_match(query, provider.as_ref(), Source::Prefetch, hit.tracks)
         {
             t
+        } else if songs_first
+            && !superseded()
+            && let Some(track) = self
+                .song_index_match(query, provider.as_ref(), search_started)
+                .await
+        {
+            track
         } else {
+            if superseded() {
+                return Err(MusicError::Unavailable(
+                    "Playback request superseded".into(),
+                ));
+            }
             let limit = if recent.is_some() {
                 5
             } else {
                 selection::search_limit(provider.kind())
             };
-            let mut tracks = provider
-                .search(query, limit, fresh_account.as_ref())
-                .await?;
+            let lookup = provider.search(query, limit, fresh_account.as_ref());
+            let mut tracks = if targeted {
+                let remaining = RECORDING_LOOKUP_BUDGET.saturating_sub(search_started.elapsed());
+                tokio::time::timeout(remaining, lookup)
+                    .await
+                    .map_err(|_| {
+                        log::info!(event = "music_catalog_timeout", songs_first;
+                        "Recording search reached its shared deadline");
+                        MusicError::Unavailable("The music catalog took too long to answer.".into())
+                    })??
+            } else {
+                lookup.await?
+            };
             tracks.retain(|t| self.is_track_allowed_by_policy(t));
             if tracks.is_empty()
                 && is_youtube_provider(provider.kind())
@@ -5624,7 +5744,18 @@ impl MusicService {
                 ));
             }
             match recent {
-                None => select_catalog_recording(query, tracks).ok_or(MusicError::NoConfidentMatch)?,
+                None => {
+                    if let Some(track) = select_catalog_recording(query, tracks) {
+                        track
+                    } else {
+                        if !targeted || songs_first || superseded() {
+                            return Err(MusicError::NoConfidentMatch);
+                        }
+                        self.song_index_match(query, provider.as_ref(), search_started)
+                            .await
+                            .ok_or(MusicError::NoConfidentMatch)?
+                    }
+                }
                 Some(recent) => tracks
                     .into_iter()
                     .enumerate()
@@ -5646,9 +5777,7 @@ impl MusicService {
                 "Track is not on the household Kids Mode allowlist".into(),
             ));
         }
-        if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
-            || self.playback_session_epoch.load(Ordering::Acquire) != start_session_epoch
-        {
+        if superseded() {
             let dispatch = PlaybackDispatch {
                 started: false,
                 mode: "cancelled".into(),
@@ -5673,9 +5802,7 @@ impl MusicService {
         } else {
             provider.play_with_meta(&track, fresh_account.as_ref()).await?
         };
-        if self.stop_fence_epoch.load(Ordering::Acquire) != start_stop_epoch
-            || self.playback_session_epoch.load(Ordering::Acquire) != start_session_epoch
-        {
+        if superseded() {
             let replacement_active = self.now_playing.lock().unwrap().playing;
             if dispatch.started && dispatch.mode != "native_audio" && !replacement_active {
                 let _ = provider
@@ -12042,11 +12169,14 @@ mod tests {
     async fn ytm_plumbs_user_agent_loudness_web_remix_search_and_rdamvm_eof_autoplay() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let song_requests = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::clone(&song_requests);
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
+                let requests = Arc::clone(&requests);
                 tokio::spawn(async move {
                     let mut buf = Vec::with_capacity(4096);
                     let mut chunk = [0u8; 2048];
@@ -12081,7 +12211,65 @@ mod tests {
                         }
                     }
                     let req = String::from_utf8_lossy(&buf);
-                    let body = if req.contains("\"Lantern Lantern by Mira Vale\"") {
+                    let filtered = req.contains("\"params\":\"EgWKAQIIAWoMEA4QChADEAQQCRAF\"");
+                    if filtered || req.contains("The Beacon on the Bay") {
+                        requests.lock().unwrap().push(filtered);
+                    }
+                    let body = if req.contains("Frozen River") {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        json!({})
+                    } else if req.contains("אור ירוק") {
+                        let row = |id: &str, title: &str, artist: &str, channel: &str, kind: &str| json!({
+                            "musicResponsiveListItemRenderer": {
+                                "playlistItemData":{"videoId":id},
+                                "flexColumns":[
+                                    {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":title}]}}},
+                                    {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[
+                                        {"text":"שיר"},{"text":" • "},
+                                        {"text":artist,"navigationEndpoint":{"browseEndpoint":{
+                                            "browseId":channel,"browseEndpointContextSupportedConfigs":{
+                                                "browseEndpointContextMusicConfig":{"pageType":kind}
+                                            }
+                                        }}},
+                                        {"text":" • "},{"text":"2:50"}
+                                    ]}}}
+                                ]
+                            }
+                        });
+                        let artist = "MUSIC_PAGE_TYPE_ARTIST";
+                        let main = "UC0000000000000000000001";
+                        let other = "UC0000000000000000000002";
+                        json!({"contents":{"musicShelfRenderer":{"contents":[
+                            row("qkOriginal1", "אור ירוק", "Coastline", main, artist),
+                            row("qkLive00001", "אור ירוק (Live)", "קו החוף", main, artist),
+                            row("qkOther0001", "אור ירוק (Live)", "כוכב", other, artist),
+                            row("qkChannel01", "אור ירוק (Live)", "חשבון", main, "MUSIC_PAGE_TYPE_USER_CHANNEL")
+                        ]}}})
+                    } else if req.contains("The Beacon on the Bay") {
+                        let row = |id: &str, title: &str, artist: &str| json!({
+                            "musicResponsiveListItemRenderer": {
+                                "playlistItemData": { "videoId": id },
+                                "flexColumns": [
+                                    {"musicResponsiveListItemFlexColumnRenderer": {
+                                        "text":{"runs":[{"text":title}]}
+                                    }},
+                                    {"musicResponsiveListItemFlexColumnRenderer": {
+                                        "text":{"runs":[{"text":"Song"},{"text":" • "},{"text":artist},
+                                            {"text":" • "},{"text":title},{"text":" • "},{"text":"2:50"}]}
+                                    }}
+                                ]
+                            }
+                        });
+                        let mut rows = vec![row("qkRemix0001",
+                            "The Beacon on the Bay (From Coastline) Harbor Remix", "Harbor Players")];
+                        for i in 1..12 {
+                            rows.push(row(&format!("qkFiller{i:03}"), "Morning", "Coastline"));
+                        }
+                        if filtered && req.contains("\"The Beacon on the Bay Coastline\"") {
+                            rows.push(row("qkStudio001", "The Beacon on the Bay", "Coastline"));
+                        }
+                        json!({"contents":{"musicShelfRenderer":{"contents":rows}}})
+                    } else if req.contains("\"Lantern Lantern by Mira Vale\"") {
                         let row = |id: &str, title: &str, kind: &str| json!({
                             "musicResponsiveListItemRenderer": {
                                 "playlistItemData": { "videoId": id },
@@ -12350,6 +12538,75 @@ mod tests {
         let (chosen, dispatch, _) = svc.play(query, Some("ytm"), None).await.unwrap();
         assert!(dispatch.started);
         assert_eq!(chosen.track_id, "qkRight0001");
+        assert_eq!(*song_requests.lock().unwrap(), [true]);
+
+        // Six of seven words occur in a remix title. Its source is not
+        // the performer, even when the same result is in play history.
+        let title = "The Beacon on the Bay";
+        let remix = catalog_track(
+            "qkRemix0001",
+            "The Beacon on the Bay (From Coastline) Harbor Remix",
+            "Harbor Players",
+        );
+        for link in ["by", "של", "группы"] {
+            song_requests.lock().unwrap().clear();
+            let request = format!("{title} {link} Coastline");
+            svc.track_cache
+                .as_ref()
+                .unwrap()
+                .record_play(&request, &remix, now_epoch() as i64)
+                .unwrap();
+            let before = seen_reqs.lock().unwrap().len();
+            if link == "של" {
+                svc.prefetch_search(&request, Some("ytm")).await;
+                assert_eq!(*song_requests.lock().unwrap(), [true]);
+                assert_eq!(seen_reqs.lock().unwrap().len(), before);
+            }
+            let (track, dispatch, _) = svc.play(&request, Some("ytm"), None).await.unwrap();
+            assert!(dispatch.started);
+            assert_eq!(track.track_id, "qkStudio001");
+            assert_eq!(seen_reqs.lock().unwrap().len(), before + 1);
+            assert_eq!(*song_requests.lock().unwrap(), [true]);
+        }
+        song_requests.lock().unwrap().clear();
+        let before = seen_reqs.lock().unwrap().len();
+        let refused = svc
+            .play("The Beacon on the Bay by Harbor Players", Some("ytm"), None)
+            .await;
+        assert!(matches!(refused, Err(MusicError::NoConfidentMatch)));
+        assert_eq!(*song_requests.lock().unwrap(), [true, false]);
+        assert_eq!(seen_reqs.lock().unwrap().len(), before);
+
+        // Different scripts across studio and concert rows. Only a shared
+        // artist page can establish a translated credit, never a user channel.
+        for credit in ["כוכב", "חשבון"] {
+            let request = format!("אור ירוק של {credit}");
+            assert!(matches!(
+                svc.play(&request, Some("ytm"), None).await,
+                Err(MusicError::NoConfidentMatch)
+            ));
+        }
+        assert_eq!(seen_reqs.lock().unwrap().len(), before);
+        let (studio, dispatch, _) = svc
+            .play("אור ירוק של קו החוף", Some("ytm"), None)
+            .await
+            .unwrap();
+        assert!(dispatch.started);
+        assert_eq!(studio.track_id, "qkOriginal1");
+        assert_eq!(studio.artist, "קו החוף");
+        assert_eq!(seen_reqs.lock().unwrap().len(), before + 1);
+
+        // The second index shares the original lookup budget. The player's
+        // current recording must survive a pair of stalled responses.
+        let stalled = tokio::time::timeout(
+            Duration::from_millis(2900),
+            svc.play("Frozen River by Valley", Some("ytm"), None),
+        )
+        .await
+        .expect("bounded catalog lookup");
+        assert!(matches!(stalled, Err(MusicError::Unavailable(_))));
+        assert_eq!(seen_reqs.lock().unwrap().len(), before + 1);
+        assert_eq!(svc.now_playing().track_id.as_deref(), Some("qkOriginal1"));
 
         server.abort();
     }

@@ -13,6 +13,8 @@ pub(crate) mod countdown;
 pub mod prompts;
 pub mod room;
 pub mod spoken;
+mod timer_effects;
+pub use timer_effects::TimerEffects;
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -764,6 +766,12 @@ pub type VoiceFrameAuthorizer<'guard> = dyn for<'a> Fn(
 /// `AdkRealtimeVoiceSession` (`adk-realtime-legacy` feature).
 #[async_trait]
 pub trait VoiceSession: Send + Sync {
+    /// Drain once at each turn boundary, including interruptions. A transport
+    /// without separate reasoning telemetry must leave this unmeasured.
+    fn take_reasoning_activity(&self) -> Option<crate::trace::ReasoningActivity> {
+        None
+    }
+
     /// Number of verified local voice receipts emitted by this session.
     fn device_prompt_count(&self) -> u64 {
         0

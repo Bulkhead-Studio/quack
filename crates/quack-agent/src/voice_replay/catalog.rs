@@ -11,9 +11,18 @@ use serde_json::{Value, json};
 
 /// Exercise the real timer facade and store without persistence or an alarm
 /// output. Never dispatch another tool (including local alarms) in a replay.
-pub fn timer_reply(store: &crate::state::TimerStore, args: &Value) -> Option<Value> {
+pub fn timer_reply(
+    store: &crate::state::TimerStore,
+    effects: &mut crate::voice::TimerEffects,
+    args: &Value,
+    record: &mut Value,
+) -> Option<Value> {
     let (tool, args) =
         crate::voice_facade::resolve_voice_facade_call("timer", args.clone()).ok()?;
+    if let Some(reply) = effects.check_and_record(&tool, &args) {
+        record["deduplicated"] = json!(true);
+        return Some(reply);
+    }
     let target = || args["id"].as_str();
     let timer = match tool.as_str() {
         "timer.set" => store
@@ -33,7 +42,9 @@ pub fn timer_reply(store: &crate::state::TimerStore, args: &Value) -> Option<Val
         "timer.list" => return Some(json!({"ok":true, "timers":store.list()})),
         _ => return None,
     };
-    Some(json!({"ok":true, "timer":timer, "paused":timer.is_paused()}))
+    let reply = json!({"ok":true, "timer":timer, "paused":timer.is_paused()});
+    effects.record_success(&tool, &args, &reply);
+    Some(reply)
 }
 
 pub fn timer_state(store: &crate::state::TimerStore) -> &'static str {
@@ -48,17 +59,18 @@ pub fn timer_state(store: &crate::state::TimerStore) -> &'static str {
 #[test]
 fn timer_contract_requires_the_real_id_and_retains_state_within_the_session() {
     let store = crate::state::TimerStore::default();
-    let timer = timer_reply(&store, &json!({"action":"set","duration_secs":420})).unwrap();
+    let mut effects = crate::voice::TimerEffects::default();
+    let mut call = |args: Value| timer_reply(&store, &mut effects, &args, &mut json!({}));
+    let timer = call(json!({"action":"set","duration_secs":420})).unwrap();
     let id = &timer["timer"]["id"];
     assert!(id.is_string());
     assert_eq!(timer_state(&store), "running");
-    assert!(timer_reply(&store, &json!({"action":"cancel","id":"absent"})).is_none());
-    let updated = timer_reply(
-        &store,
-        &json!({"action":"add_secs","id":id,"duration_secs":15}),
-    )
-    .unwrap();
+    assert!(call(json!({"action":"cancel","id":"absent"})).is_none());
+    let updated = call(json!({"action":"add_secs","id":id,"duration_secs":15})).unwrap();
     assert_eq!(updated["timer"]["duration_secs"], 435);
+    let retry = call(json!({"action":"add_secs","id":id,"delta_secs":15})).unwrap();
+    assert_eq!(retry["deduplicated"], true);
+    assert_eq!(store.list()[0].duration_secs, 435);
     assert_eq!(timer_state(&store), "running");
     for (action, status) in [
         ("pause", "paused"),
@@ -66,11 +78,46 @@ fn timer_contract_requires_the_real_id_and_retains_state_within_the_session() {
         ("resume", "running"),
         ("cancel", "empty"),
     ] {
-        assert!(timer_reply(&store, &json!({"action":action,"id":id})).is_some());
+        assert!(call(json!({"action":action,"id":id})).is_some());
         assert_eq!(timer_state(&store), status);
     }
-    assert!(timer_reply(&store, &json!({"action":"set","duration_secs":0})).is_none());
+    assert!(call(json!({"action":"set","duration_secs":0})).is_none());
     assert_eq!(timer_state(&store), "empty");
+}
+
+#[test]
+fn repeated_timer_proposals_are_visible_but_only_apply_once_per_turn() {
+    let store = crate::state::TimerStore::default();
+    let mut effects = crate::voice::TimerEffects::default();
+    let args = json!({"action":"set","duration_secs":180});
+    let mut first = json!({"arguments":args});
+    let mut retry = first.clone();
+    let receipt = timer_reply(&store, &mut effects, &args, &mut first).unwrap();
+    let blocked = timer_reply(&store, &mut effects, &args, &mut retry).unwrap();
+    assert_eq!(first, json!({"arguments":args}));
+    assert_eq!(retry, json!({"arguments":args,"deduplicated":true}));
+    assert_eq!(blocked["ok"], true);
+    assert!(crate::voice::is_silent_tool_response_payload(&blocked));
+    for label in ["טיימר", receipt["timer"]["label"].as_str().unwrap()] {
+        let named = json!({"action":"set","duration_secs":180,"label":label});
+        let reply = timer_reply(&store, &mut effects, &named, &mut json!({})).unwrap();
+        assert_eq!(reply["status"], "already_applied");
+    }
+    assert_eq!(timer_state(&store), "running");
+    let mut next_turn = crate::voice::TimerEffects::default();
+    let next = timer_reply(&store, &mut next_turn, &args, &mut json!({})).unwrap();
+    assert_ne!(next["timer"]["id"], receipt["timer"]["id"]);
+    assert_eq!(store.list().len(), 2);
+}
+
+#[test]
+fn corrected_sound_selects_a_concrete_take_and_replays_it() {
+    let sounds = Sounds::new().unwrap();
+    assert_eq!(sounds.select_take("play", "cat"), "initial");
+    assert_eq!(sounds.select_take("play", "dog"), "initial");
+    assert_eq!(sounds.select_take("replay", "dog"), "same");
+    assert_eq!(sounds.select_take("different", "dog"), "changed");
+    assert_eq!(sounds.select_take("play", "unavailable"), "unknown");
 }
 
 /// A new in-memory index per session, never the user's installed library.
@@ -83,6 +130,7 @@ pub(super) struct Sounds {
 impl Sounds {
     pub fn new() -> Result<Self, String> {
         let index = PackIndex::open_in_memory()?;
+        let takes = crate::state::SoundsCatalog::with_default_packs();
         for subject in [
             "cat", "dog", "frog", "owl", "wolf", "whale", "chicken", "rooster",
         ] {
@@ -98,10 +146,20 @@ impl Sounds {
                 local_path: Some(format!("packs/{subject}")),
                 ..Default::default()
             })?;
+            // Both catalogs must describe the same playable subjects. The
+            // production selector needs identities only, never actual files.
+            takes.register_pack(crate::state::SoundPackEntry {
+                id: subject.into(),
+                subject: subject.into(),
+                takes: (1..=2)
+                    .map(|n| crate::state::SoundTake::new(format!("{subject}-{n}"), ""))
+                    .collect(),
+                ..Default::default()
+            });
         }
         Ok(Self {
             index,
-            takes: crate::state::SoundsCatalog::with_default_packs(),
+            takes,
             active: Default::default(),
         })
     }

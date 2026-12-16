@@ -34,6 +34,7 @@ SPIKES = {
 NON_SPEECH = {"touch", "timer", "alarm", "system", "companion", "proactive", "agent_turn"}
 SOUNDS = {"sounds.play", "sounds.replay", "sounds.different"}
 LAUNCH = SOUNDS | {"sounds.create", "canvas.show", "canvas.close", "youtube.play", "music.play"}
+UNAPPLIED = {"superseded", "cancelled", "not_started", "already_applied", "already_in_progress"}
 QUERY = {
     "clock.now", "sounds.search", "weather.get", "calendar.next", "web.search", "home.list",
     "music.search", "youtube.search", "jobs.list", "timer.list", "device.status",
@@ -85,14 +86,34 @@ def traces(raw):
 
 HOUSEHOLD_SCRIPTS = {"en", "he", "ru"}
 DIALOGUE_MODELS = {"grok-voice-latest", "gpt-live-1.1-codex"}
-SLOW_REPLY_MS = 2200  # Same endpoint-to-first-audio target as eval/baseline.json.
+SLOW_REPLY_MS = 2200  # Same response budget as the spoken dialogue fixtures.
 
 
-def latency(t, start):
-    a, b = t.get(start), t.get("first_audio_ms")
-    if t["status"] == "ok" and t.get("saw_input_transcript") and None not in (a, b) and b >= a:
+def latency(t, start, stop="first_audio_ms"):
+    # Match ActiveTurnTimer::refresh_eos_drag. A provisional endpoint
+    # can be stamped before or after the provider reports the actual one.
+    if start == "server_vad_eos_ms" and t.get(start) is None:
+        start = "end_of_speech_ms"
+    a, b = t.get(start), t.get(stop)
+    if (t["status"] == "ok" and t.get("trigger") not in NON_SPEECH
+            and t.get("saw_input_transcript") and None not in (a, b) and b >= a):
         return b - a
     return None
+
+
+def slow_response(t, stop):
+    # A late server endpoint can erase most of a long wait. Keep both
+    # observations and count the turn once when either exceeds the budget.
+    return any((latency(t, start, stop) or 0) > SLOW_REPLY_MS
+               for start in ("local_vad_eos_ms", "server_vad_eos_ms"))
+
+
+def music_receipt_ms(t):
+    """Completion of a playback command, distinct from dispatch or audible audio."""
+    times = [c["started_ms"] + c["duration_ms"] for c in t.get("tools", [])
+             if c["tool"] == "music.play" and c["ok"] and c.get("status") not in UNAPPLIED
+             and c.get("started_ms") is not None and c.get("duration_ms") is not None]
+    return min(times, default=None)
 
 
 def distribution(values):
@@ -186,12 +207,24 @@ def quality(rows):
         "by_language": {
             name: {
                 "turns": len(turns),
-                "endpoint_to_audio_ms": distribution(latency(t, "end_of_speech_ms") for t in turns),
+                "reasoning_measured_turns": sum(t.get("reasoning") is not None for t in turns),
+                "reasoning_active_ms": distribution(t["reasoning"]["active_ms"] for t in turns
+                                                    if t.get("reasoning") and t["reasoning"]["requests"]),
+                "endpoint_to_audio_ms": distribution(latency(t, "server_vad_eos_ms") for t in turns),
                 "local_end_to_audio_ms": distribution(latency(t, "local_vad_eos_ms") for t in turns),
+                "endpoint_to_tool_ms": distribution(latency(t, "server_vad_eos_ms", "tool_call_ms") for t in turns),
+                "local_end_to_tool_ms": distribution(latency(t, "local_vad_eos_ms", "tool_call_ms") for t in turns),
                 "endpoint_delay_ms": distribution(t.get("eos_drag_ms") for t in turns),
+                "local_end_to_music_receipt_ms": distribution(
+                    latency(dict(t, receipt_ms=music_receipt_ms(t)), "local_vad_eos_ms", "receipt_ms")
+                    for t in turns),
                 "music_tool_ms": distribution(call.get("duration_ms") for t in turns
                                               for call in t.get("tools", [])
-                                              if call.get("tool") == "music.play" and call["ok"]),
+                                              if call.get("tool") == "music.play" and call["ok"]
+                                              and call.get("status") not in UNAPPLIED),
+                "failed_music_tool_ms": distribution(call.get("duration_ms") for t in turns
+                                                     for call in t.get("tools", [])
+                                                     if call.get("tool") == "music.play" and not call["ok"]),
             }
             for name, turns in by_lang.items()
         },
@@ -209,10 +242,17 @@ def issues(t):
     if kind and not (status == "cancelled" and kind == "connect_preempted"):
         c[kind if kind in ERROR_KINDS else "other_error_kind"] = 1
 
+    activity = t.get("reasoning")
+    if activity is not None and (not isinstance(activity, dict)
+            or activity.keys() != {"requests", "active_ms"}
+            or any(type(activity.get(k)) is not int or not 0 <= activity[k] < 2**64
+                   for k in ("requests", "active_ms"))
+            or (not activity["requests"] and activity["active_ms"])):
+        raise ValueError
     for key in ("dropped_pcm_frames", "premature_turn_complete_count", "audio_chunks_pre_tool",
                 "audio_chunks_post_tool", "voice_sound_overlap_ms", "mic_open_during_sound_ms",
-                "first_audio_ms", "barge_in_ms", "end_of_speech_ms", "local_vad_eos_ms",
-                "eos_drag_ms", "ws_ready_ms", "recognition_wait_ms"):
+                "first_audio_ms", "tool_call_ms", "barge_in_ms", "end_of_speech_ms", "local_vad_eos_ms",
+                "server_vad_eos_ms", "eos_drag_ms", "ws_ready_ms", "recognition_wait_ms"):
         value = t.get(key)
         if value is not None and (type(value) is not int or not 0 <= value < 2**64):
             raise ValueError
@@ -242,7 +282,7 @@ def issues(t):
     heard, reply = t.get("input_transcript_class"), t.get("output_transcript_class")
     if status == "ok" and heard in HOUSEHOLD_SCRIPTS and reply in HOUSEHOLD_SCRIPTS and heard != reply:
         c["reply_language_mismatch"] = 1
-    if (latency(t, "end_of_speech_ms") or 0) > SLOW_REPLY_MS:
+    if slow_response(t, "first_audio_ms"):
         c["slow_spoken_reply"] = 1
     if "out_of_household" in (heard, reply):
         c["out_of_household_asr"] = 1
@@ -261,12 +301,13 @@ def issues(t):
     if not isinstance(t.get("tools", []), list):
         raise ValueError
     names, applied = set(), []
+    failed_play_ends, video_starts = [], []
     for tool in t.get("tools", []):
         name = tool.get("tool")
         names.add(name)
-        ms = tool.get("duration_ms")
-        if ms is not None and (type(ms) is not int or not 0 <= ms < 2**64):
-            raise ValueError
+        for ms in (tool.get("duration_ms"), tool.get("started_ms")):
+            if ms is not None and (type(ms) is not int or not 0 <= ms < 2**64):
+                raise ValueError
         if type(tool["ok"]) is not bool:
             raise ValueError
         if not tool["ok"] and name == "web.search" and tool.get("status") == "credits_depleted":
@@ -275,12 +316,44 @@ def issues(t):
             continue
         if not tool["ok"]:
             c["tool_errors"] += 1
+            if name == "music.play":
+                c["music_play_errors"] += 1
+                if tool.get("status") == "no_confident_match":
+                    c["music_no_confident_match"] += 1
+                if tool.get("started_ms") is not None and tool.get("duration_ms") is not None:
+                    failed_play_ends.append(tool["started_ms"] + tool["duration_ms"])
+        elif tool.get("status") in UNAPPLIED:
+            if name == "music.play" and tool["status"] == "not_started":
+                c["music_not_started"] += 1
+            continue
         elif name in SOUNDS:
             if (tool.get("status") or "").startswith(("play", "replay")):
                 applied.append("sounds.play")
         elif name in LAUNCH:
-            applied.append(name)
+            applied.append("media.play" if name in ("music.play", "youtube.play") else name)
+            if (name == "youtube.play" and tool.get("status") in (None, "playing", "ok")
+                    and tool.get("started_ms") is not None):
+                video_starts.append(tool["started_ms"])
+    # Report observed ordering only. Parallel calls can settle out of order
+    # and older traces lack a specific reason for a failed music request.
+    if failed_play_ends and video_starts and min(failed_play_ends) <= max(video_starts):
+        c["music_error_then_video"] = 1
     c["duplicate_same_turn_tool"] = len(applied) - len(set(applied))
+    # A search can precede the requested music action. Only a singleton
+    # legacy record can safely use the first dispatch for this measurement.
+    if not audible:
+        tools = t.get("tools", [])
+        # Traces can be in completion order. Score time to the first
+        # successful command, excluding cancelled or displaced requests.
+        dispatches = [call.get("started_ms") for call in tools
+                      if call["ok"] and call["tool"] in ("music.play", "music.control")
+                      and call.get("status") not in UNAPPLIED]
+        if len(tools) == 1 and dispatches == [None]:
+            dispatches = [t.get("tool_call_ms")]
+        if dispatches and None not in dispatches and slow_response(dict(t, dispatch_ms=min(dispatches)), "dispatch_ms"):
+            c["slow_music_command"] = 1
+        if slow_response(dict(t, receipt_ms=music_receipt_ms(t)), "receipt_ms"):
+            c["slow_music_receipt"] = 1
     if pre and post:
         if applied and names <= LAUNCH:
             c["pre_post_duplicate_audio"] = 1
@@ -399,7 +472,7 @@ def spike_result(model, process):
         if re.search(r"\b(?:insufficient (?:quota|credits?)|out of credits|payment required|"
                      r"exceeded your (?:current )?quota|usage limit reached|billing depleted|"
                      r"(?:quota|credits?) (?:(?:are|is) )?(?:exhausted|depleted)|"
-                     r"credit balance (?:is )?too low|http 402)\b", detail):
+                     r"credit balance (?:is )?(?:too low|exhausted)|http 402)\b", detail):
             return "skipped_depleted"
         return "failed"
     if not report:
@@ -591,6 +664,92 @@ def self_test():
     check.assertEqual(q["cold_connect_ms"]["n"], 1)
     check.assertEqual(q["by_language"]["he"]["endpoint_to_audio_ms"]["p50"], 350)
     check.assertEqual(q["by_language"]["ru"]["local_end_to_audio_ms"]["p95"], 4130)
+    # A late provider endpoint can hide most of the wait the speaker heard.
+    drag = dict(clean_turn, voice_model_id=codex, local_vad_eos_ms=1100,
+                end_of_speech_ms=2980, first_audio_ms=4130)
+    control = dict(drag, voice_model_id=xai, first_audio_ms=3300)
+    timing = summarize(json.dumps([drag, control]), 7200, now)
+    check.assertEqual(timing["affected_models"], [codex])
+    check.assertEqual(timing["recommended_scenes"], {codex: "essentials-he"})
+    check.assertEqual(issues(drag), {"slow_spoken_reply": 1})
+    check.assertFalse(issues(control))
+    check.assertFalse(issues(dict(drag, local_vad_eos_ms=None)))
+    check.assertFalse(issues(dict(drag, local_vad_eos_ms=5400)))
+    check.assertFalse(issues(dict(drag, saw_input_transcript=False)))
+    check.assertFalse(issues(dict(drag, trigger="proactive")))
+    wire = dict(drag, server_vad_eos_ms=2980, end_of_speech_ms=1900, tool_call_ms=3500)
+    spans = quality([(now, wire, issues(wire))])["by_language"]["he"]
+    check.assertEqual(spans["endpoint_to_audio_ms"]["p50"], 1150)
+    check.assertEqual(spans["endpoint_to_tool_ms"]["p50"], 520)
+    check.assertFalse(issues(dict(wire, local_vad_eos_ms=None)))
+    check.assertEqual(issues(dict(control, server_vad_eos_ms=0)), {"slow_spoken_reply": 1})
+    with check.assertRaises(ValueError):
+        issues(dict(wire, server_vad_eos_ms="PRIVATE"))
+    # A successful silent playback command has no first audio from the assistant.
+    silent = dict(drag, first_audio_ms=None, tool_call_ms=3500, tool_done_ms=3600,
+                  tools=[dict(tool="music.control", ok=True)])
+    check.assertEqual(issues(silent), {"slow_music_command": 1})
+    check.assertFalse(issues(dict(silent, tool_call_ms=None)))
+    check.assertFalse(issues(dict(silent, tool_call_ms=3300)))
+    check.assertFalse(issues(dict(silent, tools=[dict(tool="clock.now", ok=True)])))
+    check.assertFalse(issues(dict(silent, status="interrupted")))
+    check.assertEqual(issues(dict(silent, first_audio_ms=4130)), {"slow_spoken_reply": 1})
+    measured = summarize(json.dumps([silent]), 7200, now)
+    check.assertEqual(measured["recommended_scenes"], {codex: "transport-he"})
+    spans = measured["groups"][0]["quality"]["by_language"]["he"]
+    check.assertEqual(spans["local_end_to_tool_ms"]["p50"], 2400)
+    check.assertEqual(spans["endpoint_to_tool_ms"]["p50"], 520)
+    check.assertEqual(spans["local_end_to_audio_ms"]["n"], 0)
+    # A timely search cannot conceal a late dispatch of the requested recording.
+    search = dict(tool="music.search", ok=True, started_ms=2000)
+    play = dict(tool="music.play", ok=True, started_ms=4250)
+    sourced = dict(silent, tool_call_ms=2000, tools=[search, play])
+    check.assertEqual(issues(sourced), {"slow_music_command": 1})
+    check.assertFalse(issues(dict(sourced, tools=[search, dict(play, started_ms=3100)])))
+    check.assertFalse(issues(dict(sourced, tools=[search, dict(play, ok=False)]))["slow_music_command"])
+    with check.assertRaises(ValueError):
+        issues(dict(sourced, tools=[search, dict(play, started_ms=True)]))
+    # An overall OK turn hid a failed lookup and a subsequent video launch.
+    miss = dict(play, ok=False, status="no_confident_match", duration_ms=920)
+    video = dict(tool="youtube.play", ok=True, started_ms=5407)
+    failed = dict(sourced, tools=[video, miss])
+    check.assertEqual(issues(failed), {"tool_errors": 1, "music_play_errors": 1,
+                                      "music_no_confident_match": 1, "music_error_then_video": 1})
+    check.assertEqual(issues(dict(failed, tools=[dict(miss, status="error"), video])),
+                      {"tool_errors": 1, "music_play_errors": 1, "music_error_then_video": 1})
+    for unrelated in (dict(video, started_ms=5169), dict(video, started_ms=None), dict(video, ok=False),
+                      dict(video, status="superseded"), dict(video, status="unavailable")):
+        check.assertFalse(issues(dict(failed, tools=[miss, unrelated]))["music_error_then_video"])
+    early = dict(play, started_ms=1500)
+    for calls in ([early, play], [play, early], [dict(play, status="superseded")]):
+        check.assertFalse(issues(dict(sourced, tools=calls))["slow_music_command"])
+    check.assertTrue(issues(dict(sourced, tools=[dict(early, status="not_started"), play]))["slow_music_command"])
+    # A fast dispatch with a slow provider can still leave a silent gap.
+    arriving = dict(early, started_ms=1914, duration_ms=2887)
+    waited = dict(silent, tools=[arriving])
+    check.assertEqual(issues(waited), {"slow_music_receipt": 1})
+    spans = quality([(now, waited, issues(waited))])["by_language"]["he"]
+    check.assertEqual(spans["local_end_to_music_receipt_ms"]["p50"], 3701)
+    check.assertEqual(issues(dict(waited, tools=[dict(arriving, status="not_started")])),
+                      {"music_not_started": 1})
+    check.assertFalse(issues(dict(waited, tools=[dict(arriving, status="superseded")])))
+    grouped = summarize(json.dumps([failed]), 7200, now)
+    check.assertEqual(grouped["recommended_scenes"], {codex: "music-he"})
+    spans = grouped["groups"][0]["quality"]["by_language"]["he"]
+    check.assertEqual(spans["failed_music_tool_ms"]["p50"], 920)
+    check.assertEqual(spans["music_tool_ms"]["n"], 0)
+    reasoning = [dict(drag, reasoning=dict(requests=2, active_ms=1430)),
+                 dict(control, voice_model_id=codex, reasoning=dict(requests=0, active_ms=0)),
+                 dict(control, voice_model_id=codex)]
+    grouped = summarize(json.dumps(reasoning), 7200, now)["groups"][0]
+    spans = grouped["quality"]["by_language"]["he"]
+    check.assertEqual(spans["reasoning_measured_turns"], 2)
+    check.assertEqual(spans["reasoning_active_ms"]["n"], 1)
+    check.assertEqual(spans["reasoning_active_ms"]["p50"], 1430)
+    with check.assertRaises(ValueError):
+        issues(dict(drag, reasoning=dict(requests=1, active_ms="PRIVATE")))
+    with check.assertRaises(ValueError):
+        issues(dict(silent, tool_call_ms=True))
     check.assertEqual(q["by_language"]["en"]["music_tool_ms"]["p50"], 2150)
     check.assertEqual(q["by_language"]["en"]["endpoint_to_audio_ms"]["n"], 0)
     check.assertNotIn("PRIVATE", json.dumps(q))
@@ -655,6 +814,8 @@ def self_test():
     depleted = result(1, "ChatGPT Live voice quota exhausted (HTTP 429): insufficient_quota PRIVATE")
     check.assertEqual(spike_result(codex, result(1, "ChatGPT Live voice quota exhausted (HTTP 429): usage_limit_reached")),
                       "skipped_depleted")
+    check.assertEqual(spike_result(codex, result(1, "credit_balance_exhausted")), "skipped_depleted")
+    check.assertEqual(spike_result(codex, result(1, "HTTP 403 credit_balance_exhausted")), "failed")
     check.assertEqual(spike_result(xai, result(1, "Grok Voice quota exhausted (HTTP 429): rate limit")), "failed")
     passed = result(model=xai, connected=True, errors=[], audio_stats={"sample_count": 16},
                     output_transcript="PRIVATE")

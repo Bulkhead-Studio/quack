@@ -1666,9 +1666,10 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                     {
                         let mut batch = self.tool_batch.lock().unwrap();
                         let mut asr = self.input_asr.lock().unwrap();
-                        if !asr.accept_transcription_completed(item_id) {
+                        if let Err(reason) = asr.accept_transcription_completed(item_id) {
                             log::info!(
                                 event = "xai_grok_stale_input_transcript_dropped",
+                                reason: ? = reason,
                                 has_item_id = item_id.is_some();
                                 "dropped superseded or late Grok input transcription"
                             );
@@ -3938,6 +3939,67 @@ mod tests {
         ));
         assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
 
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_four_late_transcripts_cannot_relaunch_or_block_a_fresh_request() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            let transcript = |id: &str, words: &str| {
+                json!({
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": id, "transcript": words
+                })
+            };
+            // A missing provider reply and four rejected finals were observed
+            // together. Exercise both a repeated ID and a different unbound ID.
+            send_grok_frames(&mut ws, &[
+                json!({"type":"input_audio_buffer.speech_started","item_id":"a"}),
+                json!({"type":"input_audio_buffer.speech_stopped","item_id":"a"}),
+                json!({"type":"input_audio_buffer.committed","item_id":"a"}),
+                transcript("a", "Play a song"),
+                transcript("a", "Play a song"),
+                transcript("a", "Set a timer"),
+                transcript("unknown", "Open a video"),
+                transcript("a", "Play a song"),
+                json!({"type":"input_audio_buffer.speech_started","item_id":"b"}),
+                json!({"type":"input_audio_buffer.speech_stopped","item_id":"b"}),
+                json!({"type":"input_audio_buffer.committed","item_id":"b","previous_item_id":"a"}),
+                transcript("b", "What time is it"),
+                json!({"type":"response.created","response":{"id":"fresh"}}),
+                json!({"type":"response.output_audio.delta","response_id":"fresh","delta":"AAECAw=="}),
+                json!({"type":"response.done","response":{"id":"fresh","status":"completed"}}),
+            ]).await;
+            let _ = ws.next().await;
+        });
+        let session = connect_grok_loopback(addr).await;
+        for words in ["Play a song", "What time is it"] {
+            assert!(matches!(
+                next_ev(&session).await,
+                VoiceEvent::InputSpeechStarted
+            ));
+            assert!(matches!(
+                next_ev(&session).await,
+                VoiceEvent::InputSpeechEnded
+            ));
+            assert!(
+                matches!(next_ev(&session).await, VoiceEvent::InputTranscript(ref s) if s == words)
+            );
+            assert!(
+                matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref s)) if s == words)
+            );
+        }
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::AudioPcm24k(_)
+        ));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
         session.close().await.unwrap();
         server.await.unwrap();
     }

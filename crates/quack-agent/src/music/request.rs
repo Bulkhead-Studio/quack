@@ -16,6 +16,7 @@ use serde_json::Value;
 pub enum RecordingRetry {
     #[default]
     Ready,
+    AudioRequested,
     Missing,
     RetryIssued,
     Asked,
@@ -23,13 +24,34 @@ pub enum RecordingRetry {
 
 impl RecordingRetry {
     pub fn observe(&mut self, result: &Value) {
-        if result["code"] == "no_confident_match" && matches!(self, Self::Ready) {
+        if result["code"] == "no_confident_match"
+            && matches!(self, Self::Ready | Self::AudioRequested)
+        {
             *self = Self::Missing;
         }
     }
 
+    /// A rejected audio request cannot authorize a video as a substitute.
+    /// A fresh spoken turn starts with a new choice of medium.
+    pub fn block_video(&mut self) -> Option<Value> {
+        match self {
+            Self::Ready => None,
+            Self::Asked | Self::AudioRequested => {
+                Some(serde_json::json!({"ok":false,"deduplicated":true,"silent_ack":true}))
+            }
+            Self::Missing | Self::RetryIssued => {
+                *self = Self::Asked;
+                Some(
+                    serde_json::json!({"ok":false,"code":"recording_choice_required","retryable":false,
+                    "error":"No recording started. Ask if the speaker wants a video instead. Wait for their answer."}),
+                )
+            }
+        }
+    }
+
     pub fn block(&mut self, args: &Value) -> Option<Value> {
-        if matches!(self, Self::Ready) {
+        if matches!(self, Self::Ready | Self::AudioRequested) {
+            *self = Self::AudioRequested;
             return None;
         }
         if matches!(self, Self::Asked) {
@@ -60,7 +82,7 @@ impl RecordingRetry {
     }
 }
 
-const CREDIT_LINKS: [(&str, &str); 11] = [
+const CREDIT_LINKS: [(&str, &str); 12] = [
     (" by ", " by "),
     (" performed by ", " by "),
     (" של ", " של "),
@@ -70,6 +92,7 @@ const CREDIT_LINKS: [(&str, &str); 11] = [
     (" от ", " от "),
     (" группы ", " группы "),
     (" от группы ", " группы "),
+    (" у группы ", " группы "),
     (" в исполнении ", " в исполнении "),
     (" исполняет ", " исполняет "),
 ];
@@ -423,6 +446,7 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
     let joined = [title_words.as_slice(), artist_words.as_slice()].concat();
     let reversed = [artist_words.as_slice(), title_words.as_slice()].concat();
     strip_boundary_phrase(&mut model, &joined, ["в", "исполнении"]);
+    strip_boundary_phrase(&mut model, &joined, ["у", "группы"]);
     strip_boundary_phrase(&mut model, &joined, ["performed", "by"]);
     model.retain(|w| {
         joined.contains(w)
@@ -523,7 +547,9 @@ pub(crate) fn matches_requested_song(expected: &str, actual: &str) -> bool {
     let mut expected = words(expected);
     let mut actual = words(actual);
     if actual.len() == expected.len() + 2
-        && let Some(at) = actual.windows(2).position(|p| p == ["в", "исполнении"])
+        && let Some(at) = actual
+            .windows(2)
+            .position(|p| p == ["в", "исполнении"] || p == ["у", "группы"])
         && at > 0
         && at + 2 < actual.len()
     {
@@ -583,6 +609,16 @@ mod tests {
 
     #[test]
     fn full_russian_credit_link_is_syntax_only_at_the_boundary() {
+        assert_eq!(
+            requested_pair("Река у группы Берег"),
+            Some(("Река", " группы ", "Берег"))
+        );
+        assert!(matches_requested_song("Река Берег", "Река у группы Берег"));
+        assert!(!matches_requested_song("Река Берег", "Река у Берег"));
+        assert_eq!(
+            requested_pair("Дом у моря группы Север"),
+            Some(("Дом у моря", " группы ", "Север"))
+        );
         assert!(matches_requested_song(
             "Tide Indigo",
             "Tide в исполнении Indigo"

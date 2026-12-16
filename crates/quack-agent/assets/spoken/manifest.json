@@ -214,5 +214,14 @@
   {"kind":"timer","lang":"ru","name":"set90m","text":"Таймер на девяносто минут.","start":1681722,"size":9725,"sha256":"971b3c05033a64c737f3a4c4957ebcf5b21affdd1433c568cb0b2e2f9500881a","seed":42,"receipt":"Таймер на 90 минут."},
   {"kind":"timer","lang":"en","name":"set120m","text":"Timer set for two hours.","start":1691447,"size":8186,"sha256":"2c66661fc50dd4909a37d22a77a974008e759826d6d376c7a76c30754bb904f3","seed":42,"receipt":"Timer set for 2 hours."},
   {"kind":"timer","lang":"he","name":"set120m","text":"הפעלתי טיימר לשעתיים.","start":1699633,"size":9100,"sha256":"0223a11631c685301324c73cfb7337b6646570a6743b91b03013953879ddf965","seed":42,"receipt":"הפעלתי טיימר לשעתיים."},
-  {"kind":"timer","lang":"ru","name":"set120m","text":"Таймер на два часа.","start":1708733,"size":8066,"sha256":"ec25d2554ceb8309fab288006c9bc47e93dbe3b440ba10fd36977998899781cb","seed":42,"receipt":"Таймер на 2 часа."}
+  {"kind":"timer","lang":"ru","name":"set120m","text":"Таймер на два часа.","start":1708733,"size":8066,"sha256":"ec25d2554ceb8309fab288006c9bc47e93dbe3b440ba10fd36977998899781cb","seed":42,"receipt":"Таймер на 2 часа."},
+  {"kind":"sound","lang":"he","name":"dog","text":"הנה, כלב.","seed":7,"receipt":"הנה כלב.","start":1716799,"size":6278,"sha256":"167ebb0053fccbc5a15b173e5ffe5687a0c2843cf5d55c5c893a75554f0a4314"},
+  {"kind":"sound","lang":"he","name":"elephant","text":"הנה, פיל.","seed":7,"receipt":"הנה פיל.","start":1723077,"size":5777,"sha256":"ded8d9ee4b4051a210dfc10afed89b9f11abe1ff8dac2914b5940e5c5e1663c6"},
+  {"kind":"sound","lang":"he","name":"fire_truck","text":"הנה, כבאית.","seed":7,"receipt":"הנה כבאית.","start":1728854,"size":6737,"sha256":"5539411b864ec81432c91354cf49e9f35306acb70ca2528564b7bd3c692e1083"},
+  {"kind":"sound","lang":"he","name":"violin","text":"הנה, כינור.","seed":7,"receipt":"הנה כינור.","start":1735591,"size":5970,"sha256":"fe663ee642e8bc655b6612a4045f116e187e2c58fe8ec7c3967466b9802f96a3"},
+  {"kind":"sound","lang":"he","name":"rain","text":"הנה, גשם.","seed":7,"receipt":"הנה גשם.","start":1741561,"size":6261,"sha256":"b23d4d7e2ae23236a90bd1d75289f3bf315c8b1e2f54bbb354c653730f9ae320"},
+  {"kind":"sound","lang":"he","name":"horse","text":"הִנֵּה סוס.","seed":23,"receipt":"הנה סוס.","start":1747822,"size":4816,"sha256":"811f864964342e9d25225a220173b320ad8ecb1cac94d137803eca1024c57490"},
+  {"kind":"sound","lang":"he","name":"drums","text":"הִנֵּה תופים.","seed":23,"receipt":"הנה תופים.","start":1752638,"size":4146,"sha256":"31501a4d185e628c162a911585e934605296661db40ff13d0ddb556932f48c2e"},
+  {"kind":"sound","lang":"he","name":"dolphin","text":"הנה, דולפין.","seed":71,"receipt":"הנה דולפין.","start":1756784,"size":6505,"sha256":"36af5c5053bb475641281392718a22358b539667891e195ccabca3342e79d707"},
+  {"kind":"sound","lang":"he","name":"airplane","text":"הנה, מטוס.","seed":108,"receipt":"הנה מטוס.","start":1763289,"size":6294,"sha256":"86fc31da3e0622afaf61d5d867e1521afeacdecf243f6c0219ea0ae11086af5a"}
 ]

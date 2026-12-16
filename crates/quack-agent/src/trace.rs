@@ -256,6 +256,14 @@ pub struct CanvasTelemetry {
     pub step: Option<u32>,
 }
 
+/// Separate provider reasoning calls made by the client during a voice turn.
+/// Active time overlaps other work. It must not be added to response latency.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReasoningActivity {
+    pub requests: u64,
+    pub active_ms: u64,
+}
+
 /// Structured monotonic per-turn trace record shared identically by production units and evals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnTrace {
@@ -293,6 +301,9 @@ pub struct TurnTrace {
     /// An approved local clip supplied the spoken receipt in this turn.
     #[serde(default)]
     pub device_prompt: bool,
+    /// Missing on transports that do not meter delegated work. Zero means local or direct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningActivity>,
     /// Provider PCM chunks dropped by duplicate lead-in / silent-ack / stray-turn fences.
     /// INVARIANT: never counted in `audio_chunks_pre_tool` or `audio_chunks_post_tool`.
     #[serde(default)]
@@ -540,6 +551,7 @@ impl ActiveTurnTimer {
                 audio_chunks_pre_tool: 0,
                 audio_chunks_post_tool: 0,
                 device_prompt: false,
+                reasoning: None,
                 suppressed_audio_chunks: 0,
                 recognition_wait_ms: None,
                 unrecognized_reply_blocked: false,

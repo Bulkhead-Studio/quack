@@ -69,8 +69,7 @@ pub fn launch_tool_family(canonical_tool: &str) -> Option<&'static str> {
         "sounds.create" => Some("sounds.create"),
         "canvas.show" => Some("canvas.show"),
         "canvas.close" => Some("canvas.close"),
-        "youtube.play" => Some("youtube.play"),
-        "music.play" => Some("music.play"),
+        "youtube.play" | "music.play" => Some("media.play"),
         _ => None,
     }
 }
@@ -1116,7 +1115,12 @@ fn is_audible_empty_said_reply(trace: &TurnTrace) -> bool {
 /// `needs-create` result is a lookup step, not a launch).
 fn applied_launch_family(tool: &ToolTraceEntry) -> Option<&'static str> {
     let family = launch_tool_family(&tool.tool)?;
-    if !tool.ok {
+    if !tool.ok
+        || matches!(
+            tool.status.as_deref(),
+            Some("superseded" | "cancelled" | "not_started")
+        )
+    {
         return None;
     }
     if family == "sounds.play"

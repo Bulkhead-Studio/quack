@@ -13,6 +13,7 @@ use crate::lyrics::{clean_youtube_track_metadata, normalize_lyrics_text};
 #[derive(Clone, Copy)]
 pub(super) enum Source {
     Catalog,
+    Songs,
     Prefetch,
     Memory,
     Pinned,
@@ -347,6 +348,61 @@ fn broad(query: &[String], raw: &str) -> bool {
         })
 }
 
+/// Search syntax can change between indexes. Playback is always judged
+/// against the untouched request, including artist and recording version.
+pub(super) fn can_search_songs(query: &str) -> bool {
+    let raw = query.trim();
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.contains("://")
+        || raw.starts_with("spotify:")
+        || is_valid_youtube_video_id(raw)
+    {
+        return false;
+    }
+    let terms = words(raw);
+    !terms.is_empty() && !broad(&terms, raw) && artist_request(&terms).is_none()
+}
+
+/// Compare just the artist portion of a request with a linked catalog credit.
+/// A suffix describing the desired edition belongs to the recording. A tag
+/// inside a provider's artist label must remain available to the selector.
+pub(crate) fn requested_artist_name(credit: &str) -> Vec<String> {
+    let tokens = words(credit);
+    match split_version(&tokens) {
+        Some((base, _)) => base.to_vec(),
+        None => tokens,
+    }
+}
+
+pub(crate) fn unqualified_artist_name(credit: &str) -> Option<Vec<String>> {
+    let tokens = words(credit);
+    (!tokens.is_empty() && tokens.iter().all(|word| version(word).is_none())).then_some(tokens)
+}
+
+fn performer_constraint(raw: &str) -> bool {
+    super::requested_pair(raw).is_some_and(|(title, link, artist)| {
+        // "Stand by Me" and "Down by the River" use a literal preposition.
+        if link == " by " {
+            let lower = artist.to_lowercase();
+            let spatial = title
+                .split_whitespace()
+                .next_back()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(lower.as_str(), "me" | "you" | "us" | "him" | "her" | "them")
+                || (matches!(
+                    spatial.as_str(),
+                    "down" | "up" | "over" | "out" | "here" | "there"
+                ) && lower.starts_with("the "))
+            {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 /// A label can upload "Artist — Title" under its own channel. Match the two
 /// explicit credits instead of treating the channel as the performer.
 fn embedded(query: &[String], raw: &str, requested: Option<&str>) -> bool {
@@ -444,7 +500,9 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     let single_literal = labels.len() == 1 && requested.is_none();
     let wanted_artist = artist_request(&query);
     let require_pair = separated.is_some()
-        || (!labels.is_empty() && wanted_artist.is_none() && has_artist_link(&query));
+        || (wanted_artist.is_none()
+            && has_artist_link(&query)
+            && (!labels.is_empty() || performer_constraint(raw)));
     let is_broad = broad(&query, raw);
     let mut open_ended = matches!(source, Source::Catalog | Source::Prefetch)
         && is_broad
@@ -612,6 +670,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     matches.sort_by_key(|(quality, _, _)| Reverse(*quality));
     let source = match source {
         Source::Catalog => "catalog",
+        Source::Songs => "songs",
         Source::Prefetch => "prefetch",
         Source::Memory => "memory",
         Source::Pinned => "pinned",
@@ -658,6 +717,7 @@ mod tests {
 
     fn assert_only_recording(query: &str, right: &MusicTrack, wrong: &MusicTrack) {
         for source in [
+            Source::Songs,
             Source::Catalog,
             Source::Prefetch,
             Source::Memory,
@@ -673,6 +733,48 @@ mod tests {
                 ranked(query, source, vec![wrong.clone()]).is_empty(),
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn evening_catalog_depth_and_rejection_shapes_keep_title_and_artist_separate() {
+        // Only result counts and overlap patterns come from field diagnostics.
+        // Every refusal has a positive control with a real match deep in the list.
+        for (title, artist, link, count, rank) in [
+            ("Paper River", "Coastline", "by", 15, 15),
+            ("The Beacon on the Bay", "Coastline", "by", 12, 11),
+            (
+                "Ночь над тихой рекой в конце весны",
+                "Лесной берег",
+                "группы",
+                20,
+                19,
+            ),
+            ("שיר קטן מעל הים", "אור אביב", "של", 11, 10),
+        ] {
+            let query = format!("{title} {link} {artist}");
+            let mut rows = vec![song("Other", artist); count];
+            rows[0] = song(&format!("{title} (From {artist}) Remix"), "Unrelated");
+            rows[1] = song(title, "Unrelated");
+            rows[2] = song(&format!("{title} (Karaoke)"), artist);
+            for source in [Source::Catalog, Source::Songs, Source::Prefetch] {
+                assert!(ranked(&query, source, rows.clone()).is_empty());
+                let mut available = rows.clone();
+                let original = song(title, artist);
+                available[rank - 1] = original.clone();
+                assert_eq!(ranked(&query, source, available), [original]);
+            }
+        }
+    }
+
+    #[test]
+    fn full_credits_in_a_title_cannot_replace_a_different_performer() {
+        for (q, title, artist) in [
+            ("Harbor by Coastline", "Harbor", "Coastline"),
+            ("אור ירוק של קו החוף", "אור ירוק", "קו החוף"),
+            ("Маяк группы Север", "Маяк", "Север"),
+        ] {
+            assert_only_recording(q, &song(title, artist), &song(q, "Another Band"));
         }
     }
 
@@ -1343,6 +1445,7 @@ mod tests {
             ),
             ("Undercover Mira Vale", "Undercover", "Mira Vale"),
             ("Down by the Cove", "Down by the Cove", "Mira Vale"),
+            ("Stand by Me", "Stand by Me", "Ben E. King"),
             ("Cover Me Mira Vale", "Cover Me", "Mira Vale"),
         ] {
             let right = song(title, artist);

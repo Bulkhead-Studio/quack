@@ -14,6 +14,54 @@ const DEADLINE: Duration = Duration::from_secs(4);
 const MIXER_CHUNK_FRAMES: usize = 960;
 
 #[test]
+fn grok_endpoint_with_words_but_no_provider_reply_times_out_without_replaying() {
+    // Companion to the wire test for four rejected transcription events.
+    // The bridge receives only the accepted final. Keep the transport open
+    // and silent to distinguish a real response deadline from an early EOF.
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let player = Player::headless(48_000);
+    let _handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+        .unwrap();
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputSpeechEnded);
+    session.push_ok(VoiceEvent::InputTranscript("What time is it?".into()));
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
+    let mut done = None;
+    assert!(wait_until(Duration::from_secs(11), || {
+        for event in core_rx.try_iter() {
+            if let CoreEvent::QuackVoiceDone { ok, .. } = event {
+                done = Some(ok);
+            }
+        }
+        assert!(
+            player
+                .render_frames(MIXER_CHUNK_FRAMES, 2)
+                .iter()
+                .all(|&x| x == 0)
+        );
+        session.is_closed() && done.is_some()
+    }));
+    assert_eq!(done, Some(false));
+    let traces = controller.runtime().ctx.traces.recent(2);
+    assert_eq!(traces.len(), 1);
+    let trace = &traces[0];
+    assert_eq!(trace.error_kind.as_deref(), Some("post_eos_timeout"));
+    assert!(trace.saw_input_transcript && trace.tools.is_empty());
+    assert!(trace.first_audio_ms.is_none());
+    assert!(trace.total_ms.unwrap() - trace.server_vad_eos_ms.unwrap() >= 8_000);
+    assert!(drain_non_empty_captions(&ui_rx).is_empty());
+    assert_eq!(session.tool_response_count.load(Ordering::Acquire), 0);
+}
+
+#[test]
 fn spoken_pause_rejects_contradictory_timer_effects_and_accepts_the_real_correction() {
     for request in [
         "Pause that timer",
@@ -418,6 +466,15 @@ fn countdown_receipts_preserve_independent_names_durations_and_followups() {
         .expect("second pending call");
     assert_ne!(pending["ok"], true);
     guard.record_success("timer.set", &first, &Value::Null);
+    assert_eq!(
+        guard.check_and_record("timer.set", &echo).unwrap()["ok"],
+        false
+    );
+    guard.record_success(
+        "timer.set",
+        &first,
+        &json!({"timer":{"id":"timer-1","duration_secs":180,"label":"TEA"}}),
+    );
     let done = guard
         .check_and_record("timer.set", &echo)
         .expect("second committed call");

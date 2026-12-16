@@ -242,7 +242,11 @@ impl<'a> Setup<'a> {
 }
 
 fn negated(words: &[&str]) -> bool {
-    words.iter().any(|w| {
+    words.iter().enumerate().any(|(i, w)| {
+        // A mid-cue "לא, בעצם" revises the quoted words themselves.
+        if i > 0 && *w == "לא" && words.get(i + 1) == Some(&"בעצם") {
+            return false;
+        }
         matches!(
             *w,
             "not" | "never" | "dont" | "אל" | "לא" | "не" | "никогда"

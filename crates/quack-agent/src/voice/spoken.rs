@@ -142,7 +142,7 @@ pub fn story_effect(name: &str, args: &Value, heard: &str) -> bool {
 
 /// Only complete sound questions about known local subjects qualify. New sounds,
 /// remixes, comparisons and imaginary animals stay on the creative path.
-pub(crate) fn sound(key: &str) -> Option<Value> {
+fn sound(key: &str) -> Option<Value> {
     let words: Vec<_> = key.split_whitespace().collect();
     let (noun, lang) = match words.as_slice() {
         ["what", "does", "a" | "an" | "the", noun, "sound", "like"]
@@ -154,7 +154,7 @@ pub(crate) fn sound(key: &str) -> Option<Value> {
             noun,
             "make",
         ]
-        | ["play", "a" | "the", noun, "sound"]
+        | ["play", "a" | "an" | "the", noun, "sound"]
         | ["play", "the", "sound", "of", "a" | "an" | "the", noun] => (*noun, "en"),
         ["איזה", "קול" | "צליל", "עושה", noun]
         | ["איך", "עושה" | "נשמע" | "נשמעת", noun]
@@ -219,15 +219,33 @@ pub(crate) fn final_countdown(raw: &str) -> Option<Countdown> {
     None
 }
 
-fn final_sound(normal: &str) -> Option<Value> {
-    if let Some(args) = sound(normal) {
-        return Some(args);
+enum SoundIntent {
+    Play(Value),
+    Withdrawn,
+    Other,
+}
+
+/// Share the same grounded selection between a local proposal and the
+/// dispatcher's final check. A withdrawn command cannot authorize its prefix.
+fn sound_intent(text: &str) -> SoundIntent {
+    use SoundIntent::*;
+    let text = text.trim();
+    if text.len() > 384 || text.contains([';', '\n', '\r']) {
+        return Other;
+    }
+    let normal = key(text);
+    let quoted = text.starts_with(['"', '\'', '“', '‘', '«', '„', '‹']);
+    if let Some(args) = sound(&normal) {
+        return if quoted { Withdrawn } else { Play(args) };
     }
     for marker in [
+        " no actually ",
+        " no i mean ",
         " no ",
         " sorry ",
         " actually ",
         " i mean ",
+        " לא בעצם ",
         " לא ",
         " סליחה ",
         " בעצם ",
@@ -238,26 +256,41 @@ fn final_sound(normal: &str) -> Option<Value> {
         if let Some((head, correction)) = normal.split_once(marker)
             && let Some(first) = sound(head)
         {
-            if let Some(second) = sound(correction) {
-                return Some(second);
+            if quoted {
+                return Withdrawn;
             }
-            let replacement = match first["lang"].as_str()? {
-                "en" => format!("play {correction}"),
-                "he" => format!("תשמיע קול {correction}"),
-                "ru" => format!("включи звук {correction}"),
-                _ => return None,
+            if let Some(second) = sound(correction) {
+                return Play(second);
+            }
+            // "לא של כלב" excludes the dog. Require a full command or an
+            // unambiguous revision marker before supplying an omitted verb.
+            if marker == " לא " {
+                return Withdrawn;
+            }
+            let replacement = match first["lang"].as_str() {
+                Some("en") => format!("play {correction}"),
+                Some("he") => format!("תשמיע קול {correction}"),
+                Some("ru") => format!("включи звук {correction}"),
+                _ => return Other,
             };
-            return sound(&replacement);
+            return sound(&replacement).map_or(Withdrawn, Play);
         }
     }
-    None
+    Other
+}
+
+pub(crate) fn final_sound(text: &str) -> Option<Value> {
+    match sound_intent(text) {
+        SoundIntent::Play(args) => Some(args),
+        _ => None,
+    }
 }
 
 pub fn may_be_revised(text: &str) -> bool {
     text.len() <= 384
         && (mentions_timer(&text.to_lowercase())
             || transport(text).is_some()
-            || final_sound(&key(text)).is_some()
+            || !matches!(sound_intent(text), SoundIntent::Other)
             || crate::music_cache::extract_play_intent(text).is_some())
 }
 
@@ -488,17 +521,33 @@ pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
             args["duration_secs"] = json!(count.seconds);
             return Decision::Corrected;
         }
-    } else if (name == "sounds.play" || (name == "sounds" && args["action"] == "play"))
-        && let Some(request) = final_sound(&key(heard))
-        && args["subject"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
-        && (args["subject"] != request["subject"] || args.get("qualifier").is_some())
-    {
-        args["subject"] = request["subject"].clone();
-        args["lang"] = request["lang"].clone();
-        args.as_object_mut().unwrap().remove("qualifier");
-        return Decision::Corrected;
+    } else {
+        let action = match name {
+            "sounds" => args["action"].as_str(),
+            _ => name
+                .strip_prefix("sounds.")
+                .or_else(|| name.strip_prefix("sounds_")),
+        };
+        if let Some(op @ ("play" | "replay" | "different")) = action {
+            let mut request = match sound_intent(heard) {
+                SoundIntent::Other => return Decision::Unchanged,
+                SoundIntent::Play(play) if op == "play" => play,
+                _ => return Decision::Withdrawn,
+            };
+            if args["subject"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+                && (args["subject"] != request["subject"]
+                    || args.get("qualifier").is_some()
+                    || args.get("ambient_bed").is_some())
+            {
+                if name != "sounds" {
+                    request.as_object_mut().unwrap().remove("action");
+                }
+                *args = request;
+                return Decision::Corrected;
+            }
+        }
     }
     Decision::Unchanged
 }
@@ -690,6 +739,63 @@ mod tests {
                 Decision::Unchanged
             );
         }
+    }
+
+    #[test]
+    fn corrected_sounds_use_one_unqualified_target_across_wire_names() {
+        let text = "Play a cat sound, sorry, an elephant sound.";
+        for name in ["sounds", "sounds.play", "sounds_play"] {
+            let mut args = json!({"subject":"cat","qualifier":"wild","ambient_bed":"rain"});
+            if name == "sounds" {
+                args["action"] = json!("play");
+            }
+            assert_eq!(reconcile(name, &mut args, text), Decision::Corrected);
+            assert_eq!(args["subject"], "elephant");
+            assert!(args.get("ambient_bed").is_none() && args.get("qualifier").is_none());
+        }
+        for action in ["replay", "different"] {
+            let mut args = json!({"action":action});
+            assert_eq!(reconcile("sounds", &mut args, text), Decision::Withdrawn);
+        }
+    }
+
+    #[test]
+    fn corrected_sounds_stay_inside_the_game() {
+        let mut game = WordGame::default();
+        game.observe("כשאני אומרת תשמיע קול של חתול לא בעצם של כלב, תגיד ירח.");
+        assert!(game.protects("תשמיע קול של חתול לא בעצם של כלב"));
+        assert!(!game.protects("תשמיע קול של כלב"));
+    }
+
+    #[test]
+    fn superseded_sounds_cannot_play_an_obsolete_request() {
+        for text in [
+            "Play a cat sound, sorry, set a timer for ten minutes.",
+            "Play a cat sound, actually, don’t.",
+            "תשמיע קול של חתול, סליחה, שים טיימר לשתי דקות.",
+            "Включи звук кошки, нет, лучше поставь таймер.",
+            "'Play a cat sound, sorry, a dog sound.'",
+            "‘תשמיע קול של חתול, סליחה, של כלב’",
+            "«Включи звук кошки, нет, лучше собаки.»",
+        ] {
+            assert!(final_sound(text).is_none(), "{text}");
+            let mut args = json!({"action":"play","subject":"cat"});
+            assert_eq!(
+                reconcile("sounds", &mut args, text),
+                Decision::Withdrawn,
+                "{text}"
+            );
+        }
+        let mut args = json!({"action":"play","subject":"cat"});
+        assert_eq!(
+            reconcile(
+                "sounds",
+                &mut args,
+                "Play a cat sound, no, actually a dog sound."
+            ),
+            Decision::Corrected
+        );
+        assert_eq!(args["subject"], "dog");
     }
 
     #[test]

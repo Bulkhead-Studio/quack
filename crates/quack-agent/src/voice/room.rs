@@ -107,18 +107,26 @@ fn repeated_reaction(text: &str) -> bool {
     let mut clipped = false;
     let mut previous = "";
     let mut repeats = 0;
-    for token in key
+    let mut words = key
         .split(|c: char| !c.is_alphabetic())
         .filter(|t| !t.is_empty())
-    {
+        .peekable();
+    while let Some(token) = words.next() {
         repeats += usize::from(previous == token);
         previous = token;
         match token {
-            "בא" | "בה" | "באא" | "ba" | "bah" | "ба" => ba += 1,
-            "baba" | "баба" | "באבא" | "בהבה" => ba += 2,
-            "goo" | "gu" | "go" | "gah" | "ga" | "גו" | "גה" | "גא" | "גוו" | "גוג" | "гу"
-            | "га" | "агу" => coo += 1,
-            "googo" | "googoo" | "гугу" | "גוגו" | "גאגא" => coo += 2,
+            "באא" | "bah" => ba += 1,
+            // Joined ga-ga can be a name, including in an artist request.
+            "ga" | "га" | "gah" | "גוו" | "גוג" | "агу" | "agoo" | "agu" => coo += 1,
+            "googo" => coo += 2,
+            // A split vowel in "а гу" is only weak evidence inside a
+            // repeated two-part reaction. Never drop an isolated word.
+            _ if ba >= 2
+                && coo >= 1
+                && matches!(
+                    (token, words.peek().copied()),
+                    ("а", Some("гу")) | ("a", Some("goo" | "gu")) | ("א", Some("גו"))
+                ) => {}
             // A clipped consonant can also be a word. Only count it in a
             // longer pattern with two repetitions and both syllable groups.
             "בב" | "בו" => {
@@ -129,7 +137,26 @@ fn repeated_reaction(text: &str) -> bool {
                 coo += 1;
                 clipped = true;
             }
-            _ => return false,
+            _ => {
+                // The same syllable may be joined, hyphenated or spaced.
+                // Consume the complete word or leave the whole utterance alone.
+                let copies = |units: &[&str]| {
+                    units.iter().find_map(|&s| {
+                        token
+                            .trim_start_matches(s)
+                            .is_empty()
+                            .then(|| token.len() / s.len())
+                    })
+                };
+                if let Some(n) = copies(&["בא", "בה", "ba", "ба"]) {
+                    ba += n;
+                } else if let Some(n) = copies(&["goo", "gu", "go", "גו", "גה", "גא", "гу"])
+                {
+                    coo += n;
+                } else {
+                    return false;
+                }
+            }
         }
     }
     ba >= 2 && coo >= 2 && (!clipped || (ba + coo >= 5 && repeats >= 2))
@@ -297,6 +324,8 @@ mod tests {
             "go go go",
             "play Gaga",
             "go go ba ba stop",
+            "Gaga ба ба ба",
+            "Гага ба ба ба",
             "баба",
             "баба гу гу стоп",
         ] {
@@ -305,6 +334,39 @@ mod tests {
                 Admission::Heard,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn coo_segmentation_does_not_grant_a_followup_but_real_words_do() {
+        let langs = ["en".into(), "he".into(), "ru".into()];
+        for (reaction, command) in [
+            ("Ба ба ба, гу гу, а гу.", "ещё"),
+            ("Бабаба гугу а-гу.", "стоп"),
+            ("ba-ba ba goo goo a goo", "again"),
+            ("ba ba ba googo agoo", "pause"),
+            ("בא בא בא גו גו א גו", "עוד"),
+            ("באבאבא גוגו א-גו", "תפסיק"),
+        ] {
+            assert_eq!(
+                admit(reaction, &langs, true, false, false),
+                Admission::Noise,
+                "{reaction}"
+            );
+            assert_eq!(
+                Admission::delegated_prefix(reaction, &langs, true, false),
+                Admission::Pending
+            );
+            for utterance in [
+                format!("{reaction} {command}"),
+                format!("{command} {reaction}"),
+            ] {
+                assert_eq!(
+                    admit(&utterance, &langs, true, false, false),
+                    Admission::Heard,
+                    "{utterance}"
+                );
+            }
         }
     }
 
