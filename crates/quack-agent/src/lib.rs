@@ -63,6 +63,7 @@ pub mod voice_memory;
 pub mod voice_modular;
 pub mod voice_openai_codex;
 pub mod voice_openai_realtime;
+pub mod voice_replay;
 pub mod voice_xai_grok;
 pub mod weather;
 pub mod web_search;

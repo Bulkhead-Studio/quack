@@ -5192,7 +5192,9 @@ impl QuackApplianceController {
                             let trailing_complete = !silent_ack_uttr_finalized
                                 && (media_stop_succeeded_turn == Some(provider_turn)
                                     || silent_ack_request_end.is_some());
-                            if let Some(transcript) = transcript {
+                            // A blank final may follow a valid streaming transcript. Keep only
+                            // this turn's words, which are cleared on turn rotation or interrupt.
+                            if let Some(transcript) = transcript.filter(|s| !s.trim().is_empty()) {
                                 heard.clear();
                                 append_live_caption(&mut heard, &transcript);
                             } else if trailing_complete {
@@ -5241,7 +5243,10 @@ impl QuackApplianceController {
                                 let safe_heard =
                                     quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
                                         .unwrap_or_default();
-                                if !safe_heard.trim().is_empty() {
+                                if safe_heard.trim().is_empty() {
+                                    saw_user_input_transcript = false;
+                                    saw_input_transcript_bg.store(false, Ordering::Release);
+                                } else {
                                     saw_user_input_transcript = true;
                                     saw_input_transcript_bg.store(true, Ordering::Release);
                                     barge_in_fence_until_input = false;
@@ -14907,6 +14912,31 @@ mod capture_tests {
             assert!(session.is_closed(), "{case}: empty output left an active listener");
             handle.cancel(&controller);
         }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn kitchen_replay_blank_final_keeps_this_turns_valid_streamed_words() {
+        let (_dir, controller) = duck_sound_controller();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = transcribed_session();
+        controller.inject_qa_voice(session.clone());
+        let handle = controller.start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None).unwrap();
+        session.push_ok(VoiceEvent::InputTranscript("What time is it?".into()));
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("  ".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Noon.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![12; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while controller.runtime().ctx.traces.recent(1).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let traces = controller.runtime().ctx.traces.recent(2);
+        assert_eq!(traces[0].input_transcript_class, Some(TranscriptClass::En));
+        assert!(traces[0].first_audio_ms.is_some());
+        handle.cancel(&controller);
     }
 
     #[cfg(feature = "qa")]

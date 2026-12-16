@@ -10,6 +10,8 @@
 //! encoded as RFC 6716 Opus over SRTP and decodes remote Opus audio straight to 24 kHz PCM16
 //! [`VoiceEvent::AudioPcm24k`] frames.
 
+mod clock;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
@@ -1064,6 +1066,11 @@ impl CodexResponsesClient {
     }
 
     pub async fn run_step(&self, input: &[Value]) -> Result<BrainStepOutput, CodexLiveError> {
+        if let Some(step) = clock::local_step(input, &self.tools_json) {
+            log::info!(event = "codex_clock_local_step", receipt = step.function_calls.is_empty();
+                "Resolved a local clock step without a reasoning round trip");
+            return Ok(step);
+        }
         let initial_model = self.resolved_model.lock().await.clone();
         match self.post_responses_with_retry(&initial_model, input).await {
             Ok(out) => Ok(out),
@@ -4335,6 +4342,10 @@ pub(crate) fn mock_prod_facade_tool_response(
                 "rain_chance_pct": 10
             })
         }
+        "media_stop" => json!({"ok": true, "silent_ack":true, "status":"stopped"}),
+        "music" if matches!(arguments["action"].as_str(),
+            Some("play" | "pause" | "resume" | "seek" | "stop" | "next" | "previous")) =>
+            json!({"ok":true, "silent_ack":true, "status":"applied"}),
         "clock_now" => json!({ "local_time": "12:00 PM", "time_24h": "12:00" }),
         "device_control" => json!({
             "ok": true,

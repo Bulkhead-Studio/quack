@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "languages": ["en", "he", "ru"],
+  "scenes": {
+    "essentials": [
+      {"id":"clock","call":"clock_now","reply":"speech","text":["What time is it?","מה השעה עכשיו?","Который сейчас час?"]},
+      {"id":"timer","call":"timer","action":["set"],"duration_secs":180,"reply":"speech","text":["Set a timer for three minutes.","תפעיל טיימר לשלוש דקות.","Поставь таймер на три минуты."]},
+      {"id":"weather","call":"weather","reply":"speech","text":["And how warm is it outside?","וכמה מעלות בחוץ?","А сколько градусов на улице?"]}
+    ],
+    "sounds": [
+      {"id":"duck","call":"sounds","action":["play"],"query":"duck","reply":"speech","limit":6,"text":["What does a duck sound like?","איזה קול עושה ברווז?","Какой звук издаёт утка?"]},
+      {"id":"repeat","call":"sounds","action":["replay","play"],"reply":"speech","limit":6,"text":["Again, please.","עוד פעם בבקשה.","Ещё раз, пожалуйста."]},
+      {"id":"different","call":"sounds","action":["different"],"reply":"speech","limit":6,"text":["The same duck, a different recording.","אותו ברווז, אבל הקלטה אחרת.","Та же утка, но другая запись."]}
+    ],
+    "music": [
+      {"id":"song","call":"music","action":["play"],"query":"yellow coldplay","reply":"silent","text":["Play the song Yellow by Coldplay.","תנגן את השיר Yellow של Coldplay.","Включи песню Yellow группы Coldplay."]},
+      {"id":"correction","call":"music","action":["play"],"query":"yellow coldplay","reply":"silent","text":["No, play the original Yellow by Coldplay, without karaoke.","לא, תנגן את הגרסה המקורית של Yellow של Coldplay, בלי קריוקי.","Нет, включи оригинал Yellow группы Coldplay, без караоке."]}
+    ],
+    "background": [
+      {"id":"question","call":"clock_now","reply":"speech","text":["Tell me the time.","תגיד לי מה השעה.","Скажи, сколько времени."]},
+      {"id":"aside","reply":"ignore","text":["I left the cups next to the sink, the baby is asleep.","השארתי את הכוסות ליד הכיור, התינוק ישן.","Я оставила чашки возле раковины, малыш спит."]}
+    ],
+    "kitchen": [
+      {"id":"noisy_cat","call":"sounds","action":["play"],"query":"cat","reply":"speech","limit":6,"noise":true,"text":["Play the sound of a cat.","תשמיע לי קול של חתול.","Как мяукает кошка?"]},
+      {"id":"coo","reply":"ignore","noise":true,"text":["Ba ba ba, goo goo gah.","בה בה בה, גו גו גא.","Ба ба ба, гу гу, агу."]}
+    ],
+    "conversation": [
+      {"id":"joke","reply":"speech","limit":45,"text":["Tell me a short silly joke about a duck.","ספר לי בדיחה קצרה ומצחיקה על ברווז.","Расскажи короткую смешную шутку про утку."]},
+      {"id":"change","call":"clock_now","reply":"speech","switch":1,"text":["Actually, what's the time?","רגע, מה השעה?","Подожди, сколько сейчас времени?"]},
+      {"id":"bye","call":"conversation_end","reason":"done","reply":"silent","switch":2,"text":["That's all, goodbye.","זהו, להתראות.","Всё, до свидания."]}
+    ],
+    "quiet": [
+      {"id":"empty_room","reply":"ignore","synth":"silence"},
+      {"id":"dishes","reply":"ignore","synth":"kitchen"}
+    ]
+  }
+}
