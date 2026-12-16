@@ -99,6 +99,10 @@ fn artist_link(word: &str) -> bool {
     )
 }
 
+fn has_artist_link(words: &[String]) -> bool {
+    words.iter().any(|w| artist_link(w) || w == "исполнении")
+}
+
 fn after_link(words: &[String]) -> &[String] {
     match words {
         [link, rest @ ..] if artist_link(link) => rest,
@@ -187,12 +191,45 @@ pub(super) fn version(word: &str) -> Option<&'static str> {
     })
 }
 
-fn without_version(words: &[String]) -> Vec<String> {
-    words
-        .iter()
-        .filter(|w| version(w).is_none() && !matches!(w.as_str(), "version" | "версия" | "גרסת"))
-        .cloned()
-        .collect()
+// A recording qualifier can follow the credits or introduce them explicitly.
+// Never discard a label from the middle of either name.
+fn split_version(words: &[String]) -> Option<(&[String], &'static str)> {
+    let (base, label) = match words {
+        [v, noun, of, rest @ ..] if noun == "version" && of == "of" && version(v).is_some() => {
+            (rest, v)
+        }
+        [v, link, rest @ ..]
+            if matches!(link.as_str(), "of" | "версия") && version(v).is_some() =>
+        {
+            (rest, v)
+        }
+        [noun, v, rest @ ..] if noun == "גרסת" && version(v).is_some() => (rest, v),
+        [rest @ .., v, noun] if matches!(noun.as_str(), "version" | "версия") => (rest, v),
+        [rest @ .., noun, v] if noun == "גרסת" => (rest, v),
+        [rest @ .., v] => (rest, v),
+        _ => return None,
+    };
+    let last = base.last()?;
+    if artist_link(last) || last == "исполнении" {
+        return None;
+    }
+    Some((base, version(label)?))
+}
+
+fn strip_version<'a>(words: &'a [String], requested: &str) -> Option<&'a [String]> {
+    let (base, label) = split_version(words)?;
+    (label == requested).then_some(base)
+}
+
+// A parenthesized label and a last word of a title fold to the same tokens.
+fn version_tag(raw: &str) -> Option<&'static str> {
+    raw.split(['(', '[']).skip(1).find_map(|part| {
+        let (tag, _) = part.split_once([')', ']'])?;
+        match words(tag).as_slice() {
+            [v] => version(v),
+            _ => None,
+        }
+    })
 }
 
 fn artist_request(query: &[String]) -> Option<&[String]> {
@@ -217,7 +254,7 @@ const SEPARATORS: [&str; 4] = [" - ", "—", "–", "|"];
 fn broad(query: &[String], raw: &str) -> bool {
     if is_valid_youtube_video_id(raw)
         || SEPARATORS.iter().any(|sep| raw.contains(sep))
-        || query.iter().any(|w| artist_link(w) || w == "исполнении")
+        || has_artist_link(query)
     {
         return false;
     }
@@ -275,38 +312,51 @@ fn broad(query: &[String], raw: &str) -> bool {
 
 /// A label can upload "Artist — Title" under its own channel. Match the two
 /// explicit credits instead of treating the channel as the performer.
-fn embedded(query: &[String], raw: &str, requested_version: bool) -> bool {
-    let part = |s: &str| {
-        let w = words(&normalize_lyrics_text(s));
-        if requested_version {
-            without_version(&w)
-        } else {
-            w
+fn embedded(query: &[String], raw: &str, requested: Option<&str>) -> bool {
+    // Karaoke uploads can name the performer in parentheses instead.
+    if let Some(label) = requested
+        && let Some((main, credit)) = raw.split_once(['(', '['])
+    {
+        let credit = words(&credit.to_lowercase().replace("originally performed by", ""));
+        if let Some(artist) = strip_version(&credit, label)
+            && complete_pair(query, &words(main), artist).is_some()
+        {
+            return true;
         }
+    }
+    let pair = |title: &[String], artist: &[String]| {
+        complete_pair(query, title, artist).is_some()
+            || requested
+                .and_then(|v| strip_version(title, v))
+                .is_some_and(|song| complete_pair(query, song, artist).is_some())
     };
     SEPARATORS.iter().any(|sep| {
         raw.split_once(sep).is_some_and(|(a, b)| {
-            let (a, b) = (part(a), part(b));
-            complete_pair(query, &a, &b).is_some() || complete_pair(query, &b, &a).is_some()
+            let a = words(&normalize_lyrics_text(a));
+            let b = words(&normalize_lyrics_text(b));
+            pair(&a, &b) || pair(&b, &a)
         })
     })
 }
 
-/// Match credits in karaoke and cover titles without weakening literal titles
-/// such as "Cover Me". The caller has already verified the version marker.
-fn version_match(base: &[String], clean_title: &str, artist: &[String]) -> Match {
-    let canonical = clean_title
-        .to_lowercase()
-        .replace("originally performed by", "");
-    let mut evidence = fields(base, &without_version(&words(&canonical)), artist);
-    if let Some((main, credit)) = canonical.split_once(['(', '[']) {
-        let main = words(main);
-        evidence = evidence.max(fields(base, &main, artist));
-        if complete_pair(base, &main, &without_version(&words(credit))).is_some() {
-            evidence = evidence.max(Match::EmbeddedCredits);
-        }
+/// Apply the same credit boundaries to literal and version-qualified requests.
+fn credit_match(
+    query: &[String],
+    title: &[String],
+    artist: &[String],
+    credits: &[Vec<String>],
+) -> Match {
+    let mut evidence = fields(query, title, artist);
+    // An explicit co-credit counts as a performer. A substring of an
+    // unrelated longer band name is never an alternate performer.
+    for component in credits.iter().filter(|name| *name != artist) {
+        evidence = evidence.max(fields(query, title, component).min(Match::TitleAndArtist));
     }
-    evidence.min(Match::TitleAndArtist)
+    // Video titles sometimes repeat the channel credit without a dash.
+    if titles_for(title, artist).any(|song| complete_pair(query, song, artist).is_some()) {
+        evidence = evidence.max(Match::EmbeddedCredits);
+    }
+    evidence
 }
 
 /// Return suitable candidates in confidence order, preserving provider order on ties.
@@ -328,31 +378,43 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         .find_map(|sep| raw.split_once(sep))
         .map(|(artist, title)| (words(artist), words(title)))
         .filter(|(a, t)| !a.is_empty() && !t.is_empty());
-    let query = if let Some((artist, title)) = &separated {
-        [title.as_slice(), &["by".to_string()], artist.as_slice()].concat()
+    let (query, requested) = if let Some((artist, title)) = &separated {
+        // A qualifier on the title side must never shorten the artist.
+        let pair = |song: &[String]| [song, &["by".to_string()], artist.as_slice()].concat();
+        (
+            pair(title),
+            split_version(title).map(|(song, v)| (pair(song), v)),
+        )
     } else {
-        words(raw)
+        let query = words(raw);
+        let requested = split_version(&query)
+            .or_else(|| match query.as_slice() {
+                [v, rest @ ..] if version(v) == Some("karaoke") && !has_artist_link(rest) => {
+                    Some((rest, "karaoke"))
+                }
+                _ => None,
+            })
+            .map(|(base, v)| (base.to_vec(), v));
+        (query, requested)
     };
-    let requested: Vec<_> = query.iter().filter_map(|w| version(w)).collect();
-    let unmarked = (!requested.is_empty()).then(|| without_version(&query));
-    let base = match unmarked.as_deref() {
-        Some([of, rest @ ..]) if of == "of" => rest,
-        Some(words) => words,
-        None => query.as_slice(),
-    };
+    let labels: Vec<_> = query.iter().filter_map(|w| version(w)).collect();
+    let single_literal = labels.len() == 1 && requested.is_none();
     let wanted_artist = artist_request(&query);
+    let require_pair = separated.is_some()
+        || (!labels.is_empty() && wanted_artist.is_none() && has_artist_link(&query));
     let is_broad = broad(&query, raw);
     let mut open_ended = matches!(source, Source::Catalog | Source::Prefetch)
         && is_broad
-        && !requested.iter().any(|v| matches!(*v, "karaoke" | "cover"));
+        && !labels.iter().any(|v| matches!(*v, "karaoke" | "cover"));
     let count = tracks.len();
     let kind = tracks
         .first()
         .map_or("unknown", |t| t.provider_kind.as_str());
     let mut variants = 0;
     let mut matches = Vec::new();
-    let mut first_credit = None;
-    let mut ambiguous = false;
+    let mut first_pair = None;
+    let mut first_separated = None;
+    let mut conflict = None;
     let mut first_title_hits = 0;
     let mut first_artist_hits = 0;
     for (index, track) in tracks.into_iter().enumerate() {
@@ -383,37 +445,40 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         // rules out falling back to an arbitrary result for the entire batch.
         let anchored = titles_for(&query, &credit).next().is_some();
         open_ended &= !anchored && query != credit && query != clean;
-        let album = words(track.album.as_deref().unwrap_or(""));
-        let offered: Vec<_> = title
+        // A single can repeat its title as the album. A video can also repeat
+        // the channel name before the song. Neither is a second recording tag.
+        let mut album = words(track.album.as_deref().unwrap_or(""));
+        if album == clean {
+            album.clear();
+        }
+        let raw_song = title
+            .strip_prefix(credit.as_slice())
+            .filter(|song| {
+                !title.starts_with(&clean)
+                    && artist.starts_with(&credit)
+                    && song.starts_with(&clean)
+            })
+            .unwrap_or(&title);
+        let mut offered: Vec<_> = raw_song
             .iter()
             .chain(&artist)
             .chain(&album)
             .filter_map(|w| version(w))
             .collect();
-        let extra = offered.iter().filter(|v| !requested.contains(v));
-        if extra.clone().any(|v| !matches!(*v, "live" | "remix")) {
-            variants += 1;
-            continue;
-        }
-        let alternate = extra.count() > 0;
-        let missing = requested.iter().any(|v| !offered.contains(v));
+        // INVARIANT: one occurrence cannot satisfy both a literal credit and
+        // a recording qualifier. Count raw tags even if metadata cleaning hid them.
+        let missing = labels.iter().any(|label| {
+            let Some(i) = offered.iter().position(|v| v == label) else {
+                return true;
+            };
+            offered.swap_remove(i);
+            false
+        });
 
-        let mut evidence = fields(&query, &title, &artist).max(fields(&query, &clean, &credit));
-        for component in &credits {
-            // An explicit co-credit counts as a performer. A substring of an
-            // unrelated longer band name is never an alternate performer.
-            evidence = evidence.max(fields(&query, &clean, component).min(Match::TitleAndArtist));
-        }
+        let score = |q: &[String], song: &[String]| credit_match(q, song, &credit, &credits);
+        let mut evidence = fields(&query, &title, &artist).max(score(&query, &clean));
         if wanted_artist.is_some_and(|q| artist_matches(&credit, q)) {
             evidence = evidence.max(Match::Artist);
-        }
-        // Video titles sometimes repeat the channel credit without a dash.
-        if anchored {
-            for song in titles_for(&clean, &credit) {
-                if let Some(quality) = complete_pair(&query, song, &credit) {
-                    evidence = evidence.max(quality.min(Match::EmbeddedCredits));
-                }
-            }
         }
         // A partial phrase may describe a genre playlist. It cannot stand
         // in for a missing song title, even in a previously verified pin.
@@ -426,13 +491,38 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         {
             evidence = evidence.max(Match::TitlePhrase);
         }
-        if !requested.is_empty() && !missing {
-            evidence = evidence.max(version_match(base, &clean_title, &credit));
-        }
-        if embedded(base, &track.title, !requested.is_empty()) {
+        if embedded(&query, &track.title, None) {
             evidence = evidence.max(Match::EmbeddedCredits);
         }
-        if separated.is_some() && evidence < Match::RepeatedTitle {
+        let mut matched_query = &query;
+        if let Some((ref base, label)) = requested
+            && !missing
+        {
+            let mut quality = score(base, &clean);
+            if let Some(song) = strip_version(&clean, label) {
+                quality = quality.max(score(base, song));
+            }
+            if embedded(base, &track.title, Some(label)) {
+                quality = quality.max(Match::EmbeddedCredits);
+            }
+            if quality >= evidence {
+                matched_query = base;
+            }
+            if quality > evidence {
+                // A requested recording may repeat its label in several fields.
+                offered.retain(|v| *v != label);
+                evidence = quality;
+            }
+        }
+        if (single_literal && version_tag(raw) != version_tag(&track.title))
+            || offered.iter().any(|v| !matches!(*v, "live" | "remix"))
+        {
+            variants += 1;
+            continue;
+        }
+        let alternate = !offered.is_empty();
+        // An unseparated pair can absorb the connector into the wrong title.
+        if require_pair && (evidence < Match::RepeatedTitle || evidence == Match::ExactPair) {
             continue;
         }
 
@@ -445,16 +535,26 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             }
             quality => quality,
         };
-        if quality == Match::ExactPair {
-            ambiguous |= first_credit.as_ref().is_some_and(|other| other != &credit);
-            first_credit = Some(credit);
+        if quality >= Match::ExactPair {
+            let first = if quality == Match::ExactPair {
+                &mut first_pair
+            } else {
+                &mut first_separated
+            };
+            // The same performer can match two different titles depending
+            // on whether a word was heard as a recording qualifier.
+            let pair = (matched_query, credit);
+            if first.as_ref().is_some_and(|other| other != &pair) {
+                conflict = conflict.max(Some(quality));
+            }
+            *first = Some(pair);
         }
         matches.push((quality, index, track));
     }
     // Only a stronger, explicitly separated match may resolve conflicting
     // assignments of the same words to different songs and performers.
     matches.retain(|(quality, _, _)| {
-        (*quality != Match::Broad || open_ended) && (!ambiguous || *quality > Match::ExactPair)
+        (*quality != Match::Broad || open_ended) && conflict.is_none_or(|level| *quality > level)
     });
     matches.sort_by_key(|(quality, _, _)| Reverse(*quality));
     let source = match source {
@@ -472,7 +572,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         first_title_hits = first_title_hits,
         first_artist_hits = first_artist_hits,
         rejected_variants = variants,
-        conflicting_credits = ambiguous,
+        conflicting_credits = conflict.is_some(),
         accepted = matches.len(),
         selected_rank = matches.first().map_or(0, |(_, index, _)| index + 1);
         "Evaluated music candidates"
@@ -501,6 +601,26 @@ mod tests {
 
     fn pick(query: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
         ranked(query, Source::Catalog, tracks).into_iter().next()
+    }
+
+    fn assert_only_recording(query: &str, right: &MusicTrack, wrong: &MusicTrack) {
+        for source in [
+            Source::Catalog,
+            Source::Prefetch,
+            Source::Memory,
+            Source::Pinned,
+        ] {
+            for choices in [
+                vec![wrong.clone(), right.clone()],
+                vec![right.clone(), wrong.clone()],
+            ] {
+                assert_eq!(ranked(query, source, choices), [right.clone()], "{query}");
+            }
+            assert!(
+                ranked(query, source, vec![wrong.clone()]).is_empty(),
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -648,6 +768,154 @@ mod tests {
                 );
             }
             assert!(pick(&query, vec![other]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_version_word_in_the_title_cannot_also_request_a_recording() {
+        for (title, shortened, by, artist, marker, prefix) in [
+            (
+                "Live Forever",
+                "Forever",
+                "by",
+                "Oasis",
+                "Live",
+                "live version of",
+            ),
+            ("Cover Me", "Me", "by", "Mira Vale", "Cover", "cover of"),
+            (
+                "לייב לנצח",
+                "לנצח",
+                "של",
+                "נטע רקיע",
+                "בהופעה חיה",
+                "גרסת לייב",
+            ),
+            (
+                "Концерт весны",
+                "Весны",
+                "от",
+                "Тася Заря",
+                "живое исполнение",
+                "концертная версия",
+            ),
+        ] {
+            let query = format!("{title} {by} {artist}");
+            let requested = format!("{query} {marker}");
+            let original = song(title, artist);
+            let mut incomplete = song(&format!("{shortened} ({marker})"), artist);
+            let mut album = original.clone();
+            album.album = Some(format!("{marker} Sessions"));
+            assert_only_recording(&query, &original, &incomplete);
+            assert_only_recording(&format!("{artist} — {title}"), &original, &incomplete);
+            // Enough labels for the requested version still cannot repair a missing title word.
+            incomplete.album = album.album.clone();
+            for alternate in [song(&format!("{title} ({marker})"), artist), album] {
+                assert_only_recording(&query, &original, &alternate);
+                assert_only_recording(&requested, &alternate, &original);
+                assert_only_recording(&format!("{prefix} {query}"), &alternate, &original);
+                assert_only_recording(
+                    &format!("{artist} — {title} {marker}"),
+                    &alternate,
+                    &original,
+                );
+                assert_only_recording(&requested, &alternate, &incomplete);
+            }
+        }
+    }
+
+    #[test]
+    fn version_requests_keep_the_full_artist_credit() {
+        for (artist, by, marker) in [
+            ("Live", "by", "live"),
+            ("Acoustic Hills", "by", "unplugged"),
+            ("הרכב רמיקס", "של", "רמיקס"),
+            ("Кавер Дуэт", "от", "кавер"),
+        ] {
+            let query = format!("Meadow {by} {artist}");
+            let original = song("Meadow", artist);
+            let alternate = song(&format!("Meadow ({marker})"), artist);
+            assert_only_recording(&query, &original, &alternate);
+            let requested = format!("{query} {marker}");
+            assert_only_recording(&requested, &alternate, &original);
+            let wrong = song(&alternate.title, &format!("{artist} Orchestra"));
+            assert_only_recording(&requested, &alternate, &wrong);
+        }
+    }
+
+    #[test]
+    fn repeated_metadata_is_not_an_independent_version_label() {
+        for marker in ["Live", "קאבר", "ремикс"] {
+            let literal = song(&format!("To {marker}"), "North");
+            let tagged = song(&format!("To ({marker})"), "North");
+            assert_only_recording(&format!("To {marker} by North"), &literal, &tagged);
+            assert_only_recording(&format!("To ({marker}) by North"), &tagged, &literal);
+        }
+
+        let literal = song("Live", "Live");
+        let tagged = song("Live (Live)", "Live");
+        assert_only_recording("Live by Live", &literal, &tagged);
+        assert_only_recording("Live by Live live", &tagged, &literal);
+
+        let mut single = song("Live Forever (Official Audio)", "Oasis - Topic");
+        single.album = Some("Live Forever".into());
+        let live = song("Live Forever (Live)", "Oasis");
+        assert_only_recording("Live Forever by Oasis", &single, &live);
+        assert_only_recording("Live Forever by Oasis live", &live, &single);
+        assert_only_recording("Live Forever live by Oasis", &live, &single);
+
+        let original = song("Live - River of Light (Official Video)", "Live - Topic");
+        let concert = song("Live - River of Light (Live)", "Live - Topic");
+        assert_only_recording("River of Light by Live", &original, &concert);
+        assert_only_recording("River of Light by Live live", &concert, &original);
+
+        for (title, artist) in [
+            ("Live Forever (Live)", "Oasis, River North"),
+            ("Oasis Live Forever (Live)", "Oasis - Topic"),
+            ("Oasis — Live Forever (Live)", "Silver Label"),
+        ] {
+            assert_only_recording("Live Forever by Oasis live", &song(title, artist), &single);
+        }
+    }
+
+    #[test]
+    fn explicit_versions_still_require_unambiguous_title_and_artist_boundaries() {
+        let right = song("Live Forever (Live)", "Mira Vale");
+        let other = song("Live Forever Mira (Live)", "Vale");
+        let band = song("Live Forever", "Mira Vale Live");
+        for source in [
+            Source::Catalog,
+            Source::Prefetch,
+            Source::Memory,
+            Source::Pinned,
+        ] {
+            for (query, first, second) in [
+                ("Live Forever Mira Vale live", &right, &other),
+                ("Live Forever by Mira Vale live", &right, &band),
+                (
+                    "Karaoke Queen Mira Vale",
+                    &song("Karaoke Queen", "Mira Vale"),
+                    &song("Queen (Karaoke)", "Mira Vale"),
+                ),
+            ] {
+                for choices in [
+                    vec![first.clone(), second.clone()],
+                    vec![second.clone(), first.clone()],
+                ] {
+                    assert!(ranked(query, source, choices).is_empty(), "{query}");
+                }
+            }
+        }
+        assert_only_recording("Mira Vale Live — Live Forever", &band, &right);
+        assert_only_recording("Mira Vale — Live Forever live", &right, &band);
+        for wrong in [
+            other,
+            song("Live Forever by Mira Vale", "Live"),
+            song("Live Forever by Mira Vale (Live)", "Another Band"),
+            song("Forever (Live)", "Mira Vale"),
+            song("Live Forever (Live)", "Vale"),
+        ] {
+            assert_only_recording("Live Forever by Mira Vale live", &right, &wrong);
         }
     }
 
@@ -1011,6 +1279,8 @@ mod tests {
             let tracks = vec![song("Other Song", "Other Band"), first.clone()];
             assert_eq!(pick(query, tracks), Some(first.clone()));
         }
+        let artist = song("Meadow", "Live - Topic");
+        assert_eq!(pick("songs by Live", vec![artist.clone()]), Some(artist));
         for query in [
             "Mira Vale",
             "נטע רקיע",
