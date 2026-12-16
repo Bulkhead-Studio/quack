@@ -8,7 +8,7 @@ use crate::apm::{Aec3, AecRefBus, Agc};
 use crate::backend::Capture;
 use crate::beamform::DualMicBeamformer;
 use crate::spatial::{
-    MicArrayHealth, RAIL_CLIP_THRESHOLD, SpatialTelemetry, SpatialTurnWindow, active_imbalance_db,
+    MicArrayHealth, RAIL_CLIP_THRESHOLD, SpatialTelemetry, SpatialTurnWindow,
     dbfs_from_ms, sanitize_dbfs, sanitize_peak,
 };
 use crate::stats::{StatsShared, thread_cpu_seconds, try_realtime};
@@ -25,94 +25,6 @@ use std::time::{Duration, Instant};
 const SPATIAL_LOG_ACTIVE_INTERVAL: Duration = Duration::from_secs(5);
 const SPATIAL_LOG_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Bounded per-log-interval acoustic rollup reset cleanly on every `spatial_telemetry` emit.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SpatialLogWindow {
-    max_cap_ch0_peak: f32,
-    max_cap_ch1_peak: f32,
-    max_out_peak: f32,
-    max_cap_ch0_rms_dbfs: f32,
-    max_cap_ch1_rms_dbfs: f32,
-    max_out_rms_dbfs: f32,
-    max_cap_imbalance_db: f32,
-    start_cap_ch0_clips: u64,
-    start_cap_ch1_clips: u64,
-    start_post_clips: u64,
-    cap_ch0_clips_delta: u64,
-    cap_ch1_clips_delta: u64,
-    post_clips_delta: u64,
-    frames: u64,
-}
-
-impl SpatialLogWindow {
-    fn new_with_baselines(c0: u64, c1: u64, post: u64) -> Self {
-        Self {
-            max_cap_ch0_peak: 0.0,
-            max_cap_ch1_peak: 0.0,
-            max_out_peak: 0.0,
-            max_cap_ch0_rms_dbfs: -120.0,
-            max_cap_ch1_rms_dbfs: -120.0,
-            max_out_rms_dbfs: -120.0,
-            max_cap_imbalance_db: 0.0,
-            start_cap_ch0_clips: c0,
-            start_cap_ch1_clips: c1,
-            start_post_clips: post,
-            cap_ch0_clips_delta: 0,
-            cap_ch1_clips_delta: 0,
-            post_clips_delta: 0,
-            frames: 0,
-        }
-    }
-
-    fn from_single(telem: &SpatialTelemetry) -> Self {
-        let mut w = Self::new_with_baselines(0, 0, 0);
-        w.observe(telem);
-        w
-    }
-
-    fn observe(&mut self, telem: &SpatialTelemetry) {
-        let ch0_peak = sanitize_peak(telem.cap_ch0_peak);
-        let ch1_peak = sanitize_peak(telem.cap_ch1_peak);
-        let out_peak = sanitize_peak(telem.out_peak);
-        let ch0_rms = sanitize_dbfs(telem.cap_ch0_rms_dbfs);
-        let ch1_rms = sanitize_dbfs(telem.cap_ch1_rms_dbfs);
-        let out_rms = sanitize_dbfs(telem.out_rms_dbfs);
-        if self.frames == 0 {
-            self.max_cap_ch0_peak = ch0_peak;
-            self.max_cap_ch1_peak = ch1_peak;
-            self.max_out_peak = out_peak;
-            self.max_cap_ch0_rms_dbfs = ch0_rms;
-            self.max_cap_ch1_rms_dbfs = ch1_rms;
-            self.max_out_rms_dbfs = out_rms;
-            self.max_cap_imbalance_db = active_imbalance_db(ch0_rms, ch1_rms);
-        } else {
-            self.max_cap_ch0_peak = self.max_cap_ch0_peak.max(ch0_peak);
-            self.max_cap_ch1_peak = self.max_cap_ch1_peak.max(ch1_peak);
-            self.max_out_peak = self.max_out_peak.max(out_peak);
-            self.max_cap_ch0_rms_dbfs = self.max_cap_ch0_rms_dbfs.max(ch0_rms);
-            self.max_cap_ch1_rms_dbfs = self.max_cap_ch1_rms_dbfs.max(ch1_rms);
-            self.max_out_rms_dbfs = self.max_out_rms_dbfs.max(out_rms);
-            self.max_cap_imbalance_db = self
-                .max_cap_imbalance_db
-                .max(active_imbalance_db(ch0_rms, ch1_rms));
-        }
-        self.cap_ch0_clips_delta = telem
-            .cap_ch0_clip_samples
-            .saturating_sub(self.start_cap_ch0_clips);
-        self.cap_ch1_clips_delta = telem
-            .cap_ch1_clip_samples
-            .saturating_sub(self.start_cap_ch1_clips);
-        self.post_clips_delta = telem
-            .post_clip_samples
-            .saturating_sub(self.start_post_clips);
-        self.frames = self.frames.saturating_add(1);
-    }
-
-    fn has_clips(&self) -> bool {
-        self.cap_ch0_clips_delta > 0 || self.cap_ch1_clips_delta > 0 || self.post_clips_delta > 0
-    }
-}
-
 /// Rate-limits zero-PII `spatial_telemetry` logs to every 5 s when active (playback/AEC3,
 /// external speech, non-`DualSteered` array health, or un-emitted clipping in the current
 /// window), 60 s when idle (including steady directional fan/AC MVDR nulling in an idle room),
@@ -125,7 +37,8 @@ struct SpatialLogGate {
     last_aec_active: Option<bool>,
     last_polarity_inverted: Option<bool>,
     emitted_erle_in_burst: bool,
-    window: SpatialLogWindow,
+    window: Option<SpatialTurnWindow>,
+    last_clips: [u64; 3],
 }
 
 impl SpatialLogGate {
@@ -136,10 +49,12 @@ impl SpatialLogGate {
             last_aec_active: None,
             last_polarity_inverted: None,
             emitted_erle_in_burst: false,
-            window: SpatialLogWindow::new_with_baselines(0, 0, 0),
+            window: None,
+            last_clips: [0; 3],
         }
     }
 
+    #[cfg(test)]
     fn poll(
         &mut self,
         now: Instant,
@@ -155,8 +70,16 @@ impl SpatialLogGate {
         now: Instant,
         telem: &SpatialTelemetry,
         ext_speech: bool,
-    ) -> Option<(&'static str, SpatialLogWindow)> {
-        self.window.observe(telem);
+    ) -> Option<(&'static str, SpatialTurnWindow)> {
+        if let Some(win) = &mut self.window {
+            win.observe(*telem);
+        } else {
+            let mut win = SpatialTurnWindow::from_telemetry(*telem);
+            [win.start_cap_ch0_clip_samples, win.start_cap_ch1_clip_samples, win.start_post_clip_samples] =
+                self.last_clips;
+            self.window = Some(win);
+        }
+        let clips = [telem.cap_ch0_clip_samples, telem.cap_ch1_clip_samples, telem.post_clip_samples];
         if !telem.aec_active {
             self.emitted_erle_in_burst = false;
         }
@@ -164,7 +87,7 @@ impl SpatialLogGate {
         let active = telem.aec_active
             || ext_speech
             || telem.health != MicArrayHealth::DualSteered
-            || self.window.has_clips();
+            || clips != self.last_clips;
 
         let reason = if self
             .last_polarity_inverted
@@ -205,12 +128,8 @@ impl SpatialLogGate {
             if telem.aec_active && has_finite_erle {
                 self.emitted_erle_in_burst = true;
             }
-            let emitted_win = self.window;
-            self.window = SpatialLogWindow::new_with_baselines(
-                telem.cap_ch0_clip_samples,
-                telem.cap_ch1_clip_samples,
-                telem.post_clip_samples,
-            );
+            self.last_clips = clips;
+            let emitted_win = self.window.take().expect("observed a frame above");
             (r, emitted_win)
         });
         self.last_health = Some(telem.health);
@@ -240,15 +159,10 @@ fn round_imb_1(v: f32) -> f64 {
     (f64::from(clamped) * 10.0).round() / 10.0
 }
 
-fn log_spatial_telemetry(reason: &str, telem: &SpatialTelemetry) {
-    let win = SpatialLogWindow::from_single(telem);
-    log_spatial_telemetry_window(reason, telem, &win);
-}
-
 fn log_spatial_telemetry_window(
     reason: &str,
     telem: &SpatialTelemetry,
-    win: &SpatialLogWindow,
+    win: &SpatialTurnWindow,
 ) {
     let tdoa = (telem.tdoa_samples * 100.0).round() / 100.0;
     let coh = (telem.coherence * 1000.0).round() / 1000.0;
@@ -284,9 +198,9 @@ fn log_spatial_telemetry_window(
             cap_imbalance_db = imb_db,
             out_rms_dbfs = out_rms,
             out_peak = out_peak,
-            cap_ch0_clips = win.cap_ch0_clips_delta,
-            cap_ch1_clips = win.cap_ch1_clips_delta,
-            post_clips = win.post_clips_delta,
+            cap_ch0_clips = win.cap_ch0_clip_delta(),
+            cap_ch1_clips = win.cap_ch1_clip_delta(),
+            post_clips = win.post_clip_delta(),
             cap_ch0_clips_total = telem.cap_ch0_clip_samples,
             cap_ch1_clips_total = telem.cap_ch1_clip_samples,
             post_clips_total = telem.post_clip_samples;
@@ -310,9 +224,9 @@ fn log_spatial_telemetry_window(
             imb_db,
             out_rms,
             out_peak,
-            win.cap_ch0_clips_delta,
-            win.cap_ch1_clips_delta,
-            win.post_clips_delta,
+            win.cap_ch0_clip_delta(),
+            win.cap_ch1_clip_delta(),
+            win.post_clip_delta(),
             telem.cap_ch0_clip_samples,
             telem.cap_ch1_clip_samples,
             telem.post_clip_samples
@@ -338,9 +252,9 @@ fn log_spatial_telemetry_window(
             cap_imbalance_db = imb_db,
             out_rms_dbfs = out_rms,
             out_peak = out_peak,
-            cap_ch0_clips = win.cap_ch0_clips_delta,
-            cap_ch1_clips = win.cap_ch1_clips_delta,
-            post_clips = win.post_clips_delta,
+            cap_ch0_clips = win.cap_ch0_clip_delta(),
+            cap_ch1_clips = win.cap_ch1_clip_delta(),
+            post_clips = win.post_clip_delta(),
             cap_ch0_clips_total = telem.cap_ch0_clip_samples,
             cap_ch1_clips_total = telem.cap_ch1_clip_samples,
             post_clips_total = telem.post_clip_samples;
@@ -363,9 +277,9 @@ fn log_spatial_telemetry_window(
             imb_db,
             out_rms,
             out_peak,
-            win.cap_ch0_clips_delta,
-            win.cap_ch1_clips_delta,
-            win.post_clips_delta,
+            win.cap_ch0_clip_delta(),
+            win.cap_ch1_clip_delta(),
+            win.post_clip_delta(),
             telem.cap_ch0_clip_samples,
             telem.cap_ch1_clip_samples,
             telem.post_clip_samples
@@ -761,6 +675,7 @@ impl RawClipQueue {
         }
     }
 
+    #[cfg(test)]
     fn take_counts(&mut self, max_frames: usize) -> (usize, usize, usize) {
         let (c0, c1, take, _, _) = self.take_counts_and_peaks(max_frames);
         (c0, c1, take)
@@ -1621,8 +1536,8 @@ mod tests {
             aec_erle_db: None,
             ..SpatialTelemetry::default()
         };
-        log_spatial_telemetry("aec_erle_ready", &active);
-        log_spatial_telemetry("idle_heartbeat", &idle);
+        log_spatial_telemetry_window("aec_erle_ready", &active, &SpatialTurnWindow::from_telemetry(active));
+        log_spatial_telemetry_window("idle_heartbeat", &idle, &SpatialTurnWindow::from_telemetry(idle));
 
         let entries: Vec<Entry> = store
             .lock()
@@ -1696,9 +1611,9 @@ mod tests {
             .poll_with_window(t0, &quiet, false)
             .expect("first idle heartbeat");
         assert_eq!(r0, "idle_heartbeat");
-        assert_eq!(w0.cap_ch0_clips_delta, 0);
-        assert_eq!(w0.cap_ch1_clips_delta, 0);
-        assert_eq!(w0.post_clips_delta, 0);
+        assert_eq!(w0.cap_ch0_clip_delta(), 0);
+        assert_eq!(w0.cap_ch1_clip_delta(), 0);
+        assert_eq!(w0.post_clip_delta(), 0);
         assert_eq!(w0.max_cap_imbalance_db, 0.0);
 
         // Transient burst at t0 + 1 s clips ch0 & post-processing with 14 dB imbalance, then
@@ -1728,9 +1643,9 @@ mod tests {
             .poll_with_window(t0 + Duration::from_secs(5), &settled, false)
             .expect("clipping in window must accelerate cadence to bounded 5 s active_heartbeat");
         assert_eq!(r1, "active_heartbeat");
-        assert_eq!(w1.cap_ch0_clips_delta, 42);
-        assert_eq!(w1.cap_ch1_clips_delta, 0);
-        assert_eq!(w1.post_clips_delta, 19);
+        assert_eq!(w1.cap_ch0_clip_delta(), 42);
+        assert_eq!(w1.cap_ch1_clip_delta(), 0);
+        assert_eq!(w1.post_clip_delta(), 19);
         assert!((w1.max_cap_ch0_peak - 1.0).abs() < 1e-6);
         assert!((w1.max_out_peak - 1.0).abs() < 1e-6);
         assert!((w1.max_cap_imbalance_db - 14.0).abs() < 1e-4);
@@ -1743,9 +1658,9 @@ mod tests {
             .poll_with_window(t0 + Duration::from_secs(65), &settled, false)
             .expect("quiet post-rollover window must resume 60 s idle_heartbeat");
         assert_eq!(r2, "idle_heartbeat");
-        assert_eq!(w2.cap_ch0_clips_delta, 0);
-        assert_eq!(w2.cap_ch1_clips_delta, 0);
-        assert_eq!(w2.post_clips_delta, 0);
+        assert_eq!(w2.cap_ch0_clip_delta(), 0);
+        assert_eq!(w2.cap_ch1_clip_delta(), 0);
+        assert_eq!(w2.post_clip_delta(), 0);
         assert!(w2.max_cap_ch0_peak < 0.02);
         assert!(w2.max_out_peak < 0.02);
         assert_eq!(w2.max_cap_imbalance_db, 0.0);
