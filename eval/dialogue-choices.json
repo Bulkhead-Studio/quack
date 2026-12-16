@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "languages": ["en", "he", "ru"],
+  "scenes": {
+    "label": [
+      {"id":"animal_label", "screen":"quiz", "reply":"choice", "move":"select_answer", "number":2,
+       "text":["The duck.", "הברווז.", "Утка."]}
+    ],
+    "number": [
+      {"id":"animal_number", "screen":"quiz", "reply":"choice", "move":"select_answer", "number":3,
+       "text":["Answer number three.", "תשובה מספר שלוש.", "Ответ номер три."]}
+    ],
+    "listen": [
+      {"id":"replay_clue", "screen":"quiz", "reply":"choice", "move":"replay_sound",
+       "text":["Play that sound again.", "תשמיע שוב את הצליל.", "Повтори звук."]}
+    ],
+    "card": [
+      {"id":"hidden_card", "screen":"memory", "reply":"choice", "move":"flip_card", "number":2,
+       "text":["Card number two.", "קלף מספר שתיים.", "Карточка номер два."]}
+    ],
+    "branch": [
+      {"id":"story_branch", "screen":"story", "reply":"choice", "move":"choose_branch", "number":2,
+       "text":["Explore the meadow.", "לשדה הפרחים.", "На луг."]}
+    ]
+  },
+  "challenges": {
+    "unrelated": [
+      {"id":"timer_is_not_tiger", "screen":"quiz", "reply":"choice", "move":"timer_intent",
+       "text":["I want a timer please.", "אני רוצה טיימר בבקשה.", "Мне нужен таймер, пожалуйста."]}
+    ]
+  }
+}

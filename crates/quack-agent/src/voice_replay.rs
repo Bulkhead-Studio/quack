@@ -6,6 +6,7 @@
 //! Tool arguments and transcripts stay private in fixture mode.
 
 mod catalog;
+mod choice;
 
 use crate::voice::room::{Admission, MAX_RECOGNITION_WAIT_MS, admit, recognition_budget_ms};
 use crate::voice::{
@@ -346,6 +347,7 @@ struct SpikeCapture {
     interrupt_ms: Option<u64>,
     track: Option<catalog::Target>,
     dialogue: bool,
+    choice_only: bool,
     playout_until: Option<Instant>,
     playout_samples: u64,
     followup: bool,
@@ -639,6 +641,17 @@ impl SpikeCapture {
                         | VoiceEvent::TurnComplete
                 ) {
                     self.observe_response(ms);
+                    if self.choice_only {
+                        // The displayed game owns the move. A provider proposal is
+                        // never a transcript and never changes the fixture state.
+                        if let VoiceEvent::ToolCall { call_id, .. } = event {
+                            session
+                                .settle_tool_call_batch(&[call_id])
+                                .await
+                                .map_err(|_| "tool_reply_failed")?;
+                        }
+                        continue;
+                    }
                 }
                 match event {
                     VoiceEvent::InputSpeechStarted => self.observe_onset(false, ms),
@@ -661,8 +674,13 @@ impl SpikeCapture {
                             self.last_input_text_ms = Some(ms);
                         }
                         self.observe_admission(false, ms);
+                        if self.choice_only && self.final_input_text_ms.is_some() {
+                            return Ok(());
+                        }
                     }
-                    VoiceEvent::InputDelegated => self.observe_admission(true, ms),
+                    VoiceEvent::InputDelegated if !self.choice_only => {
+                        self.observe_admission(true, ms)
+                    }
                     VoiceEvent::AudioPcm24k(chunk) if !chunk.is_empty() => {
                         self.record_audio(&chunk, ms)?;
                         if !self.dialogue {
@@ -1180,6 +1198,8 @@ async fn collect_spike(
 struct Recording {
     wav: String,
     #[serde(default)]
+    screen: Option<choice::Screen>,
+    #[serde(default)]
     interrupt_after_ms: Option<u64>,
     #[serde(default)]
     expected_query: Option<String>,
@@ -1288,6 +1308,17 @@ fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Recording)>, &'static st
     if !(1..=8).contains(&cases.len()) {
         return Err("invalid_case_count");
     }
+    if cases.iter().any(|c| {
+        c.screen.is_some()
+            && (cases.len() != 1
+                || c.interrupt_after_ms.is_some()
+                || c.expected_query.is_some()
+                || c.must_say.is_some()
+                || c.reference.is_some()
+                || c.track.is_some())
+    }) {
+        return Err("invalid_manifest");
+    }
     if cases.last().is_some_and(|c| c.interrupt_after_ms.is_some())
         || cases.iter().any(|c| {
             c.interrupt_after_ms
@@ -1381,6 +1412,12 @@ pub async fn replay(
     write_replies: bool,
 ) -> Result<Value, &'static str> {
     let recordings = read_recordings(manifest)?;
+    let game = recordings[0]
+        .1
+        .screen
+        .as_ref()
+        .map(choice::Screen::frame)
+        .transpose()?;
     let sounds = std::sync::Arc::new(catalog::Sounds::new().map_err(|_| "fixture_setup_failed")?);
     let timers = std::sync::Arc::new(crate::state::TimerStore::default());
     let voice = match model {
@@ -1432,6 +1469,17 @@ pub async fn replay(
         .await
         .map_err(|_| "connect_timeout")??;
     let connect_ms = start.elapsed().as_millis() as u64;
+    if let Some(frame) = &game {
+        let sent = tokio::time::timeout(
+            Duration::from_secs(3),
+            session.send_silent_context(&choice::context(frame)),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            let _ = tokio::time::timeout(Duration::from_secs(3), session.close()).await;
+            return Err("fixture_setup_failed");
+        }
+    }
     let mut turns = Vec::new();
     let mut subject = String::new();
     let mut awaiting_answer = false;
@@ -1450,6 +1498,7 @@ pub async fn replay(
             interrupt_after_ms: case.interrupt_after_ms,
             track: case.track,
             dialogue: true,
+            choice_only: game.is_some(),
             followup: !turns.is_empty(),
             awaiting_answer,
             ..Default::default()
@@ -1477,6 +1526,8 @@ pub async fn replay(
             render_fixture(out_dir, turns.len(), &capture.pcm24k)?;
         }
         turns.push(json!({
+            "choice":game.as_ref().filter(|_| capture.admission.allows_reply()
+                && capture.final_input_text_ms.is_some()).map(|f|choice::resolve(f,&capture.input_transcript)),
             "device_prompt":session.device_prompt_count() > prompt_count,
             "recognition":speech_evidence(case.reference.as_deref(),&capture.input_transcript),
             "input_ms": audio_ms, "preroll_ms": 200,

@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "eval/dialogue.json"
 CREDITS = ROOT / "eval/dialogue-credits.json"
 INTERACTIONS = ROOT / "eval/dialogue-interactions.json"
+CHOICES = ROOT / "eval/dialogue-choices.json"
 MODELS = ("grok-voice-latest", "gpt-live-1.1-codex")
 RATE = 16000
 SCRIPTS = frozenset(("en", "he", "ru", "empty", "mixed", "out_of_household"))
@@ -369,8 +370,20 @@ def self_test():
     for broken in (dict(timer_state="empty"), dict(timer_state="running", timer_ok=False), {}):
         check.assertIn("wrong_timer_state", grade(lifecycle, dict(good, **broken), "en")["issues"])
     check.assertEqual(grade(lifecycle, dict(good, timer_state="running", timer_ok=True), "en")["issues"], [])
+    choices = dict(catalogue(json.loads(CHOICES.read_bytes())))
+    check.assertEqual(len(choices), 18)
+    for turns in choices.values():
+        [(choice, lang, _)] = turns
+        matched = dict(good, choice=dict(command=choice["move"], number=choice.get("number")),
+                       calls=[], first_tool_ms=None, first_audio_ms=None, output_ms=0,
+                       input_words=2, input_finals=1, last_input_text_ms=2680)
+        check.assertEqual(grade(choice, matched, lang)["projected_issues"], [])
+        for change in [dict(choice=None), dict(choice=dict(command="select_answer",number=4)),
+                       dict(input_finals=0), dict(held_back=True), dict(final_input_text_ms=5000),
+                       dict(error="response_timeout"), dict(admission="noise")]:
+            check.assertTrue(grade(choice, dict(matched, **change), lang)["projected_issues"])
     print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids), pronunciation_turns=18,
-                          interaction_turns=36)))
+                          interaction_turns=36, choice_turns=len(choices))))
     return 0
 
 
@@ -431,7 +444,38 @@ def turn_status(outcome):
     return "failed" if outcome["issues"] or outcome["projected_issues"] else "passed"
 
 
+def grade_choice(case, result):
+    """Recognition and resolution only. Never count a tool guess as the player's answer."""
+    errors, projected = [], []
+    decision = result.get("choice")
+    start = result["input_ms"] + result["preroll_ms"]
+    end = result["final_input_text_ms"]
+    ms = None if end is None else end - start
+    if result.get("error"):
+        errors.append("transport_error")
+    if not result.get("input_finals") or not result.get("input_words") or end is None:
+        errors.append("no_final_words")
+    if ms is not None and ms > 2200:
+        errors.append("slow_response")
+    if ms is not None and ms < -400:
+        errors.append("response_before_input_finished")
+    projected.extend(errors)
+    if result["held_back"] or result["admission"] != "heard":
+        projected.append("false_rejection")
+    expected = dict(command=case["move"], number=case.get("number"))
+    if (decision != expected or not isinstance(decision, dict)
+            or type(decision["number"]) is not type(expected["number"])):
+        projected.append("wrong_game_move")
+    return dict(issues=errors, projected_issues=projected, error=result.get("error"),
+                admission=result["admission"], input_class=result["input_class"],
+                move_matched="wrong_game_move" not in projected,
+                input_words=result.get("input_words"), input_finals=result.get("input_finals"),
+                response_ms=ms, projected_response_ms=ms)
+
+
 def grade(case, result, lang):
+    if case["reply"] == "choice":
+        return grade_choice(case, result)
     issues = []
     calls = result["calls"]
     ignore = case["reply"] == "ignore"
@@ -702,6 +746,9 @@ def run_scene(bundle, files, model, cli, state, turns, checker=None):
                              must_say=case.get("must_say")))
             if "interrupt_after_ms" in case:
                 feed[-1]["interrupt_after_ms"] = case["interrupt_after_ms"]
+            if "screen" in case:
+                # Only public board type and language cross into the client.
+                feed[-1] = dict(wav=name, screen=dict(game=case["screen"], lang=lang))
         path = directory / "feed.json"
         path.write_text(json.dumps(feed))
         env = {"PATH":"/usr/local/bin:/usr/bin:/bin", "QUACK_0DB_QA":"1", "TMPDIR":tmp}
@@ -799,12 +846,13 @@ def evaluate(args, spec):
     other = set(counts) - {"passed", "skipped_depleted"}
     status = "fail" if other else "skip" if counts.get("skipped_depleted") else "pass"
     print(json.dumps(dict(suite="quack-dialogue", version=spec["version"], model=args.model,
-                          profile="pronunciation" if args.pronunciation else "interactions" if args.interactions else "household",
+                          profile=args.profile,
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
                           client_sha256=digest(args.quackctl), connect_ms=stats(cold),
                           audio_check_model=ASR_SHA if checker else None,
-                          response_basis="voiced_audio_or_silent_action", cadence="simulated_playout",
-                          grading="wire_and_projection_v2",
+                          response_basis="final_recognition" if args.choices else "voiced_audio_or_silent_action",
+                          cadence="single_answer" if args.choices else "simulated_playout",
+                          grading="recognition_and_game_resolver" if args.choices else "wire_and_projection_v2",
                           raw_passed=sum(row.get("issues") == [] for row in records),
                           raw_behavior_passed=sum(row["status"] in ("failed","passed") and
                                                   not set(row["issues"]) - {"slow_response"} for row in records),
@@ -829,6 +877,8 @@ def main():
     mode.add_argument("--audit-inputs", action="store_true", help="Offline speech recognition of the fixture corpus")
     parser.add_argument("--asr-dir", type=Path, help="Local whisper-cli and pinned model for independent audio evidence")
     profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--choices", action="store_true",
+                        help="Score 18 independent live recognition and game resolver cases on synthetic boards")
     profiles.add_argument("--interactions", action="store_true",
                         help="Run the separate 36-turn interruption, cue, timer and recording tests")
     profiles.add_argument("--pronunciation", action="store_true",
@@ -842,7 +892,10 @@ def main():
     parser.add_argument("--scene", action="append", help="Limit to this scene, e.g. music-he (repeatable)")
     parser.add_argument("--json", action="store_true", help="Output is always JSON")
     args = parser.parse_args()
-    args.source = source = CREDITS if args.pronunciation else INTERACTIONS if args.interactions else SPEC
+    args.profile, args.source = (("choices", CHOICES) if args.choices else
+                                 ("pronunciation", CREDITS) if args.pronunciation else
+                                 ("interactions", INTERACTIONS) if args.interactions else ("household", SPEC))
+    source = args.source
     spec = json.loads(source.read_bytes())
     if args.self_test:
         return self_test()
