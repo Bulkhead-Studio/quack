@@ -804,7 +804,7 @@ fn lyric_fingerprint(lyrics: &SyncedLyrics) -> String {
     first_three.join("|")
 }
 
-fn split_raw_artists(raw: &str) -> Vec<String> {
+pub(crate) fn split_raw_artists(raw: &str) -> Vec<String> {
     // Split multi-artist metadata (e.g. Spotify Connect "Artist A, Artist B", "Artist A & Artist B",
     // "Artist A feat. Artist B") while preserving individual artist names cleanly.
     let mut work = raw.to_string();

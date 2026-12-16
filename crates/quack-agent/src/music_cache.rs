@@ -340,7 +340,17 @@ pub struct SpeculativePlayIntent {
 /// least 2 non-filler content words follow the play verb (`"play bohemian rhapsody"` ->
 /// `Some("bohemian rhapsody")`). Returns `None` for single-word tails or ambient sleep sounds.
 pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<SpeculativePlayIntent> {
-    let mut s = partial_transcript
+    let intent = extract_play_intent(partial_transcript)?;
+    // Speculation must never search for local ambient soundscapes. A final
+    // tool request with an explicit title and artist is different evidence.
+    if intent.query.split_whitespace().count() <= 3 && match_ambient_preset(&intent.query).is_some() {
+        return None;
+    }
+    Some(intent)
+}
+
+pub(crate) fn extract_play_intent(transcript: &str) -> Option<SpeculativePlayIntent> {
+    let mut s = transcript
         .trim()
         .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\''));
     if s.is_empty() {
@@ -357,8 +367,8 @@ pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<Specu
         "привет кряк ",
         "кряк ",
     ] {
-        if let Some(rest) = lower.strip_prefix(wake) {
-            let offset = s.len() - rest.len();
+        if lower.starts_with(wake) {
+            let offset = wake.len();
             if let Some(slice) = s.get(offset..) {
                 s = slice.trim_start();
             }
@@ -397,8 +407,8 @@ pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<Specu
 
     let mut tail = None;
     for prefix in PLAY_PREFIXES {
-        if let Some(rest) = lower_cmd.strip_prefix(prefix) {
-            let offset = s.len() - rest.len();
+        if lower_cmd.starts_with(prefix) {
+            let offset = prefix.len();
             if let Some(slice) = s.get(offset..) {
                 tail = Some(slice.trim());
                 break;
@@ -446,13 +456,6 @@ pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<Specu
         .filter(|w| !w.trim_matches(|c: char| !c.is_alphanumeric()).is_empty())
         .collect();
     if words.len() < 2 {
-        return None;
-    }
-
-    // Never waste catalog API searches on local ambient sleep soundscapes.
-    if match_ambient_preset(&cleaned).is_some()
-        && cleaned.to_lowercase().split_whitespace().count() <= 3
-    {
         return None;
     }
 

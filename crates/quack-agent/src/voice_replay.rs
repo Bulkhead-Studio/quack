@@ -209,11 +209,17 @@ fn fixture_tool_call(
     }
     let mut record = json!({"name": tool.name, "arguments": args});
     if let Some(expected) = expected {
-        let matched = ["query", "subject"].iter().any(|&key| {
-            arguments[key]
+        let matched = match name {
+            "music" => arguments["query"]
                 .as_str()
-                .is_some_and(|s| spike_query_matches(expected, s))
-        });
+                .is_some_and(|s| crate::music::matches_requested_song(expected, s)),
+            "sounds" => arguments["subject"]
+                .as_str()
+                .is_some_and(|s| spike_query_matches(expected, s)),
+            _ => arguments["query"]
+                .as_str()
+                .is_some_and(|s| spike_query_matches(expected, s)),
+        };
         record["query_match"] = json!(matched);
     }
     Ok(record)
@@ -304,6 +310,8 @@ fn fixture_connection_error(mut error: XaiLiveError) -> XaiLiveError {
 
 #[derive(Default)]
 struct SpikeCapture {
+    dialogue: bool,
+    playout_until: Option<Instant>,
     followup: bool,
     awaiting_answer: bool,
     admission: Admission,
@@ -364,6 +372,9 @@ impl SpikeCapture {
         }
         const FRAME: usize = 480;
         let offset = self.pcm24k.len() / FRAME * FRAME;
+        let now = Instant::now();
+        let queued = self.playout_until.unwrap_or(now).max(now);
+        self.playout_until = Some(queued + Duration::from_secs_f64(chunk.len() as f64 / 48_000.0));
         self.first_audio_ms.get_or_insert(ms);
         self.last_audio_ms = Some(ms);
         self.pcm24k.extend_from_slice(chunk);
@@ -393,6 +404,20 @@ impl SpikeCapture {
 
     fn finished(&mut self, wav: bool, since_sent: Duration) -> Result<bool, &'static str> {
         if let Some(done) = self.turn_complete_at {
+            if self.dialogue {
+                // Tools can complete locally and audio can arrive far faster than it
+                // plays. Observe the tail and leave a natural gap after simulated drain.
+                let settle = if self.first_audio_ms.is_none() || self.final_input_text_ms.is_none()
+                {
+                    Duration::from_millis(1_200)
+                } else {
+                    Duration::from_millis(350)
+                };
+                return Ok(done.elapsed() >= settle
+                    && self
+                        .playout_until
+                        .is_none_or(|t| Instant::now() >= t + Duration::from_millis(250)));
+            }
             // The final input transcript can arrive after response.done.
             return Ok(!wav
                 || (!self.input_transcript.is_empty() && self.end_of_speech_ms.is_some())
@@ -410,6 +435,18 @@ impl SpikeCapture {
             return Ok(true);
         }
         if since_sent >= Duration::from_secs(15) {
+            // A connected model may intentionally ignore an overheard remark. This
+            // is only an observation. The scenario decides if silence was correct.
+            if self.dialogue
+                && self.saw_input_speech()
+                && self.first_tool_ms.is_none()
+                && self.first_audio_ms.is_none()
+                && self.output_transcript.is_empty()
+                && self.completions == 0
+            {
+                self.silent_observation = true;
+                return Ok(true);
+            }
             return Err("response_timeout");
         }
         Ok(false)
@@ -424,6 +461,7 @@ impl SpikeCapture {
     ) -> Result<(), String> {
         let wav = matches!(input, SpikeInput::Wav { .. });
         let sent = std::sync::OnceLock::new();
+        let dialogue = self.dialogue;
         // Poll upload and receive independently. Cancelling next_event on every PCM
         // tick could lose a partially processed tool batch, and serial replay biases latency.
         let upload = async {
@@ -485,7 +523,9 @@ impl SpikeCapture {
                     VoiceEvent::InputDelegated => self.observe_admission(true, ms),
                     VoiceEvent::AudioPcm24k(chunk) if !chunk.is_empty() => {
                         self.record_audio(&chunk, ms)?;
-                        self.turn_complete_at = None;
+                        if !self.dialogue {
+                            self.turn_complete_at = None;
+                        }
                     }
                     VoiceEvent::OutputTranscript(t) => self.output_transcript.push_str(&t),
                     VoiceEvent::ToolCall {
@@ -510,7 +550,37 @@ impl SpikeCapture {
                                 tools,
                                 expected_query,
                                 ..
-                            } => fixture_tool_call(tools, &name, &arguments, expected_query)?,
+                            } => {
+                                let mut rec =
+                                    fixture_tool_call(tools, &name, &arguments, expected_query)?;
+                                if let Some(expected) = expected_query {
+                                    if name == "sounds"
+                                        && arguments.get("subject").is_none()
+                                        && matches!(
+                                            arguments["action"].as_str(),
+                                            Some("replay" | "different")
+                                        )
+                                    {
+                                        rec["query_match"] = json!(spike_query_matches(
+                                            expected,
+                                            last_played_subject
+                                        ));
+                                    }
+                                    if name == "music" {
+                                        let mut applied = arguments.clone();
+                                        crate::music::ground_song_query(
+                                            &name,
+                                            &mut applied,
+                                            &self.input_transcript,
+                                        );
+                                        rec["effective_query_match"] =
+                                            json!(applied["query"].as_str().is_some_and(|s| {
+                                                crate::music::matches_requested_song(expected, s)
+                                            }));
+                                    }
+                                }
+                                rec
+                            }
                         };
                         self.tool_calls.push(record);
                         let mut mock = crate::voice_openai_codex::mock_prod_facade_tool_response(
@@ -541,6 +611,8 @@ impl SpikeCapture {
                         {
                             if !self.tool_calls.is_empty() {
                                 self.premature_turn_completes += 1;
+                            } else if self.dialogue && self.saw_input_speech() {
+                                self.turn_complete_at = Some(Instant::now());
                             } else if wav {
                                 return Err("empty_response".into());
                             }
@@ -559,8 +631,23 @@ impl SpikeCapture {
                 }
             }
         };
-        tokio::try_join!(upload, drain)?;
-        Ok(())
+        let idle_uplink = async {
+            let mut ticks = tokio::time::interval(Duration::from_millis(SPIKE_FRAME_MS.into()));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                if sent.get().is_some() {
+                    session
+                        .send_pcm16_16k(&[0; SPIKE_FRAME_BYTES])
+                        .await
+                        .map_err(|_| "pcm_send_failed".to_string())?;
+                }
+            }
+        };
+        tokio::select! {
+            result = async { tokio::try_join!(upload, drain) } => result.map(|_| ()),
+            result = idle_uplink, if dialogue => result,
+        }
     }
 }
 
@@ -916,6 +1003,7 @@ pub async fn replay(
         };
         let audio_ms = pcm.len().div_ceil(crate::voice::PCM16_16K_BYTES_PER_MS) as u64;
         let mut capture = SpikeCapture {
+            dialogue: true,
             followup: !turns.is_empty(),
             awaiting_answer,
             ..Default::default()
@@ -944,6 +1032,7 @@ pub async fn replay(
             "first_input_text_ms":capture.first_input_text_ms, "final_input_text_ms":capture.final_input_text_ms,
             "first_audio_ms": capture.first_audio_ms, "first_tool_ms": capture.first_tool_ms,
             "first_voiced_ms":capture.first_voiced_ms, "voiced_ms":capture.voiced_ms,
+            "playout_until_ms":capture.playout_until.map(|d|d.saturating_duration_since(turn_started).as_millis() as u64),
             "last_audio_ms":capture.last_audio_ms, "clipped_samples":capture.clipped_samples,
             "turn_done_ms":capture.turn_complete_at.map(|t| t.duration_since(turn_started).as_millis() as u64),
             "input_class": crate::classify_transcript_script(&capture.input_transcript),
@@ -973,6 +1062,49 @@ mod spike_tests {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn dialogue_waits_for_audio_drain_and_distinguishes_ignored_speech_from_failure() {
+        let mut c = SpikeCapture {
+            dialogue: true,
+            end_of_speech_ms: Some(750),
+            ..Default::default()
+        };
+        assert_eq!(c.finished(true, Duration::from_secs(14)), Ok(false));
+        assert_eq!(c.finished(true, Duration::from_secs(15)), Ok(true));
+        assert!(c.silent_observation);
+        let mut tool = SpikeCapture {
+            dialogue: true,
+            end_of_speech_ms: Some(750),
+            first_tool_ms: Some(800),
+            ..Default::default()
+        };
+        assert_eq!(
+            tool.finished(true, Duration::from_secs(15)),
+            Err("response_timeout")
+        );
+        tool.turn_complete_at = Some(Instant::now());
+        assert_eq!(tool.finished(true, Duration::from_secs(1)), Ok(false));
+        tool.turn_complete_at = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(tool.finished(true, Duration::from_secs(3)), Ok(true));
+        tool.record_audio(&[1; 4800], 3100).unwrap();
+        assert_eq!(tool.finished(true, Duration::from_secs(3)), Ok(false));
+        tool.playout_until = Some(Instant::now() - Duration::from_millis(500));
+        assert_eq!(tool.finished(true, Duration::from_secs(4)), Ok(true));
+    }
+
+    #[test]
+    fn wrong_target_key_or_rejected_version_cannot_pass_dialogue() {
+        let tools = [ToolDefinition::new("sounds"), ToolDefinition::new("music")];
+        for (tool, args) in [
+            ("sounds", json!({"query":"bird"})),
+            ("music", json!({"subject":"bird"})),
+            ("music", json!({"query":"bird karaoke"})),
+        ] {
+            let call = fixture_tool_call(&tools, tool, &args, Some("bird")).unwrap();
+            assert_eq!(call["query_match"], false);
+        }
+    }
 
     #[test]
     fn admission_projection_never_relabels_a_late_or_already_delivered_reply() {

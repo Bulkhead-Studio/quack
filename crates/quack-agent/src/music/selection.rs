@@ -43,8 +43,28 @@ enum Match {
     Identifier,
 }
 
-fn words(raw: &str) -> Vec<String> {
-    let mut text = raw.to_lowercase();
+pub(super) fn words(raw: &str) -> Vec<String> {
+    use icu_normalizer::properties::{CanonicalDecomposition, Decomposed};
+    let fold = CanonicalDecomposition::new();
+    // Fold accents only on Latin bases. A blanket NFD strip also changes й to и.
+    let mut text: String = raw
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| {
+            if !c.is_ascii()
+                && let Decomposed::Expansion(base, _) = fold.decompose(c)
+                && base.is_ascii_alphabetic()
+            {
+                base
+            } else {
+                c
+            }
+        })
+        .collect();
+    for phrase in ["בהופעה חיה", "הופעה חיה", "живое исполнение", "живой звук"]
+    {
+        text = text.replace(phrase, "live");
+    }
     // Keep short words and repetitions. A Hebrew vowel point or a geresh inside
     // a name is not a word boundary, and Russian catalogues often omit the ё dots.
     text.retain(|c| {
@@ -67,13 +87,16 @@ fn contains_phrase(field: &[String], phrase: &[String]) -> bool {
 fn artist_matches(artist: &[String], wanted: &[String]) -> bool {
     // VEVO channels often join the artist's names. Match the entire compact
     // credit, never an arbitrary substring of a channel.
-    contains_phrase(artist, wanted)
+    (!wanted.is_empty() && artist == wanted)
         || matches!(artist, [name] if wanted.len() > 1
             && name.chars().eq(wanted.iter().flat_map(|w| w.chars())))
 }
 
 fn artist_link(word: &str) -> bool {
-    matches!(word, "by" | "של" | "מאת" | "בביצוע" | "от" | "исполняет")
+    matches!(
+        word,
+        "by" | "של" | "מאת" | "בביצוע" | "от" | "исполняет" | "группы"
+    )
 }
 
 fn after_link(words: &[String]) -> &[String] {
@@ -145,7 +168,7 @@ fn fields(query: &[String], title: &[String], artist: &[String]) -> Match {
     }
 }
 
-fn version(word: &str) -> Option<&'static str> {
+pub(super) fn version(word: &str) -> Option<&'static str> {
     Some(match word {
         "karaoke" | "קריוקי" | "קראוקי" | "караоке" => "karaoke",
         "cover" | "covers" | "קאבר" | "кавер" => "cover",
@@ -153,7 +176,10 @@ fn version(word: &str) -> Option<&'static str> {
             "instrumental"
         }
         "remix" | "רמיקס" | "ремикс" => "remix",
-        "live" | "לייב" | "лайв" => "live",
+        "acoustic" | "unplugged" | "אקוסטי" | "אקוסטית" | "акустика" | "акустическая" => {
+            "acoustic"
+        }
+        "live" | "לייב" | "лайв" | "концерт" | "концертная" => "live",
         "sped" | "nightcore" => "sped",
         "slowed" | "reverb" => "slowed",
         "8d" | "reaction" | "tribute" => "other",
@@ -235,8 +261,7 @@ fn broad(query: &[String], raw: &str) -> bool {
     let broad_word = |w: &String| OPEN_ENDED.contains(&w.as_str());
     // A genre followed by two unknown words could be the title of a
     // specific song. Require a genre ending or an explicit purpose.
-    query.len() == 1
-        || query.last().is_some_and(broad_word)
+    query.last().is_some_and(broad_word)
         || matches!(query, [a, b] if broad_word(a) || matches!(b.as_str(), "song" | "track" | "video"))
         || matches!(query, [.., a, b] if matches!((a.as_str(), b.as_str()), ("hip", "hop") | ("lo", "fi")))
         || query.windows(2).any(|p| {
@@ -297,7 +322,17 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         && (raw.contains("://")
             || raw.starts_with("spotify:track:")
             || tracks.iter().any(|t| t.track_id.eq_ignore_ascii_case(raw)));
-    let query = words(raw);
+    // Capture an explicit artist–title boundary before punctuation folding.
+    let separated = SEPARATORS
+        .iter()
+        .find_map(|sep| raw.split_once(sep))
+        .map(|(artist, title)| (words(artist), words(title)))
+        .filter(|(a, t)| !a.is_empty() && !t.is_empty());
+    let query = if let Some((artist, title)) = &separated {
+        [title.as_slice(), &["by".to_string()], artist.as_slice()].concat()
+    } else {
+        words(raw)
+    };
     let requested: Vec<_> = query.iter().filter_map(|w| version(w)).collect();
     let unmarked = (!requested.is_empty()).then(|| without_version(&query));
     let base = match unmarked.as_deref() {
@@ -339,6 +374,10 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         };
         let clean = words(&clean_title);
         let credit = words(&clean_artist);
+        let credits = crate::lyrics::split_raw_artists(&clean_artist)
+            .iter()
+            .map(|name| words(name))
+            .collect::<Vec<_>>();
         // A genre can itself be a song name. A known artist at the other end
         // rules out falling back to an arbitrary result for the entire batch.
         let anchored = titles_for(&query, &credit).next().is_some();
@@ -359,6 +398,11 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         let missing = requested.iter().any(|v| !offered.contains(v));
 
         let mut evidence = fields(&query, &title, &artist).max(fields(&query, &clean, &credit));
+        for component in &credits {
+            // An explicit co-credit counts as a performer. A substring of an
+            // unrelated longer band name is never an alternate performer.
+            evidence = evidence.max(fields(&query, &clean, component).min(Match::TitleAndArtist));
+        }
         if wanted_artist.is_some_and(|q| artist_matches(&credit, q)) {
             evidence = evidence.max(Match::Artist);
         }
@@ -371,6 +415,8 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             }
         }
         if !anchored
+            && separated.is_none()
+            && !query.iter().any(|word| artist_link(word))
             && !SEPARATORS.iter().any(|s| clean_title.contains(s))
             && contains_phrase(&clean, &query)
         {
@@ -381,6 +427,9 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         }
         if embedded(base, &track.title, !requested.is_empty()) {
             evidence = evidence.max(Match::EmbeddedCredits);
+        }
+        if separated.is_some() && evidence < Match::RepeatedTitle {
+            continue;
         }
 
         let quality = match evidence {
@@ -448,6 +497,143 @@ mod tests {
 
     fn pick(query: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
         ranked(query, Source::Catalog, tracks).into_iter().next()
+    }
+
+    #[test]
+    fn explicit_single_word_never_falls_through_to_an_unrelated_artist() {
+        for query in ["Meadow", "גחלילית", "Маяк"] {
+            for cache in [
+                Source::Catalog,
+                Source::Prefetch,
+                Source::Memory,
+                Source::Pinned,
+            ] {
+                assert!(
+                    ranked(query, cache, vec![song("Paper River", "Silver Valley")]).is_empty()
+                );
+                assert_eq!(
+                    ranked(query, cache, vec![song(query, "Silver Valley")]).len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_band_name_cannot_claim_an_explicit_credit() {
+        for query in [
+            "Meadow by Silver Valley",
+            "Silver Valley — Meadow",
+            "Meadow Silver Valley",
+        ] {
+            for cache in [
+                Source::Catalog,
+                Source::Prefetch,
+                Source::Memory,
+                Source::Pinned,
+            ] {
+                assert!(
+                    ranked(
+                        query,
+                        cache,
+                        vec![song("Meadow", "Silver Valley Orchestra")]
+                    )
+                    .is_empty()
+                );
+                let exact = song("Meadow", "Silver Valley");
+                let decoy = song("Meadow", "Silver Valley Orchestra");
+                assert_eq!(
+                    ranked(query, cache, vec![decoy, exact.clone()]),
+                    vec![exact]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_separators_bind_credits_before_word_order_ranking() {
+        let intended = song("Meadow", "Silver Valley");
+        let other = song("Valley Meadow", "Silver");
+        for query in [
+            "Silver Valley — Meadow",
+            "Silver Valley - Meadow",
+            "Silver Valley | Meadow",
+        ] {
+            for cache in [
+                Source::Catalog,
+                Source::Prefetch,
+                Source::Memory,
+                Source::Pinned,
+            ] {
+                assert!(ranked(query, cache, vec![other.clone()]).is_empty());
+                for choices in [
+                    vec![other.clone(), intended.clone()],
+                    vec![intended.clone(), other.clone()],
+                ] {
+                    assert_eq!(ranked(query, cache, choices), vec![intended.clone()]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn original_and_explicit_versions_are_order_independent_across_languages() {
+        for (title, artist, connector, alternate, marker) in [
+            (
+                "גחלילית",
+                "נטע רקיע",
+                "של",
+                "גחלילית (בהופעה חיה)",
+                "בהופעה חיה",
+            ),
+            (
+                "Meadow",
+                "Silver Valley",
+                "by",
+                "Meadow (Official Acoustic Video)",
+                "acoustic",
+            ),
+            (
+                "Маяк",
+                "Серебряная Долина",
+                "от",
+                "Маяк (живое исполнение)",
+                "живое исполнение",
+            ),
+        ] {
+            let query = format!("{title} {connector} {artist}");
+            let original = song(title, artist);
+            let other = song(alternate, artist);
+            for choices in [
+                vec![other.clone(), original.clone()],
+                vec![original.clone(), other.clone()],
+            ] {
+                assert_eq!(
+                    pick(&query, choices.clone()),
+                    Some(original.clone()),
+                    "{marker}"
+                );
+                assert_eq!(
+                    pick(&format!("{query} {marker}"), choices),
+                    Some(other.clone()),
+                    "{marker}"
+                );
+            }
+            assert!(pick(&query, vec![other]).is_none());
+        }
+    }
+
+    #[test]
+    fn latin_diacritics_fold_without_collapsing_distinct_cyrillic_letters() {
+        let record = song("Étoile", "Brönd");
+        for query in ["Etoile by Brond", "Etoile של Brönd", "Эtoile от Brond"] {
+            if query.starts_with('Э') {
+                assert!(pick(query, vec![record.clone()]).is_none());
+            } else {
+                assert_eq!(pick(query, vec![record.clone()]), Some(record.clone()));
+            }
+        }
+        assert_ne!(words("мой"), words("мои"));
     }
 
     #[test]

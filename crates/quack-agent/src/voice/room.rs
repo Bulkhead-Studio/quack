@@ -178,6 +178,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn named_song_requests_allow_foreign_spellings_within_household_commands() {
+        let langs = ["en".to_owned(), "he".to_owned(), "ru".to_owned()];
+        for request in [
+            "Play Étoile by Brönd",
+            "תנגן את Étoile של Brönd",
+            "Включи Étoile от Brönd",
+        ] {
+            assert_eq!(admit(request, &langs, true, false, false), Admission::Heard);
+        }
+        assert_eq!(
+            admit("Qué tal estás", &langs, true, false, false),
+            Admission::Noise
+        );
+    }
+
+    #[test]
     fn closed_answer_never_invites_other_peoples_conversation() {
         let langs = ["en".into(), "he".into(), "ru".into()];
         for text in [

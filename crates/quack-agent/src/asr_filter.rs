@@ -1026,7 +1026,10 @@ fn locale_suppression_reason(cleaned: &str, words: &[String], allowed: &AllowedS
     {
         return Some("disallowed_script");
     }
-    (has_unconfigured_accented_latin(words, allowed)
+    // A foreign spelling in a known media command is title metadata.
+    // Keep the language-specific phrase and unconfigured-script checks intact.
+    ((has_unconfigured_accented_latin(words, allowed)
+        && crate::music_cache::extract_play_intent(cleaned).is_none())
         || has_unconfigured_spanish_markers(cleaned, words, allowed)
         || has_unconfigured_italian_markers(words, allowed)
         || has_unconfigured_french_markers(words, allowed)

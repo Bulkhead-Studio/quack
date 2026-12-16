@@ -20,6 +20,7 @@ base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 flate2 = "1.1"
 futures-util = "0.3"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 log = { version = "0.4", features = ["kv_std"] }
 # Pure-Rust WebRTC (ICE/DTLS/SRTP/SCTP via rust-crypto, zero OpenSSL/aws-lc) + Opus codec

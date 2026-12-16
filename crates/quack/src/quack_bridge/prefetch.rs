@@ -126,62 +126,7 @@ impl SpeculativeMusicPrefetcher {
     }
 }
 
-/// Preserve an explicit title/artist boundary if the model elided a field or repeated
-/// the title. Never reinterpret discovery, corrections, unrelated wording or routing.
-pub(super) fn ground_song_query(name: &str, args: &mut serde_json::Value, heard: &str) {
-    if !((name == "music" && args["action"] == "play")
-        || (name == "music.play" && args["discover"] != true))
-    {
-        return;
-    }
-    let Some(query) = args["query"].as_str() else { return };
-    let Some(intent) = extract_speculative_play_intent(heard) else { return };
-    let Some((title, separator, artist)) = title_and_artist(&intent.query) else { return };
-    let tokens = |s: &str| {
-        s.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
-    };
-    let mut model = tokens(query);
-    let title_words = tokens(title);
-    let artist_words = tokens(artist);
-    if title_words.is_empty() || artist_words.is_empty() || model.is_empty() {
-        return;
-    }
-    let joined = [title_words.as_slice(), artist_words.as_slice()].concat();
-    if model != joined && model != title_words && model != artist_words {
-        model.dedup();
-        if model != joined {
-            return;
-        }
-    }
-    args["query"] = serde_json::Value::String(format!("{title}{separator}{artist}"));
-}
-
-fn title_and_artist(raw: &str) -> Option<(&str, &str, &str)> {
-    if raw.chars().count() > 160 || raw.contains([',', ';', '?', '!']) {
-        return None;
-    }
-    let lower = raw.to_lowercase();
-    let (index, separator) = [" by ", " של ", " от ", " в исполнении "]
-        .into_iter().find_map(|sep| lower.find(sep).map(|i| (i, sep)))?;
-    let title = raw.get(..index)?.trim();
-    let artist = raw.get(index + separator.len()..)?.trim();
-    let title = ["the song ", "the track ", "השיר ", "שיר ", "песню ", "трек "]
-        .into_iter()
-        .find_map(|prefix| lower.starts_with(prefix).then(|| title.get(prefix.len()..)).flatten())
-        .unwrap_or(title)
-        .trim();
-    if title.is_empty() || artist.is_empty() || matches!(title.to_lowercase().as_str(),
-        "a song" | "the song" | "song" | "songs" | "some songs" | "music" | "a track" |
-        "some music" | "something" | "anything" | "שיר" | "שירים" | "משהו" |
-        "מוזיקה" | "песню" | "песни" | "что-нибудь" | "музыку")
-    {
-        return None;
-    }
-    Some((title, separator, artist))
-}
+pub(super) use quack_agent::music::ground_song_query;
 
 #[cfg(test)]
 mod tests {
@@ -192,6 +137,13 @@ mod tests {
     fn kitchen_replay_keeps_the_requested_title_and_artist_once() {
         use serde_json::json;
         for (heard, model, want) in [
+            ("Play Rain by Violet", "Violet", "Rain by Violet"),
+            ("נגן ים של שמש", "שמש", "ים של שמש"),
+            ("Включи Море от Кино", "Кино", "Море от Кино"),
+            ("No, play the original Meadow by Silver Valley, without karaoke.", "Meadow Silver Valley karaoke", "Meadow by Silver Valley"),
+            ("לא, תנגן את הגרסה המקורית של שביל של הר ירוק, בלי קריוקי.", "שביל הר ירוק קריוקי", "שביל של הר ירוק"),
+            ("Нет, включи оригинал Маяк группы Тихая Вода, без караоке.", "Маяк Тихая Вода караоке", "Маяк группы Тихая Вода"),
+            ("Play Meadow by Silver Valley, not a cover.", "Meadow cover Silver Valley", "Meadow by Silver Valley"),
             ("Play the song Meadow by Silver Valley.", "Silver Valley", "Meadow by Silver Valley"),
             ("Play Meadow by Silver Valley", "Meadow Meadow Silver Valley", "Meadow by Silver Valley"),
             ("Play Meadow by Silver Valley on Spotify", "Meadow", "Meadow by Silver Valley"),

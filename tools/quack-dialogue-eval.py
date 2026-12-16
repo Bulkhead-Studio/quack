@@ -68,6 +68,14 @@ def self_test():
     check.assertIn("wrong_target", grade(song, play, "en")["issues"])
     play["calls"][0]["query_match"] = True
     check.assertEqual(grade(song, play, "en")["issues"], [])
+    sound = dict(reply="speech", call="sounds", action=["play"], query="duck", limit=6)
+    wrong = dict(good, calls=[dict(name="sounds", arguments={"action":"play","lang":"ru"},
+                                   query_match=False)])
+    check.assertCountEqual(grade(sound, wrong, "en")["issues"], ["wrong_target", "wrong_tool_language"])
+    correction = dict(play, calls=[dict(name="music", arguments={"action":"play"}, query_match=False,
+                                        effective_query_match=True)])
+    check.assertIn("wrong_target", grade(song, correction, "en")["issues"])
+    check.assertEqual(grade(song, correction, "en")["projected_issues"], [])
     check.assertEqual(grade(case, good, "en")["response_ms"], 1020)
     check.assertEqual(grade(case, good, "en")["first_text_ms"], -350)
     for bad in [dict(good, output_class="PRIVATE"), dict(good, output_ms=-1),
@@ -93,7 +101,8 @@ def self_test():
     for language in spec["languages"]:
         for scene in ("music", "essentials", "sounds", "background", "kitchen", "conversation"):
             check.assertIn(f"{scene}-{language}", scenes)
-    print(json.dumps(dict(status="pass", negative_controls=29, scenes=len(scenes), turns=47)))
+        check.assertEqual([case["query"] for case, _, _ in scenes["sounds-"+language]], ["duck"] * 3)
+    print(json.dumps(dict(status="pass", scenes=len(scenes), turns=47)))
     return 0
 
 
@@ -157,6 +166,8 @@ def grade(case, result, lang):
                 issues.append("wrong_" + key)
         if "query" in case and calls[0].get("query_match") is not True:
             issues.append("wrong_target")
+        if expected == "sounds" and args.get("lang") not in (None, lang):
+            issues.append("wrong_tool_language")
     if case["reply"] == "speech":
         if not spoken or result["first_voiced_ms"] is None:
             issues.append("no_speech")
@@ -180,6 +191,11 @@ def grade(case, result, lang):
     # The raw wire score is never rewritten. This projection only applies the
     # same input decision and wait window as the appliance, without device IO.
     projected = issues.copy()
+    if expected == "music" and len(calls) == 1 and calls[0]["name"] == "music":
+        if calls[0].get("effective_query_match") is True and "wrong_target" in projected:
+            projected.remove("wrong_target")
+        if calls[0].get("effective_query_match") is False and "wrong_target" not in projected:
+            projected.append("wrong_target")
     ready = latency
     if result["held_back"]:
         ready = None
@@ -198,6 +214,7 @@ def grade(case, result, lang):
                 admission=result["admission"], held_back=result["held_back"],
                 projected_issues=projected, projected_response_ms=ready,
                 **offsets, error=result["error"], voiced_ms=result["voiced_ms"], peak=result["peak"],
+                playout_ms=result["playout_until_ms"] - start if result.get("playout_until_ms") is not None else None,
                 clipped_samples=result["clipped_samples"], output_ms=result["output_ms"],
                 words=result["output_words"], calls=len(calls), response_ms=latency,
                 endpoint_ms=end - start if end is not None else None,
@@ -210,7 +227,13 @@ def catalogue(spec):
     for scene, cases in spec["scenes"].items():
         for n, primary in enumerate(languages if scene != "quiet" else ["none"]):
             turns = []
+            subject = None
             for case in cases:
+                if case.get("call") == "sounds":
+                    subject = case.get("query", subject)
+                    if not subject:
+                        raise ValueError("sound follow-up needs a prior subject")
+                    case = dict(case, query=subject)
                 k = (n + case.get("switch", 0)) % len(languages)
                 lang = languages[k] if "text" in case else "none"
                 turns.append((case, lang, case["text"][k] if "text" in case else ""))
@@ -371,7 +394,7 @@ def evaluate(args, spec):
     print(json.dumps(dict(suite="quack-dialogue", version=spec["version"], model=args.model,
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
                           client_sha256=digest(args.quackctl), connect_ms=stats(cold),
-                          response_basis="voiced_audio_or_silent_action",
+                          response_basis="voiced_audio_or_silent_action", cadence="simulated_playout",
                           behavior_passed=sum(row["status"] in ("failed","passed") and
                                               not set(row["issues"]) - {"slow_response"} for row in records),
                           projected_passed=sum(row.get("projected_issues") == [] for row in records),

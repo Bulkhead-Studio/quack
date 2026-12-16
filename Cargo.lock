@@ -4518,6 +4518,7 @@ dependencies = [
  "chrono",
  "flate2",
  "futures-util",
+ "icu_normalizer",
  "image",
  "log",
  "opus-pure",

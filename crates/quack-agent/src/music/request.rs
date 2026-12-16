@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Recover explicit title and performer constraints from the current utterance.
+//! This cannot start playback or change an action, provider or account. A rejected
+//! version does not become a positive search term on the next attempt.
+
+use super::selection::{version, words};
+use crate::music_cache::extract_play_intent;
+use serde_json::Value;
+
+const CREDIT_LINKS: [&str; 7] = [
+    " by ",
+    " של ",
+    " מאת ",
+    " от ",
+    " группы ",
+    " в исполнении ",
+    " בביצוע ",
+];
+
+fn trim_prefix<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
+    let lower = text.to_lowercase();
+    prefixes
+        .iter()
+        .find_map(|p| lower.starts_with(p).then(|| text.get(p.len()..)).flatten())
+        .unwrap_or(text)
+        .trim()
+}
+
+fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
+    if raw.chars().count() > 160 || raw.contains([';', '?', '!']) {
+        return None;
+    }
+    let split = raw.to_lowercase();
+    let head = [
+        ", without ",
+        " without ",
+        ", not ",
+        ", no ",
+        ", בלי ",
+        " בלי ",
+        ", ללא ",
+        " ללא ",
+        ", без ",
+        " без ",
+        ", не ",
+    ]
+    .iter()
+    .filter_map(|negation| {
+        let (main, rejected) = split.split_once(negation)?;
+        words(rejected)
+            .iter()
+            .any(|w| version(w).is_some())
+            .then_some(main.len())
+    })
+    .min()
+    .map(|i| raw.get(..i))
+    .unwrap_or(Some(raw))?
+    .trim_end_matches(',')
+    .trim();
+    if head.contains(',') {
+        return None;
+    }
+    let head = trim_prefix(
+        head,
+        &[
+            "the original ",
+            "original ",
+            "the song ",
+            "the track ",
+            "הגרסה המקורית של ",
+            "השיר ",
+            "שיר ",
+            "оригинал ",
+            "оригинальную версию ",
+            "песню ",
+            "трек ",
+        ],
+    );
+    let lower = head.to_lowercase();
+    let (i, connector) = CREDIT_LINKS
+        .iter()
+        .filter_map(|s| lower.rfind(s).map(|i| (i, *s)))
+        .max_by_key(|item| item.0)?;
+    let title = head.get(..i)?.trim();
+    let artist = head.get(i + connector.len()..)?.trim();
+    if title.is_empty()
+        || artist.is_empty()
+        || matches!(
+            title.to_lowercase().as_str(),
+            "a song"
+                | "the song"
+                | "song"
+                | "songs"
+                | "some songs"
+                | "music"
+                | "a track"
+                | "some music"
+                | "something"
+                | "anything"
+                | "שיר"
+                | "שירים"
+                | "משהו"
+                | "מוזיקה"
+                | "песню"
+                | "песни"
+                | "что-нибудь"
+                | "музыку"
+        )
+    {
+        return None;
+    }
+    Some((title, connector, artist))
+}
+
+fn is_connector(w: &str) -> bool {
+    matches!(
+        w,
+        "by" | "של" | "מאת" | "בביצוע" | "от" | "группы" | "исполняет"
+    )
+}
+
+pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
+    if !((name == "music" && args["action"] == "play")
+        || (name == "music.play" && args["discover"] != true))
+    {
+        return;
+    }
+    let Some(query) = args["query"].as_str() else {
+        return;
+    };
+    let Some(intent) = extract_play_intent(trim_prefix(heard, &["no, ", "לא, ", "нет, "]))
+    else {
+        return;
+    };
+    let Some((title, separator, artist)) = requested_pair(&intent.query) else {
+        return;
+    };
+    let title_words = words(title);
+    let artist_words = words(artist);
+    if title_words.is_empty() || artist_words.is_empty() {
+        return;
+    }
+    let mut model = words(query);
+    if model.is_empty() {
+        return;
+    }
+    let joined = [title_words.as_slice(), artist_words.as_slice()].concat();
+    let reversed = [artist_words.as_slice(), title_words.as_slice()].concat();
+    model.retain(|w| {
+        joined.contains(w)
+            || (!is_connector(w)
+                && version(w).is_none()
+                && !matches!(
+                    w.as_str(),
+                    "original" | "originally" | "version" | "оригинал" | "מקורי"
+                ))
+    });
+    if model != joined && model != reversed && model != title_words && model != artist_words {
+        model.dedup();
+        if model != joined && model != reversed {
+            return;
+        }
+    }
+    args["query"] = Value::String(format!("{title}{separator}{artist}"));
+}
+
+/// Exact token multiset, including repetitions, with only optional credit syntax.
+/// No extra versions, credits, translated substitutes or dropped names can pass.
+pub(crate) fn matches_requested_song(expected: &str, actual: &str) -> bool {
+    let mut expected = words(expected);
+    let mut actual = words(actual);
+    actual.retain(|w| !is_connector(w) || expected.contains(w));
+    expected.sort_unstable();
+    actual.sort_unstable();
+    !expected.is_empty() && expected == actual
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn music_grader_rejects_an_extra_version_with_both_names_present() {
+        for actual in [
+            "Meadow by Silver Valley",
+            "Silver Valley — Meadow",
+            "Meadow של Silver Valley",
+        ] {
+            assert!(matches_requested_song("Meadow Silver Valley", actual));
+        }
+        for extra in [
+            "cover",
+            "karaoke",
+            "караоке",
+            "קריוקי",
+            "acoustic",
+            "orchestra",
+            "Meadow",
+        ] {
+            assert!(!matches_requested_song(
+                "Meadow Silver Valley",
+                &format!("Meadow Silver Valley {extra}")
+            ));
+        }
+    }
+}

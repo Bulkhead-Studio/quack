@@ -45,6 +45,9 @@ use crate::youtube::{
 };
 
 mod selection;
+mod request;
+pub use request::ground_song_query;
+pub(crate) use request::matches_requested_song;
 use selection::Source;
 
 pub const DEFAULT_SPOTIFY_ZEROCONF_PORT: u16 = 57621;
