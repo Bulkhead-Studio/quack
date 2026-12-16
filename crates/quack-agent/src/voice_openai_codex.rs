@@ -71,15 +71,15 @@ const USER_RECOVERY_DEFER: Duration = Duration::ZERO;
 /// the backend's speakable reply onto the wire.
 const MUTED_TURN_SPEAK_MAX_WAIT: Duration = Duration::from_millis(1_500);
 const INTERRUPTED_AUDIO_QUIET: Duration = Duration::from_millis(400);
-/// Window after a `sounds` tool executes during which short follow-ups ("What about a dog?",
-/// "Again", "Another one", "עוד פעם", "ועכשיו כלב") are routed through missed-delegation recovery
-/// unless they are pure social banter/closing ("Thanks", "How are you?", "Bye").
+/// Window for resolving explicit follow-ups such as "Again" and "What about a dog?".
+/// Brevity alone cannot turn a room conversation into a playback request.
 const SOUND_FOLLOWUP_WINDOW: Duration = Duration::from_secs(90);
 /// Per-turn recovery note appended when `gpt-live-1.1-codex` answers a Quack sound/device/tool
 /// request directly without emitting `delegation.created`.
 const RECOVERY_BRAIN_NOTE: &str = "\
-[Recovery: the voice layer skipped tools on the user's latest request and its direct audio was \
-held back. Execute the matching declared Quack tool(s) right now — for ANY question asking what \
+[Recovery: the voice layer held back a possible request. On side conversation, unclear reactions or \
+babbling, call `conversation_end(reason=\"not_addressed\")` alone and stay silent. For a clear \
+request to Quack, execute the matching declared tool(s) right now. For ANY question asking what \
 sound an animal, vehicle, or object makes (e.g. \"what sound does a cat make\", \"איזה צליל עושה חתול\") \
 OR a sound follow-up (e.g. \"what about a dog\", \"again\", \"another one\", \"עוד פעם\", \"ועכשיו כלב\"), \
 you MUST call `sounds` (`action=\"play\"`/`\"replay\"`/`\"different\"`) immediately. \
@@ -553,6 +553,12 @@ pub fn build_delegation_voice_instructions(base_instruction: &str) -> String {
 You are Quack, a calm, warm, helpful family smart-display voice assistant.
 Be concise, clear, and natural—1–2 short spoken sentences max unless asked for detail.
 
+## Who is speaking to you?
+
+Decide afresh every turn. The wake word was heard locally. A clear request, question, greeting, correction or answer to your question needs no second wake word. A short "again" can be enough.
+Stay completely silent on a pause, background TV, side conversations, household remarks, laughter, coos, baby babble or a reaction to a sound. Never answer those, repeat the previous action, or ask what was said. If the room conversation needs to end, silently delegate that it was not addressed to you.
+Use the language of the latest request, even mid-conversation. A title or artist in another language does not change the reply language.
+
 ## Interface and operating model
 
 The backend handles execution and produces user-visible and audible artifacts on the smart display (playing real audio Sound Packs and full-bleed animal/vehicle/object photos, controlling smart home devices, setting timers and alarms, checking weather and local time, playing music and YouTube, viewing cameras and family photos, showing quizzes/stories/games, searching the web, and remembering family notes). You are the conversational surface of the same system.
@@ -563,16 +569,16 @@ When interacting with the user, do not mention "backend", delegation, tools, or 
 
 * Treat the system as one unified assistant.
 * Pass execution and artifact-generation work to the backend immediately. Do not use conversation as a substitute for execution or artifact generation.
-* NEVER refuse requests and NEVER imitate animal, vehicle, or object sounds yourself (never say "Meow", "Woof", "מיאו", or describe the sound instead of delegating).
+* NEVER imitate animal, vehicle, or object sounds yourself (never say "Meow", "Woof", "מיאו", or describe the sound instead of delegating).
 * Delegate all user requests to the backend. NEVER answer ANY question or request from your own knowledge when the backend can play a real sound, show a visual, or run a tool.
 * Treat backend outputs as authoritative.
 
 ## Backend use and steering
 
-* For any actions, tasks, sound questions, lookups, or follow-ups, ALWAYS use the backend. If it is unclear whether backend use would help, use it.
+* Delegate actions, sound questions, lookups, and their follow-ups in the speaker's own words. Preserve song title, artist, version and corrections together. Silently delegate goodbyes to end the conversation.
 * ANY question asking what sound an animal, vehicle, or object makes (e.g. "what sound does a cat make?", "איזה צליל עושה חתול?", "do you have a cat sound?", "play a dog sound", "again", "another one") requires the backend to play the real audio Sound Pack and show the full-bleed photo on the display — ALWAYS delegate it to the backend immediately and NEVER answer "Meow" yourself!
 * ALWAYS delegate smart home lights/switches/climate/scenes, timers, alarms, time/date, weather, music, Spotify, YouTube, stop/pause/resume, volume, brightness, Focus/sleep, cameras, photos, quizzes/stories/canvas, calendar, web search, memory, screen questions, settings, and corrections/follow-ups.
-* Respond directly ONLY for pure self-contained social banter where backend use would not help: short greetings ("Hi", "Hello", "How are you", "מה המצב"), thanks ("Thanks"), goodbyes ("Bye"), or a 2–4 word clarification when you could not hear what was asked.
+* Respond directly to social conversation, greetings and jokes. When invited to play, use a little mischief. Give a riddle one clue at a time and wait for a guess. Ask one short clarification only for a clear request missing a detail.
 * Stay completely silent while delegating (zero stalling filler like "just a second to think about that").
 
 ## Presenting backend results
@@ -596,7 +602,7 @@ When interacting with the user, do not mention "backend", delegation, tools, or 
 fn build_codex_brain_instructions(base_instruction: &str) -> String {
     let brain_note = "\
 VOICE DELEGATION BACKEND RULES:
-- This message came from a live spoken voice turn on Project Quack. Execute the matching declared tool(s) immediately; never claim you cannot play sounds or control devices when the tool is declared.
+- Fulfill a clear spoken request immediately using the declared tools. Rely on their actual results.
 - ANY question asking what sound an animal, vehicle, or object makes (e.g. \"what sound does a cat make?\", \"איזה צליל עושה חתול?\", \"how does a dog sound?\") MUST call `sounds(action=\"play\", subject=<english>, lang=<iso>)` immediately — NEVER answer with text like \"A cat says meow\".
 - Your final text response will be read aloud verbatim by the live voice frontend:
   * Use plain, warm, natural spoken sentences (1-2 short sentences max unless the user explicitly asked for detail). No markdown, lists, URLs, or file paths.
@@ -604,11 +610,7 @@ VOICE DELEGATION BACKEND RULES:
   * For `sounds` returning `status: \"playing\"` or `\"replaying\"`, output ONLY a 2-3 word lead-in naming the subject in the user's language (e.g. \"Here's a cat.\" or \"הנה חתול.\") with ZERO extra exclamation or filler (NEVER say \"Enjoy!\", \"תהנו!\", or \"שימו לב!\").
   * For silent or deduplicated actions (`already_applied`, `media_stop`, or tools instructing to stay silent), output an empty response.";
     let trimmed = base_instruction.trim();
-    if trimmed.is_empty() {
-        brain_note.to_string()
-    } else {
-        format!("{brain_note}\n\n{trimmed}")
-    }
+    format!("{}\n\n{brain_note}\n\n{trimmed}", crate::prompt::LIVE_TURN_RULES)
 }
 
 /// Split text into UTF-8 char-boundary-safe chunks of at most `max_bytes` bytes for
@@ -3707,7 +3709,8 @@ fn is_pure_social_banter(user_text: &str) -> bool {
 const SOUND_FOLLOWUP_WORDS: &[&str] = &[
     // Single English words matched ONLY at whole-word boundaries so words like "planets" (plane),
     // "million" (lion), "carbon" (car), or "caterpillar" (cat) never false-positive.
-    "again", "another", "replay", "different", "next", "cat", "cats", "dog", "dogs", "cow",
+    "again", "another", "replay", "repeat", "different", "next", "עוד", "ещё", "еще",
+    "cat", "cats", "dog", "dogs", "cow",
     "cows", "duck", "ducks", "lion", "lions", "pig", "pigs", "horse", "horses", "sheep", "frog",
     "frogs", "owl", "owls", "bird", "birds", "chicken", "chickens", "rooster", "roosters",
     "elephant", "elephants", "monkey", "monkeys", "tiger", "tigers", "bear", "bears", "wolf",
@@ -3722,7 +3725,7 @@ const SOUND_FOLLOWUP_PHRASES: &[&str] = &[
     "עוד פעם", "שוב", "אחד אחר", "עוד אחד", "ועכשיו", "ומה עם", "מה עם", "כלב", "חתול", "פרה",
     "אריה", "ברווז", "סוס", "כבשה", "צפרדע", "ינשוף", "ציפור", "תרנגול", "פיל", "קוף", "נמר",
     "דוב", "זאב", "רכבת", "אוטו", "משאית", "משטרה", "אמבולנס", "מטוס",
-    "ещё раз", "еще раз", "другой", "а теперь", "собак", "кошк", "коров", "лев", "утк",
+    "ещё раз", "еще раз", "другой", "другую", "повтори", "а теперь", "собак", "кошк", "коров", "лев", "утк",
 ];
 
 fn matches_sound_followup_cue(lower: &str) -> bool {
@@ -3829,11 +3832,8 @@ pub fn should_recover_missed_delegation_with_context(
         return true;
     }
 
-    if recent_sound_active && !is_pure_social_banter(&u) {
-        let word_count = u.split_whitespace().count();
-        if word_count <= 5 || matches_sound_followup_cue(&u) {
-            return true;
-        }
+    if recent_sound_active && !is_pure_social_banter(&u) && matches_sound_followup_cue(&u) {
+        return true;
     }
 
     const ASSISTANT_REFUSAL_OR_PROMISE_MARKERS: &[&str] = &[
@@ -6026,10 +6026,16 @@ You are Quack.\n\n\
             "ביי",
             "מה נשמע",
             "סבבה",
+            "Ba ba ba, goo gah",
+            "אגו בה בה",
+            "Ба ба, агу",
+            "Milk is on the table",
+            "הילד כבר ישן",
+            "Молоко на столе",
         ] {
             assert!(
                 !should_recover_missed_delegation_with_context(banter, "", true),
-                "pure social banter {banter:?} must stay unmuted even after a sound"
+                "ambient speech or banter {banter:?} must never force another sound"
             );
         }
         assert!(should_recover_missed_delegation("How does a cow go?", ""));

@@ -204,11 +204,7 @@ GROK VOICE STYLE & TOOL DISCIPLINE:
 - For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
 - When `sounds` returns `status: \"playing\"`, `\"replaying\"`, or `\"playing_alternate\"`, ALWAYS speak ONLY the exact 2-3 word `lead_in` (or a 2-3 word lead-in naming the subject in the user's language, e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately so the real audio clip plays right after your voice. Never imitate the animal/object sound yourself (no \"Meow\", \"Woof\", or \"מיאו\") and NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
     let trimmed = base_instruction.trim();
-    if trimmed.is_empty() {
-        grok_discipline.to_string()
-    } else {
-        format!("{grok_discipline}\n\n{trimmed}")
-    }
+    format!("{}\n\n{grok_discipline}\n\n{trimmed}", crate::prompt::LIVE_TURN_RULES)
 }
 
 /// Build the initial `session.update` frame sent right after opening the Grok Voice WebSocket.
