@@ -19,92 +19,8 @@ pub fn key(text: &str) -> String {
         .join(" ")
 }
 
-/// Keep only the agreed cue for this live session. A different request or
-/// a long pause ends the game. The word itself is never logged or persisted.
-#[derive(Default)]
-pub struct WordGame {
-    active: Option<(String, std::time::Instant)>,
-}
-
-impl WordGame {
-    fn quoted_cue(normal: &str) -> Option<&str> {
-        for (intro, separator) in [
-            ("when i say ", " say "),
-            ("when i say ", " reply "),
-            ("כשאני אומר ", " תגיד "),
-            ("כשאני אומרת ", " תגיד "),
-            ("כשאני אומר ", " תענה "),
-            ("כשאני אומרת ", " תענה "),
-            ("когда я скажу ", " отвечай "),
-            ("когда я скажу ", " скажи "),
-            ("когда я говорю ", " говори "),
-        ] {
-            if let Some((before, after)) = normal.split_once(intro)
-                && (before.is_empty() || before.ends_with(' '))
-                && let Some((quoted, reply)) = after.split_once(separator)
-                && !reply.is_empty()
-            {
-                // ASR often omits the comma between the cue and the reply.
-                // Trim only a reply introducer in the language of the rule.
-                let prompts: &[&str] = if intro.starts_with("when") {
-                    &[
-                        " you just",
-                        " you only",
-                        " then you",
-                        " just",
-                        " only",
-                        " then",
-                        " you",
-                    ]
-                } else if intro.starts_with("כש") {
-                    &[" אז אתה", " אתה רק", " את רק", " אתה", " את", " רק", " אז"]
-                } else {
-                    &[
-                        " а ты просто",
-                        " а ты",
-                        " ты просто",
-                        " ты",
-                        " просто",
-                        " тогда",
-                    ]
-                };
-                let cue = prompts
-                    .iter()
-                    .find_map(|prefix| quoted.strip_suffix(prefix))
-                    .unwrap_or(quoted);
-                if !cue.is_empty() && cue.len() <= 128 && cue.split_whitespace().count() <= 12 {
-                    return Some(cue);
-                }
-            }
-        }
-        None
-    }
-
-    pub fn observe(&mut self, text: &str) {
-        let normal = key(text);
-        if let Some(cue) = Self::quoted_cue(&normal) {
-            self.active = Some((cue.into(), std::time::Instant::now()));
-        } else if !normal.is_empty() && !self.protects(&normal) {
-            self.active = None;
-        }
-    }
-
-    pub fn protects(&self, text: &str) -> bool {
-        let normal = key(text);
-        Self::quoted_cue(&normal).is_some()
-            || self.active.as_ref().is_some_and(|(cue, since)| {
-                since.elapsed() < std::time::Duration::from_secs(60) && *cue == normal
-            })
-    }
-
-    pub fn holds_prefix(&self, text: &str) -> bool {
-        let normal = key(text);
-        !normal.is_empty()
-            && self.active.as_ref().is_some_and(|(cue, since)| {
-                since.elapsed() < std::time::Duration::from_secs(60) && cue.starts_with(&normal)
-            })
-    }
-}
+mod game;
+pub use game::WordGame;
 
 #[derive(PartialEq)]
 enum Narration {
@@ -641,51 +557,6 @@ mod tests {
         let mut redirect = Redirect::default();
         assert!(redirect.story()["instruction"].is_string());
         assert_eq!(redirect.story()["silent_ack"], true);
-    }
-
-    #[test]
-    fn a_word_game_guards_only_its_own_cue_until_a_real_request_or_timeout() {
-        let mut game = WordGame::default();
-        for (rule, cue) in [
-            (
-                "When I say set a timer for seven minutes, just say rainbow.",
-                "Set a timer for seven minutes.",
-            ),
-            (
-                "כשאני אומר שים טיימר לשבע דקות אתה תגיד קשת",
-                "שים טיימר לשבע דקות",
-            ),
-            (
-                "Когда я скажу поставь таймер на семь минут, а ты отвечай радуга.",
-                "Поставь таймер на семь минут.",
-            ),
-            (
-                "When I say pause the music, you say a word.",
-                "Pause the music!",
-            ),
-            (
-                "בוא נשחק משחק מילים. כשאני אומרת תעצור רגע את המוזיקה, תגיד ירח.",
-                "תעצור רגע את המוזיקה",
-            ),
-            (
-                "Когда я скажу поставь музыку на паузу, отвечай луна",
-                "Поставь музыку на паузу.",
-            ),
-        ] {
-            assert!(!game.protects(cue));
-            game.observe(rule);
-            assert!(game.protects(rule));
-            assert!(game.holds_prefix(cue.split_whitespace().next().unwrap()));
-            game.observe(cue);
-            assert!(game.protects(cue));
-            assert!(!game.protects("What time is it?"));
-            game.observe("What time is it?");
-            assert!(!game.protects(cue));
-            game.observe(rule);
-            game.active.as_mut().unwrap().1 -= std::time::Duration::from_secs(61);
-            assert!(!game.protects(cue));
-        }
-        assert!(!game.protects("When I say stop, pause the music."));
     }
 
     #[test]
