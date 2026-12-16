@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+"""Group TurnTrace failures by recorded voice model and build, offline by default.
+
+Pipe quackctl traces --last 2000 --json or voice-traces.jsonl into this command.
+Only --live runs synthetic, silent spikes. Exit 1 for live failures, 2 for bad input.
+"""
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+# Exact wire IDs from voice*.rs. Never pass arbitrary trace strings to a process or report.
+SPIKES = {
+    "grok-voice-latest": "xai-voice-spike",
+    "gpt-live-1.1-codex": "codex-voice-spike",
+    **{prefix + model: "live-spike" for prefix in ("", "models/") for model in (
+        "gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview",
+        "gemini-2.5-flash-native-audio", "gemini-2.5-flash-native-audio-latest",
+        "gemini-2.5-flash-native-audio-preview-12-2025", "gemini-live-2.5-flash-native-audio",
+    )},
+}
+NON_SPEECH = {"touch", "timer", "alarm", "system", "companion", "proactive", "agent_turn"}
+SOUNDS = {"sounds.play", "sounds.replay", "sounds.different"}
+LAUNCH = SOUNDS | {"sounds.create", "canvas.show", "canvas.close", "youtube.play", "music.play"}
+QUERY = {
+    "clock.now", "sounds.search", "weather.get", "calendar.next", "web.search", "home.list",
+    "music.search", "youtube.search", "jobs.list", "timer.list", "device.status",
+    "memory.search", "memory.list", "memory.plays", "memory.favorites", "memory.variety",
+}
+ERROR_KINDS = {
+    "billing_depleted", "pcm24k_zero_dropout", "post_eos_timeout", "post_eos_no_response",
+    "go_away_interrupted", "timeout", "ssrf_blocked", "ws_reset", "tls_handshake",
+    "connect_failed", "ws_closed", "ws_1007", "ws_1011", "provider_error", "false_wake",
+}
+
+
+def duration(raw):
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([mhd]?)", raw.strip().lower())
+    if not match:
+        raise ValueError
+    seconds = float(match[1]) * {"m": 60, "h": 3600, "": 3600, "d": 86400}[match[2]]
+    if not 0 < seconds < math.inf:
+        raise ValueError
+    return seconds
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(pairs) != len(obj):
+        raise ValueError
+    return obj
+
+
+def traces(raw):
+    if not raw.strip():
+        raise ValueError
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_object)
+    except json.JSONDecodeError:
+        return [json.loads(line, object_pairs_hook=unique_object)
+                for line in raw.splitlines() if line.strip()]
+    if isinstance(data, dict):
+        if "traces" not in data:
+            return [data]
+        rows = data["traces"]
+        if "count" in data and (type(data["count"]) is not int or data["count"] != len(rows)):
+            raise ValueError
+        data = rows
+    if not isinstance(data, list):
+        raise ValueError
+    return data
+
+
+def issues(t):
+    """Mirror the structural detectors in quack-agent/src/health.rs, excluding fenced PCM."""
+    c = Counter()
+    status, kind = t["status"], t.get("error_kind")
+    if not isinstance(status, str) or not status or (kind is not None and not isinstance(kind, str)):
+        raise ValueError
+    if status not in {"ok", "cancelled", "interrupted", "not_addressed", "idle_timeout"}:
+        c[status if status in {"connection_error", "error", "self_echo"} else "other_status"] = 1
+    if kind and not (status == "cancelled" and kind == "connect_preempted"):
+        c[kind if kind in ERROR_KINDS else "other_error_kind"] = 1
+
+    for key in ("dropped_pcm_frames", "premature_turn_complete_count", "audio_chunks_pre_tool",
+                "audio_chunks_post_tool", "voice_sound_overlap_ms", "mic_open_during_sound_ms",
+                "first_audio_ms", "barge_in_ms"):
+        value = t.get(key)
+        if value is not None and (type(value) is not int or not 0 <= value < 2**64):
+            raise ValueError
+    for key in ("local_barge_in_retracted", "duplicate_tts_phrase", "wedged_resume_triggered",
+                "saw_input_transcript"):
+        if type(t.get(key, False)) is not bool:
+            raise ValueError
+    c["pcm_dropped_total"] = t.get("dropped_pcm_frames", 0)
+    c["premature_turn_complete"] = t.get("premature_turn_complete_count", 0)
+    for key in ("voice_sound_overlap", "mic_open_during_sound"):
+        if t.get(key + "_ms"):
+            c[key] = 1
+    for key in ("local_barge_in_retracted", "duplicate_tts_phrase"):
+        if t.get(key):
+            c[key] = 1
+    if t.get("wedged_resume_triggered") or "wedged" in (t.get("resume_fallback_reason") or "").lower():
+        c["wedged_resume"] = 1
+        if not t.get("saw_input_transcript"):
+            c["wedged_resume_without_transcript"] = 1
+    ratio = t.get("self_echo_ratio")
+    if ratio is not None:
+        if type(ratio) not in (int, float) or not math.isfinite(ratio):
+            raise ValueError
+        if ratio >= 0.5:
+            c["self_echo"] = 1
+
+    heard, reply = t.get("input_transcript_class"), t.get("output_transcript_class")
+    if "out_of_household" in (heard, reply):
+        c["out_of_household_asr"] = 1
+    audio, barge = t.get("first_audio_ms"), t.get("barge_in_ms")
+    if t.get("barge_in_source") == "local_vad" and None not in (audio, barge) and barge - audio < 2000:
+        c["sub2s_local_vad_barge_in"] = 1
+    pre, post = t.get("audio_chunks_pre_tool"), t.get("audio_chunks_post_tool")
+    audible = audio is not None or pre or post
+    empty = heard == "empty" or (heard is None and not t.get("saw_input_transcript") and reply is not None)
+    if status == "ok" and t.get("trigger") not in NON_SPEECH and empty:
+        if audible or reply not in (None, "empty"):
+            c["empty_said_reply"] = 1
+        if audible:
+            c["audible_empty_said_reply"] = 1
+
+    if not isinstance(t.get("tools", []), list):
+        raise ValueError
+    names, applied = set(), []
+    for tool in t.get("tools", []):
+        name = tool.get("tool")
+        names.add(name)
+        if type(tool["ok"]) is not bool:
+            raise ValueError
+        if not tool["ok"]:
+            c["tool_errors"] += 1
+        elif name in SOUNDS:
+            if (tool.get("status") or "").startswith(("play", "replay")):
+                applied.append("sounds.play")
+        elif name in LAUNCH:
+            applied.append(name)
+    c["duplicate_same_turn_tool"] = len(applied) - len(set(applied))
+    if pre and post:
+        if applied and names <= LAUNCH:
+            c["pre_post_duplicate_audio"] = 1
+        elif names & QUERY:
+            c["query_pre_post_speech"] = 1
+    return +c
+
+
+def summarize(raw, seconds, now):
+    groups = {}
+    early_only = Counter()
+    for t in traces(raw):
+        start = datetime.fromisoformat(t["started_at"].replace("Z", "+00:00"))
+        if not 0 <= (now - start).total_seconds() <= seconds:
+            continue
+        model, sha = t.get("voice_model_id"), t.get("git_sha")
+        model = model if isinstance(model, str) and model in SPIKES else None
+        valid_sha = isinstance(sha, str) and re.fullmatch("[a-fA-F0-9]{7,40}|[a-fA-F0-9]{64}", sha)
+        sha = sha.lower() if valid_sha else None
+        group = groups.setdefault((model, sha), dict(
+            voice_model_id=model, git_sha=sha, turns=0, affected_turns=0, counters=Counter()))
+        counts = issues(t)
+        group["turns"] += 1
+        group["counters"].update(counts)
+        if counts.keys() == {"sub2s_local_vad_barge_in"}:
+            early_only[model, sha] += 1
+        elif counts:
+            group["affected_turns"] += 1
+
+    # A quick interruption can be deliberate. health.rs warns at three per window.
+    for key, n in early_only.items():
+        if groups[key]["counters"]["sub2s_local_vad_barge_in"] >= 3:
+            groups[key]["affected_turns"] += n
+    rows = list(groups.values())
+    anonymous = [g for g in rows if g["voice_model_id"] is None]
+    models = {g["voice_model_id"] for g in rows if g["voice_model_id"] and g["affected_turns"]}
+    return dict(turns=sum(g["turns"] for g in rows), affected_turns=sum(g["affected_turns"] for g in rows),
+                unattributed_turns=sum(g["turns"] for g in anonymous),
+                unattributed_affected_turns=sum(g["affected_turns"] for g in anonymous),
+                groups=rows, affected_models=sorted(models), live={})
+
+
+def spike_result(model, process):
+    try:
+        report = json.loads(process.stdout, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        report = None
+    if report is not None and (not isinstance(report, dict) or report.get("model") != model):
+        return "invalid_report"
+    # INVARIANT: only provider diagnostics can signal depletion. Ignore transcripts,
+    # tool results, and the broad billing_depleted field label (which includes auth).
+    errors = report.get("errors", []) if report else []
+    if not isinstance(errors, list) or not all(isinstance(e, str) for e in errors):
+        return "invalid_report"
+    if process.returncode or errors:
+        detail = " ".join([process.stderr.decode(errors="replace"), *errors]).lower()
+        detail = re.sub(r"[_\s-]+", " ", detail)
+        if re.search(r"credentials unavailable|missing credentials|api key (?:not set|missing)", detail):
+            return "missing_credentials"
+        if re.search(r"refused sign in|unauthorized|unauthenticated|forbidden|invalid api key|"
+                     r"api key not valid|http (?:401|403)\b|permission denied", detail):
+            return "failed"
+        if re.search(r"\b(?:insufficient (?:quota|credits?)|out of credits|payment required|"
+                     r"exceeded your (?:current )?quota|billing depleted|resource exhausted|"
+                     r"(?:quota|credits?) (?:(?:are|is) )?(?:exhausted|depleted|exceeded)|"
+                     r"credit balance (?:is )?too low|http 402)\b", detail):
+            return "skipped_depleted"
+        return "failed"
+    if not report:
+        return "invalid_report"
+    if SPIKES[model] == "live-spike":
+        turns = report.get("turns")
+        if not isinstance(turns, list) or len(turns) != 3 or not all(isinstance(t, dict) for t in turns):
+            return "invalid_report"
+        ok = report.get("barge_in_passed") is True and all(t.get("passed") is True for t in turns)
+        for turn in turns:
+            calls = turn.get("tool_calls", [])
+            if not isinstance(calls, list) or any(not isinstance(call, dict) or call.get("ok") is not True
+                                                  for call in calls):
+                return "failed"
+    else:
+        stats = report.get("audio_stats")
+        samples = stats.get("sample_count") if isinstance(stats, dict) else None
+        if type(samples) is not int or "errors" not in report:
+            return "invalid_report"
+        ok = report.get("connected") is True and samples > 0
+    return "passed" if ok else "failed"
+
+
+def spike(model, quackctl, state_dir, environ):
+    # quackctl's defaults use synthetic fixtures, no playback, and mock home tools.
+    command = SPIKES[model]
+    try:
+        with tempfile.TemporaryDirectory(prefix="quack-field-") as scratch:
+            argv = [os.path.abspath(quackctl), command, "--model", model, "--out-dir", scratch]
+            env = {"PATH": os.defpath, "QUACK_0DB_QA": "1", "TMPDIR": scratch}
+            if command == "live-spike":
+                if "GEMINI_API_KEY" in environ:
+                    env["GEMINI_API_KEY"] = environ["GEMINI_API_KEY"]
+            else:
+                argv += ["--state-dir", os.path.abspath(state_dir)]
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                                    cwd=scratch, env=env, timeout=150)
+            return spike_result(model, result)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except OSError:
+        return "unavailable"
+
+
+def run_live(report, quackctl, state_dir, environ):
+    results = report["live"]
+    for model in report["affected_models"]:
+        results[model] = spike(model, quackctl, state_dir, environ)
+    return int(any(status not in {"passed", "skipped_depleted"} for status in results.values()))
+
+
+def read_input():
+    def timeout(*_):
+        raise TimeoutError
+
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(30)
+    try:
+        limit = 64 * 1024 * 1024
+        data = sys.stdin.buffer.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError
+        return data.decode("utf-8")
+    finally:
+        signal.alarm(0)
+
+
+def self_test():
+    from unittest import TestCase
+    from unittest.mock import patch
+
+    check = TestCase()
+    now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    xai, codex, gemini = "grok-voice-latest", "gpt-live-1.1-codex", "models/gemini-4-live"
+    clean = "models/gemini-3.8-live"
+    base = dict(started_at="2026-01-02T01:00:00+02:00", status="ok", git_sha="ccc7dac",
+                scrubbed_summary="PRIVATE")
+    rows = [
+        dict(base, voice_model_id=xai, dropped_pcm_frames=30, error_kind="pcm24k_zero_dropout"),
+        dict(base, voice_model_id=xai, git_sha="abc1234", local_barge_in_retracted=True),
+        dict(base, voice_model_id=codex, status="connection_error", error_kind="billing_depleted"),
+        dict(base, voice_model_id=gemini, input_transcript_class="empty", first_audio_ms=0),
+        dict(base, voice_model_id=clean, input_transcript_class="empty", suppressed_audio_chunks=2),
+        dict(base, voice_model_id=clean, status="error", started_at="2026-01-01T17:59:00Z"),
+        dict(base, voice_model_id="grok-voice-PRIVATE", git_sha="PRIVATE", error_kind="PRIVATE"),
+        dict(base, model=clean, resume_fallback_reason="Wedged", tools=[dict(tool="PRIVATE", ok=False)]),
+    ]
+    report = summarize(json.dumps(dict(count=len(rows), traces=rows)), duration("6h"), now)
+    check.assertEqual(report, summarize("\n".join(map(json.dumps, rows)), duration("360m"), now))
+    check.assertEqual(report["affected_models"], sorted([xai, codex, gemini]))
+    check.assertEqual((report["turns"], report["affected_turns"], report["unattributed_affected_turns"]),
+                      (7, 6, 2))
+    check.assertEqual(len(report["groups"]), 7)
+    counters = sum((g["counters"] for g in report["groups"]), Counter())
+    check.assertEqual(counters["pcm_dropped_total"], 30)
+    for issue in ("pcm24k_zero_dropout", "local_barge_in_retracted", "connection_error",
+                  "billing_depleted", "audible_empty_said_reply", "tool_errors", "wedged_resume"):
+        check.assertEqual(counters[issue], 1)
+    spoken = dict(base, audio_chunks_pre_tool=2, audio_chunks_post_tool=1)
+    sound = dict(tool="sounds.play", ok=True, status="playing")
+    check.assertEqual(issues(dict(spoken, tools=[sound, sound])),
+                      {"pre_post_duplicate_audio": 1, "duplicate_same_turn_tool": 1})
+    check.assertEqual(issues(dict(spoken, tools=[dict(sound, status="ambiguous-miss")])), {})
+    check.assertEqual(issues(dict(spoken, tools=[dict(tool="clock.now", ok=True)])),
+                      {"query_pre_post_speech": 1})
+    early = dict(base, voice_model_id=clean, status="interrupted", first_audio_ms=100,
+                 barge_in_source="local_vad", barge_in_ms=2099)
+    for n, expected in ((2, 0), (3, 3)):
+        check.assertEqual(summarize(json.dumps([early] * n), 7200, now)["affected_turns"], expected)
+    for bad in ("", "PRIVATE", '{"traces":[null]}', '{"traces":[],"count":2}',
+                '{"status":"ok","status":"error"}', json.dumps(dict(base, started_at="invalid"))):
+        with check.assertRaises((ValueError, TypeError)):
+            summarize(bad, 3600, now)
+
+    def result(code=0, error="", **data):
+        return subprocess.CompletedProcess([], code, json.dumps(data).encode() if data else b"", error.encode())
+
+    depleted = result(1, "ChatGPT Live voice quota exhausted (HTTP 429): PRIVATE")
+    passed = result(model=xai, connected=True, errors=[], audio_stats={"sample_count": 16},
+                    output_transcript="PRIVATE")
+    failed = result(1, "PRIVATE", model=gemini, turns=[dict(passed=False)] * 3,
+                    barge_in_passed=True, transcript="quota exhausted")
+    with patch("subprocess.run", side_effect=[depleted, passed, failed]) as stub:
+        check.assertEqual(run_live(report, "quackctl", "state", {}), 1)
+        check.assertEqual(report["live"], {codex: "skipped_depleted", xai: "passed", gemini: "failed"})
+        check.assertEqual(stub.call_count, 3)
+        for call, model in zip(stub.call_args_list, report["affected_models"]):
+            scratch = call.kwargs["cwd"]
+            check.assertFalse(os.path.exists(scratch))
+            check.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
+            check.assertLessEqual(call.kwargs["timeout"], 150)
+            state = [] if model == gemini else ["--state-dir", os.path.abspath("state")]
+            check.assertEqual(call.args[0][1:], [SPIKES[model], "--model", model, "--out-dir", scratch, *state])
+    check.assertNotIn("PRIVATE", json.dumps(report))
+    check.assertEqual(spike_result(gemini, result(1, "GEMINI_API_KEY not set")), "missing_credentials")
+    check.assertEqual(spike_result(codex, passed), "invalid_report")
+    check.assertEqual(spike_result(xai, result()), "invalid_report")
+    check.assertEqual(spike_result(xai, result(1, "HTTP 403 quota exceeded")), "failed")
+    check.assertEqual(spike_result(gemini, result(1, "Your prepayment credits are depleted")),
+                      "skipped_depleted")
+    good = result(model=gemini, turns=[dict(passed=True)] * 3, barge_in_passed=True)
+    check.assertEqual(spike_result(gemini, good), "passed")
+    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("stub", 150)):
+        check.assertEqual(spike(codex, "stub", "state", {}), "timeout")
+    with patch("subprocess.run", side_effect=[depleted, passed]):
+        check.assertEqual(run_live(dict(affected_models=[codex, xai], live={}), "stub", "state", {}), 0)
+    print('{"self_test":"passed","failed":0}')
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--since", type=duration, default="24h", help="e.g. 6h, 30m, 7d (default 24h)")
+    parser.add_argument("--json", action="store_true", help="compact JSON")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live", action="store_true", help="probe each affected model once, silently")
+    mode.add_argument("--self-test", action="store_true", help="run offline synthetic checks")
+    parser.add_argument("--quackctl", metavar="PATH")
+    parser.add_argument("--state-dir", metavar="DIR", help="local OAuth state for Codex and xAI")
+    args = parser.parse_args()
+    if args.live:
+        if not args.quackctl or not args.state_dir:
+            parser.error("--live requires --quackctl PATH and --state-dir DIR")
+    elif args.quackctl is not None or args.state_dir is not None:
+        parser.error("--quackctl and --state-dir require --live")
+    if args.self_test:
+        return self_test()
+    try:
+        report = summarize(read_input(), args.since, datetime.now(timezone.utc))
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError, RecursionError):
+        print('{"error":"invalid_input"}')
+        return 2
+    code = run_live(report, args.quackctl, args.state_dir, os.environ) if args.live else 0
+    print(json.dumps(report, indent=None if args.json else 2, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
