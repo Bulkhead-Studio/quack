@@ -80,7 +80,7 @@ USAGE:
   quackctl backup <keygen [--rotate]|hash|export|restore> [--state-dir <dir>] [--config <path>] [--out <file>] [--in <file>] [--key <recovery_key>] [--no-packs]
   quackctl live-spike [--model <id>] [--out-dir <path>]
   quackctl codex-login [--state-dir <dir>]
-  quackctl voice-replay --model <id> --state-dir <dir> --cases <synthetic-manifest.json> --out-dir <new-dir>
+  quackctl voice-replay --model <id> --state-dir <dir> --cases <synthetic-manifest.json> --out-dir <new-dir> [--write-fixture-replies]
   quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>] [--input-wav <path>] [--followup-wav <path>] [--prod-facade]
   quackctl xai-login [--state-dir <dir>]
   quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>] [--prompt <text> | --input-wav <path> [--expected-query <words>]] [--with-sounds] [--prod-facade]
@@ -383,10 +383,11 @@ async fn run_cli() -> Result<(), String> {
             let get = |name| parse_flag(&args, name).filter(|v| !v.starts_with("--") && !v.is_empty())
                 .ok_or_else(|| format!("missing {name}"));
             let model = get("--model")?;
-            if args.len() != 9 { return Err("expected model, state-dir, cases and out-dir".into()); }
+            let write_replies = has_flag(&args, "--write-fixture-replies");
+            if args.len() != 9 + usize::from(write_replies) { return Err("expected model, state-dir, cases and out-dir".into()); }
             let report = quack_agent::voice_replay::replay(
                 Path::new(&get("--state-dir")?), Path::new(&get("--out-dir")?), &model,
-                Path::new(&get("--cases")?),
+                Path::new(&get("--cases")?), write_replies,
             ).await;
             match report {
                 Ok(r) => { println!("{r}"); Ok(()) }

@@ -12,10 +12,13 @@ from __future__ import annotations
 import argparse
 from array import array
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
 import random
+import re
+import unicodedata
 import subprocess
 import sys
 import tempfile
@@ -44,6 +47,8 @@ def summarize_call(call):
                          ("lang", ("en", "he", "ru")), ("reason", ("done", "not_addressed"))):
         if args.get(key) in options:
             row[key] = args[key]
+    if row["name"] == "timer" and type(args.get("duration_secs")) is int and 1 <= args["duration_secs"] <= 86400:
+        row["duration_secs"] = args["duration_secs"]
     for key in ("query_match", "effective_query_match"):
         if type(call.get(key)) is bool:
             row[key] = call[key]
@@ -56,9 +61,134 @@ def summarize_call(call):
     return row
 
 
+# Independent, local speech evidence. The recognizer only gets PCM and a language
+# code. Keep this separate from provider scores: short homophones are ambiguous.
+ASR_MODEL = "ggml-large-v3-turbo-q5_0.bin"
+ASR_SHA = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+
+
+def check_asr(root):
+    if not root or not (root / "whisper-cli").is_file() or not (root / ASR_MODEL).is_file():
+        raise ValueError("missing local recognizer")
+    with (root / ASR_MODEL).open("rb") as data:
+        if hashlib.file_digest(data, "sha256").hexdigest() != ASR_SHA:
+            raise ValueError("wrong local speech model")
+    return root.resolve()
+
+
+def words(raw):
+    marks = unicodedata.normalize("NFC", raw.casefold().replace("ё", "е"))
+    text = "".join(c for c in marks if not unicodedata.combining(c))
+    return re.findall(r"[^\W_]+", text)
+
+
+def distance(a, b):
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        nxt = [i]
+        for j, y in enumerate(b, 1):
+            nxt.append(min(row[j] + 1, nxt[-1] + 1, row[j - 1] + int(x != y)))
+        row = nxt
+    return row[-1]
+
+
+def decode(root, path, lang):
+    if lang not in ("en", "he", "ru") or path.is_symlink():
+        raise ValueError("unknown fixture language or file")
+    with wave.open(str(path), "rb") as w:
+        rate = w.getframerate()
+        if (w.getnchannels() != 1 or w.getsampwidth() != 2 or rate not in (16000, 24000)
+                or not 0 < w.getnframes() <= rate * 30):
+            raise ValueError("unrecognized fixture format")
+        audio = w.readframes(w.getnframes())
+    if rate != RATE:
+        audio = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "s16le",
+                                "-ar", "24000", "-ac", "1", "-i", "pipe:0", "-ar", "16000",
+                                "-f", "s16le", "pipe:1"], input=audio, capture_output=True,
+                               check=True, timeout=10).stdout
+    # Leading and trailing silence preserve consonants at word boundaries.
+    wav = io.BytesIO()
+    with wave.open(wav, "wb") as out:
+        out.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+        out.writeframes(bytes(6400) + audio + bytes(16000))
+    # The full encoder context matters even on short utterances. Shrinking
+    # it made the verifier itself repeat otherwise clean synthetic words.
+    r = subprocess.run([root / "whisper-cli", "-m", root / ASR_MODEL, "-nt", "-np", "-otxt",
+                        "-of", "-", "-nf", "-l", lang, "-t", "8", "-f", "-"],
+                       input=wav.getvalue(), capture_output=True, timeout=120, check=True)
+    return words(r.stdout.decode(errors="replace"))
+
+
+def assess_input(root, bundle, spec, manifest):
+    rows = []
+    for scene, turns in catalogue(spec):
+        for case, lang, reference in turns:
+            if not reference:
+                continue
+            name = lang + "-" + case["id"] + ".wav"
+            audio = bundle / name
+            if audio.is_symlink() or digest(audio) != manifest["files"][name]:
+                raise ValueError("stale audio")
+            expected, heard = words(reference), decode(root, audio, lang)
+            matched = all(w in heard for w in words(case["query"])) if case.get("track") else None
+            group = ("coos" if case["id"] == "coo" else case.get("effect")
+                     or ("noise" if case.get("noise") else "clean"))
+            rows.append(dict(scene=scene, id=case["id"], lang=lang, group=group,
+                             reference_words=len(expected), heard_words=len(heard),
+                             edits=distance(expected, heard), matched_credits=matched))
+    return rows
+
+
+def spoken_target(case, lang, tokens):
+    """Look for the requested word or simulated receipt value, never a provider transcript."""
+    if case.get("must_say"):
+        options = (case["must_say"],)
+    elif case.get("call") == "clock_now":
+        options = ("12", "twelve", "noon", "midday", "שתים עשרה", "שתיים עשרה", "двенадцать", "полдень")
+    elif case.get("call") == "weather":
+        options = ("24", "twenty four", "עשרים וארבע", "двадцать четыре")
+    elif case.get("call") == "timer" and case.get("duration_secs") in (180, 240):
+        options = (("3", "three", "שלוש", "לשלוש", "три") if case["duration_secs"] == 180
+                   else ("4", "four", "ארבע", "לארבע", "четыре"))
+    elif case.get("call") == "sounds" and case.get("action") == ["play"]:
+        options = {"duck": ("duck", "ברווז", "утка"), "cat": ("cat", "חתול", "кошка", "кот"),
+                   "dog": ("dog", "כלב", "собака")}.get(case.get("query"), ())
+    else:
+        return "unscored"
+    if not tokens:
+        return "no_recognition"
+    for raw in options:
+        target = words(raw)
+        if any(tokens[i:i + len(target)] == target for i in range(len(tokens))):
+            return "target_heard"
+    return "target_not_heard"
+
+
+def audit_reply(root, directory, index, case, lang):
+    wav = directory / "result" / f"reply-{index}.wav"
+    try:
+        if case["reply"] != "speech" or spoken_target(case, lang, []) == "unscored":
+            return "unscored"
+        if not wav.exists():
+            return "no_audio"
+        return spoken_target(case, lang, decode(root, wav, lang))
+    except (ValueError, OSError, EOFError, wave.Error, subprocess.SubprocessError):
+        return "recognizer_failed"
+    finally:
+        wav.unlink(missing_ok=True)
+
+
 def self_test():
     from unittest import TestCase
     check = TestCase()
+    check.assertEqual(distance(words("Hello world!"), words("world")), 1)
+    for cue in ("Tree", "עץ", "Дерево"):
+        check.assertEqual(spoken_target(dict(must_say=cue), "en", words(cue)), "target_heard")
+        check.assertEqual(spoken_target(dict(must_say=cue), "en", words(cue+"s")), "target_not_heard")
+    check.assertEqual(spoken_target(dict(call="timer", duration_secs=240), "en", words("three minutes")),
+                      "target_not_heard")
+    check.assertEqual(spoken_target(dict(call="weather"), "ru", words("Двадцать четыре градуса")),
+                      "target_heard")
     case = dict(call="timer", action=["set"], duration_secs=180, reply="speech")
     good = dict(input_ms=2000, preroll_ms=200, eos_ms=2600, first_audio_ms=3210,
                 first_tool_ms=2930, input_class="en", output_class="en", output_ms=800,
@@ -69,6 +199,9 @@ def self_test():
                 peak=1900, completions=1, premature=0, complete=True, quiet=False,
                 output_words=4, error=None, calls=[dict(name="timer", arguments={"action":"set","duration_secs":180})])
     check.assertEqual(grade(case, good, "en")["issues"], [])
+    check.assertEqual(grade(case, good, "en")["actions"][0]["duration_secs"], 180)
+    check.assertNotIn("duration_secs", summarize_call(dict(name="timer", arguments={"duration_secs":"PRIVATE"})))
+    check.assertNotIn("duration_secs", summarize_call(dict(name="other", arguments={"duration_secs":10})))
     dirty = dict(name="music", arguments=dict(action="play", query="PRIVATE", lang="PRIVATE"),
                  selection="no_match", input_shape=dict(words=3, title=True, artist=False, raw="PRIVATE"))
     multiple = grade(case, dict(good, calls=[dirty, dict(name="PRIVATE", arguments={})]), "en")
@@ -388,7 +521,7 @@ def prepare(spec, directory):
     print(json.dumps(dict(status="ready", fixtures=len(files), digest=digest(directory/"manifest.json"))))
 
 
-def run_scene(bundle, files, model, cli, state, turns):
+def run_scene(bundle, files, model, cli, state, turns, checker=None):
     """A fresh session per scene. Reuse the same session for every turn inside it."""
     with tempfile.TemporaryDirectory(prefix="quack-dialogue-") as tmp:
         directory = Path(tmp)
@@ -406,7 +539,8 @@ def run_scene(bundle, files, model, cli, state, turns):
         env = {"PATH":"/usr/local/bin:/usr/bin:/bin", "QUACK_0DB_QA":"1", "TMPDIR":tmp}
         try:
             result = subprocess.run([cli, "voice-replay", "--state-dir", state, "--model", model,
-                                     "--out-dir", directory/"result", "--cases", path],
+                                     "--out-dir", directory/"result", "--cases", path,
+                                     *(["--write-fixture-replies"] if checker else [])],
                                     env=env, capture_output=True, stdin=subprocess.DEVNULL, cwd=tmp,
                                     timeout=40+len(turns)*51)
             report = json.loads(result.stdout)
@@ -429,6 +563,9 @@ def run_scene(bundle, files, model, cli, state, turns):
                 not isinstance(reported, list) or not 0 < len(reported) <= len(feed) or
                 not all(valid_turn(turn) for turn in reported)):
             return {"error":"invalid_report"}
+        if checker:
+            for index, (t, (case, lang, _)) in enumerate(zip(reported, turns)):
+                t["checked_audio"] = audit_reply(checker, directory, index, case, lang)
         return report
 
 
@@ -443,6 +580,12 @@ def evaluate(args, spec):
     manifest = json.loads((bundle/"manifest.json").read_bytes())
     if manifest["spec"] != digest(SPEC):
         raise ValueError("stale fixtures")
+    checker = check_asr(args.asr_dir) if args.asr_dir or args.audit_inputs else None
+    if args.audit_inputs:
+        rows = assess_input(checker, bundle, spec, manifest)
+        print(json.dumps(dict(suite="fixture-recognition", fixture_digest=digest(bundle/"manifest.json"),
+                              model_sha256=ASR_SHA, turns=rows)))
+        return 0
     available = dict(catalogue(spec))
     selected = args.scene or [name for name in available if
                               args.suite == "all" or name.split("-")[0] in spec[args.suite]]
@@ -455,7 +598,7 @@ def evaluate(args, spec):
         turns = available[scene]
         if not unavailable:
             raw = run_scene(bundle, manifest["files"], args.model, args.quackctl.resolve(),
-                            args.state_dir.resolve(), turns)
+                            args.state_dir.resolve(), turns, checker)
             if not raw.get("error"):
                 cold.append(raw["connect_ms"])
                 strikes = 0
@@ -474,6 +617,8 @@ def evaluate(args, spec):
                     status = unavailable = turn["error"]
                 else:
                     outcome = grade(case, turn, lang)
+                    if checker:
+                        outcome["audio_check"] = turn["checked_audio"]
                     status = "failed" if outcome["issues"] else "passed"
             else:
                 status = status or unavailable or "missing_turn"
@@ -488,6 +633,7 @@ def evaluate(args, spec):
     print(json.dumps(dict(suite="quack-dialogue", version=spec["version"], model=args.model,
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
                           client_sha256=digest(args.quackctl), connect_ms=stats(cold),
+                          audio_check_model=ASR_SHA if checker else None,
                           response_basis="voiced_audio_or_silent_action", cadence="simulated_playout",
                           behavior_passed=sum(row["status"] in ("failed","passed") and
                                               not set(row["issues"]) - {"slow_response"} for row in records),
@@ -506,6 +652,8 @@ def main():
     mode.add_argument("--prepare", action="store_true", help="Generate synthetic speech with macOS say -o")
     mode.add_argument("--self-test", action="store_true", help="Offline grading with negative controls")
     mode.add_argument("--live", action="store_true", help="Use the specified signed-in test model only")
+    mode.add_argument("--audit-inputs", action="store_true", help="Offline speech recognition of the fixture corpus")
+    parser.add_argument("--asr-dir", type=Path, help="Local whisper-cli and pinned model for independent audio evidence")
     parser.add_argument("--model", choices=MODELS)
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--quackctl", type=Path)
@@ -523,11 +671,12 @@ def main():
     if args.prepare:
         prepare(spec, args.fixtures)
         return 0
-    if not (args.model and args.quackctl and args.state_dir):
+    if args.live and not (args.model and args.quackctl and args.state_dir):
         parser.error("--live requires --model, --state-dir and --quackctl")
     try:
         return evaluate(args, spec)
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError):
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError, EOFError,
+            wave.Error, subprocess.SubprocessError):
         print('{"status":"fail","error":"invalid_fixture_or_report"}')
         return 2
 

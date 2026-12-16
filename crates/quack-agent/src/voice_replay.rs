@@ -1030,6 +1030,35 @@ fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Recording)>, &'static st
         .collect()
 }
 
+/// Store only explicitly requested synthetic replies in the caller's new private
+/// directory. The dialogue evaluator removes it after independent local grading.
+fn render_fixture(out: &Path, index: usize, pcm: &[u8]) -> Result<(), &'static str> {
+    if pcm.is_empty() {
+        return Ok(());
+    }
+    if pcm.len() % 2 != 0 || pcm.len() > 30 * 48_000 {
+        return Err("invalid_output_audio");
+    }
+    let path = out.join(format!("reply-{index}.wav"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|_| "fixture_output_unavailable")?;
+    let samples: Vec<_> = pcm
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    std::io::Write::write_all(
+        &mut file,
+        &crate::sounds_pipeline::encode_pcm16_wav(&samples, 24_000, 1),
+    )
+    .map_err(|_| "fixture_output_unavailable")
+}
+
 /// Feed a bounded conversation to one session. The output describes the raw provider:
 /// separately tested application gates may suppress unaddressed audio before playback.
 pub async fn replay(
@@ -1037,6 +1066,7 @@ pub async fn replay(
     out_dir: &Path,
     model: &str,
     manifest: &Path,
+    write_replies: bool,
 ) -> Result<Value, &'static str> {
     let recordings = read_recordings(manifest)?;
     let voice = match model {
@@ -1118,6 +1148,9 @@ pub async fn replay(
             .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs())
             .max()
             .unwrap_or(0);
+        if write_replies {
+            render_fixture(out_dir, turns.len(), &capture.pcm24k)?;
+        }
         turns.push(json!({
             "input_ms": audio_ms, "preroll_ms": 200,
             "admission":capture.admission.label(), "grant_ms":capture.granted_ms,
@@ -1188,6 +1221,26 @@ mod spike_tests {
         assert_eq!(tool.finished(true, Duration::from_secs(3)), Ok(false));
         tool.playout_until = Some(Instant::now() - Duration::from_millis(500));
         assert_eq!(tool.finished(true, Duration::from_secs(4)), Ok(true));
+    }
+
+    #[test]
+    fn fixture_render_is_bounded_private_and_never_overwrites_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        render_fixture(out, 0, &[]).unwrap();
+        assert!(!out.join("reply-0.wav").exists());
+        render_fixture(out, 1, &[10; 480]).unwrap();
+        assert!(render_fixture(out, 1, &[0; 480]).is_err());
+        assert!(render_fixture(out, 2, &[1]).is_err());
+        let path = out.join("reply-1.wav");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[44..], &[10; 480]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
