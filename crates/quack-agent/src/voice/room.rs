@@ -104,20 +104,35 @@ fn repeated_reaction(text: &str) -> bool {
     let key = asr_match_text(text).to_lowercase();
     let mut ba = 0;
     let mut coo = 0;
+    let mut clipped = false;
+    let mut previous = "";
+    let mut repeats = 0;
     for token in key
         .split(|c: char| !c.is_alphabetic())
         .filter(|t| !t.is_empty())
     {
+        repeats += usize::from(previous == token);
+        previous = token;
         match token {
             "בא" | "בה" | "באא" | "ba" | "bah" | "ба" => ba += 1,
             "baba" | "баба" | "באבא" | "בהבה" => ba += 2,
             "goo" | "gu" | "go" | "gah" | "ga" | "גו" | "גה" | "גא" | "גוו" | "גוג" | "гу"
             | "га" | "агу" => coo += 1,
             "googo" | "googoo" | "гугу" | "גוגו" | "גאגא" => coo += 2,
+            // A clipped consonant can also be a word. Only count it in a
+            // longer pattern with two repetitions and both syllable groups.
+            "בב" | "בו" => {
+                ba += 1;
+                clipped = true;
+            }
+            "גב" | "גוב" | "גג" => {
+                coo += 1;
+                clipped = true;
+            }
             _ => return false,
         }
     }
-    ba >= 2 && coo >= 2
+    ba >= 2 && coo >= 2 && (!clipped || (ba + coo >= 5 && repeats >= 2))
 }
 
 /// Limit this veto to evidence of a declarative aside. A score based solely on
@@ -289,6 +304,70 @@ mod tests {
                 admit(text, &langs, true, false, false),
                 Admission::Heard,
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_repetitions_need_both_sound_groups_and_a_completed_statement() {
+        let langs = ["en".into(), "he".into(), "ru".into()];
+        // Two short bursts separated by a change in consonant. A recognizer can
+        // double the consonant or attach a stray final bet to each syllable.
+        for pattern in [
+            "בה בה בה, גב גב גה",
+            "בּב בּב בה, גו גו גו",
+            "בא בא בא גוב גוב",
+        ] {
+            assert_eq!(
+                admit(pattern, &langs, true, false, false),
+                Admission::Noise,
+                "{pattern}"
+            );
+            assert_eq!(
+                Admission::delegated_prefix(pattern, &langs, true, false),
+                Admission::Pending
+            );
+            for (followup, asked) in [(false, false), (true, true)] {
+                assert_eq!(
+                    admit(pattern, &langs, followup, asked, false),
+                    Admission::Heard
+                );
+            }
+            for extra in [
+                "כן",
+                "אבא",
+                "בוא",
+                "בוב",
+                "שוב",
+                "די",
+                "עוד",
+                "ברווז",
+                "Gaga",
+                "да",
+                "2",
+            ] {
+                assert_eq!(
+                    admit(&format!("{pattern} {extra}"), &langs, true, false, false),
+                    Admission::Heard,
+                    "{extra}"
+                );
+            }
+        }
+        for answer in [
+            "גב",
+            "בו",
+            "בא בא גב גב",
+            "בוב בוב בוב גו גו",
+            "אבא אבא גו גו גו",
+            "בוא בוא בוא גו גו גו",
+            "בו בו בו",
+            "בה בה בה גב גב גה?",
+            "הגב שלי כואב",
+        ] {
+            assert_eq!(
+                admit(answer, &langs, true, false, false),
+                Admission::Heard,
+                "{answer}"
             );
         }
     }
