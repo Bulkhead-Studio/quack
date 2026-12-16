@@ -490,6 +490,10 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     };
     let single_literal = labels.len() == 1 && requested.is_none();
     let wanted_artist = artist_request(&query);
+    // "by the" can introduce either a band or a phrase within a title.
+    // Only intact catalog fields can establish the latter reading.
+    let by_article =
+        separated.is_none() && labels.is_empty() && query.windows(2).any(|w| w == ["by", "the"]);
     let require_pair = separated.is_some()
         || (wanted_artist.is_none()
             && has_artist_link(&query)
@@ -628,7 +632,14 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         let alternate = !offered.is_empty();
         // An unseparated pair can absorb the connector into the wrong title.
         if require_pair && (evidence < Match::RepeatedTitle || evidence == Match::ExactPair) {
-            continue;
+            if !by_article
+                || !title.windows(3).any(|w| w[0] == "by" && w[1] == "the")
+                || !(title == query
+                    || query.strip_prefix(title.as_slice()) == Some(artist.as_slice()))
+            {
+                continue;
+            }
+            evidence = Match::Title;
         }
 
         let quality = match evidence {
@@ -658,8 +669,14 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     }
     // Only a stronger, explicitly separated match may resolve conflicting
     // assignments of the same words to different songs and performers.
+    let linked = require_pair
+        && matches
+            .iter()
+            .any(|(quality, _, _)| *quality > Match::Title);
     matches.retain(|(quality, _, _)| {
-        (*quality != Match::Broad || open_ended) && conflict.is_none_or(|level| *quality > level)
+        (*quality != Match::Broad || open_ended)
+            && conflict.is_none_or(|level| *quality > level)
+            && !(linked && *quality == Match::Title)
     });
     matches.sort_by_key(|(quality, _, _)| Reverse(*quality));
     let source = match source {
@@ -770,6 +787,35 @@ mod tests {
         ] {
             assert_only_recording(q, &song(title, artist), &song(q, "Another Band"));
         }
+    }
+
+    #[test]
+    fn literal_prepositions_in_titles_do_not_invent_an_artist() {
+        for (title, artist) in [
+            ("Stand by Your Man", "The Band"),
+            ("Paradise by the Dashboard Light", "The Band"),
+            ("Fly by Night", "The Band"),
+            ("Saved by the Bell", "The Band"),
+        ] {
+            let track = song(title, artist);
+            for query in [title.to_owned(), format!("{title} {artist}")] {
+                assert_eq!(
+                    pick(&query, vec![track.clone()]),
+                    Some(track.clone()),
+                    "{query}"
+                );
+            }
+        }
+        let credited = song("Harbor", "The Band");
+        assert!(pick("Harbor by The Band", vec![song("Harbor by The", "Band")]).is_none());
+        assert_eq!(
+            ranked(
+                "Harbor by The Band",
+                Source::Catalog,
+                vec![song("Harbor by The Band", "Unrelated"), credited.clone()]
+            ),
+            [credited],
+        );
     }
 
     #[test]

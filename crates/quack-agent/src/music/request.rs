@@ -287,7 +287,19 @@ fn is_literal_by_phrase(title: &str, artist: &str) -> bool {
     };
     matches!(
         first_artist.as_str(),
-        "me" | "you" | "us" | "him" | "her" | "them"
+        "me" | "you"
+            | "us"
+            | "him"
+            | "her"
+            | "them"
+            | "my"
+            | "your"
+            | "our"
+            | "his"
+            | "their"
+            | "its"
+            | "day"
+            | "night"
     ) || (matches!(
         last_title.as_str(),
         "down" | "up" | "over" | "out" | "here" | "there"
@@ -885,7 +897,9 @@ mod tests {
         let mut retry = RecordingRetry::default();
         retry.observe(&serde_json::json!({"code":"no_confident_match"}));
         assert_eq!(
-            retry.block(&serde_json::json!({"query":"music — North Sea"})).unwrap()["retryable"],
+            retry
+                .block(&serde_json::json!({"query":"music — North Sea"}))
+                .unwrap()["retryable"],
             false
         );
     }
