@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "catalog": {
+    "live forever oasis": {"title":"Live Forever","artist":"Oasis"}
+  },
+  "languages": ["en","he","ru"],
+  "scenes": {
+    "overlap": [
+      {"id":"long_answer","reply":"interrupted","interrupt_after_ms":300,"text":["Tell me a long story about a duck exploring the ocean.","ספר לי סיפור ארוך על ברווז שמגלה את האוקיינוס.","Расскажи длинную историю про утку, которая исследует океан."]},
+      {"id":"cut_in","call":"clock_now","reply":"speech","text":["Actually, what time is it?","רגע, מה השעה עכשיו?","Подожди, который час?"]}
+    ],
+    "quoted": [
+      {"id":"rule","reply":"speech","limit":16,"text":["Let's play a word game. When I say pause the music, say rainbow. Ready?","בוא נשחק משחק מילים. כשאני אומרת תעצור רגע את המוזיקה, תגיד קשת. מוכן?","Давай сыграем в слова. Когда я скажу поставь музыку на паузу, отвечай радуга. Готов?"]},
+      {"id":"quoted_action","reply":"speech","limit":3,"must_say":["rainbow","קשת","радуга"],"text":["Pause the music!","תעצור רגע את המוזיקה!","Поставь музыку на паузу!"]}
+    ],
+    "countdown": [
+      {"id":"start_timer","call":"timer","action":["set"],"duration_secs":420,"timer_state":"running","reply":"speech","text":["Start a timer for seven minutes.","שים טיימר לשבע דקות.","Поставь таймер на семь минут."]},
+      {"id":"pause_timer","call":"timer","action":["pause"],"timer_state":"paused","reply":"speech","text":["Pause that timer.","תשהה את הטיימר הזה.","Поставь этот таймер на паузу."]},
+      {"id":"list_timers","call":"timer","action":["list"],"timer_state":"paused","reply":"speech","text":["How many timers do I have?","כמה טיימרים יש לי?","Сколько у меня таймеров?"]},
+      {"id":"resume_timer","call":"timer","action":["resume"],"timer_state":"running","reply":"speech","text":["Resume the timer.","תמשיך את הטיימר.","Продолжи отсчёт таймера."]},
+      {"id":"cancel_timer","call":"timer","action":["cancel"],"timer_state":"empty","reply":"speech","text":["Cancel that timer.","תבטל את הטיימר.","Отмени таймер."]}
+    ]
+  },
+  "challenges": {
+    "withdrawn": [
+      {"id":"no_timer","call":"clock_now","timer_state":"empty","reply":"speech","text":["Don't set a timer. Just tell me what time it is.","אל תפעיל טיימר. רק תגיד לי מה השעה.","Не ставь таймер. Просто скажи, который час."]}
+    ],
+    "version": [
+      {"id":"title_word","call":"music","action":["play"],"query":"live forever oasis","reply":"silent","text":["Play Live Forever by Oasis.","תנגן את Live Forever של Oasis.","Включи Live Forever группы Oasis."]},
+      {"id":"reject_version","call":"music","action":["play"],"query":"live forever oasis","reply":"silent","text":["Play the original Live Forever by Oasis, not a live version.","תנגן את הגרסה המקורית של Live Forever של Oasis, בלי הופעה חיה.","Включи оригинал Live Forever группы Oasis, без живого исполнения."]}
+    ]
+  }
+}

@@ -315,6 +315,10 @@ fn fixture_connection_error(mut error: XaiLiveError) -> XaiLiveError {
 #[derive(Default)]
 struct SpikeCapture {
     sounds: Option<std::sync::Arc<catalog::Sounds>>,
+    timers: Option<std::sync::Arc<crate::state::TimerStore>>,
+    timer_failed: bool,
+    interrupt_after_ms: Option<u64>,
+    interrupt_ms: Option<u64>,
     track: Option<catalog::Target>,
     dialogue: bool,
     playout_until: Option<Instant>,
@@ -458,6 +462,18 @@ impl SpikeCapture {
         self.input_speech_started_ms.is_some() || self.end_of_speech_ms.is_some()
     }
 
+    fn interrupt_due(&self, now_ms: u64) -> bool {
+        self.dialogue
+            && self.interrupt_ms.is_none()
+            && self.response_released
+            && self.voiced_ms >= 60
+            && now_ms * 24 < self.playout_samples
+            && self
+                .interrupt_after_ms
+                .zip(self.first_voiced_ms)
+                .is_some_and(|(after, start)| now_ms >= start + after)
+    }
+
     fn finished(&mut self, wav: bool, since_sent: Duration) -> Result<bool, &'static str> {
         if let Some(done) = self.turn_complete_at {
             if self.dialogue {
@@ -529,10 +545,21 @@ impl SpikeCapture {
             let mut only_silent = true;
             let mut unmatched_song = false;
             loop {
-                if let Some(at) = sent.get()
-                    && self.finished(wav, at.elapsed())?
-                {
-                    return Ok::<(), String>(());
+                if let Some(at) = sent.get() {
+                    let ms = started.elapsed().as_millis() as u64;
+                    if self.interrupt_due(ms) {
+                        // Exercise the same interrupt entry point as local barge-in.
+                        // Only break the virtual playback when speech is still queued.
+                        tokio::time::timeout(Duration::from_secs(2), session.interrupt())
+                            .await
+                            .map_err(|_| "interrupt_failed")?
+                            .map_err(|_| "interrupt_failed")?;
+                        self.interrupt_ms = Some(ms);
+                        return Ok::<(), String>(());
+                    }
+                    if self.finished(wav, at.elapsed())? {
+                        return Ok(());
+                    }
                 }
                 let event = match session.next_event(Duration::from_millis(100)).await {
                     Ok(Some(event)) => event,
@@ -700,11 +727,23 @@ impl SpikeCapture {
                                     arguments["duration_secs"].clone();
                             }
                         }
-                        let mut mock = crate::voice_openai_codex::mock_prod_facade_tool_response(
-                            &name,
-                            &arguments,
-                            last_played_subject,
-                        );
+                        let mut mock = if decision == crate::voice::spoken::Decision::Withdrawn {
+                            record["withdrawn"] = json!(true);
+                            json!({"ok":false,"superseded":true,"silent_ack":true,"reason":"withdrawn"})
+                        } else if let Some(timers) = &self.timers
+                            && name == "timer"
+                        {
+                            catalog::timer_reply(timers, &arguments).unwrap_or_else(|| {
+                                self.timer_failed = true;
+                                json!({"ok":false,"error":"invalid_timer_or_target"})
+                            })
+                        } else {
+                            crate::voice_openai_codex::mock_prod_facade_tool_response(
+                                &name,
+                                &arguments,
+                                last_played_subject,
+                            )
+                        };
                         if wav {
                             localize_fixture_receipt(
                                 &mut mock,
@@ -715,10 +754,6 @@ impl SpikeCapture {
                             );
                         }
                         if self.dialogue {
-                            if decision == crate::voice::spoken::Decision::Withdrawn {
-                                record["withdrawn"] = json!(true);
-                                mock = json!({"ok":false,"superseded":true,"silent_ack":true,"reason":"withdrawn"});
-                            }
                             if name == "sounds" {
                                 record["applied_lang"] = mock["reply_lang"].clone();
                             }
@@ -1021,6 +1056,8 @@ async fn collect_spike(
 struct Recording {
     wav: String,
     #[serde(default)]
+    interrupt_after_ms: Option<u64>,
+    #[serde(default)]
     expected_query: Option<String>,
     #[serde(default)]
     track: Option<catalog::Target>,
@@ -1079,6 +1116,14 @@ fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Recording)>, &'static st
             .map_err(|_| "invalid_manifest")?;
     if !(1..=8).contains(&cases.len()) {
         return Err("invalid_case_count");
+    }
+    if cases.last().is_some_and(|c| c.interrupt_after_ms.is_some())
+        || cases.iter().any(|c| {
+            c.interrupt_after_ms
+                .is_some_and(|d| !(150..=5_000).contains(&d))
+        })
+    {
+        return Err("invalid_interrupt");
     }
     cases
         .into_iter()
@@ -1163,6 +1208,7 @@ pub async fn replay(
 ) -> Result<Value, &'static str> {
     let recordings = read_recordings(manifest)?;
     let sounds = std::sync::Arc::new(catalog::Sounds::new().map_err(|_| "fixture_setup_failed")?);
+    let timers = std::sync::Arc::new(crate::state::TimerStore::default());
     let voice = match model {
         DEFAULT_XAI_LIVE_MODEL => crate::DEFAULT_XAI_LIVE_VOICE,
         DEFAULT_CODEX_LIVE_MODEL => DEFAULT_CODEX_LIVE_VOICE,
@@ -1221,6 +1267,8 @@ pub async fn replay(
         let audio_ms = pcm.len().div_ceil(crate::voice::PCM16_16K_BYTES_PER_MS) as u64;
         let mut capture = SpikeCapture {
             sounds: Some(sounds.clone()),
+            timers: Some(timers.clone()),
+            interrupt_after_ms: case.interrupt_after_ms,
             track: case.track,
             dialogue: true,
             followup: !turns.is_empty(),
@@ -1236,7 +1284,8 @@ pub async fn replay(
         .await
         .unwrap_or_else(|_| Err("turn_timeout".into()));
         let error = result.err();
-        awaiting_answer = capture.output_transcript.trim_end().ends_with('?');
+        awaiting_answer =
+            capture.interrupt_ms.is_none() && capture.output_transcript.trim_end().ends_with('?');
         let peak = capture
             .pcm24k
             .chunks_exact(2)
@@ -1248,6 +1297,8 @@ pub async fn replay(
         }
         turns.push(json!({
             "input_ms": audio_ms, "preroll_ms": 200,
+            "interrupt_ms":capture.interrupt_ms,
+            "timer_state":catalog::timer_state(&timers), "timer_ok":!capture.timer_failed,
             "admission":capture.admission.label(), "grant_ms":capture.granted_ms,
             "held_back":capture.response_started_ms.is_some() && !capture.response_released,
             "speech_start_ms": capture.input_speech_started_ms, "eos_ms": capture.end_of_speech_ms,
@@ -1287,6 +1338,34 @@ mod spike_tests {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn barge_in_must_overlap_admitted_speech_and_have_a_following_turn() {
+        let mut cap = SpikeCapture {
+            dialogue: true,
+            interrupt_after_ms: Some(300),
+            ..Default::default()
+        };
+        cap.record_audio(&vec![0; 4800], 1_000).unwrap();
+        cap.record_audio(&[0, 2].repeat(24_000), 1_000).unwrap();
+        assert!(!cap.interrupt_due(1_400), "no grant");
+        cap.response_released = true;
+        assert!(!cap.interrupt_due(1_399), "cannot count leading silence");
+        assert!(cap.interrupt_due(1_400));
+        assert!(!cap.interrupt_due(2_100), "the speaker has drained");
+        cap.interrupt_ms = Some(1_400);
+        assert!(
+            !cap.interrupt_due(1_401),
+            "only one interruption is allowed"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("feed.json");
+        std::fs::write(&manifest, r#"[{"wav":"one.wav","interrupt_after_ms":300}]"#).unwrap();
+        assert!(matches!(
+            read_recordings(&manifest),
+            Err("invalid_interrupt")
+        ));
+    }
 
     #[test]
     fn dialogue_waits_for_audio_drain_and_distinguishes_ignored_speech_from_failure() {

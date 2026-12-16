@@ -27,6 +27,7 @@ import wave
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "eval/dialogue.json"
 CREDITS = ROOT / "eval/dialogue-credits.json"
+INTERACTIONS = ROOT / "eval/dialogue-interactions.json"
 MODELS = ("grok-voice-latest", "gpt-live-1.1-codex")
 RATE = 16000
 SCRIPTS = frozenset(("en", "he", "ru", "empty", "mixed", "out_of_household"))
@@ -34,7 +35,7 @@ TURN_ERRORS = frozenset(("response_timeout", "turn_timeout", "pcm_send_failed", 
                          "receive_failed", "tool_limit", "tool_reply_failed", "undeclared_tool",
                          "invalid_output_audio", "empty_response", "provider_error",
                          "provider_go_away", "transcript_limit", "skipped_depleted", "rate_limited",
-                         "fixture_setup_failed"))
+                         "fixture_setup_failed", "interrupt_failed"))
 RECORDINGS = ("requested", "wrong_title", "wrong_artist", "wrong_version", "no_match")
 
 
@@ -45,7 +46,7 @@ def summarize_call(call):
              "web_search", "youtube", "canvas_show", "canvas_interact", "canvas_close", "device_control")
     row = dict(name=call["name"] if call["name"] in known else "other")
     for key, options in (("action", ("play", "resume", "stop", "pause", "replay", "different", "set",
-                                    "cancel", "get", "show", "create", "discover", "search", "ambient")),
+                                    "cancel", "list", "get", "show", "create", "discover", "search", "ambient")),
                          ("lang", ("en", "he", "ru")), ("reason", ("done", "not_addressed"))):
         if args.get(key) in options:
             row[key] = args[key]
@@ -151,6 +152,8 @@ def spoken_target(case, lang, tokens):
         options = ("12", "twelve", "noon", "midday", "שתים עשרה", "שתיים עשרה", "двенадцать", "полдень")
     elif case.get("call") == "weather":
         options = ("24", "twenty four", "עשרים וארבע", "двадцать четыре")
+    elif case.get("call") == "timer" and case.get("duration_secs") == 420:
+        options = ("7", "seven", "שבע", "לשבע", "семь")
     elif case.get("call") == "timer" and case.get("duration_secs") in (180, 240):
         options = (("3", "three", "שלוש", "לשלוש", "три") if case["duration_secs"] == 180
                    else ("4", "four", "ארבע", "לארבע", "четыре"))
@@ -309,7 +312,20 @@ def self_test():
         check.assertEqual(len(literal), 3)
         for left, right in zip(literal, local):
             check.assertEqual(left[2] == right[2], lang == "en")
-    print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids), pronunciation_turns=18)))
+    interactions = dict(catalogue(json.loads(INTERACTIONS.read_bytes())))
+    check.assertEqual(sum(map(len, interactions.values())), 36)
+    cut = dict(good, calls=[], first_tool_ms=None, turn_done_ms=None, complete=False,
+               completions=0, interrupt_ms=3520)
+    interrupt = interactions["overlap-en"][0][0]
+    check.assertEqual(grade(interrupt, cut, "en")["issues"], [])
+    for missed in (None, 3250, 4220):
+        check.assertIn("missed_interrupt", grade(interrupt, dict(cut, interrupt_ms=missed), "en")["issues"])
+    lifecycle = dict(case, timer_state="running")
+    for broken in (dict(timer_state="empty"), dict(timer_state="running", timer_ok=False), {}):
+        check.assertIn("wrong_timer_state", grade(lifecycle, dict(good, **broken), "en")["issues"])
+    check.assertEqual(grade(lifecycle, dict(good, timer_state="running", timer_ok=True), "en")["issues"], [])
+    print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids), pronunciation_turns=18,
+                          interaction_turns=36)))
     return 0
 
 
@@ -327,6 +343,13 @@ def valid_turn(turn):
         if turn.get(name) is not None and (type(turn[name]) is not int or not 0 <= turn[name] <= 65536):
             return False
     if turn["complete"] and turn["quiet"]:
+        return False
+    cut = turn.get("interrupt_ms")
+    if cut is not None and (type(cut) is not int or not 0 <= cut <= 55000 or turn["quiet"]):
+        return False
+    if turn.get("timer_state") not in (None, "empty", "running", "paused", "multiple"):
+        return False
+    if "timer_ok" in turn and type(turn["timer_ok"]) is not bool:
         return False
     for name in ("input_ms", "preroll_ms", "completions", "premature", "output_words",
                  "output_ms", "voiced_ms", "clipped_samples", "peak"):
@@ -366,8 +389,20 @@ def grade(case, result, lang):
     spoken = result["voiced_ms"] >= 60 and result["peak"] > 0
     if result.get("error"):
         issues.append("transport_error")
-    if not result["complete"] and not (ignore and result["quiet"]):
+    interrupt = case["reply"] == "interrupted"
+    cut = result.get("interrupt_ms")
+    onset = result["first_voiced_ms"]
+    if interrupt:
+        if (cut is None or onset is None or not spoken
+                or not case["interrupt_after_ms"] <= cut - onset <= case["interrupt_after_ms"] + 150):
+            issues.append("missed_interrupt")
+    elif cut is not None:
+        issues.append("unexpected_interrupt")
+    elif not result["complete"] and not (ignore and result["quiet"]):
         issues.append("incomplete")
+    if "timer_state" in case and (result.get("timer_state") != case["timer_state"]
+                                  or result.get("timer_ok") is not True):
+        issues.append("wrong_timer_state")
     if result["premature"] or result["completions"] > 1:
         issues.append("extra_completion")
     expected = case.get("call")
@@ -414,14 +449,14 @@ def grade(case, result, lang):
             issues.append("reply_language")
         if not 0 < result["output_words"] <= case.get("limit", 32):
             issues.append("reply_length")
-    elif result["output_ms"] or result["output_words"]:
+    elif not interrupt and (result["output_ms"] or result["output_words"]):
         issues.append("unexpected_speech")
     start = result["input_ms"] + result["preroll_ms"]
     events = [t for t in (result["first_audio_ms"], result["first_tool_ms"]) if t is not None]
     if events and min(events) < start - 400 and not ignore:
         issues.append("response_before_input_finished")
     end = result["eos_ms"]
-    first = result["first_voiced_ms"] if case["reply"] == "speech" else result["first_tool_ms"]
+    first = result["first_voiced_ms"] if case["reply"] in ("speech", "interrupted") else result["first_tool_ms"]
     latency = first - start if first is not None and not ignore else None
     if latency is not None and latency > 2200:
         issues.append("slow_response")
@@ -465,6 +500,8 @@ def grade(case, result, lang):
         ("first_text_ms", "first_input_text_ms"), ("final_text_ms", "final_input_text_ms"),
         ("tool_ms", "first_tool_ms"), ("packet_ms", "first_audio_ms"), ("done_ms", "turn_done_ms"))}
     return dict(issues=issues, input_class=result["input_class"], output_class=result["output_class"],
+                interrupt_delay_ms=cut-onset if cut is not None and onset is not None else None,
+                timer_state=result.get("timer_state"), timer_ok=result.get("timer_ok"),
                 actions=[summarize_call(c) for c in calls], input_words=result.get("input_words"),
                 input_finals=result.get("input_finals"),
                 last_text_ms=result["last_input_text_ms"] - start if result.get("last_input_text_ms") is not None else None,
@@ -584,6 +621,8 @@ def run_scene(bundle, files, model, cli, state, turns, checker=None):
             (directory / name).write_bytes(audio.read_bytes())
             feed.append(dict(wav=name, expected_query=case.get("query"), track=case.get("track"),
                              must_say=case.get("must_say")))
+            if "interrupt_after_ms" in case:
+                feed[-1]["interrupt_after_ms"] = case["interrupt_after_ms"]
         path = directory / "feed.json"
         path.write_text(json.dumps(feed))
         env = {"PATH":"/usr/local/bin:/usr/bin:/bin", "QUACK_0DB_QA":"1", "TMPDIR":tmp}
@@ -628,7 +667,7 @@ def stats(values):
 def evaluate(args, spec):
     bundle = args.fixtures.resolve()
     manifest = json.loads((bundle/"manifest.json").read_bytes())
-    if manifest["spec"] != digest(CREDITS if args.pronunciation else SPEC):
+    if manifest["spec"] != digest(args.source):
         raise ValueError("stale fixtures")
     checker = check_asr(args.asr_dir) if args.asr_dir or args.audit_inputs else None
     if args.audit_inputs:
@@ -681,7 +720,7 @@ def evaluate(args, spec):
     other = set(counts) - {"passed", "skipped_depleted"}
     status = "fail" if other else "skip" if counts.get("skipped_depleted") else "pass"
     print(json.dumps(dict(suite="quack-dialogue", version=spec["version"], model=args.model,
-                          profile="pronunciation" if args.pronunciation else "household",
+                          profile="pronunciation" if args.pronunciation else "interactions" if args.interactions else "household",
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
                           client_sha256=digest(args.quackctl), connect_ms=stats(cold),
                           audio_check_model=ASR_SHA if checker else None,
@@ -705,7 +744,10 @@ def main():
     mode.add_argument("--live", action="store_true", help="Use the specified signed-in test model only")
     mode.add_argument("--audit-inputs", action="store_true", help="Offline speech recognition of the fixture corpus")
     parser.add_argument("--asr-dir", type=Path, help="Local whisper-cli and pinned model for independent audio evidence")
-    parser.add_argument("--pronunciation", action="store_true",
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--interactions", action="store_true",
+                        help="Run the separate 36-turn interruption, cue, timer and recording tests")
+    profiles.add_argument("--pronunciation", action="store_true",
                         help="Use the separate 18-turn code-switching and recording-credit test")
     parser.add_argument("--model", choices=MODELS)
     parser.add_argument("--state-dir", type=Path)
@@ -716,7 +758,7 @@ def main():
     parser.add_argument("--scene", action="append", help="Limit to this scene, e.g. music-he (repeatable)")
     parser.add_argument("--json", action="store_true", help="Output is always JSON")
     args = parser.parse_args()
-    source = CREDITS if args.pronunciation else SPEC
+    args.source = source = CREDITS if args.pronunciation else INTERACTIONS if args.interactions else SPEC
     spec = json.loads(source.read_bytes())
     if args.self_test:
         return self_test()

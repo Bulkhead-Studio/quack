@@ -9,6 +9,61 @@ use crate::music::{MusicProviderKind, MusicTrack, select_catalog_recording};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
 use serde_json::{Value, json};
 
+/// Exercise the real timer facade and store without persistence or an alarm
+/// output. Never dispatch another tool (including local alarms) in a replay.
+pub fn timer_reply(store: &crate::state::TimerStore, args: &Value) -> Option<Value> {
+    let (tool, args) =
+        crate::voice_facade::resolve_voice_facade_call("timer", args.clone()).ok()?;
+    let target = || args["id"].as_str();
+    let timer = match tool.as_str() {
+        "timer.set" => store
+            .set(
+                args["duration_secs"].as_u64()?,
+                args["label"].as_str().map(String::from),
+            )
+            .ok()?,
+        "timer.pause" => store.pause(target()?).ok()?,
+        "timer.resume" => store.resume(target()?).ok()?,
+        "timer.cancel" => {
+            return Some(json!({"ok":true, "cancelled":store.cancel(target()?).ok()?}));
+        }
+        "timer.list" => return Some(json!({"ok":true, "timers":store.list()})),
+        _ => return None,
+    };
+    Some(json!({"ok":true, "timer":timer, "paused":timer.is_paused()}))
+}
+
+pub fn timer_state(store: &crate::state::TimerStore) -> &'static str {
+    match store.list().as_slice() {
+        [] => "empty",
+        [one] if one.is_paused() => "paused",
+        [_] => "running",
+        _ => "multiple",
+    }
+}
+
+#[test]
+fn timer_contract_requires_the_real_id_and_retains_state_within_the_session() {
+    let store = crate::state::TimerStore::default();
+    let timer = timer_reply(&store, &json!({"action":"set","duration_secs":420})).unwrap();
+    let id = &timer["timer"]["id"];
+    assert!(id.is_string());
+    assert_eq!(timer_state(&store), "running");
+    assert!(timer_reply(&store, &json!({"action":"cancel","id":"absent"})).is_none());
+    assert_eq!(timer_state(&store), "running");
+    for (action, status) in [
+        ("pause", "paused"),
+        ("list", "paused"),
+        ("resume", "running"),
+        ("cancel", "empty"),
+    ] {
+        assert!(timer_reply(&store, &json!({"action":action,"id":id})).is_some());
+        assert_eq!(timer_state(&store), status);
+    }
+    assert!(timer_reply(&store, &json!({"action":"set","duration_secs":0})).is_none());
+    assert_eq!(timer_state(&store), "empty");
+}
+
 /// A new in-memory index per session, never the user's installed library.
 pub(super) struct Sounds(PackIndex);
 
