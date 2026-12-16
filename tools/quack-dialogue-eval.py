@@ -271,6 +271,10 @@ def self_test():
     for missing in ("unknown", None):
         absent = dict(conflict, calls=[dict(conflict["calls"][0], take=missing)])
         check.assertIn("wrong_take", grade(sound, absent, "en")["projected_issues"])
+        absent["calls"][0].update(query_match=False, sound_match=False)
+        check.assertEqual(grade(sound, absent, "en")["projected_issues"], ["wrong_take"])
+        absent["calls"][0]["take"] = "initial"
+        check.assertEqual(grade(sound, absent, "en")["projected_issues"], [])
     withdrawn = dict(conflict, calls=[dict(conflict["calls"][0], withdrawn=True)])
     check.assertIn("withdrawn", grade(sound, withdrawn, "en")["projected_issues"])
     correction = dict(play, calls=[dict(name="music", arguments={"action":"play"}, query_match=False,
@@ -583,7 +587,8 @@ def grade(case, result, lang):
             wanted = "same" if "replay" in actions else "changed" if "different" in actions else None
             if wanted and calls[0].get("take") != wanted:
                 issues.append("wrong_take")
-            elif (not wanted and args.get("action") == "play" and calls[0].get("sound_match") is True
+            elif (not wanted and args.get("action") == "play"
+                  and (calls[0].get("sound_match") is True or calls[0].get("effective_query_match") is True)
                   and calls[0].get("take") not in ("initial", "same", "changed")):
                 issues.append("wrong_take")
         if case.get("track"):
