@@ -8,7 +8,10 @@
 //! phrases) on toddler/baby babbling or far-field room speech. This module validates transcripts
 //! deterministically against the household's configured `spoken_languages`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+
+use icu_normalizer::{ComposingNormalizer, properties::CanonicalCombiningClassMap};
 
 use crate::state::normalize_lang_tag;
 
@@ -202,15 +205,26 @@ fn is_cjk_punctuation(c: char) -> bool {
     )
 }
 
-fn is_noise_tag_inner(inner: &str) -> bool {
+fn is_noise_tag_inner(inner: &str, starred: bool) -> bool {
     let trimmed = inner.trim();
     let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
     let norm = trimmed
         .trim()
         .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ' && c != '-' && c != '_')
         .to_ascii_lowercase();
-    if norm.is_empty() {
+    // Asterisks can also mark emphasis, a title or multiplication.
+    let tag = norm.replace(['_', '-'], " ");
+    if matches!(
+        tag.strip_prefix("baby ").unwrap_or(&tag),
+        "cooing" | "coos" | "babble" | "babbling"
+    ) {
+        return true;
+    }
+    if starred || norm.is_empty() {
         return false;
+    }
+    if tag == "blank audio" {
+        return true;
     }
     if let Some(rest) = norm.strip_prefix("ctrl")
         && !rest.is_empty()
@@ -293,6 +307,8 @@ fn is_noise_tag_prefix(inner: &str) -> bool {
             "inaudible",
             "unintelligible",
             "laughter",
+            "babbling",
+            "cooing",
             "music",
             "silence",
             "background",
@@ -303,30 +319,36 @@ fn is_noise_tag_prefix(inner: &str) -> bool {
 
 /// Strip Gemini Live non-speech tags (`<noise>`, `<speech>`, `{pause}`, `[inaudible]`, `(music)`, etc.)
 /// including trailing unclosed control-tag prefixes and orphan closing boundary tags like `speech>`.
-fn strip_noise_artifacts(raw: &str) -> String {
+/// The flag distinguishes an explicit tag from a bare hesitation or a short reply.
+fn strip_noise_artifacts(raw: &str) -> (String, bool) {
+    const MAX_TAG_CHARS: usize = 64;
     let mut out = String::with_capacity(raw.len());
+    let mut tagged = false;
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if matches!(ch, '<' | '[' | '(' | '{') {
+        if matches!(ch, '<' | '[' | '(' | '{' | '*') {
             let close = match ch {
                 '<' => '>',
                 '[' => ']',
                 '(' => ')',
                 '{' => '}',
+                '*' => '*',
                 _ => unreachable!(),
             };
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
+            let tail = &chars[i + 1..];
+            if let Some(rel_end) = tail.iter().take(MAX_TAG_CHARS).position(|&c| c == close) {
                 let end = i + 1 + rel_end;
                 let inner: String = chars[i + 1..end].iter().collect();
-                if is_noise_tag_inner(&inner) {
+                if is_noise_tag_inner(&inner, ch == '*') {
+                    tagged = true;
                     out.push(' ');
                     i = end + 1;
                     continue;
                 }
-            } else {
-                let tail: String = chars[i + 1..].iter().collect();
+            } else if ch != '*' && tail.len() < MAX_TAG_CHARS {
+                let tail: String = tail.iter().collect();
                 if !tail.contains(['>', ']', ')', '}']) && is_noise_tag_prefix(&tail) {
                     out.push(' ');
                     break;
@@ -338,10 +360,12 @@ fn strip_noise_artifacts(raw: &str) -> String {
             && let Some(rel_end) = chars[i..]
                 .iter()
                 .take(28)
+                .take_while(|&&c| !matches!(c, '<' | '[' | '(' | '{'))
                 .position(|&c| matches!(c, '>' | '}' | ']'))
         {
             let inner: String = chars[i..i + rel_end].iter().collect();
-            if is_noise_tag_inner(&inner) {
+            if is_noise_tag_inner(&inner, false) {
+                tagged = true;
                 out.push(' ');
                 i += rel_end + 1;
                 continue;
@@ -373,7 +397,24 @@ fn strip_noise_artifacts(raw: &str) -> String {
     if normalized.ends_with(' ') {
         normalized.pop();
     }
-    normalized
+    (normalized, tagged)
+}
+
+/// Match marked ASR without rewriting captions. NFC expands Hebrew presentation
+/// forms and keeps distinct Cyrillic letters (й, ё). Ignore stress before composition.
+pub(crate) fn asr_match_text(text: &str) -> Cow<'_, str> {
+    let marks = CanonicalCombiningClassMap::new();
+    let is_format = |c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2066}'..='\u{2069}');
+    let marked = |c| is_format(c) || marks.get_u8(c) != 0 || ('\u{fb1d}'..='\u{fb4f}').contains(&c);
+    if text.is_ascii() || !text.chars().any(marked) {
+        return Cow::Borrowed(text);
+    }
+    let letters = text.chars().filter(|&c| !is_format(c) && !matches!(c, '\u{300}' | '\u{301}'));
+    ComposingNormalizer::new_nfc()
+        .normalize_iter(letters)
+        .filter(|&c| marks.get_u8(c) == 0)
+        .collect::<String>()
+        .into()
 }
 
 fn is_non_ascii_latin_letter(c: char) -> bool {
@@ -808,50 +849,84 @@ fn has_unconfigured_german_markers(words: &[String], allowed: &AllowedScripts) -
         .any(|pair| pair[0] == "guten" && matches!(pair[1].as_str(), "tag" | "morgen" | "abend"))
 }
 
-/// Reject a whole utterance of non-lexical vocalizations. A single real word (including
-/// a short confirmation or the name of a song) keeps the complete phrase intact.
-/// Streaming recognizers join coos as readily as they separate them.
-/// Require a full segmentation and three syllables. An artist name, a
-/// spoken title, or a word alongside the syllables keeps the request.
-fn coo_sequence(words: &[String]) -> bool {
-    let mut syllables = 0;
-    for word in words {
-        let mut rest = word.as_str();
-        // A common affirmative and an incomplete syllable are insufficient
-        // evidence by themselves, even if the recognizer repeats them.
-        if matches!(rest, "ага" | "гуг") {
-            continue;
+/// Consume the entire word, longest syllable first. Each step advances past
+/// at least one syllable, including when the recognizer joins or stretches them.
+fn coo_syllables(mut word: &str, shuruk: bool) -> Option<(usize, bool)> {
+    const SYLLABLES: &[&str] = &[
+        "agoo", "goo", "agu", "aga", "buh", "wah", "ooh", "aah", "ahh", "ba", "ga", "gu", "ha",
+        "אגו", "גה", "גא", "בה", "גו", "חה", "ואה", "агу", "гу", "ба", "га", "ха", "уа",
+    ];
+    let mut count = 0;
+    let mut emphatic = true;
+    while !word.is_empty() {
+        let &stem = SYLLABLES.iter().find(|&&s| word.starts_with(s))?;
+        word = &word[stem.len()..];
+        // Keep a child's animal imitation ("baa") distinct from a repeated "ba".
+        if stem != "ba" {
+            word = word.trim_start_matches(|c| stem.ends_with(c));
         }
-        while !rest.is_empty() {
-            let Some(tail) = [
-                "goo", "gah", "guh", "agu", "aga", "ba", "ga", "gu", "גה", "גא",
-                "בה", "גו", "агу", "гу", "ба", "га",
-            ].iter().find_map(|syllable| rest.strip_prefix(syllable)) else {
-                return false;
-            };
-            syllables += 1;
-            rest = tail;
+        if matches!(stem, "ga" | "gu") {
+            word = word.trim_start_matches('h');
         }
+        emphatic &= matches!(stem, "agoo" | "agu" | "агу") || (stem == "אגו" && shuruk);
+        count += 1;
     }
-    syllables >= 3
+    // Two joined syllables can be a name or real word (Gaga, баба, губа).
+    (count != 2 || emphatic).then_some((count, emphatic))
 }
 
-fn only_vocalizations(words: &[String]) -> bool {
-    if words.is_empty() {
+/// A single lexical word keeps the whole utterance. Never decide from a
+/// truncated prefix, even if the rest of a long transcript looks like noise.
+fn only_vocalizations(text: &str, words: &[String], tagged: bool) -> bool {
+    const SUSTAINED: &[&str] = &[
+        "mmm", "ahhh", "hmmm", "agooo", "aguuu", "אההה", "מממ", "אממ", "אגווו",
+        "эмм", "ммм", "хммм", "ааа", "ууу", "эээ", "агууу",
+    ];
+    if text.len() > 512 || words.len() > 64 || text.contains('?') || text.chars().any(char::is_numeric)
+    {
         return false;
     }
-    coo_sequence(words) || words.iter().all(|word| {
+    // Preserve explicit /o/ as in Hebrew אֵגוֹ (ego). Only /u/ supports a repeated coo.
+    if text.contains("וֹ") || text.contains('וֹ') {
+        return false;
+    }
+    let shuruk = text.contains("וּ") || text.contains('וּ');
+    let mut syllables = 0;
+    let mut emphatic = 0;
+    for (i, word) in words.iter().enumerate() {
         let w = word.as_str();
-        let drawn_out = |prefix: &str, end: char| {
-            w.strip_prefix(prefix).is_some_and(|s| !s.is_empty() && s.chars().all(|c| c == end))
+        let length = w.chars().count();
+        if length > 64 {
+            return false;
+        }
+        // Only tolerate an affirmative or clipped syllable *between* coos.
+        if i > 0 && i + 1 < words.len() && matches!(w, "ага" | "гуг") {
+            continue;
+        }
+        let sustained = SUSTAINED.iter().any(|stem| {
+            w.strip_prefix(stem).is_some_and(|tail| tail.chars().all(|c| stem.ends_with(c)))
+        });
+        if sustained {
+            if words.len() == 1 {
+                return true;
+            }
+            syllables += 1;
+            emphatic += 1;
+            continue;
+        }
+        if tagged && matches!(w, "uh" | "huh" | "um") {
+            syllables += 1;
+            continue;
+        }
+        let Some((count, strong)) = coo_syllables(w, shuruk) else {
+            return false;
         };
-        drawn_out("mm", 'm') || drawn_out("ah", 'h') || drawn_out("אה", 'ה')
-            || drawn_out("эм", 'м') || drawn_out("мм", 'м')
-            || matches!(w, "uh" | "um" | "erm" | "hmmm" | "uhh" | "agh" | "errr" | "агу")
-            || (words.len() >= 2 && matches!(w,
-                "ba" | "ga" | "goo" | "gah" | "guh" | "aga" | "huh" |
-                "בה" | "גה" | "גא" | "אה" | "אגו" | "агаа" | "гу" | "ба" | "га"))
-    })
+        syllables += count;
+        if strong || length >= 4 || (tagged && matches!(w, "ooh" | "aah")) {
+            emphatic += count;
+        }
+    }
+    syllables >= 3 || emphatic >= 2
 }
 
 /// Suppress 1-character alphabetic fragments (`"A"`, `"g"`) and common 2–3 char non-English noise
@@ -1021,8 +1096,9 @@ pub fn classify_input_transcript(raw: &str, spoken_languages: &[String]) -> AsrF
         return AsrFilterOutcome::Suppressed { reason: "empty" };
     }
 
-    let cleaned = strip_noise_artifacts(raw);
-    if cleaned.is_empty() || !cleaned.chars().any(|c| c.is_alphanumeric()) {
+    let (cleaned, tagged) = strip_noise_artifacts(raw);
+    let matching = asr_match_text(&cleaned);
+    if !matching.chars().any(char::is_alphanumeric) {
         return AsrFilterOutcome::Suppressed {
             reason: "noise_artifact",
         };
@@ -1034,7 +1110,12 @@ pub fn classify_input_transcript(raw: &str, spoken_languages: &[String]) -> AsrF
     if let Some(reason) = locale_suppression_reason(&cleaned, &words, &allowed) {
         return AsrFilterOutcome::Suppressed { reason };
     }
-    if !cleaned.chars().any(|c| c.is_numeric()) && only_vocalizations(&words) {
+    // Keep the original spelling for locale rules and the caption.
+    let words = match matching {
+        Cow::Borrowed(_) => words,
+        Cow::Owned(s) => extract_lowercase_alpha_words(&s),
+    };
+    if only_vocalizations(&cleaned, &words, tagged) {
         return AsrFilterOutcome::Suppressed { reason: "non_lexical" };
     }
     if is_short_noise_fragment(&cleaned, &words, &allowed) {
@@ -1055,7 +1136,7 @@ fn locale_suppression_reason(cleaned: &str, words: &[String], allowed: &AllowedS
     // A foreign spelling in a known media command is title metadata.
     // Keep the language-specific phrase and unconfigured-script checks intact.
     ((has_unconfigured_accented_latin(words, allowed)
-        && crate::music_cache::extract_play_intent(cleaned).is_none())
+        && crate::music_cache::extract_play_intent(&asr_match_text(cleaned)).is_none())
         || has_unconfigured_spanish_markers(cleaned, words, allowed)
         || has_unconfigured_italian_markers(words, allowed)
         || has_unconfigured_french_markers(words, allowed)
@@ -1089,6 +1170,55 @@ mod tests {
             "ага", "ага ага ага", "да да да", "нет", "стоп", "ещё", "включи Baby Shark", "мама",
         ] {
             assert!(sanitize_input_transcript(request, &langs).is_some(), "lost {request:?}");
+        }
+    }
+
+    #[test]
+    fn suppresses_repeated_coos_across_stress_marks_and_word_boundaries() {
+        let langs = en_he_ru();
+        for noise in [
+            "Goooo, gaaaah!", "buh-buh-buh", "ba\u{301} ba\u{301} ba\u{301}",
+            "גּוּ גּוּ גָּה", "גּוּ־גּוּ־גָּא", "בָּהבָּהבָּה", "גו\u{200f}גוּגא",
+            "А\u{301}гу-а\u{301}гу", "Ба\u{301}-ба\u{301}-ба\u{301}",
+            "Агууу, гу-гу", "Ba-ba גא-גא ба-ба", "agoo גּוּ га", "אֲגוּ אֲגוּ", "агуагу",
+        ] {
+            assert_eq!(
+                classify_input_transcript(noise, &langs),
+                AsrFilterOutcome::Suppressed { reason: "non_lexical" },
+                "{noise}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_words_and_marked_replies_keep_their_original_spelling() {
+        let langs = en_he_ru();
+        for text in [
+            "baba baba", "Baa baa baa", "Gaga Gaga", "goo goo", "uh-huh", "hmm?", "um?",
+            "בָּא בָּא בָּא", "אֵגוֹ", "אגו", "בּוּבָּה", "אַגָּדָה", "כֵּן", "לֹא",
+            "баба баба", "Гага", "губа губа", "а-га", "у-гу", "еще\u{308}",
+            "Gaga ба ба ба", "גו גו גא עוֹד", "ga ga ga ага", "בָּה בָּה בָּה 3",
+            "E-I-E-I-O", "ко-ко-ко", "קוּקוּ!", "play (Baby Remix)", "play *music*",
+            "תְּנַגֵּן אֶת Étoile של Brönd", "агу, включи музыку", "ba ba ba stop",
+            "אֵגוֹ אֲגוּ", "Pen\u{303}a", "ба ба ба ба ага", "Ooh Aah",
+        ] {
+            assert_eq!(sanitize_input_transcript(text, &langs).as_deref(), Some(text), "{text}");
+        }
+        let long = format!("{}כן", "גו ".repeat(256));
+        assert_eq!(sanitize_input_transcript(&long, &langs), Some(long));
+    }
+
+    #[test]
+    fn tagged_coos_leave_adjacent_speech_intact() {
+        let langs = en_he_ru();
+        for tag in ["[baby cooing]", "[baby_babbling]", "[blank_audio]", "*cooing*"] {
+            assert_eq!(
+                classify_input_transcript(tag, &langs),
+                AsrFilterOutcome::Suppressed { reason: "noise_artifact" }
+            );
+            for text in [format!("כֵּן {tag}"), format!("{tag} כֵּן")] {
+                assert_eq!(sanitize_input_transcript(&text, &langs).as_deref(), Some("כֵּן"));
+            }
         }
     }
 

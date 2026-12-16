@@ -5,7 +5,7 @@
 //! One grant per turn. Voice activity and model output alone cannot authorize playback.
 //! Keep the state text-free and let the bridge own the bounded buffer and device effects.
 
-use crate::asr_filter::{AsrFilterOutcome, classify_input_transcript};
+use crate::asr_filter::{AsrFilterOutcome, asr_match_text, classify_input_transcript};
 
 pub const MAX_RECOGNITION_WAIT_MS: u64 = 800;
 
@@ -86,7 +86,7 @@ fn likely_room_statement(clean: &str) -> bool {
     if clean.contains('?') || clean.chars().any(|c| c.is_ascii_digit()) {
         return false;
     }
-    let lower = clean.to_lowercase();
+    let lower = asr_match_text(clean).to_lowercase();
     let words: Vec<_> = lower
         .split(|c: char| !c.is_alphabetic())
         .filter(|s| !s.is_empty())
@@ -118,6 +118,7 @@ fn likely_room_statement(clean: &str) -> bool {
                     | "show"
                     | "stop"
                     | "תזכור"
+                    | "תזכר"
                     | "תזכיר"
                     | "תנגן"
                     | "תשמיע"
@@ -186,6 +187,7 @@ fn likely_room_statement(clean: &str) -> bool {
                     "רציתי"
                         | "התכוונתי"
                         | "ביקשתי"
+                        | "בקשתי"
                         | "אמרתי"
                         | "שאלתי"
                         | "שכחתי"
@@ -216,6 +218,19 @@ mod tests {
     }
 
     #[test]
+    fn marked_babble_holds_a_prefix_and_a_real_word_reopens_the_turn() {
+        let langs = ["en".into(), "he".into(), "ru".into()];
+        for coo in ["גּוּ־גּוּ־גָּה", "А\u{301}гу-а\u{301}гу", "ba גּוּ га"] {
+            assert_eq!(admit(coo, &langs, true, false, false), Admission::Noise);
+            assert_eq!(admit(coo, &langs, false, true, true), Admission::Noise);
+            assert_eq!(Admission::delegated_prefix(coo, &langs, false, false), Admission::Pending);
+            let request = format!("{coo} כֵּן");
+            assert_eq!(admit(&request, &langs, true, false, false), Admission::Heard);
+            assert_eq!(admit(&request, &langs, false, false, true), Admission::NativeRequest);
+        }
+    }
+
+    #[test]
     fn closed_answer_never_invites_other_peoples_conversation() {
         let langs = ["en".into(), "he".into(), "ru".into()];
         for text in [
@@ -228,6 +243,9 @@ mod tests {
             "אני כבר שמתי את האוכל על השולחן",
             "Мы уже отнесли пакеты наверх.",
             "Я только что помыла чашки.",
+            "אֲנִי סִידַּרְתִּי אֶת הַשֻּׁלְחָן.",
+            "כְּבָר שַׂמְתִּי אֶת־הַכְּלִים בָּאָרוֹן.",
+            "Я то\u{301}лько что помы\u{301}ла ча\u{301}шки.",
         ] {
             assert_eq!(admit(text, &langs, true, false, false), Admission::Aside);
             assert_eq!(admit(text, &langs, true, true, false), Admission::Heard);
@@ -257,6 +275,9 @@ mod tests {
             "Я хотел послушать другую версию",
             "Я забыл который час",
             "Я купил молоко, запомни это",
+            "Я купил молоко, запо\u{301}мни это",
+            "כְּבָר בִּקַּשְׁתִּי שִׁיר אַחֵר",
+            "אֲנִי שַׂמְתִּי אֶת הַסֵּפֶר, תִּזְכֹּר אֶת זֶה",
             "Ещё",
             "да",
             "нет",
