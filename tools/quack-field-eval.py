@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import json
 import math
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
@@ -83,6 +84,7 @@ def traces(raw):
 
 
 HOUSEHOLD_SCRIPTS = {"en", "he", "ru"}
+DIALOGUE_MODELS = {"grok-voice-latest", "gpt-live-1.1-codex"}
 SLOW_REPLY_MS = 2200  # Same endpoint-to-first-audio target as eval/baseline.json.
 
 
@@ -258,6 +260,33 @@ def issues(t):
     return +c
 
 
+def choose_scene(turn, counters):
+    """A single synthetic scenario for the highest-impact recent symptom."""
+    lang = turn.get("input_transcript_class")
+    if lang not in HOUSEHOLD_SCRIPTS:
+        lang = turn.get("output_transcript_class")
+    if lang not in HOUSEHOLD_SCRIPTS:
+        lang = "en"
+    tools = {t.get("tool") for t in turn.get("tools", [])}
+    if "false_wake" in counters:
+        return 6, "quiet-none"
+    if counters.keys() & {"audible_empty_said_reply", "empty_said_reply",
+                           "wedged_resume_without_transcript", "self_echo"}:
+        return 5, f"kitchen-{lang}"
+    if "music.play" in tools:
+        return 4, f"music-{lang}"
+    if tools & SOUNDS or counters.keys() & {"duplicate_tts_phrase", "voice_sound_overlap"}:
+        return 4, f"sounds-{lang}"
+    if "reply_language_mismatch" in counters:
+        previous = {"he":"en", "ru":"he", "en":"ru"}
+        return 3, f"conversation-{previous[lang]}"
+    if "music.control" in tools:
+        return 3, f"transport-{lang}"
+    if counters.keys() & {"sub2s_local_vad_barge_in", "local_barge_in_retracted"}:
+        return 2, f"corrections-{lang}"
+    return 1, f"essentials-{lang}"
+
+
 def summarize(raw, seconds, now):
     groups = {}
     early_only = Counter()
@@ -290,10 +319,23 @@ def summarize(raw, seconds, now):
     rows = list(groups.values())
     anonymous = [g for g in rows if g["voice_model_id"] is None]
     models = {g["voice_model_id"] for g in rows if g["voice_model_id"] and g["affected_turns"]}
+    choices = {}
+    for (model, sha), events in evidence.items():
+        if model not in DIALOGUE_MODELS or not groups[model, sha]["affected_turns"]:
+            continue
+        for started, turn, flags in events:
+            if not flags or (flags.keys() == {"sub2s_local_vad_barge_in"}
+                             and groups[model, sha]["counters"]["sub2s_local_vad_barge_in"] < 3):
+                continue
+            priority, scene = choose_scene(turn, flags)
+            options = priority, started, scene
+            if model not in choices or options > choices[model]:
+                choices[model] = options
     return dict(turns=sum(g["turns"] for g in rows), affected_turns=sum(g["affected_turns"] for g in rows),
                 unattributed_turns=sum(g["turns"] for g in anonymous),
                 unattributed_affected_turns=sum(g["affected_turns"] for g in anonymous),
-                groups=rows, affected_models=sorted(models), live={})
+                groups=rows, affected_models=sorted(models),
+                recommended_scenes={m: v[2] for m, v in sorted(choices.items())}, live={})
 
 
 def spike_result(model, process):
@@ -364,10 +406,46 @@ def spike(model, quackctl, state_dir, environ):
         return "unavailable"
 
 
-def run_live(report, quackctl, state_dir, environ):
+def dialogue_probe(model, scene, quackctl, state_dir, fixtures):
+    """Only a fixed model and synthetic scene cross the process boundary."""
+    script = Path(__file__).resolve().with_name("quack-dialogue-eval.py")
+    argv = [sys.executable, str(script), "--live", "--json", "--model", model,
+            "--quackctl", str(Path(quackctl).resolve()), "--state-dir", str(Path(state_dir).resolve()),
+            "--fixtures", str(Path(fixtures).resolve()), "--scene", scene]
+    try:
+        result = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL,
+                                env={"QUACK_0DB_QA":"1", "PATH":"/usr/local/bin:/usr/bin:/bin"}, timeout=270)
+        data = json.loads(result.stdout, object_pairs_hook=unique_object)
+        if data.get("model") != model or data.get("suite") != "quack-dialogue":
+            return "invalid_report"
+        turns = data["turns"]
+        if not 1 <= len(turns) <= 8 or any(t["scene"] != scene for t in turns):
+            return "invalid_report"
+        statuses = {t["status"] for t in turns}
+        if data["status"] == "pass" and statuses == {"passed"} and not result.returncode:
+            return "passed"
+        if data["status"] == "skip" and statuses <= {"passed", "skipped_depleted"} and "skipped_depleted" in statuses:
+            return "skipped_depleted"
+        for unavailable in ("missing_credentials", "timeout", "unavailable"):
+            if statuses == {unavailable}:
+                return unavailable
+        return "failed"
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except OSError:
+        return "unavailable"
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return "invalid_report"
+
+
+def run_live(report, quackctl, state_dir, environ, fixtures=None):
     results = report["live"]
     for model in report["affected_models"]:
-        results[model] = spike(model, quackctl, state_dir, environ)
+        scene = report.get("recommended_scenes", {}).get(model)
+        if fixtures and scene and model in DIALOGUE_MODELS:
+            results[model] = dialogue_probe(model, scene, quackctl, state_dir, fixtures)
+        else:
+            results[model] = spike(model, quackctl, state_dir, environ)
     return int(any(status not in {"passed", "skipped_depleted"} for status in results.values()))
 
 
@@ -469,6 +547,25 @@ def self_test():
     check.assertNotIn("PRIVATE", json.dumps(q))
     check.assertEqual(summarize(json.dumps([blocked]), 7200, now)["affected_models"], [])
     check.assertEqual(summarize(json.dumps([late]), 7200, now)["affected_models"], [xai])
+    targeted = summarize(json.dumps([dict(empty, output_transcript_class="ru"),
+        dict(plays, voice_model_id=codex, input_transcript_class="he", tools=[dict(tool="music.play",ok=False)]),
+        dict(clean_turn, voice_model_id=gemini)]), 7200, now)
+    check.assertEqual(targeted["recommended_scenes"], {xai:"kitchen-ru", codex:"music-he"})
+    with patch("subprocess.run") as call:
+        def fake(argv, **kwargs):
+            model = argv[argv.index("--model")+1]
+            scene = argv[argv.index("--scene")+1]
+            check.assertEqual(targeted["recommended_scenes"][model], scene)
+            check.assertNotIn("PRIVATE", str(argv))
+            check.assertEqual(kwargs["env"]["QUACK_0DB_QA"], "1")
+            depleted = model == codex
+            return subprocess.CompletedProcess(argv, 0, json.dumps(dict(model=model, suite="quack-dialogue",
+                status="skip" if depleted else "pass", turns=[dict(scene=scene,
+                status="skipped_depleted" if depleted else "passed")])).encode())
+        call.side_effect = fake
+        check.assertEqual(run_live(targeted, "stub", "profile", {}, "corpus"), 0)
+        check.assertEqual(call.call_count, 2)
+        check.assertEqual(targeted["live"], {codex:"skipped_depleted", xai:"passed"})
     spoken = dict(base, audio_chunks_pre_tool=2, audio_chunks_post_tool=1)
     sound = dict(tool="sounds.play", ok=True, status="playing")
     check.assertEqual(issues(dict(spoken, tools=[sound, sound])),
@@ -531,12 +628,14 @@ def main():
     mode.add_argument("--self-test", action="store_true", help="run offline synthetic checks")
     parser.add_argument("--quackctl", metavar="PATH")
     parser.add_argument("--state-dir", metavar="DIR", help="local OAuth state for Codex and xAI")
+    parser.add_argument("--dialogue-fixtures", metavar="DIR",
+                        help="replace Grok/GPT smoke probes with one affected synthetic scene each")
     args = parser.parse_args()
     if args.live:
         if not args.quackctl or not args.state_dir:
             parser.error("--live requires --quackctl PATH and --state-dir DIR")
-    elif args.quackctl is not None or args.state_dir is not None:
-        parser.error("--quackctl and --state-dir require --live")
+    elif args.quackctl is not None or args.state_dir is not None or args.dialogue_fixtures is not None:
+        parser.error("--quackctl, --state-dir and --dialogue-fixtures require --live")
     if args.self_test:
         return self_test()
     try:
@@ -544,7 +643,7 @@ def main():
     except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError, RecursionError):
         print('{"error":"invalid_input"}')
         return 2
-    code = run_live(report, args.quackctl, args.state_dir, os.environ) if args.live else 0
+    code = run_live(report, args.quackctl, args.state_dir, os.environ, args.dialogue_fixtures) if args.live else 0
     print(json.dumps(report, indent=None if args.json else 2, sort_keys=True))
     return code
 
