@@ -810,11 +810,37 @@ fn has_unconfigured_german_markers(words: &[String], allowed: &AllowedScripts) -
 
 /// Reject a whole utterance of non-lexical vocalizations. A single real word (including
 /// a short confirmation or the name of a song) keeps the complete phrase intact.
+/// Streaming recognizers join coos as readily as they separate them.
+/// Require a full segmentation and three syllables. An artist name, a
+/// spoken title, or a word alongside the syllables keeps the request.
+fn coo_sequence(words: &[String]) -> bool {
+    let mut syllables = 0;
+    for word in words {
+        let mut rest = word.as_str();
+        // A common affirmative and an incomplete syllable are insufficient
+        // evidence by themselves, even if the recognizer repeats them.
+        if matches!(rest, "ага" | "гуг") {
+            continue;
+        }
+        while !rest.is_empty() {
+            let Some(tail) = [
+                "goo", "gah", "guh", "agu", "aga", "ba", "ga", "gu", "גה", "גא",
+                "בה", "גו", "агу", "гу", "ба", "га",
+            ].iter().find_map(|syllable| rest.strip_prefix(syllable)) else {
+                return false;
+            };
+            syllables += 1;
+            rest = tail;
+        }
+    }
+    syllables >= 3
+}
+
 fn only_vocalizations(words: &[String]) -> bool {
     if words.is_empty() {
         return false;
     }
-    words.iter().all(|word| {
+    coo_sequence(words) || words.iter().all(|word| {
         let w = word.as_str();
         let drawn_out = |prefix: &str, end: char| {
             w.strip_prefix(prefix).is_some_and(|s| !s.is_empty() && s.chars().all(|c| c == end))
@@ -1051,14 +1077,16 @@ mod tests {
         for noise in [
             "ba ba ba ba!", "Ga-ga-ga", "goo goo gah gah", "mmm...", "ahhh",
             "בה בה בה", "אההה", "גא גא גא", "эммм", "агу-агу", "ба ба ба ба",
+            "babababa", "bababa googoogah", "agugugu", "גו גו גא", "בהבהבה",
+            "бабабаба", "агу гу гагага", "агу гуг ага гагага", "гугугу", "гу гу агу",
             "[baby babbling]", "(background chatter)", "[crying] uh huh uh",
         ] {
             assert!(sanitize_input_transcript(noise, &langs).is_none(), "accepted {noise:?}");
         }
         for request in [
-            "go", "no", "yes", "mom", "again", "play Gaga", "La La Land", "ba ba black sheep",
+            "go", "no", "yes", "mom", "again", "play Gaga", "Gaga", "La La Land", "ba ba black sheep",
             "stop stop stop", "shh stop", "5", "אה כן", "לא", "די", "כן", "שוב", "עוד", "נגן גאגא",
-            "ага", "да да да", "нет", "стоп", "ещё", "включи Baby Shark", "мама",
+            "ага", "ага ага ага", "да да да", "нет", "стоп", "ещё", "включи Baby Shark", "мама",
         ] {
             assert!(sanitize_input_transcript(request, &langs).is_some(), "lost {request:?}");
         }

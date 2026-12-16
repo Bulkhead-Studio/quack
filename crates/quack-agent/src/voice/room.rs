@@ -76,9 +76,6 @@ fn likely_room_statement(clean: &str) -> bool {
         .split(|c: char| !c.is_alphabetic())
         .filter(|s| !s.is_empty())
         .collect();
-    let [first, second, ..] = words.as_slice() else {
-        return false;
-    };
     if words.len() < 4
         || words.iter().any(|w| {
             matches!(
@@ -125,9 +122,19 @@ fn likely_room_statement(clean: &str) -> bool {
     {
         return false;
     }
+    // Skip a bounded adverb only where it modifies the statement verb,
+    // keeping all the original request and question exceptions above.
+    let [first, rest @ ..] = words.as_slice() else {
+        return false;
+    };
+    let verb = match rest {
+        ["только", "что", v, ..] | ["just" | "already" | "уже" | "כבר", v, ..] => *v,
+        [v, ..] => *v,
+        [] => return false,
+    };
     match *first {
         "i" | "we" | "they" | "he" | "she" => matches!(
-            *second,
+            verb,
             "put"
                 | "left"
                 | "went"
@@ -145,22 +152,22 @@ fn likely_room_statement(clean: &str) -> bool {
                 | "dropped"
         ),
         "я" | "мы" | "он" | "она" | "они" => {
-            let stem = second.trim_end_matches(['а', 'и', 'о']);
+            let stem = verb.trim_end_matches(['а', 'и', 'о']);
             stem.chars().count() >= 3
                 && stem.ends_with('л')
                 && !matches!(stem, "хотел" | "забыл" | "просил" | "сказал" | "имел")
         }
         _ => {
-            let verb = if matches!(*first, "אני" | "אנחנו") {
-                second
+            let verb = if matches!(*first, "אני" | "אנחנו" | "כבר") {
+                verb
             } else {
-                first
+                *first
             };
             verb.chars().all(|c| ('א'..='ת').contains(&c))
-                && verb.chars().count() >= 5
+                && (verb.chars().count() >= 5 || matches!(verb, "שמתי" | "קמתי"))
                 && verb.ends_with("תי")
                 && !matches!(
-                    *verb,
+                    verb,
                     "רציתי"
                         | "התכוונתי"
                         | "ביקשתי"
@@ -200,6 +207,12 @@ mod tests {
             "They brought the bags upstairs.",
             "אני סידרתי את השולחן.",
             "Он закрыл окно в спальне.",
+            "We already brought the groceries upstairs.",
+            "I just washed the last glass.",
+            "כבר שמתי את הקניות בארון.",
+            "אני כבר שמתי את האוכל על השולחן",
+            "Мы уже отнесли пакеты наверх.",
+            "Я только что помыла чашки.",
         ] {
             assert_eq!(admit(text, &langs, true, false, false), Admission::Aside);
             assert_eq!(admit(text, &langs, true, true, false), Admission::Heard);
@@ -211,6 +224,11 @@ mod tests {
             "I need a new timer",
             "Quack, I put my keys upstairs",
             "I meant the acoustic recording",
+            "I already asked you to stop",
+            "Where did I put my phone",
+            "כבר ביקשתי שיר אחר",
+            "אני כבר רוצה לשמוע סיפור",
+            "Я уже просил другую песню",
             "No, the original",
             "Again",
             "stop",
