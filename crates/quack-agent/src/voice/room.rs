@@ -21,6 +21,21 @@ pub enum Admission {
 }
 
 impl Admission {
+    /// A native handoff can precede the rest of a streamed user sentence.
+    /// A rejected prefix keeps the bounded hold alive until the final arrives.
+    /// Treating it as a rejected *utterance* would discard its own tool call.
+    pub fn delegated_prefix(
+        text: &str,
+        spoken: &[String],
+        followup: bool,
+        awaiting_answer: bool,
+    ) -> Self {
+        match admit(text, spoken, followup, awaiting_answer, true) {
+            Self::Noise | Self::Aside => Self::Pending,
+            allowed => allowed,
+        }
+    }
+
     pub fn allows_reply(self) -> bool {
         matches!(self, Self::Heard | Self::NativeRequest)
     }

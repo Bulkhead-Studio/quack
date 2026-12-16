@@ -317,6 +317,7 @@ struct SpikeCapture {
     track: Option<catalog::Target>,
     dialogue: bool,
     playout_until: Option<Instant>,
+    playout_samples: u64,
     followup: bool,
     awaiting_answer: bool,
     admission: Admission,
@@ -366,13 +367,22 @@ impl SpikeCapture {
     /// settlement. A late transcript cannot retroactively suppress an exposed action.
     fn observe_admission(&mut self, native: bool, ms: u64) {
         let spoken = ["en".to_owned(), "he".to_owned(), "ru".to_owned()];
-        self.admission = admit(
-            &self.input_transcript,
-            &spoken,
-            self.followup,
-            self.awaiting_answer,
-            native || self.admission == Admission::NativeRequest,
-        );
+        self.admission = if native && self.final_input_text_ms.is_none() {
+            Admission::delegated_prefix(
+                &self.input_transcript,
+                &spoken,
+                self.followup,
+                self.awaiting_answer,
+            )
+        } else {
+            admit(
+                &self.input_transcript,
+                &spoken,
+                self.followup,
+                self.awaiting_answer,
+                native || self.admission == Admission::NativeRequest,
+            )
+        };
         if self.admission.allows_reply() {
             self.granted_ms.get_or_insert(ms);
             self.response_released |= self
@@ -394,7 +404,13 @@ impl SpikeCapture {
             return Err("invalid_output_audio");
         }
         const FRAME: usize = 480;
-        let offset = self.pcm24k.len() / FRAME * FRAME;
+        let carry = self.pcm24k.len() % FRAME;
+        let offset = self.pcm24k.len() - carry;
+        // Count from the same replay origin as packet arrival. A burst can
+        // enqueue seconds of silence before the first audible 10 ms window.
+        const SAMPLES_PER_MS: u64 = 24;
+        let start = self.playout_samples.max(ms * SAMPLES_PER_MS);
+        self.playout_samples = start + chunk.len() as u64 / 2;
         let now = Instant::now();
         let queued = self.playout_until.unwrap_or(now).max(now);
         self.playout_until = Some(queued + Duration::from_secs_f64(chunk.len() as f64 / 48_000.0));
@@ -405,7 +421,7 @@ impl SpikeCapture {
             .chunks_exact(2)
             .filter(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() >= 32_760)
             .count() as u64;
-        for frame in self.pcm24k[offset..].chunks_exact(FRAME) {
+        for (i, frame) in self.pcm24k[offset..].chunks_exact(FRAME).enumerate() {
             let mut above_floor = 0;
             let mut energy = 0i64;
             for s in frame.chunks_exact(2) {
@@ -414,7 +430,9 @@ impl SpikeCapture {
                 above_floor += u32::from(sample.abs() >= 65);
             }
             if above_floor >= 24 && energy >= 130 * 130 * 240 {
-                self.first_voiced_ms.get_or_insert(ms);
+                let intra = (i * FRAME).saturating_sub(carry) as u64 / 2;
+                self.first_voiced_ms
+                    .get_or_insert((start + intra) / SAMPLES_PER_MS);
                 self.voiced_ms += 10;
             }
         }
@@ -1362,6 +1380,25 @@ mod spike_tests {
             "",
         );
         assert_eq!(unknown, json!({}));
+    }
+
+    #[test]
+    fn latency_includes_silence_queued_and_inside_the_first_speech_packet() {
+        for split in [0usize, 133, 1_200, 1_900] {
+            let mut audio = SpikeCapture::default();
+            let mut bytes = vec![0; 1_900 * 48];
+            bytes.extend([0, 2].repeat(2400));
+            if split > 0 {
+                audio.record_audio(&bytes[..split * 48], 2600).unwrap();
+            }
+            audio.record_audio(&bytes[split * 48..], 2600).unwrap();
+            assert_eq!(audio.first_audio_ms, Some(2600));
+            assert_eq!(audio.first_voiced_ms, Some(4500));
+        }
+        let mut gap = SpikeCapture::default();
+        gap.record_audio(&[0; 480], 200).unwrap();
+        gap.record_audio(&[0, 2].repeat(240), 500).unwrap();
+        assert_eq!(gap.first_voiced_ms, Some(500));
     }
 
     #[test]

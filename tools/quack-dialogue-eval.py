@@ -320,10 +320,16 @@ def valid_turn(turn):
         if type(turn.get(name)) is not int or not 0 <= turn[name] <= 30 * 24000:
             return False
     for name in ("speech_start_ms", "first_input_text_ms", "final_input_text_ms", "eos_ms", "grant_ms",
-                 "first_audio_ms", "first_voiced_ms", "first_tool_ms", "turn_done_ms", "last_audio_ms"):
+                 "first_audio_ms", "first_tool_ms", "turn_done_ms", "last_audio_ms"):
         if name not in turn or (turn[name] is not None and
                                 (type(turn[name]) is not int or not 0 <= turn[name] <= 55000)):
             return False
+    # Both can follow the last network packet by the bounded virtual speaker queue.
+    onset = turn.get("first_voiced_ms")
+    if "first_voiced_ms" not in turn or onset is not None and (
+            type(onset) is not int or not 0 <= onset <= 90000
+            or turn["first_audio_ms"] is None or onset < turn["first_audio_ms"]):
+        return False
     until = turn.get("playout_until_ms")
     if until is not None and (type(until) is not int or not 0 <= until <= 90000):
         return False

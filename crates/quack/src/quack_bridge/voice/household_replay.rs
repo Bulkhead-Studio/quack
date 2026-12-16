@@ -41,6 +41,22 @@ fn repeated_parallel_timer_calls_create_only_one_real_countdown_per_request() {
     let timers = controller.runtime().ctx.timers.list();
     assert_eq!(timers.len(), 1, "each duplicate created a countdown");
     assert_eq!(timers[0].duration_secs, 180);
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "receipt-retry".into(),
+        name: "timer".into(),
+        arguments: json!({"action":"set","duration_secs":180,"label":timers[0].label}),
+    });
+    assert!(wait_until(DEADLINE, || session
+        .tool_response_count
+        .load(Ordering::Acquire)
+        == 4));
+    let after = controller.runtime().ctx.timers.list();
+    assert_eq!(
+        after.len(),
+        1,
+        "echoing the generated label created a second countdown"
+    );
+    assert_eq!(after[0].id, timers[0].id);
     assert_eq!(
         session
             .tool_responses
@@ -49,8 +65,106 @@ fn repeated_parallel_timer_calls_create_only_one_real_countdown_per_request() {
             .iter()
             .filter(|(_, _, res)| res["deduplicated"] == true)
             .count(),
-        2
+        3
     );
+    handle.cancel(&controller);
+}
+
+#[test]
+fn partial_delegation_waits_for_the_complete_request_without_losing_the_tool() {
+    for (prefix, rest) in [
+        ("I", " want a three minute timer"),
+        ("Я", " хочу таймер на три минуты"),
+        ("א", "ני רוצה טיימר לשלוש דקות"),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        session.register_batch(&["early"]);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        session.push_ok(VoiceEvent::InputTranscript(prefix.into()));
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::InputDelegated);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "early".into(),
+            name: "timer".into(),
+            arguments: json!({"action":"set","duration_secs":180}),
+        });
+        session.push_ok(VoiceEvent::InputTranscript(rest.into()));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(format!(
+            "{prefix}{rest}"
+        ))));
+        assert!(
+            wait_until(Duration::from_secs(2), || session
+                .tool_response_count
+                .load(Ordering::Acquire)
+                == 1),
+            "current tool was stranded by provisional ASR"
+        );
+        assert_eq!(controller.runtime().ctx.timers.list().len(), 1);
+        assert!(session.pending_batch_ids.lock().unwrap().is_empty());
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn paired_interrupt_retires_buffered_speech_and_tools_without_releasing_them_on_new_words() {
+    let (_dir, controller) = duck_sound_controller();
+    let (core_tx, _core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(true);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(Player::headless(48_000), core_tx, ui_tx, None)
+        .unwrap();
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "Tell a story".into(),
+    )));
+    session.push_ok(VoiceEvent::OutputTranscript("Once".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![11; 4800]));
+    assert!(wait_until(DEADLINE, || !drain_non_empty_captions(&ui_rx).is_empty()));
+    handle.local_barge_in(&controller);
+    assert!(wait_until(DEADLINE, || session
+        .interrupt_calls
+        .load(Ordering::Acquire)
+        == 1));
+    session.register_batch(&["old"]);
+    session.push_ok(VoiceEvent::OutputTranscript("Stale tail.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![7; 4800]));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "old".into(),
+        name: "timer".into(),
+        arguments: json!({"action":"set","duration_secs":180}),
+    });
+    session.push_ok(VoiceEvent::Interrupted);
+    session.push_ok(VoiceEvent::InputSpeechEnded);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
+    session.push_ok(VoiceEvent::OutputTranscript("Noon.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![13; 4800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || controller
+        .runtime()
+        .ctx
+        .traces
+        .recent(3)
+        .len()
+        >= 2));
+    let traces = controller.runtime().ctx.traces.recent(3);
+    assert_eq!(traces.len(), 2);
+    assert_eq!(traces[0].suppressed_audio_chunks, 1);
+    assert!(traces[0].first_audio_ms.is_some());
+    assert!(traces[0].tools.is_empty());
+    assert!(controller.runtime().ctx.timers.list().is_empty());
+    assert!(session.pending_batch_ids.lock().unwrap().is_empty());
+    let rendered = drain_non_empty_captions(&ui_rx);
+    assert!(rendered.iter().all(|text| !text.contains("Stale")));
     handle.cancel(&controller);
 }
 
@@ -64,7 +178,7 @@ fn countdown_receipts_preserve_independent_names_durations_and_followups() {
         .check_and_record("timer.set", &echo)
         .expect("second pending call");
     assert_ne!(pending["ok"], true);
-    guard.record_success("timer.set", &first);
+    guard.record_success("timer.set", &first, &Value::Null);
     let done = guard
         .check_and_record("timer.set", &echo)
         .expect("second committed call");
@@ -1010,8 +1124,10 @@ fn post_sound_adjacent_double_talk_discards_aside_and_serves_following_command()
     }
 }
 
-#[test]
-fn held_turn_completion_never_authorizes_a_second_buffered_response() {
+#[tokio::test]
+async fn held_turn_completion_never_authorizes_a_second_buffered_response() {
+    let session = ScriptedResultVoiceSession::new();
+    session.register_batch(&["later"]);
     let mut trace = ActiveTurnTimer::start(1, 1).trace;
     let mut pending = PendingRecognition::default();
     for event in [
@@ -1028,19 +1144,20 @@ fn held_turn_completion_never_authorizes_a_second_buffered_response() {
         assert!(pending.hold(event));
     }
     assert!(matches!(
-        pending.pop(&mut trace),
+        pending.pop(&mut trace, &session).await,
         Some(VoiceEvent::AudioPcm24k(_))
     ));
     assert!(matches!(
-        pending.pop(&mut trace),
+        pending.pop(&mut trace, &session).await,
         Some(VoiceEvent::TurnComplete)
     ));
     assert!(
-        pending.pop(&mut trace).is_none(),
+        pending.pop(&mut trace, &session).await.is_none(),
         "late grant applied beyond the first response"
     );
     assert_eq!(trace.suppressed_audio_chunks, 1);
     assert!(pending.deadline().is_none());
+    assert!(session.pending_batch_ids.lock().unwrap().is_empty());
 }
 
 #[test]

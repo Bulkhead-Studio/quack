@@ -727,9 +727,18 @@ impl TurnToolLoopGuard {
         self.media_control_count = 0;
     }
 
-    fn record_success(&mut self, tool: &str, args: &Value) {
+    fn record_success(&mut self, tool: &str, args: &Value, receipt: &Value) {
         if let Some(committed) = self.committed_ok.get_mut(&Self::effect_key(tool, args)) {
             *committed = true;
+            // Only the receipt can bind a generated label to an anonymous
+            // countdown. Distinct explicitly named timers remain independent.
+            if tool == "timer.set" && args["label"].as_str().unwrap_or_default().trim().is_empty()
+                && let Some(label) = receipt["timer"]["label"].as_str()
+            {
+                let mut named = args.clone();
+                named["label"] = json!(label);
+                self.committed_ok.insert(Self::effect_key(tool, &named), true);
+            }
         }
     }
 
@@ -960,7 +969,7 @@ impl PendingRecognition {
         true
     }
 
-    fn pop(&mut self, trace: &mut TurnTrace) -> Option<VoiceEvent> {
+    async fn pop(&mut self, trace: &mut TurnTrace, session: &dyn VoiceSession) -> Option<VoiceEvent> {
         if let Some(started) = self.started.take() {
             trace.recognition_wait_ms = Some(started.elapsed().as_millis() as u64);
         }
@@ -971,19 +980,28 @@ impl PendingRecognition {
         if matches!(event, Some(VoiceEvent::TurnComplete)) && !self.events.is_empty() {
             // One late recognition authorizes exactly one response. Retaining
             // the burst tail would attach it to the next unrelated request.
-            self.discard(trace);
+            self.discard(trace, session).await;
         } else if self.events.is_empty() {
             *self = Self::default();
         }
         event
     }
 
-    fn discard(&mut self, trace: &mut TurnTrace) {
+    async fn discard(&mut self, trace: &mut TurnTrace, session: &dyn VoiceSession) {
         trace.suppressed_audio_chunks = trace.suppressed_audio_chunks.saturating_add(self.audio_chunks);
         if let Some(started) = self.started {
             trace.recognition_wait_ms = Some(started.elapsed().as_millis() as u64);
         }
-        *self = Self::default();
+        // A retired tool has not executed. Release its transport batch slot
+        // without a fabricated successful tool result or a second launch.
+        let ids: Vec<_> = std::mem::take(self).events.into_iter().filter_map(|ev| match ev {
+            VoiceEvent::ToolCall { call_id, .. } => Some(call_id),
+            _ => None,
+        }).collect();
+        if !ids.is_empty() && session.settle_tool_call_batch(&ids).await.is_err() {
+            log::warn!(event = "quack_voice_retired_tool_settle_failed", count = ids.len() as u64;
+                "Unable to settle retired voice tools");
+        }
     }
 }
 
@@ -4031,7 +4049,7 @@ impl QuackApplianceController {
                 } else if turn_complete_pending && in_flight_tools.is_empty() {
                     turn_complete_pending = false;
                     LoopAction::PlaybackComplete
-                } else if !awaiting_words && let Some(ev) = pending_recognition.pop(&mut timer.trace) {
+                } else if !awaiting_words && let Some(ev) = pending_recognition.pop(&mut timer.trace, session.as_ref()).await {
                     LoopAction::Voice(Ok(Some(ev)))
                 } else if screen_sync_ready_except_fence && !stray_fence_still_active {
                     LoopAction::ScreenSyncReady
@@ -4152,7 +4170,7 @@ impl QuackApplianceController {
                         if !admission.allows_reply() => {
                         // A raw VAD bump cannot revoke a confirmed request. A new
                         // onset can retire an ungrounded response from older noise.
-                        pending_recognition.discard(&mut timer.trace);
+                        pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                         admission = Admission::Pending;
                         action
                     }
@@ -4183,7 +4201,7 @@ impl QuackApplianceController {
                 match action {
                     LoopAction::Cancelled => break,
                     LoopAction::UnrecognizedReply => {
-                        pending_recognition.discard(&mut timer.trace);
+                        pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                         timer.trace.unrecognized_reply_blocked = true;
                         timer.trace.room_response_filter = Some(admission);
                         log::info!(
@@ -4613,7 +4631,7 @@ impl QuackApplianceController {
                         if !late && completed.res.ok && completed.res.output["ok"] != false
                             && !crate::duplex::receipt_needs_confirmation(&completed.res.output)
                         {
-                            tool_loop_guard.record_success(&completed.res.tool, &completed.canonical_args);
+                            tool_loop_guard.record_success(&completed.res.tool, &completed.canonical_args, &completed.res.output);
                             if completed.res.tool == "media.stop" {
                                 media_stop_succeeded_turn = Some(provider_turn);
                                 for (superseded_id, superseded_tool) in
@@ -5057,7 +5075,7 @@ impl QuackApplianceController {
                             if matches!(admission, Admission::Noise | Admission::Aside)
                                 && delta.chars().any(char::is_alphanumeric)
                             {
-                                pending_recognition.discard(&mut timer.trace);
+                                pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                                 admission = Admission::Pending;
                             }
                             if post_eos_response_deadline.is_some() {
@@ -5250,8 +5268,8 @@ impl QuackApplianceController {
                             if !self_echo_suppressed_in_turn && !finalized_input
                                 && !matches!(admission, Admission::Noise | Admission::Aside)
                             {
-                                admission = admit(&heard, &runtime.ctx.locale().spoken_languages,
-                                    provider_turn > 0, asked_a_question, true);
+                                admission = Admission::delegated_prefix(&heard, &runtime.ctx.locale().spoken_languages,
+                                    provider_turn > 0, asked_a_question);
                             }
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
@@ -5277,7 +5295,7 @@ impl QuackApplianceController {
                                 if !transcript.as_deref().is_some_and(|s| s.chars().any(char::is_alphanumeric)) {
                                     continue;
                                 }
-                                pending_recognition.discard(&mut timer.trace);
+                                pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                                 admission = Admission::Pending;
                             }
                             local_barge_in_suppress_output = false;
@@ -6322,12 +6340,19 @@ impl QuackApplianceController {
                         }
                         Ok(Some(VoiceEvent::Interrupted)) => {
                             if !is_local_barge_in && local_barge_in_generation.take() == Some(provider_turn) {
+                                // The server caught up with a local interrupt. Anything
+                                // still awaiting input predates that boundary. An already
+                                // confirmed follow-up keeps its grant and turn number.
+                                if !admission.allows_reply() {
+                                    pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
+                                    admission = Admission::Pending;
+                                }
                                 local_barge_in_suppress_output = false;
                                 continue;
                             }
                             // A paired server acknowledgment is consumed above. Only an
                             // accepted interrupt owns and retires the previous reply.
-                            pending_recognition.discard(&mut timer.trace);
+                            pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                             admission = Admission::Pending;
                             let preserve_barge_in_fence =
                                 barge_in_fence_until_input && !saw_user_input_transcript;
@@ -10119,6 +10144,10 @@ mod capture_tests {
             self.tool_response_count.fetch_add(1, Ordering::Release);
             Ok(())
         }
+        async fn settle_tool_call_batch(&self, ids: &[String]) -> Result<(), String> {
+            self.pending_batch_ids.lock().unwrap().retain(|id| !ids.contains(id));
+            Ok(())
+        }
         fn has_pending_batch_siblings(&self, call_ids: &[&str]) -> bool {
             let batch = self.pending_batch_ids.lock().unwrap();
             let intersects = batch
@@ -11508,7 +11537,7 @@ mod capture_tests {
         assert_eq!(blocked["ok"], false);
         assert_ne!(blocked["status"], "already_applied");
 
-        guard.record_success("youtube.control", &args);
+        guard.record_success("youtube.control", &args, &Value::Null);
         let applied = guard.check_and_record("youtube.control", &args).unwrap();
         assert_eq!(applied["ok"], true);
         assert_eq!(applied["status"], "already_applied");
