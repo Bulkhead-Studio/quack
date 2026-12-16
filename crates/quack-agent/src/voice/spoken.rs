@@ -223,6 +223,108 @@ pub enum Decision {
     Unchanged,
     Corrected,
     Withdrawn,
+    TimerConflict,
+}
+
+/// One chance per turn to correct a mistaken action. Repeated proposals
+/// receive a terminal receipt, so model retries cannot sustain a tool loop.
+#[derive(Default)]
+pub struct Redirect {
+    used: bool,
+}
+
+impl Redirect {
+    fn once(&mut self, code: &'static str, instruction: &'static str) -> Value {
+        if std::mem::replace(&mut self.used, true) {
+            json!({"ok":false,"error":code,"deduplicated":true,"silent_ack":true})
+        } else {
+            json!({"ok":false,"error":code,"instruction":instruction})
+        }
+    }
+
+    pub fn game(&mut self) -> Value {
+        self.once(
+            "word_game",
+            "This is a word game. Reply only with the agreed word. Do not use tools.",
+        )
+    }
+
+    pub fn timer(&mut self) -> Value {
+        self.once("timer_intent_conflict", "No timer changed. Follow the last spoken timer action. If unclear, ask what to change. Never infer a duration from a bare number.")
+    }
+}
+
+/// This is a veto on contradictory mutations, never a source of action
+/// arguments. A read-only lookup remains available to resolve references.
+fn timer_conflict(normal: &str, action: &str) -> bool {
+    if !mentions_timer(normal) || matches!(action, "list" | "alarm_list") {
+        return false;
+    }
+    let plain = normal
+        .strip_prefix("please ")
+        .or_else(|| normal.strip_prefix("בבקשה "))
+        .or_else(|| normal.strip_prefix("пожалуйста "))
+        .unwrap_or(normal);
+    let words: Vec<_> = plain.split_whitespace().collect();
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "and"
+                | "then"
+                | "music"
+                | "video"
+                | "и"
+                | "затем"
+                | "музыку"
+                | "видео"
+                | "ואז"
+                | "מוזיקה"
+                | "המוזיקה"
+                | "סרטון"
+                | "הסרטון"
+        )
+    }) {
+        return false;
+    }
+    let control = match words.as_slice() {
+        [
+            "pause" | "השהה" | "השהי" | "תשהה" | "תשהי" | "עצור" | "תעצור" | "приостанови",
+            ..,
+        ] => "pause",
+        [.., "on", "pause"] | [.., "на", "паузу"] => "pause",
+        [
+            "resume" | "unpause" | "continue" | "המשך" | "תמשיך" | "תמשיכי" | "продолжи"
+            | "возобнови",
+            ..,
+        ] => "resume",
+        [
+            "cancel" | "delete" | "בטל" | "תבטל" | "תבטלי" | "отмени" | "удали",
+            ..,
+        ] => "cancel",
+        ["how", "many" | "much" | "long", ..] | ["list" | "כמה" | "сколько", ..] => {
+            "list"
+        }
+        [
+            "add" | "extend" | "הוסף" | "תוסיף" | "продли" | "добавь",
+            ..,
+        ] => "add_secs",
+        _ if explicit_countdown(plain).is_some() => "set",
+        _ => "",
+    };
+    if !control.is_empty() {
+        return action != control;
+    }
+    // In Hebrew the beginning of a pause request can sound like "nine".
+    // A number next to "timer" alone conveys no unit or instruction.
+    words.len() <= 5
+        && words.iter().all(|w| {
+            mentions_timer(w)
+                || super::countdown::quantity(w).is_some()
+                || matches!(
+                    *w,
+                    "את" | "הזה" | "שלי" | "אתה" | "my" | "this" | "the" | "этот" | "мой"
+                )
+        })
 }
 
 /// Check an already authorized, proposed action against the *final* words.
@@ -231,11 +333,20 @@ pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
     if !args.is_object() || heard.is_empty() || heard.len() > 512 {
         return Decision::Unchanged;
     }
-    if name == "timer.set" || (name == "timer" && args["action"] == "set") {
-        if veto_countdown(heard) {
+    let timer_action = if name == "timer" {
+        args["action"].as_str()
+    } else {
+        name.strip_prefix("timer.")
+    };
+    if let Some(action) = timer_action {
+        if action != "list" && !action.starts_with("alarm_") && veto_countdown(heard) {
             return Decision::Withdrawn;
         }
-        if let Some(count) = final_countdown(heard)
+        if timer_conflict(&key(heard), action) {
+            return Decision::TimerConflict;
+        }
+        if action == "set"
+            && let Some(count) = final_countdown(heard)
             && let Some(secs @ 1..=86400) = args["duration_secs"].as_u64()
             && secs != count.seconds
         {
@@ -292,6 +403,76 @@ mod tests {
             assert!(!game.protects(cue));
         }
         assert!(!game.protects("When I say stop, pause the music."));
+    }
+
+    #[test]
+    fn a_spoken_timer_control_cannot_create_or_cancel_a_different_countdown() {
+        for (line, allowed) in [
+            ("Please pause the tea timer.", "pause"),
+            ("Pause that timer.", "pause"),
+            ("תשהה את הטיימר הזה", "pause"),
+            ("Поставь этот таймер на паузу.", "pause"),
+            ("Resume the timer.", "resume"),
+            ("תמשיך את הטיימר", "resume"),
+            ("Продолжи отсчёт таймера.", "resume"),
+            ("Cancel that timer.", "cancel"),
+            ("תבטל את הטיימר.", "cancel"),
+            ("Отмени таймер", "cancel"),
+            ("How many timers do I have?", "list"),
+            ("כמה טיימרים יש לי", "list"),
+            ("Сколько у меня таймеров?", "list"),
+            ("Set a timer for nine minutes.", "set"),
+        ] {
+            for action in [
+                "pause",
+                "resume",
+                "set",
+                "cancel",
+                "list",
+                "add_secs",
+                "alarm_set",
+            ] {
+                let mut args = json!({"action":action,"duration_secs":540,"id":"tea"});
+                let expected = action == "list" || action == allowed;
+                assert_eq!(
+                    reconcile("timer", &mut args, line) == Decision::Unchanged,
+                    expected,
+                    "permitted={allowed}, proposed={action}"
+                );
+            }
+        }
+        for negative in [
+            "Do not cancel my timer",
+            "אל תבטל את הטיימר",
+            "Не отменяй таймер",
+        ] {
+            assert_eq!(
+                reconcile("timer.cancel", &mut json!({"id":"tea"}), negative),
+                Decision::Withdrawn
+            );
+        }
+        // Short ambiguous ASR must never grow a time unit of its own.
+        for ambiguous in ["תשע את הטיימר הזה", "Nine timer", "Девять таймер"]
+        {
+            assert_ne!(
+                reconcile("timer.set", &mut json!({"duration_secs":540}), ambiguous),
+                Decision::Unchanged
+            );
+        }
+        for (legitimate, secs) in [
+            ("Set a timer for half an hour", 1800),
+            ("תפעיל טיימר לדקה", 60),
+            ("таймер на полчаса", 1800),
+            ("Five minutes please", 300),
+            ("Please set a 45-second timer", 45),
+            ("Another one just like it", 45),
+            ("Pause the music and set a timer for five minutes", 300),
+        ] {
+            assert_eq!(
+                reconcile("timer.set", &mut json!({"duration_secs":secs}), legitimate),
+                Decision::Unchanged
+            );
+        }
     }
 
     #[test]

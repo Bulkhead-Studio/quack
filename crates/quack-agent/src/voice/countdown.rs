@@ -63,7 +63,7 @@ pub(crate) fn mentions_timer(text: &str) -> bool {
     })
 }
 
-fn quantity(token: &str) -> Option<u64> {
+pub(super) fn quantity(token: &str) -> Option<u64> {
     Some(match token {
         "a" | "an" | "one" | "אחת" | "אחד" | "один" | "одну" => 1,
         "two" | "שתי" | "שני" | "два" | "две" => 2,

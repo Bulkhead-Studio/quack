@@ -14,6 +14,57 @@ const DEADLINE: Duration = Duration::from_secs(4);
 const MIXER_CHUNK_FRAMES: usize = 960;
 
 #[test]
+fn spoken_pause_rejects_contradictory_timer_effects_and_accepts_the_real_correction() {
+    for request in [
+        "Pause that timer",
+        "תשהה את הטיימר הזה",
+        "Поставь этот таймер на паузу",
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let original = controller.runtime().ctx.timers.set(420, None).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(Player::headless(48_000), core_tx, ui_tx, None)
+            .unwrap();
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(request.into())));
+        for (i, args) in [
+            json!({"action":"set","duration_secs":540}),
+            json!({"action":"cancel","id":original.id}),
+            json!({"action":"pause","id":original.id}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            session.push_ok(VoiceEvent::ToolCall {
+                call_id: format!("intent-{i}"),
+                name: "timer".into(),
+                arguments: args,
+            });
+            assert!(wait_until(DEADLINE, || session
+                .tool_response_count
+                .load(Ordering::Acquire)
+                == i + 1));
+            let current = controller.runtime().ctx.timers.list();
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].id, original.id);
+            assert_eq!(current[0].is_paused(), i == 2);
+        }
+        {
+            let results = session.tool_responses.lock().unwrap();
+            assert_eq!(results[0].2["error"], "timer_intent_conflict");
+            assert!(results[0].2["instruction"].is_string());
+            assert_eq!(results[1].2["silent_ack"], true);
+            assert!(results[1].2.get("instruction").is_none());
+        }
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
 fn repeated_parallel_timer_calls_create_only_one_real_countdown_per_request() {
     let (_dir, controller) = duck_sound_controller();
     configure_household_locale(&controller);

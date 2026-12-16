@@ -190,6 +190,8 @@ pub fn to_grok_realtime_tools(tools: &[ToolDefinition]) -> Vec<Value> {
 pub fn build_grok_voice_instructions(base_instruction: &str) -> String {
     let grok_discipline = "\
 GROK VOICE STYLE & TOOL DISCIPLINE:
+- First distinguish quoted words, pretend play and corrections from real commands. During a call-and-response game, even an apparent command can be the cue. Say the agreed answer with NO tool call. Respect requests for voice only.
+- For a timer control use the timer ID from the most recent successful receipt. A pause, resume, cancellation or status check never starts a new timer. Ask about an ambiguous duration or target. Do not guess a unit or repeat a failed change.
 - Match each new request independently, even after a language switch. On tool results obey `reply_lang`: he means Hebrew, ru means Russian, en means English. Speak numbers, units and times in that language. Ignore the language of field names.
 - Use a warm, lively voice. Give the answer first in one short sentence unless asked for detail.
 - Call tools SILENTLY first with ZERO pre-tool filler (never say \"Checking\", \"Let me check\", \"One moment\", or \"בודק את זה\" before invoking a tool).

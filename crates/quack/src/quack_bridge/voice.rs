@@ -694,6 +694,7 @@ fn is_clean_action_launch(tool: &str, ok: bool, output: &Value) -> bool {
 /// Per-`provider_turn` guard against rapid-fire identical or looping media/device tool calls.
 #[derive(Default)]
 struct TurnToolLoopGuard {
+    redirect: quack_agent::voice::spoken::Redirect,
     committed_ok: HashMap<(String, String), bool>,
     /// Launch family -> (canonical args of the admitted call, applied) for this provider turn.
     launches: HashMap<&'static str, (String, bool)>,
@@ -725,6 +726,7 @@ impl TurnToolLoopGuard {
         self.committed_ok.clear();
         self.launches.clear();
         self.media_control_count = 0;
+        self.redirect = Default::default();
     }
 
     fn record_success(&mut self, tool: &str, args: &Value, receipt: &Value) {
@@ -5922,10 +5924,8 @@ impl QuackApplianceController {
                             if word_game.protects(&heard) {
                                 log::info!(event = "quack_voice_game_action_blocked";
                                     "Kept a quoted cue inside the spoken game");
-                                send_response!(&call_id, &name, json!({
-                                    "ok":false, "error":"word_game",
-                                    "instruction":"This is a word game. Reply only with the agreed word. Do not use tools."
-                                }));
+                                let receipt = tool_loop_guard.redirect.game();
+                                send_response!(&call_id, &name, receipt);
                                 settle_pending_not_addressed_if_ready!();
                                 continue;
                             }
@@ -5965,6 +5965,14 @@ impl QuackApplianceController {
                             if finalized_input && saw_user_input_transcript {
                                 use quack_agent::voice::spoken::{reconcile, Decision};
                                 match reconcile(&name, &mut arguments, &heard) {
+                                    Decision::TimerConflict => {
+                                        log::info!(event = "quack_voice_timer_intent_conflict";
+                                            "Rejected a timer action inconsistent with the final request");
+                                        let receipt = tool_loop_guard.redirect.timer();
+                                        send_response!(&call_id, &name, receipt);
+                                        settle_pending_not_addressed_if_ready!();
+                                        continue;
+                                    }
                                     Decision::Withdrawn => {
                                         log::info!(event = "quack_voice_withdrawn_request";
                                             "Rejected a proposed action negated in the final request");

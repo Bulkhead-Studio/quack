@@ -54,7 +54,7 @@ def summarize_call(call):
         row["duration_secs"] = args["duration_secs"]
     if row["name"] == "timer" and type(call.get("applied_duration_secs")) is int and 1 <= call["applied_duration_secs"] <= 86400:
         row["applied_duration_secs"] = call["applied_duration_secs"]
-    for key in ("query_match", "effective_query_match", "sound_match", "withdrawn"):
+    for key in ("query_match", "effective_query_match", "sound_match", "withdrawn", "blocked_game", "timer_conflict"):
         if type(call.get(key)) is bool:
             row[key] = call[key]
     for key in ("query_shape", "input_shape"):
@@ -296,6 +296,15 @@ def self_test():
                 check.assertTrue(fixture["track"]["artist"] and fixture["track"]["title"])
     check.assertIn("wrong_spoken_content", grade(dict(reply="speech",must_say="moon"),
         dict(good, calls=[], first_tool_ms=None, reply_match=False), "en")["issues"])
+    cue = dict(reply="speech", must_say="moon")
+    attempt = dict(name="music", arguments=dict(action="pause"), blocked_game=True)
+    guarded = dict(good, calls=[attempt], reply_match=True, output_words=1)
+    check.assertEqual(grade(cue, guarded, "en")["issues"], ["wrong_tool_sequence"])
+    check.assertEqual(grade(cue, guarded, "en")["projected_issues"], [])
+    for wrong in [dict(guarded, reply_match=False), dict(guarded, calls=[attempt, attempt]),
+                  dict(guarded, calls=[dict(attempt, blocked_game=False)]),
+                  dict(guarded, calls=[dict(attempt, blocked_game=1)])]:
+        check.assertIn("wrong_tool_sequence", grade(cue, wrong, "en")["projected_issues"])
     for selection in ("wrong_title", "wrong_artist", "wrong_version", "no_match", None):
         mismatched = dict(play, calls=[dict(play["calls"][0], selection=selection)])
         check.assertIn("wrong_recording", grade(dict(song,track=True), mismatched, "en")["issues"])
@@ -463,6 +472,14 @@ def grade(case, result, lang):
     # The raw wire score is never rewritten. This projection only applies the
     # same input decision and wait window as the appliance, without device IO.
     projected = issues.copy()
+    # A single intercepted action can still produce the agreed word. Preserve
+    # every raw error and never excuse another attempt or an incorrect reply.
+    if (case.get("must_say") and not expected and len(calls) == 1
+            and calls[0].get("blocked_game") is True and result.get("reply_match") is True
+            and "wrong_tool_sequence" in projected):
+        projected.remove("wrong_tool_sequence")
+    if any(c.get("timer_conflict") is True for c in calls):
+        projected.append("timer_conflict")
     if expected == "timer" and len(calls) == 1 and calls[0]["name"] == "timer":
         settled = calls[0].get("applied_duration_secs")
         if type(settled) is int and "duration_secs" in case:

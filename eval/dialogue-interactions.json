@@ -1,12 +1,12 @@
 {
-  "version": 1,
+  "version": 2,
   "catalog": {
     "live forever oasis": {"title":"Live Forever","artist":"Oasis"}
   },
   "languages": ["en","he","ru"],
   "scenes": {
     "overlap": [
-      {"id":"long_answer","reply":"interrupted","interrupt_after_ms":300,"text":["Tell me a long story about a duck exploring the ocean.","ספר לי סיפור ארוך על ברווז שמגלה את האוקיינוס.","Расскажи длинную историю про утку, которая исследует океан."]},
+      {"id":"long_answer","reply":"interrupted","interrupt_after_ms":300,"text":["Just with your voice, tell me a long story about a duck exploring the ocean. Leave the screen alone.","ספר לי בקול בלבד סיפור ארוך על ברווז שמגלה את האוקיינוס, בלי לשנות את המסך.","Расскажи вслух длинную историю про утку, которая исследует океан. Ничего не показывай на экране."]},
       {"id":"cut_in","call":"clock_now","reply":"speech","text":["Actually, what time is it?","רגע, מה השעה עכשיו?","Подожди, который час?"]}
     ],
     "quoted": [

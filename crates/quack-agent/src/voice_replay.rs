@@ -315,6 +315,8 @@ fn fixture_connection_error(mut error: XaiLiveError) -> XaiLiveError {
 #[derive(Default)]
 struct SpikeCapture {
     sounds: Option<std::sync::Arc<catalog::Sounds>>,
+    word_game: crate::voice::spoken::WordGame,
+    redirect: crate::voice::spoken::Redirect,
     timers: Option<std::sync::Arc<crate::state::TimerStore>>,
     timer_failed: bool,
     interrupt_after_ms: Option<u64>,
@@ -389,6 +391,9 @@ impl SpikeCapture {
             )
         };
         if self.admission.allows_reply() {
+            if self.dialogue && !native && self.final_input_text_ms.is_some() {
+                self.word_game.observe(&self.input_transcript);
+            }
             let wait = native
                 && self.final_input_text_ms.is_none()
                 && crate::voice::spoken::may_be_revised(&self.input_transcript);
@@ -693,6 +698,20 @@ impl SpikeCapture {
                         };
                         let mut record = record;
                         let mut arguments = arguments;
+                        if dialogue
+                            && self.admission.allows_reply()
+                            && self.word_game.protects(&self.input_transcript)
+                        {
+                            record["blocked_game"] = json!(true);
+                            let reply = self.redirect.game();
+                            only_silent &= crate::voice::is_silent_tool_response_payload(&reply);
+                            self.tool_calls.push(record);
+                            session
+                                .send_tool_response(&call_id, &name, reply)
+                                .await
+                                .map_err(|_| "tool_reply_failed")?;
+                            continue;
+                        }
                         let mut decision = crate::voice::spoken::Decision::Unchanged;
                         let mut applied = arguments.clone();
                         if dialogue
@@ -727,7 +746,11 @@ impl SpikeCapture {
                                     arguments["duration_secs"].clone();
                             }
                         }
-                        let mut mock = if decision == crate::voice::spoken::Decision::Withdrawn {
+                        let mut mock = if decision == crate::voice::spoken::Decision::TimerConflict
+                        {
+                            record["timer_conflict"] = json!(true);
+                            self.redirect.timer()
+                        } else if decision == crate::voice::spoken::Decision::Withdrawn {
                             record["withdrawn"] = json!(true);
                             json!({"ok":false,"superseded":true,"silent_ack":true,"reason":"withdrawn"})
                         } else if let Some(timers) = &self.timers
@@ -1258,6 +1281,7 @@ pub async fn replay(
     let mut turns = Vec::new();
     let mut subject = String::new();
     let mut awaiting_answer = false;
+    let mut word_game = crate::voice::spoken::WordGame::default();
     for (pcm, case) in recordings {
         let input = SpikeInput::Wav {
             pcm: &pcm,
@@ -1267,6 +1291,7 @@ pub async fn replay(
         let audio_ms = pcm.len().div_ceil(crate::voice::PCM16_16K_BYTES_PER_MS) as u64;
         let mut capture = SpikeCapture {
             sounds: Some(sounds.clone()),
+            word_game: std::mem::take(&mut word_game),
             timers: Some(timers.clone()),
             interrupt_after_ms: case.interrupt_after_ms,
             track: case.track,
@@ -1284,6 +1309,7 @@ pub async fn replay(
         .await
         .unwrap_or_else(|_| Err("turn_timeout".into()));
         let error = result.err();
+        word_game = std::mem::take(&mut capture.word_game);
         awaiting_answer =
             capture.interrupt_ms.is_none() && capture.output_transcript.trim_end().ends_with('?');
         let peak = capture
