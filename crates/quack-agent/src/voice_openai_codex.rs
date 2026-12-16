@@ -1382,6 +1382,9 @@ enum PumpCommand {
 struct PendingUserTranscript {
     text: String,
     finalized: bool,
+    // A direct assistant response can end before the peer finalizes a short
+    // user turn. Only the bridge may seal that stream, never tool recovery.
+    answered_stream: bool,
     expires_at: Option<Instant>,
     // Only for matching ASR split across TurnComplete. Never request evidence.
     previous_fragment: String,
@@ -1400,6 +1403,7 @@ impl PendingUserTranscript {
         if delta.is_empty() {
             return false;
         }
+        self.answered_stream = false;
         if !self.streaming() {
             // Separators between words matter, but cannot start speech after an interrupt.
             if !Self::has_text(delta) {
@@ -1458,6 +1462,7 @@ impl PendingUserTranscript {
     }
 
     fn finish(&mut self, transcript: Option<&str>) -> Option<&str> {
+        self.answered_stream = false;
         self.previous_fragment.clear();
         if let Some(text) = transcript.map(str::trim).filter(|s| Self::has_text(s)) {
             self.text = text.to_owned();
@@ -2466,6 +2471,7 @@ async fn run_webrtc_pump(
                                         }
                                     } else if role == "assistant" {
                                         downlink_silence_gate.reset();
+                                        let had_output = assistant_turn_open;
                                         assistant_turn_open = false;
                                         emitted_input_speech_ended_for_turn = false;
                                         if turn_complete_emitted_since_last_user
@@ -2474,6 +2480,7 @@ async fn run_webrtc_pump(
                                             recent_assistant_transcript.clear();
                                             continue;
                                         }
+                                        let response_epoch = interrupt_epoch.load(Ordering::Acquire);
                                         let gate = DownlinkGateState::from_u8(
                                             downlink_gate.load(Ordering::Acquire),
                                         );
@@ -2518,6 +2525,7 @@ async fn run_webrtc_pump(
                                             continue;
                                         }
                                         assistant_turn_closed_since_user = true;
+                                        let streamed_caption = !recent_assistant_transcript.trim().is_empty();
                                         let assistant_text = transcript
                                             .as_deref()
                                             .map(str::trim)
@@ -2550,11 +2558,32 @@ async fn run_webrtc_pump(
                                             }
                                         } else if active_delegation.is_none() {
                                             let was_muted_direct = suppress_undelegated_downlink;
+                                            if !was_muted_direct && !delegated_last_user_turn
+                                                && pending_user.streaming()
+                                                && (had_output || !assistant_text.is_empty())
+                                            {
+                                                pending_user.answered_stream = true;
+                                            }
                                             if pending_user_recovery_at.is_none() {
                                                 suppress_undelegated_downlink = false;
                                                 suppressed_direct_audio_in_turn = false;
                                             }
                                             if !was_muted_direct && !assistant_text.is_empty() {
+                                                // On brief answers the only caption can arrive in
+                                                // turn.done. Never repeat an already streamed caption.
+                                                if pending_user.answered_stream && !streamed_caption && matches!(
+                                                    send_control_event(
+                                                        &event_tx,
+                                                        response_epoch,
+                                                        VoiceEvent::OutputTranscript(assistant_text.clone()),
+                                                        &interrupt_epoch,
+                                                        &closed,
+                                                        &wake_notify,
+                                                    ).await,
+                                                    ControlSendOutcome::Closed
+                                                ) {
+                                                    break 'pump;
+                                                }
                                                 push_unique_history_message(
                                                     &mut brain_history,
                                                     "assistant",
@@ -3029,6 +3058,8 @@ async fn run_webrtc_pump(
             pending_user_recovery_at = None;
             if active_delegation.is_none() {
                 // Keep ASR through the late-delegation hold, then retire it even on a direct reply.
+                let answered = (pending_user.streaming() && pending_user.answered_stream)
+                    .then(|| std::mem::take(&mut pending_user.text));
                 let user_req = pending_user.take_final();
                 let recent_sound_active =
                     last_sounds_tool_at.is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
@@ -3092,6 +3123,31 @@ async fn run_webrtc_pump(
                             .await;
                     }));
                 } else {
+                    if let Some(text) = answered {
+                        // A complete direct response closes this ASR only after
+                        // the late-handoff hold. The bridge still filters room
+                        // noise and self-echo. No speech-end timestamp is invented.
+                        last_delegated_user_norm = normalize_utterance_key(&text);
+                        last_delegated_asr_norm.clear();
+                        last_delegated_at = Some(Instant::now());
+                        last_delegated_was_recovery = false;
+                        delegated_turn_saw_user_done = false;
+                        log::debug!(event = "codex_direct_stream_closed";
+                            "Direct response closed streamed recognition");
+                        if matches!(
+                            send_control_event(
+                                &event_tx,
+                                last_seen_interrupt_epoch,
+                                VoiceEvent::InputTranscriptComplete(Some(text)),
+                                &interrupt_epoch,
+                                &closed,
+                                &wake_notify,
+                            ).await,
+                            ControlSendOutcome::Closed
+                        ) {
+                            break 'pump;
+                        }
+                    }
                     turn_complete_emitted_since_last_user = true;
                     if matches!(
                         send_control_event(
@@ -5559,6 +5615,59 @@ You are Quack.\n\n\
             next_loopback_event(session).await,
             VoiceEvent::TurnComplete
         ));
+    }
+
+    #[tokio::test]
+    async fn loopback_direct_reply_finishes_streamed_speech_without_replaying_it_as_a_request() {
+        use VoiceEvent::*;
+        let (session, wire, _) =
+            codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
+        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"Blue"}"#,
+            r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"Green!"}}"#,
+        ]).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t == "Blue"));
+        assert!(matches!(next_loopback_event(&session).await, OutputTranscript(t) if t == "Green!"));
+        assert!(matches!(next_loopback_event(&session).await, InputTranscriptComplete(Some(t)) if t == "Blue"));
+        assert!(matches!(next_loopback_event(&session).await, TurnComplete));
+        wire.send(vec![
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"Blue."}}"#,
+            r#"{"type":"delegation.created","delegation":{"id":"orphan"}}"#,
+            r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#,
+        ]).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t == "What time is it?"));
+        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+        assert!(matches!(next_loopback_event(&session).await, InputTranscriptComplete(_)));
+        let call = next_loopback_event(&session).await;
+        finish_silent_clock(&session, call).await;
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_direct_reply_stream_never_doubles_a_caption_or_recovers_partial_tools() {
+        use VoiceEvent::*;
+        let (session, wire, _) =
+            codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
+        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"input_transcript.added","item":{"text":"Maybe"}}"#,
+            r#"{"type":"session.output_transcript.delta","delta":"Yes!"}"#,
+            r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"Yes!"}}"#,
+        ]).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(_)));
+        assert!(matches!(next_loopback_event(&session).await, OutputTranscript(t) if t == "Yes!"));
+        assert!(matches!(next_loopback_event(&session).await, InputTranscriptComplete(Some(t)) if t == "Maybe"));
+        assert!(matches!(next_loopback_event(&session).await, TurnComplete));
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
+            r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"One moment."}}"#,
+        ]).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(_)));
+        assert!(matches!(next_loopback_event(&session).await, TurnComplete));
+        assert!(session.next_event(Duration::from_millis(300)).await.is_err());
+        session.close().await.unwrap();
     }
 
     #[tokio::test]
