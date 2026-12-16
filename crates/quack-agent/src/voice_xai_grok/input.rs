@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Scope independently delivered VAD, ASR and response events to one input.
+//! Named items use provider IDs. After an interrupt, anonymous input needs
+//! a new endpoint or commit before it can authorize an assistant action.
+
+use std::collections::VecDeque;
+
+const MAX_TRACKED_INPUT_ITEMS: usize = 64;
+const MAX_ITEM_BYTES: usize = 256;
+
+#[derive(Default, Clone, Copy)]
+enum Evidence {
+    #[default]
+    Any,
+    IdOrBoundary,
+    Boundary,
+}
+
+#[derive(Default)]
+struct Input {
+    id: Option<String>,
+    stopped: bool,
+    committed: bool,
+    transcribed: bool,
+    completed: bool,
+    required: Evidence,
+}
+
+#[derive(Default)]
+enum Response {
+    #[default]
+    Idle,
+    Running(u64),
+    Interrupted,
+}
+
+#[derive(Default)]
+pub(super) struct GrokInputAsrState {
+    epoch: u64,
+    active: Option<Input>,
+    superseded_item_ids: VecDeque<String>,
+    after_interrupt: Option<Evidence>,
+    response: Response,
+}
+
+impl GrokInputAsrState {
+    fn stale(&self, id: Option<&str>) -> bool {
+        id.is_some_and(|s| {
+            s.len() > MAX_ITEM_BYTES || self.superseded_item_ids.iter().any(|old| old == s)
+        })
+    }
+
+    fn remember(&mut self, id: String) {
+        if self.stale(Some(&id)) {
+            return;
+        }
+        if self.superseded_item_ids.len() == MAX_TRACKED_INPUT_ITEMS {
+            self.superseded_item_ids.pop_front();
+        }
+        self.superseded_item_ids.push_back(id);
+    }
+
+    fn retire(&mut self, interrupt: bool) -> Evidence {
+        let Some(previous) = self.active.take() else {
+            return self.after_interrupt.take().unwrap_or(if interrupt {
+                Evidence::IdOrBoundary
+            } else {
+                Evidence::Any
+            });
+        };
+        let unknown = previous.id.is_none() && !previous.transcribed;
+        if let Some(id) = previous.id {
+            self.remember(id);
+        }
+        if unknown {
+            Evidence::Boundary
+        } else if interrupt || !previous.transcribed {
+            Evidence::IdOrBoundary
+        } else {
+            Evidence::Any
+        }
+    }
+
+    fn open(&mut self, id: Option<&str>, required: Evidence) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.after_interrupt = None;
+        self.active = Some(Input {
+            id: id.map(str::to_owned),
+            required,
+            ..Input::default()
+        });
+    }
+
+    pub(super) fn on_speech_started(
+        &mut self,
+        id: Option<&str>,
+        barge: bool,
+        speaking: bool,
+    ) -> bool {
+        if self.stale(id)
+            || id.is_some() && self.active.as_ref().and_then(|a| a.id.as_deref()) == id
+        {
+            return false;
+        }
+        let underway = speaking || matches!(self.response, Response::Running(_));
+        let unknown = self.active.is_none() && underway;
+        let required = self.retire(barge);
+        if barge && underway {
+            self.response = Response::Interrupted;
+        }
+        self.open(
+            id,
+            if unknown {
+                Evidence::Boundary
+            } else {
+                required
+            },
+        );
+        true
+    }
+
+    pub(super) fn on_speech_stopped(&mut self, id: Option<&str>) -> bool {
+        self.boundary(id, None, false)
+    }
+
+    pub(super) fn on_committed(&mut self, id: Option<&str>, previous: Option<&str>) -> bool {
+        self.boundary(id, previous, true)
+    }
+
+    fn boundary(&mut self, id: Option<&str>, previous: Option<&str>, commit: bool) -> bool {
+        // Validate this event before its back-reference can affect the active turn.
+        if self.stale(id) {
+            return false;
+        }
+        if let Some(p) = previous
+            && Some(p) != id
+            && !self.stale(Some(p))
+        {
+            self.remember(p.to_owned());
+        }
+        let mut replace = self.active.is_none();
+        if let Some(active) = self.active.as_mut() {
+            let seen = if commit {
+                active.committed
+            } else {
+                active.stopped
+            };
+            if id.is_some() && active.id.as_deref() == id {
+                if seen {
+                    return false;
+                }
+            } else {
+                replace = (active.id.is_some() && id.is_some())
+                    || seen
+                    || (active.completed && active.transcribed);
+            }
+        }
+        if replace {
+            self.retire(false);
+            self.open(id, Evidence::Any);
+        }
+        let active = self.active.as_mut().expect("boundary opens an input");
+        if active.id.is_none() {
+            active.id = id.map(str::to_owned);
+        }
+        if commit {
+            active.committed = true;
+        } else {
+            active.stopped = true;
+        }
+        active.required = Evidence::Any;
+        true
+    }
+
+    pub(super) fn on_local_interrupt(&mut self, speaking: bool) {
+        let underway = speaking || matches!(self.response, Response::Running(_));
+        let unknown = self.active.is_none() && underway;
+        let required = self.retire(true);
+        self.after_interrupt = Some(if unknown {
+            Evidence::Boundary
+        } else {
+            required
+        });
+        if underway {
+            self.response = Response::Interrupted;
+        }
+    }
+
+    pub(super) fn on_response_created(&mut self) {
+        self.response = Response::Running(self.epoch);
+    }
+
+    pub(super) fn on_response_done(&mut self, aborted: bool, terminal: bool) {
+        // A trailing cancellation for the previous response cannot retire the
+        // replacement input, even when its transcription has yet to arrive.
+        match std::mem::take(&mut self.response) {
+            Response::Interrupted => return,
+            Response::Running(epoch) if epoch != self.epoch => return,
+            _ => {}
+        }
+        if aborted {
+            self.after_interrupt = Some(self.retire(true));
+        } else if terminal && let Some(active) = &mut self.active {
+            active.completed = true;
+        }
+    }
+
+    pub(super) fn accept_transcription_completed(&mut self, id: Option<&str>) -> bool {
+        if self.after_interrupt.is_some() || self.stale(id) {
+            return false;
+        }
+        if self.active.is_none() {
+            self.open(id, Evidence::Any);
+        }
+        let active = self.active.as_mut().expect("an input was opened");
+        if active.transcribed && active.completed {
+            return false;
+        }
+        match (active.id.as_deref(), id) {
+            (Some(current), Some(observed)) if current != observed => return false,
+            (None, Some(_)) if matches!(active.required, Evidence::Boundary) => return false,
+            (None, Some(key)) => active.id = Some(key.to_owned()),
+            (_, None) if !matches!(active.required, Evidence::Any) => return false,
+            _ => {}
+        }
+        active.transcribed = true;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_or_stale_boundary_cannot_cancel_a_current_response() {
+        let mut s = GrokInputAsrState::default();
+        assert!(s.on_speech_started(Some("old"), false, false));
+        assert!(s.on_speech_stopped(Some("old")));
+        assert!(s.on_speech_started(Some("active"), false, false));
+        s.on_response_created();
+        assert!(!s.on_speech_started(Some("active"), true, true));
+        assert!(!s.on_committed(Some("old"), Some("active")));
+        assert!(s.accept_transcription_completed(Some("active")));
+        assert!(!s.accept_transcription_completed(Some("old")));
+        assert!(!s.on_speech_started(Some(&"x".repeat(10000)), false, false));
+    }
+
+    #[test]
+    fn grok_input_asr_state_bounds_history_and_handles_item_ordering_and_repeats() {
+        let mut asr = GrokInputAsrState::default();
+
+        // Raw Grok order: ASR arrives before speech_stopped and committed for the same item_id.
+        assert!(asr.on_speech_started(Some("i1"), false, false));
+        assert!(asr.accept_transcription_completed(Some("i1")));
+        assert!(asr.on_speech_stopped(Some("i1")));
+        assert!(asr.on_committed(Some("i1"), None));
+        asr.on_response_created();
+        asr.on_response_done(false, true);
+        // Duplicate completion after normal turn completion must be rejected.
+        assert!(!asr.accept_transcription_completed(Some("i1")));
+
+        // Committed before speech_stopped with repeated item_id + previous_item_id.
+        assert!(asr.on_speech_started(Some("i2"), false, false));
+        assert!(asr.on_committed(Some("i2"), Some("i1")));
+        assert!(asr.on_speech_stopped(Some("i2")));
+        // Late out-of-order frames for superseded i1 cannot revive i1.
+        assert!(!asr.on_speech_stopped(Some("i1")));
+        assert!(!asr.on_committed(Some("i1"), None));
+        assert!(!asr.on_speech_started(Some("i1"), false, false));
+        assert!(!asr.accept_transcription_completed(Some("i1")));
+        // Normal response completion keeps pending ASR for i2 valid.
+        asr.on_response_created();
+        asr.on_response_done(false, true);
+        assert!(asr.accept_transcription_completed(Some("i2")));
+
+        // Server barge-in during response: trailing cancelled response.done must NOT invalidate i4.
+        assert!(asr.on_speech_started(Some("i3"), false, false));
+        assert!(asr.on_speech_stopped(Some("i3")));
+        asr.on_response_created();
+        assert!(asr.on_speech_started(Some("i4"), true, true));
+        asr.on_response_done(true, false);
+        assert!(!asr.accept_transcription_completed(Some("i3")));
+        assert!(asr.accept_transcription_completed(Some("i4")));
+
+        // Bounded superseded history: feeding > 2x cap never exceeds MAX_TRACKED_INPUT_ITEMS,
+        // and even evicted old IDs remain rejected while a newer active ID is tracked.
+        for idx in 0..(MAX_TRACKED_INPUT_ITEMS * 2) {
+            let id = format!("turn_{idx}");
+            assert!(asr.on_speech_started(Some(&id), false, false));
+            assert!(asr.on_speech_stopped(Some(&id)));
+        }
+        assert_eq!(asr.superseded_item_ids.len(), MAX_TRACKED_INPUT_ITEMS);
+        assert!(!asr.accept_transcription_completed(Some("turn_0")));
+        let latest = format!("turn_{}", MAX_TRACKED_INPUT_ITEMS * 2 - 1);
+        assert!(asr.accept_transcription_completed(Some(&latest)));
+    }
+}
