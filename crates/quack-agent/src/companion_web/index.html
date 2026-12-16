@@ -347,6 +347,18 @@
             <div id="ai-voice-unconfigured-text"></div>
             <div id="ai-voice-unconfigured-actions" class="row gap-xs wrap"></div>
           </div>
+          <div class="stack-sm hidden" id="image-provider-controls">
+            <div class="row gap-sm wrap">
+              <label class="muted small" for="image-provider-select">Images</label>
+              <select id="image-provider-select" aria-describedby="image-provider-info" style="flex:1; min-width:210px;">
+                <option value="auto">Auto</option>
+                <option value="gemini">Gemini</option>
+                <option value="openai">OpenAI Images</option>
+                <option value="xai">Grok Imagine</option>
+              </select>
+            </div>
+            <p class="muted small" id="image-provider-info"></p>
+          </div>
           <div class="stack-sm" id="voice-provider-controls">
             <div class="row between wrap gap-xs" id="ai-voice-follow-home-row">
               <label class="row gap-xs small">

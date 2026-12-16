@@ -43,6 +43,7 @@ WEBRTC_CACHE=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
 IPC_DIR=${QUACK_SIM_IPC_DIR:-${XDG_RUNTIME_DIR:-/tmp}/quack-sim-ipc-$UID}
 SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
+SIM_SOUND_PACKS=${QUACK_SIM_SOUND_PACKS:-}
 SIM_PROFILE=${QUACK_SIM_PROFILE:-release-canary}
 if [[ "$CONTAINER_RT" == "container" ]]; then
     BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
@@ -357,6 +358,15 @@ offline = "Offline"
         encoding="utf-8",
     )
 PY
+# Optional read-only factory packs exercise the real manifest, image and Opus
+# paths. The normal offline simulator needs no downloaded media to run.
+if [[ -d /sim-sound-fixtures ]]; then
+    for pack in /sim-sound-fixtures/*; do
+        if [[ -f "$pack/pack.toml" && ! -L "$pack" ]]; then
+            cp -r "$pack" /tmp/sim-state/packs/
+        fi
+    done
+fi
 if compgen -G "/sim-character-fixtures/*" >/dev/null; then
     for pack in /sim-character-fixtures/*; do
         if [[ -f "$pack/character.toml" ]]; then
@@ -474,13 +484,18 @@ start_one_container() {
     install -d -m 0700 "$cipc" "$cipc/airplay"
     rm -f "$cipc/airplay/video.sock"
 
-    local character_mount=()
+    local fixture_mount=()
     if [[ -n "$SIM_CHARACTERS" ]]; then
         if [[ ! -d "$SIM_CHARACTERS" ]]; then
             printf 'Missing character fixtures directory: %s\n' "$SIM_CHARACTERS" >&2
             exit 2
         fi
-        character_mount=(-v "$(quack_realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
+        fixture_mount=(-v "$(quack_realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
+    fi
+
+    if [[ -n "$SIM_SOUND_PACKS" ]]; then
+        [[ -d "$SIM_SOUND_PACKS" ]] || { printf 'Missing simulator sound fixtures\n' >&2; exit 2; }
+        fixture_mount+=(-v "$(quack_realpath "$SIM_SOUND_PACKS"):/sim-sound-fixtures:ro")
     fi
 
     local webrtc_mount=()
@@ -512,7 +527,7 @@ start_one_container() {
             -v "$host_bin:/sim-bin/quack:ro" \
             ${extra_mount[@]+"${extra_mount[@]}"} \
             ${webrtc_mount[@]+"${webrtc_mount[@]}"} \
-            ${character_mount[@]+"${character_mount[@]}"} -w /work \
+            ${fixture_mount[@]+"${fixture_mount[@]}"} -w /work \
             ${webrtc_env[@]+"${webrtc_env[@]}"} \
             -e QUACK_QA_FIXTURES=1 \
             -e QUACK_REPO_ROOT=/work \
@@ -529,7 +544,7 @@ start_one_container() {
             -v "$cipc:$cipc" \
             ${extra_mount[@]+"${extra_mount[@]}"} \
             ${webrtc_mount[@]+"${webrtc_mount[@]}"} \
-            ${character_mount[@]+"${character_mount[@]}"} -w /work \
+            ${fixture_mount[@]+"${fixture_mount[@]}"} -w /work \
             ${webrtc_env[@]+"${webrtc_env[@]}"} \
             -e QUACK_QA_FIXTURES=1 \
             -e QUACK_REPO_ROOT=/work \
@@ -581,13 +596,18 @@ run_container_e2e_shard() {
     stop_container "$cname"
     mkdir -p "$shard_out"
 
-    local character_mount=()
+    local fixture_mount=()
     if [[ -n "$SIM_CHARACTERS" ]]; then
         if [[ ! -d "$SIM_CHARACTERS" ]]; then
             printf 'Missing character fixtures directory: %s\n' "$SIM_CHARACTERS" >&2
             exit 2
         fi
-        character_mount=(-v "$(quack_realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
+        fixture_mount=(-v "$(quack_realpath "$SIM_CHARACTERS"):/sim-character-fixtures:ro")
+    fi
+
+    if [[ -n "$SIM_SOUND_PACKS" ]]; then
+        [[ -d "$SIM_SOUND_PACKS" ]] || { printf 'Missing simulator sound fixtures\n' >&2; exit 2; }
+        fixture_mount+=(-v "$(quack_realpath "$SIM_SOUND_PACKS"):/sim-sound-fixtures:ro")
     fi
 
     local webrtc_mount=()
@@ -668,7 +688,7 @@ RUNNER
         -v "$host_bin:/sim-bin/quack:ro" \
         ${webrtc_mount[@]+"${webrtc_mount[@]}"} \
         -v "$(quack_realpath "$shard_out"):/sim-out" \
-        ${character_mount[@]+"${character_mount[@]}"} \
+        ${fixture_mount[@]+"${fixture_mount[@]}"} \
         -w /work \
         ${webrtc_env[@]+"${webrtc_env[@]}"} \
         ${owner_env[@]+"${owner_env[@]}"} \

@@ -164,6 +164,17 @@ def quality(rows):
             longest = max(longest, streaks[key])
     return {
         "acoustics": room_quality(rows),
+        "device_prompt_turns": sum(t.get("device_prompt", False) for _, t, _ in rows),
+        "game_turns": sum((t.get("canvas") or {}).get("game") is True for _, t, _ in rows),
+        "picture_turns": sum((t.get("canvas") or {}).get("picture") is True for _, t, _ in rows),
+        # A failed drawing can remain on screen across several turns. Count
+        # observations separately from failed jobs in device.diagnostics.
+        "picture_failure_turns": Counter(
+            reason for _, t, _ in rows
+            if (reason := (t.get("canvas") or {}).get("picture_failure")) in (
+                "visual_credits_depleted", "visual_quota_exceeded", "visual_unconfigured",
+                "visual_busy", "visual_unavailable", "visual_rejected", "policy_blocked",
+                "timed_out", "rate_limited", "network_error")),
         "block_reasons": Counter(t.get("room_response_filter") for _, t, _ in rows
                                  if t.get("unrecognized_reply_blocked") and
                                  t.get("room_response_filter") in ("aside", "noise", "pending")),
@@ -206,7 +217,7 @@ def issues(t):
         if value is not None and (type(value) is not int or not 0 <= value < 2**64):
             raise ValueError
     for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "wedged_resume_triggered",
-                "saw_input_transcript", "unrecognized_reply_blocked"):
+                "saw_input_transcript", "unrecognized_reply_blocked", "device_prompt"):
         if type(t.get(key, False)) is not bool:
             raise ValueError
     c["pcm_dropped_total"] = t.get("dropped_pcm_frames", 0)
@@ -585,6 +596,15 @@ def self_test():
     check.assertNotIn("PRIVATE", json.dumps(q))
     check.assertEqual(summarize(json.dumps([blocked]), 7200, now)["affected_models"], [])
     check.assertEqual(summarize(json.dumps([late]), 7200, now)["affected_models"], [xai])
+    pictures = [dict(clean_turn, device_prompt=True, canvas=dict(picture=True, picture_failure=code))
+                for code in ("visual_credits_depleted", "PRIVATE")]
+    evidence = summarize(json.dumps(pictures), 7200, now)
+    check.assertEqual(evidence["affected_models"], [])
+    q = evidence["groups"][0]["quality"]
+    check.assertEqual(q["device_prompt_turns"], 2)
+    check.assertEqual(q["picture_turns"], 2)
+    check.assertEqual(q["picture_failure_turns"], {"visual_credits_depleted": 1})
+    check.assertNotIn("PRIVATE", json.dumps(evidence))
     unpaid_search = dict(clean_turn, tools=[dict(tool="web.search", ok=False, status="credits_depleted")])
     isolated = summarize(json.dumps([unpaid_search]), 7200, now)
     check.assertEqual(isolated["affected_models"], [])

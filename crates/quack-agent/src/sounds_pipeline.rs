@@ -11,8 +11,7 @@
 //!     and stored compactly as JPEG (q82) or WebP so hundreds of Packs fit inside 112 MiB.
 //!   - Audio validated for both `OggS` (Opus/Ogg compact container) and `RIFF`/`WAVE` PCM16.
 //! - Deduplication / coalescing of identical pending `(subject, qualifier)` jobs.
-//! - Parallel async visual + audio fetching/generation via pluggable `VisualProvider`
-//!   and `AudioProvider` traits.
+//! - Approve artwork before starting a recording. Standalone images never create a Pack.
 //! - Atomic staging -> installed swap preserving existing working Packs on failure/cancel,
 //!   plus crash-recovery staging cleanup on startup.
 //! - SQLite FTS5 Pack index (`packs` + `packs_fts`) stays synchronized on install, eviction
@@ -110,6 +109,27 @@ pub struct VisualAsset {
     pub provenance: String,
 }
 
+/// A reviewed, generated 1280×800 JPEG held only by its caller. No pack or cache write.
+/// The provider label contains a model identifier, never a URL, prompt or request ID.
+#[derive(Clone)]
+pub struct GeneratedImage {
+    pub bytes: Vec<u8>,
+    pub mime_type: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub provenance: String,
+}
+
+impl std::fmt::Debug for GeneratedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedImage")
+            .field("byte_count", &self.bytes.len())
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Fetched or generated audio payload (WAV PCM16 or Ogg/Opus).
 #[derive(Debug, Clone)]
 pub struct AudioAsset {
@@ -155,6 +175,8 @@ pub struct MediaFetchHint {
     pub search_query: Option<String>,
     pub generation_prompt: Option<String>,
     pub prefer_generated: bool,
+    /// A standalone picture may never be satisfied by search or a stock photo.
+    pub require_generated: bool,
     /// Optional non-personal reference image bytes for live conversational image remixing.
     pub reference_image_bytes: Option<Vec<u8>>,
     /// Target Nest-grade SFX duration in seconds (`1.5..=4.5`).
@@ -164,13 +186,32 @@ pub struct MediaFetchHint {
 }
 
 /// Pluggable async visual provider (licensed photos or cloud image generation).
-/// A payment-required HTTP status maps to `SoundCreateFailure::VisualCreditsDepleted.code()`.
+/// Only confirmed payment failures map to `SoundCreateFailure::VisualCreditsDepleted.code()`.
 /// No free-form body or error text can opt a job into local artwork reuse.
 #[async_trait]
 pub trait VisualProvider: Send + Sync {
+    /// Reload credential-backed routes while preserving pins and unrelated cooldowns.
+    fn reload_visual_config(&self) {}
+
     /// True only if a recorded billing failure blocks every approved visual path.
     fn credits_paused(&self) -> bool {
         false
+    }
+
+    /// Avoid optional planning and paid delivery decisions during a known outage.
+    fn planning_paused(&self) -> bool {
+        self.credits_paused()
+    }
+
+    /// Only a provider with a separate approval step can serve image-only requests.
+    /// Stock searches, bare HTTP clients and local fixtures have no such capability.
+    async fn fetch_generated_visual(
+        &self,
+        _prompt: &str,
+        _blocked_pii_names: &[String],
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<VisualAsset, String> {
+        Err(SoundCreateFailure::VisualUnconfigured.code().into())
     }
 
     async fn fetch_visual(
@@ -528,6 +569,9 @@ pub enum CreateJobState {
 #[serde(rename_all = "snake_case")]
 pub enum SoundCreateFailure {
     VisualCreditsDepleted,
+    VisualQuotaExceeded,
+    VisualUnconfigured,
+    VisualBusy,
     VisualUnavailable,
     VisualRejected,
     PolicyBlocked,
@@ -555,6 +599,9 @@ impl SoundCreateFailure {
     pub const fn code(self) -> &'static str {
         match self {
             Self::VisualCreditsDepleted => "visual_credits_depleted",
+            Self::VisualQuotaExceeded => "visual_quota_exceeded",
+            Self::VisualUnconfigured => "visual_unconfigured",
+            Self::VisualBusy => "visual_busy",
             Self::VisualUnavailable => "visual_unavailable",
             Self::VisualRejected => "visual_rejected",
             Self::PolicyBlocked => "policy_blocked",
@@ -569,6 +616,34 @@ impl SoundCreateFailure {
             Self::StorageLimit => "storage_limit",
             Self::InstallFailed => "install_failed",
             Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// A later user-requested retry may succeed without a configuration or billing change.
+    pub const fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::VisualBusy | Self::TimedOut | Self::RateLimited | Self::NetworkError
+        )
+    }
+
+    /// Only exact visual codes cross the provider boundary. Never interpret echoed prose.
+    pub(crate) fn visual(error: &str) -> Self {
+        use SoundCreateFailure::*;
+        match Self::from_job_error(error) {
+            Some(
+                reason @ (VisualCreditsDepleted
+                | VisualQuotaExceeded
+                | VisualUnconfigured
+                | VisualBusy
+                | VisualRejected
+                | PolicyBlocked
+                | TimedOut
+                | RateLimited
+                | NetworkError
+                | Cancelled),
+            ) => reason,
+            _ => VisualUnavailable,
         }
     }
 
@@ -1514,6 +1589,54 @@ fn strip_metadata_reencode_jpeg(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 impl SoundsPipeline {
+    pub fn reload_visual_config(&self) {
+        self.visual_provider.reload_visual_config();
+    }
+
+    /// Generate an image for immediate display. The caller owns cancellation and retention.
+    /// No pack lookup, planning, recording, paid delivery decision or disk writes occur here.
+    pub async fn generate_image(
+        &self,
+        prompt: &str,
+        blocked_pii_names: &[String],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<GeneratedImage, SoundCreateFailure> {
+        use SoundCreateFailure::*;
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let prompt = crate::policy::sanitize_for_cloud_visual(prompt, blocked_pii_names)
+            .map_err(|_| PolicyBlocked)?;
+        let result = self
+            .visual_provider
+            .fetch_generated_visual(&prompt, blocked_pii_names, cancelled)
+            .await;
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let asset = result.map_err(|err| SoundCreateFailure::visual(&err))?;
+        if crate::cloud_media::generated_service(&asset).is_none()
+            || asset.bytes.len() > crate::cloud_media::MAX_VISUAL_BODY_BYTES
+            || image::guess_format(&asset.bytes).ok() != Some(ImageFormat::Jpeg)
+        {
+            return Err(VisualRejected);
+        }
+        let (width, height) = validate_visual_bytes(&asset.bytes).map_err(|_| VisualRejected)?;
+        if (width, height) != (MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT) {
+            return Err(VisualRejected);
+        }
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        Ok(GeneratedImage {
+            bytes: asset.bytes,
+            mime_type: "image/jpeg",
+            width,
+            height,
+            provenance: asset.provenance,
+        })
+    }
+
     /// Remix an existing non-personal Sound Pack's visual via Gemini multimodal image editing
     /// and atomically commit BOTH the new JPEG under `<pack_dir>/photos/` AND the lossless
     /// `pack.toml` append under `self.pack_manifest_lock`.
@@ -1603,6 +1726,7 @@ impl SoundsPipeline {
             search_query: None,
             generation_prompt: Some(safe_prompt),
             prefer_generated: true,
+            require_generated: false,
             reference_image_bytes: Some(clean_ref_jpeg),
             target_duration_secs: None,
             blocked_pii_names: blocked_pii_names.to_vec(),
@@ -1994,7 +2118,9 @@ impl SoundsPipeline {
                     }
                 };
                 let delivery = self.decisions.as_ref().filter(|_| {
-                    result.is_ok() && preference == ReadyPreference::WhenConvenient
+                    result.is_ok()
+                        && preference == ReadyPreference::WhenConvenient
+                        && !self.visual_provider.planning_paused()
                 });
                 if owns_key && delivery.is_none() {
                     pending.remove(&rec.dedupe_key);
@@ -2305,6 +2431,13 @@ impl SoundsPipeline {
             return Err(SoundCreateFailure::Cancelled);
         }
 
+        if [Some(subject), qualifier]
+            .into_iter()
+            .flatten()
+            .any(|text| crate::policy::check_family_safe(text).is_err())
+        {
+            return Err(SoundCreateFailure::PolicyBlocked);
+        }
         // After a confirmed billing error, avoid paying for planning or a new
         // recording that cannot be installed. Recheck exact artwork, rights,
         // integrity and safety under the publication locks before any reuse.
@@ -2313,7 +2446,7 @@ impl SoundsPipeline {
         }
         // 0. Optional System 2 SoundAuthor planning (real vs fictional, multilingual metadata,
         //    clean English search queries, generative prompts, portrait framing hint).
-        let plan = if self.system2.is_some() {
+        let plan = if self.system2.is_some() && !self.visual_provider.planning_paused() {
             self.job_registry.update_stage(
                 job_id,
                 JobStatus::Running,
@@ -2349,6 +2482,7 @@ impl SoundsPipeline {
                 generation_prompt: (!p.visual_prompt.trim().is_empty())
                     .then(|| p.visual_prompt.trim().to_string()),
                 prefer_generated: true,
+                require_generated: false,
                 reference_image_bytes: None,
                 target_duration_secs: None,
                 blocked_pii_names: Vec::new(),
@@ -2365,6 +2499,7 @@ impl SoundsPipeline {
                 generation_prompt: (!p.audio_prompt.trim().is_empty())
                     .then(|| p.audio_prompt.trim().to_string()),
                 prefer_generated: true,
+                require_generated: false,
                 reference_image_bytes: None,
                 target_duration_secs,
                 blocked_pii_names: Vec::new(),
@@ -2375,72 +2510,80 @@ impl SoundsPipeline {
                 ..Default::default()
             });
 
-        // 1. Fetch/generate visual + audio independently in parallel so both errors are surfaced
-        //    clearly and neither cancels the other prematurely on recoverable failures.
-        self.job_registry.update_stage(
-            job_id,
-            JobStatus::Running,
-            "Generating visual & sound…",
-            0.35,
-        );
+        // 1. Never start a paid recording until we have an approved visual, or have
+        //    verified an exact, already-installed photo after confirmed depletion.
+        self.job_registry
+            .update_stage(job_id, JobStatus::Running, "Checking artwork…", 0.35);
         let cancelled = || self.is_cancelled(job_id);
-        let (visual_res, audio_res) = tokio::join!(
-            self.visual_provider
-                .fetch_visual_planned(subject, qualifier, &visual_hint, &cancelled),
-            self.audio_provider
-                .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled),
-        );
-        if cancelled()
-            || visual_res.as_ref().is_err_and(|err| err == "cancelled")
-            || audio_res.as_ref().is_err_and(|err| err == "cancelled")
-        {
+        let visual_res = self
+            .visual_provider
+            .fetch_visual_planned(subject, qualifier, &visual_hint, &cancelled)
+            .await;
+        if cancelled() {
             return Err(SoundCreateFailure::Cancelled);
         }
-        let mut audio = audio_res.map_err(|err| {
-            if visual_res.is_err() {
-                SoundCreateFailure::AudioAndVisualUnavailable
-            } else {
-                SoundCreateFailure::audio(&err)
+        let approved = match visual_res.map_err(|err| SoundCreateFailure::visual(&err)) {
+            Ok(visual) => {
+                let compact = validate_and_compact_visual_with_thumb(&visual.bytes)
+                    .map_err(|_| SoundCreateFailure::VisualRejected)?;
+                Some((visual, compact))
             }
-        })?;
-        // 2. Check the supplied sound even if the optional image service is depleted.
+            Err(SoundCreateFailure::VisualCreditsDepleted) => {
+                if visual_hint
+                    .generation_prompt
+                    .as_deref()
+                    .is_some_and(|text| crate::policy::check_family_safe(text).is_err())
+                {
+                    return Err(SoundCreateFailure::PolicyBlocked);
+                }
+                self.reusable_visual(subject, qualifier)?;
+                None
+            }
+            Err(reason) => return Err(reason),
+        };
+        if cancelled() {
+            return Err(SoundCreateFailure::Cancelled);
+        }
+        // 2. Report recording failures even when the artwork was reused.
+        self.job_registry
+            .update_stage(job_id, JobStatus::Running, "Creating sound…", 0.65);
+        let audio_res = self
+            .audio_provider
+            .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled)
+            .await;
+        if cancelled() || audio_res.as_ref().is_err_and(|err| err == "cancelled") {
+            return Err(SoundCreateFailure::Cancelled);
+        }
+        let mut audio = audio_res.map_err(|err| SoundCreateFailure::audio(&err))?;
         let audio_info = validate_audio_bytes(&audio.bytes)
             .map_err(|_| SoundCreateFailure::AudioDecodeFailed)?;
 
         audio.provenance = crate::cloud_media::sanitize_media_provenance(&audio.provenance);
-        let mut visual = match visual_res.map_err(|err| SoundCreateFailure::from_job_error(&err)) {
-            Ok(visual) => visual,
-            Err(Some(SoundCreateFailure::VisualCreditsDepleted)) => {
-                if [Some(subject), qualifier, visual_hint.generation_prompt.as_deref()]
-                    .into_iter().flatten().any(|text| crate::policy::check_family_safe(text).is_err())
-                {
-                    return Err(SoundCreateFailure::PolicyBlocked);
-                }
-                let (_publication, dir_lock) = self.acquire_publication_locks().await?;
-                if cancelled() {
-                    return Err(SoundCreateFailure::Cancelled);
-                }
-                let (manifest, pack) = self.stage_take_with_installed_visual(
-                    stage_path, subject, qualifier, pinned, &audio, &audio_info,
-                )?;
-                return self.publish_pack(job_id, stage_path, manifest, pack, &dir_lock, true).await;
+        let Some((mut visual, compact)) = approved else {
+            let (_publication, dir_lock) = self.acquire_publication_locks().await?;
+            if cancelled() {
+                return Err(SoundCreateFailure::Cancelled);
             }
-            Err(Some(reason @ (SoundCreateFailure::PolicyBlocked | SoundCreateFailure::VisualRejected))) => {
-                return Err(reason);
-            }
-            Err(_) => return Err(SoundCreateFailure::VisualUnavailable),
+            let (manifest, pack) = self.stage_take_with_installed_visual(
+                stage_path,
+                subject,
+                qualifier,
+                pinned,
+                &audio,
+                &audio_info,
+            )?;
+            return self
+                .publish_pack(job_id, stage_path, manifest, pack, &dir_lock, true)
+                .await;
         };
 
         visual.provenance = crate::cloud_media::sanitize_media_provenance(&visual.provenance);
 
-        // 3. Validate decoded image dimensions (MUST be landscape >= 1280x800 & 16:10-compatible),
-        //    compact visual to compressed JPEG (q82) unless already WebP/JPEG, estimate saliency
-        //    focal point for portrait framing, AND generate a compact 320x200 JPEG thumbnail.
+        // 3. Estimate the portrait focal point from the previously validated compact image.
         self.job_registry
             .update_stage(job_id, JobStatus::Running, "Validating…", 0.80);
         let (width, height, compact_visual_bytes, visual_ext, visual_format, thumb_bytes_vec) =
-            validate_and_compact_visual_with_thumb(&visual.bytes)
-                .map_err(|_| SoundCreateFailure::VisualRejected)?;
+            compact;
         let (focal_x, focal_y) = estimate_focal_point_from_bytes(&compact_visual_bytes);
         let portrait_mode = plan
             .as_ref()

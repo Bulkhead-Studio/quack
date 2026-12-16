@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Bind a spoken answer to the game revision visible at speech onset. Named
+//! games and explicit drawings can also open a new activity, but only from a
+//! complete, admitted request. All actions still pass through FamilyVoice.
+
+use crate::canvas::match_builtin_shortcut;
+use crate::screen_context::VisibleScreenSnapshot;
+use crate::tools::QuackRuntime;
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Default)]
+pub enum ActivityInput {
+    #[default]
+    Unbound,
+    Outside,
+    Presented {
+        session: u64,
+        round: u64,
+    },
+}
+
+pub struct ActivityAction {
+    pub tool: &'static str,
+    pub args: Value,
+}
+
+impl ActivityInput {
+    /// The first piece of speech owns this binding, including an empty screen.
+    /// A touch or a replacement game during ASR cannot change what 'two' meant.
+    pub fn bind(&mut self, runtime: &QuackRuntime) {
+        if matches!(self, Self::Unbound) {
+            *self = Self::Outside;
+            if let Some((session, round)) = runtime.ctx.canvas.game_revision()
+                && visible(runtime)
+            {
+                *self = Self::Presented { session, round };
+            }
+        }
+    }
+
+    pub fn presented(self) -> bool {
+        matches!(self, Self::Presented { .. })
+    }
+
+    pub fn resolve(self, runtime: &QuackRuntime, text: &str) -> Option<ActivityAction> {
+        if text.is_empty() || text.len() > 512 {
+            return None;
+        }
+        if let Self::Presented { session, round } = self {
+            let snap = runtime.ctx.canvas.snapshot();
+            if (session, round) != (snap.session_id, snap.round_id) || !visible(runtime) {
+                return None;
+            }
+            if let Some((command, args)) = snap.resolve_spoken_choice(text) {
+                return Some(ActivityAction {
+                    tool: "canvas_interact",
+                    args: json!({"command": command, "args": args, "session_id": session, "round_id": round}),
+                });
+            }
+        }
+        // Match a named activity, never a topic, story fragment or generic noun.
+        let pack = match_builtin_shortcut(text);
+        if pack.is_none() && !picture_request(text) {
+            return None;
+        }
+        let locale = runtime.ctx.locale();
+        let lang = crate::asr_filter::transcript_reply_language(text, &locale.spoken_languages)
+            .unwrap_or(&locale.ui_language);
+        Some(ActivityAction {
+            tool: "canvas_show",
+            args: match pack {
+                Some(pack) => json!({"brief": text, "pack_id": pack, "lang": lang}),
+                None => json!({"brief": text, "tier": "image", "lang": lang}),
+            },
+        })
+    }
+
+    /// Do not let a second, inferred selection override the spoken move, or
+    /// turn an ambiguous answer into a guess. Non-game boards keep their API.
+    pub fn speculative_pick(self, name: &str, args: &Value) -> bool {
+        self.presented()
+            && matches!(name, "canvas_interact" | "canvas.interact")
+            && matches!(
+                args["command"].as_str(),
+                Some("select_answer" | "choose_branch" | "flip_card")
+            )
+    }
+}
+
+fn visible(rt: &QuackRuntime) -> bool {
+    VisibleScreenSnapshot::capture(&rt.ctx, &rt.ctx.settings.get())
+        .canvas
+        .is_some()
+}
+
+/// Recognize an explicit imperative only. A photo lookup, quoted example,
+/// explanation, diagram, correction or compound request stays with the model.
+fn picture_request(text: &str) -> bool {
+    if text.len() > 512 || text.contains(['?', '“', '”', '"', '«', '»', ';', '\n']) {
+        return false;
+    }
+    let key = crate::asr_filter::asr_match_text(text).to_lowercase();
+    let words: Vec<_> = key
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let words = match words.as_slice() {
+        ["please" | "בבקשה" | "пожалуйста", rest @ ..] => rest,
+        other => other,
+    };
+    let subject = match words {
+        ["draw" | "paint", rest @ ..]
+        | ["צייר" | "תצייר" | "ציירי" | "תציירי", rest @ ..]
+        | ["нарисуй" | "нарисуйте", rest @ ..] => rest,
+        [
+            "make" | "create" | "generate",
+            "a" | "an",
+            "picture" | "illustration" | "image",
+            rest @ ..,
+        ]
+        | [
+            "צור" | "תיצור" | "תצרי",
+            "תמונה" | "איור" | "ציור",
+            rest @ ..,
+        ]
+        | [
+            "צור" | "תיצור" | "תצרי",
+            "לי",
+            "תמונה" | "איור" | "ציור",
+            rest @ ..,
+        ]
+        | [
+            "создай" | "сгенерируй",
+            "картинку" | "изображение" | "рисунок",
+            rest @ ..,
+        ] => rest,
+        _ => return false,
+    };
+    !subject.iter().any(|w| {
+        matches!(
+            *w,
+            "my" | "our"
+                | "photo"
+                | "photos"
+                | "album"
+                | "camera"
+                | "screen"
+                | "diagram"
+                | "graph"
+                | "chart"
+                | "board"
+                | "card"
+                | "cards"
+                | "conclusion"
+                | "attention"
+                | "not"
+                | "don"
+                | "dont"
+                | "never"
+                | "cancel"
+                | "instead"
+                | "then"
+                | "stop"
+                | "שלי"
+                | "שלנו"
+                | "האלבום"
+                | "אלבום"
+                | "מהתמונות"
+                | "גרף"
+                | "תרשים"
+                | "מסך"
+                | "אל"
+                | "לא"
+                | "במקום"
+                | "בטל"
+                | "ואז"
+                | "мой"
+                | "мою"
+                | "мои"
+                | "наш"
+                | "нашу"
+                | "фото"
+                | "фотографию"
+                | "альбом"
+                | "экран"
+                | "схему"
+                | "график"
+                | "не"
+                | "отмени"
+                | "потом"
+                | "вместо"
+        )
+    }) && subject.iter().any(|w| {
+        !matches!(
+            *w,
+            "it" | "this"
+                | "that"
+                | "me"
+                | "a"
+                | "an"
+                | "the"
+                | "of"
+                | "picture"
+                | "image"
+                | "please"
+                | "לי"
+                | "את"
+                | "זה"
+                | "של"
+                | "תמונה"
+                | "בבקשה"
+                | "пожалуйста"
+                | "мне"
+                | "это"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_drawing_uses_a_standalone_image_without_triggering_the_album_or_sound_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::QuackRuntimeConfig::new(dir.path());
+        cfg.locale.spoken_languages = vec!["en".into(), "he".into(), "ru".into()];
+        let runtime = QuackRuntime::new(cfg).unwrap();
+        for (lang, text) in [
+            ("en", "Draw me a fox on a bicycle."),
+            ("en", "Please generate an image of a green train."),
+            ("he", "צייר לי ארנב על אופניים"),
+            ("he", "תיצור לי תמונה של אגם"),
+            ("ru", "Нарисуй кота на Луне."),
+            ("ru", "Создай картинку с радугой."),
+        ] {
+            let proposal = ActivityInput::Outside.resolve(&runtime, text).unwrap();
+            assert_eq!(proposal.tool, "canvas_show");
+            assert_eq!(
+                proposal.args,
+                json!({"tier":"image","lang":lang,"brief":text})
+            );
+        }
+        for text in [
+            "Please show my photos",
+            "Don't draw a horse",
+            "Draw a card",
+            "Draw a diagram of a wheel",
+            "Tell me how to draw a cat",
+            "Draw this",
+            "Draw a fox then play music",
+            "When I say draw a fox say moon",
+            "Show me the photo album",
+            "Draw the curtains?",
+            "תראה תמונות שלי",
+            "אל תצייר אריה",
+            "צייר לי תרשים",
+            "צייר לי את זה",
+            "Не рисуй кота",
+            "Нарисуй мою фотографию",
+            "Нарисуй схему",
+            "Покажи фото",
+        ] {
+            assert!(
+                ActivityInput::Outside.resolve(&runtime, text).is_none(),
+                "{text}"
+            );
+        }
+    }
+}

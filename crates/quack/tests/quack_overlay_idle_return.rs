@@ -334,7 +334,7 @@ fn canvas_interaction_and_work_reset_the_90_second_window() {
     let mut f = Fixture::new();
     f.call("app.open", json!({"app":"play"}));
     f.call("canvas.show", json!({"pack_id": BUILTIN_GUESS_SOUND_ID}));
-    f.controller.runtime().ctx.canvas.take_pending_sfx();
+    f.controller.runtime().ctx.canvas.take_display_frame();
     f.poll(0, Phase::Home);
     f.assert_canvas(true);
     f.poll(89_999, Phase::Home);
@@ -342,7 +342,7 @@ fn canvas_interaction_and_work_reset_the_90_second_window() {
     for (millis, command) in [(90_000, "show_hint"), (180_000, "next_round")] {
         f.call("canvas.interact", json!({"command":command}));
         // Isolate the stage fingerprint from any SFX that could also hold it open.
-        f.controller.runtime().ctx.canvas.take_pending_sfx();
+        f.controller.runtime().ctx.canvas.take_display_frame();
         f.poll(millis, Phase::Home);
         f.assert_canvas(true);
     }
@@ -420,7 +420,7 @@ fn canvas_expiry_returns_to_playing_music() {
     );
     f.call("app.open", json!({"app":"play"}));
     f.call("canvas.show", json!({"pack_id": BUILTIN_GUESS_SOUND_ID}));
-    f.controller.runtime().ctx.canvas.take_pending_sfx();
+    f.controller.runtime().ctx.canvas.take_display_frame();
 
     f.poll(0, Phase::Home);
     f.assert_canvas(true);

@@ -2,21 +2,28 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 //! UI-thread projection for Play Library (`QuackPlayLibrary`), Interactive Canvas Stage
-//! (`QuackCanvasStage`), on-demand WPE WebKit Canvas lifecycle, and non-blocking `MixBus` SFX.
+//! (`QuackCanvasStage`), on-demand WPE WebKit Canvas lifecycle, and non-blocking game audio:
+//! earcons plus real installed Sound Pack clues serialized by [`cue_audio`].
 
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use audio::{Clip, Player, SourceId};
 use quack_agent::board::RowKind;
 use quack_agent::canvas::CanvasSessionSnapshot;
 use quack_agent::canvas_templates::{FastPackPayload, TemplateKind};
+use quack_agent::pack_index::PackIndex;
 use quack_agent::policy::CallerPrincipal;
+use quack_agent::state::SoundPackEntry;
 use serde_json::{Value, json};
+
+#[path = "canvas_ui/cue_audio.rs"]
+mod cue_audio;
+use cue_audio::{CLUE_MAX_DURATION, CueEvent, CueQueue, CueSink, StageKey};
 use slint::Image;
 use webview_proto as proto;
 
@@ -101,8 +108,492 @@ pub struct CanvasUiState {
     last_stage_fingerprint: Option<StageFingerprint>,
     story_illustration_rx: Option<tokio::sync::oneshot::Receiver<Option<DecodedRgba>>>,
     story_illustration: Image,
-    active_sfx: Option<SourceId>,
+    cue_audio: CanvasCueAudio,
+    game_art: GameArt,
+    /// Stage last handed to Slint; game taps are stamped with it, never with a newer service pair.
+    rendered: Arc<Mutex<Option<RenderedStage>>>,
     pending_wpe_touches: Arc<Mutex<VecDeque<(i32, f32, f32)>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RenderedStage {
+    session_id: u64,
+    round_id: u64,
+    round_index: u32,
+    game: bool,
+}
+
+impl RenderedStage {
+    fn of(snap: &CanvasSessionSnapshot) -> Self {
+        Self {
+            session_id: snap.session_id,
+            round_id: snap.round_id,
+            round_index: snap.round_index,
+            game: matches!(
+                snap.template_kind,
+                Some(
+                    TemplateKind::ChoiceQuiz
+                        | TemplateKind::MemoryGrid
+                        | TemplateKind::SpotlightStory
+                )
+            ),
+        }
+    }
+
+    fn stage(self) -> StageKey {
+        StageKey {
+            session: self.session_id,
+            round_index: self.round_index,
+        }
+    }
+}
+
+/// Adds the identity of the visible stage to a touch `canvas.interact` request. Boards keep
+/// their live `board_session` revision; games send the rendered `session_id` + `round_id` even
+/// when stale, so the service can refuse a tap aimed at a stage that has already moved on.
+fn stamp_interaction(
+    request: &mut Value,
+    rendered: Option<RenderedStage>,
+    board_revision: impl FnOnce() -> Option<(u64, u64)>,
+) {
+    if let Some(stage) = rendered.filter(|s| s.game) {
+        request["session_id"] = json!(stage.session_id);
+        request["round_id"] = json!(stage.round_id);
+    } else if let Some((sid, rid)) = board_revision() {
+        request["board_session"] = json!(sid);
+        request["round_id"] = json!(rid);
+    }
+}
+
+type ClueDecoder = Arc<dyn Fn(&str) -> Result<Arc<Clip>, String> + Send + Sync>;
+type DecodeResult = (String, Result<Arc<Clip>, String>);
+
+/// Resolves `sound:<canonical_id>` through the pack index to the installed pack directory, then
+/// decodes the first real take from its manifest. Every failure is a reason code, never audio.
+fn installed_pack(
+    index: &PackIndex,
+    packs_root: &Path,
+    id: &str,
+) -> Result<(PathBuf, SoundPackEntry), String> {
+    if !quack_agent::canvas_templates::is_safe_slug(id, 64) {
+        return Err("invalid_pack".into());
+    }
+    let record = index
+        .get(id)
+        .map_err(|_| "index_error".to_string())?
+        .ok_or_else(|| "not_indexed".to_string())?;
+    let local = record
+        .local_path
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| "not_installed".to_string())?;
+    let dir = cue_audio::contained_pack_dir(&packs_root, Path::new(&local))?;
+    let entry = SoundPackEntry::from_pack_dir(&dir).map_err(|_| "manifest_error".to_string())?;
+    if entry.id != id {
+        return Err("id_mismatch".into());
+    }
+    Ok((dir, entry))
+}
+
+/// Only the built-in activities own these scripts. A user-authored pack
+/// or a cameo can have different text and must never speak over it.
+fn game_narration(s: &CanvasSessionSnapshot) -> Option<&'static str> {
+    use quack_agent::canvas::{
+        BUILTIN_DUCK_STORY_ID, BUILTIN_GUESS_SOUND_ID, BUILTIN_SOUND_MEMORY_ID,
+    };
+    if s.cameo.is_some() {
+        return None;
+    }
+    let action = s.latest_ui_state["action"].as_str()?;
+    let opening = matches!(action, "opened" | "restart");
+    let name = match (s.pack_id.as_deref()?, s.payload.as_ref()?) {
+        (BUILTIN_GUESS_SOUND_ID, FastPackPayload::ChoiceQuiz(_))
+        | (BUILTIN_SOUND_MEMORY_ID, FastPackPayload::MemoryGrid(_))
+            if s.completed =>
+        {
+            "victory"
+        }
+        (BUILTIN_GUESS_SOUND_ID, FastPackPayload::ChoiceQuiz(q)) if opening => {
+            if q.rounds
+                .first()?
+                .audio_cue
+                .as_deref()?
+                .starts_with("sound:")
+            {
+                "quiz"
+            } else {
+                "ear"
+            }
+        }
+        (BUILTIN_SOUND_MEMORY_ID, FastPackPayload::MemoryGrid(_)) if opening => "memory",
+        (BUILTIN_DUCK_STORY_ID, FastPackPayload::SpotlightStory(story)) if !s.completed => {
+            let scene = story.scenes.get(s.round_index as usize)?;
+            let key = match scene.id.as_str() {
+                "start" => "story",
+                "pond" => "pond",
+                "meadow" => "meadow",
+                "ending" => "ending",
+                _ => return None,
+            };
+            if quack_agent::voice::prompts::game(&s.lang, key)?.0 != scene.body {
+                return None;
+            }
+            key
+        }
+        _ => return None,
+    };
+    Some(name)
+}
+
+fn installed_clue_decoder(index: Arc<PackIndex>, packs_root: PathBuf) -> ClueDecoder {
+    Arc::new(move |id: &str| {
+        if let Some((lang, name)) = id.strip_prefix('@').and_then(|v| v.split_once('/')) {
+            let (_, bytes) = quack_agent::voice::prompts::game(lang, name)
+                .ok_or_else(|| "no_narration".to_string())?;
+            return Clip::from_opus_or_ogg(bytes).map_err(|_| "narration_decode".to_string());
+        }
+        let (dir, entry) = installed_pack(&index, &packs_root, id)?;
+        let mut takes =
+            cue_audio::installed_take_paths(entry.takes.iter().map(|t| t.path.as_str()));
+        takes.retain(|path| path.canonicalize().is_ok_and(|path| path.starts_with(&dir)));
+        cue_audio::decode_first_take(&takes, |path| {
+            Clip::from_file(path)
+                .map(|clip| clip.with_max_duration(CLUE_MAX_DURATION))
+                .map_err(|_| "decode_failed".to_owned())
+        })
+    })
+}
+
+/// Preload only the current set of faces. The deal stays in the game service,
+/// and only a revealed position gets an image in the screen model.
+#[derive(Default)]
+struct GameArt {
+    ids: Vec<String>,
+    images: Vec<(String, Image)>,
+    pending: Option<tokio::sync::oneshot::Receiver<Vec<(String, DecodedRgba)>>>,
+}
+
+impl GameArt {
+    fn poll(&mut self) -> bool {
+        let Some(rx) = self.pending.as_mut() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(images) => {
+                self.images = images
+                    .into_iter()
+                    .map(|(id, data)| (id, data.into_image()))
+                    .collect();
+                self.pending = None;
+                true
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.pending = None;
+                false
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn project(
+        &mut self,
+        snap: &CanvasSessionSnapshot,
+        deck: &[(usize, String, String)],
+        controller: &QuackApplianceController,
+    ) -> Vec<Image> {
+        let (mut ids, slots): (Vec<String>, Vec<_>) = match &snap.payload {
+            Some(FastPackPayload::ChoiceQuiz(quiz)) => {
+                let Some(round) = quiz.rounds.get(snap.round_index as usize) else {
+                    return Vec::new();
+                };
+                let slots: Vec<_> = round.choices.iter().map(|c| c.id.as_str()).collect();
+                let ids = round
+                    .choices
+                    .iter()
+                    .filter(|c| {
+                        c.image_uri.as_ref().is_some_and(|uri| {
+                            uri == &format!("quack-asset://sounds/{}/thumb", c.id)
+                        })
+                    })
+                    .map(|c| c.id.clone())
+                    .collect();
+                (ids, slots)
+            }
+            Some(FastPackPayload::MemoryGrid(grid)) => {
+                let ids = grid
+                    .pairs
+                    .iter()
+                    .filter(|p| {
+                        p.audio_cue
+                            .as_deref()
+                            .and_then(|s| s.strip_prefix("sound:"))
+                            == Some(p.id.as_str())
+                    })
+                    .map(|p| p.id.clone())
+                    .collect();
+                (ids, deck.iter().map(|(_, id, _)| id.as_str()).collect())
+            }
+            _ => return Vec::new(),
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(8);
+        if self.ids != ids {
+            self.images.clear();
+            self.ids.clone_from(&ids);
+            let index = Arc::clone(&controller.runtime().ctx.pack_index);
+            let root = controller.packs_dir().to_path_buf();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.pending = Some(rx);
+            controller.tokio_handle().spawn_blocking(move || {
+                let mut images = Vec::new();
+                for id in ids {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    let Ok((dir, pack)) = installed_pack(&index, &root, &id) else {
+                        continue;
+                    };
+                    let sources = [
+                        PathBuf::from(&pack.visual_path),
+                        dir.join("thumb.webp"),
+                        dir.join("thumb.png"),
+                        dir.join("thumb.jpg"),
+                    ];
+                    if let Some(image) = sources
+                        .iter()
+                        .filter_map(|p| p.canonicalize().ok())
+                        .filter(|p| p.starts_with(&dir))
+                        .find_map(|p| {
+                            super::media::decode_focused_image(
+                                &p,
+                                (432, 432),
+                                quack_agent::state::normalize_sound_focal(pack.focal),
+                            )
+                        })
+                    {
+                        images.push((id, image));
+                    }
+                }
+                let _ = tx.send(images);
+            });
+        }
+        slots
+            .into_iter()
+            .map(|id| {
+                self.images
+                    .iter()
+                    .find(|(key, _)| key == id)
+                    .map(|(_, image)| image.clone())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+}
+
+/// Binds [`CueQueue`] to the mixer (`AudioRail::Earcon`), blocking-pool decodes and logs.
+struct CanvasCueAudio {
+    queue: CueQueue<Arc<Clip>, SourceId>,
+    decoder: ClueDecoder,
+    decoder_bound: bool,
+    results_tx: mpsc::Sender<DecodeResult>,
+    results_rx: mpsc::Receiver<DecodeResult>,
+    library_revision: Option<u64>,
+    unavailable: Option<StageKey>,
+    seen_frame: Option<(u64, u64)>,
+    script: Option<(String, &'static str)>,
+    #[cfg(feature = "qa")]
+    narration_starts: u64,
+    #[cfg(feature = "qa")]
+    clue_starts: u64,
+}
+
+struct MixerSink<'a> {
+    player: &'a Player,
+    handle: &'a tokio::runtime::Handle,
+    decoder: &'a ClueDecoder,
+    results_tx: &'a mpsc::Sender<DecodeResult>,
+}
+
+impl CueSink<Arc<Clip>> for MixerSink<'_> {
+    type Source = SourceId;
+
+    fn play_earcon(&mut self, earcon: &'static str) -> SourceId {
+        self.player.play(&synthesize_sfx_clip(earcon))
+    }
+
+    fn play_clip(&mut self, clip: &Arc<Clip>) -> SourceId {
+        self.player.play(clip)
+    }
+
+    fn is_active(&self, source: SourceId) -> bool {
+        self.player.is_active(source)
+    }
+
+    fn stop(&mut self, source: SourceId) {
+        self.player.stop(source);
+    }
+
+    fn request_decode(&mut self, canonical_id: &str) {
+        let decoder = Arc::clone(self.decoder);
+        let tx = self.results_tx.clone();
+        let id = canonical_id.to_string();
+        self.handle.spawn_blocking(move || {
+            let result = decoder(&id);
+            let _ = tx.send((id, result));
+        });
+    }
+}
+
+impl CanvasCueAudio {
+    fn new(decoder: Option<ClueDecoder>) -> Self {
+        let (results_tx, results_rx) = mpsc::channel();
+        Self {
+            queue: CueQueue::new(),
+            decoder_bound: decoder.is_some(),
+            decoder: decoder.unwrap_or_else(|| Arc::new(|_: &str| Err("no_pack_index".into()))),
+            results_tx,
+            results_rx,
+            library_revision: None,
+            unavailable: None,
+            seen_frame: None,
+            script: None,
+            #[cfg(feature = "qa")]
+            narration_starts: 0,
+            #[cfg(feature = "qa")]
+            clue_starts: 0,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.queue.busy()
+    }
+
+    /// True once the clue of this stage was reported missing (for an honest Listen control).
+    fn clue_unavailable(&self, stage: StageKey) -> bool {
+        self.unavailable == Some(stage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        player: &Player,
+        handle: &tokio::runtime::Handle,
+        stage: Option<StageKey>,
+        cues: Vec<String>,
+        host_turn: bool,
+        rendered: Option<StageKey>,
+        library_revision: u64,
+        now: Instant,
+    ) -> Vec<CueEvent> {
+        let mut events = Vec::new();
+        if self.library_revision.replace(library_revision) != Some(library_revision) {
+            self.queue.invalidate_library();
+        }
+        while let Ok((id, result)) = self.results_rx.try_recv() {
+            self.queue.complete_decode(&id, result);
+        }
+        let mut sink = MixerSink {
+            player,
+            handle,
+            decoder: &self.decoder,
+            results_tx: &self.results_tx,
+        };
+        self.queue.sync_stage(stage, &mut sink, &mut events);
+        if self.unavailable.is_some() && self.unavailable != stage {
+            self.unavailable = None;
+        }
+        let script = self.script.take();
+        if let Some((lang, name)) = &script
+            && *name != "victory"
+        {
+            self.queue.narrate(lang, name, now, &mut events);
+        }
+        for cue in &cues {
+            self.queue.enqueue(cue, now, &mut events);
+        }
+        // The last memory card must be audible before the celebration.
+        if let Some((lang, "victory")) = script {
+            self.queue.narrate(&lang, "victory", now, &mut events);
+        }
+        self.queue
+            .tick(now, host_turn, rendered, &mut sink, &mut events);
+        for event in &events {
+            match event {
+                CueEvent::Started {
+                    cue: cue_audio::Cue::Clue(id),
+                    ..
+                } if id.starts_with('@') => {
+                    #[cfg(feature = "qa")]
+                    {
+                        self.narration_starts += 1;
+                    }
+                }
+                CueEvent::Unavailable { id, .. } | CueEvent::Expired { id, .. }
+                    if id.starts_with('@') => {}
+                CueEvent::Unavailable { stage, .. } | CueEvent::Expired { stage, .. } => {
+                    self.unavailable = Some(*stage);
+                }
+                CueEvent::Started {
+                    cue: cue_audio::Cue::Clue(_),
+                    stage,
+                    ..
+                } => {
+                    #[cfg(feature = "qa")]
+                    {
+                        self.clue_starts += 1;
+                    }
+                    if self.unavailable == Some(*stage) {
+                        self.unavailable = None;
+                    }
+                }
+                _ => {}
+            }
+            log_cue_event(event);
+        }
+        events
+    }
+}
+
+fn log_cue_event(event: &CueEvent) {
+    match event {
+        CueEvent::Started {
+            cue,
+            stage,
+            restart,
+        } => log::info!(
+            event = "canvas_cue_started", kind = cue.kind(),
+            round_index = stage.round_index, restart = *restart;
+            "Game audio started"
+        ),
+        CueEvent::Unavailable { stage, reason, .. } => log::warn!(
+            event = "canvas_cue_unavailable", reason = reason.as_str(),
+            round_index = stage.round_index; "No playable game recording"
+        ),
+        CueEvent::Expired { stage, .. } => log::warn!(
+            event = "canvas_cue_expired", round_index = stage.round_index;
+            "Game audio deadline expired"
+        ),
+        CueEvent::Preempted { requeued, .. } => log::info!(
+            event = "canvas_cue_preempted", requeued = *requeued;
+            "Game audio interrupted"
+        ),
+        CueEvent::Overflow { cue } => log::warn!(
+            event = "canvas_cue_overflow", kind = cue.kind(); "Game audio queue full"
+        ),
+        CueEvent::Rejected(_) => log::warn!(
+            event = "canvas_cue_rejected"; "Unsupported game cue"
+        ),
+        CueEvent::Superseded { reason, .. } => log::debug!(
+            event = "canvas_cue_superseded", reason = *reason; "Game audio superseded"
+        ),
+        CueEvent::Coalesced { .. } => log::debug!(
+            event = "canvas_cue_coalesced"; "Game audio already queued"
+        ),
+        CueEvent::Cancelled { pending, stopped } => log::debug!(
+            event = "canvas_cue_cancelled", pending = *pending as u64, stopped = *stopped;
+            "Game audio cancelled"
+        ),
+    }
 }
 
 #[derive(PartialEq)]
@@ -122,6 +613,7 @@ struct StageFingerprint {
     memory_matched: Vec<usize>,
     wpe_frame_seq: Option<u64>,
     step_timer: Option<(bool, u64)>,
+    clue_unavailable: bool,
 }
 
 impl CanvasUiState {
@@ -144,9 +636,21 @@ impl CanvasUiState {
             last_stage_fingerprint: None,
             story_illustration_rx: None,
             story_illustration: Image::default(),
-            active_sfx: None,
+            cue_audio: CanvasCueAudio::new(None),
+            game_art: GameArt::default(),
+            rendered: Arc::new(Mutex::new(None)),
             pending_wpe_touches: Arc::new(Mutex::new(VecDeque::new())),
         }
+    }
+
+    #[cfg(feature = "qa")]
+    pub fn game_audio_stats(&self) -> (u64, u64, bool, usize) {
+        (
+            self.cue_audio.clue_starts,
+            self.cue_audio.narration_starts,
+            self.cue_audio.unavailable.is_some(),
+            self.game_art.images.len(),
+        )
     }
 
     pub fn wpe_active(&self) -> bool {
@@ -204,19 +708,15 @@ impl CanvasUiState {
         }
         {
             let c = Arc::clone(&controller);
+            let rendered = Arc::clone(&self.rendered);
             screen.on_quack_canvas_interact(move |cmd, arg| {
                 let cmd_trimmed = cmd.trim();
-                if cmd_trimmed.eq_ignore_ascii_case("close") {
-                    c.invoke_touch("canvas.close", json!({}));
-                    return;
-                }
                 let args_payload = build_interact_args(cmd_trimmed, &arg);
                 let mut request = json!({"command":cmd_trimmed,"args":args_payload});
-                let canvas = &c.runtime().ctx.canvas;
-                if let Some((sid, rid)) = canvas.board_revision() {
-                    request["board_session"] = json!(sid);
-                    request["round_id"] = json!(rid);
-                }
+                let visible = *rendered.lock().unwrap();
+                stamp_interaction(&mut request, visible, || {
+                    c.runtime().ctx.canvas.board_revision()
+                });
                 c.invoke_touch("canvas.interact", request);
             });
         }
@@ -253,10 +753,10 @@ impl CanvasUiState {
 
         if focus_mode.is_sleep() {
             canvas_svc.suppress_for_sleep();
-            let _ = canvas_svc.take_pending_sfx();
             let _ = canvas_svc.take_pending_bridge_commands();
             self.pending_wpe_touches.lock().unwrap().clear();
             self.clear_stage(screen);
+            self.step_cue_audio(controller, player, None, Vec::new(), true, now);
             self.last_portrait = Some(portrait);
             self.last_page_was_play = screen.get_page() == "play";
             return;
@@ -402,13 +902,35 @@ impl CanvasUiState {
             }
         }
 
-        // Drain queued SFX cues and play cleanly via MixBus (0 dB silent in QA AudioTap).
-        for cue in canvas_svc.take_pending_sfx() {
-            let clip = synthesize_sfx_clip(&cue);
-            self.active_sfx = Some(player.play(&clip));
+        // Drain game cues against the snapshot they belong to, then let the cue queue fence,
+        // decode off-thread and serialize them on the mixer (0 dB silent in QA AudioTap).
+        let mut snap = canvas_svc.take_display_frame();
+        let mut cues = std::mem::take(&mut snap.pending_sfx);
+        let revision = (snap.session_id, snap.round_id);
+        if snap.active && !snap.parked && self.cue_audio.seen_frame != Some(revision) {
+            self.cue_audio.seen_frame = Some(revision);
+            if let Some(script) = game_narration(&snap) {
+                // Do not read a story over a transition jingle, or mask the
+                // opening question. Keep the actual quiz clue in queue.
+                if !matches!(script, "quiz" | "ear") {
+                    cues.retain(|cue| cue.starts_with("sound:"));
+                }
+                self.cue_audio.script = Some((snap.lang.clone(), script));
+            }
         }
+        let live_stage = (snap.active && !snap.parked).then_some(StageKey {
+            session: snap.session_id,
+            round_index: snap.round_index,
+        });
+        let host_turn = controller.is_voice_speaking()
+            || matches!(
+                phase,
+                crate::core::Phase::Thinking
+                    | crate::core::Phase::Speaking
+                    | crate::core::Phase::Ringing
+            );
+        self.step_cue_audio(controller, player, live_stage, cues, host_turn, now);
 
-        let snap = canvas_svc.snapshot();
         if snap.active {
             if self.last_session_id != snap.session_id {
                 // Never reuse the previous document's frame, touch queue or bridge events.
@@ -443,12 +965,18 @@ impl CanvasUiState {
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 }
             }
+            if self.game_art.poll() {
+                self.last_stage_fingerprint = None;
+            }
             let board = snap.template_kind == Some(TemplateKind::Board);
-            if board && snap.repair_attempted && self.web.is_open() {
+            // The Rust deck and score are authoritative on both devices
+            // and the simulator. Never run another game in an HTML frame.
+            let game = RenderedStage::of(&snap).game;
+            if (game || (board && snap.repair_attempted)) && self.web.is_open() {
                 self.clear_stage(screen);
             }
             let mut opened = false;
-            if !snap.html.is_empty() && !(board && snap.repair_attempted) {
+            if !game && !snap.html.is_empty() && !(board && snap.repair_attempted) {
                 let fp = (snap.session_id, snap.html.len(), hash_str(&snap.html));
                 if self.last_html_fingerprint != Some(fp) && self.reconnect_guard.allow_open(fp, now)
                 {
@@ -538,12 +1066,16 @@ impl CanvasUiState {
                 }
             }
 
-            let wpe_frame = self.web.latest_frame();
+            let wpe_frame = if game { None } else { self.web.latest_frame() };
             if wpe_frame.is_some() {
                 self.reconnect_guard.reset();
             }
             let wpe_frame_seq = wpe_frame.as_ref().map(|(seq, _)| *seq);
-            let stage_fp = StageFingerprint::from_snapshot(&snap, wpe_frame_seq);
+            let mut stage_fp = StageFingerprint::from_snapshot(&snap, wpe_frame_seq);
+            stage_fp.clue_unavailable = self.cue_audio.clue_unavailable(StageKey {
+                session: snap.session_id,
+                round_index: snap.round_index,
+            });
             // Session and round IDs are part of the fingerprint, along with live WPE frame sequence.
             let changed = self.last_stage_fingerprint.as_ref() != Some(&stage_fp);
             let previous = self.last_stage_fingerprint.as_ref();
@@ -554,8 +1086,9 @@ impl CanvasUiState {
                         || old.step_timer != snap.step_timer
                 });
             let busy = phase == crate::core::Phase::Ringing
+                || snap.tier == "drawing"
                 || self.story_illustration_rx.is_some()
-                || self.active_sfx.is_some_and(|id| player.is_active(id));
+                || self.cue_audio.busy();
             let hold = controller.overlay_has_activity(
                 phase,
                 &mut self.stage_activity_seq,
@@ -582,16 +1115,32 @@ impl CanvasUiState {
             }
             if changed || opened {
                 let deck_cards = if matches!(snap.template_kind, Some(TemplateKind::MemoryGrid)) {
-                    canvas_svc.memory_deck_cards()
+                    let Some(cards) = canvas_svc.memory_deck_cards(snap.session_id, snap.round_id)
+                    else {
+                        return;
+                    };
+                    cards
                 } else {
                     Vec::new()
                 };
-                let view = build_stage_view(
+                let mut view = build_stage_view(
                     &snap,
                     &deck_cards,
                     &self.story_illustration,
                     wpe_frame.as_ref().map(|(_, img)| img),
                 );
+                if game {
+                    view.option_art = self.game_art.project(&snap, &deck_cards, controller);
+                    view.has_audio = snap.can_replay() && !stage_fp.clue_unavailable;
+                    if stage_fp.clue_unavailable {
+                        view.prompt = match snap.lang.as_str() {
+                            "he" => "הצליל לא זמין. אפשר לדלג לשאלה הבאה.",
+                            "ru" => "Звук недоступен. Можно пропустить вопрос.",
+                            _ => "This sound is unavailable. You can skip this question.",
+                        }
+                        .into();
+                    }
+                }
                 if board && content_changed && self.web.is_open() {
                     let result = self.web.send_command(CanvasBridgeCommand {
                         command: "board_state".into(),
@@ -609,9 +1158,10 @@ impl CanvasUiState {
                     }
                 }
                 screen.set_canvas_stage(&view);
+                *self.rendered.lock().unwrap() = Some(RenderedStage::of(&snap));
                 let render = match snap.tier.as_str() {
                     "error" => "failed",
-                    "loading" => "loading",
+                    "loading" | "drawing" => "loading",
                     _ if view.has_wpe_frame => "wpe_live",
                     "creative_html" => "failed",
                     _ => "native",
@@ -704,6 +1254,33 @@ impl CanvasUiState {
         self.last_stage_fingerprint = None;
         self.story_illustration_rx = None;
         self.story_illustration = Image::default();
+        self.game_art = GameArt::default();
+        *self.rendered.lock().unwrap() = None;
+    }
+
+    /// Feed drained cues and the live/visible stage to the game audio queue.
+    fn step_cue_audio(
+        &mut self,
+        controller: &QuackApplianceController,
+        player: &Player,
+        stage: Option<StageKey>,
+        cues: Vec<String>,
+        host_turn: bool,
+        now: Instant,
+    ) {
+        if !self.cue_audio.decoder_bound {
+            self.cue_audio.decoder = installed_clue_decoder(
+                Arc::clone(&controller.runtime().ctx.pack_index),
+                controller.packs_dir().to_path_buf(),
+            );
+            self.cue_audio.decoder_bound = true;
+        }
+        let rendered = self.rendered.lock().unwrap().map(RenderedStage::stage);
+        let revision = controller.runtime().ctx.sounds.packs_revision();
+        let handle = controller.tokio_handle();
+        self.cue_audio.step(
+            player, &handle, stage, cues, host_turn, rendered, revision, now,
+        );
     }
 }
 
@@ -725,6 +1302,7 @@ impl StageFingerprint {
             memory_matched: snap.memory_matched.clone(),
             wpe_frame_seq,
             step_timer: snap.step_timer,
+            clue_unavailable: false,
         }
     }
 }
@@ -817,6 +1395,7 @@ fn build_stage_view(
         Some(TemplateKind::SpotlightStory) => "spotlight_story".to_string(),
         Some(TemplateKind::Board) => "board".to_string(),
         None if snap.tier == "loading" => "board".to_string(),
+        None if matches!(snap.tier.as_str(), "picture" | "drawing") => "picture".into(),
         None => String::new(),
     };
 
@@ -990,6 +1569,16 @@ fn build_stage_view(
                 }
             }
         }
+        None if snap.picture.is_some() => {
+            if let Some(picture) = &snap.picture {
+                let data = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                    picture.rgba(),
+                    1280,
+                    800,
+                );
+                story_illustration = Image::from_rgba8(data);
+            }
+        }
         None => {
             prompt = snap.subtitle.clone();
             options = snap
@@ -1029,6 +1618,19 @@ fn build_stage_view(
         has_wpe_frame: wpe_frame.is_some(),
         wpe_frame: wpe_frame.cloned().unwrap_or_default(),
         story_illustration,
+        story_scene: match &snap.payload {
+            Some(FastPackPayload::SpotlightStory(story))
+                if snap.pack_id.as_deref() == Some("builtin-duck-story") =>
+            {
+                story
+                    .scenes
+                    .get(snap.round_index as usize)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default()
+            }
+            _ => String::new(),
+        },
+        option_art: Vec::new(),
         options,
     }
 }
@@ -1042,28 +1644,21 @@ fn board_wire_state(snap: &CanvasSessionSnapshot, view: &CanvasStageView) -> Val
         "detail":board.detail,"next":board.next,"timer":board.timer,"timer_command":board.timer_command})
 }
 
-fn synthesize_sfx_clip(cue: &str) -> Arc<Clip> {
-    match cue.trim() {
+/// Short synthesized UI feedback earcons. Game clues are never synthesized: `sound:<id>` plays
+/// the installed recording or is reported unavailable.
+fn synthesize_sfx_clip(earcon: &'static str) -> Arc<Clip> {
+    match earcon {
         "correct" => Clip::tones(&[(523.25, 70), (659.25, 90), (783.99, 130)], 18, 0.28),
         "wrong" => Clip::tones(&[(311.13, 95), (246.94, 140)], 22, 0.24),
         "flip" => Clip::tones(&[(440.0, 45), (587.33, 55)], 12, 0.20),
-        "match" => Clip::tones(&[(587.33, 75), (880.0, 120)], 15, 0.26),
-        "win" | "celebrate" | "cheer" => Clip::tones(
+        "win" | "cheer" => Clip::tones(
             &[(523.25, 70), (659.25, 70), (783.99, 80), (1046.50, 180)],
             20,
             0.30,
         ),
-        "hint" | "tap" => Clip::tones(&[(698.46, 55)], 0, 0.18),
         "tick" => Clip::tones(&[(880.0, 35)], 0, 0.16),
         "whoosh" => Clip::tones(&[(329.63, 45), (493.88, 65)], 10, 0.18),
-        other if other.starts_with("sound:") => {
-            // Non-blocking pleasant harmonic cue on UI thread; avoids synchronous WAV decode stalls.
-            let mut h = DefaultHasher::new();
-            other.hash(&mut h);
-            let root = 392.0 + (h.finish() % 5) as f32 * 44.0;
-            Clip::tones(&[(root, 90), (root * 1.25, 110), (root * 1.5, 130)], 20, 0.26)
-        }
-        _ => Clip::tones(&[(523.25, 65)], 0, 0.20),
+        _ => Clip::tones(&[(698.46, 55)], 0, 0.18),
     }
 }
 
@@ -1186,6 +1781,185 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn game_taps_carry_the_rendered_stage_even_when_stale_and_boards_keep_their_revision() {
+        let game = RenderedStage {
+            session_id: 4,
+            round_id: 9,
+            round_index: 2,
+            game: true,
+        };
+        let mut request = json!({"command": "select_answer"});
+        stamp_interaction(&mut request, Some(game), || {
+            panic!("a visible game must not read a newer service pair")
+        });
+        assert_eq!(request["session_id"], 4);
+        assert_eq!(request["round_id"], 9);
+        assert!(request.get("board_session").is_none());
+
+        let mut request = json!({});
+        stamp_interaction(
+            &mut request,
+            Some(RenderedStage {
+                game: false,
+                ..game
+            }),
+            || Some((5, 11)),
+        );
+        assert_eq!(request, json!({"board_session": 5, "round_id": 11}));
+        let mut request = json!({});
+        stamp_interaction(&mut request, None, || None);
+        assert_eq!(request, json!({}));
+
+        let snap = CanvasSessionSnapshot {
+            session_id: 3,
+            round_id: 8,
+            round_index: 1,
+            template_kind: Some(TemplateKind::MemoryGrid),
+            ..Default::default()
+        };
+        assert_eq!(
+            RenderedStage::of(&snap),
+            RenderedStage {
+                session_id: 3,
+                round_id: 8,
+                round_index: 1,
+                game: true
+            }
+        );
+        let board = CanvasSessionSnapshot {
+            template_kind: Some(TemplateKind::Board),
+            ..snap
+        };
+        assert!(!RenderedStage::of(&board).game);
+    }
+
+    /// Real installed take through the pack index, decoded off-thread and heard after the
+    /// feedback earcon on the headless mixer (no device, 0 dB). Missing packs stay unavailable.
+    #[cfg(feature = "qa")]
+    #[test]
+    fn installed_sound_clue_plays_real_take_after_feedback_on_silent_headless_mixer() {
+        use quack_agent::pack_index::PackRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let packs = dir.path().join("packs");
+        let duck = packs.join("duck");
+        let stray = dir.path().join("elsewhere").join("stray");
+        std::fs::create_dir_all(&duck).unwrap();
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(duck.join("pack.toml"), "id = \"duck\"\ntitle = \"Duck\"\n").unwrap();
+        std::fs::write(duck.join("visual.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut wav = hound::WavWriter::create(duck.join("take1.wav"), spec).unwrap();
+        for i in 0..8_000 {
+            let phase = i as f32 * std::f32::consts::TAU * 440.0 / 16_000.0;
+            wav.write_sample((phase.sin() * 12_000.0) as i16).unwrap();
+        }
+        wav.finalize().unwrap();
+
+        let index = Arc::new(PackIndex::open_in_memory().unwrap());
+        for (id, local) in [
+            ("duck", Some(duck.display().to_string())),
+            ("gone", None),
+            ("stray", Some(stray.display().to_string())),
+        ] {
+            index
+                .upsert(&PackRecord {
+                    canonical_id: id.into(),
+                    subject: id.into(),
+                    title: id.into(),
+                    local_path: local,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let decoder = installed_clue_decoder(index, packs);
+        let clip = decoder("duck").unwrap();
+        assert!(clip.duration().abs_diff(Duration::from_millis(500)) <= Duration::from_millis(20));
+        assert_eq!(decoder("gone").unwrap_err(), "not_installed");
+        assert_eq!(decoder("stray").unwrap_err(), "outside_packs_root");
+        assert_eq!(decoder("ghost").unwrap_err(), "not_indexed");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let player = Player::headless(48_000);
+        let mut audio = CanvasCueAudio::new(Some(decoder));
+        let stage = StageKey {
+            session: 7,
+            round_index: 0,
+        };
+        let mut cues: Vec<String> = ["correct", "sound:duck", "sound:ghost"]
+            .map(String::from)
+            .into();
+        let (mut started, mut unavailable, mut clue_frames) = (Vec::new(), Vec::new(), 0);
+        let t0 = Instant::now();
+        for step in 0..600u64 {
+            let now = t0 + Duration::from_millis(10 * step);
+            let drained = std::mem::take(&mut cues);
+            for event in audio.step(
+                &player,
+                rt.handle(),
+                Some(stage),
+                drained,
+                false,
+                Some(stage),
+                1,
+                now,
+            ) {
+                match event {
+                    CueEvent::Started { cue, .. } => started.push(cue.name().to_string()),
+                    CueEvent::Unavailable { id, reason, .. } => unavailable.push((id, reason)),
+                    _ => {}
+                }
+            }
+            let frames = player.render_frames(480, 1);
+            if started.last().is_some_and(|c| c == "duck") && frames.iter().any(|s| s.abs() > 2_000)
+            {
+                clue_frames += 1;
+            }
+            if !audio.busy() && started.len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            started,
+            ["correct", "duck"],
+            "feedback first, then the real recording"
+        );
+        assert!(
+            clue_frames >= 30,
+            "the 500 ms take must be heard, got {clue_frames} loud blocks"
+        );
+        assert_eq!(
+            unavailable,
+            [("ghost".to_string(), "not_indexed".to_string())]
+        );
+        assert!(
+            audio.clue_unavailable(stage),
+            "a missing clue is surfaced, not faked"
+        );
+        assert!(player.render_frames(480, 1).iter().all(|&s| s == 0));
+
+        audio.step(
+            &player,
+            rt.handle(),
+            None,
+            vec!["sound:duck".into()],
+            false,
+            None,
+            1,
+            t0,
+        );
+        assert!(!audio.busy(), "closed or parked sessions queue nothing");
     }
 
     #[test]

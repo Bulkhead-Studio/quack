@@ -7,7 +7,7 @@
 
 mod catalog;
 
-use crate::voice::room::{Admission, MAX_RECOGNITION_WAIT_MS, admit};
+use crate::voice::room::{Admission, MAX_RECOGNITION_WAIT_MS, admit, recognition_budget_ms};
 use crate::voice::{
     ToolDefinition, VoiceEvent, VoiceSession, VoiceSessionConfig, WavStats,
     write_and_analyze_pcm16_wav,
@@ -356,6 +356,7 @@ struct SpikeCapture {
     response_released: bool,
     input_speech_started_ms: Option<u64>,
     first_input_text_ms: Option<u64>,
+    partial_word_ms: Option<u64>,
     final_input_text_ms: Option<u64>,
     last_input_text_ms: Option<u64>,
     input_finals: u32,
@@ -385,12 +386,20 @@ impl SpikeCapture {
             return;
         }
         if interrupted {
+            self.partial_word_ms = None;
             self.input_transcript.clear();
         }
         self.turn_complete_at = None;
         self.admission = Admission::Pending;
         self.granted_ms = None;
         self.response_started_ms = None;
+    }
+
+    fn recognition_budget(&self, start: u64) -> u64 {
+        recognition_budget_ms(
+            self.partial_word_ms
+                .is_some_and(|at| at.saturating_sub(start) < MAX_RECOGNITION_WAIT_MS),
+        )
     }
 
     /// Observe admission without changing the provider's event stream or fake tool
@@ -430,7 +439,7 @@ impl SpikeCapture {
             self.granted_ms = Some(earliest);
             self.response_released |= self
                 .response_started_ms
-                .is_some_and(|t| earliest.saturating_sub(t) < MAX_RECOGNITION_WAIT_MS);
+                .is_some_and(|t| earliest.saturating_sub(t) < self.recognition_budget(t));
         } else if self.granted_ms.is_some_and(|at| at > ms) {
             self.granted_ms = None;
             self.response_released = false;
@@ -441,7 +450,7 @@ impl SpikeCapture {
         let first = *self.response_started_ms.get_or_insert(ms);
         self.response_released |= self.admission.allows_reply()
             && ms.max(self.granted_ms.unwrap_or(ms)).saturating_sub(first)
-                < MAX_RECOGNITION_WAIT_MS;
+                < self.recognition_budget(first);
     }
 
     /// Count complete 10 ms windows above -48 dBFS. Keep packet timing and
@@ -614,6 +623,7 @@ impl SpikeCapture {
                     VoiceEvent::InputTranscriptSnapshot(text) => {
                         if text.chars().any(char::is_alphanumeric) {
                             self.first_input_text_ms.get_or_insert(ms);
+                            self.partial_word_ms.get_or_insert(ms);
                             self.last_input_text_ms = Some(ms);
                         }
                         self.input_transcript = text;
@@ -621,6 +631,7 @@ impl SpikeCapture {
                     VoiceEvent::InputTranscript(t) => {
                         if t.chars().any(char::is_alphanumeric) {
                             self.first_input_text_ms.get_or_insert(ms);
+                            self.partial_word_ms.get_or_insert(ms);
                             self.last_input_text_ms = Some(ms);
                         }
                         self.input_transcript.push_str(&t);
@@ -777,6 +788,17 @@ impl SpikeCapture {
                                 &self.input_transcript,
                             );
                         }
+                        if dialogue
+                            && self.final_input_text_ms.is_none()
+                            && self.admission == Admission::NativeRequest
+                            && crate::voice::spoken::constrain_transport(
+                                &name,
+                                &mut applied,
+                                &self.input_transcript,
+                            )
+                        {
+                            decision = crate::voice::spoken::Decision::Corrected;
+                        }
                         if let Some(sounds) = &self.sounds
                             && name == "sounds"
                             && let SpikeInput::Wav { expected_query, .. } = input
@@ -794,6 +816,9 @@ impl SpikeCapture {
                         }
                         if decision == crate::voice::spoken::Decision::Corrected {
                             arguments = applied;
+                            if name == "music" {
+                                record["applied_action"] = arguments["action"].clone();
+                            }
                             if name == "timer" {
                                 record["applied_duration_secs"] =
                                     arguments["duration_secs"].clone();
@@ -1145,6 +1170,8 @@ struct Recording {
     #[serde(default)]
     expected_query: Option<String>,
     #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
     track: Option<catalog::Target>,
     #[serde(default)]
     must_say: Option<String>,
@@ -1190,6 +1217,51 @@ fn connection_failure(kind: &'static str, detail: &str) -> &'static str {
     }
 }
 
+// Compare the provider transcript *after* the turn. These words never
+// enter provider instructions, the resolver, the mock tools or the report.
+fn speech_evidence(reference: Option<&str>, words: &str) -> Value {
+    let key = crate::voice::spoken::key(words);
+    let observed = key.split_whitespace().take(128).collect::<Vec<_>>();
+    let intent = crate::voice::spoken::transport(words).map(|c| c.action());
+    let mut sorted = observed.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let distance = reference
+        .filter(|r| !r.is_empty() && !observed.is_empty())
+        .map(|r| {
+            let expected = crate::voice::spoken::key(r);
+            let mut row: Vec<_> = (0..=observed.len()).collect();
+            for (i, token) in expected.split_whitespace().take(128).enumerate() {
+                let mut prior = row[0];
+                row[0] = i + 1;
+                for (j, word) in observed.iter().enumerate() {
+                    let old = row[j + 1];
+                    row[j + 1] = (old + 1)
+                        .min(row[j] + 1)
+                        .min(prior + usize::from(token != *word));
+                    prior = old;
+                }
+            }
+            row[observed.len()]
+        });
+    json!({"edits":distance,"control":intent,"unique":sorted.len(),
+           "longest":observed.iter().map(|w| w.chars().count()).max().unwrap_or(0).min(64)})
+}
+
+#[test]
+fn speech_scoring_measures_recognition_without_echoing_text_or_executing_commands() {
+    let r = speech_evidence(Some("Resume the music"), "Pause the music");
+    assert_eq!(r["edits"], 1);
+    assert_eq!(r["control"], "pause");
+    assert_eq!(speech_evidence(Some("מה השעה"), "מה השעה?")["edits"], 0);
+    assert_eq!(speech_evidence(Some("Привет"), "")["edits"], Value::Null);
+    assert!(
+        !speech_evidence(Some("private"), "private")
+            .to_string()
+            .contains("private")
+    );
+}
+
 fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Recording)>, &'static str> {
     let dir = path.parent().ok_or("invalid_manifest")?;
     let metadata = path.metadata().map_err(|_| "missing_manifest")?;
@@ -1220,6 +1292,9 @@ fn read_recordings(path: &Path) -> Result<Vec<(Vec<u8>, Recording)>, &'static st
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             {
                 return Err("invalid_fixture_name");
+            }
+            if case.reference.as_ref().is_some_and(|s| s.len() > 1024) {
+                return Err("invalid_fixture_text");
             }
             if case
                 .track
@@ -1327,7 +1402,10 @@ pub async fn replay(
                 OpenAiCodexLiveSession::connect_from_state_dir(
                     state_dir,
                     cfg,
-                    CodexVoiceConnectOptions::default(),
+                    CodexVoiceConnectOptions {
+                        device_prompts: true,
+                        ..Default::default()
+                    },
                 )
                 .await
                 .map_err(|e| connection_failure(e.kind_tag(), &e.to_string()))?,
@@ -1363,6 +1441,7 @@ pub async fn replay(
             ..Default::default()
         };
         let deadline = Duration::from_millis(audio_ms + 20_000);
+        let prompt_count = session.device_prompt_count();
         let turn_started = Instant::now();
         let result = tokio::time::timeout(
             deadline,
@@ -1384,6 +1463,8 @@ pub async fn replay(
             render_fixture(out_dir, turns.len(), &capture.pcm24k)?;
         }
         turns.push(json!({
+            "device_prompt":session.device_prompt_count() > prompt_count,
+            "recognition":speech_evidence(case.reference.as_deref(),&capture.input_transcript),
             "input_ms": audio_ms, "preroll_ms": 200,
             "interrupt_ms":capture.interrupt_ms,
             "timer_state":catalog::timer_state(&timers), "timer_ok":!capture.timer_failed,
@@ -1554,6 +1635,33 @@ mod spike_tests {
             connection_failure("xai_auth_refused", "HTTP 403 quota exhausted"),
             "xai_auth_refused"
         );
+    }
+
+    #[test]
+    fn late_final_needs_current_partial_words_before_the_original_deadline() {
+        for (partial, final_at, expected) in [
+            (Some(120), 1320, true),
+            (Some(920), 1530, true),
+            (None, 1320, false),
+            (Some(1190), 1320, false),
+            (Some(120), 2150, false),
+        ] {
+            let mut trace = SpikeCapture::default();
+            trace.observe_response(300);
+            if let Some(ms) = partial {
+                trace.input_transcript = "What time".into();
+                trace.first_input_text_ms = Some(ms);
+                trace.partial_word_ms = Some(ms);
+            }
+            assert!(!trace.response_released);
+            trace.input_transcript = "What time is it?".into();
+            trace.final_input_text_ms = Some(final_at);
+            trace.observe_admission(false, final_at);
+            assert_eq!(
+                trace.response_released, expected,
+                "{partial:?} -> {final_at}"
+            );
+        }
     }
 
     #[test]

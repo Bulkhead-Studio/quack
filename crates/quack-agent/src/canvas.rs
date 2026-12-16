@@ -22,15 +22,20 @@ use crate::board::{BoardProgress, RowKind};
 use crate::canvas_templates::{
     CanvasCommandSpec, ChoiceOption, ChoiceQuizPack, CreativeCanvasPayload, FastPackPayload,
     MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound, StoryCameo, TemplateKind,
-    build_default_story_pack, build_sounds_memory_pack, build_sounds_quiz_pack, is_safe_slug,
+    build_default_story_pack, build_sounds_memory_pack, deal_sound_quiz, is_safe_slug,
+    playable_game_pack, sound_opening, sounds_quiz,
     normalize_canvas_lang, render_mint_error_card_html, render_template_html,
     sanitize_and_wrap_creative_html, validate_audio_cue, validate_fast_pack,
 };
 use crate::character::CharacterCatalog;
 use crate::jobs::{JobRegistry, JobStatus};
-use crate::pack_index::{PackIndex, PackSearchHit};
+use crate::pack_index::{PackIndex, PackLibraryQuery, PackSearchHit};
 use crate::policy::{check_family_safe, sanitize_text};
 use crate::state::{FocusMode, SettingsStore, TimerStore};
+
+pub(crate) mod picture;
+pub use picture::Picture;
+mod spoken;
 
 /// Built-in Tier 0 offline game pack IDs.
 pub const BUILTIN_GUESS_SOUND_ID: &str = "builtin-guess-sound";
@@ -905,6 +910,10 @@ pub struct CanvasSessionSnapshot {
     pub payload: Option<FastPackPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cameo: Option<StoryCameo>,
+    #[serde(skip)]
+    pub picture: Option<Picture>,
+    #[serde(skip)]
+    pub picture_failure: Option<crate::sounds_pipeline::SoundCreateFailure>,
     pub commands: Vec<CanvasCommandSpec>,
     pub score: u32,
     pub total_rounds: u32,
@@ -916,6 +925,8 @@ pub struct CanvasSessionSnapshot {
     pub pending_sfx: Vec<String>,
     pub memory_revealed: Vec<usize>,
     pub memory_matched: Vec<usize>,
+    #[serde(default)]
+    pub memory_has_audio: bool,
     pub hint_shown: bool,
 }
 
@@ -941,6 +952,8 @@ impl Default for CanvasSessionSnapshot {
             html: String::new(),
             payload: None,
             cameo: None,
+            picture: None,
+            picture_failure: None,
             commands: Vec::new(),
             score: 0,
             total_rounds: 0,
@@ -952,12 +965,178 @@ impl Default for CanvasSessionSnapshot {
             pending_sfx: Vec::new(),
             memory_revealed: Vec::new(),
             memory_matched: Vec::new(),
+            memory_has_audio: false,
             hint_shown: false,
         }
     }
 }
 
 impl CanvasSessionSnapshot {
+    pub(crate) fn finish_choices(&self) -> [&'static str; 2] {
+        match self.lang.as_str() {
+            "he" => ["עוד משחק", "סיום"],
+            "ru" => ["Сыграть ещё", "Готово"],
+            _ => ["Play again", "Done"],
+        }
+    }
+
+    pub(crate) fn continue_label(&self) -> &'static str {
+        match self.lang.as_str() {
+            "he" => "המשך",
+            "ru" => "Дальше",
+            _ => "Continue",
+        }
+    }
+
+    fn rendered_game(&self) -> bool {
+        self.active
+            && !self.parked
+            && self.session_id != 0
+            && self.round_id != 0
+            && matches!(self.render_state.as_str(), "native" | "wpe_live")
+            && self.payload.as_ref().is_some_and(|p| {
+                !matches!(p, FastPackPayload::Board(_))
+                    && self.template_kind == Some(p.template_kind())
+            })
+    }
+
+    fn can_flip(&self, index: usize) -> bool {
+        !self.memory_matched.contains(&index)
+            && (self.memory_revealed.len() == 2 || !self.memory_revealed.contains(&index))
+    }
+
+    /// A quiz or story can replay its current cue. Memory can replay the
+    /// last revealed card while it is still face up.
+    pub fn can_replay(&self) -> bool {
+        if self.completed {
+            return false;
+        }
+        let index = self.round_index as usize;
+        match &self.payload {
+            Some(FastPackPayload::ChoiceQuiz(q)) => {
+                q.rounds.get(index).is_some_and(|r| r.audio_cue.is_some())
+            }
+            Some(FastPackPayload::SpotlightStory(s)) => {
+                s.scenes.get(index).is_some_and(|r| r.audio_cue.is_some())
+            }
+            Some(FastPackPayload::MemoryGrid(_)) => {
+                !self.memory_revealed.is_empty() && self.memory_has_audio
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve a complete final transcript on the presented game. The caller
+    /// also checks that Canvas is the foreground surface, then submits the
+    /// unchanged session and round IDs to `CanvasService::game_event`.
+    pub fn resolve_spoken_choice(&self, utterance: &str) -> Option<(&'static str, Value)> {
+        use spoken::{Action, Targets};
+        if !self.rendered_game() {
+            return None;
+        }
+        if self.completed {
+            let command =
+                match spoken::resolve(utterance, Targets::Controls(&self.finish_choices()))? {
+                    Action::Pick(0) => "restart",
+                    Action::Pick(1) => "close",
+                    _ => return None,
+                };
+            return Some((command, json!({})));
+        }
+        let current = self.round_index as usize;
+        let action = match self.payload.as_ref()? {
+            FastPackPayload::ChoiceQuiz(quiz) => {
+                let round = quiz.rounds.get(current)?;
+                let labels: Vec<_> = round.choices.iter().map(|c| c.label.as_str()).collect();
+                match spoken::resolve(utterance, Targets::Labels(&labels))? {
+                    Action::Pick(i) => ("select_answer", json!({"index":i})),
+                    Action::Hint if !round.hint.trim().is_empty() => ("show_hint", json!({})),
+                    Action::Replay if self.can_replay() => ("replay_sound", json!({})),
+                    Action::Next => ("next_round", json!({})),
+                    _ => return None,
+                }
+            }
+            FastPackPayload::MemoryGrid(mem) => {
+                if current >= mem.pairs.len() {
+                    return None;
+                }
+                match spoken::resolve(utterance, Targets::Cards(mem.pairs.len() * 2))? {
+                    Action::Pick(i) if self.can_flip(i) => ("flip_card", json!({"index":i})),
+                    Action::Hint => ("hint_pair", json!({})),
+                    Action::Replay if self.can_replay() => ("replay_sound", json!({})),
+                    _ => return None,
+                }
+            }
+            FastPackPayload::SpotlightStory(story) => {
+                let scene = story.scenes.get(current)?;
+                let mut labels: Vec<_> = scene.choices.iter().map(|c| c.label.as_str()).collect();
+                if labels.is_empty() {
+                    labels.push(self.continue_label());
+                }
+                let targets = if scene.choices.is_empty() {
+                    Targets::Controls(&labels)
+                } else {
+                    Targets::Labels(&labels)
+                };
+                match spoken::resolve(utterance, targets)? {
+                    Action::Pick(0) | Action::Next if scene.choices.is_empty() => {
+                        ("advance", json!({}))
+                    }
+                    Action::Pick(i) => ("choose_branch", json!({"index":i})),
+                    Action::Replay if self.can_replay() => ("replay_sound", json!({})),
+                    Action::Next if labels.len() == 1 => ("choose_branch", json!({"index":0})),
+                    _ => return None,
+                }
+            }
+            FastPackPayload::Board(_) => return None,
+        };
+        Some(action)
+    }
+
+    fn visible_game_choices(&self) -> Vec<Value> {
+        if !self.rendered_game() {
+            return vec![];
+        }
+        let idx = self.round_index as usize;
+        let visible = |i: usize, label: &str| json!({"number":i+1, "label":crate::policy::redact_live_context_text(label, 80)});
+        if self.completed {
+            return self
+                .finish_choices()
+                .iter()
+                .enumerate()
+                .map(|(i, label)| visible(i, label))
+                .collect();
+        }
+        match &self.payload {
+            Some(FastPackPayload::SpotlightStory(story))
+                if story.scenes.get(idx).is_some_and(|s| s.choices.is_empty()) =>
+            {
+                vec![visible(0, self.continue_label())]
+            }
+            Some(FastPackPayload::ChoiceQuiz(q)) => q
+                .rounds
+                .get(idx)
+                .into_iter()
+                .flat_map(|r| &r.choices)
+                .enumerate()
+                .map(|(i, c)| visible(i, &c.label))
+                .collect(),
+            Some(FastPackPayload::SpotlightStory(s)) => s
+                .scenes
+                .get(idx)
+                .into_iter()
+                .flat_map(|s| &s.choices)
+                .enumerate()
+                .map(|(i, c)| visible(i, &c.label))
+                .collect(),
+            Some(FastPackPayload::MemoryGrid(m)) => (0..m.pairs.len() * 2)
+                .filter(|&i| self.can_flip(i))
+                .map(|i| json!({"number":i+1}))
+                .collect(),
+            _ => vec![],
+        }
+    }
+
     pub fn board_summary(&self) -> Option<Value> {
         let FastPackPayload::Board(doc) = self.payload.as_ref()? else {
             return None;
@@ -987,6 +1166,7 @@ impl CanvasSessionSnapshot {
             "pinned": self.pinned,
             "html_bytes": self.html.len(),
             "commands": self.commands,
+            "choices": self.visible_game_choices(),
             "score": self.score,
             "total_rounds": self.total_rounds,
             "round_index": self.round_index,
@@ -1006,6 +1186,12 @@ struct MemoryCardSlot {
     audio_cue: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum PresentedSession {
+    Board(u64),
+    Game(u64),
+}
+
 #[derive(Debug, Default)]
 struct CanvasSessionInner {
     next_session_id: u64,
@@ -1013,11 +1199,305 @@ struct CanvasSessionInner {
     generating: Option<String>,
     snapshot: CanvasSessionSnapshot,
     memory_deck: Vec<MemoryCardSlot>,
-    story_scene_id: String,
+    last_quiz_opening: Option<(String, usize)>,
     last_brief: String,
     narration_summary: String,
     /// Queued `(session_id, round_id, command, args)` bridge commands to dispatch to WPE WebKit.
     pending_bridge_commands: VecDeque<(u64, u64, String, Value)>,
+}
+
+/// A game action produces one frame and at most one sound. Mixing a correct
+/// jingle over the next clue changes the question for the listener.
+struct GameTurn {
+    result: Value,
+    cue: Option<String>,
+    prompt: Option<String>,
+}
+
+impl CanvasSessionInner {
+    fn play_game(
+        &mut self,
+        mut game: FastPackPayload,
+        cmd: &str,
+        args: &Value,
+    ) -> Result<GameTurn, String> {
+        let s = &mut self.snapshot;
+        let idx = s.round_index as usize;
+        let mut cue = None;
+        let mut prompt = None;
+        let result = match (&mut game, cmd) {
+            (_, "restart") => {
+                match &mut game {
+                    FastPackPayload::ChoiceQuiz(q) => {
+                        if s.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
+                            deal_sound_quiz(q, self.last_quiz_opening.as_ref());
+                            self.last_quiz_opening = sound_opening(q);
+                        }
+                        cue = q.rounds.first().and_then(|r| r.audio_cue.clone());
+                    }
+                    FastPackPayload::MemoryGrid(m) => {
+                        self.memory_deck =
+                            build_memory_deck(&m.pairs, s.session_id.wrapping_add(s.round_id));
+                    }
+                    FastPackPayload::SpotlightStory(story) => {
+                        cue = story
+                            .scenes
+                            .first()
+                            .and_then(|scene| scene.audio_cue.clone());
+                    }
+                    FastPackPayload::Board(_) => unreachable!(),
+                }
+                if s.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
+                    s.html = render_template_html(&game)?;
+                    s.payload = Some(game);
+                }
+                s.round_index = 0;
+                s.score = 0;
+                s.completed = false;
+                s.feedback.clear();
+                s.hint_shown = false;
+                s.memory_matched.clear();
+                s.memory_revealed.clear();
+                s.memory_has_audio = false;
+                cue.get_or_insert_with(|| "whoosh".into());
+                json!({"status":"restarted"})
+            }
+            (_, "replay_sound") => {
+                cue = match &game {
+                    FastPackPayload::ChoiceQuiz(q) => {
+                        q.rounds.get(idx).and_then(|r| r.audio_cue.clone())
+                    }
+                    FastPackPayload::SpotlightStory(story) => story
+                        .scenes
+                        .get(idx)
+                        .and_then(|scene| scene.audio_cue.clone()),
+                    FastPackPayload::MemoryGrid(_) => s
+                        .memory_revealed
+                        .last()
+                        .and_then(|&i| self.memory_deck.get(i))
+                        .and_then(|card| card.audio_cue.clone()),
+                    FastPackPayload::Board(_) => None,
+                };
+                if cue.is_none() {
+                    return Err("no sound to replay".into());
+                }
+                // The canonical sound ID often *is* the answer. Keep it out of the tool receipt.
+                json!({"status":"replayed"})
+            }
+            (FastPackPayload::ChoiceQuiz(q), "show_hint") => {
+                let hint = q
+                    .rounds
+                    .get(idx)
+                    .map(|r| r.hint.trim())
+                    .filter(|h| !h.is_empty())
+                    .ok_or("no hint for this round")?;
+                s.hint_shown = true;
+                s.feedback = hint.to_owned();
+                if q.host_mode != "sfx_only" {
+                    prompt = Some(s.feedback.clone());
+                }
+                json!({"status":"hint_shown"})
+            }
+            (
+                FastPackPayload::ChoiceQuiz(q),
+                "select_answer" | "next_round" | "next" | "advance",
+            ) => {
+                let round = q.rounds.get(idx).ok_or("quiz round missing")?;
+                let chosen = if cmd == "select_answer" {
+                    let i = choice_index(
+                        round
+                            .choices
+                            .iter()
+                            .map(|c| (c.id.as_str(), c.label.as_str())),
+                        args,
+                    )?;
+                    Some(&round.choices[i])
+                } else {
+                    None
+                };
+                let correct = chosen.is_some_and(|c| c.id == round.correct_choice_id);
+                if let Some(wrong) = chosen.filter(|_| !correct) {
+                    s.feedback = localized_retry_feedback(&q.lang);
+                    cue = Some("wrong".into());
+                    json!({"status":"try_again","choice_id":wrong.id,"correct":false})
+                } else {
+                    s.score += u32::from(correct);
+                    s.hint_shown = false;
+                    if let Some(next) = q.rounds.get(idx + 1) {
+                        s.round_index += 1;
+                        s.feedback = if correct {
+                            localized_correct_feedback(&q.lang)
+                        } else {
+                            String::new()
+                        };
+                        cue = next
+                            .audio_cue
+                            .clone()
+                            .or_else(|| correct.then(|| "correct".into()));
+                    } else {
+                        s.completed = true;
+                        s.feedback = localized_done_feedback(&q.lang);
+                        if correct {
+                            cue = Some("win".into());
+                        }
+                        if q.host_mode != "sfx_only"
+                            && !(s.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID)
+                                && crate::voice::prompts::game(&s.lang, "victory").is_some())
+                        {
+                            prompt =
+                                Some(format!("{} {} / {}", s.feedback, s.score, s.total_rounds));
+                        }
+                    }
+                    if let Some(answer) = chosen {
+                        json!({"status":"correct","choice_id":answer.id,"correct":true,"score":s.score,"completed":s.completed})
+                    } else {
+                        json!({"status":"advanced"})
+                    }
+                }
+            }
+            (FastPackPayload::MemoryGrid(m), "flip_card") => {
+                let index = card_index(args)
+                    .filter(|i| *i < self.memory_deck.len())
+                    .ok_or("expected a zero-based card index")?;
+                if !s.can_flip(index) {
+                    return Ok(GameTurn {
+                        result: json!({"status":"already_open","index":index}),
+                        cue: None,
+                        prompt: None,
+                    });
+                }
+                // A failed pair remains visible until the next valid flip. Either
+                // card can be picked again, including the first card of that pair.
+                if s.memory_revealed.len() == 2 {
+                    s.memory_revealed.clear();
+                }
+                s.hint_shown = false;
+                s.feedback.clear();
+                s.memory_revealed.push(index);
+                cue = self.memory_deck[index].audio_cue.clone();
+                s.memory_has_audio = cue.is_some();
+                let status = if let [a, b] = s.memory_revealed[..] {
+                    if self.memory_deck[a].pair_id == self.memory_deck[b].pair_id {
+                        s.memory_matched.extend([a, b]);
+                        s.memory_revealed.clear();
+                        s.memory_has_audio = false;
+                        s.score += 1;
+                        s.round_index = s.score;
+                        if s.memory_matched.len() == self.memory_deck.len() {
+                            s.completed = true;
+                            s.feedback = localized_done_feedback(&m.lang);
+                            if s.pack_id.as_deref() != Some(BUILTIN_SOUND_MEMORY_ID)
+                                || crate::voice::prompts::game(&s.lang, "victory").is_none()
+                            {
+                                prompt = Some(s.feedback.clone());
+                            }
+                            cue.get_or_insert_with(|| "win".into());
+                            "completed"
+                        } else {
+                            s.feedback = localized_correct_feedback(&m.lang);
+                            if m.host_mode != "sfx_only" {
+                                prompt = Some(s.feedback.clone());
+                            }
+                            cue.get_or_insert_with(|| "correct".into());
+                            "matched"
+                        }
+                    } else {
+                        s.feedback = localized_retry_feedback(&m.lang);
+                        cue.get_or_insert_with(|| "wrong".into());
+                        "mismatch"
+                    }
+                } else {
+                    cue.get_or_insert_with(|| "flip".into());
+                    "flipped"
+                };
+                json!({"status":status,"index":index,"matched_pairs":s.score})
+            }
+            (FastPackPayload::MemoryGrid(m), "hint_pair") => {
+                // A hint can point to an exposed or untried position, never
+                // disclose the location of its hidden twin.
+                let n = 1 + s
+                    .memory_revealed
+                    .first()
+                    .copied()
+                    .or_else(|| (0..self.memory_deck.len()).find(|i| !s.memory_matched.contains(i)))
+                    .ok_or("no pairs left")?;
+                s.feedback = match m.lang.as_str() {
+                    "he" => format!("זכרו מה יש בקלף {n} וחפשו קלף זהה."),
+                    "ru" => format!("Запомни карточку {n} и найди ей пару."),
+                    _ => format!("Remember card {n} and look for its twin."),
+                };
+                s.hint_shown = true;
+                json!({"status":"hint_pair"})
+            }
+            (FastPackPayload::SpotlightStory(story), "choose_branch" | "advance") => {
+                let scene = story.scenes.get(idx).ok_or("story scene missing")?;
+                let branch = if cmd == "choose_branch" {
+                    let i = choice_index(
+                        scene
+                            .choices
+                            .iter()
+                            .map(|c| (c.id.as_str(), c.label.as_str())),
+                        args,
+                    )?;
+                    Some(&scene.choices[i])
+                } else {
+                    match scene.choices.as_slice() {
+                        [] => None,
+                        [only] => Some(only),
+                        _ => return Err("choose a story branch".into()),
+                    }
+                };
+                let next = if let Some(id) = branch.and_then(|c| c.next_scene_id.as_deref()) {
+                    Some(
+                        story
+                            .scenes
+                            .iter()
+                            .position(|scene| &scene.id == id)
+                            .ok_or("unknown story branch")?,
+                    )
+                } else {
+                    (idx + 1 < story.scenes.len()).then_some(idx + 1)
+                };
+                if branch.is_some() {
+                    s.score += 1;
+                }
+                let scene_id = if let Some(i) = next {
+                    let next = &story.scenes[i];
+                    s.round_index = i as u32;
+                    s.feedback.clear();
+                    cue = Some(next.audio_cue.clone().unwrap_or_else(|| "whoosh".into()));
+                    if story.host_mode != "sfx_only"
+                        && !(s.pack_id.as_deref() == Some(BUILTIN_DUCK_STORY_ID)
+                            && s.cameo.is_none())
+                    {
+                        prompt = Some(format!("{} {}", next.heading, next.body));
+                    }
+                    &next.id
+                } else {
+                    s.completed = true;
+                    s.feedback = localized_done_feedback(&story.lang);
+                    cue = Some("win".into());
+                    &scene.id
+                };
+                if let Some(c) = branch {
+                    json!({"status":"branched","choice_id":c.id,"scene_id":scene_id})
+                } else {
+                    json!({"status":"advanced","scene_id":scene_id})
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported {} command '{cmd}'",
+                    game.template_kind().as_str()
+                ));
+            }
+        };
+        Ok(GameTurn {
+            result,
+            cue,
+            prompt,
+        })
+    }
 }
 
 /// Request options for `CanvasService::show` / `canvas.show`.
@@ -1045,6 +1525,7 @@ pub struct CanvasService {
     focus_reader: RwLock<Option<Arc<dyn Fn() -> FocusMode + Send + Sync>>>,
     story_cast: RwLock<Option<(Arc<CharacterCatalog>, Arc<SettingsStore>)>>,
     generator: RwLock<Arc<dyn CanvasGenerator>>,
+    picture_source: RwLock<Option<Arc<dyn picture::PictureSource>>>,
     voice_sink: RwLock<Arc<dyn CanvasVoiceSink>>,
     generation_timeout: Duration,
     timers: Arc<TimerStore>,
@@ -1065,6 +1546,7 @@ impl CanvasService {
             focus_reader: RwLock::new(None),
             story_cast: RwLock::new(None),
             generator: RwLock::new(Arc::new(FixtureCanvasGenerator)),
+            picture_source: RwLock::new(None),
             voice_sink: RwLock::new(Arc::new(NoopCanvasVoiceSink)),
             generation_timeout: DEFAULT_CANVAS_JOB_TIMEOUT,
             timers: Arc::new(TimerStore::default()),
@@ -1085,6 +1567,10 @@ impl CanvasService {
         let inner = self.inner.lock().unwrap();
         let s = &inner.snapshot;
         (s.active || s.parked).then(|| crate::trace::CanvasTelemetry {
+            picture: matches!(s.tier.as_str(), "drawing" | "picture")
+                || s.picture_failure.is_some(),
+            picture_failure: s.picture_failure,
+            game: s.rendered_game(),
             board: s.template_kind == Some(TemplateKind::Board),
             render: s.render_state.clone(),
             stay_on: s.stay_on,
@@ -1099,6 +1585,12 @@ impl CanvasService {
         let s = &inner.snapshot;
         (s.active && s.template_kind == Some(TemplateKind::Board))
             .then_some((s.session_id, s.round_id))
+    }
+
+    pub fn game_revision(&self) -> Option<(u64, u64)> {
+        let inner = self.inner.lock().unwrap();
+        let s = &inner.snapshot;
+        s.rendered_game().then_some((s.session_id, s.round_id))
     }
 
     pub fn presentation_key(&self) -> (u64, u64, bool, String) {
@@ -1165,7 +1657,28 @@ impl CanvasService {
         ) {
             return Err("unsupported board action".into());
         }
-        self.interact_for_session(command, args, Some(round), Some(session))
+        self.interact_for_session(
+            command,
+            args,
+            Some(round),
+            Some(PresentedSession::Board(session)),
+        )
+    }
+
+    /// Commit a tap or recognized answer only to the frame that offered it.
+    pub fn game_event(
+        &self,
+        session: u64,
+        round: u64,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        self.interact_for_session(
+            command,
+            args,
+            Some(round),
+            Some(PresentedSession::Game(session)),
+        )
     }
 
     /// Called on the idle path. Repainting a frame is never evidence of user activity.
@@ -1278,7 +1791,24 @@ impl CanvasService {
     }
 
     pub fn snapshot(&self) -> CanvasSessionSnapshot {
-        let mut snap = self.inner.lock().unwrap().snapshot.clone();
+        self.frame(false)
+    }
+
+    /// Take the presentation and its queued cues under the same lock. A new
+    /// question must never inherit a sound drained from the preceding one.
+    pub fn take_display_frame(&self) -> CanvasSessionSnapshot {
+        self.frame(true)
+    }
+
+    fn frame(&self, drain: bool) -> CanvasSessionSnapshot {
+        let mut snap = {
+            let mut inner = self.inner.lock().unwrap();
+            let snapshot = inner.snapshot.clone();
+            if drain {
+                inner.snapshot.pending_sfx.clear();
+            }
+            snapshot
+        };
         if !snap.progress.timers.is_empty() {
             let live = self.timers.list();
             snap.progress
@@ -1295,12 +1825,6 @@ impl CanvasService {
         snap
     }
 
-    /// Drain queued SFX cues so the audio mixer plays each cue once.
-    pub fn take_pending_sfx(&self) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap();
-        std::mem::take(&mut inner.snapshot.pending_sfx)
-    }
-
     /// Drain queued `(session_id, round_id, command, args)` bridge commands so the UI/WPE controller
     /// forwards every `canvas.interact` call over `Message::CanvasCommand` fenced to the active session.
     pub fn take_pending_bridge_commands(&self) -> Vec<(u64, u64, String, Value)> {
@@ -1308,15 +1832,28 @@ impl CanvasService {
         inner.pending_bridge_commands.drain(..).collect()
     }
 
-    /// Deterministic memory deck card order for headless Slint fallback projection.
-    pub fn memory_deck_cards(&self) -> Vec<(usize, String, String)> {
+    /// Project only the faces that the player is allowed to see.
+    pub fn memory_deck_cards(
+        &self,
+        session: u64,
+        round: u64,
+    ) -> Option<Vec<(usize, String, String)>> {
         let inner = self.inner.lock().unwrap();
-        inner
+        if (session, round) != (inner.snapshot.session_id, inner.snapshot.round_id) {
+            return None;
+        }
+        Some(inner
             .memory_deck
             .iter()
             .enumerate()
-            .map(|(i, c)| (i, c.pair_id.clone(), c.label.clone()))
-            .collect()
+            .map(|(i, c)| {
+                if inner.snapshot.memory_matched.contains(&i) || inner.snapshot.memory_revealed.contains(&i) {
+                    (i, c.pair_id.clone(), c.label.clone())
+                } else {
+                    (i, String::new(), String::new())
+                }
+            })
+            .collect())
     }
 
     /// List Tier 0 built-in games plus saved/pinned FTS5 Canvas Packs.
@@ -1385,32 +1922,85 @@ impl CanvasService {
         lang: &str,
         character_id: Option<&str>,
     ) -> Result<CanvasSessionSnapshot, String> {
+        self.open_activity(pack_id, lang, character_id, false)
+    }
+
+    fn duck_story(&self, lang: &str) -> FastPackPayload {
+        let mut payload = build_default_story_pack(lang);
+        if let FastPackPayload::SpotlightStory(story) = &mut payload
+            && let Some(first) = story.scenes.first_mut()
+            && let Ok(Some(record)) = self.sounds_index.get("duck")
+            && let Some(dir) = record.local_path
+            && playable_game_pack("duck", &dir).is_some()
+        {
+            first.audio_cue = Some("sound:duck".into());
+        }
+        payload
+    }
+
+    fn open_activity(
+        &self,
+        pack_id: &str,
+        lang: &str,
+        character_id: Option<&str>,
+        animals_only: bool,
+    ) -> Result<CanvasSessionSnapshot, String> {
         self.ensure_not_sleep()?;
         let lang = normalize_canvas_lang(lang);
         let char_id = character_id.filter(|c| is_safe_slug(c, 48)).map(str::to_string);
 
-        if matches!(
-            pack_id,
-            BUILTIN_GUESS_SOUND_ID | BUILTIN_SOUND_MEMORY_ID | BUILTIN_DUCK_STORY_ID
-        ) {
-            let game = self.inner.lock().unwrap().next_session_id as usize;
-            let mut sound_hits = self.sounds_index.list_library(12).unwrap_or_default();
-            // Draw from beyond the first few installed packs on a replay.
-            if !sound_hits.is_empty() {
-                let start = game % sound_hits.len();
-                sound_hits.rotate_left(start);
-            }
-            let mut payload = match pack_id {
-                BUILTIN_GUESS_SOUND_ID => build_sounds_quiz_pack(&sound_hits, lang),
-                BUILTIN_SOUND_MEMORY_ID => build_sounds_memory_pack(&sound_hits, lang),
-                BUILTIN_DUCK_STORY_ID => build_default_story_pack(lang),
-                _ => unreachable!(),
+        if matches!(pack_id, BUILTIN_GUESS_SOUND_ID | BUILTIN_SOUND_MEMORY_ID | BUILTIN_DUCK_STORY_ID) {
+            let mut payload = if pack_id == BUILTIN_DUCK_STORY_ID {
+                self.duck_story(lang)
+            } else {
+                // Filter in SQLite before limiting, so recently played vehicles
+                // and stale seed rows cannot crowd installed animals out.
+                let quiz = pack_id == BUILTIN_GUESS_SOUND_ID;
+                let mut hits = self
+                    .sounds_index
+                    .query_library(&PackLibraryQuery {
+                        category: quiz.then(|| "animals".into()),
+                        limit: Some(500),
+                        ..Default::default()
+                    })?
+                    .matches;
+                let (game, previous) = {
+                    let inner = self.inner.lock().unwrap();
+                    (
+                        inner.next_session_id as usize,
+                        inner.last_quiz_opening.clone(),
+                    )
+                };
+                if quiz {
+                    // Start with familiar, distinct calls before rotating through the wider catalog.
+                    hits.sort_by_key(|hit| {
+                        !matches!(
+                            hit.canonical_id.as_str(),
+                            "cat"
+                                | "cow"
+                                | "dog"
+                                | "duck"
+                                | "elephant"
+                                | "frog"
+                                | "horse"
+                                | "lion"
+                                | "owl"
+                                | "pig"
+                                | "rooster"
+                                | "sheep"
+                        )
+                    });
+                }
+                if !hits.is_empty() {
+                    let start = game.wrapping_mul(3) % hits.len();
+                    hits.rotate_left(start);
+                }
+                if quiz {
+                    sounds_quiz(&hits, lang, animals_only, previous.as_ref())?
+                } else {
+                    build_sounds_memory_pack(&hits, lang)
+                }
             };
-            // Bundled rounds and cards need variety too when there is no library.
-            if sound_hits.len() < 2 && let FastPackPayload::ChoiceQuiz(quiz) = &mut payload {
-                let start = game % quiz.rounds.len();
-                quiz.rounds.rotate_left(start);
-            }
             if char_id.is_some() {
                 payload.set_character_id(char_id);
             }
@@ -1489,7 +2079,7 @@ impl CanvasService {
                 return Err("cameo_character_id requires the built-in duck story".into());
             }
             let cameo = self.resolve_story_cameo(id)?;
-            let mut payload = build_default_story_pack(&lang);
+            let mut payload = self.duck_story(&lang);
             if let FastPackPayload::SpotlightStory(story) = &mut payload {
                 cameo.illustrate(story);
             }
@@ -1512,7 +2102,12 @@ impl CanvasService {
         }
 
         if let Some(ref pid) = req.pack_id {
-            let snap = self.open_builtin_or_pack(pid, &lang, req.character_id.as_deref())?;
+            let snap = self.open_activity(
+                pid,
+                &lang,
+                req.character_id.as_deref(),
+                req.brief.as_deref().is_some_and(asks_for_animals),
+            )?;
             return Ok(json!({
                 "status": "shown",
                 "cached": true,
@@ -1545,7 +2140,7 @@ impl CanvasService {
                 "board_patch",
                 patch,
                 Some(current.round_id),
-                Some(current.session_id),
+                Some(PresentedSession::Board(current.session_id)),
             );
         }
 
@@ -1555,8 +2150,12 @@ impl CanvasService {
                 && !req.creative
                 && let Some(builtin_id) = match_builtin_shortcut(&brief)
             {
-                let snap =
-                    self.open_builtin_or_pack(builtin_id, &lang, req.character_id.as_deref())?;
+                let snap = self.open_activity(
+                    builtin_id,
+                    &lang,
+                    req.character_id.as_deref(),
+                    asks_for_animals(&brief),
+                )?;
                 return Ok(json!({
                     "status": "shown",
                     "cached": true,
@@ -1819,7 +2418,7 @@ impl CanvasService {
         command: &str,
         args: Value,
         round_id: Option<u64>,
-        expected_session: Option<u64>,
+        expected_session: Option<PresentedSession>,
     ) -> Result<Value, String> {
         self.ensure_not_sleep()?;
         let cmd = command.trim().to_ascii_lowercase();
@@ -1829,14 +2428,17 @@ impl CanvasService {
 
         let sink = self.voice_sink.read().unwrap().clone();
         let mut prompt_event: Option<(u64, u64, String, Value)> = None;
-        let mut state_event: Option<(u64, u64, Value)> = None;
-        let mut sfx_events: Vec<String> = Vec::new();
+        let state_event: (u64, u64, Value);
+        let mut game_cue = None;
 
         let result_json = {
             let mut inner = self.inner.lock().unwrap();
-            if expected_session.is_some_and(|id| {
-                id != inner.snapshot.session_id
-                    || inner.snapshot.template_kind != Some(TemplateKind::Board)
+            if expected_session.is_some_and(|expected| match expected {
+                PresentedSession::Board(id) => {
+                    id != inner.snapshot.session_id
+                        || inner.snapshot.template_kind != Some(TemplateKind::Board)
+                }
+                PresentedSession::Game(id) => id != inner.snapshot.session_id,
             }) {
                 return Err("stale canvas".into());
             }
@@ -1848,8 +2450,25 @@ impl CanvasService {
                     "received_round_id":rid}),
                 );
             }
+            let cmd = if cmd == "next"
+                && inner.snapshot.template_kind == Some(TemplateKind::ChoiceQuiz)
+            {
+                "next_round".to_owned()
+            } else {
+                cmd
+            };
+            if matches!(expected_session, Some(PresentedSession::Game(_))) {
+                let offered = if cmd == "close" {
+                    inner.snapshot.completed
+                } else {
+                    inner.snapshot.commands.iter().any(|c| c.name == cmd)
+                };
+                if !inner.snapshot.rendered_game() || !offered {
+                    return Err("no such action on the displayed game".into());
+                }
+            }
             if cmd == "close" {
-                if expected_session.is_some()
+                if matches!(expected_session, Some(PresentedSession::Board(_)))
                     && (!inner.snapshot.active
                         || inner.snapshot.round_index + 1 != inner.snapshot.total_rounds)
                 {
@@ -1892,415 +2511,45 @@ impl CanvasService {
             let payload_opt = inner.snapshot.payload.clone();
 
             let out = match payload_opt {
-                Some(FastPackPayload::ChoiceQuiz(quiz)) => {
-                    let r_idx = inner.snapshot.round_index as usize;
-                    match cmd.as_str() {
-                        "select_answer" => {
-                            if inner.snapshot.completed || r_idx >= quiz.rounds.len() {
-                                return Ok(json!({
-                                    "status": "already_completed",
-                                    "session": inner.snapshot.summary_json(),
-                                }));
-                            }
-                            let round = &quiz.rounds[r_idx];
-                            let chosen = resolve_choice(&round.choices, &args)
-                                .ok_or_else(|| "choice not found in current round".to_string())?;
-                            if chosen.id == round.correct_choice_id {
-                                inner.snapshot.score += 1;
-                                inner.snapshot.round_id += 1;
-                                inner.snapshot.hint_shown = false;
-                                let is_last = r_idx + 1 >= quiz.rounds.len();
-                                let cue = if is_last { "win" } else { "correct" };
-                                inner.snapshot.pending_sfx.push(cue.into());
-                                sfx_events.push(cue.into());
-                                if is_last {
-                                    inner.snapshot.completed = true;
-                                    inner.snapshot.feedback = localized_done_feedback(&quiz.lang);
-                                } else {
-                                    inner.snapshot.round_index += 1;
-                                    inner.snapshot.feedback =
-                                        localized_correct_feedback(&quiz.lang);
-                                    if let Some(ref next_cue) =
-                                        quiz.rounds[r_idx + 1].audio_cue
-                                    {
-                                        inner.snapshot.pending_sfx.push(next_cue.clone());
-                                        sfx_events.push(next_cue.clone());
-                                    }
-                                }
-                                let snap_summary = inner.snapshot.summary_json();
-                                inner.snapshot.latest_ui_state = json!({
-                                    "action": "select_answer",
-                                    "correct": true,
-                                    "choice_id": chosen.id,
-                                    "score": inner.snapshot.score,
-                                    "completed": inner.snapshot.completed,
-                                });
-                                if quiz.host_mode != "sfx_only" {
-                                    prompt_event = Some((
-                                        session_id,
-                                        inner.snapshot.round_id,
-                                        format!(
-                                            "{} is right! Score {} of {}.",
-                                            chosen.label,
-                                            inner.snapshot.score,
-                                            inner.snapshot.total_rounds
-                                        ),
-                                        snap_summary.clone(),
-                                    ));
-                                } else {
-                                    state_event = Some((
-                                        session_id,
-                                        inner.snapshot.round_id,
-                                        inner.snapshot.latest_ui_state.clone(),
-                                    ));
-                                }
-                                json!({
-                                    "status": "correct",
-                                    "choice_id": chosen.id,
-                                    "session": snap_summary,
-                                })
-                            } else {
-                                inner.snapshot.pending_sfx.push("wrong".into());
-                                sfx_events.push("wrong".into());
-                                inner.snapshot.feedback = localized_retry_feedback(&quiz.lang);
-                                inner.snapshot.latest_ui_state = json!({
-                                    "action": "select_answer",
-                                    "correct": false,
-                                    "choice_id": chosen.id,
-                                });
-                                state_event = Some((
-                                    session_id,
-                                    inner.snapshot.round_id,
-                                    inner.snapshot.latest_ui_state.clone(),
-                                ));
-                                json!({
-                                    "status": "try_again",
-                                    "choice_id": chosen.id,
-                                    "session": inner.snapshot.summary_json(),
-                                })
-                            }
-                        }
-                        "next_round" | "next" | "advance" => {
-                            inner.snapshot.round_id += 1;
-                            inner.snapshot.hint_shown = false;
-                            if r_idx + 1 >= quiz.rounds.len() {
-                                inner.snapshot.completed = true;
-                            } else {
-                                inner.snapshot.round_index += 1;
-                                inner.snapshot.feedback.clear();
-                            }
-                            json!({ "status": "advanced", "session": inner.snapshot.summary_json() })
-                        }
-                        "show_hint" => {
-                            if let Some(round) = quiz.rounds.get(r_idx) {
-                                inner.snapshot.hint_shown = true;
-                                inner.snapshot.feedback = round.hint.clone();
-                                inner.snapshot.pending_sfx.push("tap".into());
-                                sfx_events.push("tap".into());
-                                if quiz.host_mode != "sfx_only" {
-                                    prompt_event = Some((
-                                        session_id,
-                                        inner.snapshot.round_id,
-                                        format!("Player asked for a hint: {}", round.hint),
-                                        inner.snapshot.summary_json(),
-                                    ));
-                                }
-                            }
-                            json!({ "status": "hint_shown", "session": inner.snapshot.summary_json() })
-                        }
-                        "replay_sound" => {
-                            let cue = quiz
-                                .rounds
-                                .get(r_idx)
-                                .and_then(|r| r.audio_cue.clone())
-                                .unwrap_or_else(|| "tap".into());
-                            inner.snapshot.pending_sfx.push(cue.clone());
-                            sfx_events.push(cue.clone());
-                            json!({ "status": "replayed", "cue": cue, "session": inner.snapshot.summary_json() })
-                        }
-                        "restart" => {
-                            inner.snapshot.round_id += 1;
-                            inner.snapshot.round_index = 0;
-                            inner.snapshot.score = 0;
-                            inner.snapshot.completed = false;
-                            inner.snapshot.hint_shown = false;
-                            inner.snapshot.feedback.clear();
-                            inner.snapshot.pending_sfx.push("whoosh".into());
-                            sfx_events.push("whoosh".into());
-                            json!({ "status": "restarted", "session": inner.snapshot.summary_json() })
-                        }
-                        _ => return Err(format!("unsupported choice_quiz command '{cmd}'")),
+                Some(
+                    game @ (FastPackPayload::ChoiceQuiz(_)
+                    | FastPackPayload::MemoryGrid(_)
+                    | FastPackPayload::SpotlightStory(_)),
+                ) => {
+                    let kind = game.template_kind().as_str();
+                    if inner.snapshot.completed && cmd != "restart" {
+                        return Ok(
+                            json!({"status":"already_completed","session":inner.snapshot.summary_json()}),
+                        );
                     }
-                }
-                Some(FastPackPayload::MemoryGrid(mem)) => match cmd.as_str() {
-                    "flip_card" => {
-                        if inner.snapshot.completed {
-                            return Ok(json!({
-                                "status": "already_completed",
-                                "session": inner.snapshot.summary_json(),
-                            }));
-                        }
-                        // Clear any previous mismatched 2-card reveal before starting the next pair.
-                        if inner.snapshot.memory_revealed.len() >= 2 {
-                            inner.snapshot.memory_revealed.clear();
-                        }
-                        let deck_len = inner.memory_deck.len();
-                        let card_idx = if let Some(idx) = args.get("index").and_then(Value::as_u64) {
-                            idx as usize
-                        } else if let Some(id_str) = args.get("id").and_then(Value::as_str) {
-                            if let Ok(parsed_idx) = id_str.parse::<usize>() {
-                                parsed_idx
-                            } else {
-                                inner
-                                    .memory_deck
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(i, c)| {
-                                        c.pair_id == id_str
-                                            && !inner.snapshot.memory_matched.contains(i)
-                                            && !inner.snapshot.memory_revealed.contains(i)
-                                    })
-                                    .map(|(i, _)| i)
-                                    .ok_or_else(|| "no unrevealed card matches id".to_string())?
-                            }
-                        } else {
-                            return Err("flip_card requires index or id".into());
-                        };
-
-                        if card_idx >= deck_len {
-                            return Err("card index out of bounds".into());
-                        }
-                        if inner.snapshot.memory_matched.contains(&card_idx)
-                            || inner.snapshot.memory_revealed.contains(&card_idx)
-                        {
-                            return Ok(json!({
-                                "status": "already_open",
-                                "index": card_idx,
-                                "session": inner.snapshot.summary_json(),
-                            }));
-                        }
-
-                        inner.snapshot.memory_revealed.push(card_idx);
-                        inner.snapshot.pending_sfx.push("flip".into());
-                        sfx_events.push("flip".into());
-                        if let Some(cue) = inner.memory_deck[card_idx].audio_cue.clone() {
-                            inner.snapshot.pending_sfx.push(cue.clone());
-                            sfx_events.push(cue);
-                        }
-
-                        let mut status = "flipped";
-                        if inner.snapshot.memory_revealed.len() == 2 {
-                            let a = inner.snapshot.memory_revealed[0];
-                            let b = inner.snapshot.memory_revealed[1];
-                            if inner.memory_deck[a].pair_id == inner.memory_deck[b].pair_id {
-                                inner.snapshot.memory_matched.push(a);
-                                inner.snapshot.memory_matched.push(b);
-                                inner.snapshot.memory_revealed.clear();
-                                inner.snapshot.score += 1;
-                                inner.snapshot.round_id += 1;
-                                inner.snapshot.round_index = inner.snapshot.score;
-                                let label = inner.memory_deck[a].label.clone();
-                                if inner.snapshot.memory_matched.len() >= deck_len {
-                                    inner.snapshot.completed = true;
-                                    inner.snapshot.feedback = localized_done_feedback(&mem.lang);
-                                    inner.snapshot.pending_sfx.push("win".into());
-                                    sfx_events.push("win".into());
-                                    status = "completed";
-                                    prompt_event = Some((
-                                        session_id,
-                                        inner.snapshot.round_id,
-                                        format!("Memory game won! Found all {} pairs.", mem.pairs.len()),
-                                        inner.snapshot.summary_json(),
-                                    ));
-                                } else {
-                                    inner.snapshot.feedback = localized_correct_feedback(&mem.lang);
-                                    inner.snapshot.pending_sfx.push("correct".into());
-                                    sfx_events.push("correct".into());
-                                    status = "matched";
-                                    if mem.host_mode != "sfx_only" {
-                                        prompt_event = Some((
-                                            session_id,
-                                            inner.snapshot.round_id,
-                                            format!("Matched pair: {label}!"),
-                                            inner.snapshot.summary_json(),
-                                        ));
-                                    }
-                                }
-                            } else {
-                                inner.snapshot.feedback = localized_retry_feedback(&mem.lang);
-                                inner.snapshot.pending_sfx.push("wrong".into());
-                                sfx_events.push("wrong".into());
-                                status = "mismatch";
-                            }
-                        }
-
-                        inner.snapshot.latest_ui_state = json!({
-                            "action": "flip_card",
-                            "index": card_idx,
-                            "status": status,
-                            "matched_pairs": inner.snapshot.score,
-                        });
-                        if prompt_event.is_none() {
-                            state_event = Some((
-                                session_id,
-                                inner.snapshot.round_id,
-                                inner.snapshot.latest_ui_state.clone(),
-                            ));
-                        }
-                        json!({
-                            "status": status,
-                            "index": card_idx,
-                            "session": inner.snapshot.summary_json(),
-                        })
+                    let GameTurn {
+                        mut result,
+                        cue,
+                        prompt,
+                    } = inner.play_game(game, &cmd, &args)?;
+                    let s = &mut inner.snapshot;
+                    if result["status"] == "already_open" {
+                        result["session"] = s.summary_json();
+                        return Ok(result);
                     }
-                    "hint_pair" => {
-                        let mut first_unmatched: Option<(usize, usize, String)> = None;
-                        for i in 0..inner.memory_deck.len() {
-                            if inner.snapshot.memory_matched.contains(&i) {
-                                continue;
-                            }
-                            for j in (i + 1)..inner.memory_deck.len() {
-                                if !inner.snapshot.memory_matched.contains(&j)
-                                    && inner.memory_deck[i].pair_id == inner.memory_deck[j].pair_id
-                                {
-                                    first_unmatched =
-                                        Some((i, j, inner.memory_deck[i].label.clone()));
-                                    break;
-                                }
-                            }
-                            if first_unmatched.is_some() {
-                                break;
-                            }
-                        }
-                        inner.snapshot.hint_shown = true;
-                        inner.snapshot.pending_sfx.push("tap".into());
-                        sfx_events.push("tap".into());
-                        if let Some((a, b, label)) = first_unmatched {
-                            inner.snapshot.feedback = format!("Try matching {label}!");
-                            json!({
-                                "status": "hint_pair",
-                                "indices": [a, b],
-                                "label": label,
-                                "session": inner.snapshot.summary_json(),
-                            })
-                        } else {
-                            json!({ "status": "no_pairs_left", "session": inner.snapshot.summary_json() })
-                        }
+                    // INVARIANT: round_index is progress. round_id identifies one
+                    // presented frame, including a failed guess or a single flip.
+                    s.round_id += 1;
+                    s.render_state = "loading".into();
+                    s.latest_ui_state = result.clone();
+                    s.latest_ui_state["action"] = json!(cmd);
+                    game_cue = cue;
+                    s.pending_sfx = game_cue.iter().cloned().collect();
+                    state_event = (session_id, s.round_id, s.latest_ui_state.clone());
+                    let summary = s.summary_json();
+                    if let Some(text) = prompt {
+                        prompt_event = Some((session_id, s.round_id, text, summary.clone()));
                     }
-                    "restart" => {
-                        inner.snapshot.round_id += 1;
-                        inner.snapshot.score = 0;
-                        inner.snapshot.round_index = 0;
-                        inner.snapshot.completed = false;
-                        inner.snapshot.hint_shown = false;
-                        inner.snapshot.feedback.clear();
-                        inner.snapshot.memory_revealed.clear();
-                        inner.snapshot.memory_matched.clear();
-                        inner.memory_deck = build_memory_deck(&mem.pairs, inner.snapshot.round_id);
-                        inner.snapshot.pending_sfx.push("whoosh".into());
-                        sfx_events.push("whoosh".into());
-                        json!({ "status": "restarted", "session": inner.snapshot.summary_json() })
-                    }
-                    _ => return Err(format!("unsupported memory_grid command '{cmd}'")),
-                },
-                Some(FastPackPayload::SpotlightStory(story)) => {
-                    let s_idx = story
-                        .scenes
-                        .iter()
-                        .position(|s| s.id == inner.story_scene_id)
-                        .unwrap_or(0);
-                    match cmd.as_str() {
-                        "choose_branch" => {
-                            let scene = story
-                                .scenes
-                                .get(s_idx)
-                                .ok_or_else(|| "story scene missing".to_string())?;
-                            let chosen = if let Some(cid) = args
-                                .get("choice_id")
-                                .or_else(|| args.get("id"))
-                                .and_then(Value::as_str)
-                            {
-                                scene.choices.iter().find(|c| c.id == cid)
-                            } else if let Some(idx) = args.get("index").and_then(Value::as_u64) {
-                                scene.choices.get(idx as usize)
-                            } else {
-                                None
-                            }
-                            .ok_or_else(|| "story choice not found".to_string())?;
-
-                            inner.snapshot.round_id += 1;
-                            inner.snapshot.score += 1;
-                            let next_idx = chosen
-                                .next_scene_id
-                                .as_deref()
-                                .and_then(|nid| story.scenes.iter().position(|s| s.id == nid))
-                                .or_else(|| {
-                                    (s_idx + 1 < story.scenes.len()).then_some(s_idx + 1)
-                                });
-                            if let Some(nidx) = next_idx {
-                                inner.story_scene_id = story.scenes[nidx].id.clone();
-                                inner.snapshot.round_index = nidx as u32;
-                                inner.snapshot.completed = false;
-                                inner.snapshot.feedback = story.scenes[nidx].heading.clone();
-                                inner.snapshot.pending_sfx.push("whoosh".into());
-                                sfx_events.push("whoosh".into());
-                            } else {
-                                inner.snapshot.completed = true;
-                                inner.snapshot.pending_sfx.push("win".into());
-                                sfx_events.push("win".into());
-                            }
-                            let heading = story
-                                .scenes
-                                .iter()
-                                .find(|s| s.id == inner.story_scene_id)
-                                .map(|s| s.heading.clone())
-                                .unwrap_or_default();
-                            prompt_event = Some((
-                                session_id,
-                                inner.snapshot.round_id,
-                                format!("Story branch chosen: {}. Scene: {heading}", chosen.label),
-                                inner.snapshot.summary_json(),
-                            ));
-                            json!({
-                                "status": "branched",
-                                "choice_id": chosen.id,
-                                "scene_id": inner.story_scene_id,
-                                "session": inner.snapshot.summary_json(),
-                            })
-                        }
-                        "advance" => {
-                            inner.snapshot.round_id += 1;
-                            if s_idx + 1 < story.scenes.len() {
-                                inner.story_scene_id = story.scenes[s_idx + 1].id.clone();
-                                inner.snapshot.round_index = (s_idx + 1) as u32;
-                                inner.snapshot.pending_sfx.push("whoosh".into());
-                                sfx_events.push("whoosh".into());
-                            } else {
-                                inner.snapshot.completed = true;
-                                inner.snapshot.pending_sfx.push("win".into());
-                                sfx_events.push("win".into());
-                            }
-                            json!({
-                                "status": "advanced",
-                                "scene_id": inner.story_scene_id,
-                                "session": inner.snapshot.summary_json(),
-                            })
-                        }
-                        "restart" => {
-                            inner.snapshot.round_id += 1;
-                            inner.snapshot.score = 0;
-                            inner.snapshot.round_index = 0;
-                            inner.snapshot.completed = false;
-                            inner.snapshot.feedback.clear();
-                            if let Some(first) = story.scenes.first() {
-                                inner.story_scene_id = first.id.clone();
-                            }
-                            inner.snapshot.pending_sfx.push("whoosh".into());
-                            sfx_events.push("whoosh".into());
-                            json!({ "status": "restarted", "session": inner.snapshot.summary_json() })
-                        }
-                        _ => return Err(format!("unsupported spotlight_story command '{cmd}'")),
-                    }
+                    result["session"] = summary;
+                    log::info!(event="canvas_game_action", kind,
+                        action=cmd.as_str(), completed=s.completed, revision=s.round_id;
+                        "Canvas game frame changed");
+                    result
                 }
                 Some(FastPackPayload::Board(doc)) => {
                     let s = &mut inner.snapshot;
@@ -2435,11 +2684,11 @@ impl CanvasService {
                         "last_command": cmd,
                         "args": args,
                     });
-                    state_event = Some((
+                    state_event = (
                         session_id,
                         inner.snapshot.round_id,
                         inner.snapshot.latest_ui_state.clone(),
-                    ));
+                    );
                     json!({
                         "status": "dispatched",
                         "command": cmd,
@@ -2460,12 +2709,11 @@ impl CanvasService {
             out
         };
 
-        for cue in sfx_events {
+        if let Some(cue) = game_cue {
             sink.on_canvas_sfx(&cue);
         }
-        if let Some((sid, rid, st)) = state_event {
-            sink.on_canvas_state(sid, rid, st);
-        }
+        let (sid, rid, state) = state_event;
+        sink.on_canvas_state(sid, rid, state);
         if let Some((sid, rid, text, payload)) = prompt_event {
             sink.on_canvas_prompt(sid, rid, text, payload);
         }
@@ -2782,7 +3030,6 @@ impl CanvasService {
         let prev_title = inner.snapshot.title.clone();
         inner.snapshot = CanvasSessionSnapshot::default();
         inner.memory_deck.clear();
-        inner.story_scene_id.clear();
         inner.last_brief.clear();
         inner.narration_summary.clear();
         inner.pending_bridge_commands.clear();
@@ -2846,30 +3093,25 @@ impl CanvasService {
             let commands = payload.default_commands();
             let total_rounds = payload.total_steps();
 
-            let mut pending_sfx = vec!["whoosh".to_string()];
             inner.memory_deck.clear();
-            inner.story_scene_id.clear();
             inner.pending_bridge_commands.clear();
 
-            match &payload {
+            let opening = match &payload {
                 FastPackPayload::ChoiceQuiz(q) => {
-                    if let Some(cue) = q.rounds.first().and_then(|r| r.audio_cue.clone()) {
-                        pending_sfx.push(cue);
+                    if pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
+                        inner.last_quiz_opening = sound_opening(q);
                     }
+                    q.rounds.first().and_then(|r| r.audio_cue.clone())
                 }
                 FastPackPayload::MemoryGrid(m) => {
                     inner.memory_deck = build_memory_deck(&m.pairs, session_id);
+                    Some("whoosh".into())
                 }
                 FastPackPayload::SpotlightStory(s) => {
-                    if let Some(first) = s.scenes.first() {
-                        inner.story_scene_id = first.id.clone();
-                        if let Some(ref cue) = first.audio_cue {
-                            pending_sfx.push(cue.clone());
-                        }
-                    }
+                    s.scenes.first().and_then(|scene| scene.audio_cue.clone())
                 }
-                FastPackPayload::Board(_) => pending_sfx.clear(),
-            }
+                FastPackPayload::Board(_) => None,
+            };
 
             inner.last_brief = brief;
             inner.narration_summary = format!("Started {}.", payload.title());
@@ -2898,7 +3140,7 @@ impl CanvasService {
                 completed: false,
                 repair_attempted: false,
                 latest_ui_state: json!({ "action": "opened" }),
-                pending_sfx,
+                pending_sfx: opening.into_iter().collect(),
                 memory_revealed: Vec::new(),
                 memory_matched: Vec::new(),
                 hint_shown: false,
@@ -2936,7 +3178,6 @@ impl CanvasService {
             let lang = normalize_canvas_lang(&creative.lang).to_string();
             let rtl = lang == "he";
             inner.memory_deck.clear();
-            inner.story_scene_id.clear();
             inner.pending_bridge_commands.clear();
             inner.last_brief = brief;
             inner.narration_summary = creative.narration_summary.clone();
@@ -2985,7 +3226,7 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
             CanvasLibraryItem {
                 id: BUILTIN_GUESS_SOUND_ID.into(),
                 title: "נחשו את הקול".into(),
-                subtitle: "חידון צלילים ותמונות".into(),
+                subtitle: "הקשיבו ואמרו שם או מספר".into(),
                 tier: "builtin_template".into(),
                 template_kind: "choice_quiz".into(),
                 lang: "he".into(),
@@ -2996,7 +3237,7 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
             CanvasLibraryItem {
                 id: BUILTIN_SOUND_MEMORY_ID.into(),
                 title: "זיכרון קולות".into(),
-                subtitle: "מצאו זוגות של תמונות וקולות".into(),
+                subtitle: "אמרו מספר קלף או לחצו כדי למצוא זוגות".into(),
                 tier: "builtin_template".into(),
                 template_kind: "memory_grid".into(),
                 lang: "he".into(),
@@ -3020,7 +3261,7 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
             CanvasLibraryItem {
                 id: BUILTIN_GUESS_SOUND_ID.into(),
                 title: "Угадай звук".into(),
-                subtitle: "Викторина со звуками и картинками".into(),
+                subtitle: "Послушай и назови ответ или номер".into(),
                 tier: "builtin_template".into(),
                 template_kind: "choice_quiz".into(),
                 lang: "ru".into(),
@@ -3031,7 +3272,7 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
             CanvasLibraryItem {
                 id: BUILTIN_SOUND_MEMORY_ID.into(),
                 title: "Звуковая память".into(),
-                subtitle: "Найди парные карточки".into(),
+                subtitle: "Назови номер или нажми на карточку".into(),
                 tier: "builtin_template".into(),
                 template_kind: "memory_grid".into(),
                 lang: "ru".into(),
@@ -3055,7 +3296,7 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
             CanvasLibraryItem {
                 id: BUILTIN_GUESS_SOUND_ID.into(),
                 title: "Guess the Sound".into(),
-                subtitle: "Listen and match the picture".into(),
+                subtitle: "Listen and say a name or number".into(),
                 tier: "builtin_template".into(),
                 template_kind: "choice_quiz".into(),
                 lang: "en".into(),
@@ -3066,7 +3307,7 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
             CanvasLibraryItem {
                 id: BUILTIN_SOUND_MEMORY_ID.into(),
                 title: "Sound Memory".into(),
-                subtitle: "Flip cards and find pairs".into(),
+                subtitle: "Say a card number or tap to find pairs".into(),
                 tier: "builtin_template".into(),
                 template_kind: "memory_grid".into(),
                 lang: "en".into(),
@@ -3089,23 +3330,113 @@ fn builtin_library_items(lang: &str) -> Vec<CanvasLibraryItem> {
     }
 }
 
-fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
-    // Only a named activity is eligible. Descriptive requests still take the
-    // normal creation path. Unicode folding matters at the start of Russian speech.
-    let lower = brief.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
-    let title = ["let's play ", "let’s play ", "play ", "open ", "tell me ",
-        "בוא נשחק ב", "בוא נשחק ", "ספר לי את ", "תפתח ",
-        "давай сыграем в ", "сыграем в ", "открой ", "расскажи "]
-        .iter().find_map(|prefix| lower.strip_prefix(prefix)).unwrap_or(&lower)
+fn asks_for_animals(brief: &str) -> bool {
+    crate::pack_index::normalize_exact_phrase(brief)
+        .split_whitespace()
+        .any(|word| {
+            matches!(
+                word,
+                "animal" | "animals" | "חיה" | "חיות" | "зверей" | "зверя"
+            ) || word.starts_with("животн")
+        })
+}
+
+pub(crate) fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
+    // Match the entire title after an optional launch request. In particular,
+    // “play animal sounds” is a media request without a quiz or game noun.
+    if brief.len() > 384 {
+        return None;
+    }
+    let lower = brief
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_lowercase()
+        .replace('’', "'")
+        .replace('ё', "е");
+    let request = lower.strip_prefix("please ").unwrap_or(&lower);
+    let request = request.strip_suffix(" please").unwrap_or(request);
+    let title = [
+        "let's play ",
+        "lets play ",
+        "play ",
+        "open ",
+        "start ",
+        "tell me ",
+        "בוא נשחק ב",
+        "בוא נשחק ",
+        "בואו נשחק ב",
+        "בואו נשחק ",
+        "ספר לי את ",
+        "תפתח ",
+        "פתח ",
+        "давай сыграем в ",
+        "давай поиграем в ",
+        "поиграем в ",
+        "сыграем в ",
+        "открой ",
+        "запусти ",
+        "расскажи ",
+    ]
+    .iter()
+    .find_map(|prefix| request.strip_prefix(prefix))
+    .unwrap_or(request);
+    let title = ["a ", "an ", "the "]
+        .iter()
+        .find_map(|p| title.strip_prefix(p))
+        .unwrap_or(title)
         .trim_matches([' ', '"', '«', '»', '“', '”']);
     match title {
-        "guess the sound" | "sound quiz" | "animal sound quiz" | "נחשו את הקול"
-        | "חידון צלילים" | "חידון קולות" | "угадай звук" | "угадай звуки"
+        "guess the sound"
+        | "guess the sound game"
+        | "sound quiz"
+        | "animal quiz"
+        | "animal sound quiz"
+        | "animal sounds quiz"
+        | "animal sound game"
+        | "animal sounds game"
+        | "guess the animal sound"
+        | "guess the animal sounds"
+        | "guess the animal by its sound"
+        | "נחשו את הקול"
+        | "חידון צלילים"
+        | "חידון קולות"
+        | "חידון חיות"
+        | "חידון קולות חיות"
+        | "חידון קולות החיות"
+        | "חידון קולות של חיות"
+        | "משחק קולות חיות"
+        | "משחק קולות החיות"
+        | "משחק קולות של חיות"
+        | "נחשו את קולות החיות"
+        | "נחש את החיה לפי הקול"
+        | "угадай звук"
+        | "угадай звуки"
+        | "угадай животное по звуку"
+        | "угадай звуки животных"
+        | "игра звуки животных"
+        | "игру звуки животных"
+        | "викторина звуки животных"
+        | "викторина о звуках животных"
         | "звуковая викторина" => Some(BUILTIN_GUESS_SOUND_ID),
-        "sound memory" | "memory game" | "זיכרון קולות" | "משחק זיכרון קולות"
-        | "זכרון קולות" | "звуковая память" | "игра звуковая память" => Some(BUILTIN_SOUND_MEMORY_ID),
-        "duck story" | "little duck story" | "the little duck story" | "the little duck's adventure"
-        | "הרפתקת הברווזון" | "приключение утёнка" | "приключение утенка" => Some(BUILTIN_DUCK_STORY_ID),
+        "sound memory"
+        | "sound memory game"
+        | "memory game"
+        | "זיכרון קולות"
+        | "משחק זיכרון קולות"
+        | "זכרון קולות"
+        | "משחק זיכרון"
+        | "משחק זכרון"
+        | "звуковая память"
+        | "игра звуковая память"
+        | "игра на память" => Some(BUILTIN_SOUND_MEMORY_ID),
+        "duck story"
+        | "little duck story"
+        | "little duck's story"
+        | "little duck's adventure"
+        | "הרפתקת הברווזון"
+        | "הרפתקת הברווזון הקטן"
+        | "приключение утенка"
+        | "приключение маленького утенка" => Some(BUILTIN_DUCK_STORY_ID),
         _ => None,
     }
 }
@@ -3130,23 +3461,72 @@ fn build_memory_deck(pairs: &[MemoryPair], seed: u64) -> Vec<MemoryCardSlot> {
     deck
 }
 
-fn resolve_choice<'a>(choices: &'a [ChoiceOption], args: &Value) -> Option<&'a ChoiceOption> {
-    if let Some(id) = args
+fn card_index(args: &Value) -> Option<usize> {
+    if args.get("label").is_some() || args.get("choice_id").is_some() {
+        return None;
+    }
+    let index = args
+        .get("index")
+        .map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()));
+    let numeric_id = args
         .get("id")
-        .or_else(|| args.get("choice_id"))
-        .and_then(Value::as_str)
-    {
-        if let Some(found) = choices.iter().find(|c| c.id.eq_ignore_ascii_case(id)) {
-            return Some(found);
-        }
-        if let Some(found) = choices.iter().find(|c| c.label.eq_ignore_ascii_case(id)) {
-            return Some(found);
-        }
+        .map(|v| v.as_str().and_then(|id| id.parse::<usize>().ok()));
+    match (index, numeric_id) {
+        (Some(i), Some(j)) if i == j => i,
+        (Some(i), None) | (None, Some(i)) => i,
+        _ => None,
     }
-    if let Some(idx) = args.get("index").and_then(Value::as_u64) {
-        return choices.get(idx as usize);
+}
+
+fn choice_index<'a>(
+    options: impl Iterator<Item = (&'a str, &'a str)> + Clone + ExactSizeIterator,
+    args: &Value,
+) -> Result<usize, String> {
+    let mut selected = None;
+    if let Some(value) = args.get("index") {
+        selected = Some(
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|i| *i < options.len())
+                .ok_or("choice index out of bounds")?,
+        );
     }
-    None
+    for field in ["id", "choice_id", "label"] {
+        let Some(value) = args.get(field) else {
+            continue;
+        };
+        let text = value.as_str().ok_or("invalid choice")?;
+        // Numeric tap arguments can contain both the string and integer form.
+        if field != "label" && selected.is_some_and(|i| text == i.to_string()) {
+            continue;
+        }
+        let id = (field != "label")
+            .then(|| {
+                options
+                    .clone()
+                    .position(|(id, _)| id.eq_ignore_ascii_case(text))
+            })
+            .flatten();
+        let i = if let Some(i) = id {
+            i
+        } else {
+            let mut matches = options
+                .clone()
+                .enumerate()
+                .filter(|(_, (_, label))| label.to_lowercase() == text.to_lowercase());
+            let (i, _) = matches.next().ok_or("choice not found in current round")?;
+            if matches.next().is_some() {
+                return Err("ambiguous choice".into());
+            }
+            i
+        };
+        if selected.is_some_and(|n| n != i) {
+            return Err("conflicting choice selectors".into());
+        }
+        selected = Some(i);
+    }
+    selected.ok_or_else(|| "missing choice".into())
 }
 
 fn localized_correct_feedback(lang: &str) -> String {
@@ -3207,6 +3587,8 @@ fn canvas_tool_err(msg: impl Into<String>) -> AdkError {
         (ErrorCategory::Forbidden, "quack.focus.sleep_locked")
     } else if text.contains("quack.policy.family_unsafe") {
         (ErrorCategory::Forbidden, "quack.policy.family_unsafe")
+    } else if let Some(f) = crate::sounds_pipeline::SoundCreateFailure::from_job_error(&text) {
+        (ErrorCategory::InvalidInput, f.code())
     } else if text.contains("not found") {
         (ErrorCategory::NotFound, "quack.canvas.not_found")
     } else {
@@ -3311,6 +3693,18 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                 move |_tctx, args| {
                     let svc = Arc::clone(&svc);
                     async move {
+                        if args["tier"] == "image" {
+                            if ["pack_id", "template_kind", "template", "cameo_character_id", "character_id"]
+                                .iter().any(|k| args.get(*k).is_some())
+                                || args["creative"] == true || args["update_current"] == true {
+                                return Err(canvas_tool_err("conflicting picture and document request"));
+                            }
+                            return svc.show_picture(
+                                args["brief"].as_str().unwrap_or_default(),
+                                args["lang"].as_str().unwrap_or("en"),
+                                args["wait"].as_bool().unwrap_or(false),
+                            ).await.map_err(canvas_tool_err);
+                        }
                         let template_kind = args
                             .get("template_kind")
                             .or_else(|| args.get("template"))
@@ -3367,6 +3761,7 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                 "properties": {
                     "pack_id": { "type": "string", "description": "Built-in ID (builtin-guess-sound, builtin-sound-memory, builtin-duck-story) or saved pack ID." },
                     "brief": { "type": "string", "description": "Topic or creative brief when generating a new activity or canvas." },
+                    "tier": { "type": "string", "enum": ["auto", "template", "creative", "image"], "description": "Use image to draw a standalone picture." },
                     "template_kind": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story","board"], "description": "Fast-Path template kind." },
                     "lang": { "type": "string", "enum": ["en", "he", "ru"], "description": "Activity language." },
                     "age_band": { "type": "string", "enum": ["toddler", "early", "older"], "description": "Kid difficulty level." },
@@ -3396,6 +3791,16 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                             .ok_or_else(|| canvas_tool_err("canvas.interact requires command"))?;
                         let round_id = args.get("round_id").and_then(Value::as_u64);
                         let cmd_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                        if let Some(session) = args.get("session_id") {
+                            if args.get("board_session").is_some() {
+                                return Err(canvas_tool_err("conflicting canvas sessions"));
+                            }
+                            return svc.game_event(
+                                session.as_u64().ok_or_else(|| canvas_tool_err("invalid game session"))?,
+                                round_id.ok_or_else(|| canvas_tool_err("missing game revision"))?,
+                                command, cmd_args,
+                            ).map_err(canvas_tool_err);
+                        }
                         if let Some(session)=args.get("board_session").and_then(Value::as_u64) {
                             if !tctx.user_scopes().iter().any(|scope|scope=="family:touch") {
                                 return Err(canvas_tool_err("board events require local touch"));
@@ -3415,12 +3820,13 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Command name (e.g. select_answer, next_round, show_hint, replay_sound, flip_card, hint_pair, choose_branch, advance, restart)." },
-                    "round_id": { "type": "integer", "description": "Optional monotonic round_id for stale-turn fencing." },
+                    "session_id": { "type": "integer", "description": "Displayed game session ID. Send with round_id for a game action." },
+                    "round_id": { "type": "integer", "description": "Displayed revision, required with a game session ID." },
                     "args": {
                         "type": "object",
                         "description": "Optional command parameters.",
                         "properties": {
-                            "id": { "type": "string", "description": "Option or card ID." },
+                            "id": { "type": "string", "description": "Quiz or story choice ID." },
                             "choice_id": { "type": "string", "description": "Quiz or story choice ID." },
                             "index": { "type": "integer", "description": "Zero-based option or card index." },
                             "target": { "type": "string", "description": "Optional target element or group." },
@@ -3495,11 +3901,15 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::policy::{CallerPrincipal, QuackToolContext};
 
-    fn make_service() -> (tempfile::TempDir, Arc<CanvasService>, Arc<RecordingCanvasVoiceSink>) {
+    pub(super) fn make_service() -> (
+        tempfile::TempDir,
+        Arc<CanvasService>,
+        Arc<RecordingCanvasVoiceSink>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("canvas_packs.db");
         let packs_dir = dir.path().join("canvas_packs");
@@ -3512,6 +3922,473 @@ mod tests {
         (dir, svc, sink)
     }
 
+    // Synthetic fixtures only. Exercise the same index, manifest and audio
+    // container checks used at launch without touching a player or device.
+    pub(crate) fn install_sounds(root: &Path, svc: &CanvasService) {
+        let packs = root.join("packs");
+        let jpg = crate::sounds_pipeline::encode_solid_jpeg(16, 16, [22, 33, 44], 80).unwrap();
+        for (id, en, he, ru) in [
+            ("duck", "Duck", "ברווז", "Утка"),
+            ("lion", "Lion", "אריה", "Лев"),
+            ("cat", "Cat", "חתול", "Кот"),
+            ("dog", "Dog", "כלב", "Собака"),
+            ("car", "Car", "מכונית", "Машина"),
+            ("empty", "Silent", "שקט", "Тишина"),
+            ("absent", "Missing", "חסר", "Нет"),
+        ] {
+            let dir = packs.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let category = if id == "car" { "vehicles" } else { "animals" };
+            fs::write(dir.join("visual.jpg"), &jpg).unwrap();
+            fs::write(dir.join("thumb.jpg"), &jpg).unwrap();
+            let wav = crate::sounds_pipeline::encode_pcm16_wav(&[400; 1600], 16_000, 1);
+            fs::write(
+                dir.join("audio.wav"),
+                if id == "empty" { &[][..] } else { &wav[..] },
+            )
+            .unwrap();
+            fs::write(
+                dir.join("pack.toml"),
+                format!(
+                    r#"
+canonical_id = "{id}"
+category = "{category}"
+thumb = "thumb.jpg"
+[titles]
+en = "{en}"
+he = "{he}"
+ru = "{ru}"
+[[photos]]
+file = "visual.jpg"
+[[takes]]
+file = "audio.wav"
+duration_ms = 100
+"#
+                ),
+            )
+            .unwrap();
+        }
+        let sounds = crate::state::SoundsCatalog::empty();
+        svc.sounds_index.sync_disk_packs(&packs, &sounds).unwrap();
+        fs::remove_file(packs.join("absent/audio.wav")).unwrap();
+    }
+
+    fn presented(svc: &CanvasService) -> CanvasSessionSnapshot {
+        let (sid, rid, ..) = svc.presentation_key();
+        svc.set_render_state(sid, rid, "native");
+        assert_eq!(svc.game_revision(), Some((sid, rid)));
+        svc.snapshot()
+    }
+
+    fn say(svc: &CanvasService, words: &str) -> Value {
+        let s = presented(svc);
+        let (cmd, args) = s
+            .resolve_spoken_choice(words)
+            .unwrap_or_else(|| panic!("unresolved {words}"));
+        let result = svc.game_event(s.session_id, s.round_id, cmd, args).unwrap();
+        if cmd == "close" {
+            let state = svc.snapshot();
+            assert!(!state.active);
+            assert_eq!((state.session_id, state.round_id), (0, 0));
+        } else {
+            assert_eq!(svc.snapshot().round_id, s.round_id + 1, "{words}");
+        }
+        assert!(svc.game_revision().is_none());
+        result
+    }
+
+    #[tokio::test]
+    async fn animal_sound_game_requires_real_local_animals_and_uses_their_translated_names() {
+        for (lang, brief, unavailable, names) in [
+            (
+                "en",
+                "Let's play the animal sounds game!",
+                "two",
+                ["Cat", "Dog", "Duck", "Lion"],
+            ),
+            (
+                "he",
+                "בוא נשחק במשחק קולות החיות",
+                "שני",
+                ["חתול", "כלב", "ברווז", "אריה"],
+            ),
+            (
+                "ru",
+                "Давай сыграем в угадай животное по звуку",
+                "два",
+                ["Кот", "Собака", "Утка", "Лев"],
+            ),
+        ] {
+            let (root, svc, _) = make_service();
+            let request = || CanvasShowRequest {
+                brief: Some(brief.into()),
+                lang: Some(lang.into()),
+                ..Default::default()
+            };
+            assert_eq!(match_builtin_shortcut(brief), Some(BUILTIN_GUESS_SOUND_ID));
+            assert!(svc.show(request()).await.unwrap_err().contains(unavailable));
+            assert!(!svc.snapshot().active);
+            install_sounds(root.path(), &svc);
+            let mut previous = None;
+            for _ in 0..5 {
+                assert_eq!(svc.show(request()).await.unwrap()["cached"], true);
+                let s = presented(&svc);
+                let Some(FastPackPayload::ChoiceQuiz(q)) = s.payload.as_ref() else {
+                    panic!("no quiz")
+                };
+                assert_eq!(q.rounds.len(), 4);
+                let opening = sound_opening(q).unwrap();
+                if let Some((id, slot)) = previous {
+                    assert_ne!(opening.0, id);
+                    assert_ne!(opening.1, slot);
+                }
+                previous = Some(opening);
+                let mut positions = std::collections::HashSet::new();
+                for round in &q.rounds {
+                    assert_eq!(
+                        round.audio_cue,
+                        Some(format!("sound:{}", round.correct_choice_id))
+                    );
+                    assert_eq!(round.choices.len(), 4);
+                    assert!(
+                        round
+                            .choices
+                            .iter()
+                            .all(|c| names.contains(&c.label.as_str()))
+                    );
+                    assert!(
+                        positions.insert(
+                            round
+                                .choices
+                                .iter()
+                                .position(|c| c.id == round.correct_choice_id)
+                                .unwrap()
+                        )
+                    );
+                }
+                let first = &q.rounds[0];
+                assert_eq!(
+                    svc.take_display_frame().pending_sfx,
+                    [first.audio_cue.clone().unwrap()]
+                );
+                for (i, c) in first.choices.iter().enumerate() {
+                    let target = Some(("select_answer", json!({"index":i})));
+                    assert_eq!(s.resolve_spoken_choice(&c.label), target);
+                    assert_eq!(s.resolve_spoken_choice(&(i + 1).to_string()), target);
+                }
+                assert_eq!(s.summary_json()["choices"].as_array().unwrap().len(), 4);
+                assert!(!s.summary_json().to_string().contains("sound:"));
+            }
+            // Leave just one valid animal. A real vehicle and invalid animal
+            // rows must not accidentally keep an animal-only quiz available.
+            for id in ["cat", "dog", "lion"] {
+                fs::remove_file(root.path().join("packs").join(id).join("audio.wav")).unwrap();
+            }
+            let mut named = request();
+            named.pack_id = Some(BUILTIN_GUESS_SOUND_ID.into());
+            let old = svc.presentation_key();
+            assert!(svc.show(named).await.unwrap_err().contains(unavailable));
+            assert_eq!(svc.presentation_key(), old);
+        }
+    }
+
+    #[test]
+    fn game_clues_and_actions_follow_the_displayed_round_and_never_return_the_sound_id() {
+        let (root, svc, _) = make_service();
+        install_sounds(root.path(), &svc);
+        let start = svc
+            .open_builtin_or_pack(BUILTIN_GUESS_SOUND_ID, "en", None)
+            .unwrap();
+        assert!(start.resolve_spoken_choice("one").is_none());
+        let Some(FastPackPayload::ChoiceQuiz(q)) = &start.payload else {
+            panic!()
+        };
+        let cue = |i: usize| vec![q.rounds[i].audio_cue.clone().unwrap()];
+        assert_eq!(svc.take_display_frame().pending_sfx, cue(0));
+        let s = presented(&svc);
+        assert!(
+            svc.game_event(
+                s.session_id + 1,
+                s.round_id,
+                "select_answer",
+                json!({"index":0})
+            )
+            .is_err()
+        );
+        assert!(
+            svc.board_event(s.session_id, s.round_id, "close", json!({}))
+                .is_err()
+        );
+        assert!(
+            svc.game_event(s.session_id, s.round_id, "close", json!({}))
+                .is_err()
+        );
+        let replay = say(&svc, "השמע שוב");
+        assert!(!replay.to_string().contains("sound:"));
+        assert_eq!(svc.take_display_frame().pending_sfx, cue(0));
+        assert!(svc.take_display_frame().pending_sfx.is_empty());
+        presented(&svc);
+        let stale = svc
+            .game_event(
+                s.session_id,
+                s.round_id,
+                "select_answer",
+                json!({"index":0}),
+            )
+            .unwrap();
+        assert_eq!(stale["status"], "stale_round");
+        assert_eq!(say(&svc, "подсказка")["status"], "hint_shown");
+        assert_eq!(svc.snapshot().feedback, q.rounds[0].hint);
+        let wrong = q.rounds[0]
+            .choices
+            .iter()
+            .position(|c| c.id != q.rounds[0].correct_choice_id)
+            .unwrap();
+        assert_eq!(say(&svc, &(wrong + 1).to_string())["status"], "try_again");
+        assert_eq!(svc.snapshot().round_index, 0);
+        assert_eq!(say(&svc, "next question")["status"], "advanced");
+        assert_eq!(svc.take_display_frame().pending_sfx, cue(1));
+        assert!(!svc.snapshot().hint_shown);
+        assert_eq!(svc.snapshot().score, 0);
+        let label = q.rounds[1]
+            .choices
+            .iter()
+            .find(|c| c.id == q.rounds[1].correct_choice_id)
+            .unwrap()
+            .label
+            .clone();
+        assert_eq!(say(&svc, &label)["status"], "correct");
+        assert_eq!(svc.take_display_frame().pending_sfx, cue(2));
+        say(&svc, "דלג");
+        assert_eq!(svc.take_display_frame().pending_sfx, cue(3));
+        say(&svc, "дальше");
+        let done = presented(&svc);
+        assert!(done.completed);
+        assert_eq!(
+            done.resolve_spoken_choice("play again").unwrap().0,
+            "restart"
+        );
+        assert_eq!(done.resolve_spoken_choice("1").unwrap().0, "restart");
+        assert_eq!(done.resolve_spoken_choice("done").unwrap().0, "close");
+        assert!(done.resolve_spoken_choice("3").is_none());
+        assert!(done.resolve_spoken_choice("replay the sound").is_none());
+        assert_eq!(done.summary_json()["choices"][1]["label"], "Done");
+        assert_eq!(
+            svc.game_event(done.session_id, done.round_id, "next_round", json!({}))
+                .unwrap()["status"],
+            "already_completed"
+        );
+        assert!(svc.take_display_frame().pending_sfx.is_empty());
+        svc.game_event(done.session_id, done.round_id, "restart", json!({}))
+            .unwrap();
+        let restarted = presented(&svc);
+        let Some(FastPackPayload::ChoiceQuiz(redeal)) = &restarted.payload else {
+            panic!()
+        };
+        assert_ne!(
+            sound_opening(q).unwrap().0,
+            sound_opening(redeal).unwrap().0
+        );
+        assert_ne!(
+            sound_opening(q).unwrap().1,
+            sound_opening(redeal).unwrap().1
+        );
+        assert_eq!(
+            svc.take_display_frame().pending_sfx,
+            [redeal.rounds[0].audio_cue.clone().unwrap()]
+        );
+        assert_eq!((restarted.score, restarted.round_index), (0, 0));
+        svc.open_builtin_or_pack(BUILTIN_GUESS_SOUND_ID, "en", None)
+            .unwrap();
+        let fresh = presented(&svc);
+        assert_eq!(fresh.round_id, s.round_id);
+        assert!(
+            svc.game_event(s.session_id, s.round_id, "next_round", json!({}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn game_memory_uses_original_numbers_and_hides_the_deck_even_after_a_hint() {
+        let (_dir, svc, _) = make_service();
+        svc.open_builtin_or_pack(BUILTIN_SOUND_MEMORY_ID, "he", None)
+            .unwrap();
+        let s = presented(&svc);
+        let deck = svc.inner.lock().unwrap().memory_deck.clone();
+        let other = deck
+            .iter()
+            .position(|c| c.pair_id != deck[0].pair_id)
+            .unwrap();
+        let twin = (1..deck.len())
+            .find(|&i| deck[i].pair_id == deck[0].pair_id)
+            .unwrap();
+        let faces = || {
+            let (session, round, ..) = svc.presentation_key();
+            svc.memory_deck_cards(session, round).unwrap()
+        };
+        let initial = svc.presentation_key();
+        assert!(
+            faces()
+                .iter()
+                .all(|(_, id, label)| id.is_empty() && label.is_empty())
+        );
+        assert!(s.resolve_spoken_choice(&deck[0].label).is_none());
+        assert!(s.resolve_spoken_choice("replay").is_none());
+        assert!(
+            svc.interact("flip_card", json!({"id":deck[0].pair_id}), None)
+                .is_err()
+        );
+        let hint = say(&svc, "רמז");
+        assert!(hint.get("indices").is_none() && hint.get("label").is_none());
+        assert!(!hint.to_string().contains(&deck[0].label));
+        assert_eq!(say(&svc, "הקלף הראשון")["index"], 0);
+        let open = presented(&svc);
+        assert!(open.resolve_spoken_choice("first").is_none());
+        assert_eq!(open.summary_json()["choices"][0]["number"], 2);
+        assert_eq!(faces()[0].2, deck[0].label);
+        assert!(svc.memory_deck_cards(initial.0, initial.1).is_none());
+        assert_eq!(say(&svc, "ещё раз")["status"], "replayed");
+        assert_eq!(
+            svc.take_display_frame().pending_sfx,
+            [deck[0].audio_cue.clone().unwrap()]
+        );
+        let mismatch = say(&svc, &format!("card {}", other + 1));
+        assert_eq!(mismatch["status"], "mismatch");
+        assert_eq!(svc.snapshot().memory_revealed, vec![0, other]);
+        assert!(
+            svc.interact("flip_card", json!({"index":999}), None)
+                .is_err()
+        );
+        assert_eq!(svc.snapshot().memory_revealed, vec![0, other]);
+        assert_eq!(say(&svc, "номер один")["status"], "flipped");
+        assert_eq!(svc.snapshot().memory_revealed, vec![0]);
+        assert!(faces()[other].2.is_empty());
+        let fresh = presented(&svc);
+        let matched = svc
+            .game_event(
+                fresh.session_id,
+                fresh.round_id,
+                "flip_card",
+                json!({"index":twin}),
+            )
+            .unwrap();
+        assert_eq!(matched["status"], "matched");
+        let s = presented(&svc);
+        assert_eq!(s.score, 1);
+        assert!(s.resolve_spoken_choice("one").is_none());
+        assert!(s.resolve_spoken_choice(&(twin + 1).to_string()).is_none());
+        assert_eq!(
+            s.resolve_spoken_choice(&(other + 1).to_string()),
+            Some(("flip_card", json!({"index":other})))
+        );
+    }
+
+    #[test]
+    fn game_story_only_follows_current_visible_paths_and_handles_the_single_exit() {
+        for lang in ["en", "he", "ru"] {
+            let (_dir, svc, _) = make_service();
+            svc.open_builtin_or_pack(BUILTIN_DUCK_STORY_ID, lang, None)
+                .unwrap();
+            let s = presented(&svc);
+            let Some(FastPackPayload::SpotlightStory(story)) = &s.payload else {
+                panic!()
+            };
+            for (i, c) in story.scenes[0].choices.iter().enumerate() {
+                assert_eq!(
+                    s.resolve_spoken_choice(&c.label),
+                    Some(("choose_branch", json!({"index":i})))
+                );
+            }
+            assert!(s.resolve_spoken_choice("next").is_none());
+            assert!(s.resolve_spoken_choice("hint").is_none());
+            assert!(s.resolve_spoken_choice("home").is_none());
+            for state in ["failed", "loading", "hidden"] {
+                let mut hidden = s.clone();
+                hidden.render_state = state.into();
+                assert!(hidden.resolve_spoken_choice("second").is_none());
+            }
+            let mut parked = s.clone();
+            parked.parked = true;
+            assert!(parked.resolve_spoken_choice("second").is_none());
+            let mut inactive = s.clone();
+            inactive.active = false;
+            assert!(inactive.resolve_spoken_choice("2").is_none());
+            assert_eq!(say(&svc, "ראשונה")["scene_id"], "pond");
+            assert!(
+                presented(&svc)
+                    .resolve_spoken_choice(&story.scenes[0].choices[1].label)
+                    .is_none()
+            );
+            assert_eq!(say(&svc, "continue")["scene_id"], "ending");
+            let ending = presented(&svc);
+            assert_eq!(ending.resolve_spoken_choice("one").unwrap().0, "advance");
+            assert_eq!(
+                ending
+                    .resolve_spoken_choice(ending.continue_label())
+                    .unwrap()
+                    .0,
+                "advance"
+            );
+            assert_eq!(
+                ending.summary_json()["choices"][0]["label"],
+                ending.continue_label()
+            );
+            assert_eq!(say(&svc, "дальше")["status"], "advanced");
+            let done = presented(&svc);
+            assert!(done.resolve_spoken_choice("дальше").is_none());
+            assert_eq!(
+                done.resolve_spoken_choice(done.finish_choices()[0])
+                    .unwrap()
+                    .0,
+                "restart"
+            );
+            assert_eq!(
+                done.resolve_spoken_choice(done.finish_choices()[1])
+                    .unwrap()
+                    .0,
+                "close"
+            );
+            assert_eq!(say(&svc, "2")["closed"], true);
+            assert!(!svc.snapshot().active);
+        }
+    }
+
+    #[tokio::test]
+    async fn game_tool_commits_one_presented_action_and_keeps_board_and_game_sessions_distinct() {
+        let (_dir, svc, _) = make_service();
+        svc.open_builtin_or_pack(BUILTIN_DUCK_STORY_ID, "en", None)
+            .unwrap();
+        let s = presented(&svc);
+        let tool = canvas_tools(svc.clone())
+            .into_iter()
+            .find(|t| t.name() == "canvas.interact")
+            .unwrap();
+        let (cmd, args) = s.resolve_spoken_choice("second").unwrap();
+        let request =
+            json!({"session_id":s.session_id,"round_id":s.round_id,"command":cmd,"args":args});
+        let invoke = |params: Value| {
+            let ctx = Arc::new(QuackToolContext::new(
+                CallerPrincipal::FamilyVoice,
+                "canvas.interact",
+                params.clone(),
+            ));
+            tool.execute(ctx, params)
+        };
+        let mut invalid = request.clone();
+        invalid["board_session"] = json!(s.session_id);
+        assert!(invoke(invalid).await.is_err());
+        let mut invalid = request.clone();
+        invalid["round_id"] = Value::Null;
+        assert!(invoke(invalid).await.is_err());
+        let mut invalid = request.clone();
+        invalid["args"]["choice_id"] = json!("pond");
+        assert!(invoke(invalid).await.is_err());
+        assert_eq!(svc.snapshot().score, 0);
+        assert_eq!(invoke(request.clone()).await.unwrap()["scene_id"], "meadow");
+        assert_eq!(invoke(request).await.unwrap()["status"], "stale_round");
+        assert_eq!(svc.snapshot().score, 1);
+    }
+
     #[tokio::test]
     async fn spoken_game_requests_open_localized_offline_games_and_rotate_the_first_challenge() {
         for (lang, quiz, memory, story) in [
@@ -3520,24 +4397,52 @@ mod tests {
             ("ru", "Давай сыграем в угадай звук!", "Игра звуковая память", "Расскажи приключение утёнка"),
         ] {
             let (_dir, svc, _) = make_service();
-            for (name, id) in [(quiz,BUILTIN_GUESS_SOUND_ID),(memory,BUILTIN_SOUND_MEMORY_ID),
-                                (story,BUILTIN_DUCK_STORY_ID)] {
-                assert_eq!(match_builtin_shortcut(name),Some(id));
+            for (name, id) in [
+                (quiz, BUILTIN_GUESS_SOUND_ID),
+                (memory, BUILTIN_SOUND_MEMORY_ID),
+                (story, BUILTIN_DUCK_STORY_ID),
+            ] {
+                assert_eq!(match_builtin_shortcut(name), Some(id));
+            }
+            for item in builtin_library_items(lang) {
+                assert_eq!(match_builtin_shortcut(&item.title), Some(item.id.as_str()));
             }
             let mut last = None;
             for _ in 0..4 {
-                let result = svc.show(CanvasShowRequest { brief:Some(quiz.into()),lang:Some(lang.into()),
-                    ..Default::default() }).await.unwrap();
+                let result = svc
+                    .show(CanvasShowRequest {
+                        brief: Some(quiz.into()),
+                        lang: Some(lang.into()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
                 assert_eq!(result["cached"], true);
-                let snapshot=svc.snapshot();
-                let Some(FastPackPayload::ChoiceQuiz(q)) = snapshot.payload else { panic!("missing quiz") };
-                assert_eq!(q.lang,lang);
-                let round=&q.rounds[0];
-                assert_ne!(last.as_ref(),Some(&round.correct_choice_id));
-                assert_eq!(round.choices.iter().filter(|c| c.id == round.correct_choice_id).count(),1);
-                last=Some(round.correct_choice_id.clone());
+                let snapshot = svc.snapshot();
+                let Some(FastPackPayload::ChoiceQuiz(q)) = snapshot.payload else {
+                    panic!("missing quiz")
+                };
+                assert_eq!(q.lang, lang);
+                let round = &q.rounds[0];
+                assert_ne!(last.as_ref(), Some(&round.correct_choice_id));
+                assert_eq!(
+                    round
+                        .choices
+                        .iter()
+                        .filter(|c| c.id == round.correct_choice_id)
+                        .count(),
+                    1
+                );
+                last = Some(round.correct_choice_id.clone());
             }
-            for brief in ["Tell me a new story about a duck", "I heard a sound quiz on TV", "Play the sound of a dog"] {
+            for brief in [
+                "Tell me a new story about a duck",
+                "I heard a sound quiz on TV",
+                "Play the sound of a dog",
+                "Play animal sounds",
+                "קולות של חיות",
+                "Звуки животных",
+            ] {
                 assert!(match_builtin_shortcut(brief).is_none());
             }
         }
@@ -3545,7 +4450,8 @@ mod tests {
 
     #[test]
     fn tier0_sounds_quiz_and_memory_and_story_playthrough_with_round_fencing() {
-        let (_dir, svc, sink) = make_service();
+        let (dir, svc, sink) = make_service();
+        install_sounds(dir.path(), &svc);
         let lib = svc.list_library(None, "en", 20).unwrap();
         assert!(lib.iter().any(|i| i.id == BUILTIN_GUESS_SOUND_ID));
         assert!(lib.iter().any(|i| i.id == BUILTIN_SOUND_MEMORY_ID));
@@ -3585,15 +4491,26 @@ mod tests {
         }
         assert!(svc.snapshot().completed);
         assert_eq!(svc.snapshot().score, total);
-        assert!(!sink.prompts.lock().unwrap().is_empty());
+        // The headless stage plays the installed victory line. One more
+        // prompt through the inbox would trigger a second spoken answer.
+        assert!(sink.prompts.lock().unwrap().is_empty());
+        assert!(crate::voice::prompts::game(&svc.snapshot().lang, "victory").is_some());
+        assert_eq!(svc.take_display_frame().pending_sfx, ["win"]);
 
-        // Play through Sound Memory (SfxOnly flips produce zero prompt spam until win).
-        sink.prompts.lock().unwrap().clear();
+        // Play through Sound Memory without any duplicate host turns.
         let mem_snap = svc
             .open_builtin_or_pack(BUILTIN_SOUND_MEMORY_ID, "en", None)
             .unwrap();
         assert!(mem_snap.active);
-        let deck = svc.memory_deck_cards();
+        let deck: Vec<_> = svc
+            .inner
+            .lock()
+            .unwrap()
+            .memory_deck
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.pair_id.clone(), c.label.clone()))
+            .collect();
         assert_eq!(deck.len() % 2, 0);
         let mut matched_pairs = std::collections::HashSet::new();
         for (i, pid, _) in &deck {
@@ -3616,7 +4533,9 @@ mod tests {
             matched_pairs.insert(pid.clone());
         }
         assert!(svc.snapshot().completed);
-        assert_eq!(sink.prompts.lock().unwrap().len(), 1); // Only on win!
+        assert!(sink.prompts.lock().unwrap().is_empty());
+        assert!(svc.take_display_frame().pending_sfx[0].starts_with("sound:"));
+        assert!(crate::voice::prompts::game(&svc.snapshot().lang, "victory").is_some());
 
         // Story branching.
         let story = svc

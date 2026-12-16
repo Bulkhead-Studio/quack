@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Small, immutable speech clips for built-in games and exact tool receipts.
+//! Game scripts cannot select receipt audio. Arbitrary text, a missing asset
+//! or any integrity failure falls back to the ordinary speech path.
+
+use serde::Deserialize;
+use std::sync::LazyLock;
+
+const DATA: &[u8] = include_bytes!("../../assets/spoken/clips.bin");
+static INDEX: LazyLock<Vec<Prompt>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../assets/spoken/manifest.json")).unwrap_or_default()
+});
+
+#[derive(Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Kind {
+    Game,
+    Timer,
+    Sound,
+}
+
+#[derive(Deserialize)]
+struct Prompt {
+    kind: Kind,
+    lang: String,
+    name: String,
+    text: String,
+    #[serde(default)]
+    receipt: Option<String>,
+    start: usize,
+    size: usize,
+    sha256: String,
+}
+
+impl Prompt {
+    fn clip(&self) -> Option<&'static [u8]> {
+        let slice = DATA.get(self.start..self.start.checked_add(self.size)?)?;
+        (crate::security::sha256_hex(slice) == self.sha256).then_some(slice)
+    }
+}
+
+/// Return the matching spoken script and its original Opus recording together.
+pub fn game(lang: &str, name: &str) -> Option<(&'static str, &'static [u8])> {
+    let p = INDEX
+        .iter()
+        .find(|p| p.kind == Kind::Game && p.lang == lang && p.name == name)?;
+    Some((&p.text, p.clip()?))
+}
+
+/// Only trusted, settled actions may call this. Match the entire reply, including
+/// every digit and the unit. No fuzzy matching or duration inference here.
+pub(crate) fn receipt(kind: Kind, text: &str) -> Option<Vec<u8>> {
+    let p = INDEX.iter().find(|p| {
+        p.kind != Kind::Game && p.kind == kind && p.receipt.as_deref().unwrap_or(&p.text) == text
+    })?;
+    let (samples, rate) = crate::cloud_media::decode_ogg_to_mono_f32(p.clip()?.to_vec()).ok()?;
+    if rate != 48_000 || samples.len() > 3 * 48_000 {
+        return None;
+    }
+    // Opus carries a mono 24 kHz source. Low pass before returning to the
+    // voice mixer's 24 kHz clock. Bound both the queue and peak amplitude.
+    let mut pcm = Vec::with_capacity(samples.len());
+    for (i, pair) in samples.chunks_exact(2).enumerate() {
+        let prev = samples[(i * 2).saturating_sub(1)];
+        let s = (prev + pair[0] * 2. + pair[1]) * 0.25;
+        pcm.extend_from_slice(&((s * f32::from(i16::MAX)).round() as i16).to_le_bytes());
+    }
+    Some(pcm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_script_is_unique_bounded_and_decodes_to_audible_unclipped_speech() {
+        let mut keys = std::collections::HashSet::new();
+        let mut pos = 0;
+        for p in INDEX.iter() {
+            assert_eq!(pos, p.start);
+            pos += p.size;
+            assert!(matches!(p.lang.as_str(), "en" | "he" | "ru"));
+            assert!(keys.insert((&p.lang, &p.name, std::mem::discriminant(&p.kind))));
+            let (samples, rate) =
+                crate::cloud_media::decode_ogg_to_mono_f32(p.clip().unwrap().to_vec()).unwrap();
+            assert_eq!(rate, 48_000);
+            assert!((rate as usize / 4..=rate as usize * 8).contains(&samples.len()));
+            assert!(samples.iter().all(|v| v.is_finite() && v.abs() < 0.999));
+            assert!(samples.iter().filter(|v| v.abs() > 0.025).count() > 600);
+        }
+        assert_eq!(pos, DATA.len());
+        for lang in ["en", "he", "ru"] {
+            for name in [
+                "quiz", "ear", "memory", "story", "pond", "meadow", "ending", "victory",
+            ] {
+                assert!(game(lang, name).is_some(), "missing {lang}/{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_receipts_only_and_game_scripts_are_disjoint() {
+        for text in ["Here's a duck.", "הנה ברווז.", "Вот утка."] {
+            let pcm = receipt(Kind::Sound, text).unwrap();
+            assert!((12000..=144000).contains(&pcm.len()));
+            assert!(
+                pcm.chunks_exact(2)
+                    .any(|f| i16::from_le_bytes([f[0], f[1]]).unsigned_abs() > 1024)
+            );
+            assert!(receipt(Kind::Timer, text).is_none());
+        }
+        assert!(receipt(Kind::Timer, "Timer paused.").is_some());
+        assert!(receipt(Kind::Timer, "Timer paused. Timer set.").is_none());
+        assert!(receipt(Kind::Sound, "Here's a duck!").is_none());
+        assert!(receipt(Kind::Game, game("en", "quiz").unwrap().0).is_none());
+        assert!(game("en", "duck").is_none());
+        assert!(game("fr", "quiz").is_none());
+    }
+}

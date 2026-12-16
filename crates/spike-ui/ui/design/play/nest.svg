@@ -1,0 +1,36 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="320" viewBox="0 0 400 320">
+  <defs>
+    <clipPath id="sky"><circle cx="200" cy="160" r="142"/></clipPath>
+    <path id="star" fill="#FFE6A4" d="M0-15Q1-2 12 0 1 2 0 15-2 2-12 0-2-1 0-15"/>
+  </defs>
+  <g clip-path="url(#sky)">
+    <path fill="#303668" d="M0 0H400V320H0z"/>
+    <circle cx="249" cy="105" r="67" fill="#51538C"/>
+    <path fill="#FFE7A4" d="M250 51c-31 44 13 90 49 64-5 44-74 55-94 7-16-37 16-72 45-71"/>
+    <path d="M22 152Q106 92 176 164Q240 98 389 150v170H20" fill="#5165A3"/>
+    <path d="M57 165Q124 135 190 176Q242 127 360 142v194H37" fill="#172E55"/>
+    <path d="M13 265q140-119 380-41v105H7" fill="#296274"/>
+    <path d="M22 257q215-38 316 14v58H22" fill="#18384D"/>
+    <use href="#star" x="152" y="63"/><use href="#star" x="275" y="71"/>
+    <use href="#star" x="304" y="153"/>
+    <g fill="#FDF7CC"><circle cx="119" cy="109" r="3"/><circle cx="160" cy="104" r="4"/><circle cx="199" cy="46" r="3"/><circle cx="301" cy="103" r="2"/><circle cx="140" cy="94" r="2"/><circle cx="176" cy="78" r="2"/></g>
+  </g>
+  <g fill="#61AD83">
+    <path d="M144 236Q56 213 54 139q53 10 72 64-12-43 3-65 38 50 15 98"/>
+    <path d="M279 218q11-34 14-51 24 6 15 34 29-36 52-34-25 60-93 70"/>
+  </g>
+  <ellipse cx="209" cy="213" rx="113" ry="29" fill="#693C49"/>
+  <path d="M145 172c34-32 70-11 78 0 24 11 46 6 68-5-14 44-25 64-89 64s-81-24-57-59" fill="#FFC341"/>
+  <path d="M160 207Q174 154 250 191Q233 232 160 207" fill="#F5A436"/>
+  <circle cx="164" cy="166" r="47" fill="#FFDD5B"/>
+  <path d="M125 172q-6 9-28 7 4 16 32 10 8-5-4-17" fill="#F67232"/>
+  <path d="M143 161q9 12 20 1" fill="none" stroke="#35314C" stroke-linecap="round" stroke-width="5"/>
+  <ellipse cx="163" cy="182" rx="12" ry="6" fill="#FF9865"/>
+  <path d="M88 201Q191 239 329 196Q281 304 150 255Q111 245 88 201" fill="#BB734D"/>
+  <g fill="none" stroke="#895440" stroke-linecap="round" stroke-width="8">
+    <path d="M106 223q64 32 141 25m-16 9q47-6 79-35m-82 19q49-8 76-25M134 224l45 9"/>
+  </g>
+  <g fill="none" stroke="#F8C478" stroke-linecap="round" stroke-width="7"><path d="M91 201q68 25 124 16m-10 16q76-7 117-34"/></g>
+  <use href="#star" x="87" y="96"/><use href="#star" x="314" y="51"/>
+</svg>

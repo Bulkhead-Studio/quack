@@ -81,6 +81,8 @@ component PlayActionButton inherits Rectangle {
 }
 
 export component QuackPlayLibrary inherits Rectangle {
+    in property <string> lang;
+    private property <bool> rtl: root.lang == "he";
     in property <[CanvasLibraryCard]> cards: [];
     in property <bool> portrait: false;
     in property <bool> still: Feedback.reduced-motion;
@@ -91,11 +93,13 @@ export component QuackPlayLibrary inherits Rectangle {
     callback toggle-pin(string);
 
     property <length> pad-x: root.portrait ? 28px : 44px;
-    property <int> grid-cols: root.portrait ? 2 : 3;
+    property <int> grid-cols: root.portrait ? 1 : 3;
     property <length> card-gap: 20px;
     property <length> grid-w: max(320px, root.width - root.pad-x * 2);
     property <length> card-w: (self.grid-w - (self.grid-cols - 1) * self.card-gap) / self.grid-cols;
-    property <length> card-h: root.portrait ? 188px : 176px;
+    property <length> card-h: root.portrait
+        ? max(246px, (root.list-height - 2 * root.card-gap) / 3)
+        : min(610px, max(394px, root.list-height - 24px));
     property <int> row-count: max(1, ceil(root.cards.length / self.grid-cols));
     private property <length> scroll-y: 0px;
     private property <length> row-step: root.card-h + root.card-gap;
@@ -145,7 +149,7 @@ export component QuackPlayLibrary inherits Rectangle {
             }
 
             Text {
-                text: "Games";
+                text: root.rtl ? "משחקים" : root.lang == "ru" ? "Игры" : "Games";
                 font-size: 32px;
                 font-weight: 600;
                 color: Theme.ink-white;
@@ -175,7 +179,7 @@ export component QuackPlayLibrary inherits Rectangle {
             alignment: center;
 
             Text {
-                text: "Sleep Focus Active";
+                text: root.rtl ? "מצב שינה" : root.lang == "ru" ? "Режим сна" : "Sleep Focus Active";
                 font-size: Type.body;
                 font-weight: 600;
                 color: Theme.panel-accent;
@@ -183,7 +187,7 @@ export component QuackPlayLibrary inherits Rectangle {
             }
 
             Text {
-                text: "Games and interactive canvases rest during Sleep focus.";
+                text: root.rtl ? "המשחקים יחכו לנו עד הבוקר." : root.lang == "ru" ? "Игры тоже отдыхают." : "Games are resting too.";
                 font-size: Type.reading;
                 color: Theme.idle-ink;
                 horizontal-alignment: center;
@@ -206,42 +210,89 @@ export component QuackPlayLibrary inherits Rectangle {
             y: floor(i / root.grid-cols) * (root.card-h + root.card-gap);
             width: root.card-w;
             height: root.card-h;
-            border-radius: 16px;
-            transform-scale: card-touch.pressed ? 0.96 : 1.0;
-            background: card-touch.pressed ? Theme.raised-bg : Theme.panel;
-
+            property <bool> quiz: card.id == "builtin-guess-sound";
+            property <bool> memory: card.id == "builtin-sound-memory";
+            property <bool> story: card.id == "builtin-duck-story";
+            property <color> paper: self.quiz ? Theme.sky : self.memory ? Theme.ice-blue
+                : self.story ? Theme.butter : Theme.cream;
+            property <color> ink: self.quiz ? Theme.sky-ink : self.memory ? Theme.ice-ink
+                : self.story ? Theme.butter-ink : Theme.cream-ink;
+            property <length> art-size: root.portrait ? min(self.height - 14px, self.width * 0.43) : self.width - 8px;
+            property <length> copy-x: root.portrait && !root.rtl ? self.art-size + 24px : 26px;
+            property <length> copy-w: self.width - (root.portrait ? self.art-size + 52px : 52px);
+            property <length> copy-y: root.portrait ? self.height / 2 - 102px : self.height - 223px;
+            border-radius: 26px;
+            clip: true;
+            transform-scale: card-touch.pressed ? 0.97 : 1.0;
+            background: card-touch.pressed ? self.paper.darker(0.08) : self.paper;
+            accessible-role: button;
+            accessible-label: card.title;
             animate transform-scale {
                 duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
                 easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
             }
-
-            // Tier / Offline badge (top-left).
+            Image {
+                x: root.portrait ? (root.rtl ? parent.width - self.width - 6px : 6px) : (parent.width - self.width) / 2;
+                y: root.portrait ? (parent.height - self.height) / 2 : 18px;
+                width: parent.art-size;
+                height: root.portrait ? parent.art-size : parent.copy-y - 34px;
+                source: parent.quiz ? @image-url("play/listen.svg") : parent.memory ? @image-url("play/pairs.svg")
+                    : parent.story ? @image-url("play/pond.svg") : QuackIcons.dice;
+                image-fit: contain;
+                opacity: Theme.is-night ? 0.60 : 1;
+            }
+            Text {
+                x: parent.copy-x; y: parent.copy-y;
+                width: parent.copy-w;
+                height: 80px;
+                text: card.title;
+                font-size: root.lang == "ru" ? 28px : 32px;
+                font-weight: 700;
+                color: parent.ink;
+                horizontal-alignment: root.rtl ? right : left;
+                vertical-alignment: top;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+            Text {
+                x: parent.copy-x;
+                y: parent.copy-y + (title-measure.preferred-width > parent.copy-w ? 81px : 48px);
+                width: parent.copy-w;
+                height: 63px;
+                text: card.subtitle;
+                font-size: 21px;
+                font-weight: 500;
+                color: parent.ink.with-alpha(0.86);
+                horizontal-alignment: root.rtl ? right : left;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+            title-measure := Text {
+                visible: false; text: card.title; font-weight: 700;
+                font-size: root.lang == "ru" ? 28px : 32px;
+            }
             Rectangle {
-                x: 20px;
-                y: 20px;
-                width: max(80px, badge-txt.preferred-width + 24px);
-                height: 30px;
-                border-radius: 8px;
-                background: Theme.raised-bg;
-
-                badge-txt := Text {
-                    width: parent.width;
-                    height: parent.height;
-                    text: card.badge != "" ? card.badge : card.tier;
-                    font-size: 14px;
-                    font-weight: 500;
-                    color: card.builtin ? Theme.panel-accent : Theme.idle-ink;
-                    horizontal-alignment: center;
+                x: root.rtl ? parent.copy-x + parent.copy-w - self.width : parent.copy-x;
+                y: parent.copy-y + 150px;
+                width: max(124px, start-label.preferred-width + 67px);
+                height: 50px;
+                border-radius: 15px;
+                property <color> fill-ink: parent.paper;
+                background: parent.ink;
+                start-label := Text {
+                    x: 20px; height: parent.height;
+                    text: root.rtl ? "מתחילים" : root.lang == "ru" ? "Играть" : "Play";
+                    font-size: 21px; font-weight: 700;
+                    color: parent.fill-ink;
                     vertical-alignment: center;
                 }
+                Icon {
+                    x: parent.width - 39px; y: 14px; width: 22px; height: 22px;
+                    source: @image-url("play/start.svg");
+                    color: parent.fill-ink;
+                }
             }
-
-            // Card tap area (behind pin toggle).
             card-touch := TouchArea {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: parent.height;
                 clicked => {
                     Feedback.tap();
                     root.open-pack(card.id);
@@ -274,30 +325,27 @@ export component QuackPlayLibrary inherits Rectangle {
                 }
             }
 
-            // Title & subtitle.
-            Text {
-                x: 20px;
-                y: 66px;
-                width: parent.width - 40px;
-                text: card.title;
-                font-size: 26px;
-                font-weight: 600;
-                color: Theme.ink-white;
-                overflow: elide;
-            }
-
-            Text {
-                x: 20px;
-                y: 104px;
-                width: parent.width - 40px;
-                height: 52px;
-                text: card.subtitle;
-                font-size: 19px;
-                color: Theme.idle-ink;
-                wrap: word-wrap;
-                overflow: elide;
-            }
         }
+    }
+}
+
+// Spoken numbers follow the displayed options, independent of layout direction.
+component GameNumber inherits Rectangle {
+    in property <int> position;
+    in property <color> foreground: Theme.screen-bg;
+    in property <color> fill: Theme.ink-white;
+    width: 52px;
+    height: self.width;
+    border-radius: self.width * 0.31;
+    background: root.fill;
+    Text {
+        text: root.position;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-weight: 700;
+        font-family: "DM Sans Tnum";
+        font-size: root.width * 0.61;
+        color: root.foreground;
     }
 }
 
@@ -327,6 +375,7 @@ export component QuackCanvasStage inherits Rectangle {
     in property <bool> has-wpe-frame: false;
     in property <image> wpe-frame;
     in property <image> story-illustration;
+    in property <string> story-scene;
     in property <image> character-avatar;
     in property <bool> has-character-avatar: false;
     in property <[CanvasOptionItem]> options: [];
@@ -341,8 +390,13 @@ export component QuackCanvasStage inherits Rectangle {
     property <length> content-w: max(320px, root.width - root.pad-x * 2);
     property <int> quiz-cols: (!root.portrait && (root.options.length == 3 || root.options.length >= 5)) ? 3 : 2;
     property <int> mem-cols: root.portrait
-        ? (root.options.length > 8 ? 3 : 2)
-        : (root.options.length > 6 ? 4 : 3);
+        ? (root.options.length > 12 ? 4 : root.options.length > 8 ? 3 : 2)
+        : (root.options.length > 6 ? 4 : root.options.length > 4 ? 3 : 2);
+    property <string> listen-label: root.rtl ? "שוב" : root.lang == "ru" ? "Повтор" : "Replay";
+    property <string> hint-label: root.rtl ? "רמז" : root.lang == "ru" ? "Подсказка" : "Hint";
+    property <string> choose-label: root.rtl ? "אמרו את התשובה או את המספר, או געו בכרטיס"
+        : root.lang == "ru" ? "Назови ответ, его номер или нажми на карточку"
+        : "Say the answer or its number, or tap a card";
     property <length> opt-gap: 16px;
 
     background: Theme.screen-bg;
@@ -450,7 +504,7 @@ export component QuackCanvasStage inherits Rectangle {
             Rectangle {
                 x: 22px;
                 y: 12px;
-                width: min(parent.width - 260px, stage-hdr.preferred-width);
+                width: min(parent.width - (root.portrait ? 235px : 405px), stage-hdr.preferred-width);
                 height: 64px;
                 border-radius: Grid.track-radius;
                 background: stage-back-touch.pressed ? Theme.raised-bg : transparent;
@@ -482,14 +536,16 @@ export component QuackCanvasStage inherits Rectangle {
 
                         Text {
                             text: root.title;
-                            font-size: 30px;
+                            font-size: root.portrait && root.template-kind == "spotlight_story" ? 24px : 30px;
                             font-weight: 600;
                             color: Theme.ink-white;
                             overflow: elide;
                         }
 
                         if root.total-rounds > 0: Text {
-                            text: "★ " + root.score + " / " + root.total-rounds;
+                            text: root.template-kind == "spotlight_story"
+                                ? (root.rtl ? "פרק " : root.lang == "ru" ? "Глава " : "Chapter ") + (root.score + 1)
+                                : "★ " + root.score + " / " + root.total-rounds;
                             font-family: "DM Sans Tnum";
                             font-size: 16px;
                             font-weight: 500;
@@ -508,9 +564,9 @@ export component QuackCanvasStage inherits Rectangle {
 
             // Right utility actions: Replay Sound, Hint, Save/Pin.
             HorizontalLayout {
-                x: max(280px, parent.width - 244px);
+                x: parent.width - self.width - 24px;
                 y: 20px;
-                width: 220px;
+                width: root.portrait ? 182px : 370px;
                 height: 48px;
                 spacing: 10px;
                 alignment: end;
@@ -521,6 +577,9 @@ export component QuackCanvasStage inherits Rectangle {
                 }
                 if root.has-audio && !root.completed: PlayActionButton {
                     icon: QuackIcons.replay;
+                    label: root.portrait ? "" : root.listen-label;
+                    accessible-role: button;
+                    accessible-label: root.listen-label;
                     has-icon: true;
                     primary: true;
                     still: root.still;
@@ -530,7 +589,10 @@ export component QuackCanvasStage inherits Rectangle {
                 }
 
                 if !root.completed && (root.template-kind == "choice_quiz" || root.template-kind == "memory_grid"): PlayActionButton {
-                    icon: QuackIcons.sparkle;
+                    icon: QuackIcons.bulb;
+                    label: root.portrait ? "" : root.hint-label;
+                    accessible-role: button;
+                    accessible-label: root.hint-label;
                     has-icon: true;
                     still: root.still;
                     clicked => {
@@ -538,7 +600,7 @@ export component QuackCanvasStage inherits Rectangle {
                     }
                 }
 
-                if root.tier != "error": Rectangle {
+                if root.tier != "error" && root.template-kind != "picture": Rectangle {
                     width: 48px;
                     height: 48px;
                     border-radius: Grid.track-radius;
@@ -568,6 +630,33 @@ export component QuackCanvasStage inherits Rectangle {
                         }
                     }
                 }
+            }
+        }
+
+        if root.template-kind == "picture": Rectangle {
+            x: 0px; y: 88px;
+            width: parent.width;
+            height: parent.height - 88px;
+            if root.tier == "drawing": VerticalLayout {
+                alignment: center;
+                spacing: 20px;
+                Icon {
+                    width: 60px; height: 60px;
+                    source: QuackIcons.sparkle;
+                    color: Theme.butter;
+                }
+                Text {
+                    text: root.subtitle;
+                    color: Theme.ink-white;
+                    font-size: Type.page;
+                    horizontal-alignment: center;
+                }
+            }
+            if root.tier == "picture": Image {
+                x: 0px; y: 0px;
+                width: parent.width; height: parent.height;
+                source: root.story-illustration;
+                image-fit: contain;
             }
         }
 
@@ -607,7 +696,7 @@ export component QuackCanvasStage inherits Rectangle {
                 HorizontalLayout {
                     alignment: center;
                     PlayActionButton {
-                        label: "Back to Games";
+                        label: root.rtl ? "חזרה" : root.lang == "ru" ? "Назад" : "Back";
                         primary: true;
                         still: root.still;
                         clicked => {
@@ -621,54 +710,81 @@ export component QuackCanvasStage inherits Rectangle {
         // 2. Completion Celebration Card.
         if root.completed && root.tier != "error": Rectangle {
             x: root.pad-x;
-            y: 112px;
+            y: 106px;
             width: root.content-w;
-            height: max(300px, parent.height - 152px);
-            border-radius: 16px;
-            background: Theme.panel;
-            border-width: 1px;
-            border-color: Theme.rule-top;
+            height: parent.height - self.y - 26px;
+            property <bool> story: root.template-kind == "spotlight_story";
+            property <length> art: min(self.height * 0.54, self.width * 0.65);
 
+            Image {
+                width: parent.art * 1.25;
+                height: parent.art;
+                x: (parent.width - self.width) / 2;
+                y: root.portrait ? 60px : 4px;
+                image-fit: contain;
+                source: parent.story ? @image-url("play/nest.svg")
+                    : root.template-kind == "memory_grid" ? @image-url("play/pairs.svg")
+                    : @image-url("play/listen.svg");
+            }
             VerticalLayout {
-                padding: 36px;
-                spacing: 20px;
+                x: 0px;
+                y: parent.art + (root.portrait ? 60px : 4px);
+                width: parent.width;
+                height: parent.height - self.y - (root.portrait ? 170px : 126px);
+                spacing: 10px;
                 alignment: center;
-
                 Text {
-                    text: "★ " + (root.feedback != "" ? root.feedback : "All Done!");
+                    text: root.template-kind == "spotlight_story"
+                        ? (root.rtl ? "סוף הסיפור" : root.lang == "ru" ? "Конец сказки" : "The End")
+                        : root.feedback;
                     font-size: Type.title;
                     font-weight: 600;
                     color: Theme.panel-accent;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
-
-                if root.total-rounds > 0: Text {
-                    text: root.score + " / " + root.total-rounds + " stars";
+                if root.total-rounds > 0 && root.template-kind != "spotlight_story": Text {
+                    text: "★  " + root.score + " / " + root.total-rounds;
                     font-size: Type.page;
                     color: Theme.ink-white;
                     horizontal-alignment: center;
                 }
+            }
 
-                HorizontalLayout {
-                    spacing: 16px;
-                    alignment: center;
-
-                    PlayActionButton {
-                        label: "Play Again";
-                        primary: true;
-                        still: root.still;
-                        clicked => {
-                            root.interact("restart", "");
-                        }
-                    }
-
-                    PlayActionButton {
-                        label: "Done";
-                        still: root.still;
-                        clicked => {
-                            root.close();
-                        }
+            for label[i] in [root.rtl ? "עוד משחק" : root.lang == "ru" ? "Сыграть ещё" : "Play again",
+                             root.rtl ? "סיום" : root.lang == "ru" ? "Готово" : "Done"]: Rectangle {
+                width: (parent.width - 16px) / 2;
+                height: root.portrait ? 148px : 112px;
+                x: (root.rtl ? 1 - i : i) * (self.width + 16px);
+                y: parent.height - self.height;
+                property <color> paper: i == 0 ? Theme.butter : Theme.sky;
+                property <color> ink: i == 0 ? Theme.butter-ink : Theme.sky-ink;
+                background: finish-touch.pressed ? self.paper.darker(0.15) : self.paper;
+                border-radius: 16px;
+                accessible-role: button;
+                accessible-label: (i + 1) + ". " + label;
+                GameNumber {
+                    position: i + 1;
+                    x: root.rtl ? parent.width - self.width - 18px : 18px;
+                    y: (parent.height - self.height) / 2;
+                    fill: parent.ink; foreground: parent.paper;
+                }
+                Text {
+                    x: root.rtl ? 10px : 76px;
+                    width: parent.width - 86px;
+                    height: parent.height;
+                    text: label;
+                    font-size: root.portrait ? 25px : 28px;
+                    font-weight: 600;
+                    color: parent.ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+                finish-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.interact(i == 0 ? "restart" : "close", "");
                     }
                 }
             }
@@ -686,7 +802,7 @@ export component QuackCanvasStage inherits Rectangle {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
-                height: max(124px, banner-text.preferred-height + 32px);
+                height: min(root.portrait ? 242px : 193px, max(116px, banner-text.preferred-height + 32px));
                 border-radius: 16px;
                 background: Theme.panel;
 
@@ -720,7 +836,7 @@ export component QuackCanvasStage inherits Rectangle {
                     Text {
                         width: parent.width;
                         text: root.prompt;
-                        font-size: 28px;
+                        font-size: 32px;
                         font-weight: 600;
                         color: Theme.ink-white;
                         horizontal-alignment: root.rtl ? right : left;
@@ -729,7 +845,8 @@ export component QuackCanvasStage inherits Rectangle {
 
                     Text {
                         width: parent.width;
-                        text: root.feedback != "" ? root.feedback : (root.hint-shown ? root.hint-text : root.subtitle);
+                        text: root.hint-shown && root.hint-text != "" ? root.hint-text
+                            : root.feedback != "" ? root.feedback : root.choose-label;
                         font-size: 20px;
                         color: root.feedback != "" ? Theme.panel-accent : Theme.idle-ink;
                         horizontal-alignment: root.rtl ? right : left;
@@ -750,53 +867,71 @@ export component QuackCanvasStage inherits Rectangle {
                 property <length> cell-h: max(120px, (self.height - (self.rows - 1) * root.opt-gap) / self.rows);
 
                 for opt[i] in root.options: Rectangle {
-                    x: mod(i, root.quiz-cols) * (parent.cell-w + root.opt-gap);
+                    x: (root.rtl ? root.quiz-cols - 1 - mod(i, root.quiz-cols) : mod(i, root.quiz-cols)) * (parent.cell-w + root.opt-gap);
                     y: floor(i / root.quiz-cols) * (parent.cell-h + root.opt-gap);
                     width: parent.cell-w;
                     height: parent.cell-h;
-                    border-radius: 16px;
+                    property <bool> small: self.height < 184px;
+                    property <bool> photo: opt.art.width > 0;
+                    property <bool> stacked: self.photo && self.height > self.width * 0.8 && self.height > 240px;
+                    // One label panel owns both pieces of text. Its bounds
+                    // never intersect the photograph, even with RTL layout.
+                    property <length> strip-h: self.stacked ? 82px : self.height;
+                    property <length> strip-w: self.photo && !self.stacked ? self.width * 0.52 : self.width;
+                    property <length> strip-x: root.rtl ? 0px : self.width - self.strip-w;
+                    property <length> strip-y: self.height - self.strip-h;
+                    property <bool> vertical-label: self.photo && !self.stacked && self.height >= 162px;
+                    property <color> paper: mod(i, 4) == 0 ? Theme.sky : mod(i, 4) == 1 ? Theme.butter :
+                        mod(i, 4) == 2 ? Theme.lime-cream : Theme.ice-blue;
+                    property <color> ink: mod(i, 4) == 0 ? Theme.sky-ink : mod(i, 4) == 1 ? Theme.butter-ink :
+                        mod(i, 4) == 2 ? Theme.lime-ink : Theme.ice-ink;
+                    property <bool> missed: opt.state == "wrong";
+                    background: opt-touch.pressed ? self.paper.darker(0.1) : self.paper;
+                    opacity: self.missed ? 0.63 : 1;
+                    border-radius: 22px;
+                    clip: true;
+                    accessible-role: button;
+                    accessible-label: (i + 1) + ". " + opt.label;
                     transform-scale: opt-touch.pressed ? 0.96 : 1.0;
-                    background: opt.state == "correct" ? Theme.ok.with-alpha(0.18)
-                        : opt.state == "wrong" ? Theme.danger.with-alpha(0.18)
-                        : (opt-touch.pressed ? Theme.raised-bg : Theme.panel);
-                    border-width: (opt.state == "correct" || opt.state == "wrong" || opt.selected) ? 2px : 0px;
-                    border-color: opt.state == "correct" ? Theme.ok
-                        : opt.state == "wrong" ? Theme.danger
-                        : Theme.butter;
-
-                    animate transform-scale {
-                        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
-                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                    animate transform-scale { duration: root.still || Theme.is-night ? 0ms : Motion.press-ms; }
+                    if opt.art.width > 0: quiz-photo := Image {
+                        x: parent.stacked || !root.rtl ? 0px : parent.width - self.width;
+                        y: 0px;
+                        width: parent.stacked ? parent.width : parent.width - parent.strip-w;
+                        height: parent.stacked ? parent.strip-y : parent.height;
+                        source: opt.art;
+                        image-fit: cover;
+                        opacity: Theme.is-night ? 0.6 : 1;
                     }
-
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 8px;
-                        alignment: center;
-
-                        if opt.emoji != "": Text {
-                            text: opt.emoji;
-                            font-size: 40px;
-                            color: Theme.panel-accent;
-                            horizontal-alignment: center;
-                        }
-
-                        Text {
-                            text: opt.label;
-                            font-size: 30px;
-                            font-weight: 600;
-                            color: Theme.ink-white;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
-
-                        if opt.sublabel != "": Text {
-                            text: opt.sublabel;
-                            font-size: 18px;
-                            color: Theme.idle-ink;
-                            horizontal-alignment: center;
-                            overflow: elide;
-                        }
+                    answer-number := GameNumber {
+                        position: i + 1;
+                        width: parent.vertical-label && !parent.small ? 64px : parent.small ? 38px : 50px;
+                        x: parent.strip-x + (parent.vertical-label ? (parent.strip-w - self.width) / 2
+                            : root.rtl ? parent.strip-w - self.width - 14px : 14px);
+                        y: parent.strip-y + (parent.vertical-label ? parent.strip-h / 2 - self.height - 8px
+                            : (parent.strip-h - self.height) / 2);
+                        fill: parent.ink;
+                        foreground: parent.paper;
+                    }
+                    answer-label := Text {
+                        property <length> reserve: parent.vertical-label ? 0px : answer-number.width + 14px;
+                        x: parent.strip-x + 10px + (root.rtl ? 0px : self.reserve);
+                        y: parent.strip-y + (parent.vertical-label ? parent.strip-h / 2 : 0px);
+                        height: parent.vertical-label ? min(90px, parent.strip-h / 2 - 4px) : parent.strip-h;
+                        width: max(40px, parent.strip-w - self.reserve - 20px);
+                        text: opt.label;
+                        font-size: parent.small || root.portrait ? 24px : 32px;
+                        font-weight: 700;
+                        color: parent.ink;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        overflow: elide;
+                    }
+                    if opt.state == "wrong": Rectangle {
+                        width: parent.width; height: parent.height;
+                        background: transparent; border-radius: 22px;
+                        border-color: Theme.danger; border-width: 5px;
                     }
 
                     opt-touch := TouchArea {
@@ -819,14 +954,16 @@ export component QuackCanvasStage inherits Rectangle {
             property <int> rows: max(1, ceil(root.options.length / root.mem-cols));
             property <length> grid-area-h: max(240px, self.height - 44px);
             property <length> cell-w: (self.width - (root.mem-cols - 1) * root.opt-gap) / root.mem-cols;
-            property <length> cell-h: max(120px, min(220px, (self.grid-area-h - (self.rows - 1) * root.opt-gap) / self.rows));
+            property <length> cell-h: max(106px, (self.grid-area-h - (self.rows - 1) * root.opt-gap) / self.rows);
 
             Text {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
                 height: 32px;
-                text: root.feedback != "" ? root.feedback : root.subtitle;
+                text: root.feedback != "" ? root.feedback : root.rtl ? "אמרו מספר או געו בכרטיס כדי למצוא זוג"
+                    : root.lang == "ru" ? "Найди пару. Назови номер или нажми на карточку"
+                    : "Find a pair. Say a number or tap a card";
                 font-size: 21px;
                 color: root.feedback != "" ? Theme.panel-accent : Theme.idle-ink;
                 horizontal-alignment: root.rtl ? right : left;
@@ -845,54 +982,78 @@ export component QuackCanvasStage inherits Rectangle {
                 content-height: max(self.height, parent.rows * parent.cell-h + (parent.rows - 1) * root.opt-gap);
 
                 for card[i] in root.options: Rectangle {
-                    x: mod(i, root.mem-cols) * (parent.cell-w + root.opt-gap);
+                    x: (root.rtl ? root.mem-cols - 1 - mod(i, root.mem-cols) : mod(i, root.mem-cols)) * (parent.cell-w + root.opt-gap);
                     y: floor(i / root.mem-cols) * (parent.cell-h + root.opt-gap);
                     width: parent.cell-w;
                     height: parent.cell-h;
-                    border-radius: 16px;
-                    transform-scale: mem-touch.pressed ? 0.96 : 1.0;
-                    background: card.state == "matched" ? Theme.ok.with-alpha(0.18)
-                        : card.state == "revealed" ? Theme.raised-bg
-                        : (mem-touch.pressed ? Theme.raised-bg : Theme.panel);
-                    border-width: (card.state == "matched" || card.state == "revealed") ? 2px : 0px;
-                    border-color: card.state == "matched" ? Theme.ok : Theme.panel-accent;
-
-                    animate transform-scale {
-                        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
-                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                    property <bool> hidden: card.state == "hidden";
+                    property <bool> found: card.state == "matched";
+                    property <bool> compact: self.height < 195px;
+                    transform-scale: mem-touch.pressed ? 0.94 : 1.0;
+                    border-radius: 20px;
+                    clip: true;
+                    background: self.found ? Theme.lime-cream : self.hidden ? (mem-touch.pressed ? Theme.sky : Theme.ice-blue) : Theme.butter;
+                    accessible-role: button;
+                    accessible-label: (i + 1) + (self.hidden ? "" : ". " + card.label);
+                    animate transform-scale { duration: root.still || Theme.is-night ? 0ms : Motion.press-ms; }
+                    if card.state == "hidden": Rectangle {
+                        x: 10px; y: 10px; width: parent.width - 20px; height: parent.height - 20px;
+                        border-radius: 13px;
+                        border-width: 2px;
+                        border-color: Theme.ice-ink.with-alpha(0.24);
+                        for corner in [0, 1]: Icon {
+                            width: 24px; height: 24px;
+                            x: corner == 0 ? 10px : parent.width - 34px;
+                            y: corner == 0 ? 10px : parent.height - 34px;
+                            source: QuackIcons.sparkle;
+                            color: Theme.ice-ink.with-alpha(0.5);
+                        }
+                        Text {
+                            text: i + 1;
+                            font-weight: 700;
+                            font-family: "DM Sans Tnum";
+                            font-size: min(parent.height * 0.43, 78px);
+                            color: Theme.ice-ink;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
                     }
-
-                    if card.state == "hidden": Text {
-                        width: parent.width;
-                        height: parent.height;
-                        text: "✦";
-                        font-size: 38px;
-                        color: Theme.idle-ink;
+                    if card.state != "hidden" && card.art.width > 0: Image {
+                        x: 0px; y: 0px;
+                        width: parent.width; height: parent.height - 48px;
+                        source: card.art;
+                        image-fit: cover;
+                        opacity: Theme.is-night ? 0.6 : 1;
+                    }
+                    if card.state != "hidden": GameNumber {
+                        position: i + 1;
+                        x: root.rtl ? parent.width - self.width - 8px : 8px;
+                        y: card.art.width > 0 ? parent.height - 42px : 8px;
+                        width: 36px;
+                        fill: parent.found ? Theme.lime-ink : Theme.butter-ink;
+                        foreground: parent.found ? Theme.lime-cream : Theme.butter;
+                    }
+                    if card.state != "hidden": Text {
+                        x: !root.rtl && card.art.width > 0 ? 48px : 8px;
+                        y: card.art.width > 0 ? parent.height - 48px : 44px;
+                        width: parent.width - (card.art.width > 0 ? 56px : 16px);
+                        height: card.art.width > 0 ? 48px : parent.height - 52px;
+                        text: card.label;
+                        font-size: parent.compact ? 19px : 23px;
+                        font-weight: 700;
+                        color: parent.found ? Theme.lime-ink : Theme.butter-ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
+                        wrap: word-wrap;
+                        overflow: elide;
                     }
-
-                    if card.state != "hidden": VerticalLayout {
-                        padding: 12px;
-                        spacing: 6px;
-                        alignment: center;
-
-                        if card.emoji != "": Text {
-                            text: card.emoji;
-                            font-size: 36px;
-                            color: Theme.panel-accent;
-                            horizontal-alignment: center;
-                        }
-
-                        Text {
-                            width: parent.width - 24px;
-                            text: card.label;
-                            font-size: 22px;
-                            font-weight: 600;
-                            color: Theme.ink-white;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                            overflow: elide;
+                    if card.state == "matched": Rectangle {
+                        width: 36px; height: 36px; border-radius: 18px;
+                        x: parent.width - 43px; y: 7px;
+                        background: Theme.lime-cream;
+                        Icon {
+                            width: 26px; height: 26px;
+                            source: QuackIcons.check-small; color: Theme.lime-ink;
                         }
                     }
 
@@ -920,16 +1081,21 @@ export component QuackCanvasStage inherits Rectangle {
                 height: max(220px, parent.height - 156px);
                 border-radius: 16px;
                 background: Theme.panel;
-                property <bool> illustrated: root.story-illustration.width > 0;
-                property <length> art-w: illustrated ? (root.portrait ? self.width - 56px : min(self.width * 0.29, 320px)) : 0px;
-                property <length> art-h: illustrated ? min(self.height * 0.42, 340px) : 0px;
+                property <bool> illustrated: root.story-illustration.width > 0 || root.story-scene != "";
+                property <length> art-w: illustrated ? (root.portrait ? self.width - 56px : min(self.width * 0.43, 520px)) : 0px;
+                property <length> art-h: illustrated ? min(self.height * 0.48, 500px) : 0px;
 
-                if root.story-illustration.width > 0: Image {
+                if root.story-illustration.width > 0 || root.story-scene != "": Image {
                     x: root.portrait ? 28px : (root.rtl ? parent.width - self.width - 28px : 28px);
                     y: root.portrait ? 28px : (parent.height - self.height) / 2;
                     width: parent.art-w;
-                    height: root.portrait ? parent.art-h : min(360px, parent.height - 56px);
-                    source: root.story-illustration;
+                    height: root.portrait ? parent.art-h : min(460px, parent.height - 56px);
+                    source: root.story-illustration.width > 0 ? root.story-illustration
+                        : root.story-scene == "pond" ? @image-url("play/lily.svg")
+                        : root.story-scene == "meadow" ? @image-url("play/meadow.svg")
+                        : root.story-scene == "ending" ? @image-url("play/nest.svg")
+                        : @image-url("play/pond.svg");
+                    opacity: Theme.is-night ? 0.62 : 1;
                     image-fit: contain;
                 }
 
@@ -971,32 +1137,34 @@ export component QuackCanvasStage inherits Rectangle {
                 property <length> btn-w: (self.width - (self.btn-count - 1) * root.opt-gap) / self.btn-count;
 
                 for ch[i] in root.options: Rectangle {
-                    x: i * (parent.btn-w + root.opt-gap);
+                    x: (root.rtl ? parent.btn-count - i - 1 : i) * (parent.btn-w + root.opt-gap);
                     y: 0px;
                     width: parent.btn-w;
                     height: 128px;
                     border-radius: 14px;
                     transform-scale: st-touch.pressed ? 0.96 : 1.0;
-                    background: i == 0
-                        ? (st-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
-                        : (st-touch.pressed ? Theme.panel-alt : Theme.raised-bg);
-
-                    animate transform-scale {
-                        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
-                        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+                    property <color> paper: mod(i, 2) == 0 ? Theme.butter : Theme.sky;
+                    property <color> ink: mod(i, 2) == 0 ? Theme.butter-ink : Theme.sky-ink;
+                    background: st-touch.pressed ? self.paper.darker(0.12) : self.paper;
+                    accessible-role: button;
+                    accessible-label: (i + 1) + ". " + ch.label;
+                    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; }
+                    GameNumber {
+                        x: root.rtl ? parent.width - self.width - 14px : 14px; y: (parent.height - self.height) / 2;
+                        width: 46px; position: i + 1; fill: parent.ink; foreground: parent.paper;
                     }
-
                     Text {
-                        x: 18px;
-                        width: parent.width - 36px;
+                        x: root.rtl ? 10px : 70px;
+                        width: parent.width - 80px;
                         height: parent.height;
-                        text: (ch.emoji != "" ? ch.emoji + " " : "") + ch.label;
-                        font-size: 24px;
+                        text: ch.label;
+                        font-size: root.portrait ? 21px : 24px;
                         font-weight: 600;
-                        color: i == 0 ? Theme.butter-ink : Theme.ink-white;
+                        color: parent.ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                         wrap: word-wrap;
+                        overflow: elide;
                     }
 
                     st-touch := TouchArea {
@@ -1015,10 +1183,17 @@ export component QuackCanvasStage inherits Rectangle {
                     border-radius: 14px;
                     background: adv-touch.pressed ? Theme.butter.darker(0.15) : Theme.butter;
 
+                    GameNumber {
+                        position: 1; width: 46px;
+                        x: root.rtl ? parent.width - self.width - 14px : 14px;
+                        y: (parent.height - self.height) / 2;
+                        fill: Theme.butter-ink; foreground: Theme.butter;
+                    }
                     Text {
-                        width: parent.width;
+                        x: root.rtl ? 10px : 70px;
+                        width: parent.width - 80px;
                         height: parent.height;
-                        text: "Continue";
+                        text: root.rtl ? "המשך" : root.lang == "ru" ? "Дальше" : "Continue";
                         font-size: 26px;
                         font-weight: 600;
                         color: Theme.butter-ink;

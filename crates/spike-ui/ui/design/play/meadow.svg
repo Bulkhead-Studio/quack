@@ -1,0 +1,33 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="320" viewBox="0 0 400 320">
+  <defs>
+    <clipPath id="field"><circle cx="200" cy="160" r="142"/></clipPath>
+    <g id="flower">
+      <path stroke="#307C55" stroke-width="5" stroke-linecap="round" d="M0 48V0"/>
+      <path fill="#2D8160" d="M0 39q-24-3-22-23Q0 22 0 39m0-8q2-22 20-20Q21 26 0 31"/>
+      <path fill="#FFCB38" d="M-15-4C-24-23-3-22 0-14 5-28 22-21 15-6 36-6 23 13 13 8 16 26-1 21-1 12-12 26-23 10-14 4-32 6-28-11-15-4Z"/>
+      <circle r="8" cy="-2" fill="#C46330"/>
+    </g>
+  </defs>
+  <g clip-path="url(#field)">
+    <path fill="#8EDBF1" d="M0 0h400v320H0z"/>
+    <circle cx="120" cy="83" r="40" fill="#FFF0AC"/>
+    <path fill="#FFFBED" d="M64 126q-4-18 23-15c0-24 42-29 47-3 12-9 29 2 23 18m83-51q-7-12 14-16 10-28 40-5 25-10 33 21"/>
+    <path fill="#B3DC82" d="M0 171q88-52 211 16 96-78 189-37v200H0"/>
+    <path fill="#539E69" d="M0 225q102-106 228-30 61-10 172 10v119H0"/>
+    <path fill="#F9D556" d="M67 251q52-23 160-21-48-42 47-67-45 39 24 66 59 23 42 84H56"/>
+    <path fill="#288163" d="M38 202q116 17 211 84 30-30 115-66v110H38"/>
+    <g fill="#FFF5D2"><circle cx="129" cy="185" r="7"/><circle cx="316" cy="184" r="7"/><circle cx="180" cy="217" r="6"/><circle cx="97" cy="209" r="4"/><circle cx="300" cy="209" r="4"/></g>
+    <use href="#flower" transform="translate(165 242) scale(.87)"/><use href="#flower" transform="translate(245 266) scale(.72)"/><use href="#flower" transform="translate(290 219) scale(1.15)"/>
+  </g>
+  <path stroke="#2C5D77" stroke-linecap="round" stroke-dasharray="4 10" stroke-width="4" fill="none" d="M74 196c35-19 97 22 137 1 28-14 23-28 14-29-20-2-13 30 9 9 23-23 7-38-12-38"/>
+  <g transform="translate(212 118) rotate(-16)">
+    <path fill="#1D5287" d="M0 8C-75 59-90-8-43-5-117-100-7-75 0-9 13-68 122-81 42-4 83-9 77 49 0 8"/>
+    <path fill="#389DE1" d="M-8 0c-65 2-83-93-28-54Q-15-37-8 0M9 0q18-69 50-58C78-55 50 0 9 0"/>
+    <path fill="#6DE5E5" d="M-9 5q-41-8-39 6 4 20 39-6m18 0q39-9 40 4Q45 30 9 5"/>
+    <g fill="#FEF6CA"><circle cx="-40" cy="-39" r="8"/><circle cx="43" cy="-39" r="8"/></g>
+    <ellipse cy="-2" rx="6" ry="21" fill="#203859"/>
+    <path d="M0-19q-2-14-15-17M1-16q0-18 13-24" fill="none" stroke="#203859" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <use href="#flower" transform="translate(106 210) rotate(-15) scale(1.34)"/>
+</svg>

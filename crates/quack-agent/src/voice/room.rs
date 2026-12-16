@@ -9,6 +9,17 @@ use crate::asr_filter::{AsrFilterOutcome, asr_match_text, classify_input_transcr
 
 pub const MAX_RECOGNITION_WAIT_MS: u64 = 800;
 
+/// A provider can stream words, begin a reply and only then close the
+/// transcript. The second window is for sealing those words only.
+/// A silent or VAD-only turn still has the original 800 ms budget.
+pub fn recognition_budget_ms(partial_words: bool) -> u64 {
+    if partial_words {
+        1_600
+    } else {
+        MAX_RECOGNITION_WAIT_MS
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Admission {
@@ -70,6 +81,9 @@ pub fn admit(
     let AsrFilterOutcome::Accepted(clean) = classify_input_transcript(text, spoken) else {
         return Admission::Noise;
     };
+    if followup && !awaiting_answer && repeated_reaction(&clean) {
+        return Admission::Noise;
+    }
     if followup && !awaiting_answer && likely_room_statement(&clean) {
         return Admission::Aside;
     }
@@ -78,6 +92,32 @@ pub fn admit(
     } else {
         Admission::Heard
     }
+}
+
+/// Some recognizers spell a repeated syllable as a real short word
+/// (Hebrew בא or English go). Only a whole, changing coo pattern after
+/// an answer is weak evidence. A name or command anywhere keeps the turn.
+fn repeated_reaction(text: &str) -> bool {
+    if text.len() > 160 || text.contains('?') || text.chars().any(char::is_numeric) {
+        return false;
+    }
+    let key = asr_match_text(text).to_lowercase();
+    let mut ba = 0;
+    let mut coo = 0;
+    for token in key
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|t| !t.is_empty())
+    {
+        match token {
+            "בא" | "בה" | "באא" | "ba" | "bah" | "ба" => ba += 1,
+            "baba" | "баба" | "באבא" | "בהבה" => ba += 2,
+            "goo" | "gu" | "go" | "gah" | "ga" | "גו" | "גה" | "גא" | "גוו" | "גוג" | "гу"
+            | "га" | "агу" => coo += 1,
+            "googo" | "googoo" | "гугу" | "גוגו" | "גאגא" => coo += 2,
+            _ => return false,
+        }
+    }
+    ba >= 2 && coo >= 2
 }
 
 /// Limit this veto to evidence of a declarative aside. A score based solely on
@@ -218,15 +258,61 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_short_words_need_a_full_reaction_pattern_after_a_statement() {
+        let langs = ["en".into(), "he".into(), "ru".into()];
+        for text in [
+            "בא בא בא גו גו גא",
+            "באבא גוגו גה",
+            "ba ba go go gah",
+            "баба гу агу",
+        ] {
+            assert_eq!(
+                admit(text, &langs, true, false, false),
+                Admission::Noise,
+                "{text}"
+            );
+        }
+        for text in [
+            "בא",
+            "בא בא בא",
+            "באבא",
+            "אבא גו גו",
+            "בא בא נגן גו גו",
+            "go go",
+            "go go go",
+            "play Gaga",
+            "go go ba ba stop",
+            "баба",
+            "баба гу гу стоп",
+        ] {
+            assert_eq!(
+                admit(text, &langs, true, false, false),
+                Admission::Heard,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn marked_babble_holds_a_prefix_and_a_real_word_reopens_the_turn() {
         let langs = ["en".into(), "he".into(), "ru".into()];
-        for coo in ["גּוּ־גּוּ־גָּה", "А\u{301}гу-а\u{301}гу", "ba גּוּ га"] {
+        for coo in ["גּוּ־גּוּ־גָּה", "А\u{301}гу-а\u{301}гу", "ba גּוּ га"]
+        {
             assert_eq!(admit(coo, &langs, true, false, false), Admission::Noise);
             assert_eq!(admit(coo, &langs, false, true, true), Admission::Noise);
-            assert_eq!(Admission::delegated_prefix(coo, &langs, false, false), Admission::Pending);
+            assert_eq!(
+                Admission::delegated_prefix(coo, &langs, false, false),
+                Admission::Pending
+            );
             let request = format!("{coo} כֵּן");
-            assert_eq!(admit(&request, &langs, true, false, false), Admission::Heard);
-            assert_eq!(admit(&request, &langs, false, false, true), Admission::NativeRequest);
+            assert_eq!(
+                admit(&request, &langs, true, false, false),
+                Admission::Heard
+            );
+            assert_eq!(
+                admit(&request, &langs, false, false, true),
+                Admission::NativeRequest
+            );
         }
     }
 

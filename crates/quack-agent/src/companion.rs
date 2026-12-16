@@ -3013,6 +3013,7 @@ async fn handle_post_tool(
             "monthly_budget_usd",
             "monthly_budget_clear",
             "budget_reset_day",
+            "image_provider",
             "voice_provider",
             "codex_voice",
             "xai_voice",
@@ -14616,6 +14617,8 @@ mod tests {
         assert_eq!(denied_budget.status().as_u16(), 403);
 
         for forbidden_args in [
+            json!({ "image_provider": "xai" }),
+            json!({ "image\u{200B}_provider": "openai" }),
             json!({ "monthly_budget_usd": 25.0 }),
             json!({ "monthly_budget_clear": true }),
             json!({ "budget_reset_day": 5 }),

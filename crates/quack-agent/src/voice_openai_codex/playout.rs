@@ -8,6 +8,56 @@
 use super::{ASSISTANT_TURN_DONE_DEFER, MUTED_TURN_SPEAK_MAX_WAIT, POST_EOS_RESPONSE_TIMEOUT};
 use std::time::Instant;
 
+/// RFC 3550 §5.1 and RFC 7587 §4.1. Opus time advances through a
+/// microphone pause. Keep coalesced pre-roll frames contiguous and ignore
+/// scheduler jitter, but do not compress an entire answer into a single tick.
+#[derive(Default)]
+pub(super) struct UplinkClock {
+    origin: Option<Instant>,
+    frames: u64,
+}
+
+impl UplinkClock {
+    pub fn next(&mut self, at: Instant) -> u64 {
+        let origin = *self.origin.get_or_insert(at);
+        let elapsed = at.saturating_duration_since(origin);
+        let wall_frames = ((elapsed.as_millis() + 10) / 20) as u64;
+        if wall_frames > self.frames.saturating_add(3) {
+            self.frames = wall_frames;
+        }
+        let pts = self.frames.wrapping_mul(super::OPUS_RTP_TICKS_PER_20MS);
+        self.frames = self.frames.wrapping_add(1);
+        pts
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn opus_capture_clock_preserves_pauses_and_never_skips_pre_roll() {
+    use std::time::Duration;
+    let origin = Instant::now();
+    let mut clock = UplinkClock::default();
+    let mut stamp = |ms| clock.next(origin + Duration::from_millis(ms));
+    // Coalescing, jitter and an idle speaker interval of almost two seconds.
+    for (ms, frame) in [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (61, 3),
+        (129, 4),
+        (129, 5),
+        (2000, 100),
+        (2020, 101),
+    ] {
+        assert_eq!(stamp(ms), frame * 960);
+    }
+    for i in 0..100 {
+        assert_eq!(stamp(2030), (102 + i) * 960);
+    }
+    assert_eq!(stamp(2040), 202 * 960);
+    assert_eq!(stamp(7000), 350 * 960);
+}
+
 /// A successful write only means SCTP accepted the text. Never infer that
 /// the room has heard it. In particular, do not let a late caption erase a
 /// close or let that close retire audio still crossing the other transport.

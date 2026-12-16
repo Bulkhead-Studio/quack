@@ -83,6 +83,7 @@ USAGE:
   quackctl voice-replay --model <id> --state-dir <dir> --cases <synthetic-manifest.json> --out-dir <new-dir> [--write-fixture-replies]
   quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>] [--input-wav <path>] [--followup-wav <path>] [--prod-facade]
   quackctl xai-login [--state-dir <dir>]
+  quackctl xai-image-status [--state-dir <dir>] [--verify-image]  # verify generates and reviews one synthetic image
   quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>] [--prompt <text> | --input-wav <path> [--expected-query <words>]] [--with-sounds] [--prod-facade]
     --input-wav sends synthetic 16 kHz mono PCM16 WAVs (up to 30 s) to xAI. No playback.
   {PACKS_USAGE}
@@ -485,6 +486,22 @@ async fn run_cli() -> Result<(), String> {
                     }
                 }
             }
+        }
+        "xai-image-status" => {
+            let state_dir = parse_flag(&args, "--state-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_data_dir);
+            let verify = has_flag(&args, "--verify-image");
+            let status = if verify {
+                quack_agent::cloud_media::verify_xai_image_access(&state_dir).await
+            } else {
+                quack_agent::xai_auth::image_model_availability(&state_dir).await
+            };
+            println!("{}", serde_json::json!({"status":status}));
+            if verify && status != "generated_and_approved" {
+                return Err("image verification did not succeed".into());
+            }
+            Ok(())
         }
         "xai-voice-spike" => {
             let parsed = parse_xai_spike_args(&args[1..])?;

@@ -393,6 +393,116 @@ def run_music_player_checks(client, dispatch, grab, check):
         client.call("qa.wait_for", portrait=False, timeout_ms=4000)
 
 
+def game_frame(client, predicate=lambda _frame: True, timeout=5):
+    """Gate input on a rendered frame, never on the previous game's handles."""
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        frame = client.call("qa.snapshot")
+        if frame.get("canvas_game_ready") and predicate(frame):
+            return frame
+        time.sleep(.05)
+    raise AssertionError("game did not present the expected frame")
+
+
+def game_command(client, frame, command):
+    return client.call("canvas.interact", command=command, args={},
+                       session_id=frame["canvas_session_id"], round_id=frame["canvas_round_id"])
+
+
+def spoken_game_move(client, phrase, frame):
+    # A mismatched model reply must never count as a local selection.
+    client.call("qa.voice_turn", utterance=phrase, reply="Waiting.", speech_ms=180, end_conversation=True)
+    return game_frame(client, lambda s: s["canvas_session_id"] == frame["canvas_session_id"]
+                      and s["canvas_round_id"] > frame["canvas_round_id"])
+
+
+def quiz_labels_clear(elements, photos):
+    """Check the actual rendered art, answer and number bounds, including RTL."""
+    def boxes(name):
+        return [e["bounds"] for e in elements if e.get("id", "").endswith("::" + name)]
+
+    def separate(a, b):
+        ax, ay, aw, ah = a
+        bx, by, bw, bh = b
+        # The captured UI tree rounds coordinates to tenths of a pixel.
+        return (ax + aw <= bx + .2 or bx + bw <= ax + .2 or
+                ay + ah <= by + .2 or by + bh <= ay + .2)
+
+    labels, numbers, images = boxes("answer-label"), boxes("answer-number"), boxes("quiz-photo")
+    n = len(boxes("opt-touch"))
+    if n < 2 or len(labels) != n or len(numbers) != n or len(images) != photos:
+        return False
+    return (all(w >= 24 and h >= 24 for _, _, w, h in labels + numbers + images)
+            and all(separate(a, b) for a in labels for b in numbers + images)
+            and all(separate(a, b) for a in numbers for b in images))
+
+
+def check_game_choices(client, dispatch, check, grab, prior):
+    frame = game_frame(client, lambda s: s.get("canvas_template_kind") == "choice_quiz"
+                       and s["canvas_narration_starts"] > prior.get("canvas_narration_starts", 0))
+    if frame["canvas_face_assets"]:
+        frame = game_frame(client, lambda s: s["canvas_clue_starts"] > prior.get("canvas_clue_starts", 0))
+    deadline = time.monotonic() + 4
+    while True:
+        samples = client.call("qa.audio_tap", action="status").get("nonzero_frames", 0)
+        if samples > 0 or time.monotonic() > deadline:
+            break
+        time.sleep(.05)
+    check("10d-quiz-spoken-prompt", samples > 0 and not frame.get("canvas_clue_unavailable"),
+          f"narration={frame['canvas_narration_starts']} recordings={frame['canvas_clue_starts']} frames={samples}")
+    def layout(frame, orientation):
+        elements = client.call("qa.ui_tree")["elements"]
+        check(f"10d-quiz-label-clear-{orientation}",
+              quiz_labels_clear(elements, frame["canvas_face_assets"]),
+              f"image_count={frame['canvas_face_assets']}")
+
+    layout(frame, "landscape")
+    if frame["canvas_face_assets"]:
+        # Exclude the narrator's samples. Only a fresh signal after playback
+        # of the real recorded clue has begun can pass the second check.
+        client.call("qa.audio_tap", action="clear")
+        time.sleep(.45)
+        clue = client.call("qa.audio_tap", action="status")
+        check("10d-animal-recording", clue["nonzero_frames"] > 1000,
+              f"frames={clue['nonzero_frames']}")
+    client.call("display.orientation_set", mode="portrait")
+    try:
+        client.call("qa.wait_for", portrait=True, viewport_width=800, viewport_height=1280,
+                    canvas_active=True, settled=True, timeout_ms=5000)
+        layout(game_frame(client), "portrait")
+        grab("29a-portrait-quiz", annotate=False, expected_size=(800, 1280), expect_non_black=.03)
+    finally:
+        client.call("display.orientation_set", mode="landscape")
+        client.call("qa.wait_for", portrait=False, viewport_width=1280, viewport_height=800,
+                    canvas_active=True, settled=True, timeout_ms=5000)
+    grab("30-canvas-choice-quiz", annotate=True, expect_non_black=0.01)
+    initial = frame
+    def visible():
+        return [el for el in client.call("qa.ui_tree")["elements"] if str(el.get("id", "")).endswith("opt-touch")]
+    count = len(visible())
+    if not 2 <= count <= 6:
+        raise AssertionError(f"expected 2 to 6 displayed choices, got {count}")
+    for position in range(count):
+        # A wrong answer changes the revision too. A fresh score, rather
+        # than a changed revision, proves that the selected answer counted.
+        ref = visible()[position]["ref"]
+        client.call("qa.act", action="tap", dispatch=dispatch, ref=ref, settle_ms=190)
+        previous = frame
+        frame = game_frame(client, lambda s: s["canvas_session_id"] == initial["canvas_session_id"]
+                           and s["canvas_round_id"] > previous["canvas_round_id"])
+        if frame["canvas_score"] > initial["canvas_score"]:
+            break
+    check("10d-canvas-quiz-touch-and-sfx", frame["canvas_score"] == initial["canvas_score"] + 1
+          and frame["canvas_round_index"] == initial["canvas_round_index"] + 1 and samples > 0,
+          f"score={frame['canvas_score']} index={frame['canvas_round_index']} frames={samples}")
+    stale = game_command(client, initial, "show_hint")
+    hint = game_command(client, frame, "show_hint")
+    advanced = game_frame(client, lambda s: s["canvas_round_id"] > frame["canvas_round_id"])
+    check("10d-canvas-voice-interact", stale.get("status") == "stale_round"
+          and hint.get("status") == "hint_shown" and advanced["canvas_round_id"] == frame["canvas_round_id"] + 1,
+          f"ignored_stale={stale.get('status') == 'stale_round'} revision={advanced['canvas_round_id']}")
+
+
 def run_volume_hud_checks(client, check, grab, record_clip, *, simulator):
     saved = client.call("speaker.volume", action="status")
 
@@ -2748,7 +2858,7 @@ def run_workflows(
                     )
                     client.call("canvas.show", pack_id="builtin-guess-sound")
                     client.call("qa.wait_for", canvas_active=True, timeout_ms=4000)
-                    hint_res = client.call("canvas.interact", command="show_hint", args={})
+                    hint_res = game_command(client, game_frame(client), "show_hint")
                     check("10d-canvas-voice-interact", bool(hint_res.get("ok", True)), f"hint={hint_res.get('ok', True)}")
                     client.call("focus.set", mode="sleep")
                     sleep_canvas = client.call(
@@ -5142,6 +5252,7 @@ def run_workflows(
                 client.call("qa.audio_tap", action="clear")
 
                 def _play_canvas_journey():
+                    prior = client.call("qa.snapshot")
                     play_tree = client.call("qa.ui_tree")
                     quiz_card = next(
                         (el for el in play_tree.get("elements", [])
@@ -5152,64 +5263,28 @@ def run_workflows(
                         client.call("qa.act", action="tap", dispatch=dispatch, ref=quiz_card["ref"], settle_ms=320)
                     else:
                         client.call("canvas.show", pack_id="builtin-guess-sound")
-                    quiz_snap = client.call(
-                        "qa.wait_for",
-                        canvas_active=True,
-                        canvas_template_kind="choice_quiz",
-                        timeout_ms=4000,
-                    )["snapshot"]
-                    grab("30-canvas-choice-quiz", annotate=True, expect_non_black=0.01)
+                    check_game_choices(client, dispatch, check, grab, prior)
 
-                    round_before = int(quiz_snap.get("canvas_round_id", 0))
-                    quiz_tree = client.call("qa.ui_tree")
-                    opt_btns = [
-                        el for el in quiz_tree.get("elements", [])
-                        if str(el.get("id", "")).endswith("opt-touch")
-                    ]
-                    if not opt_btns:
-                        raise RuntimeError("Choice Quiz has no visible opt-touch answer buttons")
-                    after_tap = quiz_snap
-                    for btn in opt_btns:
-                        client.call("qa.act", action="tap", dispatch=dispatch, ref=btn["ref"], settle_ms=220)
-                        after_tap = client.call("qa.snapshot")
-                        if int(after_tap.get("canvas_round_id", 0)) > round_before:
-                            break
-                    tap_stats = client.call("qa.audio_tap", action="status")
-                    check(
-                        "10d-canvas-quiz-touch-and-sfx",
-                        after_tap.get("canvas_active") is True
-                        and int(after_tap.get("canvas_round_id", 0)) > round_before
-                        and int(after_tap.get("canvas_score", 0)) >= 1
-                        and int(tap_stats.get("nonzero_frames", 0)) > 0,
-                        f"round={round_before}->{after_tap.get('canvas_round_id')} score={after_tap.get('canvas_score')} sfx_frames={tap_stats.get('nonzero_frames')}",
-                    )
+                    # Branch by approximate label and advance by position using real
+                    # headless voice turns. The game must stay on its own session.
+                    client.call("canvas.show", pack_id="builtin-duck-story", lang="en")
+                    start = game_frame(client, lambda s: s["canvas_template_kind"] == "spotlight_story")
+                    branch = spoken_game_move(client, "meaddow", start)
+                    ending = spoken_game_move(client, "one", branch)
+                    check("10d-story-voice-choices", branch["canvas_round_index"] == 2
+                          and ending["canvas_round_index"] == 3, "meadow to ending")
+                    grab("30a-canvas-story", annotate=False, expect_non_black=0.03)
 
-                    # Voice/tool steering via canvas.interact.
-                    hint_res = client.call("canvas.interact", command="show_hint", args={})
-                    time.sleep(0.2)
-                    after_hint = client.call("qa.snapshot")
-                    check(
-                        "10d-canvas-voice-interact",
-                        bool(hint_res.get("ok", True))
-                        and int(after_hint.get("canvas_round_id", 0)) >= int(after_tap.get("canvas_round_id", 0)),
-                        f"round={after_hint.get('canvas_round_id')} score={after_hint.get('canvas_score')}",
-                    )
-
-                    # Open Tier-0 Sound Memory Grid, flip two cards, and verify Portrait layout.
-                    client.call("canvas.show", pack_id="builtin-sound-memory")
-                    client.call(
-                        "qa.wait_for",
-                        canvas_active=True,
-                        canvas_template_kind="memory_grid",
-                        timeout_ms=4000,
-                    )
-                    mem_tree = client.call("qa.ui_tree")
-                    mem_cards = [
-                        el for el in mem_tree.get("elements", [])
-                        if str(el.get("id", "")).endswith("mem-touch")
-                    ]
-                    for card_el in mem_cards[:2]:
-                        client.call("qa.act", action="tap", dispatch=dispatch, ref=card_el["ref"], settle_ms=180)
+                    # Flip by speech, then tap a different, freshly located card.
+                    client.call("canvas.show", pack_id="builtin-sound-memory", lang="en")
+                    memory = game_frame(client, lambda s: s["canvas_template_kind"] == "memory_grid")
+                    flipped = spoken_game_move(client, "card number two", memory)
+                    check("10d-memory-spoken-position", flipped.get("canvas_last_card") == 1,
+                          f"selected_index={flipped.get('canvas_last_card')}")
+                    first = next(el for el in client.call("qa.ui_tree")["elements"]
+                                 if str(el.get("id", "")).endswith("mem-touch"))
+                    client.call("qa.act", action="tap", dispatch=dispatch, ref=first["ref"], settle_ms=180)
+                    game_frame(client, lambda s: s["canvas_round_id"] > flipped["canvas_round_id"])
                     grab("31-canvas-memory-grid", annotate=True, expect_non_black=0.05)
 
                     client.call("display.orientation_set", mode="portrait")
@@ -6033,6 +6108,14 @@ def run_workflows(
 
 def run_self_test() -> int:
     """Run offline unit checks for telemetry auditing, pixel diffs, contact sheet, and MP4 encoding."""
+    cards = [dict(id=f"QuackCanvasStage::{kind}", bounds=[x + dx, y, w, h])
+             for x in (0, 220) for kind, dx, y, w, h in (
+                 ("opt-touch", 0, 0, 200, 300), ("quiz-photo", 0, 0, 200, 218),
+                 ("answer-number", 12, 228, 48, 48), ("answer-label", 70, 218, 120, 82))]
+    assert quiz_labels_clear(cards, 2)
+    cards[-1]["bounds"][1] -= 18
+    assert not quiz_labels_clear(cards, 2), "label straddling the photo must fail"
+    assert not quiz_labels_clear(cards[:4], 2), "missing picture must fail"
     # Home can expose the three clock shortcuts before projecting the full grid.
     from unittest.mock import Mock, patch
     grid = [{"id": str(i)} for i in range(11)]

@@ -1,0 +1,30 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="320" viewBox="0 0 400 320">
+  <defs><clipPath id="pond"><circle cx="200" cy="160" r="142"/></clipPath></defs>
+  <g clip-path="url(#pond)">
+    <path fill="#7DD9DF" d="M0 0h400v320H0z"/>
+    <circle cx="116" cy="74" r="27" fill="#FFF5BC"/>
+    <path fill="#257868" d="M0 103q43-67 114 5 37-29 88 2 56-53 100-9 19-25 98-18v89H0"/>
+    <path fill="#2897A8" d="M0 134q160-38 400 0v186H0"/>
+    <path fill="#126888" d="M10 202q107-28 191 0t191 0v118H10"/>
+    <g fill="none" stroke="#8AE1D9" stroke-width="4" stroke-linecap="round">
+      <path d="M56 155h71m-28 13h16m139 0h55m-9 31h64M91 252h48m118 17h38m-119 6h61"/>
+      <ellipse cx="201" cy="219" rx="126" ry="34"/>
+    </g>
+    <path fill="#173B53" d="M41 258q16-57 0-82 38 12 56 64 6-32 35-38-28 37-16 63m176 36q-1-49 35-90l-4 38q25-38 60-39l-3 87"/>
+  </g>
+  <ellipse cx="201" cy="216" rx="106" ry="25" fill="#134758"/>
+  <path fill="#99D566" d="M99 213c-22-34 120-44 174-23 62 24-3 46-82 44-35 0-68-5-82-14l58-11z"/>
+  <path fill="#268755" d="M185 173c-31-26-61-9-50 15 8 18 44 11 52 8m39-25c43-34 64 1 40 19-13 11-32 12-39 6"/>
+  <ellipse cx="201" cy="158" rx="46" ry="47" fill="#6CBD5F"/>
+  <ellipse cx="201" cy="170" rx="33" ry="32" fill="#EFF6AD"/>
+  <path fill="#67B878" d="M151 90c-3-22 10-34 27-34 12 0 21 7 23 16 8-12 23-20 38-12 12 6 15 19 11 34 31 24 8 62-50 62-50 0-83-32-49-66Z"/>
+  <g fill="#FFF9DF"><circle cx="176" cy="81" r="17"/><circle cx="227" cy="81" r="17"/></g>
+  <g fill="#253852"><circle cx="177" cy="80" r="10"/><circle cx="226" cy="80" r="10"/></g>
+  <g fill="#FFFFFF"><circle cx="180" cy="77" r="3"/><circle cx="229" cy="77" r="3"/></g>
+  <g fill="#FFB2A0"><ellipse cx="159" cy="113" rx="11" ry="6"/><ellipse cx="242" cy="113" rx="11" ry="6"/></g>
+  <path d="M177 114q23 25 46 0" fill="#253852" stroke="#253852" stroke-width="6" stroke-linecap="round"/>
+  <g fill="none" stroke="#409C62" stroke-width="12" stroke-linecap="round"><path d="M163 158l-8 17-27-15m108-1 9 26 16 18"/></g>
+  <path d="M115 45v52q-19-5-19 7c0 12 26 8 26-6V59l22-6V39zm168 29v46c-22-4-23 17-8 17 9 0 15-8 15-15V87l23-6v28c-19-2-22 18-8 18 12 0 15-8 15-15V64z" fill="#FFE58C" stroke="#443F50" stroke-width="2"/>
+  <path d="M290 247q-21 4-33-15 15-2 23 5-5-15 5-21 10 7 10 19 6-12 22-10-6 17-27 22" fill="#FF9EB6"/>
+</svg>

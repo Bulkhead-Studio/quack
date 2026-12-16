@@ -65,6 +65,15 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "music::tests::play_joins_an_already_started_prefetch",
     "music::tests::stalled_prefetch",
     "voice::room::",
+    "voice::prompts::",
+    "voice::activity::",
+    "canvas::",
+    "canvas_templates::",
+    "tools::tests::image_provider_is_local_to_the_display_",
+    "cloud_media::xai::",
+    "cloud_media::tests::gemini_",
+    "cloud_media::tests::visual_critic",
+    "cloud_media::tests::openai_images_",
     "voice::countdown::",
     "voice::spoken::",
     "tools::tests::a_timer_mention_is_not",
@@ -81,6 +90,7 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
 CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::",)
 ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitchen_replay_",
                        "quack_bridge::voice::capture_tests::household_replay::",
+                       "quack_bridge::canvas_ui::",
                        "quack_bridge::prefetch::tests::")
 ROOM_VOICE_ARGS = ["cargo", "test", "--locked", "-p", "quack", "--lib", "--no-default-features",
                    "--features", "fbdev,gpu,qa,webrtc-system", "--", *ROOM_VOICE_PREFIXES]

@@ -2718,16 +2718,28 @@ fn choose_sound_thumbnail(candidates: &[PathBuf], focal: [f32; 2]) -> Option<Dec
 }
 
 fn decode_sound_thumbnail(path: &Path, focal: [f32; 2]) -> Option<DecodedRgba> {
+    decode_focused_image(path, SOUND_THUMB_SIZE, focal)
+}
+
+pub(super) fn decode_focused_image(
+    path: &Path,
+    (target_w, target_h): (u32, u32),
+    focal: [f32; 2],
+) -> Option<DecodedRgba> {
     let image = read_pack_image(path)?;
-    let (target_w, target_h) = SOUND_THUMB_SIZE;
     let (width, height) = (image.width(), image.height());
     let crop_w = width.min((height as u64 * target_w as u64 / target_h as u64) as u32).max(1);
     let crop_h = height.min((width as u64 * target_h as u64 / target_w as u64) as u32).max(1);
     let origin = |size: u32, crop: u32, focus: f32| {
         (size as f32 * focus - crop as f32 / 2.0).round().clamp(0.0, (size - crop) as f32) as u32
     };
-    let crop = image.crop_imm(origin(width, crop_w, focal[0]), origin(height, crop_h, focal[1]), crop_w, crop_h);
-    Some(pack_image_rgba(crop, SOUND_THUMB_SIZE))
+    let crop = image.crop_imm(
+        origin(width, crop_w, focal[0]),
+        origin(height, crop_h, focal[1]),
+        crop_w,
+        crop_h,
+    );
+    Some(pack_image_rgba(crop, (target_w, target_h)))
 }
 
 pub(super) fn decode_pack_image(path: &Path, size: (u32, u32)) -> Option<DecodedRgba> {

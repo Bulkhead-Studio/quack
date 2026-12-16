@@ -1,0 +1,22 @@
+Quack synthetic speech
+The original scripts and locally synthesized Opus recordings in this
+directory are supplied under the same MIT license as quack-agent.
+No household recordings, cloned voices, training data or model weights
+are included. Speech is generated from the stock LibriTTS-R 1088 preset.
+
+The reference style comes from LibriTTS-R, Koizumi et al., Interspeech 2023,
+https://www.openslr.org/141/ (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/).
+The project derives from LibriTTS, Zen et al., 2019, and LibriVox recordings.
+The style was encoded by the BlueV3 project. New speech was synthesized,
+trimmed, levelled, filtered at 70 Hz, resampled to 24 kHz and encoded as Opus.
+
+Build inputs (not distributed)
+https://huggingface.co/notmax123/BlueV3-onnx/tree/e9fbcd90b01e0f265c176ce00533bb14fc329944
+https://github.com/maxmelichov/BlueTTS/tree/6ff5ed0cd2df86803fb7054b7ac2b4a051d33795
+BlueV3 3.0.1 at step 702000 uses the Supertonic-3 vocoder from Supertone.
+See LICENSES.md in the model distribution for terms on individual components.
+
+With BlueTTS on PYTHONPATH, CPU ONNX Runtime, NumPy, SoundFile and FFmpeg
+with libopus, run tools/quack-spoken-library.py --rebuild MODEL --out-dir NEW
+to create a candidate library. Use --asr-dir with the pinned recognizer from
+quack-dialogue-eval.py to independently verify decoded speech before adoption.

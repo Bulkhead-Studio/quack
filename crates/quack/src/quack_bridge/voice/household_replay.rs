@@ -1508,3 +1508,166 @@ fn send_duck_intro(session: &ScriptedResultVoiceSession) {
     session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
     session.push_ok(VoiceEvent::TurnComplete);
 }
+
+/// Exercise the actual voice dispatcher, policy, event loop and service. A
+/// provider suggestion is deliberately wrong and arrives before the words.
+#[test]
+fn game_speech_commits_only_the_visible_answer_in_en_he_ru() {
+    for (lang, launch, answer, onward) in [
+        ("en", "Tell me the little duck story", "meaddow", "continue"),
+        ("he", "ספר לי את הרפתקת הברווזון", "תשובה שנייה", "המשך"),
+        (
+            "ru",
+            "Расскажи приключение утёнка",
+            "второй вариант",
+            "дальше",
+        ),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let (core, _core_rx) = std::sync::mpsc::channel();
+        let (ui, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(true);
+        controller.inject_qa_voice(session.clone());
+        let player = Player::headless(48_000);
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core, ui, None)
+            .unwrap();
+        let svc = &controller.runtime().ctx.canvas;
+        let ready = |n: usize| {
+            assert!(
+                wait_until(DEADLINE, || {
+                    let _ = player.render_frames(960, 2);
+                    session.interrupt_calls.load(Ordering::Acquire) >= n
+                        && controller.runtime().ctx.traces.recent(n).len() >= n
+                }),
+                "{lang}: move {n}, interrupts={} active={} progress={} closed={} traces={}",
+                session.interrupt_calls.load(Ordering::Acquire),
+                svc.snapshot().active,
+                svc.snapshot().round_index,
+                session.is_closed(),
+                controller.runtime().ctx.traces.recent(n).len()
+            );
+            let frame = svc.snapshot();
+            assert_eq!(frame.lang, lang);
+            svc.set_render_state(frame.session_id, frame.round_id, "native");
+            assert_eq!(
+                svc.game_revision(),
+                Some((frame.session_id, frame.round_id))
+            );
+            frame
+        };
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(launch.into())));
+        let first = ready(1);
+        assert_eq!(first.round_index, 0);
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "early".into(),
+            name: "canvas_interact".into(),
+            arguments: json!({"command":"choose_branch","args":{"index":0}}),
+        });
+        session.push_ok(VoiceEvent::OutputTranscript("Left".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![71; 4_800]));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(answer.into())));
+        let middle = ready(2);
+        assert_eq!(middle.round_id, first.round_id + 1);
+        assert_eq!(middle.round_index, 2);
+        assert_eq!(middle.score, 1);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(onward.into())));
+        let ending = ready(3);
+        assert_eq!(ending.round_id, middle.round_id + 1);
+        assert_eq!(ending.round_index, 3);
+        assert!(drain_non_empty_captions(&ui_rx).is_empty());
+        assert_eq!(session.interrupt_calls.load(Ordering::Acquire), 3);
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn game_spoken_answer_cannot_spill_onto_a_new_question_after_touch() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let svc = &controller.runtime().ctx.canvas;
+    let frame = svc
+        .open_builtin_or_pack("builtin-guess-sound", "en", None)
+        .unwrap();
+    svc.set_render_state(frame.session_id, frame.round_id, "native");
+    let (core, _core_rx) = std::sync::mpsc::channel();
+    let (ui, _ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(true);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(Player::headless(48_000), core, ui, None)
+        .unwrap();
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscript("option ".into()));
+    assert!(wait_until(DEADLINE, || handle
+        .saw_input_transcript
+        .load(Ordering::Acquire)));
+    svc.game_event(frame.session_id, frame.round_id, "next_round", json!({}))
+        .unwrap();
+    let next = svc.snapshot();
+    svc.set_render_state(next.session_id, next.round_id, "native");
+    assert_eq!(next.round_index, 1);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "option three".into(),
+    )));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "late".into(),
+        name: "canvas_interact".into(),
+        arguments: json!({"command":"select_answer","args":{"index":2}}),
+    });
+    assert!(wait_until(DEADLINE, || session
+        .tool_response_count
+        .load(Ordering::Acquire)
+        == 1));
+    assert_eq!(
+        session.tool_responses.lock().unwrap()[0].2["error"],
+        "choice_unclear"
+    );
+    assert_eq!(svc.snapshot().round_id, next.round_id);
+    assert_eq!(svc.snapshot().score, 0);
+    handle.cancel(&controller);
+}
+
+/// The server may start its answer before the recognizer finishes the
+/// current words. Partial speech can buy time but cannot authorize an effect.
+#[test]
+fn valid_streamed_words_hold_early_audio_until_a_late_final_without_mic_only_permission() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let (core, _core_rx) = std::sync::mpsc::channel();
+    let (ui, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let player = Player::headless(48_000);
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core, ui, None)
+        .unwrap();
+    session.push_ok(VoiceEvent::InputTranscript("What time".into()));
+    session.push_ok(VoiceEvent::OutputTranscript("It is noon.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![101; 9600]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || handle
+        .saw_input_transcript
+        .load(Ordering::Acquire)));
+    std::thread::sleep(Duration::from_millis(1010));
+    assert!(drain_non_empty_captions(&ui_rx).is_empty());
+    assert!(
+        !session.is_closed(),
+        "lost the current words before the final arrived"
+    );
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "What time is it?".into(),
+    )));
+    assert!(wait_until(DEADLINE, || {
+        let _ = player.render_frames(960, 2);
+        !controller.runtime().ctx.traces.recent(1).is_empty()
+    }));
+    let last = &controller.runtime().ctx.traces.recent(1)[0];
+    assert!(last.first_audio_ms.is_some());
+    assert!(last.recognition_wait_ms.is_some_and(|t| t >= 900));
+    assert!(last.tools.is_empty());
+    handle.cancel(&controller);
+}

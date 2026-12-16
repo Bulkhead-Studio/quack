@@ -542,6 +542,8 @@ pub struct CanvasStageView {
     pub has_wpe_frame: bool,
     pub wpe_frame: Image,
     pub story_illustration: Image,
+    pub story_scene: String,
+    pub option_art: Vec<Image>,
     pub options: Vec<CanvasOptionItemView>,
     pub board: BoardView,
 }
@@ -3903,10 +3905,13 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_canvas_has_wpe_frame(self, stage.has_wpe_frame);
                 $m::CompanionWindow::set_quack_canvas_wpe_frame(self, stage.wpe_frame.clone());
                 $m::CompanionWindow::set_quack_canvas_story_illustration(self, stage.story_illustration.clone());
+                $m::CompanionWindow::set_quack_canvas_story_scene(self, stage.story_scene.as_str().into());
                 let options = if stage.template_kind == "board" { &board.rows } else { &stage.options };
                 let rows: Vec<$m::CanvasOptionItem> = options
                     .iter()
-                    .map(|o| $m::CanvasOptionItem {
+                    .enumerate()
+                    .map(|(index, o)| $m::CanvasOptionItem {
+                        art: stage.option_art.get(index).cloned().unwrap_or_default(),
                         id: o.id.as_str().into(),
                         label: o.label.as_str().into(),
                         sublabel: o.sublabel.as_str().into(),

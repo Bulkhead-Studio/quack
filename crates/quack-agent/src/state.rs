@@ -729,6 +729,9 @@ pub struct DeviceSettings {
     /// Preferred live voice provider (`"auto" | "gemini" | "openai_codex" | "xai_grok"`, default `"auto"`).
     #[serde(default = "default_voice_provider")]
     pub voice_provider: String,
+    /// Per-display setting. Never inherited from voice or synchronized across rooms.
+    #[serde(default)]
+    pub image_provider: crate::cloud_media::ImageProviderChoice,
     /// Whether `voice_provider` was explicitly chosen via Companion / `settings.patch` (including `"auto"`).
     #[serde(default)]
     pub voice_provider_explicit: bool,
@@ -863,6 +866,7 @@ impl Default for DeviceSettings {
             monthly_budget_usd: None,
             budget_reset_day: default_budget_reset_day(),
             voice_provider: default_voice_provider(),
+            image_provider: Default::default(),
             voice_provider_explicit: false,
             codex_voice: default_codex_voice(),
             codex_voice_explicit: false,
@@ -940,6 +944,7 @@ pub struct SettingsPatch {
     pub budget_reset_day: Option<u8>,
     /// Live voice provider routing (`"auto" | "gemini" | "openai_codex" | "xai_grok"`).
     pub voice_provider: Option<String>,
+    pub image_provider: Option<crate::cloud_media::ImageProviderChoice>,
     /// Preferred ChatGPT Live voice (`"sol"`, `"arbor"`, `"breeze"`, etc.).
     pub codex_voice: Option<String>,
     /// Preferred Grok Voice (`"ara"`, `"eve"`, `"rex"`, `"sal"`, `"leo"`).
@@ -977,6 +982,7 @@ fn default_true() -> bool {
 
 // Installation settings and legacy pack controls remain available to maintenance tools.
 pub(crate) const MAINTENANCE_SETTINGS: &[&str] = &[
+    "image_provider",
     "active_character_id",
     "lead_character_id",
     "disabled_characters",
@@ -1807,6 +1813,9 @@ impl SettingsStore {
             }
             if let Some(day) = validated_budget_reset_day {
                 cur.budget_reset_day = day;
+            }
+            if let Some(provider) = patch.image_provider {
+                cur.image_provider = provider;
             }
             if let Some(provider) = validated_voice_provider {
                 cur.voice_provider = provider;

@@ -199,16 +199,15 @@ fn sanitize_env_api_key(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Build the production visual provider chain, delegating to the unified
-/// `ChainedVisualProvider::from_state_dir` (Wikimedia + iNaturalist + full 3-tier Gemini
-/// fallback chain + OpenAI Images + optional direct endpoint).
+/// Use the configured Gemini key source for both image generation and review.
 pub(super) fn build_visual_provider(
     state_dir: &Path,
     decisions: Option<Arc<quack_agent::decisions::DecisionSelector>>,
     api_usage: Option<Arc<quack_agent::ApiUsageStore>>,
+    key_env: &str,
 ) -> Result<ChainedVisualProvider, String> {
     Ok(
-        ChainedVisualProvider::from_state_dir_with_usage(state_dir, api_usage)?
+        ChainedVisualProvider::from_state_dir_with_usage_and_env(state_dir, api_usage, key_env)?
             .with_decisions(decisions),
     )
 }
@@ -237,23 +236,24 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
     rt_cfg.screensaver_cache_dir = Some(cfg.state_dir().join("photos-cache"));
     let qa_fixtures_env = qa_fixtures_enabled();
     rt_cfg.screensaver_demo_fixtures = qa_fixtures_env;
-    let decisions = quack_agent::decisions::DecisionSelector::from_config(&cfg.quack.decisions)
-        .map(Arc::new);
-    rt_cfg.visual_provider = Some(Arc::new(build_visual_provider(
-        &data_dir,
-        decisions.clone(),
-        Some(Arc::clone(&api_usage)),
-    )?));
-    rt_cfg.audio_provider = Some(Arc::new(
-        ChainedAudioProvider::from_state_dir(&data_dir)?.with_decisions(decisions.clone()),
-    ));
-    rt_cfg.decisions = decisions;
-    rt_cfg.system2_config = cfg.quack.system2.clone();
+    let decisions =
+        quack_agent::decisions::DecisionSelector::from_config(&cfg.quack.decisions).map(Arc::new);
     let system2_key_env = if cfg.quack.api_key_env.trim().is_empty() {
         "GEMINI_API_KEY".to_string()
     } else {
         cfg.quack.api_key_env.trim().to_string()
     };
+    rt_cfg.set_visual_chain(build_visual_provider(
+        &data_dir,
+        decisions.clone(),
+        Some(Arc::clone(&api_usage)),
+        &system2_key_env,
+    )?)?;
+    rt_cfg.audio_provider = Some(Arc::new(
+        ChainedAudioProvider::from_state_dir(&data_dir)?.with_decisions(decisions.clone()),
+    ));
+    rt_cfg.decisions = decisions;
+    rt_cfg.system2_config = cfg.quack.system2.clone();
     rt_cfg.default_gemini_api_key_env = system2_key_env.clone();
     if rt_cfg.system2_config.enabled
         && rt_cfg.system2_config.sources.is_empty()
@@ -382,7 +382,7 @@ mod tests {
             std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        let chain = build_visual_provider(dir.path(), None, None).unwrap();
+        let chain = build_visual_provider(dir.path(), None, None, "GEMINI_API_KEY").unwrap();
         let names = chain.provider_names();
         assert!(names.contains(&"wikimedia"));
         assert!(names.contains(&"inaturalist"));

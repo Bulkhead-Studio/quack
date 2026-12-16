@@ -4,12 +4,16 @@
 //! Built-in Tier 0/1 Mint HTML/JS mini-game templates, `sounds_bridge`, and Creative HTML sanitizer.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
+use std::io::Read;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::pack_index::PackSearchHit;
 use crate::policy::{check_family_safe, sanitize_text};
+use crate::state::SoundPackEntry;
 
 /// Hard cap (128 KiB) on any rendered or creative HTML Canvas payload.
 pub const MAX_CANVAS_HTML_BYTES: usize = 128 * 1024;
@@ -347,12 +351,17 @@ impl FastPackPayload {
             Self::MemoryGrid(_) => vec![
                 CanvasCommandSpec {
                     name: "flip_card".into(),
-                    description: "Flip a card by 0-based index or pair id.".into(),
-                    args: Some(serde_json::json!({ "index": "integer", "id": "string" })),
+                    description: "Flip one numbered card by 0-based index.".into(),
+                    args: Some(serde_json::json!({ "index": "integer" })),
                 },
                 CanvasCommandSpec {
                     name: "hint_pair".into(),
-                    description: "Briefly highlight one unmatched pair.".into(),
+                    description: "Suggest a card to remember.".into(),
+                    args: None,
+                },
+                CanvasCommandSpec {
+                    name: "replay_sound".into(),
+                    description: "Replay the last face-up card if it has a sound.".into(),
                     args: None,
                 },
                 CanvasCommandSpec {
@@ -369,7 +378,12 @@ impl FastPackPayload {
                 },
                 CanvasCommandSpec {
                     name: "advance".into(),
-                    description: "Continue to the next scene.".into(),
+                    description: "Continue when the scene has at most one path.".into(),
+                    args: None,
+                },
+                CanvasCommandSpec {
+                    name: "replay_sound".into(),
+                    description: "Replay the current scene's sound if available.".into(),
                     args: None,
                 },
                 CanvasCommandSpec {
@@ -1078,80 +1092,6 @@ pub fn render_mint_error_card_html(title: &str, message: &str, lang: &str) -> St
 
 // ---- sounds_bridge: Tier 0 Offline Games Powered by Existing Sounds Packs ----
 
-struct OfflineSoundSeed {
-    id: &'static str,
-    en: &'static str,
-    he: &'static str,
-    ru: &'static str,
-    emoji: &'static str,
-    hint_en: &'static str,
-    hint_he: &'static str,
-    hint_ru: &'static str,
-}
-
-const OFFLINE_SOUND_SEEDS: &[OfflineSoundSeed] = &[
-    OfflineSoundSeed {
-        id: "duck",
-        en: "Duck",
-        he: "ברווז",
-        ru: "Утка",
-        emoji: "🦆",
-        hint_en: "It loves to swim in the pond and says quack!",
-        hint_he: "הוא אוהב לשחות בבריכה ועושה גע-גע!",
-        hint_ru: "Она любит плавать в пруду и говорит кря-кря!",
-    },
-    OfflineSoundSeed {
-        id: "lion",
-        en: "Lion",
-        he: "אריה",
-        ru: "Лев",
-        emoji: "🦁",
-        hint_en: "This big furry cat has a loud roar!",
-        hint_he: "לחתול הגדול הזה יש שאגה חזקה!",
-        hint_ru: "У этой большой кошки очень громкий рык!",
-    },
-    OfflineSoundSeed {
-        id: "dump-truck",
-        en: "Dump Truck",
-        he: "משאית עפר",
-        ru: "Самосвал",
-        emoji: "🚛",
-        hint_en: "A big yellow vehicle with huge wheels!",
-        hint_he: "רכב גדול עם גלגלים ענקיים!",
-        hint_ru: "Большая машина с огромными колёсами!",
-    },
-    OfflineSoundSeed {
-        id: "jet",
-        en: "Jet Plane",
-        he: "מטוס סילון",
-        ru: "Самолёт",
-        emoji: "✈️",
-        hint_en: "It zooms high up above the clouds!",
-        hint_he: "הוא טס גבוה מעל העננים!",
-        hint_ru: "Он летает высоко над облаками!",
-    },
-    OfflineSoundSeed {
-        id: "hammer",
-        en: "Hammer",
-        he: "פטיש",
-        ru: "Молоток",
-        emoji: "🔨",
-        hint_en: "Tap, tap, tap in the workshop!",
-        hint_he: "טוק, טוק, טוק בסדנה!",
-        hint_ru: "Тук-тук-тук в мастерской!",
-    },
-    OfflineSoundSeed {
-        id: "train",
-        en: "Train",
-        he: "רכבת",
-        ru: "Поезд",
-        emoji: "🚂",
-        hint_en: "Choo-choo along the iron tracks!",
-        hint_he: "טו-טו על פסי הרכבת!",
-        hint_ru: "Чух-чух по железным рельсам!",
-    },
-];
-
 fn emoji_for_subject(id_or_subject: &str) -> &'static str {
     let lower = id_or_subject.to_ascii_lowercase();
     if lower.contains("duck") {
@@ -1189,185 +1129,368 @@ fn emoji_for_subject(id_or_subject: &str) -> &'static str {
     }
 }
 
-fn localized_seed_label(seed: &OfflineSoundSeed, lang: &str) -> &'static str {
-    match lang {
-        "he" => seed.he,
-        "ru" => seed.ru,
-        _ => seed.en,
+// A locally cached row can be a seed, an evicted directory, or stale after
+// an upgrade. Use the same contained manifest paths as the playback catalog.
+pub(crate) fn playable_game_pack(id: &str, directory: &str) -> Option<SoundPackEntry> {
+    if !is_safe_slug(id, 64) || directory.is_empty() {
+        return None;
     }
+    let entry = SoundPackEntry::from_pack_dir(Path::new(directory)).ok()?;
+    if entry.id != id {
+        return None;
+    }
+    let playable = entry.takes.iter().any(|take| {
+        let Ok(file) = std::fs::File::open(&take.path) else {
+            return false;
+        };
+        let limit = crate::cloud_media::MAX_AUDIO_BODY_BYTES;
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= limit as u64)
+        {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        if file.take(limit as u64 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > limit {
+            return false;
+        }
+        let Ok(info) = crate::sounds_pipeline::validate_audio_bytes(&bytes) else {
+            return false;
+        };
+        // The native player selects PCM by extension and otherwise requires
+        // Ogg Opus/Vorbis. A header-only Ogg has no sound to guess.
+        if Path::new(&take.path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        {
+            return info.format == "wav";
+        }
+        if !bytes.starts_with(b"OggS") {
+            return false;
+        }
+        let payload = &bytes[27 + usize::from(bytes[26])..];
+        (payload.starts_with(b"OpusHead") || payload.starts_with(b"\x01vorbis"))
+            && payload.windows(4).any(|w| w == b"OggS")
+    });
+    playable.then_some(entry)
 }
 
-fn localized_seed_hint(seed: &OfflineSoundSeed, lang: &str) -> &'static str {
-    match lang {
-        "he" => seed.hint_he,
-        "ru" => seed.hint_ru,
-        _ => seed.hint_en,
-    }
-}
-
-/// Build an offline Tier 0 *"Guess the Sound"* quiz from installed `Sounds` Packs (with graceful
-/// fallback to 4 bundled animal/vehicle rounds when fewer than 2 Sounds Packs exist).
-pub fn build_sounds_quiz_pack(packs: &[PackSearchHit], lang: &str) -> FastPackPayload {
-    let lang = normalize_canvas_lang(lang);
-    let (title, subtitle, prompt_tpl, hint_generic) = match lang {
-        "he" => (
-            "נחשו את הקול",
-            "הקשיבו לצליל ולחצו על התמונה הנכונה",
-            "איזו תמונה מתאימה לקול הזה?",
-            "הקשיבו שוב לקול ונסו לנחש!",
-        ),
-        "ru" => (
-            "Угадай звук",
-            "Послушай звук и нажми на картинку",
-            "Кто или что издаёт этот звук?",
-            "Послушай звук ещё раз и попробуй снова!",
-        ),
-        _ => (
-            "Guess the Sound",
-            "Listen closely and tap the match!",
-            "Which one makes this sound?",
-            "Tap Listen to hear the sound again!",
-        ),
-    };
-
-    let valid_packs: Vec<&PackSearchHit> = packs
+fn installed_sounds(
+    packs: &[PackSearchHit],
+    lang: &str,
+    animals: bool,
+    limit: usize,
+) -> Vec<MemoryPair> {
+    let mut seen = HashSet::new();
+    let mut labels = HashSet::new();
+    packs
         .iter()
-        .filter(|p| is_safe_slug(&p.canonical_id, 64) && check_family_safe(&p.title).is_ok())
-        .take(6)
-        .collect();
-
-    let rounds = if valid_packs.len() >= 2 {
-        let round_count = valid_packs.len().min(4);
-        let choice_count = valid_packs.len().min(4);
-        (0..round_count)
-            .map(|ridx| {
-                let target = valid_packs[ridx];
-                let mut choices = Vec::with_capacity(choice_count);
-                for offset in 0..choice_count {
-                    let pick = valid_packs[(ridx + offset) % valid_packs.len()];
-                    choices.push(ChoiceOption {
-                        id: pick.canonical_id.clone(),
-                        label: sanitize_text(&pick.title, 60),
-                        sublabel: String::new(),
-                        emoji: emoji_for_subject(&pick.canonical_id).to_string(),
-                        image_uri: Some(format!("quack-asset://sounds/{}/thumb", pick.canonical_id)),
-                        audio_cue: Some(format!("sound:{}", pick.canonical_id)),
-                    });
-                }
-                // Rotate choices deterministically so the correct answer isn't always slot 0.
-                if !choices.is_empty() {
-                    let rot = (ridx + 1) % choices.len();
-                    choices.rotate_left(rot);
-                }
-                let seed_hint = OFFLINE_SOUND_SEEDS
-                    .iter()
-                    .find(|s| s.id == target.canonical_id)
-                    .map(|s| localized_seed_hint(s, lang))
-                    .unwrap_or(hint_generic);
-                QuizRound {
-                    id: format!("round-{}", ridx + 1),
-                    prompt: prompt_tpl.to_string(),
-                    hint: seed_hint.to_string(),
-                    audio_cue: Some(format!("sound:{}", target.canonical_id)),
-                    image_uri: None,
-                    choices,
-                    correct_choice_id: target.canonical_id.clone(),
-                }
+        .filter(|p| {
+            p.local_cached
+                && (!animals || p.category == "animals")
+                && check_family_safe(&p.title).is_ok()
+        })
+        .filter_map(|hit| {
+            let id = &hit.canonical_id;
+            let entry = playable_game_pack(id, hit.local_path.as_deref()?)?;
+            if animals && entry.category.as_deref().is_some_and(|c| c != "animals") {
+                return None;
+            }
+            let label = sanitize_text(&entry.title_for_lang(lang), 60);
+            let key = crate::pack_index::normalize_exact_phrase(&label);
+            if key.is_empty()
+                || check_family_safe(&label).is_err()
+                || !seen.insert(id)
+                || !labels.insert(key)
+            {
+                return None;
+            }
+            Some(MemoryPair {
+                id: id.clone(),
+                label,
+                emoji: emoji_for_subject(id).into(),
+                image_uri: hit
+                    .thumb_path
+                    .as_ref()
+                    .filter(|p| Path::new(p).is_file())
+                    .map(|_| format!("quack-asset://sounds/{id}/thumb")),
+                audio_cue: Some(format!("sound:{id}")),
             })
-            .collect()
-    } else {
-        (0..4)
-            .map(|ridx| {
-                let target = &OFFLINE_SOUND_SEEDS[ridx];
-                let mut choices: Vec<ChoiceOption> = (0..4)
-                    .map(|cidx| {
-                        let s = &OFFLINE_SOUND_SEEDS[(ridx + cidx) % 4];
-                        ChoiceOption {
-                            id: s.id.to_string(),
-                            label: localized_seed_label(s, lang).to_string(),
-                            sublabel: String::new(),
-                            emoji: s.emoji.to_string(),
-                            image_uri: None,
-                            audio_cue: Some(format!("sound:{}", s.id)),
-                        }
-                    })
-                    .collect();
-                let rot = (ridx + 1) % choices.len();
-                choices.rotate_left(rot);
-                QuizRound {
-                    id: format!("round-{}", ridx + 1),
-                    prompt: prompt_tpl.to_string(),
-                    hint: localized_seed_hint(target, lang).to_string(),
-                    audio_cue: Some(format!("sound:{}", target.id)),
-                    image_uri: None,
-                    choices,
-                    correct_choice_id: target.id.to_string(),
-                }
-            })
-            .collect()
-    };
-
-    FastPackPayload::ChoiceQuiz(ChoiceQuizPack {
-        title: title.to_string(),
-        subtitle: subtitle.to_string(),
-        lang: lang.to_string(),
-        age_band: "early".to_string(),
-        host_mode: "co_host".to_string(),
-        character_id: Some("alfred".to_string()),
-        rounds,
-    })
+        })
+        .take(limit)
+        .collect()
 }
 
-/// Build an offline Tier 0 *"Sound Memory"* matching pairs board from installed `Sounds` Packs
-/// (with graceful 4-pair offline fallback when fewer than 2 Sounds Packs exist).
+fn local<'a>(lang: &str, en: &'a str, he: &'a str, ru: &'a str) -> &'a str {
+    match lang {
+        "he" => he,
+        "ru" => ru,
+        _ => en,
+    }
+}
+
+/// The picker still has a listening game on a fresh install. These are
+/// the actual one-, two-, three- and four-note native cues, never animals.
+fn music_patterns(lang: &str) -> Vec<MemoryPair> {
+    [
+        ("tap", "Single beep", "צליל יחיד", "Один звук"),
+        ("flip", "Quick pair", "זוג מהיר", "Два коротких звука"),
+        ("correct", "Rising trio", "שלישייה עולה", "Три звука вверх"),
+        (
+            "win",
+            "Four-note fanfare",
+            "ארבעה צלילי ניצחון",
+            "Четыре звука фанфар",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (cue, en, he, ru))| MemoryPair {
+        id: format!("pattern-{}", i + 1),
+        label: local(lang, en, he, ru).into(),
+        emoji: "🎵".into(),
+        image_uri: None,
+        audio_cue: Some(cue.into()),
+    })
+    .collect()
+}
+
+fn animal_hint(pair: &MemoryPair, lang: &str) -> String {
+    match pair.id.as_str() {
+        "duck" => local(
+            lang,
+            "It paddles on a pond.",
+            "הוא שוחה בבריכה.",
+            "Она плавает в пруду.",
+        ),
+        "lion" => local(
+            lang,
+            "The male has a mane.",
+            "לזכר יש רעמה.",
+            "У самца есть грива.",
+        ),
+        "elephant" => local(
+            lang,
+            "It drinks with a trunk.",
+            "הוא שותה בעזרת חדק.",
+            "Он пьёт с помощью хобота.",
+        ),
+        "cat" => local(
+            lang,
+            "It purrs when content.",
+            "הוא מגרגר כשנעים לו.",
+            "Он мурлычет от удовольствия.",
+        ),
+        "dog" => local(
+            lang,
+            "It wags its tail to greet you.",
+            "הוא מכשכש בזנב כשהוא שמח.",
+            "Она виляет хвостом при встрече.",
+        ),
+        "cow" => local(
+            lang,
+            "It gives us milk.",
+            "היא נותנת לנו חלב.",
+            "Она даёт нам молоко.",
+        ),
+        _ => {
+            let first = pair
+                .label
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .unwrap_or_default();
+            return match lang {
+                "he" => format!("השם מתחיל באות {first}."),
+                "ru" => format!("Первая буква — {first}."),
+                _ => format!("The name starts with {first}."),
+            };
+        }
+    }
+    .into()
+}
+
+pub(crate) fn sound_opening(quiz: &ChoiceQuizPack) -> Option<(String, usize)> {
+    let first = quiz.rounds.first()?;
+    let slot = first
+        .choices
+        .iter()
+        .position(|c| c.id == first.correct_choice_id)?;
+    Some((first.correct_choice_id.clone(), slot))
+}
+
+/// Each position is correct once per set. Shuffle the questions, the slots
+/// and the distractors independently so the next answer is never a fixed shift.
+pub(crate) fn deal_sound_quiz(quiz: &mut ChoiceQuizPack, previous: Option<&(String, usize)>) {
+    let shuffle = RandomState::new();
+    quiz.rounds
+        .sort_by_cached_key(|r| shuffle.hash_one(&r.correct_choice_id));
+    let count = quiz.rounds.len();
+    let mut slots: Vec<_> = (0..count).collect();
+    slots.sort_by_cached_key(|slot| shuffle.hash_one(slot));
+    if let Some((id, slot)) = previous
+        && count > 1
+    {
+        if quiz.rounds[0].correct_choice_id == *id {
+            quiz.rounds.swap(0, 1);
+        }
+        if slots[0] == *slot {
+            slots.swap(0, 1);
+        }
+    }
+    for (round, slot) in quiz.rounds.iter_mut().zip(slots) {
+        round
+            .choices
+            .sort_by_cached_key(|c| shuffle.hash_one((&round.id, &c.id)));
+        if let Some(i) = round
+            .choices
+            .iter()
+            .position(|c| c.id == round.correct_choice_id)
+            && slot < round.choices.len()
+        {
+            round.choices.swap(i, slot);
+        }
+    }
+}
+
+/// Build the picker activity. Explicit requests for animals use the fallible
+/// variant so they cannot silently switch to music.
+pub fn build_sounds_quiz_pack(packs: &[PackSearchHit], lang: &str) -> FastPackPayload {
+    sounds_quiz(packs, lang, false, None).expect("picker has built-in musical patterns")
+}
+
+pub(crate) fn sounds_quiz(
+    packs: &[PackSearchHit],
+    lang: &str,
+    animals_only: bool,
+    previous: Option<&(String, usize)>,
+) -> Result<FastPackPayload, String> {
+    let lang = normalize_canvas_lang(lang);
+    let mut sounds = installed_sounds(packs, lang, true, 4);
+    let animals = sounds.len() >= 2;
+    if !animals && animals_only {
+        return Err(local(
+            lang,
+            "The animal quiz needs at least two installed animal sounds.",
+            "לחידון החיות דרושים לפחות שני קולות של חיות מותקנים.",
+            "Для викторины нужны как минимум два установленных звука животных.",
+        )
+        .into());
+    }
+    let (title, subtitle, prompt) = if animals {
+        (
+            local(lang, "Guess the Sound", "נחשו את הקול", "Угадай звук"),
+            local(
+                lang,
+                "Listen, then say a name or number, or tap.",
+                "הקשיבו, אמרו שם או מספר או לחצו על התשובה.",
+                "Послушай и назови животное или номер либо нажми на ответ.",
+            ),
+            local(
+                lang,
+                "Which animal makes this sound?",
+                "איזו חיה משמיעה את הקול הזה?",
+                "Какое животное издаёт этот звук?",
+            ),
+        )
+    } else {
+        sounds = music_patterns(lang);
+        (
+            local(
+                lang,
+                "Musical Patterns",
+                "דפוסים מוזיקליים",
+                "Музыкальные узоры",
+            ),
+            local(
+                lang,
+                "Too few animal sounds. Listen and count the notes.",
+                "עדיין אין מספיק קולות של חיות. ספרו את הצלילים.",
+                "Пока мало звуков животных. Сосчитай ноты.",
+            ),
+            local(
+                lang,
+                "Which tune did you hear?",
+                "איזו מנגינה שמעתם?",
+                "Какая мелодия прозвучала?",
+            ),
+        )
+    };
+    let choices: Vec<_> = sounds
+        .iter()
+        .map(|p| ChoiceOption {
+            id: p.id.clone(),
+            label: p.label.clone(),
+            sublabel: String::new(),
+            emoji: p.emoji.clone(),
+            image_uri: p.image_uri.clone(),
+            audio_cue: None,
+        })
+        .collect();
+    let rounds = sounds
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| QuizRound {
+            id: format!("round-{}", idx + 1),
+            prompt: prompt.into(),
+            hint: if animals {
+                animal_hint(p, lang)
+            } else {
+                local(
+                    lang,
+                    "Listen again and tap along with each note.",
+                    "הקשיבו שוב והקישו עם כל צליל.",
+                    "Послушай ещё раз и хлопни на каждую ноту.",
+                )
+                .into()
+            },
+            audio_cue: p.audio_cue.clone(),
+            image_uri: None,
+            choices: choices.clone(),
+            correct_choice_id: p.id.clone(),
+        })
+        .collect();
+    let mut quiz = ChoiceQuizPack {
+        title: title.into(),
+        subtitle: subtitle.into(),
+        lang: lang.into(),
+        age_band: "early".into(),
+        host_mode: "co_host".into(),
+        character_id: Some("alfred".into()),
+        rounds,
+    };
+    deal_sound_quiz(&mut quiz, previous);
+    Ok(FastPackPayload::ChoiceQuiz(quiz))
+}
+
+/// Deal only sounds with playable takes. The same named musical patterns
+/// serve as an offline memory game when the library has fewer than two.
 pub fn build_sounds_memory_pack(packs: &[PackSearchHit], lang: &str) -> FastPackPayload {
     let lang = normalize_canvas_lang(lang);
-    let (title, subtitle) = match lang {
-        "he" => ("זיכרון קולות", "הפכו קלפים ומצאו את הזוגות!"),
-        "ru" => ("Звуковая память", "Открывай карточки и найди пары!"),
-        _ => ("Sound Memory", "Flip cards and find matching pairs!"),
-    };
-
-    let valid_packs: Vec<&PackSearchHit> = packs
-        .iter()
-        .filter(|p| is_safe_slug(&p.canonical_id, 64) && check_family_safe(&p.title).is_ok())
-        .take(6)
-        .collect();
-
-    let pairs = if valid_packs.len() >= 3 {
-        let count = if valid_packs.len() >= 6 { 6 } else { 3 };
-        valid_packs
-            .into_iter()
-            .take(count)
-            .map(|p| MemoryPair {
-                id: p.canonical_id.clone(),
-                label: sanitize_text(&p.title, 50),
-                emoji: emoji_for_subject(&p.canonical_id).to_string(),
-                image_uri: Some(format!("quack-asset://sounds/{}/thumb", p.canonical_id)),
-                audio_cue: Some(format!("sound:{}", p.canonical_id)),
-            })
-            .collect()
+    let mut pairs = installed_sounds(packs, lang, false, 6);
+    let title = if pairs.len() >= 2 {
+        local(lang, "Sound Memory", "זיכרון קולות", "Звуковая память")
     } else {
-        OFFLINE_SOUND_SEEDS
-            .iter()
-            .take(4)
-            .map(|s| MemoryPair {
-                id: s.id.to_string(),
-                label: localized_seed_label(s, lang).to_string(),
-                emoji: s.emoji.to_string(),
-                image_uri: None,
-                audio_cue: Some(format!("sound:{}", s.id)),
-            })
-            .collect()
+        pairs = music_patterns(lang);
+        local(
+            lang,
+            "Musical Memory",
+            "זיכרון מוזיקלי",
+            "Музыкальная память",
+        )
     };
-
     FastPackPayload::MemoryGrid(MemoryGridPack {
-        title: title.to_string(),
-        subtitle: subtitle.to_string(),
-        lang: lang.to_string(),
-        age_band: "early".to_string(),
-        host_mode: "sfx_only".to_string(),
-        character_id: Some("alfred".to_string()),
+        title: title.into(),
+        subtitle: local(
+            lang,
+            "Say a card number or tap. Find matching sounds!",
+            "אמרו מספר קלף או לחצו ומצאו זוגות של צלילים!",
+            "Назови номер карточки или нажми на неё. Найди пары звуков!",
+        )
+        .into(),
+        lang: lang.into(),
+        age_band: "early".into(),
+        host_mode: "sfx_only".into(),
+        character_id: Some("alfred".into()),
         pairs,
     })
 }
@@ -1376,7 +1499,7 @@ pub fn build_sounds_memory_pack(packs: &[PackSearchHit], lang: &str) -> FastPack
 /// in EN, HE, or RU.
 pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
     let lang = normalize_canvas_lang(lang);
-    let (title, subtitle, scenes) = match lang {
+    let (title, subtitle, mut scenes) = match lang {
         "he" => (
             "הרפתקת הברווזון הקטן",
             "בחרו לאן הברווזון ייצא היום",
@@ -1387,7 +1510,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                     body: "הברווזון הקטן מתעורר ושומע צחוק רך ברוח. הוא רוצה לצאת להרפתקה קטנה! לאן כדאי לו ללכת קודם?".into(),
                     emoji: "🦆".into(),
                     image_uri: None,
-                    audio_cue: Some("sound:duck".into()),
+                    audio_cue: None,
                     choices: vec![
                         StoryChoice {
                             id: "pond".into(),
@@ -1452,7 +1575,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                     body: "Маленький утёнок проснулся и услышал весёлый ветерок. Он хочет отправиться в приключение! Куда пойдём сначала?".into(),
                     emoji: "🦆".into(),
                     image_uri: None,
-                    audio_cue: Some("sound:duck".into()),
+                    audio_cue: None,
                     choices: vec![
                         StoryChoice {
                             id: "pond".into(),
@@ -1517,7 +1640,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                     body: "The little duck wakes up and hears a gentle breeze whispering through the reeds. Where should our adventure begin?".into(),
                     emoji: "🦆".into(),
                     image_uri: None,
-                    audio_cue: Some("sound:duck".into()),
+                    audio_cue: None,
                     choices: vec![
                         StoryChoice {
                             id: "pond".into(),
@@ -1574,6 +1697,16 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
         ),
     };
 
+    for scene in &mut scenes {
+        let key = if scene.id == "start" {
+            "story"
+        } else {
+            &scene.id
+        };
+        if let Some((text, _)) = crate::voice::prompts::game(lang, key) {
+            scene.body = text.into();
+        }
+    }
     FastPackPayload::SpotlightStory(SpotlightStoryPack {
         title: title.to_string(),
         subtitle: subtitle.to_string(),
@@ -1589,49 +1722,32 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
 mod tests {
     use super::*;
 
-    fn sample_sound_hit(id: &str, title: &str) -> PackSearchHit {
-        PackSearchHit {
-            canonical_id: id.into(),
-            subject: id.into(),
-            title: title.into(),
-            category: "animals".into(),
-            qualifier: None,
-            variant_labels: Vec::new(),
-            duration_ms: 2_000,
-            play_count: 1,
-            created_at_unix: 1,
-            local_cached: true,
-            archived: false,
-            generated: false,
-            pinned: true,
-            size_bytes: 100_000,
-            last_played_at: 1,
-            local_path: Some(format!("packs/{id}")),
-            thumb_path: Some(format!("packs/{id}/thumb.jpg")),
-            archive_uri: None,
-            visual_format: "jpeg".into(),
-            audio_format: "wav".into(),
-        }
-    }
-
     #[test]
-    fn sounds_bridge_builds_valid_quiz_and_memory_with_real_and_empty_packs() {
-        let hits = vec![
-            sample_sound_hit("duck", "Duck"),
-            sample_sound_hit("lion", "Lion"),
-            sample_sound_hit("dump-truck", "Dump Truck"),
-            sample_sound_hit("jet", "Jet Plane"),
-        ];
+    fn sounds_bridge_has_playable_musical_fallback_and_no_phantom_animals() {
+        let hits = crate::pack_index::PackIndex::open_in_memory()
+            .unwrap()
+            .list_library(20)
+            .unwrap();
         let quiz = build_sounds_quiz_pack(&hits, "en");
-        validate_fast_pack(&quiz).expect("real sounds quiz valid");
-        let quiz_html = render_template_html(&quiz).expect("quiz html renders");
-        assert!(quiz_html.contains("quack-asset://sounds/duck/thumb"));
-        assert!(quiz_html.contains("default-src 'none'"));
-
+        let html = render_template_html(&quiz).unwrap();
+        assert!(!html.contains("quack-asset://sounds/"));
+        assert!(html.contains("default-src 'none'"));
+        let FastPackPayload::ChoiceQuiz(q) = quiz else {
+            panic!()
+        };
+        assert_eq!(q.title, "Musical Patterns");
+        assert_eq!(q.rounds.len(), 4);
+        for round in q.rounds {
+            assert!(matches!(
+                round.audio_cue.as_deref(),
+                Some("tap" | "flip" | "correct" | "win")
+            ));
+            assert!(round.choices.iter().all(|c| c.audio_cue.is_none()));
+        }
         let mem = build_sounds_memory_pack(&hits, "he");
-        validate_fast_pack(&mem).expect("real sounds memory valid");
-        let mem_html = render_template_html(&mem).expect("memory html renders");
+        let mem_html = render_template_html(&mem).unwrap();
         assert!(mem_html.contains("dir=\"rtl\""));
+        assert!(!mem_html.contains("sound:duck"));
 
         let fallback_quiz = build_sounds_quiz_pack(&[], "ru");
         validate_fast_pack(&fallback_quiz).expect("fallback quiz valid");

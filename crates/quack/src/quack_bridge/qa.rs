@@ -56,7 +56,19 @@ impl QuackUiDriver {
                 self.controller.runtime.ctx.screensaver.qr_fixture_url()
             );
         }
-        value["canvas_round_id"] = json!(self.controller.runtime.ctx.canvas.snapshot().round_id);
+        let frame = self.controller.runtime.ctx.canvas.snapshot();
+        value["canvas_round_id"] = json!(frame.round_id);
+        value["canvas_round_index"] = json!(frame.round_index);
+        value["canvas_session_id"] = json!(frame.session_id);
+        let (started, spoken, unavailable, art) = self.canvas.game_audio_stats();
+        value["canvas_narration_starts"] = json!(spoken);
+        value["canvas_game_completed"] = json!(frame.completed);
+        value["canvas_game_ready"] =
+            json!(self.controller.runtime.ctx.canvas.game_revision().is_some());
+        value["canvas_last_card"] = json!(frame.latest_ui_state["index"].as_u64());
+        value["canvas_clue_starts"] = json!(started);
+        value["canvas_clue_unavailable"] = json!(unavailable);
+        value["canvas_face_assets"] = json!(art);
         value["canvas_wpe_active"] = json!(self.canvas.wpe_active());
         value["voice_inbox_pending"] = json!(self.controller.runtime.ctx.voice_inbox.pending_count());
         let p_snap = self.auto_presence.snapshot();

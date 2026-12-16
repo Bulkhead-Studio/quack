@@ -248,10 +248,41 @@ impl SceneSelection {
     }
 }
 
+#[async_trait]
+impl crate::canvas::picture::PictureSource for std::sync::Weak<RuntimeContext> {
+    async fn render(
+        &self,
+        brief: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, crate::sounds_pipeline::SoundCreateFailure> {
+        use crate::sounds_pipeline::SoundCreateFailure;
+        let ctx = self.upgrade().ok_or(SoundCreateFailure::Cancelled)?;
+        let terms = ctx.private_visual_terms();
+        let pipeline = Arc::clone(&ctx.sounds_pipeline);
+        drop(ctx);
+        let picture = pipeline
+            .generate_image(brief, &terms, &|| cancel.load(Ordering::Acquire))
+            .await?;
+        Ok(picture.bytes)
+    }
+}
+
 impl RuntimeContext {
+    fn private_visual_terms(&self) -> Vec<String> {
+        let peers = self.family_link.list_peers_redacted();
+        self.room
+            .iter()
+            .cloned()
+            .chain(std::iter::once(self.family_link.unit_name()))
+            .chain(peers.into_iter().map(|p| p.name))
+            .filter(|value| !value.trim().is_empty())
+            .collect()
+    }
+
     /// Atomically rebuild and hot-reload [`System2Router`] from `<state_dir>/ai-config.json`,
     /// saved credentials in `ai-auth.json`, and the static `quack.toml` System 2 base config.
     pub fn reload_system2_from_disk(&self) -> Result<u64, String> {
+        self.sounds_pipeline.reload_visual_config();
         let runtime_ai = crate::ai_config::load_ai_config_readonly(&self.data_dir);
         let effective = runtime_ai.build_effective_system2_config(
             &self.system2_base_config,
@@ -1504,6 +1535,7 @@ pub struct QuackRuntimeConfig {
     pub cameras_config: crate::cameras::CamerasConfig,
     pub pack_budget: PackBudget,
     pub visual_provider: Option<Arc<dyn VisualProvider>>,
+    visual_runtime: crate::cloud_media::xai::Context,
     pub audio_provider: Option<Arc<dyn AudioProvider>>,
     pub decisions: Option<Arc<crate::decisions::DecisionSelector>>,
     pub character_provider: Option<Arc<dyn CharacterKitProvider>>,
@@ -1521,6 +1553,29 @@ pub struct QuackRuntimeConfig {
 }
 
 impl QuackRuntimeConfig {
+    /// Bind the live account and owner choice only after runtime construction.
+    /// The weak link avoids a cycle through the media pipeline.
+    pub fn set_visual_chain(
+        &mut self,
+        chain: crate::cloud_media::ChainedVisualProvider,
+    ) -> Result<(), String> {
+        let runtime = self.visual_runtime.clone();
+        let xai = Arc::new(crate::cloud_media::xai::Images::new(runtime.clone())?);
+        let selection = Arc::new(move || {
+            runtime
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|ctx| ctx.settings.get().image_provider)
+                .unwrap_or_default()
+        });
+        self.visual_provider = Some(Arc::new(
+            chain
+                .with_image_providers(selection, Some(xai.clone()))
+                .with_alternate_critic(xai),
+        ));
+        Ok(())
+    }
+
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
@@ -1543,6 +1598,7 @@ impl QuackRuntimeConfig {
             cameras_config: crate::cameras::CamerasConfig::default(),
             pack_budget: PackBudget::default(),
             visual_provider: None,
+            visual_runtime: Default::default(),
             audio_provider: None,
             decisions: None,
             character_provider: None,
@@ -2111,6 +2167,10 @@ impl QuackRuntime {
             voice_runtime_status: std::sync::RwLock::new(VoiceRuntimeStatus::default()),
             ai_flock_sync_hook: std::sync::RwLock::new(None),
         });
+        let _ = cfg.visual_runtime.set(Arc::downgrade(&runtime_ctx));
+        runtime_ctx
+            .canvas
+            .set_picture_source(Arc::new(Arc::downgrade(&runtime_ctx)));
         if cfg.strict_disk_packs {
             runtime_ctx.reconcile_sound_packs(&packs_root)?;
         }
@@ -2780,10 +2840,14 @@ impl QuackRuntime {
                 .map(|s| format!("ui_state={s}"))
                 .unwrap_or_default();
         };
+        if cs.completed && !matches!(payload, crate::canvas_templates::FastPackPayload::Board(_)) {
+            let [again, done] = cs.finish_choices();
+            return format!("completed=true choices=[1:{again}, 2:{done}]");
+        }
         let idx = cs.round_index as usize;
         let base = match payload {
             crate::canvas_templates::FastPackPayload::ChoiceQuiz(q) => {
-                let Some(round) = q.rounds.get(idx).or_else(|| q.rounds.first()) else {
+                let Some(round) = q.rounds.get(idx) else {
                     return ui_state_summary
                         .map(|s| format!("ui_state={s}"))
                         .unwrap_or_default();
@@ -2793,9 +2857,10 @@ impl QuackRuntime {
                     .choices
                     .iter()
                     .take(6)
-                    .map(|c| {
+                    .enumerate()
+                    .map(|(i, c)| {
                         let lbl = crate::policy::redact_live_context_text(&c.label, 24);
-                        format!("{}:{lbl}", crate::policy::sanitize_text(&c.id, 64))
+                        format!("{}:{lbl}", i + 1)
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -2807,23 +2872,24 @@ impl QuackRuntime {
                 }
             }
             crate::canvas_templates::FastPackPayload::MemoryGrid(m) => {
-                let labels = m
-                    .pairs
+                // Face-down card labels and the permutation are private to the game.
+                // Only the numbering shown on the board is valid speech evidence.
+                let open = cs
+                    .memory_revealed
                     .iter()
-                    .take(8)
-                    .map(|p| crate::policy::redact_live_context_text(&p.label, 24))
+                    .filter(|i| **i < m.pairs.len() * 2)
+                    .map(|i| (i + 1).to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                let bounded_labels = crate::policy::redact_live_context_text(&labels, 180);
                 format!(
-                    "revealed={}, matched={}/{}, pairs=[{bounded_labels}]",
-                    cs.memory_revealed.len(),
+                    "cards=1..{}, face_up=[{open}], matched={}/{}",
+                    m.pairs.len() * 2,
                     cs.memory_matched.len() / 2,
                     m.pairs.len()
                 )
             }
             crate::canvas_templates::FastPackPayload::SpotlightStory(s) => {
-                let Some(scene) = s.scenes.get(idx).or_else(|| s.scenes.first()) else {
+                let Some(scene) = s.scenes.get(idx) else {
                     return ui_state_summary
                         .map(|s| format!("ui_state={s}"))
                         .unwrap_or_default();
@@ -2834,9 +2900,10 @@ impl QuackRuntime {
                     .choices
                     .iter()
                     .take(4)
-                    .map(|c| {
+                    .enumerate()
+                    .map(|(i, c)| {
                         let lbl = crate::policy::redact_live_context_text(&c.label, 24);
-                        format!("{}:{lbl}", crate::policy::sanitize_text(&c.id, 64))
+                        format!("{}:{lbl}", i + 1)
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -3454,6 +3521,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     Ok(json!({
                         "diagnostics": diag,
                         "sound_creation": c.sounds_pipeline.creation_stats(),
+                        "picture_creation": c.canvas.picture_stats(),
                         "session": c.sessions.status(),
                         "api_usage": c.api_usage.summary(),
                     }))
@@ -3825,6 +3893,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         monthly_budget_usd,
                         monthly_budget_clear,
                         budget_reset_day,
+                        image_provider: args.get("image_provider").map(|value| {
+                            serde_json::from_value(value.clone()).map_err(|_|tool_err(
+                                "image_provider must be auto, gemini, openai, or xai"))
+                        }).transpose()?,
                         voice_provider: args
                             .get("voice_provider")
                             .and_then(Value::as_str)
@@ -5861,6 +5933,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .create_and_wait_with_metadata(subject, qualifier, pinned, metadata)
                             .await
                             .map_err(tool_err)?;
+                        if matches!(rec.state, crate::sounds_pipeline::CreateJobState::Failed
+                            | crate::sounds_pipeline::CreateJobState::Cancelled) {
+                            let code=rec.failure_code.map(|f|f.code()).unwrap_or("creation_failed");
+                            return Err(tool_err(code));
+                        }
                         Ok(json!({ "job": rec, "coalesced": false, "reply_lang": reply_lang }))
                     } else {
                         let (rec, coalesced) = c
@@ -5986,22 +6063,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         ));
                     };
 
-                    // Strip household room / unit / peer identifiers before cloud prompt egress.
-                    let mut blocked_pii: Vec<String> = Vec::new();
-                    if let Some(ref room) = c.room
-                        && !room.trim().is_empty()
-                    {
-                        blocked_pii.push(room.trim().to_string());
-                    }
-                    let unit_name = c.family_link.unit_name();
-                    if !unit_name.trim().is_empty() {
-                        blocked_pii.push(unit_name.trim().to_string());
-                    }
-                    for peer in c.family_link.list_peers_redacted() {
-                        if !peer.name.trim().is_empty() {
-                            blocked_pii.push(peer.name.trim().to_string());
-                        }
-                    }
+                    let blocked_pii = c.private_visual_terms();
 
                     // Fence presentation ownership BEFORE the async cloud edit call so a slow remix
                     // can NEVER restart playback after Stop, barge-in, or navigation.
@@ -13136,6 +13198,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_provider_is_local_to_the_display_typed_and_independent_of_voice() {
+        use crate::cloud_media::ImageProviderChoice;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let original = rt.ctx.settings.get();
+        assert_eq!(original.image_provider, ImageProviderChoice::Auto);
+        for invalid in ["openai_codex", "xai_grok", "unrecognized"] {
+            let rejected = rt
+                .invoke(
+                    CallerPrincipal::MaintainerCli,
+                    "settings.patch",
+                    json!({"image_provider":invalid}),
+                )
+                .await;
+            assert!(!rejected.ok);
+        }
+        for principal in [CallerPrincipal::FamilyVoice, CallerPrincipal::FamilyPeer] {
+            let rejected = rt
+                .invoke(principal, "settings.patch", json!({"image_provider":"xai"}))
+                .await;
+            assert!(!rejected.ok);
+        }
+        for pin in ["gemini", "openai", "auto", "xai"] {
+            let res = rt
+                .invoke(
+                    CallerPrincipal::MaintainerCli,
+                    "settings.patch",
+                    json!({"image_provider":pin}),
+                )
+                .await;
+            assert!(res.ok, "route {pin}");
+            let settings = rt.ctx.settings.get();
+            assert_eq!(json!(settings.image_provider), pin);
+            assert_eq!(original.voice_provider, settings.voice_provider);
+            assert_eq!(
+                original.voice_provider_explicit,
+                settings.voice_provider_explicit
+            );
+            assert_eq!(original.home_overrides, settings.home_overrides);
+        }
+        assert!(
+            !rt.invoke(CallerPrincipal::FamilyVoice, "settings.undo", json!({}))
+                .await
+                .ok
+        );
+        let reopened = SettingsStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.get().image_provider, ImageProviderChoice::Xai);
+        let mut legacy = json!(original);
+        legacy.as_object_mut().unwrap().remove("image_provider");
+        assert_eq!(
+            serde_json::from_value::<crate::state::DeviceSettings>(legacy)
+                .unwrap()
+                .image_provider,
+            ImageProviderChoice::Auto
+        );
+    }
+
+    #[tokio::test]
     async fn settings_patch_and_undo_accent_preset() {
         let dir = tempdir().unwrap();
         let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
@@ -16919,8 +17039,13 @@ duration_ms = 3200
             },
         ));
         let formatted_story = QuackRuntime::format_canvas_visible_content(&story_snap);
-        assert!(formatted_story.contains(branch_a), "{formatted_story}");
-        assert!(formatted_story.contains(branch_b), "{formatted_story}");
+        assert!(
+            formatted_story.contains("branches=[1:Left, 2:Right]"),
+            "{formatted_story}"
+        );
+        assert!(!formatted_story.contains(branch_a) && !formatted_story.contains(branch_b));
+        story_snap.round_index = 2;
+        assert!(!QuackRuntime::format_canvas_visible_content(&story_snap).contains("Left"));
 
         // 3. Authoritative Screen Eyes surface authorization blocks mirror even while active_app=="sounds".
         rt.ctx.set_mirror_surface(true, Some("Living Room iPad"));

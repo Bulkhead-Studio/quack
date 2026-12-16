@@ -242,6 +242,12 @@ pub struct AcousticLevels {
 /// Structural state only. Document text, labels and generated identifiers never enter traces.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanvasTelemetry {
+    #[serde(default)]
+    pub game: bool,
+    #[serde(default)]
+    pub picture: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_failure: Option<crate::sounds_pipeline::SoundCreateFailure>,
     pub board: bool,
     pub render: String,
     pub stay_on: bool,
@@ -284,6 +290,9 @@ pub struct TurnTrace {
     pub audio_chunks_pre_tool: u32,
     #[serde(default)]
     pub audio_chunks_post_tool: u32,
+    /// An approved local clip supplied the spoken receipt in this turn.
+    #[serde(default)]
+    pub device_prompt: bool,
     /// Provider PCM chunks dropped by duplicate lead-in / silent-ack / stray-turn fences.
     /// INVARIANT: never counted in `audio_chunks_pre_tool` or `audio_chunks_post_tool`.
     #[serde(default)]
@@ -530,6 +539,7 @@ impl ActiveTurnTimer {
                 total_ms: None,
                 audio_chunks_pre_tool: 0,
                 audio_chunks_post_tool: 0,
+                device_prompt: false,
                 suppressed_audio_chunks: 0,
                 recognition_wait_ms: None,
                 unrecognized_reply_blocked: false,

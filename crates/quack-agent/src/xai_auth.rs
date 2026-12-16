@@ -633,6 +633,81 @@ pub fn load_xai_tokens_readonly(state_dir: &Path) -> Option<XaiOAuthTokens> {
     xai_tokens_from_stored(entry)
 }
 
+/// Check the connected grant against the inference service's advertised
+/// catalog. This neither refreshes the session nor requests a billable image.
+pub async fn image_model_availability(state_dir: &Path) -> &'static str {
+    let Some(connected) = load_xai_tokens_readonly(state_dir) else {
+        return "not_connected";
+    };
+    let Ok(client) = build_http_client() else {
+        return "unavailable";
+    };
+    let Ok(response) = client
+        .get(format!("{XAI_API_BASE_URL}/models"))
+        .bearer_auth(&connected.access_token)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+    else {
+        return "unavailable";
+    };
+    match response.status().as_u16() {
+        401 => return "sign_in_required",
+        403 => return "access_denied",
+        402 => return "credits_depleted",
+        429 => return "rate_limited",
+        200 => (),
+        _ => return "unavailable",
+    }
+    let Ok(bytes) = read_bounded_bytes(response).await else {
+        return "unavailable";
+    };
+    advertised_image_route(&bytes)
+}
+
+fn advertised_image_route(bytes: &[u8]) -> &'static str {
+    let Ok(report) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return "invalid_report";
+    };
+    let Some(models) = report["data"].as_array() else {
+        return "invalid_report";
+    };
+    if models.iter().any(|m| m["id"] == "grok-imagine-image-2.0") {
+        "advertised"
+    } else if models.iter().any(|m| {
+        matches!(
+            m["id"].as_str(),
+            Some("grok-imagine-image" | "grok-imagine-image-pro")
+        )
+    }) {
+        "earlier_model_only"
+    } else {
+        "not_listed"
+    }
+}
+
+#[test]
+fn image_availability_requires_a_model_id_in_the_catalog() {
+    for (body, status) in [
+        (
+            r#"{"data":[{"id":"grok-imagine-image-2.0"}]}"#,
+            "advertised",
+        ),
+        (
+            r#"{"data":[{"id":"grok-imagine-image"}]}"#,
+            "earlier_model_only",
+        ),
+        (
+            r#"{"data":[{"id":"grok-voice-latest","description":"grok-imagine-image-2.0"}]}"#,
+            "not_listed",
+        ),
+        (r#"{"error":"not available"}"#, "invalid_report"),
+        ("", "invalid_report"),
+    ] {
+        assert_eq!(advertised_image_route(body.as_bytes()), status);
+    }
+}
+
 fn load_xai_tokens_with_revision(
     state_dir: &Path,
 ) -> Option<(XaiOAuthTokens, Option<crate::family_link::AiAuthFlockRevision>)> {

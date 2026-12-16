@@ -8,7 +8,9 @@
 //! physical speaker. All PCM16 audio is read from / written to WAV files on disk and inspected
 //! programmatically (sample count, duration, RMS energy).
 
+pub mod activity;
 pub(crate) mod countdown;
+pub mod prompts;
 pub mod room;
 pub mod spoken;
 
@@ -762,6 +764,11 @@ pub type VoiceFrameAuthorizer<'guard> = dyn for<'a> Fn(
 /// `AdkRealtimeVoiceSession` (`adk-realtime-legacy` feature).
 #[async_trait]
 pub trait VoiceSession: Send + Sync {
+    /// Number of verified local voice receipts emitted by this session.
+    fn device_prompt_count(&self) -> u64 {
+        0
+    }
+
     fn backend_name(&self) -> &'static str;
     /// True when the provider transcribes user audio separately from response generation.
     /// These sessions can receive generated replies even when the room contained no words.

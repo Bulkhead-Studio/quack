@@ -145,15 +145,11 @@ async fn sounds_create_rejects_254x660_and_accepts_1280x800() {
             json!({ "subject": "alien", "qualifier": "underwater", "wait": true }),
         )
         .await;
-    assert!(res.ok);
-    let state = res.output["job"]["state"].as_str().unwrap();
-    assert_eq!(state, "failed");
-    assert!(
-        res.output["job"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("landscape")
-    );
+    assert!(!res.ok, "a rejected visual is never a successful creation");
+    assert_eq!(res.output["error"], "visual_rejected");
+    assert!(rt_bad.ctx.jobs.list(None, None).jobs.iter().any(
+        |job| job.kind == "sounds.create" && job.status == quack_agent::jobs::JobStatus::Failed
+    ));
     // Existing built-in duck Pack remains intact.
     assert!(rt_bad.ctx.sounds.find_pack("duck", None).is_some());
 

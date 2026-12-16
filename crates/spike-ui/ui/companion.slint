@@ -718,6 +718,7 @@ export component CompanionWindow inherits Window {
     in property <bool> quack-canvas-has-wpe-frame: false;
     in property <image> quack-canvas-wpe-frame;
     in property <image> quack-canvas-story-illustration;
+    in property <string> quack-canvas-story-scene;
     in property <[CanvasOptionItem]> quack-canvas-options: [];
     callback quack-canvas-close();
     callback quack-canvas-save-pack();
@@ -3096,6 +3097,7 @@ export component CompanionWindow inherits Window {
         animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         play-library := QuackPlayLibrary {
+            lang: root.ui-lang;
             width: parent.width;
             height: parent.height;
             cards: play-library-page.visible ? root.quack-play-cards : [];
@@ -4660,6 +4662,7 @@ export component CompanionWindow inherits Window {
         has-wpe-frame: root.quack-canvas-has-wpe-frame;
         wpe-frame: root.quack-canvas-wpe-frame;
         story-illustration: root.quack-canvas-story-illustration;
+        story-scene: root.quack-canvas-story-scene;
         options: root.quack-canvas-options;
         close => { root.quack-canvas-close(); }
         save-pack => { root.quack-canvas-save-pack(); }

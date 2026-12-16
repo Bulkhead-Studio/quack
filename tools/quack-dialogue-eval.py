@@ -50,6 +50,8 @@ def summarize_call(call):
                          ("lang", ("en", "he", "ru")), ("reason", ("done", "not_addressed"))):
         if args.get(key) in options:
             row[key] = args[key]
+    if row["name"] == "music" and call.get("applied_action") in ("pause", "resume", "stop"):
+        row["applied_action"] = call["applied_action"]
     if row["name"] == "timer" and type(args.get("duration_secs")) is int and 1 <= args["duration_secs"] <= 86400:
         row["duration_secs"] = args["duration_secs"]
     if row["name"] == "timer" and type(call.get("applied_duration_secs")) is int and 1 <= call["applied_duration_secs"] <= 86400:
@@ -280,6 +282,13 @@ def self_test():
     check.assertIn("wrong_target", grade(song, correction, "en")["issues"])
     check.assertEqual(grade(song, correction, "en")["projected_issues"], [])
     check.assertEqual(grade(case, good, "en")["response_ms"], 1020)
+    control = dict(good,calls=[dict(name="music", arguments=dict(action="play"), applied_action="pause")],
+                   recognition=dict(edits=1, private="PRIVATE",control="PRIVATE"))
+    judged = grade(dict(call="music",action=["pause"],reply="silent"), control, "en")
+    check.assertIn("wrong_action",judged["issues"])
+    check.assertNotIn("wrong_action",judged["projected_issues"])
+    check.assertEqual(judged["recognition"], {"edits":1})
+    check.assertNotIn("PRIVATE",json.dumps(judged))
     check.assertEqual(grade(case, good, "en")["first_text_ms"], -350)
     for bad in [dict(good, output_class="PRIVATE"), dict(good, output_ms=-1),
                 dict(good, error="PRIVATE"), dict(good, completions=True),
@@ -543,6 +552,13 @@ def grade(case, result, lang):
             projected.remove("wrong_target")
         if calls[0].get("effective_query_match") is False and "wrong_target" not in projected:
             projected.append("wrong_target")
+    if len(calls) == 1 and calls[0]["name"] == "music" and calls[0].get("applied_action") in ("pause", "resume", "stop"):
+        wanted = case.get("action") if expected == "music" else alternate.get("music")
+        if wanted:
+            if calls[0]["applied_action"] in wanted and "wrong_action" in projected:
+                projected.remove("wrong_action")
+            elif calls[0]["applied_action"] not in wanted and "wrong_action" not in projected:
+                projected.append("wrong_action")
     ready = latency
     if result["held_back"]:
         ready = None
@@ -557,11 +573,16 @@ def grade(case, result, lang):
     offsets = {key:result[source] - start if result[source] is not None else None for key, source in (
         ("first_text_ms", "first_input_text_ms"), ("final_text_ms", "final_input_text_ms"),
         ("tool_ms", "first_tool_ms"), ("packet_ms", "first_audio_ms"), ("done_ms", "turn_done_ms"))}
-    return dict(issues=issues, input_class=result["input_class"], output_class=result["output_class"],
+    recognized = result.get("recognition") or {}
+    shape = {k: recognized[k] for k in ("edits","unique","longest")
+             if type(recognized.get(k)) is int and 0 <= recognized[k] <= 128}
+    if recognized.get("control") in ("pause", "resume", "stop"):
+        shape["control"] = recognized["control"]
+    return dict(issues=issues, recognition=shape, input_class=result["input_class"], output_class=result["output_class"],
                 interrupt_delay_ms=cut-onset if cut is not None and onset is not None else None,
                 timer_state=result.get("timer_state"), timer_ok=result.get("timer_ok"),
                 actions=[summarize_call(c) for c in calls], input_words=result.get("input_words"),
-                input_finals=result.get("input_finals"),
+                input_finals=result.get("input_finals"), device_prompt=result.get("device_prompt") is True,
                 last_text_ms=result["last_input_text_ms"] - start if result.get("last_input_text_ms") is not None else None,
                 admission=result["admission"], held_back=result["held_back"], selection=selection,
                 projected_issues=projected, projected_response_ms=ready,
@@ -671,13 +692,13 @@ def run_scene(bundle, files, model, cli, state, turns, checker=None):
     with tempfile.TemporaryDirectory(prefix="quack-dialogue-") as tmp:
         directory = Path(tmp)
         feed = []
-        for case, lang, _ in turns:
+        for case, lang, reference in turns:
             name = f"{lang}-{case['id']}.wav"
             audio = bundle / name
             if audio.is_symlink() or digest(audio) != files[name]:
                 raise ValueError("fixture hash mismatch")
             (directory / name).write_bytes(audio.read_bytes())
-            feed.append(dict(wav=name, expected_query=case.get("query"), track=case.get("track"),
+            feed.append(dict(wav=name, reference=reference, expected_query=case.get("query"), track=case.get("track"),
                              must_say=case.get("must_say")))
             if "interrupt_after_ms" in case:
                 feed[-1]["interrupt_after_ms"] = case["interrupt_after_ms"]

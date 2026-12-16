@@ -1,0 +1,25 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="320" viewBox="0 0 400 320">
+  <defs><clipPath id="lake"><circle cx="200" cy="160" r="142"/></clipPath></defs>
+  <g clip-path="url(#lake)">
+    <path d="M0 0h400v320H0z" fill="#F78755"/>
+    <circle cx="250" cy="108" r="63" fill="#FFECAA"/>
+    <path d="M30 140Q115 53 200 149Q315 59 379 136V224H30" fill="#448775"/>
+    <path d="M0 131Q104 105 180 162Q286 103 400 144V240H0" fill="#244C4F"/>
+    <path d="M0 157H400V320H0Z" fill="#4BADBE"/>
+    <path d="M0 216Q150 188 275 223T415 218V320H0" fill="#257E99"/>
+    <path d="M229 166h59m-67 14h32m-163-9h46m154 30h55m-230 31h45m103 2h37m-116 12h62" fill="none" stroke="#C3EEE0" stroke-linecap="round" stroke-width="5"/>
+    <path d="M142 277c-8-24-37-45-59-51q18 22 19 41-25-14-47-9l72 41m162 1q-4-42 35-71l-10 28q19-16 60-15l-26 51z" fill="#123C4C"/>
+  </g>
+  <path d="M147 74q10-6 20 3 5-11 19-11M86 97q11-3 17 4 5-9 16-8" fill="none" stroke="#673F4E" stroke-linecap="round" stroke-width="5"/>
+  <ellipse cx="209" cy="209" rx="99" ry="12" fill="#195B75" opacity=".6"/>
+  <path d="M200 143c-16-31 5-63 35-63 26 0 48 19 46 45-1 20-19 36-23 39 13 12 15 30-4 39-25 13-94 16-119-6-10-9-9-15-16-21q-18-14-14-29 27 8 48 1c17-6 26-12 47-5" fill="#FFD341"/>
+  <path d="M184 157q-26 13-48 9c11 26 39 36 65 21 21-12 12-35-17-30" fill="#F4A323"/>
+  <path d="M276 124q5 4 24 4 9-1 7 5-6 17-34 10-7-4 3-19" fill="#FF742D"/>
+  <circle cx="253" cy="114" r="7" fill="#213951"/><circle cx="255" cy="112" r="2.5" fill="white"/>
+  <ellipse cx="242" cy="132" rx="11" ry="6" fill="#FF9663"/>
+  <g stroke="#276451" stroke-width="5" stroke-linecap="round" fill="none"><path d="M70 219Q66 173 49 143M77 232Q80 196 91 167M67 225Q54 193 27 188M331 220Q351 170 355 143"/></g>
+  <g stroke="#865336" stroke-width="13" stroke-linecap="round"><path d="M45 133l7 22m42-2-6 22m271-43-5 21"/></g>
+  <g fill="#8BCD83"><path d="M134 249c0-13 40-14 50-3l-20 2 19 5c-19 10-49 6-49-4zM240 265c1-13 36-12 49-3l-20 2 17 7c-26 7-46 2-46-6z"/></g>
+  <path d="M271 263q-18 1-23-12 10-1 15 4-3-10 3-15 6 3 7 14 3-8 14-8-2 12-16 17" fill="#FFB4BD"/>
+</svg>

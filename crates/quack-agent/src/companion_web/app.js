@@ -1356,6 +1356,27 @@
   }
 
   const voiceProviderSelect = $("voice-provider-select");
+  const imageProviderSelect = $("image-provider-select");
+  const imageHelp = {
+    auto: "Uses configured image services on this display. Grok Imagine requires a separate selection.",
+    gemini: "Uses this display’s Gemini API access for pictures.",
+    openai: "Requires an OpenAI API key and image access. A ChatGPT Live sign-in doesn’t include this.",
+    xai: "Uses this display’s connected Grok account, subject to its image limits."
+  };
+  if (imageProviderSelect) {
+    imageProviderSelect.addEventListener("change", () => {
+      const choice = imageProviderSelect.value;
+      if (!isOwnerDevice() || !Object.hasOwn(imageHelp, choice)) return;
+      runAction(imageProviderSelect, async () => {
+        try {
+          await invokeTool("settings.patch", { image_provider: choice });
+          $("image-provider-info").textContent = imageHelp[choice];
+        } finally {
+          await loadAppState();
+        }
+      }, { errorPrefix: "Image setting failed" });
+    });
+  }
   const codexVoiceSelect = $("codex-voice-select");
   const xaiVoiceSelect = $("xai-voice-select");
   const geminiVoiceSelect = $("gemini-voice-select");
@@ -2006,6 +2027,15 @@
 
   function renderAuthProviders(providers, settings, aiConfig) {
     lastRenderedProviders = providers || [];
+    if (imageProviderSelect) {
+      const mode = settings && settings.image_provider;
+      const visible = isOwnerDevice() && Object.hasOwn(imageHelp, mode);
+      $("image-provider-controls").classList.toggle("hidden", !visible);
+      if (visible) {
+        imageProviderSelect.value = mode;
+        $("image-provider-info").textContent = imageHelp[mode];
+      }
+    }
     if (voiceProviderSelect && settings && settings.voice_provider) {
       voiceProviderSelect.value = settings.voice_provider;
     }

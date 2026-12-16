@@ -20,7 +20,9 @@ pub fn key(text: &str) -> String {
 }
 
 mod game;
+mod transport;
 pub use game::WordGame;
+pub use transport::{Transport, constrain_transport, transport};
 
 #[derive(PartialEq)]
 enum Narration {
@@ -250,6 +252,7 @@ fn final_sound(normal: &str) -> Option<Value> {
 pub fn may_be_revised(text: &str) -> bool {
     text.len() <= 384
         && (mentions_timer(&text.to_lowercase())
+            || transport(text).is_some()
             || final_sound(&key(text)).is_some()
             || crate::music_cache::extract_play_intent(text).is_some())
 }
@@ -454,6 +457,9 @@ fn timer_conflict(normal: &str, action: &str) -> bool {
 pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
     if !args.is_object() || heard.is_empty() || heard.len() > 512 {
         return Decision::Unchanged;
+    }
+    if constrain_transport(name, args, heard) {
+        return Decision::Corrected;
     }
     let timer_action = if name == "timer" {
         args["action"].as_str()

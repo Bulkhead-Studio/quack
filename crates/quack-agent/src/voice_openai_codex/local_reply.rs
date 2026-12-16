@@ -161,138 +161,10 @@ fn recording(request: &str) -> Option<Value> {
     Some(args)
 }
 
-fn en_music_object(words: &[&str]) -> bool {
-    matches!(
-        words,
-        ["music" | "playback"]
-            | ["the" | "my" | "this" | "current", "music"]
-            | ["the", "current" | "playing", "music"]
-            | ["the" | "my" | "this", "song" | "track"]
-            | ["the", "current", "song" | "track"]
-            | ["music", "playback"]
-            | ["the" | "my" | "this", "music", "playback"]
-    )
-}
-
-fn he_music_object(words: &[&str]) -> bool {
-    matches!(
-        words,
-        ["מוזיקה" | "מוסיקה"]
-            | ["את", "המוזיקה" | "המוסיקה" | "השיר" | "הנגינה"]
-            | ["את", "המוזיקה" | "המוסיקה" | "השיר", "הזה" | "הזאת" | "הזו"]
-    )
-}
-
-fn ru_music_object(words: &[&str]) -> bool {
-    matches!(
-        words,
-        ["музыку" | "песню" | "трек" | "воспроизведение" | "проигрывание"]
-            | ["эту" | "текущую", "музыку" | "песню"]
-            | ["этот" | "текущий", "трек"]
-    )
-}
-
-/// Resolve unambiguous music/playback transport controls across EN / HE / RU.
-/// Requires an explicit transport verb and an explicit music/playback target;
-/// never matches bare verbs, generic "play", timers, negations, or extra clauses.
-pub(super) fn transport(key: &str) -> Option<(&'static str, Value)> {
-    let words: Vec<&str> = key.split_whitespace().collect();
-    if words.is_empty() || words.len() > 10 {
-        return None;
-    }
-    let mut slice = words.as_slice();
-    slice = match slice {
-        ["hey" | "ok" | "okay", "quack", rest @ ..]
-        | ["quack", rest @ ..]
-        | ["היי", "קוואק", rest @ ..]
-        | ["קוואק", rest @ ..]
-        | ["привет", "кряк", rest @ ..]
-        | ["кряк", rest @ ..] => rest,
-        _ => slice,
-    };
-    slice = match slice {
-        ["please" | "actually" | "בבקשה" | "רגע" | "пожалуйста" | "подожди", rest @ ..] => rest,
-        _ => slice,
-    };
-    slice = match slice {
-        [rest @ .., "please" | "now" | "בבקשה" | "עכשיו" | "пожалуйста" | "сейчас"] => rest,
-        _ => slice,
-    };
-
-    let pause = || ("music", json!({"action":"pause"}));
-    let resume = || ("music", json!({"action":"resume"}));
-    let stop = || ("media_stop", json!({}));
-
-    match slice {
-        // English pause / resume / stop
-        ["pause", rest @ ..] if en_music_object(rest) => Some(pause()),
-        ["pause", rest @ .., "for", "a", "second" | "moment" | "sec"] if en_music_object(rest) => {
-            Some(pause())
-        }
-        ["put", rest @ .., "on", "pause"] if en_music_object(rest) => Some(pause()),
-        ["hold", "the" | "my", "music"] => Some(pause()),
-        ["resume" | "unpause" | "continue", rest @ ..] if en_music_object(rest) => Some(resume()),
-        ["resume" | "continue", "playing"] => Some(resume()),
-        ["resume" | "continue" | "keep", "playing", rest @ ..] if en_music_object(rest) => {
-            Some(resume())
-        }
-        ["stop", "playing"] => Some(stop()),
-        ["stop", "playing", rest @ ..] if en_music_object(rest) => Some(stop()),
-        ["stop", rest @ ..] if en_music_object(rest) => Some(stop()),
-        ["turn", "off", rest @ ..] if en_music_object(rest) => Some(stop()),
-
-        // Hebrew pause / resume / stop
-        ["השהה" | "השהי" | "תשהה" | "תשהי", rest @ ..] if he_music_object(rest) => Some(pause()),
-        ["תעצור" | "עצור" | "תעצרי" | "עצרי", "רגע", rest @ ..] if he_music_object(rest) => {
-            Some(pause())
-        }
-        ["תעצור" | "עצור" | "תעצרי" | "עצרי", rest @ .., "לרגע" | "רגע"]
-            if he_music_object(rest) =>
-        {
-            Some(pause())
-        }
-        ["שים" | "תשים" | "תשימי", rest @ .., "על", "פאוזה" | "השהיה"]
-            if he_music_object(rest) =>
-        {
-            Some(pause())
-        }
-        [
-            "תמשיך" | "המשך" | "תמשיכי" | "המשיכי" | "תחדש" | "חדש" | "תחדשי",
-            rest @ ..,
-        ] if he_music_object(rest) => Some(resume()),
-        ["תמשיך" | "המשך" | "תמשיכי" | "המשיכי", "לנגן"] => Some(resume()),
-        ["תמשיך" | "המשך" | "תמשיכי" | "המשיכי", "לנגן", rest @ ..] if he_music_object(rest) => {
-            Some(resume())
-        }
-        ["תפסיק" | "הפסק" | "תפסיקי" | "הפסיקי", rest @ ..] if he_music_object(rest) => {
-            Some(stop())
-        }
-        ["תפסיק" | "הפסק" | "תפסיקי" | "הפסיקי", "לנגן"] => Some(stop()),
-        ["תפסיק" | "הפסק" | "תפסיקי" | "הפסיקי", "לנגן", rest @ ..] if he_music_object(rest) => {
-            Some(stop())
-        }
-        ["עצור" | "תעצור" | "עצרי" | "תעצרי", "את", "הנגינה"] => Some(stop()),
-        ["כבה" | "תכבה" | "כבי" | "תכבי", rest @ ..] if he_music_object(rest) => Some(stop()),
-
-        // Russian pause / resume / stop
-        ["поставь", rest @ .., "на", "паузу"] if ru_music_object(rest) => Some(pause()),
-        ["поставь", "на", "паузу", rest @ ..] if ru_music_object(rest) => Some(pause()),
-        ["приостанови", rest @ ..] if ru_music_object(rest) => Some(pause()),
-        ["продолжи" | "продолжай" | "возобнови", rest @ ..] if ru_music_object(rest) => {
-            Some(resume())
-        }
-        ["продолжи" | "продолжай", "играть", rest @ ..] if ru_music_object(rest) => Some(resume()),
-        ["сними" | "убери", rest @ .., "с", "паузы"] if ru_music_object(rest) => Some(resume()),
-        ["останови" | "прекрати" | "выключи", rest @ ..] if ru_music_object(rest) => Some(stop()),
-        ["перестань", "играть", rest @ ..] if ru_music_object(rest) => Some(stop()),
-        _ => None,
-    }
-}
-
 fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str, Value)> {
     let command_safe = !request.contains(['?', ';', '\n', ':', '/', '"', '“', '”', '«', '»']);
     let (name, args) = match key {
-        _ if command_safe && let Some(control) = transport(key) => control,
+        _ if let Some(control) = crate::voice::spoken::transport(request) => control.call(),
         "that s all goodbye"
         | "goodbye"
         | "bye"
@@ -563,9 +435,13 @@ impl TimerHandoff {
 /// short repeat. A new topic, interruption, timeout or attempted handoff
 /// consumes this evidence. Never infer a subject from conversation history.
 #[derive(Default)]
-pub(super) struct SoundFocus(Option<std::time::Instant>);
+pub(super) struct SoundFocus {
+    since: Option<std::time::Instant>,
+    // Only a canonical built-in matched from the last playback receipt.
+    subject: Option<&'static str>,
+}
 
-fn followup(text: &str) -> Option<(&'static str, &'static str)> {
+fn followup(text: &str, subject: Option<&str>) -> Option<(&'static str, &'static str)> {
     if text.len() > 128 || text.contains(['?', '"', '“', '”', '«', '»']) {
         return None;
     }
@@ -583,26 +459,73 @@ fn followup(text: &str) -> Option<(&'static str, &'static str)> {
         "a different one" | "a different version" | "try a different one" => ("different", "en"),
         "אחד אחר" | "גרסה אחרת" => ("different", "he"),
         "другой вариант" | "другую версию" => ("different", "ru"),
-        _ => return None,
+        _ => {
+            // "Same animal" constrains a new recording to the confirmed
+            // subject. A changed noun needs ordinary resolution.
+            let parts: Vec<_> = key.split_whitespace().collect();
+            let (noun, lang) = match parts.as_slice() {
+                ["the", "same", noun, rest @ ..] | ["same", noun, rest @ ..]
+                    if matches!(
+                        rest,
+                        ["but", "a", "different", "recording" | "take" | "version"]
+                            | ["a", "different", "recording" | "take" | "version"]
+                            | ["different", "recording" | "take" | "version"]
+                    ) =>
+                {
+                    (*noun, "en")
+                }
+                ["אותו" | "אותה", noun, rest @ ..]
+                    if matches!(
+                        rest,
+                        ["אבל", "הקלטה" | "גרסה", "אחרת"]
+                            | ["הקלטה" | "גרסה", "אחרת"]
+                            | ["אבל", "צליל", "אחר"]
+                    ) =>
+                {
+                    (*noun, "he")
+                }
+                ["та" | "тот" | "то", "же", noun, rest @ ..]
+                    if matches!(
+                        rest,
+                        ["но", "другая", "запись" | "версия"]
+                            | ["другая", "запись" | "версия"]
+                            | ["но", "другой", "звук"]
+                    ) =>
+                {
+                    (*noun, "ru")
+                }
+                _ => return None,
+            };
+            if crate::sounds_pipeline::builtin_sound_subject(noun)? != subject? {
+                return None;
+            }
+            ("different", lang)
+        }
     })
 }
 
 impl SoundFocus {
-    pub fn confirmed(&mut self) {
-        self.0 = Some(std::time::Instant::now());
+    pub fn confirmed(&mut self, presentation: &Value) {
+        self.since = Some(std::time::Instant::now());
+        self.subject = presentation["pack_id"]
+            .as_str()
+            .or_else(|| presentation["subject"].as_str())
+            .and_then(crate::sounds_pipeline::builtin_sound_subject);
     }
 
     pub fn observe(&mut self, request: &str) {
-        if self.0.is_some() && !request.is_empty() && followup(request).is_none() {
-            self.0 = None;
+        if self.since.is_some() && !request.is_empty() && followup(request, self.subject).is_none()
+        {
+            *self = Self::default();
         }
     }
 
     fn take(&mut self, request: Option<&str>, tools: &[Value]) -> Option<BrainStepOutput> {
-        if self.0.take()?.elapsed() >= super::SOUND_FOLLOWUP_WINDOW {
+        let focus = std::mem::take(self);
+        if focus.since?.elapsed() >= super::SOUND_FOLLOWUP_WINDOW {
             return None;
         }
-        let (action, lang) = followup(request?)?;
+        let (action, lang) = followup(request?, focus.subject)?;
         let schema = &tools
             .iter()
             .find(|t| t["name"] == "sounds" && t["type"] == "function")?["parameters"];
@@ -685,9 +608,12 @@ mod tests {
             ("A different one", "en", "different"),
             ("אחד אחר", "he", "different"),
             ("Другой вариант", "ru", "different"),
+            ("The same cat, but a different take.", "en", "different"),
+            ("אותו חתול אבל גרסה אחרת", "he", "different"),
+            ("Та же кошка, но другая запись.", "ru", "different"),
         ] {
             assert!(focus.take(Some(request), &tools).is_none());
-            focus.confirmed();
+            focus.confirmed(&json!({"pack_id":"cat"}));
             focus.observe(request);
             let step = focus.take(Some(request), &tools).unwrap();
             assert_eq!(step.function_calls.len(), 1);
@@ -703,16 +629,21 @@ mod tests {
             "what time is it",
             "עוד פעם לא",
             "повтори вопрос",
+            "The same dog, a different recording.",
+            "אותו ברווז, הקלטה אחרת",
+            "Та же утка но другая запись",
+            "The same cat, a different album.",
+            "The same cat, a different recording and set a timer.",
         ] {
-            focus.confirmed();
+            focus.confirmed(&json!({"pack_id":"cat"}));
             focus.observe(request);
             assert!(focus.take(Some("again"), &tools).is_none());
         }
-        focus.confirmed();
+        focus.confirmed(&json!({"pack_id":"cat"}));
         assert!(focus.take(None, &tools).is_none());
-        focus.confirmed();
+        focus.confirmed(&json!({"pack_id":"cat"}));
         assert!(focus.take(Some("again"), &[]).is_none());
-        focus.0 = Some(std::time::Instant::now() - SOUND_FOLLOWUP_WINDOW);
+        focus.since = Some(std::time::Instant::now() - SOUND_FOLLOWUP_WINDOW);
         assert!(focus.take(Some("again"), &tools).is_none());
     }
 

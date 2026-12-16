@@ -24,6 +24,7 @@ enum Handoff {
     BeforeReceipt,
     AfterReceipt,
     Absent,
+    OnDevice,
 }
 
 struct Peer {
@@ -79,8 +80,12 @@ impl Peer {
             ),
         };
         let tool_name = tool.name.clone();
-        let (session, wire, context, audio) =
-            codex_data_channel("offline".into(), vec![tool]).await;
+        let (session, wire, context, audio) = codex_channel_with_prompts(
+            "offline".into(),
+            vec![tool],
+            matches!(handoff, Handoff::OnDevice),
+        )
+        .await;
         let mut peer = Self {
             session,
             wire,
@@ -112,6 +117,34 @@ impl Peer {
             .send_tool_response(&call_id, &name, receipt)
             .await
             .unwrap();
+        if matches!(handoff, Handoff::OnDevice) {
+            // The remote assistant is still open and will send no fresh audio.
+            // A matching native handoff and its close must not reapply the tool.
+            assert!(matches!(peer.next().await, OutputTranscript(t) if t == speech));
+            assert!(matches!(peer.next().await, AudioPcm24k(data) if data.len() > 12000));
+            assert!(matches!(peer.next().await, TurnComplete));
+            peer.barrier(vec![native, MUTED_CLOSE, CAT, CLOSE]).await;
+            assert_eq!(peer.session.device_prompt_count(), 1);
+            let local = next_context(&mut peer.context).await;
+            assert_eq!(local["channel"], "commentary");
+            assert_eq!(local["type"], "session.context.append");
+            assert!(
+                local["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(speech)
+            );
+            let ack = next_context(&mut peer.context).await;
+            assert_eq!(ack["type"], "delegation.context.append");
+            assert_eq!(ack["channel"], "commentary");
+            assert_eq!(ack["content"], local["content"]);
+            peer.session.send_silent_context("done").await.unwrap();
+            assert_eq!(
+                next_context(&mut peer.context).await["content"][0]["text"],
+                "done"
+            );
+            return peer;
+        }
         // The command FIFO proves the pump consumed the receipt and is still
         // waiting for the muted close before sending any speakable text.
         peer.session.send_silent_context("settled").await.unwrap();
@@ -277,4 +310,12 @@ async fn delayed_word_inside_a_sealed_turn_cannot_become_a_fresh_action() {
     ));
     assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t=="Actually"));
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_prompts_speak_once_even_when_the_provider_never_speaks() {
+    for request in [Request::Sound, Request::Timer] {
+        let peer = Peer::recover(request, Handoff::OnDevice).await;
+        peer.session.close().await.unwrap();
+    }
 }

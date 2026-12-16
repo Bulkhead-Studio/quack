@@ -312,12 +312,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Board, game or creative.")
+            .with_description("Board, game, or draw (tier=image).")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "brief": { "type": "string" },
-                    "tier": { "type": "string", "enum": ["auto", "template", "creative"] },
+                    "tier": { "type": "string", "enum": ["auto", "template", "creative", "image"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "board"] },
                     "pack_id": { "type": "string" },
                     "cameo_character_id": { "type": "string" },
@@ -330,11 +330,11 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_interact")
-            .with_description("Canvas cmd.")
+            .with_description("Board or game command.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Board or game command." },
+                    "command": { "type": "string" },
                     "args": {
                         "type": "object",
                         "properties": {
@@ -1599,7 +1599,16 @@ mod tests {
             ("conversation_end", json!({}), "conversation.end"),
         ];
 
-        for (facade_name, facade_args, expected_canon) in cases {
+        for (facade_name, mut facade_args, expected_canon) in cases {
+            if facade_name == "canvas_show" {
+                crate::canvas::tests::install_sounds(dir.path(), &rt.ctx.canvas);
+            } else if facade_name == "canvas_interact" {
+                let snap = rt.ctx.canvas.snapshot();
+                rt.ctx
+                    .canvas
+                    .set_render_state(snap.session_id, snap.round_id, "native");
+                facade_args["session_id"] = json!(snap.session_id);
+            }
             let (canon, canon_args) =
                 resolve_voice_facade_call(facade_name, facade_args.clone()).unwrap_or_else(|e| {
                     panic!("resolve {facade_name} {facade_args}: {e}");

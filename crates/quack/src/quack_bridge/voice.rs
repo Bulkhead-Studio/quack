@@ -951,11 +951,25 @@ struct PendingRecognition {
     started: Option<tokio::time::Instant>,
     bytes: usize,
     audio_chunks: u32,
+    partial_words: bool,
 }
 
 impl PendingRecognition {
     fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.started.map(|at| at + Duration::from_millis(quack_agent::voice::room::MAX_RECOGNITION_WAIT_MS))
+        self.started.map(|at| {
+            at + Duration::from_millis(quack_agent::voice::room::recognition_budget_ms(
+                self.partial_words,
+            ))
+        })
+    }
+
+    fn note_partial_words(&mut self) {
+        // No moving deadlines. Late text cannot revive an expired buffer.
+        if self.started.is_none_or(|at| {
+            at.elapsed().as_millis() < u128::from(quack_agent::voice::room::MAX_RECOGNITION_WAIT_MS)
+        }) {
+            self.partial_words = true;
+        }
     }
 
     fn hold(&mut self, event: VoiceEvent) -> bool {
@@ -3118,7 +3132,10 @@ impl QuackApplianceController {
                                 tools: cfg.tools.clone(),
                                 manual_vad: false,
                             };
-                            let mut codex_opts = quack_agent::CodexVoiceConnectOptions::default();
+                            let mut codex_opts = quack_agent::CodexVoiceConnectOptions {
+                                device_prompts: true,
+                                ..Default::default()
+                            };
                             if !voice_cfg_bg.codex_brain_model.trim().is_empty() {
                                 codex_opts.brain_model =
                                     voice_cfg_bg.codex_brain_model.trim().to_string();
@@ -3768,6 +3785,9 @@ impl QuackApplianceController {
             let mut admission = Admission::Pending;
             let mut native_revision_until = None;
             let mut word_game = quack_agent::voice::spoken::WordGame::default();
+            let mut prompt_base = session.device_prompt_count();
+            let mut activity_input = quack_agent::voice::activity::ActivityInput::default();
+            let mut activity_completed_locally = false;
             let mut asked_a_question = false;
             let mut unprompted_followup_logged_in_turn = false;
             let mut pending_silent_job_notes: Vec<PendingSilentJobNote> = Vec::new();
@@ -4026,8 +4046,9 @@ impl QuackApplianceController {
                     !finalized_input && admission == Admission::NativeRequest
                         && *at > tokio::time::Instant::now()
                 });
-                let awaiting_words = session.requires_transcribed_input()
-                    && !((admission == Admission::NativeRequest && revision_deadline.is_none())
+                let awaiting_words = (session.requires_transcribed_input() || activity_input.presented())
+                    && !((admission == Admission::NativeRequest && revision_deadline.is_none()
+                            && !activity_input.presented())
                         || (admission.allows_reply() && saw_user_input_transcript && finalized_input))
                     && !proactive_prompt_sent_in_turn
                     && !awaiting_unvoiced_tool_rotation_reply;
@@ -4068,6 +4089,9 @@ impl QuackApplianceController {
                     .map(|rem| tokio::time::Instant::now() + rem);
                 let action = if local_barge_in_bg.load(Ordering::Acquire) {
                     LoopAction::LocalBargeIn
+                } else if std::mem::take(&mut activity_completed_locally) {
+                    // A fast local move and a provider completion must rotate exactly once.
+                    LoopAction::Voice(Ok(Some(VoiceEvent::TurnComplete)))
                 } else if turn_complete_pending && in_flight_tools.is_empty() {
                     turn_complete_pending = false;
                     LoopAction::PlaybackComplete
@@ -4177,6 +4201,9 @@ impl QuackApplianceController {
                                 _ => {}
                             }
                             continue;
+                        }
+                        if saw_user_input_transcript && !finalized_input && !self_echo_suppressed_in_turn {
+                            pending_recognition.note_partial_words();
                         }
                         if pending_recognition.hold(ev) {
                             continue;
@@ -4546,7 +4573,7 @@ impl QuackApplianceController {
                         Ok(JobEvent::Ready(job)) if job.kind == "sounds.create" => {}
                         // A board is an on-screen reference. UI projection emits a silent
                         // ScreenChanged event after success or failure, never a spoken prompt.
-                        Ok(JobEvent::Ready(job) | JobEvent::Failed(job)) if job.kind == "canvas.board" => {}
+                        Ok(JobEvent::Ready(job) | JobEvent::Failed(job)) if matches!(job.kind.as_str(), "canvas.board" | "canvas.image") => {}
                         Ok(JobEvent::Failed(job)) if job.turn_id != 0 && job.turn_id != turn_id => {}
                         // WHY: Sending `JobEvent::Failed(sounds.create)` via `voice_inbox` /
                         // `session.send_text(turnComplete: true)` provokes unsolicited second
@@ -5062,6 +5089,16 @@ impl QuackApplianceController {
                     LoopAction::Voice(event) => voice_event = Some(event),
                 }
                 if let Some(event) = voice_event {
+                    if matches!(&event, Ok(Some(VoiceEvent::AudioPcm24k(_) | VoiceEvent::TurnComplete))) {
+                        timer.trace.device_prompt |= session.device_prompt_count() > prompt_base;
+                    }
+                    if matches!(&event, Ok(Some(
+                        VoiceEvent::InputSpeechStarted | VoiceEvent::InputTranscript(_)
+                        | VoiceEvent::InputTranscriptSnapshot(_) | VoiceEvent::InputTranscriptComplete(_)
+                        | VoiceEvent::InputDelegated | VoiceEvent::InputSpeechEnded
+                    ))) {
+                        activity_input.bind(&runtime);
+                    }
                     match event {
                         Ok(Some(VoiceEvent::SessionReady)) => {
                             timer.mark_ws_ready();
@@ -5182,6 +5219,9 @@ impl QuackApplianceController {
                             if (!delta_safe.trim().is_empty() || !safe_heard.trim().is_empty())
                                 && !self_echo_suppressed_in_turn
                             {
+                                if !finalized_input && pending_recognition.started.is_some() {
+                                    pending_recognition.note_partial_words();
+                                }
                                 let first_user_speech = !saw_user_input_transcript;
                                 if !delta_safe.trim().is_empty() || first_user_speech {
                                     saw_user_input_transcript = true;
@@ -5442,11 +5482,12 @@ impl QuackApplianceController {
                             }
                             finalized_input = true;
                             prefetch_deadline = None;
-                            if session.requires_transcribed_input() {
+                            if session.requires_transcribed_input() || activity_input.presented() {
                                 admission = admit(&heard, &runtime.ctx.locale().spoken_languages,
                                     provider_turn > 0, asked_a_question,
                                     admission == Admission::NativeRequest && !self_echo_suppressed_in_turn);
                                 if !admission.allows_reply() {
+                                    pending_recognition.partial_words = false;
                                     memory_request.cancel();
                                     if admission != Admission::Pending || post_eos_response_deadline.is_some() {
                                         // Silent compliance is valid. Retire the whole
@@ -5489,8 +5530,55 @@ impl QuackApplianceController {
                             if saw_user_input_transcript {
                                 word_game.observe(&heard);
                             }
-                            prefetcher.on_transcript_complete(&heard);
                             memory_request.set_final_input(&heard);
+                            if saw_user_input_transcript && !word_game.protects(&heard)
+                                && !tool_completed_in_turn && in_flight_tools.is_empty()
+                                && !speaking_notified && audio_feeder.is_none()
+                                && !cancel_bg.load(Ordering::Acquire)
+                                && runtime.ctx.sessions.is_turn_current(turn_id)
+                                && let Some(proposal) = activity_input.resolve(&runtime, &heard)
+                            {
+                                let started = timer.elapsed_ms();
+                                timer.mark_tool_call();
+                                let res = runtime.invoke_for_voice(
+                                    &memory_request, proposal.tool, proposal.args.clone(),
+                                ).await;
+                                timer.mark_tool_done();
+                                timer.trace.tools.push(runtime.voice_tool_trace(&res, started));
+                                log::info!(event = "quack_voice_activity", tool = proposal.tool,
+                                    ok = res.ok, elapsed_ms = res.duration_ms;
+                                    "Resolved a spoken display action");
+                                if res.ok && res.output["status"] != "stale_round" {
+                                    ui_dirty.mark();
+                                    // The display owns the result, including any later failure.
+                                    // Retire speculative model speech and duplicate calls.
+                                    pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
+                                    if !matches!(tokio::time::timeout(
+                                        Duration::from_millis(500), session.interrupt()
+                                    ).await, Ok(Ok(()))) {
+                                        log::warn!(event = "quack_voice_activity_interrupt_failed";
+                                            "Closing the voice stream after a confirmed display action");
+                                        break;
+                                    }
+                                    turn_tool_outcomes.push(crate::duplex::ToolTurnOutcome::from_invocation(
+                                        &res.tool, &proposal.args, true, &res.output, false,
+                                    ));
+                                    provider_responded_in_turn = true;
+                                    succeeded_domain_tool_in_turn = true;
+                                    // The screen and its cue complete the action. This
+                                    // is never an unanswered query authorizing speech
+                                    // without a transcript on the next question.
+                                    turn_had_clean_action_launch = true;
+                                    tool_completed_in_turn = true;
+                                    silent_tool_turn_complete_skipped = true;
+                                    post_eos_response_deadline = None;
+                                    activity_completed_locally = true;
+                                    pending_interrupted_turn_complete = false;
+                                    prefetcher.reset();
+                                    continue;
+                                }
+                            }
+                            prefetcher.on_transcript_complete(&heard);
                         }
                         Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
                             post_eos_response_deadline = None;
@@ -5933,6 +6021,13 @@ impl QuackApplianceController {
                             pending_interrupted_turn_complete = false;
                             local_barge_in_generation = None;
                             barge_in_fence_until_input = false;
+                            if activity_input.speculative_pick(&name, &arguments) {
+                                log::info!(event = "quack_voice_game_unclear";
+                                    "Ignored an inferred move without a matching spoken choice");
+                                send_response!(&call_id, &name, json!({"ok":false,"error":"choice_unclear",
+                                    "instruction":"Ask for a choice number. Do not guess or select for the player."}));
+                                continue;
+                            }
                             if word_game.protects(&heard) {
                                 log::info!(event = "quack_voice_game_action_blocked";
                                     "Kept a quoted cue inside the spoken game");
@@ -5981,6 +6076,16 @@ impl QuackApplianceController {
                                 );
                                 settle_pending_not_addressed_if_ready!();
                                 continue;
+                            }
+                            // Some native handoffs never send turn.done(user). The
+                            // revision hold above has elapsed. An explicit transport
+                            // command cannot be replaced by a new recording search.
+                            if !finalized_input && saw_user_input_transcript
+                                && admission == Admission::NativeRequest
+                                && quack_agent::voice::spoken::constrain_transport(&name, &mut arguments, &heard)
+                            {
+                                log::info!(event="quack_voice_transport_corrected";
+                                    "Kept the spoken playback operation");
                             }
                             if finalized_input && saw_user_input_transcript {
                                 use quack_agent::voice::spoken::{reconcile, Decision};
@@ -6518,6 +6623,9 @@ impl QuackApplianceController {
                             );
                             stamp_live_acoustics(&mut timer.trace);
                             turn_complete_pending = false;
+                            prompt_base = session.device_prompt_count();
+                            activity_input = Default::default();
+                            activity_completed_locally = false;
                             provider_turn = provider_turn.wrapping_add(1);
                             asked_a_question = answer.trim_end().ends_with('?');
                             reply_language = TurnReplyLanguage::default();
@@ -6843,6 +6951,9 @@ impl QuackApplianceController {
                             }
                             let prompted = proactive_prompt_sent_in_turn || awaiting_unvoiced_tool_rotation_reply
                                 || admission == Admission::NativeRequest;
+                            prompt_base = session.device_prompt_count();
+                            activity_input = Default::default();
+                            activity_completed_locally = false;
                             provider_turn = provider_turn.wrapping_add(1);
                             admission = Admission::Pending;
                             asked_a_question = answer.trim_end().ends_with('?');
@@ -8046,6 +8157,9 @@ fn classify_silent_sound_create_failure_reason(raw: Option<&str>) -> &'static st
     if let Some(reason) = raw.and_then(SoundCreateFailure::from_job_error) {
         return match reason {
             SoundCreateFailure::VisualCreditsDepleted => "image generation credits depleted",
+            SoundCreateFailure::VisualUnconfigured => "image service not configured",
+            SoundCreateFailure::VisualBusy => "image service busy",
+            SoundCreateFailure::VisualQuotaExceeded => "image generation limit reached",
             SoundCreateFailure::VisualUnavailable => "image unavailable",
             SoundCreateFailure::VisualRejected => "no approved image",
             SoundCreateFailure::PolicyBlocked => "blocked by safety policy",

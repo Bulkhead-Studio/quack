@@ -51,12 +51,20 @@ impl AudioProvider for Recording {
 
 fn pipeline(root: &Path, visual: Arc<Depleted>, audio: Arc<Recording>) -> Arc<SoundsPipeline> {
     let chain = ChainedVisualProvider::new(vec![("gemini-image".into(), visual)]);
+    image_pipeline(root, Arc::new(chain), audio)
+}
+
+fn image_pipeline(
+    root: &Path,
+    visual: Arc<dyn VisualProvider>,
+    audio: Arc<Recording>,
+) -> Arc<SoundsPipeline> {
     Arc::new(
         SoundsPipeline::new(
             root.join("packs"),
             Some(root.join("archive")),
             PackBudget::default(),
-            Arc::new(chain),
+            visual,
             audio,
             Arc::new(SoundsCatalog::empty()),
             Arc::new(PackIndex::open_in_memory().unwrap()),
@@ -145,12 +153,20 @@ async fn visual_credits_five_accepted_jobs_publish_five_safe_failures_once_each(
         assert_eq!((registered, failed), (1, 1));
     }
     assert_eq!(visual.0.load(Ordering::SeqCst), 1);
-    assert_eq!(audio.calls.load(Ordering::SeqCst), 1, "no paid work during a known outage");
+    assert_eq!(
+        audio.calls.load(Ordering::SeqCst),
+        0,
+        "no recording without approved artwork"
+    );
     let stats = p.creation_stats();
     assert_eq!((stats.installed, stats.failed, stats.pending), (0, 5, 0));
     assert!(stats.visual_credits_paused);
     assert_eq!(stats.failures["visual_credits_depleted"], 5);
-    assert!(!serde_json::to_string(&stats).unwrap().contains("private marker"));
+    assert!(
+        !serde_json::to_string(&stats)
+            .unwrap()
+            .contains("private marker")
+    );
     assert!(p.pop_ready_event().is_none() && p.catalog.list_packs().is_empty());
     assert_eq!(std::fs::read_dir(p.staging_dir()).unwrap().count(), 0);
 }
@@ -166,7 +182,10 @@ async fn visual_credits_reuse_only_the_installed_image_and_preserve_the_recordin
     assert!(matches!(done.state, CreateJobState::Installed), "{done:?}");
     assert!(done.reused_visual && done.failure_code.is_none() && done.error.is_none());
     let stats = p.creation_stats();
-    assert_eq!((stats.installed, stats.reused_visual, stats.failed), (1, 1, 0));
+    assert_eq!(
+        (stats.installed, stats.reused_visual, stats.failed),
+        (1, 1, 0)
+    );
     let mut ready = 0;
     while let Ok(event) = rx.try_recv() {
         if let JobEvent::Ready(job) = event {
@@ -248,7 +267,7 @@ async fn visual_credits_rejected_artwork_never_restarts_a_paid_recording_during_
         assert_eq!(done.failure_code, Some(SoundCreateFailure::VisualRejected));
         assert!(p.creation_stats().visual_credits_paused);
     }
-    assert_eq!(paid.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(paid.calls.load(Ordering::SeqCst), 0);
     assert!(p.pop_ready_event().is_none());
 }
 
@@ -271,6 +290,9 @@ fn visual_credits_registry_codes_round_trip_without_provider_prose() {
     use SoundCreateFailure::*;
     for reason in [
         VisualCreditsDepleted,
+        VisualQuotaExceeded,
+        VisualUnconfigured,
+        VisualBusy,
         VisualUnavailable,
         VisualRejected,
         PolicyBlocked,
@@ -306,7 +328,7 @@ async fn visual_credits_cannot_mask_audio_failure_or_cancellation() {
         ("fixture", Some(SoundCreateFailure::AudioUnavailable)),
         (
             "private provider detail",
-            Some(SoundCreateFailure::AudioAndVisualUnavailable),
+            Some(SoundCreateFailure::AudioUnavailable),
         ),
         ("cancelled", None),
     ] {
@@ -329,5 +351,209 @@ async fn visual_credits_cannot_mask_audio_failure_or_cancellation() {
         assert!(!done.error.unwrap().contains("private"));
         assert!(!pack.join("take-2.ogg").exists());
         assert!(p.pop_ready_event().is_none());
+    }
+}
+
+struct ImageSource {
+    data: &'static str,
+    calls: AtomicUsize,
+}
+
+impl ImageSource {
+    fn new(data: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            data,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl VisualProvider for ImageSource {
+    async fn fetch_visual(&self, prompt: &str, _: Option<&str>) -> Result<VisualAsset, String> {
+        assert_eq!(prompt, "watercolor owl");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(VisualAsset {
+            bytes: match self.data {
+                "invalid" => vec![0],
+                "large" => vec![0; crate::cloud_media::MAX_VISUAL_BODY_BYTES + 1],
+                _ => encode_solid_jpeg(1280, 800, [41, 75, 111], 82)?,
+            },
+            extension: "jpg".into(),
+            generated: self.data != "stock",
+            provenance: match self.data {
+                "stock" => "wikimedia-commons:photo",
+                "untrusted" => "personal",
+                "fixture" => "fixture-visual:owl",
+                "wrong_service" => "gemini-image:example",
+                "query" => "openai-images:model?private=value",
+                _ => "openai-images:gpt-image-2.6-flare",
+            }
+            .into(),
+        })
+    }
+}
+
+struct Reviewer(AtomicUsize);
+
+#[async_trait]
+impl crate::cloud_media::VisualCritic for Reviewer {
+    async fn inspect(
+        &self,
+        scene: &str,
+        _: Option<&str>,
+        image_bytes: &[u8],
+    ) -> Result<crate::cloud_media::VisualCriticVerdict, String> {
+        assert_eq!(scene, "watercolor owl");
+        self.0.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(validate_visual_bytes(image_bytes).unwrap(), (1280, 800));
+        Ok(crate::cloud_media::VisualCriticVerdict {
+            family_safe: true,
+            subject_match: true,
+            reason: "matches".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn generate_image_only_returns_approved_bounded_bytes_without_pack_or_recording() {
+    for data in [
+        "valid",
+        "stock",
+        "untrusted",
+        "fixture",
+        "wrong_service",
+        "query",
+        "invalid",
+        "large",
+    ] {
+        let tmp = tempdir().unwrap();
+        let source = ImageSource::new(data);
+        let reviewer = Arc::new(Reviewer(AtomicUsize::new(0)));
+        let audio = Arc::new(Recording::default());
+        let chain = ChainedVisualProvider::new(vec![("openai-images".into(), source.clone())])
+            .with_critic(Some(reviewer.clone()));
+        let pipeline = image_pipeline(tmp.path(), Arc::new(chain), audio.clone());
+        let result = pipeline
+            .generate_image(
+                "watercolor owl Alice owner@ha.example",
+                &["Alice".into()],
+                &|| false,
+            )
+            .await;
+        if data == "valid" {
+            let image = result.unwrap();
+            assert_eq!(
+                (image.width, image.height, image.mime_type),
+                (1280, 800, "image/jpeg")
+            );
+            assert_eq!(image.provenance, "openai-images:gpt-image-2.6-flare");
+            assert_eq!(validate_visual_bytes(&image.bytes).unwrap(), (1280, 800));
+            assert_eq!(
+                image::guess_format(&image.bytes).unwrap(),
+                ImageFormat::Jpeg
+            );
+            assert!(image.bytes.len() <= crate::cloud_media::MAX_VISUAL_BODY_BYTES);
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                SoundCreateFailure::VisualRejected,
+                "{data}"
+            );
+        }
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reviewer.0.load(Ordering::SeqCst),
+            usize::from(data == "valid")
+        );
+        assert_eq!(audio.calls.load(Ordering::SeqCst), 0);
+        assert!(pipeline.jobs.lock().unwrap().is_empty());
+        assert!(pipeline.catalog.list_packs().is_empty());
+        assert!(pipeline.pop_ready_event().is_none());
+        assert_eq!(
+            std::fs::read_dir(pipeline.staging_dir()).unwrap().count(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn generate_image_fails_closed_before_payment_on_policy_cancellation_or_missing_config() {
+    let tmp = tempdir().unwrap();
+    let source = ImageSource::new("valid");
+    let audio = Arc::new(Recording::default());
+    let chain = ChainedVisualProvider::new(vec![("openai-images".into(), source.clone())]);
+    let pipeline = image_pipeline(tmp.path(), Arc::new(chain), audio.clone());
+    for (prompt, cancel, expected) in [
+        (
+            "watercolor owl",
+            false,
+            SoundCreateFailure::VisualUnconfigured,
+        ),
+        (
+            "explicit porn gore",
+            false,
+            SoundCreateFailure::PolicyBlocked,
+        ),
+        ("owner@ha.example", false, SoundCreateFailure::PolicyBlocked),
+        ("watercolor owl", true, SoundCreateFailure::Cancelled),
+    ] {
+        assert_eq!(
+            pipeline
+                .generate_image(prompt, &[], &|| cancel)
+                .await
+                .unwrap_err(),
+            expected
+        );
+    }
+    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+    let bare = image_pipeline(
+        tmp.path(),
+        Arc::new(FixtureVisualProvider::default()),
+        audio.clone(),
+    );
+    assert_eq!(
+        bare.generate_image("watercolor owl", &[], &|| false)
+            .await
+            .unwrap_err(),
+        SoundCreateFailure::VisualUnconfigured,
+    );
+    assert_eq!(audio.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn visual_errors_reach_terminal_job_without_unrelated_audio() {
+    use SoundCreateFailure::*;
+    struct Report(SoundCreateFailure);
+    #[async_trait]
+    impl VisualProvider for Report {
+        async fn fetch_visual(&self, _: &str, _: Option<&str>) -> Result<VisualAsset, String> {
+            Err(self.0.code().into())
+        }
+    }
+    for (reason, retryable) in [
+        (VisualUnconfigured, false),
+        (PolicyBlocked, false),
+        (VisualRejected, false),
+        (VisualQuotaExceeded, false),
+        (VisualCreditsDepleted, false),
+        (TimedOut, true),
+        (RateLimited, true),
+        (VisualBusy, true),
+        (NetworkError, true),
+    ] {
+        let tmp = tempdir().unwrap();
+        let audio = Arc::new(Recording::default());
+        let p = image_pipeline(tmp.path(), Arc::new(Report(reason)), audio.clone());
+        let done = p.create_and_wait("owl", None, false).await.unwrap();
+        assert_eq!(done.failure_code, Some(reason));
+        assert!(matches!(done.state, CreateJobState::Failed));
+        assert_eq!(reason.is_retryable(), retryable);
+        let job = p.job_registry.get(&done.job_id).unwrap();
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.error.as_deref(), Some(reason.code()));
+        assert!(job.result_ref.is_none());
+        assert!(p.pop_ready_event().is_none());
+        assert_eq!(audio.calls.load(Ordering::SeqCst), 0);
     }
 }
