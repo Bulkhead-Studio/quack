@@ -347,19 +347,39 @@ type WsStream =
 type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
 type WsSource = futures_util::stream::SplitStream<WsStream>;
 
-/// Tracks in-flight parallel tool calls within one Grok model response so:
-/// 1. While `response_in_progress` is true, `ToolCall` events are buffered and flushed atomically on
+const MAX_RETIRED_RESPONSE_IDS: usize = 32;
+const MAX_RESPONSE_ID_BYTES: usize = 256;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum ResponseLifecycle {
+    #[default]
+    Idle,
+    /// Client sent `response.create`; awaiting server `response.created`.
+    PendingCreate,
+    /// Client interrupted/barged-in while `response.create` was in flight before `response.created`.
+    RetiredPendingCreate,
+    /// Server `response.created` arrived for a live response.
+    Active { id: Option<String> },
+    /// Server `response.created` arrived for a retired/interrupted response; drop outputs until done.
+    AbortedActive { id: Option<String> },
+}
+
+/// Tracks in-flight response ownership and parallel tool calls within one Grok model response so:
+/// 1. While a live response is active, `ToolCall` events are buffered and flushed atomically on
 ///    `response.done`, guaranteeing every sibling ID is already registered before the voice bridge
 ///    calls `has_pending_batch_siblings(...)` (no solo `conversation_end(not_addressed)` deadlock
 ///    and no premature `QuackVoicePauseMic`).
 /// 2. Continuation (`response.create` or silent `TurnComplete`) waits until BOTH `response.done`
 ///    has arrived AND every parallel `function_call` in that response is answered or settled.
-/// 3. Server barge-in (`input_audio_buffer.speech_started`) or aborted `response.done`
-///    (`cancelled`/`failed`/`incomplete`) resets the batch cleanly so stale calls never fire.
+/// 3. Server barge-in (`input_audio_buffer.speech_started`), local `interrupt()` (including during
+///    the `response.create -> response.created` RTT), or aborted `response.done` retires stale
+///    responses cleanly without swallowing subsequent legitimate responses.
 #[derive(Debug, Default)]
 struct GrokToolBatchState {
-    response_in_progress: bool,
-    response_aborted: bool,
+    lifecycle: ResponseLifecycle,
+    interrupt_epoch: u64,
+    retired_response_ids: VecDeque<String>,
+    pending_retired_anon_dones: u8,
     unanswered_call_ids: Vec<String>,
     buffered_tool_calls: Vec<VoiceEvent>,
     continuation_pending: bool,
@@ -368,9 +388,29 @@ struct GrokToolBatchState {
 }
 
 impl GrokToolBatchState {
-    fn reset_for_new_response(&mut self) {
-        self.response_in_progress = true;
-        self.response_aborted = false;
+    fn clean_response_id(id: Option<&str>) -> Option<&str> {
+        id.filter(|s| s.len() <= MAX_RESPONSE_ID_BYTES)
+    }
+
+    fn is_retired_id(&self, id: Option<&str>) -> bool {
+        Self::clean_response_id(id)
+            .is_some_and(|s| self.retired_response_ids.iter().any(|old| old == s))
+    }
+
+    fn remember_retired_id(&mut self, id: Option<&str>) {
+        let Some(id) = Self::clean_response_id(id) else {
+            return;
+        };
+        if self.retired_response_ids.iter().any(|old| old == id) {
+            return;
+        }
+        if self.retired_response_ids.len() == MAX_RETIRED_RESPONSE_IDS {
+            self.retired_response_ids.pop_front();
+        }
+        self.retired_response_ids.push_back(id.to_owned());
+    }
+
+    fn clear_batch_buffers(&mut self) {
         self.unanswered_call_ids.clear();
         self.buffered_tool_calls.clear();
         self.continuation_pending = false;
@@ -378,31 +418,207 @@ impl GrokToolBatchState {
         self.submitted_count = 0;
     }
 
+    fn live_response_in_progress(&self) -> bool {
+        matches!(self.lifecycle, ResponseLifecycle::Active { .. })
+    }
+
+    fn has_live_or_pending_response(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            ResponseLifecycle::PendingCreate | ResponseLifecycle::Active { .. }
+        )
+    }
+
+    fn is_aborted(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            ResponseLifecycle::AbortedActive { .. } | ResponseLifecycle::RetiredPendingCreate
+        )
+    }
+
+    fn can_commit_create_response(&self) -> bool {
+        !matches!(
+            self.lifecycle,
+            ResponseLifecycle::Active { .. } | ResponseLifecycle::PendingCreate
+        )
+    }
+
+    fn begin_response_create(
+        &mut self,
+        expected_epoch: Option<u64>,
+    ) -> Option<(ResponseLifecycle, u8)> {
+        if expected_epoch.is_some_and(|e| e != self.interrupt_epoch) {
+            return None;
+        }
+        let prev_anon = self.pending_retired_anon_dones;
+        let prev = std::mem::replace(&mut self.lifecycle, ResponseLifecycle::PendingCreate);
+        if let ResponseLifecycle::AbortedActive { ref id } = prev {
+            if id.is_none() {
+                self.pending_retired_anon_dones =
+                    self.pending_retired_anon_dones.saturating_add(1);
+            } else {
+                self.remember_retired_id(id.as_deref());
+            }
+        }
+        Some((prev, prev_anon))
+    }
+
+    fn rollback_response_create(&mut self, prev: ResponseLifecycle, prev_anon: u8) {
+        if matches!(self.lifecycle, ResponseLifecycle::PendingCreate) {
+            self.lifecycle = prev;
+            self.pending_retired_anon_dones = prev_anon;
+        }
+    }
+
+    /// Record `response.created`; returns `true` for a live response, or `false` when it matches
+    /// a locally retired `response.create` (transitioning to `AbortedActive` so its deltas and
+    /// `response.done` are dropped cleanly).
+    fn on_response_created(&mut self, id: Option<&str>) -> bool {
+        let clean_id = Self::clean_response_id(id);
+        if self.is_retired_id(clean_id) {
+            self.lifecycle = ResponseLifecycle::AbortedActive {
+                id: clean_id.map(str::to_owned),
+            };
+            self.clear_batch_buffers();
+            return false;
+        }
+        match std::mem::take(&mut self.lifecycle) {
+            ResponseLifecycle::RetiredPendingCreate => {
+                self.remember_retired_id(clean_id);
+                self.lifecycle = ResponseLifecycle::AbortedActive {
+                    id: clean_id.map(str::to_owned),
+                };
+                self.clear_batch_buffers();
+                false
+            }
+            ResponseLifecycle::AbortedActive { id: old_id } => {
+                if old_id.is_none() {
+                    self.pending_retired_anon_dones =
+                        self.pending_retired_anon_dones.saturating_add(1);
+                } else {
+                    self.remember_retired_id(old_id.as_deref());
+                }
+                self.lifecycle = ResponseLifecycle::Active {
+                    id: clean_id.map(str::to_owned),
+                };
+                self.clear_batch_buffers();
+                true
+            }
+            ResponseLifecycle::Idle
+            | ResponseLifecycle::PendingCreate
+            | ResponseLifecycle::Active { .. } => {
+                self.lifecycle = ResponseLifecycle::Active {
+                    id: clean_id.map(str::to_owned),
+                };
+                self.clear_batch_buffers();
+                true
+            }
+        }
+    }
+
+    /// A fresh accepted turn boundary (`speech_stopped`, `committed`, or fresh ASR) proves any
+    /// unacknowledged prior `response.create` was never materialized by the server; clear
+    /// `RetiredPendingCreate` so the new turn's legitimate `response.created` is never swallowed.
+    fn on_new_turn_boundary(&mut self) {
+        if matches!(self.lifecycle, ResponseLifecycle::RetiredPendingCreate) {
+            self.lifecycle = ResponseLifecycle::Idle;
+        }
+    }
+
     /// Invoked on server barge-in (`input_audio_buffer.speech_started`) and local `interrupt()`.
-    /// Drops any buffered/pending tool calls immediately while keeping `response_in_progress` true
-    /// (with `response_aborted = true`) until the cancelled `response.done` arrives so trailing
-    /// `response.output_item.done` / `response.function_call_arguments.done` frames from the
-    /// cancelled response cannot leak out as executable `VoiceEvent::ToolCall`s.
+    /// Drops any buffered/pending tool calls immediately and retires either an active response
+    /// (`AbortedActive`) or an unacknowledged `response.create` (`RetiredPendingCreate`) so
+    /// late frames from the cancelled response cannot leak out.
     fn on_barge_in(&mut self) {
-        let was_in_progress = self.response_in_progress;
-        *self = Self::default();
-        if was_in_progress {
-            self.response_in_progress = true;
-            self.response_aborted = true;
+        self.interrupt_epoch = self.interrupt_epoch.wrapping_add(1);
+        self.clear_batch_buffers();
+        self.lifecycle = match std::mem::take(&mut self.lifecycle) {
+            ResponseLifecycle::Idle => ResponseLifecycle::Idle,
+            ResponseLifecycle::PendingCreate | ResponseLifecycle::RetiredPendingCreate => {
+                ResponseLifecycle::RetiredPendingCreate
+            }
+            ResponseLifecycle::Active { id } | ResponseLifecycle::AbortedActive { id } => {
+                self.remember_retired_id(id.as_deref());
+                ResponseLifecycle::AbortedActive { id }
+            }
+        };
+    }
+
+    fn should_drop_response_event(&self, response_id: Option<&str>) -> bool {
+        let clean_id = Self::clean_response_id(response_id);
+        if self.is_retired_id(clean_id) {
+            return true;
+        }
+        match &self.lifecycle {
+            ResponseLifecycle::AbortedActive { .. } | ResponseLifecycle::RetiredPendingCreate => {
+                true
+            }
+            ResponseLifecycle::Active {
+                id: Some(active_id),
+            } => clean_id.is_some_and(|rid| rid != active_id),
+            ResponseLifecycle::Idle
+            | ResponseLifecycle::PendingCreate
+            | ResponseLifecycle::Active { id: None } => false,
+        }
+    }
+
+    /// If `response.done` belongs to a locally retired, aborted, or foreign response, consume it
+    /// and return `true` so callers skip parsing and leave any live replacement response intact.
+    fn consume_retired_response_done(
+        &mut self,
+        status: Option<&str>,
+        response_id: Option<&str>,
+    ) -> bool {
+        let clean_id = Self::clean_response_id(response_id);
+        if self.is_retired_id(clean_id) {
+            if matches!(
+                &self.lifecycle,
+                ResponseLifecycle::AbortedActive { id: Some(cur) }
+                    if Some(cur.as_str()) == clean_id
+            ) {
+                self.lifecycle = ResponseLifecycle::Idle;
+                self.clear_batch_buffers();
+            }
+            return true;
+        }
+        match &self.lifecycle {
+            ResponseLifecycle::AbortedActive { .. } | ResponseLifecycle::RetiredPendingCreate => {
+                self.remember_retired_id(clean_id);
+                self.lifecycle = ResponseLifecycle::Idle;
+                self.clear_batch_buffers();
+                true
+            }
+            ResponseLifecycle::Active {
+                id: Some(active_id),
+            } if clean_id.is_some_and(|rid| rid != active_id) => true,
+            ResponseLifecycle::Active { .. }
+            | ResponseLifecycle::PendingCreate
+            | ResponseLifecycle::Idle
+                if clean_id.is_none()
+                    && status == Some("cancelled")
+                    && self.pending_retired_anon_dones > 0 =>
+            {
+                self.pending_retired_anon_dones -= 1;
+                true
+            }
+            _ => false,
         }
     }
 
     /// Register one incoming `VoiceEvent::ToolCall`. Drops calls belonging to a barged-in/aborted
-    /// response; while `response_in_progress` is true, buffers the event until `response.done` so
+    /// response; while a live response is active, buffers the event until `response.done` so
     /// parallel batches are delivered with complete sibling sets.
-    fn record_or_buffer_tool_call(&mut self, ev: VoiceEvent) -> Option<VoiceEvent> {
-        if self.response_aborted
-            && matches!(
-                ev,
-                VoiceEvent::AudioPcm24k(_)
-                    | VoiceEvent::OutputTranscript(_)
-                    | VoiceEvent::ToolCall { .. }
-            )
+    fn record_or_buffer_tool_call(
+        &mut self,
+        ev: VoiceEvent,
+        response_id: Option<&str>,
+    ) -> Option<VoiceEvent> {
+        if matches!(
+            ev,
+            VoiceEvent::AudioPcm24k(_)
+                | VoiceEvent::OutputTranscript(_)
+                | VoiceEvent::ToolCall { .. }
+        ) && self.should_drop_response_event(response_id)
         {
             return None;
         }
@@ -413,7 +629,7 @@ impl GrokToolBatchState {
             if self.submitted_count == 0 && !self.continuation_pending {
                 self.all_outputs_silent = true;
             }
-            if self.response_in_progress {
+            if self.live_response_in_progress() {
                 self.buffered_tool_calls.push(ev);
                 return None;
             }
@@ -421,9 +637,9 @@ impl GrokToolBatchState {
         Some(ev)
     }
 
-    /// Record one submitted tool response batch; returns `Some(all_silent)` when BOTH
-    /// `response.done` has arrived AND every sibling call in the batch is answered.
-    fn record_responses(&mut self, entries: &[(String, bool)]) -> Option<bool> {
+    /// Record one submitted tool response batch; returns `Some((all_silent, interrupt_epoch))`
+    /// when BOTH `response.done` has arrived AND every sibling call in the batch is answered.
+    fn record_responses(&mut self, entries: &[(String, bool)]) -> Option<(bool, u64)> {
         for (call_id, silent) in entries {
             self.unanswered_call_ids.retain(|id| id != call_id);
             if self.submitted_count == 0 {
@@ -437,37 +653,40 @@ impl GrokToolBatchState {
         self.take_ready_continuation()
     }
 
-    /// Mark cancelled tool IDs settled; returns `Some(all_silent)` if that completes a held batch.
-    fn settle_cancelled(&mut self, call_ids: &[String]) -> Option<bool> {
+    /// Mark cancelled tool IDs settled; returns `Some((all_silent, interrupt_epoch))` if ready.
+    fn settle_cancelled(&mut self, call_ids: &[String]) -> Option<(bool, u64)> {
         self.unanswered_call_ids
             .retain(|id| !call_ids.contains(id));
         self.take_ready_continuation()
     }
 
-    /// Mark `response.done` received; returns `(flushed_tool_calls, ready_continuation, was_aborted)`.
+    /// Mark live `response.done` received; returns `(flushed_tool_calls, ready_continuation, was_aborted)`.
     /// On an aborted (`cancelled` / `failed` / `incomplete` or barged-in) response, drops all
     /// buffered calls and resets the batch so no stale tool call, `TurnComplete`, or `response.create` fires.
-    fn on_response_done(&mut self, aborted: bool) -> (Vec<VoiceEvent>, Option<bool>, bool) {
-        if aborted || self.response_aborted {
-            *self = Self::default();
+    fn on_response_done(&mut self, aborted: bool) -> (Vec<VoiceEvent>, Option<(bool, u64)>, bool) {
+        if aborted || self.is_aborted() {
+            self.lifecycle = ResponseLifecycle::Idle;
+            self.clear_batch_buffers();
             return (Vec::new(), None, true);
         }
-        self.response_in_progress = false;
+        self.lifecycle = ResponseLifecycle::Idle;
+        self.pending_retired_anon_dones = 0;
         let flushed = std::mem::take(&mut self.buffered_tool_calls);
         let ready = self.take_ready_continuation();
         (flushed, ready, false)
     }
 
-    fn take_ready_continuation(&mut self) -> Option<bool> {
+    fn take_ready_continuation(&mut self) -> Option<(bool, u64)> {
         if self.continuation_pending
-            && !self.response_in_progress
+            && !self.live_response_in_progress()
+            && !self.is_aborted()
             && self.unanswered_call_ids.is_empty()
         {
             let all_silent = self.all_outputs_silent;
             self.continuation_pending = false;
             self.all_outputs_silent = true;
             self.submitted_count = 0;
-            Some(all_silent)
+            Some((all_silent, self.interrupt_epoch))
         } else {
             None
         }
@@ -498,6 +717,14 @@ fn extract_input_item_id(parsed: &Value) -> Option<&str> {
         parsed
             .get("item")
             .and_then(|item| normalize_item_id(item, "id"))
+    })
+}
+
+fn extract_response_id(parsed: &Value) -> Option<&str> {
+    normalize_item_id(parsed, "response_id").or_else(|| {
+        parsed
+            .get("response")
+            .and_then(|resp| normalize_item_id(resp, "id"))
     })
 }
 
@@ -686,6 +913,47 @@ impl GrokRealtimeVoiceSession {
         sink.send(Message::Text(text.into()))
             .await
             .map_err(|e| format!("Grok WebSocket send error: {e}"))
+    }
+
+    async fn send_response_create(&self, expected_epoch: Option<u64>) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("Grok Voice session is closed".into());
+        }
+        let mut sink = self.sink.lock().await;
+        self.send_response_create_locked(&mut sink, expected_epoch)
+            .await
+    }
+
+    async fn send_response_create_locked(
+        &self,
+        sink: &mut WsSink,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), String> {
+        let Some((prev_lifecycle, prev_anon)) = self
+            .tool_batch
+            .lock()
+            .unwrap()
+            .begin_response_create(expected_epoch)
+        else {
+            log::debug!(
+                event = "xai_grok_stale_response_create_skipped";
+                "skipped stale Grok response.create after interrupt"
+            );
+            return Ok(());
+        };
+        let res = sink
+            .send(Message::Text(
+                json!({ "type": "response.create" }).to_string().into(),
+            ))
+            .await
+            .map_err(|e| format!("Grok WebSocket response.create error: {e}"));
+        if res.is_err() {
+            self.tool_batch
+                .lock()
+                .unwrap()
+                .rollback_response_create(prev_lifecycle, prev_anon);
+        }
+        res
     }
 
     async fn send_pcm_chunk(&self, pcm_bytes: &[u8]) -> Result<(), String> {
@@ -1012,13 +1280,13 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         }
         self.send_json(&json!({ "type": "input_audio_buffer.commit" }))
             .await?;
-        let should_create_response = {
-            let b = self.tool_batch.lock().unwrap();
-            !b.response_in_progress || b.response_aborted
-        };
+        let should_create_response = self
+            .tool_batch
+            .lock()
+            .unwrap()
+            .can_commit_create_response();
         if should_create_response {
-            self.send_json(&json!({ "type": "response.create" }))
-                .await?;
+            self.send_response_create(None).await?;
         }
         Ok(())
     }
@@ -1076,16 +1344,13 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         ))
         .await
         .map_err(|e| format!("Grok WebSocket commit error: {e}"))?;
-        let should_create_response = {
-            let b = self.tool_batch.lock().unwrap();
-            !b.response_in_progress || b.response_aborted
-        };
+        let should_create_response = self
+            .tool_batch
+            .lock()
+            .unwrap()
+            .can_commit_create_response();
         if should_create_response {
-            sink.send(Message::Text(
-                json!({ "type": "response.create" }).to_string().into(),
-            ))
-            .await
-            .map_err(|e| format!("Grok WebSocket response.create error: {e}"))?;
+            self.send_response_create_locked(&mut sink, None).await?;
         }
         Ok(true)
     }
@@ -1100,7 +1365,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             },
         }))
         .await?;
-        self.send_json(&json!({ "type": "response.create" })).await
+        self.send_response_create(None).await
     }
 
     async fn send_silent_context(&self, text: &str) -> Result<(), String> {
@@ -1156,7 +1421,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         }
         let ready = self.tool_batch.lock().unwrap().record_responses(&recorded);
         match ready {
-            Some(true) => {
+            Some((true, _)) => {
                 self.pending_events
                     .lock()
                     .await
@@ -1164,7 +1429,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                 self.pending_notify.notify_one();
                 Ok(())
             }
-            Some(false) => self.send_json(&json!({ "type": "response.create" })).await,
+            Some((false, epoch)) => self.send_response_create(Some(epoch)).await,
             None => Ok(()),
         }
     }
@@ -1175,7 +1440,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         }
         let ready = self.tool_batch.lock().unwrap().settle_cancelled(call_ids);
         match ready {
-            Some(true) => {
+            Some((true, _)) => {
                 self.pending_events
                     .lock()
                     .await
@@ -1183,7 +1448,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                 self.pending_notify.notify_one();
                 Ok(())
             }
-            Some(false) => self.send_json(&json!({ "type": "response.create" })).await,
+            Some((false, epoch)) => self.send_response_create(Some(epoch)).await,
             None => Ok(()),
         }
     }
@@ -1207,10 +1472,24 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         let was_speaking = self.assistant_speaking.swap(false, Ordering::AcqRel);
         self.tool_call_in_response.store(false, Ordering::Release);
         self.audio_bytes_since_commit.store(0, Ordering::Release);
-        {
+        if !self.closed.load(Ordering::Acquire) {
+            let mut sink = self.sink.lock().await;
+            {
+                let mut batch = self.tool_batch.lock().unwrap();
+                let mut asr = self.input_asr.lock().unwrap();
+                let response_active = was_speaking || batch.has_live_or_pending_response();
+                batch.on_barge_in();
+                asr.on_local_interrupt(response_active);
+            }
+            let _ = sink
+                .send(Message::Text(
+                    json!({ "type": "response.cancel" }).to_string().into(),
+                ))
+                .await;
+        } else {
             let mut batch = self.tool_batch.lock().unwrap();
             let mut asr = self.input_asr.lock().unwrap();
-            let response_active = was_speaking || batch.response_in_progress;
+            let response_active = was_speaking || batch.has_live_or_pending_response();
             batch.on_barge_in();
             asr.on_local_interrupt(response_active);
         }
@@ -1222,7 +1501,6 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             let mut q = self.pending_events.lock().await;
             q.clear();
         }
-        let _ = self.send_json(&json!({ "type": "response.cancel" })).await;
         Ok(())
     }
 
@@ -1271,6 +1549,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                     let previous_item_id = parsed
                         .as_ref()
                         .and_then(|v| normalize_item_id(v, "previous_item_id"));
+                    let response_id = parsed.as_ref().and_then(extract_response_id);
                     let mut barge_in_from_thinking_or_tool = false;
                     let mut drop_stale_input_event = false;
                     match parsed_ev_type {
@@ -1278,37 +1557,98 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             let mut batch = self.tool_batch.lock().unwrap();
                             let mut asr = self.input_asr.lock().unwrap();
                             let was_speaking = self.assistant_speaking.load(Ordering::Acquire);
-                            let response_active = was_speaking || batch.response_in_progress;
+                            let response_active =
+                                was_speaking || batch.has_live_or_pending_response();
                             let barge_in =
                                 response_active || !batch.unanswered_call_ids.is_empty();
                             if asr.on_speech_started(item_id, barge_in, response_active) {
                                 self.tool_call_in_response.store(false, Ordering::Release);
-                                barge_in_from_thinking_or_tool = batch.response_in_progress
-                                    || !batch.unanswered_call_ids.is_empty();
-                                batch.on_barge_in();
+                                barge_in_from_thinking_or_tool =
+                                    batch.has_live_or_pending_response()
+                                        || !batch.unanswered_call_ids.is_empty();
+                                if barge_in {
+                                    batch.on_barge_in();
+                                }
                             } else {
                                 drop_stale_input_event = true;
                             }
                         }
                         Some("input_audio_buffer.speech_stopped") => {
+                            let mut batch = self.tool_batch.lock().unwrap();
                             let mut asr = self.input_asr.lock().unwrap();
                             if asr.on_speech_stopped(item_id) {
+                                batch.on_new_turn_boundary();
                                 self.audio_bytes_since_commit.store(0, Ordering::Release);
                             } else {
                                 drop_stale_input_event = true;
                             }
                         }
                         Some("input_audio_buffer.committed") => {
+                            let mut batch = self.tool_batch.lock().unwrap();
                             let mut asr = self.input_asr.lock().unwrap();
                             if asr.on_committed(item_id, previous_item_id) {
+                                batch.on_new_turn_boundary();
                                 self.audio_bytes_since_commit.store(0, Ordering::Release);
                             }
                         }
                         Some("response.created") => {
                             let mut batch = self.tool_batch.lock().unwrap();
                             let mut asr = self.input_asr.lock().unwrap();
-                            batch.reset_for_new_response();
-                            asr.on_response_created();
+                            if batch.on_response_created(response_id) {
+                                asr.on_response_created();
+                            } else {
+                                self.tool_call_in_response.store(false, Ordering::Release);
+                                self.assistant_speaking.store(false, Ordering::Release);
+                                log::debug!(
+                                    event = "xai_grok_retired_response_dropped",
+                                    frame_type = "response.created",
+                                    has_response_id = response_id.is_some();
+                                    "retired late Grok response.created after interrupt"
+                                );
+                                continue;
+                            }
+                        }
+                        Some("response.done") => {
+                            let status = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("response"))
+                                .and_then(|r| r.get("status"))
+                                .and_then(Value::as_str);
+                            if self
+                                .tool_batch
+                                .lock()
+                                .unwrap()
+                                .consume_retired_response_done(status, response_id)
+                            {
+                                log::debug!(
+                                    event = "xai_grok_retired_response_dropped",
+                                    frame_type = "response.done",
+                                    has_response_id = response_id.is_some();
+                                    "dropped response.done from locally retired Grok response"
+                                );
+                                continue;
+                            }
+                        }
+                        Some(
+                            "response.audio.delta"
+                            | "response.output_audio.delta"
+                            | "response.audio_transcript.delta"
+                            | "response.output_audio_transcript.delta"
+                            | "response.function_call_arguments.done"
+                            | "response.output_item.done",
+                        ) if self
+                            .tool_batch
+                            .lock()
+                            .unwrap()
+                            .should_drop_response_event(response_id) =>
+                        {
+                            log::debug!(
+                                event = "xai_grok_retired_response_dropped",
+                                frame_type = parsed_ev_type.unwrap_or("unknown"),
+                                has_response_id = response_id.is_some();
+                                "dropped output frame from locally retired Grok response"
+                            );
+                            continue;
                         }
                         Some("conversation.item.input_audio_transcription.updated") => {
                             let text = parsed.as_ref().and_then(|v| v["transcript"].as_str())
@@ -1347,6 +1687,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         == Some("conversation.item.input_audio_transcription.completed")
                         && !raw_events.is_empty()
                     {
+                        let mut batch = self.tool_batch.lock().unwrap();
                         let mut asr = self.input_asr.lock().unwrap();
                         if !asr.accept_transcription_completed(item_id) {
                             log::info!(
@@ -1356,6 +1697,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             );
                             continue;
                         }
+                        batch.on_new_turn_boundary();
                         if let Some(VoiceEvent::InputTranscript(text)) = raw_events.first()
                             && asr.partial(item_id, text, true)
                         {
@@ -1368,9 +1710,11 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         let mut batch = self.tool_batch.lock().unwrap();
                         for ev in raw_events {
                             let is_audio = matches!(ev, VoiceEvent::AudioPcm24k(_));
-                            if let Some(pass_through) = batch.record_or_buffer_tool_call(ev) {
+                            if let Some(pass_through) =
+                                batch.record_or_buffer_tool_call(ev, response_id)
+                            {
                                 events.push(pass_through);
-                            } else if is_audio && batch.response_aborted {
+                            } else if is_audio && batch.is_aborted() {
                                 self.assistant_speaking.store(false, Ordering::Release);
                             }
                         }
@@ -1395,13 +1739,14 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         let (flushed_calls, ready, was_aborted, was_locally_aborted) = {
                             let mut batch = self.tool_batch.lock().unwrap();
                             let mut asr = self.input_asr.lock().unwrap();
-                            let locally_aborted = batch.response_aborted;
+                            let locally_aborted = batch.is_aborted();
                             let (flushed, ready, was_aborted) = batch.on_response_done(aborted);
                             asr.on_response_done(was_aborted, !was_aborted && !is_tool_subturn);
                             (flushed, ready, was_aborted, locally_aborted)
                         };
-                        if was_locally_aborted
-                            || (was_aborted && !matches!(status, Some("incomplete" | "cancelled")))
+                        if was_locally_aborted {
+                            events.clear();
+                        } else if was_aborted && !matches!(status, Some("incomplete" | "cancelled"))
                         {
                             events.retain(|e| !matches!(e, VoiceEvent::TurnComplete));
                         }
@@ -1411,24 +1756,39 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             events = combined;
                         }
                         match ready {
-                            Some(true) => {
+                            Some((true, _)) => {
                                 if !events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete)) {
                                     events.push(VoiceEvent::TurnComplete);
                                 }
                             }
-                            Some(false) => {
-                                self.send_json(&json!({ "type": "response.create" })).await?;
+                            Some((false, epoch)) => {
+                                self.send_response_create(Some(epoch)).await?;
                             }
                             None => {}
                         }
                     }
                     // If a provider starts its response with no later final,
                     // publish the recognized words before releasing any effects.
-                    if events.iter().any(|ev| matches!(ev, VoiceEvent::OutputTranscript(_)
-                        | VoiceEvent::AudioPcm24k(_) | VoiceEvent::ToolCall { .. }))
-                        && let Some(text) = self.input_asr.lock().unwrap().take_early_final()
+                    let has_response_output = events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            VoiceEvent::OutputTranscript(_)
+                                | VoiceEvent::AudioPcm24k(_)
+                                | VoiceEvent::ToolCall { .. }
+                        )
+                    });
+                    if has_response_output {
+                        let mut asr = self.input_asr.lock().unwrap();
+                        if let Some(text) = asr.take_early_final() {
+                            events.insert(0, VoiceEvent::InputTranscriptComplete(Some(text)));
+                        } else {
+                            asr.on_response_output();
+                        }
+                    } else if events
+                        .iter()
+                        .any(|ev| matches!(ev, VoiceEvent::TurnComplete))
                     {
-                        events.insert(0, VoiceEvent::InputTranscriptComplete(Some(text)));
+                        self.input_asr.lock().unwrap().on_response_output();
                     }
                     if !events.is_empty() {
                         let mut iter = events.into_iter();
@@ -2488,20 +2848,23 @@ mod tests {
         );
 
         let mut batch = GrokToolBatchState::default();
-        batch.reset_for_new_response();
+        assert!(batch.on_response_created(None));
         batch.on_barge_in();
         assert!(batch
-            .record_or_buffer_tool_call(VoiceEvent::AudioPcm24k(vec![1, 2]))
+            .record_or_buffer_tool_call(VoiceEvent::AudioPcm24k(vec![1, 2]), None)
             .is_none());
         assert!(batch
-            .record_or_buffer_tool_call(VoiceEvent::OutputTranscript("trailing".into()))
+            .record_or_buffer_tool_call(VoiceEvent::OutputTranscript("trailing".into()), None)
             .is_none());
         assert!(batch
-            .record_or_buffer_tool_call(VoiceEvent::ToolCall {
-                call_id: "g1".into(),
-                name: "timer".into(),
-                arguments: json!({})
-            })
+            .record_or_buffer_tool_call(
+                VoiceEvent::ToolCall {
+                    call_id: "g1".into(),
+                    name: "timer".into(),
+                    arguments: json!({})
+                },
+                None,
+            )
             .is_none());
     }
 
@@ -3203,6 +3566,337 @@ mod tests {
             session.next_event(Duration::from_secs(2)).await.unwrap(),
             Some(VoiceEvent::InputTranscriptComplete(Some(ref t))) if t == "Valid post-normal v2"
         ));
+
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn grok_tool_batch_retires_inflight_create_and_bounds_retired_response_ids() {
+        let mut batch = GrokToolBatchState::default();
+
+        // 1. response.create -> local interrupt in create->created RTT -> late response.created
+        //    with ID is retired, its outputs/done dropped, and a new response succeeds.
+        assert!(batch.begin_response_create(None).is_some());
+        assert!(batch.has_live_or_pending_response());
+        let old_epoch = batch.interrupt_epoch;
+        batch.on_barge_in();
+        assert!(batch.begin_response_create(Some(old_epoch)).is_none());
+        assert!(!batch.on_response_created(Some("resp_old")));
+        assert!(batch
+            .record_or_buffer_tool_call(
+                VoiceEvent::OutputTranscript("stale clock".into()),
+                Some("resp_old"),
+            )
+            .is_none());
+        assert!(batch.consume_retired_response_done(Some("cancelled"), Some("resp_old")));
+        assert!(batch.on_response_created(Some("resp_new")));
+        // Delayed duplicate done for resp_old must not touch resp_new.
+        assert!(batch.consume_retired_response_done(Some("cancelled"), Some("resp_old")));
+        assert!(batch.live_response_in_progress());
+        assert!(batch
+            .record_or_buffer_tool_call(
+                VoiceEvent::OutputTranscript("fresh reply".into()),
+                Some("resp_new"),
+            )
+            .is_some());
+        assert!(!batch.consume_retired_response_done(Some("completed"), Some("resp_new")));
+        let (_, _, aborted) = batch.on_response_done(false);
+        assert!(!aborted);
+
+        // 2. Missing IDs: delayed anonymous cancelled done after replacement response.created
+        //    is absorbed without closing the replacement response.
+        assert!(batch.begin_response_create(None).is_some());
+        batch.on_barge_in();
+        assert!(!batch.on_response_created(None));
+        assert!(batch.on_response_created(None));
+        assert!(batch.consume_retired_response_done(Some("cancelled"), None));
+        assert!(batch.live_response_in_progress());
+        assert!(!batch.consume_retired_response_done(Some("completed"), None));
+        let (_, _, aborted) = batch.on_response_done(false);
+        assert!(!aborted);
+
+        // 3. Server never materializes interrupted create -> new turn boundary clears pending
+        //    retirement so the next legitimate response.created is not swallowed.
+        assert!(batch.begin_response_create(None).is_some());
+        batch.on_barge_in();
+        batch.on_new_turn_boundary();
+        assert!(batch.on_response_created(None));
+        let (_, _, aborted) = batch.on_response_done(false);
+        assert!(!aborted);
+
+        // 4. Retired response ID tracking stays strictly bounded and ignores oversized IDs.
+        let huge = "r".repeat(MAX_RESPONSE_ID_BYTES + 16);
+        assert!(batch.begin_response_create(None).is_some());
+        batch.on_barge_in();
+        assert!(!batch.on_response_created(Some(&huge)));
+        assert!(batch.consume_retired_response_done(Some("cancelled"), Some(&huge)));
+        for idx in 0..(MAX_RETIRED_RESPONSE_IDS * 2) {
+            let rid = format!("retired_{idx}");
+            assert!(batch.begin_response_create(None).is_some());
+            batch.on_barge_in();
+            assert!(!batch.on_response_created(Some(&rid)));
+            assert!(batch.consume_retired_response_done(Some("cancelled"), Some(&rid)));
+        }
+        assert_eq!(batch.retired_response_ids.len(), MAX_RETIRED_RESPONSE_IDS);
+    }
+
+    async fn send_grok_frames(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        frames: &[Value],
+    ) {
+        for frame in frames {
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn expect_client_types(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        expected: &[&str],
+    ) {
+        for &ty in expected {
+            let raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v["type"], ty);
+        }
+    }
+
+    async fn next_ev(session: &GrokRealtimeVoiceSession) -> VoiceEvent {
+        session
+            .next_event(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn grok_early_completed_before_tool_and_delayed_speech_stopped_delivers_within_budget_and_honors_revisions() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (step_tx, mut step_rx) = tokio::sync::mpsc::channel::<u8>(4);
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            let tool_turn = |item: &str, resp: &str, call: &str, secs: u32, text: &str| {
+                vec![
+                    json!({"type": "input_audio_buffer.speech_started", "item_id": item}),
+                    json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": item, "transcript": text}),
+                    json!({"type": "response.created", "response": {"id": resp}}),
+                    json!({"type": "response.function_call_arguments.done", "response_id": resp, "call_id": call, "name": "timer", "arguments": format!("{{\"seconds\":{secs}}}")}),
+                    json!({"type": "response.done", "response": {"id": resp, "status": "completed", "output": [{"type": "function_call", "call_id": call, "name": "timer"}]}}),
+                ]
+            };
+
+            // Case 1: early .completed -> timer tool + response.done -> speech_stopped 20 ms later.
+            send_grok_frames(&mut ws, &tool_turn("t1", "r_t1", "fc_t1", 120, "Set a timer for two minutes")).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            send_grok_frames(&mut ws, &[json!({"type": "input_audio_buffer.speech_stopped", "item_id": "t1"})]).await;
+            expect_client_types(&mut ws, &["conversation.item.create"]).await;
+            assert_eq!(step_rx.recv().await, Some(2));
+
+            // Case 2: same race + genuine post-endpoint revision 30 ms after speech_stopped.
+            send_grok_frames(&mut ws, &tool_turn("t2", "r_t2", "fc_t2", 300, "Set a timer")).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            send_grok_frames(&mut ws, &[json!({"type": "input_audio_buffer.speech_stopped", "item_id": "t2"})]).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            send_grok_frames(&mut ws, &[json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "t2", "transcript": "Set a timer for five minutes"})]).await;
+            expect_client_types(&mut ws, &["conversation.item.create"]).await;
+            assert_eq!(step_rx.recv().await, Some(3));
+
+            // Case 3: early prefix superseded by `.updated` alone must never promote to final.
+            send_grok_frames(&mut ws, &[
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "t3"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "t3", "transcript": "Set a"}),
+                json!({"type": "conversation.item.input_audio_transcription.updated", "item_id": "t3", "transcript": "Set a timer"}),
+                json!({"type": "response.created", "response": {"id": "r_t3"}}),
+                json!({"type": "response.function_call_arguments.done", "response_id": "r_t3", "call_id": "fc_t3", "name": "timer", "arguments": "{\"seconds\":60}"}),
+                json!({"type": "response.done", "response": {"id": "r_t3", "status": "completed", "output": [{"type": "function_call", "call_id": "fc_t3", "name": "timer"}]}}),
+            ]).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            send_grok_frames(&mut ws, &[json!({"type": "input_audio_buffer.speech_stopped", "item_id": "t3"})]).await;
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+
+        // Case 1: ordered words delivered strictly within 800 ms PendingRecognition budget.
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptSnapshot(ref t) if t == "Set a timer for two minutes"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::ToolCall { ref call_id, ref name, .. } if call_id == "fc_t1" && name == "timer"));
+        let tool_seen = Instant::now();
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Set a timer for two minutes"));
+        assert!(
+            tool_seen.elapsed() < Duration::from_millis(crate::voice::room::MAX_RECOGNITION_WAIT_MS),
+            "early final must arrive inside 800 ms PendingRecognition budget"
+        );
+        session
+            .send_tool_response("fc_t1", "timer", json!({"ok": true, "instruction": "Stay silent."}))
+            .await
+            .unwrap();
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+
+        // Case 2: genuine post-endpoint revision wins over early snapshot.
+        step_tx.send(2).await.unwrap();
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptSnapshot(ref t) if t == "Set a timer"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::ToolCall { ref call_id, .. } if call_id == "fc_t2"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscript(ref t) if t == "Set a timer for five minutes"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Set a timer for five minutes"));
+        session
+            .send_tool_response("fc_t2", "timer", json!({"ok": true, "instruction": "Stay silent."}))
+            .await
+            .unwrap();
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+
+        // Case 3: `.updated` alone never seals a prefix into InputTranscriptComplete.
+        step_tx.send(3).await.unwrap();
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptSnapshot(ref t) if t == "Set a"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptSnapshot(ref t) if t == "Set a timer"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::ToolCall { ref call_id, .. } if call_id == "fc_t3"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(session.next_event(Duration::from_millis(300)).await.is_err());
+
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_local_interrupt_during_tool_response_create_rtt_retires_stale_followup_without_swallowing_next_turn() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            let stale_audio = BASE64_STANDARD.encode([9u8, 8, 7, 6]);
+            let fresh_audio = BASE64_STANDARD.encode([1u8, 2, 3, 4]);
+
+            // Scenario 1 (with IDs): clock tool -> response.create -> interrupt() in RTT ->
+            // late r_clock_stale created/caption/audio/cancelled done dropped before Turn 2.
+            send_grok_frames(&mut ws, &[
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "u1"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "u1"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "u1", "transcript": "What time is it?"}),
+                json!({"type": "response.created", "response": {"id": "r_clock_tool"}}),
+                json!({"type": "response.function_call_arguments.done", "response_id": "r_clock_tool", "call_id": "fc_clock_1", "name": "clock", "arguments": "{}"}),
+                json!({"type": "response.done", "response": {"id": "r_clock_tool", "status": "completed", "output": [{"type": "function_call", "call_id": "fc_clock_1", "name": "clock"}]}}),
+            ]).await;
+            expect_client_types(&mut ws, &["conversation.item.create", "response.create", "response.cancel"]).await;
+            send_grok_frames(&mut ws, &[
+                json!({"type": "response.created", "response": {"id": "r_clock_stale"}}),
+                json!({"type": "response.output_audio_transcript.delta", "response_id": "r_clock_stale", "delta": "It is 11:26."}),
+                json!({"type": "response.output_audio.delta", "response_id": "r_clock_stale", "delta": stale_audio}),
+                json!({"type": "response.done", "response": {"id": "r_clock_stale", "status": "cancelled"}}),
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "u2"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "u2"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "u2", "transcript": "Turn on kitchen lights"}),
+                json!({"type": "response.created", "response": {"id": "r_turn2"}}),
+                json!({"type": "response.output_audio_transcript.delta", "response_id": "r_turn2", "delta": "Kitchen lights are on."}),
+                json!({"type": "response.output_audio.delta", "response_id": "r_turn2", "delta": fresh_audio}),
+                json!({"type": "response.done", "response": {"id": "r_turn2", "status": "completed", "output": [{"type": "message"}]}}),
+                // Tool call setting up Scenario 2 (missing IDs + delayed cancelled done).
+                json!({"type": "input_audio_buffer.speech_started"}),
+                json!({"type": "input_audio_buffer.speech_stopped"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "Check clock again"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.function_call_arguments.done", "call_id": "fc_clock_2", "name": "clock", "arguments": "{}"}),
+                json!({"type": "response.done", "response": {"status": "completed", "output": [{"type": "function_call", "call_id": "fc_clock_2", "name": "clock"}]}}),
+            ]).await;
+
+            // Scenario 2 (missing IDs): delayed anonymous cancelled done arrives AFTER Turn 3 created.
+            expect_client_types(&mut ws, &["conversation.item.create", "response.create", "response.cancel"]).await;
+            send_grok_frames(&mut ws, &[
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio_transcript.delta", "delta": "Stale anonymous clock"}),
+                json!({"type": "response.output_audio.delta", "delta": stale_audio}),
+                json!({"type": "input_audio_buffer.speech_started"}),
+                json!({"type": "input_audio_buffer.speech_stopped"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": "Play a duck"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.done", "response": {"status": "cancelled"}}),
+                json!({"type": "response.output_audio_transcript.delta", "delta": "Here is a duck."}),
+                json!({"type": "response.done", "response": {"status": "completed", "output": [{"type": "message"}]}}),
+                // Tool call setting up Scenario 3 (interrupted create never produces response.created).
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "u4"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "u4"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "u4", "transcript": "Check clock third time"}),
+                json!({"type": "response.created", "response": {"id": "r_clock_3"}}),
+                json!({"type": "response.function_call_arguments.done", "response_id": "r_clock_3", "call_id": "fc_clock_3", "name": "clock", "arguments": "{}"}),
+                json!({"type": "response.done", "response": {"id": "r_clock_3", "status": "completed", "output": [{"type": "function_call", "call_id": "fc_clock_3", "name": "clock"}]}}),
+            ]).await;
+
+            // Scenario 3: server cancels before response.created; Turn 5 must not be swallowed.
+            expect_client_types(&mut ws, &["conversation.item.create", "response.create", "response.cancel"]).await;
+            send_grok_frames(&mut ws, &[
+                json!({"type": "error", "error": {"code": "response_cancel_not_active", "message": "Cancellation failed: no active response found"}}),
+                json!({"type": "input_audio_buffer.speech_started", "item_id": "u5"}),
+                json!({"type": "input_audio_buffer.speech_stopped", "item_id": "u5"}),
+                json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "u5", "transcript": "How is the weather?"}),
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio_transcript.delta", "delta": "Sunny 24 degrees."}),
+                json!({"type": "response.done", "response": {"status": "completed", "output": [{"type": "message"}]}}),
+            ]).await;
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+
+        // Scenario 1
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscript(ref t) if t == "What time is it?"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "What time is it?"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::ToolCall { ref call_id, ref name, .. } if call_id == "fc_clock_1" && name == "clock"));
+        session.send_tool_response_batch(vec![("fc_clock_1".into(), "clock".into(), json!({"time_24h": "11:26"}))]).await.unwrap();
+        session.interrupt().await.unwrap();
+
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscript(ref t) if t == "Turn on kitchen lights"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Turn on kitchen lights"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(ref t) if t == "Kitchen lights are on."));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::AudioPcm24k(ref b) if b == &[1u8, 2, 3, 4]));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+
+        // Scenario 2
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscript(ref t) if t == "Check clock again"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Check clock again"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::ToolCall { ref call_id, .. } if call_id == "fc_clock_2"));
+        session.send_tool_response_batch(vec![("fc_clock_2".into(), "clock".into(), json!({"time_24h": "11:27"}))]).await.unwrap();
+        session.interrupt().await.unwrap();
+
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscript(ref t) if t == "Play a duck"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Play a duck"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(ref t) if t == "Here is a duck."));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+
+        // Scenario 3
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscript(ref t) if t == "Check clock third time"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "Check clock third time"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::ToolCall { ref call_id, .. } if call_id == "fc_clock_3"));
+        session.send_tool_response_batch(vec![("fc_clock_3".into(), "clock".into(), json!({"time_24h": "11:28"}))]).await.unwrap();
+        session.interrupt().await.unwrap();
+
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechStarted));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputSpeechEnded));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscript(ref t) if t == "How is the weather?"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::InputTranscriptComplete(Some(ref t)) if t == "How is the weather?"));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(ref t) if t == "Sunny 24 degrees."));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
 
         session.close().await.unwrap();
         server.await.unwrap();
