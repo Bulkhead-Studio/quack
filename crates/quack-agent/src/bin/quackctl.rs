@@ -82,10 +82,53 @@ USAGE:
   quackctl codex-login [--state-dir <dir>]
   quackctl codex-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <sol|arbor|...>] [--model <id>] [--input-wav <path>] [--followup-wav <path>] [--prod-facade]
   quackctl xai-login [--state-dir <dir>]
-  quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>] [--with-sounds] [--prod-facade]
+  quackctl xai-voice-spike [--state-dir <dir>] [--out-dir <path>] [--voice <ara|eve|rex|sal|leo>] [--model <id>] [--prompt <text> | --input-wav <path> [--expected-query <words>]] [--with-sounds] [--prod-facade]
+    --input-wav sends synthetic 16 kHz mono PCM16 WAVs (up to 30 s) to xAI. No playback.
   {PACKS_USAGE}
 "
     );
+}
+
+struct XaiSpikeArgs<'a> {
+    state_dir: PathBuf,
+    out_dir: PathBuf,
+    voice: &'a str,
+    options: quack_agent::XaiVoiceSpikeOptions<'a>,
+}
+
+// A missing or misspelled fixture flag must never silently start a paid text spike.
+fn parse_xai_spike_args(args: &[String]) -> Result<XaiSpikeArgs<'_>, String> {
+    let mut parsed = XaiSpikeArgs {
+        state_dir: default_data_dir(),
+        out_dir: PathBuf::from("/tmp/quack-xai-voice-spike"),
+        voice: quack_agent::DEFAULT_XAI_LIVE_VOICE,
+        options: Default::default(),
+    };
+    let mut args = args.iter().map(String::as_str);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = args.next() {
+        if !seen.insert(flag) {
+            return Err("duplicate xai-voice-spike option".into());
+        }
+        let mut value = || {
+            args.next()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--state-dir" => parsed.state_dir = value()?.into(),
+            "--out-dir" => parsed.out_dir = value()?.into(),
+            "--voice" => parsed.voice = value()?,
+            "--model" => parsed.options.model = Some(value()?),
+            "--prompt" => parsed.options.prompt = Some(value()?),
+            "--input-wav" => parsed.options.input_wav = Some(Path::new(value()?)),
+            "--expected-query" => parsed.options.expected_query = Some(value()?),
+            "--with-sounds" => parsed.options.with_sounds_tool = true,
+            "--prod-facade" => parsed.options.prod_facade = true,
+            _ => return Err("unknown xai-voice-spike option".into()),
+        }
+    }
+    Ok(parsed)
 }
 
 #[tokio::main]
@@ -428,28 +471,12 @@ async fn run_cli() -> Result<(), String> {
             }
         }
         "xai-voice-spike" => {
-            let state_dir = parse_flag(&args, "--state-dir")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_data_dir);
-            let out_dir = parse_flag(&args, "--out-dir")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/tmp/quack-xai-voice-spike"));
-            let voice = parse_flag(&args, "--voice")
-                .unwrap_or_else(|| quack_agent::DEFAULT_XAI_LIVE_VOICE.to_string());
-            let model = parse_flag(&args, "--model");
-            let prompt = parse_flag(&args, "--prompt");
-            let with_sounds = has_flag(&args, "--with-sounds");
-            let prod_facade = has_flag(&args, "--prod-facade");
+            let parsed = parse_xai_spike_args(&args[1..])?;
             let report = quack_agent::run_xai_voice_spike_with_options(
-                &state_dir,
-                &out_dir,
-                &voice,
-                quack_agent::XaiVoiceSpikeOptions {
-                    model: model.as_deref(),
-                    prompt: prompt.as_deref(),
-                    with_sounds_tool: with_sounds,
-                    prod_facade,
-                },
+                &parsed.state_dir,
+                &parsed.out_dir,
+                parsed.voice,
+                parsed.options,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -458,7 +485,7 @@ async fn run_cli() -> Result<(), String> {
                 quack_agent::is_silent_only_spike_tool_calls(&report.tool_calls);
             if report.connected
                 && report.errors.is_empty()
-                && (report.audio_stats.sample_count > 0 || silent_only)
+                && (report.silent_observation || report.audio_stats.sample_count > 0 || silent_only)
             {
                 Ok(())
             } else {
@@ -1348,6 +1375,53 @@ mod tests {
         WAKE_TELEMETRY_FILE, WakeTelemetryEvent, WakeTelemetryStore,
     };
     use tempfile::tempdir;
+
+    #[test]
+    fn xai_spike_selects_the_requested_input_or_fails_before_connecting() {
+        let args = |values: &[&str]| values.iter().copied().map(String::from).collect::<Vec<_>>();
+        let flags = args(&[
+            "--input-wav",
+            "fixture.wav",
+            "--expected-query",
+            "Чёрный кот",
+            "--prod-facade",
+            "--voice",
+            "eve",
+            "--model",
+            "test",
+            "--out-dir",
+            "out",
+            "--state-dir",
+            "state",
+        ]);
+        let parsed = parse_xai_spike_args(&flags).unwrap();
+        assert_eq!(parsed.options.input_wav, Some(Path::new("fixture.wav")));
+        assert_eq!(parsed.options.expected_query, Some("Чёрный кот"));
+        assert!(parsed.options.prod_facade);
+        assert_eq!(parsed.options.prompt, None);
+        assert_eq!(parsed.options.model, Some("test"));
+        assert_eq!(parsed.voice, "eve");
+        assert_eq!(parsed.out_dir, Path::new("out"));
+        assert_eq!(parsed.state_dir, Path::new("state"));
+
+        let text = args(&["--prompt", "say hello", "--with-sounds"]);
+        let parsed = parse_xai_spike_args(&text).unwrap();
+        assert_eq!(parsed.options.prompt, Some("say hello"));
+        assert!(parsed.options.with_sounds_tool);
+        assert!(parsed.options.input_wav.is_none());
+        assert!(parse_xai_spike_args(&[]).unwrap().options.prompt.is_none());
+        for invalid in [
+            &["--input-wav"][..],
+            &["--input-wav", "--prod-facade"],
+            &["--input-wav", " "],
+            &["--input-wav", "a", "--input-wav", "b"],
+            &["--input-wav=fixture.wav"],
+            &["--input-wav", "a", "--expected-query"],
+            &["--input-wav", "a", "--expected-query", "cat", "--expected-query", "dog"],
+        ] {
+            assert!(parse_xai_spike_args(&args(invalid)).is_err(), "{invalid:?}");
+        }
+    }
 
     #[tokio::test]
     async fn stamp_stock_parses_shadowed_csv_and_rejects_missing_or_repeated_values() {
