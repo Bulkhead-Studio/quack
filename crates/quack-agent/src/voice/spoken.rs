@@ -143,6 +143,12 @@ pub fn story_effect(name: &str, args: &Value, heard: &str) -> bool {
 /// Only complete sound questions about known local subjects qualify. New sounds,
 /// remixes, comparisons and imaginary animals stay on the creative path.
 fn sound(key: &str) -> Option<Value> {
+    let (noun, lang) = sound_request(key)?;
+    let subject = crate::sounds_pipeline::builtin_sound_subject(noun)?;
+    Some(json!({"action":"play","subject":subject,"lang":lang}))
+}
+
+fn sound_request(key: &str) -> Option<(&str, &'static str)> {
     let words: Vec<_> = key.split_whitespace().collect();
     let (noun, lang) = match words.as_slice() {
         ["what", "does", "a" | "an" | "the", noun, "sound", "like"]
@@ -169,8 +175,7 @@ fn sound(key: &str) -> Option<Value> {
         ["включи" | "проиграй", "звук", noun] => (*noun, "ru"),
         _ => return None,
     };
-    let subject = crate::sounds_pipeline::builtin_sound_subject(noun)?;
-    Some(json!({"action":"play","subject":subject,"lang":lang}))
+    Some((noun, lang))
 }
 
 /// A correction must name a complete replacement, including the time unit.
@@ -221,6 +226,10 @@ pub(crate) fn final_countdown(raw: &str) -> Option<Countdown> {
 
 enum SoundIntent {
     Play(Value),
+    Verify {
+        noun: String,
+        qualifier: Option<String>,
+    },
     Withdrawn,
     Other,
 }
@@ -265,21 +274,20 @@ fn sound_intent(text: &str) -> SoundIntent {
             return first["lang"]
                 .as_str()
                 .and_then(|lang| corrected_sound(lang, correction, elliptical))
-                .map_or(Withdrawn, Play);
+                .unwrap_or(Withdrawn);
         }
     }
     Other
 }
 
-/// The words after a revision marker must name one known sound and nothing
-/// else: a full command or, when `elliptical`, its object. Only fillers such
-/// as "wait", "make it" or "can you" may lead, and only politeness or
-/// "instead" may close. Negations and other domains therefore withdraw.
-fn corrected_sound(lang: &str, correction: &str, elliptical: bool) -> Option<Value> {
+/// INVARIANT: only a known, unqualified sound can trigger local playback.
+/// A catalog or qualified correction needs a matching provider proposal.
+fn corrected_sound(lang: &str, correction: &str, elliptical: bool) -> Option<SoundIntent> {
     let (lead, close): (&[&[&str]], &[&str]) = match lang {
         "en" => (
             &[
                 &["wait"],
+                &["actually"],
                 &["please"],
                 &["i", "mean"],
                 &["i", "meant"],
@@ -289,8 +297,11 @@ fn corrected_sound(lang: &str, correction: &str, elliptical: bool) -> Option<Val
             ],
             &["please", "instead"],
         ),
-        "he" => (&[&["בבקשה"]], &["בבקשה"]),
-        "ru" => (&[&["давай"], &["лучше"], &["пожалуйста"]], &["пожалуйста"]),
+        "he" => (&[&["בבקשה"], &["בעצם"]], &["בבקשה"]),
+        "ru" => (
+            &[&["давай"], &["лучше"], &["подожди"], &["пожалуйста"]],
+            &["пожалуйста"],
+        ),
         _ => return None,
     };
     let mut words: Vec<_> = correction.split_whitespace().collect();
@@ -300,22 +311,35 @@ fn corrected_sound(lang: &str, correction: &str, elliptical: bool) -> Option<Val
     while let Some(filler) = lead.iter().find(|f| words.starts_with(f)) {
         words.drain(..filler.len());
     }
+    let qualifier = words
+        .iter()
+        .position(|w| matches!(*w, "in" | "with"))
+        .map(|i| words.split_off(i).join(" "));
     let rest = words.join(" ");
-    if let Some(args) = sound(&rest) {
-        return Some(args);
-    }
-    if !elliptical {
-        return None;
-    }
     let replacement = match (lang, words.as_slice()) {
-        ("en", [det @ ("a" | "an" | "the"), noun]) => format!("play {det} {noun} sound"),
+        _ if sound_request(&rest).is_some() => rest,
+        _ if !elliptical => return None,
+        ("en", [det @ ("a" | "an" | "the"), noun]) => {
+            crate::sounds_pipeline::builtin_sound_subject(noun)?;
+            format!("play {det} {noun} sound")
+        }
         ("en", _) => format!("play {rest}"),
         ("he", ["קול" | "צליל", ..]) => format!("תשמיע {rest}"),
+        ("he", [noun]) => format!("תשמיע קול של {noun}"),
         ("he", _) => format!("תשמיע קול {rest}"),
         ("ru", ["звук", ..]) => format!("включи {rest}"),
         _ => format!("включи звук {rest}"),
     };
-    sound(&replacement)
+    if qualifier.is_none()
+        && let Some(args) = sound(&replacement)
+    {
+        return Some(SoundIntent::Play(args));
+    }
+    let (noun, _) = sound_request(&replacement)?;
+    Some(SoundIntent::Verify {
+        noun: noun.to_owned(),
+        qualifier,
+    })
 }
 
 pub(crate) fn final_sound(text: &str) -> Option<Value> {
@@ -571,6 +595,22 @@ pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
             let mut request = match sound_intent(heard) {
                 SoundIntent::Other => return Decision::Unchanged,
                 SoundIntent::Play(play) if op == "play" => play,
+                SoundIntent::Verify { noun, qualifier } if op == "play" => {
+                    let subject = args["subject"].as_str().map(key).unwrap_or_default();
+                    let (en, he, ru) = crate::pack_index::multilingual_aliases_for(&subject);
+                    let matched = [en, he, ru]
+                        .iter()
+                        .flat_map(|s| s.split(','))
+                        .any(|alias| key(alias) == noun);
+                    return if matched
+                        && qualifier == args["qualifier"].as_str().map(key)
+                        && args["ambient_bed"].is_null()
+                    {
+                        Decision::Unchanged
+                    } else {
+                        Decision::Withdrawn
+                    };
+                }
                 _ => return Decision::Withdrawn,
             };
             if args["subject"]
@@ -835,6 +875,68 @@ mod tests {
             Decision::Corrected
         );
         assert_eq!(args["subject"], "dog");
+    }
+
+    #[test]
+    fn corrections_validate_the_proposal_even_outside_the_local_sound_list() {
+        let mut blocked = Vec::new();
+        for (i, (text, target, qualifier)) in [
+            ("איך עושה חתול, סליחה, כלב.", "dog", None),
+            ("תשמיע קול של חתול, לא, בעצם כלב.", "dog", None),
+            ("תשמיע קול של חתול, סליחה, בעצם של כלב.", "dog", None),
+            (
+                "Play a cat sound, no wait, actually a dog sound.",
+                "dog",
+                None,
+            ),
+            ("Play a cat sound, sorry, a jet sound.", "jet", None),
+            ("Play a cat sound, sorry, a whale sound.", "whale", None),
+            (
+                "Play a cat sound, sorry, a waterfall sound.",
+                "waterfall",
+                None,
+            ),
+            (
+                "Play a cat sound, no, make it a dog sound in a cave.",
+                "dog",
+                Some("in a cave"),
+            ),
+            ("Включи звук кошки, нет, подожди, собаки.", "dog", None),
+            ("Включи звук кошки, нет, лучше свиньи.", "pig", None),
+            ("Включи звук кошки, нет, лучше кита.", "whale", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut args = json!({"action":"play","subject":target});
+            if let Some(q) = qualifier {
+                args["qualifier"] = json!(q);
+            }
+            let proposal = args.clone();
+            if reconcile("sounds", &mut args, text) != Decision::Unchanged || args != proposal {
+                blocked.push(i);
+            }
+            for wrong in ["cat", "owl"] {
+                let mut stale = json!({"action":"play","subject":wrong});
+                let result = reconcile("sounds", &mut stale, text);
+                assert!(
+                    result == Decision::Withdrawn
+                        || (result == Decision::Corrected
+                            && stale["subject"] == target
+                            && qualifier.is_none())
+                );
+            }
+        }
+        assert!(blocked.is_empty(), "blocked corrections {blocked:?}");
+        let mut wrong = json!({"action":"play","subject":"timer"});
+        assert_eq!(
+            reconcile(
+                "sounds",
+                &mut wrong,
+                "Play a cat sound, actually make it a timer."
+            ),
+            Decision::Withdrawn
+        );
     }
 
     #[test]

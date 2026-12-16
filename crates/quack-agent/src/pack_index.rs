@@ -1732,7 +1732,7 @@ pub fn multilingual_aliases_for(subject: &str) -> (String, String, String) {
         ),
         "owl" => ("owl".into(), "ינשוף".into(), "сова".into()),
         "frog" => ("frog".into(), "צפרדע".into(), "лягушка".into()),
-        "whale" => ("whale".into(), "לווייתן".into(), "кит".into()),
+        "whale" => ("whale".into(), "לווייתן".into(), "кит, кита".into()),
         "wolf" => ("wolf".into(), "זאב".into(), "волк".into()),
         _ => (lower, String::new(), String::new()),
     }
