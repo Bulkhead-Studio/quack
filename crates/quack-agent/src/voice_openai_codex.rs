@@ -63,6 +63,8 @@ const WEBRTC_DOWNLINK_HANG_FRAMES: u32 = 20;
 /// `turn.done { role: "assistant" }` (e.g. after a 1-word spoken acknowledgement); deferring
 /// `TurnComplete` avoids rotating the voice bridge into silent follow-up and dropping the reply.
 const ASSISTANT_TURN_DONE_DEFER: Duration = Duration::from_millis(250);
+/// The bridge gives an unanswered user turn this long to receive its first response.
+const POST_EOS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Parallel missed-delegation recovery launches immediately on finalized `turn.done { role: "user" }`
 /// for clear Quack tool/sound turns (zero artificial defer); if a late vendor `delegation.created`
 /// arrives ~40–150 ms later, `codex_delegation_joined_recovery` adopts its wire ID seamlessly.
@@ -1380,6 +1382,9 @@ enum PumpCommand {
 struct PendingUserTranscript {
     text: String,
     finalized: bool,
+    expires_at: Option<Instant>,
+    // Only for matching ASR split across TurnComplete. Never request evidence.
+    previous_fragment: String,
 }
 
 impl PendingUserTranscript {
@@ -1398,27 +1403,62 @@ impl PendingUserTranscript {
         if !self.streaming() {
             // Separators between words matter, but cannot start speech after an interrupt.
             if !Self::has_text(delta) {
+                if !self.previous_fragment.is_empty() {
+                    append_bounded_transcript(
+                        &mut self.previous_fragment,
+                        delta,
+                        MAX_TRANSCRIPT_WINDOW_CHARS,
+                    );
+                }
                 return false;
             }
             self.text.clear();
             self.finalized = false;
         }
         append_bounded_transcript(&mut self.text, delta, MAX_TRANSCRIPT_WINDOW_CHARS);
+        self.expires_at = Some(Instant::now() + POST_EOS_RESPONSE_TIMEOUT);
         true
+    }
+
+    fn retire(&mut self) {
+        let previous = std::mem::take(self);
+        if previous.streaming() {
+            self.previous_fragment = previous.text;
+            self.expires_at = previous.expires_at;
+        }
+    }
+
+    fn matches_stream(&self, matches: impl Fn(&str) -> bool) -> bool {
+        if self.streaming() && matches(&normalize_utterance_key(&self.text)) {
+            return true;
+        }
+        if self.previous_fragment.is_empty() {
+            return false;
+        }
+        let joined = format!("{}{}", self.previous_fragment, self.text);
+        matches(&normalize_utterance_key(&joined))
+    }
+
+    // Hold only ambiguous prefixes. "No" can still finish as a correction,
+    // and even a full match may grow into a longer, distinct follow-up.
+    fn could_echo(&self, request: &str, asr: &str) -> bool {
+        self.matches_stream(|norm| !norm.is_empty() && (request.starts_with(norm) || asr.starts_with(norm)))
     }
 
     // Late deltas can echo an already delegated request. Match only the whole
     // request or its raw ASR so shorter corrections and longer follow-ups survive.
+    fn is_echo(&self, request: &str, asr: &str) -> bool {
+        !request.is_empty() && self.matches_stream(|norm| matches_delegated_norm(norm, request, asr))
+    }
+
     fn discard_echo(&mut self, request: &str, asr: &str) {
-        if self.streaming() && !request.is_empty() {
-            let norm = normalize_utterance_key(&self.text);
-            if norm == request || norm == asr {
-                *self = Self::default();
-            }
+        if self.is_echo(request, asr) {
+            *self = Self::default();
         }
     }
 
     fn finish(&mut self, transcript: Option<&str>) -> Option<&str> {
+        self.previous_fragment.clear();
         if let Some(text) = transcript.map(str::trim).filter(|s| Self::has_text(s)) {
             self.text = text.to_owned();
         } else if self.finalized {
@@ -1426,6 +1466,7 @@ impl PendingUserTranscript {
             self.text.clear();
         }
         self.finalized = Self::has_text(&self.text);
+        self.expires_at = self.finalized.then(|| Instant::now() + POST_EOS_RESPONSE_TIMEOUT);
         self.finalized.then_some(self.text.trim())
     }
 
@@ -1855,6 +1896,18 @@ async fn run_webrtc_pump(
     let mut last_downlink_audio_at: Option<Instant> = None;
     let mut emitted_input_speech_ended_for_turn = false;
     let mut pending_user = PendingUserTranscript::default();
+    // Silent completions bypass the assistant hold that normally retires ASR.
+    let complete_delegated_turn = |epoch, pending: &mut PendingUserTranscript| {
+        pending.retire();
+        send_control_event(
+            &event_tx,
+            epoch,
+            VoiceEvent::TurnComplete,
+            &interrupt_epoch,
+            &closed,
+            &wake_notify,
+        )
+    };
     let mut recent_assistant_transcript = String::new();
     let mut last_assistant_transcript = String::new();
     let mut assistant_turn_open = false;
@@ -1993,6 +2046,17 @@ async fn run_webrtc_pump(
                 uplink_pcm_buf.clear();
                 downlink_silence_gate.reset();
             }
+            // No assistant turn means no deferred completion to retire this ASR.
+            // Check before accepting late wire events, including an ID-only handoff.
+            if !assistant_turn_open
+                && pending_turn_complete_at.is_none()
+                && pending_user.expires_at.is_some_and(|at| Instant::now() >= at)
+            {
+                pending_user = PendingUserTranscript::default();
+                emitted_input_speech_ended_for_turn = false;
+                log::debug!(event = "codex_unanswered_input_expired";
+                    "Retired unclaimed speech after the response deadline");
+            }
             match rtc.poll_output() {
                 Ok(Output::Timeout(at)) => break at,
                 Ok(Output::Transmit(tx)) => {
@@ -2023,6 +2087,11 @@ async fn run_webrtc_pump(
                                 wire_type = ev_type;
                                 "received oai-events frame"
                             );
+                            let awaiting_late_asr = !delegated_turn_saw_user_done
+                                && !last_delegated_was_recovery
+                                && last_delegated_at.is_some_and(|at| {
+                                    at.elapsed() < Duration::from_secs(12)
+                                });
                             match ev_type {
                                 // A late provider acknowledgment belongs to the completed
                                 // turn. Do not let it start a new reply or enter history.
@@ -2053,17 +2122,25 @@ async fn run_webrtc_pump(
                                     } else {
                                         parsed.get("item").and_then(|item| item.get("text"))
                                     };
-                                    if turn_complete_emitted_since_last_user {
-                                        // A silent tool can finish before late ASR is finalized.
-                                        pending_user.discard_echo(
-                                            &last_delegated_user_norm,
-                                            &last_delegated_asr_norm,
-                                        );
-                                    }
-                                    let was_streaming = pending_user.streaming();
+                                    let was_streaming = !turn_complete_emitted_since_last_user
+                                        && pending_user.streaming();
                                     if let Some(delta) = delta.and_then(Value::as_str)
                                         && pending_user.push_delta(delta)
                                     {
+                                        // Keep the completed turn closed until the accumulated
+                                        // words distinguish new speech from an outstanding final.
+                                        let delta = if turn_complete_emitted_since_last_user {
+                                            if awaiting_late_asr && pending_user.could_echo(
+                                                &last_delegated_user_norm,
+                                                &last_delegated_asr_norm,
+                                            ) {
+                                                continue;
+                                            }
+                                            pending_user.previous_fragment.clear();
+                                            pending_user.text.as_str()
+                                        } else {
+                                            delta
+                                        };
                                         saw_fresh_user_since_interrupt = true;
                                         if DownlinkGateState::from_u8(
                                             downlink_gate.load(Ordering::Acquire),
@@ -2209,21 +2286,46 @@ async fn run_webrtc_pump(
                                         .and_then(|t| t.get("role"))
                                         .and_then(Value::as_str)
                                         .unwrap_or("");
-                                    let transcript = parsed
+                                    let mut transcript = parsed
                                         .get("turn")
                                         .and_then(|t| t.get("transcript"))
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                     if role == "user" {
-                                        pending_user.discard_echo(
-                                            &last_delegated_user_norm,
-                                            &last_delegated_asr_norm,
-                                        );
-                                        let effective_user =
-                                            pending_user.finish(transcript.as_deref());
-                                        let incoming_norm = effective_user
-                                            .map(normalize_utterance_key)
-                                            .unwrap_or_default();
+                                        let held_prefix = turn_complete_emitted_since_last_user
+                                            && !transcript
+                                                .as_deref()
+                                                .is_some_and(PendingUserTranscript::has_text);
+                                        let held_echo = held_prefix
+                                            && pending_user
+                                                .is_echo(&last_delegated_user_norm, &last_delegated_asr_norm);
+                                        if !turn_complete_emitted_since_last_user {
+                                            pending_user.discard_echo(
+                                                &last_delegated_user_norm,
+                                                &last_delegated_asr_norm,
+                                            );
+                                        }
+                                        let effective_user = pending_user.finish(transcript.as_deref());
+                                        let incoming_norm =
+                                            effective_user.map(normalize_utterance_key).unwrap_or_default();
+                                        // A blank final can close a held echo, but cannot
+                                        // consume the one match without matching deltas.
+                                        let matches_recent = awaiting_late_asr
+                                            && (held_echo
+                                                || matches_delegated_norm(
+                                                    &incoming_norm,
+                                                    &last_delegated_user_norm,
+                                                    &last_delegated_asr_norm,
+                                                ));
+                                        if turn_complete_emitted_since_last_user && matches_recent {
+                                            // The bridge has rotated. Leave history and the
+                                            // downlink gate untouched, and allow a real repeat.
+                                            delegated_turn_saw_user_done = true;
+                                            pending_user = PendingUserTranscript::default();
+                                            log::debug!(event = "codex_late_asr_deduped";
+                                                "Dropped late ASR for a completed delegation");
+                                            continue;
+                                        }
                                         if !incoming_norm.is_empty() {
                                             saw_fresh_user_since_interrupt = true;
                                             let gate = DownlinkGateState::from_u8(
@@ -2244,22 +2346,16 @@ async fn run_webrtc_pump(
                                                 );
                                             }
                                         }
-                                        // Reserve the one late ASR match for a nonempty final.
-                                        let same_as_recent_delegation = !incoming_norm.is_empty()
-                                            && !delegated_turn_saw_user_done
-                                            && (active_delegation.as_ref().is_some_and(|a| {
+                                        let matches_active = !delegated_turn_saw_user_done
+                                            && active_delegation.as_ref().is_some_and(|a| {
                                                 !a.is_recovery
-                                                    && (incoming_norm == a.request_norm
-                                                        || incoming_norm == a.asr_norm)
-                                            }) || (!last_delegated_was_recovery
-                                                && last_delegated_at.is_some_and(|at| {
-                                                    at.elapsed() < Duration::from_secs(12)
-                                                })
-                                                && (utterance_matches_delegated(
-                                                    effective_user.unwrap_or(""),
-                                                    &last_delegated_user_norm,
-                                                ) || incoming_norm == last_delegated_asr_norm)));
-                                        if same_as_recent_delegation {
+                                                    && matches_delegated_norm(
+                                                        &incoming_norm,
+                                                        &a.request_norm,
+                                                        &a.asr_norm,
+                                                    )
+                                            });
+                                        if matches_recent || matches_active {
                                             // Late `turn.done { role: "user" }` for the already
                                             // delegated native turn: preserve `pending_turn_complete_at`,
                                             // `assistant_turn_open`, and downlink mute intact so
@@ -2275,6 +2371,11 @@ async fn run_webrtc_pump(
                                             }
                                             pending_user = PendingUserTranscript::default();
                                         } else if let Some(trimmed) = effective_user {
+                                            if held_prefix {
+                                                // A shorter correction can end with a blank final.
+                                                // The bridge never received its held prefix.
+                                                transcript = Some(trimmed.to_string());
+                                            }
                                             pending_user_recovery_at = None;
                                             pending_turn_complete_at = None;
                                             assistant_turn_closed_since_user = false;
@@ -2487,10 +2588,17 @@ async fn run_webrtc_pump(
                                     {
                                         let has_explicit =
                                             PendingUserTranscript::has_text(&explicit_text);
-                                        pending_user.discard_echo(
+                                        if pending_user.is_echo(
                                             &last_delegated_user_norm,
                                             &last_delegated_asr_norm,
-                                        );
+                                        ) {
+                                            // A bare ID cannot claim the echo. Keep the held
+                                            // words available to identify a blank late final.
+                                            if turn_complete_emitted_since_last_user && !has_explicit {
+                                                continue;
+                                            }
+                                            pending_user = PendingUserTranscript::default();
+                                        }
                                         let asr_norm =
                                             normalize_utterance_key(&pending_user.text);
                                         let effective_incoming_norm = if has_explicit {
@@ -2561,6 +2669,23 @@ async fn run_webrtc_pump(
                                                 request_chars = user_request.chars().count() as u64;
                                                 "ChatGPT Live delegated turn to Quack backend"
                                             );
+                                            // A short correction can be delegated before its
+                                            // final. Release its held transcript before the ID.
+                                            if turn_complete_emitted_since_last_user && current.streaming()
+                                                && matches!(
+                                                    send_control_event(
+                                                        &event_tx,
+                                                        interrupt_epoch.load(Ordering::Acquire),
+                                                        VoiceEvent::InputTranscript(current.text.clone()),
+                                                        &interrupt_epoch,
+                                                        &closed,
+                                                        &wake_notify,
+                                                    ).await,
+                                                    ControlSendOutcome::Closed
+                                                )
+                                            {
+                                                break 'pump;
+                                            }
                                             // The assistant can close before the native request.
                                             // A finalized input already emitted its speech end.
                                             if turn_complete_emitted_since_last_user
@@ -3210,13 +3335,9 @@ async fn run_webrtc_pump(
                         }
                         if emit_turn_complete
                             && matches!(
-                                send_control_event(
-                                    &event_tx,
+                                complete_delegated_turn(
                                     interrupt_epoch.load(Ordering::Acquire),
-                                    VoiceEvent::TurnComplete,
-                                    &interrupt_epoch,
-                                    &closed,
-                                    &wake_notify,
+                                    &mut pending_user,
                                 )
                                 .await,
                                 ControlSendOutcome::Closed
@@ -3326,13 +3447,9 @@ async fn run_webrtc_pump(
                         }
                         if emit_turn_complete
                             && matches!(
-                                send_control_event(
-                                    &event_tx,
+                                complete_delegated_turn(
                                     interrupt_epoch.load(Ordering::Acquire),
-                                    VoiceEvent::TurnComplete,
-                                    &interrupt_epoch,
-                                    &closed,
-                                    &wake_notify,
+                                    &mut pending_user,
                                 )
                                 .await,
                                 ControlSendOutcome::Closed
@@ -3532,14 +3649,7 @@ async fn run_webrtc_pump(
                                     }
                                     turn_complete_emitted_since_last_user = true;
                                     if matches!(
-                                        send_control_event(
-                                            &event_tx,
-                                            cur_epoch,
-                                            VoiceEvent::TurnComplete,
-                                            &interrupt_epoch,
-                                            &closed,
-                                            &wake_notify,
-                                        )
+                                        complete_delegated_turn(cur_epoch, &mut pending_user)
                                         .await,
                                         ControlSendOutcome::Closed
                                     ) {
@@ -3649,9 +3759,8 @@ fn normalize_utterance_key(text: &str) -> String {
         .join(" ")
 }
 
-fn utterance_matches_delegated(user_text: &str, delegated_norm: &str) -> bool {
-    let norm = normalize_utterance_key(user_text);
-    !norm.is_empty() && !delegated_norm.is_empty() && norm == delegated_norm
+fn matches_delegated_norm(norm: &str, request: &str, asr: &str) -> bool {
+    !norm.is_empty() && (norm == request || norm == asr)
 }
 
 /// Returns `true` when `gpt-live-1.1-codex` answered a turn directly without emitting
@@ -4039,7 +4148,7 @@ impl VoiceSession for OpenAiCodexLiveSession {
     }
 
     fn post_eos_response_timeout(&self) -> Duration {
-        Duration::from_secs(10)
+        POST_EOS_RESPONSE_TIMEOUT
     }
 
     async fn interrupt(&self) -> Result<(), String> {
@@ -5205,13 +5314,7 @@ You are Quack.\n\n\
         session.close().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn parallel_batch_synchronous_settlement_interrupt_epoch_and_timeout_error() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        ensure_str0m_crypto();
-
+    async fn parallel_batch_brain() -> SocketAddr {
         // Mock /responses brain:
         // - Step 1 returns a 2-call parallel batch: `[conversation_end(not_addressed), timer(set)]`.
         // - Step 2 (after both outputs arrive) replies with final commentary.
@@ -5250,17 +5353,28 @@ You are Quack.\n\n\
                 });
             }
         });
+        brain_addr
+    }
 
-        let (commentary_tx, mut commentary_rx) = mpsc::channel::<Value>(8);
+    async fn codex_data_channel(
+        base_url: String,
+        tools: Vec<ToolDefinition>,
+    ) -> (
+        OpenAiCodexLiveSession,
+        mpsc::Sender<Vec<&'static str>>,
+        mpsc::Receiver<Value>,
+    ) {
+        let (wire_tx, mut wire_rx) = mpsc::channel::<Vec<&'static str>>(8);
+        let (commentary_tx, commentary_rx) = mpsc::channel::<Value>(8);
         let cfg = VoiceSessionConfig {
             model: DEFAULT_CODEX_LIVE_MODEL.into(),
             system_instruction: "Test parallel batch.".into(),
             voice: "sol".into(),
-            tools: vec![],
+            tools,
             manual_vad: false,
         };
         let opts = CodexVoiceConnectOptions {
-            base_url: format!("http://{brain_addr}"),
+            base_url,
             brain_model: DEFAULT_CODEX_BRAIN_MODEL.into(),
             ready_timeout: Duration::from_secs(10),
             loopback_only: true,
@@ -5283,7 +5397,6 @@ You are Quack.\n\n\
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     let mut dc_id: Option<ChannelId> = None;
-                    let mut sent_delegation = false;
                     loop {
                         let next_timeout = loop {
                             match rtc.poll_output() {
@@ -5318,17 +5431,14 @@ You are Quack.\n\n\
                                 Err(_) => return,
                             }
                         };
-                        if !sent_delegation && let Some(cid) = dc_id {
-                            sent_delegation = true;
-                            if let Some(mut ch) = rtc.channel(cid) {
-                                let _ = ch.write(
-                                    false,
-                                    br#"{"type":"session.delegation.created","delegation":{"id":"del_par","request":"Set a 1 minute timer"}}"#,
-                                );
-                            }
-                        }
                         let wait = next_timeout.saturating_duration_since(Instant::now());
                         tokio::select! {
+                            Some(frames) = wire_rx.recv() => {
+                                let mut ch = rtc.channel(dc_id.expect("session ready")).unwrap();
+                                for frame in frames {
+                                    assert!(ch.write(false, frame.as_bytes()).unwrap());
+                                }
+                            }
                             _ = tokio::time::sleep(wait.min(Duration::from_millis(20))) => {
                                 let _ = rtc.handle_input(Input::Timeout(Instant::now()));
                             }
@@ -5350,6 +5460,18 @@ You are Quack.\n\n\
         )
         .await
         .unwrap();
+
+        (session, wire_tx, commentary_rx)
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_synchronous_settlement_interrupt_epoch_and_timeout_error() {
+        let brain_addr = parallel_batch_brain().await;
+        let (session, wire, mut commentary_rx) =
+            codex_data_channel(format!("http://{brain_addr}"), vec![]).await;
+        wire.send(vec![
+            r#"{"type":"session.delegation.created","delegation":{"id":"del_par","request":"Set a 1 minute timer"}}"#,
+        ]).await.unwrap();
 
         // Receive both parallel tool calls.
         let mut received = Vec::new();
@@ -5414,6 +5536,220 @@ You are Quack.\n\n\
         assert!(!session.has_pending_batch_siblings(&["c-na"]));
 
         session.close().await.unwrap();
+    }
+
+    async fn next_loopback_event(session: &OpenAiCodexLiveSession) -> VoiceEvent {
+        session
+            .next_event(Duration::from_secs(3))
+            .await
+            .unwrap()
+            .expect("loopback closed")
+    }
+
+    async fn finish_silent_clock(session: &OpenAiCodexLiveSession, event: VoiceEvent) {
+        let VoiceEvent::ToolCall { call_id, name, .. } = event else {
+            panic!("expected one local clock call, got {event:?}");
+        };
+        assert_eq!(name, "clock_now");
+        session
+            .send_tool_response(&call_id, &name, json!({"silent_ack": true}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_loopback_event(session).await,
+            VoiceEvent::TurnComplete
+        ));
+    }
+
+    #[tokio::test]
+    async fn loopback_silent_native_completion_discards_one_late_asr_then_accepts_a_repeat() {
+        use VoiceEvent::*;
+        let (session, wire, _) =
+            codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
+        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        for (request, initial_asr, mut late) in [
+            (
+                vec![
+                    r#"{"type":"delegation.created","delegation":{"id":"direct","request":"What time is it?"}}"#,
+                ],
+                None,
+                vec![r#"{"type":"turn.done","turn":{"role":"user","transcript":"WHAT time is it!"}}"#],
+            ),
+            (
+                vec![
+                    r#"{"type":"session.delegation.created","delegation":{"id":"stream","request":"What time is it?"}}"#,
+                ],
+                None,
+                vec![
+                    r#"{"type":"session.input_transcript.delta","delta":"Wh"}"#,
+                    r#"{"type":"output_transcript.added","item":{"text":"stale"}}"#,
+                    r#"{"type":"input_transcript.added","item":{"text":"at time "}}"#,
+                    r#"{"type":"session.input_transcript.delta","delta":"is it?"}"#,
+                    r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#,
+                ],
+            ),
+            (
+                vec![
+                    r#"{"type":"input_transcript.added","item":{"text":"Tell me the time"}}"#,
+                    r#"{"type":"delegation.created","delegation":{"id":"rewrite","request":"What time is it?"}}"#,
+                ],
+                Some("Tell me the time"),
+                vec![
+                    r#"{"type":"input_transcript.added","item":{"text":" the time."}}"#,
+                    r#"{"type":"delegation.created","delegation":{"id":"bare_before_final"}}"#,
+                    r#"{"type":"turn.done","turn":{"role":"user"}}"#,
+                ],
+            ),
+        ] {
+            wire.send(request).await.unwrap();
+            if let Some(expected) = initial_asr {
+                assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t == expected));
+            }
+            assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+            assert!(matches!(next_loopback_event(&session).await, InputDelegated));
+            let call = next_loopback_event(&session).await;
+            if initial_asr.is_some() {
+                // Split the raw ASR across the silent completion.
+                wire.send(vec![
+                    r#"{"type":"session.input_transcript.delta","delta":"Tell me"}"#,
+                ])
+                .await
+                .unwrap();
+                assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t == "Tell me"));
+            }
+            finish_silent_clock(&session, call).await;
+
+            // An ordered marker catches leaked deltas, final, speech end or stale output.
+            late.extend([
+                r#"{"type":"session.output_transcript.delta","delta":"stale"}"#,
+                r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"I'll check."}}"#,
+                r#"{"type":"delegation.created","delegation":{"id":"empty"}}"#,
+                r#"{"type":"turn.done","turn":{"role":"user","transcript":" "}}"#,
+            ]);
+            wire.send(late).await.unwrap();
+            let marker = next_loopback_event(&session).await;
+            assert!(
+                matches!(&marker, InputTranscriptComplete(Some(t)) if t == " "),
+                "a completed delegation leaked into the next turn: {marker:?}"
+            );
+        }
+
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t == "What time is it?"));
+        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+        assert!(
+            matches!(next_loopback_event(&session).await, InputTranscriptComplete(Some(t)) if t == "What time is it?")
+        );
+        finish_silent_clock(&session, next_loopback_event(&session).await).await;
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_ambiguous_asr_prefix_preserves_corrections_and_streamed_delegations() {
+        use VoiceEvent::*;
+        let (session, wire, _) =
+            codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
+        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"delegation.created","delegation":{"id":"initial","request":"What time is it now?"}}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+        assert!(matches!(next_loopback_event(&session).await, InputDelegated));
+        let call = next_loopback_event(&session).await;
+        // An echo already sent to this bridge turn must not prefix the following one.
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"What time"}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t == "What time"));
+        finish_silent_clock(&session, call).await;
+        wire.send(vec![
+            r#"{"type":"delegation.created","delegation":{"id":"orphan_prefix"}}"#,
+        ])
+        .await
+        .unwrap();
+
+        // First a shorter ID-only handoff, then a longer request sharing the entire prefix.
+        for (frames, expected) in [
+            (
+                vec![
+                    r#"{"type":"input_transcript.added","item":{"text":"What time is it?"}}"#,
+                    r#"{"type":"delegation.created","delegation":{"id":"shorter"}}"#,
+                ],
+                "What time is it?",
+            ),
+            (
+                vec![
+                    r#"{"type":"input_transcript.added","item":{"text":"What time is it"}}"#,
+                    r#"{"type":"session.input_transcript.delta","delta":" now?"}"#,
+                    r#"{"type":"delegation.created","delegation":{"id":"longer"}}"#,
+                ],
+                "What time is it now?",
+            ),
+        ] {
+            wire.send(frames).await.unwrap();
+            assert!(matches!(next_loopback_event(&session).await, InputTranscript(t) if t == expected));
+            assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+            assert!(matches!(next_loopback_event(&session).await, InputDelegated));
+            finish_silent_clock(&session, next_loopback_event(&session).await).await;
+        }
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"What?"}"#,
+            r#"{"type":"turn.done","turn":{"role":"user"}}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+        assert!(
+            matches!(next_loopback_event(&session).await, InputTranscriptComplete(Some(t)) if t == "What?")
+        );
+        session.close().await.unwrap();
+    }
+
+    async fn check_unanswered_input(late: Vec<&'static str>) {
+        use VoiceEvent::*;
+        let (session, wire, _) =
+            codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
+        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        // Recognized by the local clock tool only if a handoff or promise triggers it.
+        wire.send(vec![
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"Tell me the time"}}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+        assert!(
+            matches!(next_loopback_event(&session).await, InputTranscriptComplete(Some(t)) if t == "Tell me the time")
+        );
+        tokio::time::sleep(session.post_eos_response_timeout()).await;
+        wire.send(late).await.unwrap();
+        let event = next_loopback_event(&session).await;
+        assert!(
+            matches!(event, TurnComplete),
+            "retired speech was reused: {event:?}"
+        );
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_unanswered_user_expires_before_bare_delegation_or_assistant_promise() {
+        tokio::join!(
+            check_unanswered_input(vec![
+                r#"{"type":"session.delegation.created","delegation":{"id":"orphan"}}"#,
+                r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"Done."}}"#,
+            ]),
+            check_unanswered_input(vec![
+                r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"I'll check."}}"#,
+            ]),
+        );
     }
 
     #[test]
@@ -5550,11 +5886,12 @@ You are Quack.\n\n\
         // must match cleanly even across punctuation/case differences so recovery never double-runs.
         let del_norm =
             normalize_utterance_key("Turn off the kitchen lights and check what time it is.");
-        assert!(utterance_matches_delegated(
-            "Turn off the kitchen lights and check what time it is",
-            &del_norm
+        assert!(matches_delegated_norm(
+            &normalize_utterance_key("Turn off the kitchen lights and check what time it is"),
+            &del_norm,
+            "",
         ));
-        assert!(!utterance_matches_delegated("What sound does a dog make?", &del_norm));
+        assert!(!matches_delegated_norm("what sound does a dog make", &del_norm, ""));
         // Tool reply plan classifies Sound Pack plays into deterministic SoundLeadIn,
         // silent/deduped actions into Silent, and everything else into Continue.
         assert_eq!(
@@ -6455,15 +6792,12 @@ You are Quack.\n\n\
             true
         ));
         // Exact utterance match (Codex P1 #3): superset/subset follow-ups must NOT match!
-        assert!(utterance_matches_delegated("Play a cat sound!", "play a cat sound"));
-        assert!(!utterance_matches_delegated(
-            "Play a cat sound and turn off the lights",
-            "play a cat sound"
-        ));
-        assert!(!utterance_matches_delegated(
-            "cat sound",
-            "play a cat sound"
-        ));
+        let matches_cat = |text| {
+            matches_delegated_norm(&normalize_utterance_key(text), "play a cat sound", "")
+        };
+        assert!(matches_cat("Play a cat sound!"));
+        assert!(!matches_cat("Play a cat sound and turn off the lights"));
+        assert!(!matches_cat("cat sound"));
 
         // Multilingual false-negative checks (Codex P2 #2)
         for tool_req in [
