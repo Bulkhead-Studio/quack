@@ -368,6 +368,9 @@ def spike_result(model, process):
         if re.search(r"refused sign in|unauthorized|unauthenticated|forbidden|invalid api key|"
                      r"api key not valid|http (?:401|403)\b|permission denied", detail):
             return "failed"
+        # The client prefixes any 429 diagnostic with "quota exhausted".
+        # A rate limit alone is not evidence of unpaid or spent credits.
+        detail = re.sub(r"quota exhausted \(http 429\)", "", detail)
         if re.search(r"\b(?:insufficient (?:quota|credits?)|out of credits|payment required|"
                      r"exceeded your (?:current )?quota|billing depleted|"
                      r"(?:quota|credits?) (?:(?:are|is) )?(?:exhausted|depleted)|"
@@ -600,7 +603,8 @@ def self_test():
     def result(code=0, error="", **data):
         return subprocess.CompletedProcess([], code, json.dumps(data).encode() if data else b"", error.encode())
 
-    depleted = result(1, "ChatGPT Live voice quota exhausted (HTTP 429): PRIVATE")
+    depleted = result(1, "ChatGPT Live voice quota exhausted (HTTP 429): insufficient_quota PRIVATE")
+    check.assertEqual(spike_result(xai, result(1, "Grok Voice quota exhausted (HTTP 429): rate limit")), "failed")
     passed = result(model=xai, connected=True, errors=[], audio_stats={"sample_count": 16},
                     output_transcript="PRIVATE")
     failed = result(1, "PRIVATE", model=gemini, turns=[dict(passed=False)] * 3,

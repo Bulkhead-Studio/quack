@@ -15,6 +15,15 @@ pub(super) struct Target {
 }
 
 impl Target {
+    /// Report only agreement with fixture metadata. Raw request and ASR stay in memory.
+    pub(super) fn shape(&self, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "title": super::spike_query_matches(&self.title, text),
+            "artist": super::spike_query_matches(&self.artist, text),
+            "words": text.split_whitespace().count(),
+        })
+    }
+
     pub(super) fn valid(&self) -> bool {
         [&self.title, &self.artist]
             .into_iter()

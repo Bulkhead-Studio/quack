@@ -29,7 +29,31 @@ SCRIPTS = frozenset(("en", "he", "ru", "empty", "mixed", "out_of_household"))
 TURN_ERRORS = frozenset(("response_timeout", "turn_timeout", "pcm_send_failed", "connection_closed",
                          "receive_failed", "tool_limit", "tool_reply_failed", "undeclared_tool",
                          "invalid_output_audio", "empty_response", "provider_error",
-                         "provider_go_away", "transcript_limit", "skipped_depleted"))
+                         "provider_go_away", "transcript_limit", "skipped_depleted", "rate_limited"))
+RECORDINGS = ("requested", "wrong_title", "wrong_artist", "wrong_version", "no_match")
+
+
+def summarize_call(call):
+    """Bound the diagnostic vocabulary even with a malformed child report."""
+    args = call["arguments"]
+    known = ("music", "sounds", "weather", "clock_now", "timer", "media_stop", "conversation_end",
+             "web_search", "youtube", "canvas_show", "canvas_interact", "canvas_close", "device_control")
+    row = dict(name=call["name"] if call["name"] in known else "other")
+    for key, options in (("action", ("play", "resume", "stop", "pause", "replay", "different", "set",
+                                    "cancel", "get", "show", "create", "discover", "search", "ambient")),
+                         ("lang", ("en", "he", "ru")), ("reason", ("done", "not_addressed"))):
+        if args.get(key) in options:
+            row[key] = args[key]
+    for key in ("query_match", "effective_query_match"):
+        if type(call.get(key)) is bool:
+            row[key] = call[key]
+    for key in ("query_shape", "input_shape"):
+        shape = call.get(key)
+        if isinstance(shape, dict) and type(shape.get("words")) is int and 0 <= shape["words"] <= 65536:
+            row[key] = dict(words=shape["words"], title=shape.get("title") is True, artist=shape.get("artist") is True)
+    if call.get("selection") in RECORDINGS:
+        row["selection"] = call["selection"]
+    return row
 
 
 def self_test():
@@ -45,6 +69,12 @@ def self_test():
                 peak=1900, completions=1, premature=0, complete=True, quiet=False,
                 output_words=4, error=None, calls=[dict(name="timer", arguments={"action":"set","duration_secs":180})])
     check.assertEqual(grade(case, good, "en")["issues"], [])
+    dirty = dict(name="music", arguments=dict(action="play", query="PRIVATE", lang="PRIVATE"),
+                 selection="no_match", input_shape=dict(words=3, title=True, artist=False, raw="PRIVATE"))
+    multiple = grade(case, dict(good, calls=[dirty, dict(name="PRIVATE", arguments={})]), "en")
+    check.assertNotIn("PRIVATE", json.dumps(multiple))
+    check.assertEqual(multiple["actions"][0]["selection"], "no_match")
+    check.assertEqual(multiple["actions"][1], dict(name="other"))
     for key, wrong in (("calls", []), ("calls", good["calls"] * 2),
                        ("calls", [dict(name="timer", arguments={"action":"set","duration_secs":60})]),
                        ("first_tool_ms", 600), ("output_class", "he"), ("peak", 0),
@@ -130,6 +160,9 @@ def valid_turn(turn):
         return False
     if any(type(turn.get(key)) is not bool for key in ("complete", "quiet", "held_back")):
         return False
+    for name in ("input_words", "input_finals", "last_input_text_ms"):
+        if turn.get(name) is not None and (type(turn[name]) is not int or not 0 <= turn[name] <= 65536):
+            return False
     if turn["complete"] and turn["quiet"]:
         return False
     for name in ("input_ms", "preroll_ms", "completions", "premature", "output_words",
@@ -194,7 +227,7 @@ def grade(case, result, lang):
             issues.append("wrong_tool_language")
         if case.get("track"):
             selection = calls[0].get("selection")
-            if selection not in ("requested","wrong_title","wrong_artist","wrong_version","no_match"):
+            if selection not in RECORDINGS:
                 selection = "unverified"
             if selection != "requested":
                 issues.append("wrong_recording")
@@ -249,6 +282,9 @@ def grade(case, result, lang):
         ("first_text_ms", "first_input_text_ms"), ("final_text_ms", "final_input_text_ms"),
         ("tool_ms", "first_tool_ms"), ("packet_ms", "first_audio_ms"), ("done_ms", "turn_done_ms"))}
     return dict(issues=issues, input_class=result["input_class"], output_class=result["output_class"],
+                actions=[summarize_call(c) for c in calls], input_words=result.get("input_words"),
+                input_finals=result.get("input_finals"),
+                last_text_ms=result["last_input_text_ms"] - start if result.get("last_input_text_ms") is not None else None,
                 admission=result["admission"], held_back=result["held_back"], selection=selection,
                 projected_issues=projected, projected_response_ms=ready,
                 **offsets, error=result["error"], voiced_ms=result["voiced_ms"], peak=result["peak"],
@@ -381,8 +417,8 @@ def run_scene(bundle, files, model, cli, state, turns):
         if not isinstance(report, dict):
             return {"error":"invalid_report"}
         error = str(report.get("error", ""))
-        if "quota_exhausted" in error:
-            return {"error":"skipped_depleted"}
+        if error in ("skipped_depleted", "rate_limited"):
+            return {"error":error}
         if "missing_credentials" in error:
             return {"error":"missing_credentials"}
         if result.returncode or error:
@@ -425,7 +461,7 @@ def evaluate(args, spec):
                 strikes = 0
             else:
                 strikes += 1
-                if raw["error"] in ("missing_credentials", "skipped_depleted") or strikes >= 2:
+                if raw["error"] in ("missing_credentials", "skipped_depleted", "rate_limited") or strikes >= 2:
                     unavailable = raw["error"]
         else:
             raw = {"error":unavailable}
@@ -434,8 +470,8 @@ def evaluate(args, spec):
             status = raw.get("error")
             if not status and i < len(reported):
                 turn = reported[i]
-                if turn.get("error") == "skipped_depleted":
-                    status = unavailable = "skipped_depleted"
+                if turn.get("error") in ("skipped_depleted", "rate_limited"):
+                    status = unavailable = turn["error"]
                 else:
                     outcome = grade(case, turn, lang)
                     status = "failed" if outcome["issues"] else "passed"

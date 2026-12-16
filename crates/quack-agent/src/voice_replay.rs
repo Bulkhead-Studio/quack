@@ -326,6 +326,8 @@ struct SpikeCapture {
     input_speech_started_ms: Option<u64>,
     first_input_text_ms: Option<u64>,
     final_input_text_ms: Option<u64>,
+    last_input_text_ms: Option<u64>,
+    input_finals: u32,
     completions: u32,
     end_of_speech_ms: Option<u64>,
     first_audio_ms: Option<u64>,
@@ -344,6 +346,22 @@ struct SpikeCapture {
 }
 
 impl SpikeCapture {
+    fn observe_onset(&mut self, interrupted: bool, ms: u64) {
+        self.input_speech_started_ms.get_or_insert(ms);
+        // A repeated VAD event doesn't retract an admitted transcription.
+        // A true interruption retires its words, never past visible effects.
+        if !interrupted && self.admission.allows_reply() {
+            return;
+        }
+        if interrupted {
+            self.input_transcript.clear();
+        }
+        self.turn_complete_at = None;
+        self.admission = Admission::Pending;
+        self.granted_ms = None;
+        self.response_started_ms = None;
+    }
+
     /// Observe admission without changing the provider's event stream or fake tool
     /// settlement. A late transcript cannot retroactively suppress an exposed action.
     fn observe_admission(&mut self, native: bool, ms: u64) {
@@ -499,29 +517,27 @@ impl SpikeCapture {
                     self.observe_response(ms);
                 }
                 match event {
-                    VoiceEvent::InputSpeechStarted | VoiceEvent::Interrupted => {
-                        self.input_speech_started_ms.get_or_insert(ms);
-                        self.turn_complete_at = None;
-                        self.admission = Admission::Pending;
-                        self.granted_ms = None;
-                        self.response_started_ms = None;
-                    }
+                    VoiceEvent::InputSpeechStarted => self.observe_onset(false, ms),
+                    VoiceEvent::Interrupted => self.observe_onset(true, ms),
                     VoiceEvent::InputSpeechEnded => {
                         self.end_of_speech_ms.get_or_insert(ms);
                     }
                     VoiceEvent::InputTranscript(t) => {
                         if t.chars().any(char::is_alphanumeric) {
                             self.first_input_text_ms.get_or_insert(ms);
+                            self.last_input_text_ms = Some(ms);
                         }
                         self.input_transcript.push_str(&t);
                     }
                     VoiceEvent::InputTranscriptComplete(t) => {
+                        self.input_finals += 1;
                         if let Some(t) = t.filter(|s| !s.trim().is_empty()) {
                             self.input_transcript = t;
                         }
                         if self.input_transcript.chars().any(char::is_alphanumeric) {
                             self.first_input_text_ms.get_or_insert(ms);
                             self.final_input_text_ms.get_or_insert(ms);
+                            self.last_input_text_ms = Some(ms);
                         }
                         self.observe_admission(false, ms);
                     }
@@ -573,16 +589,27 @@ impl SpikeCapture {
                                     }
                                     if name == "music" {
                                         let mut applied = arguments.clone();
-                                        crate::music::ground_song_query(
-                                            &name,
-                                            &mut applied,
-                                            &self.input_transcript,
-                                        );
+                                        // Match the production bridge: a streamed prefix or
+                                        // request-only delegation cannot override the tool.
+                                        if self.final_input_text_ms.is_some()
+                                            && self.admission.allows_reply()
+                                        {
+                                            crate::music::ground_song_query(
+                                                &name,
+                                                &mut applied,
+                                                &self.input_transcript,
+                                            );
+                                        }
                                         rec["effective_query_match"] =
                                             json!(applied["query"].as_str().is_some_and(|s| {
                                                 crate::music::matches_requested_song(expected, s)
                                             }));
                                         if let Some(target) = &self.track {
+                                            rec["query_shape"] = target.shape(
+                                                arguments["query"].as_str().unwrap_or_default(),
+                                            );
+                                            rec["input_shape"] =
+                                                target.shape(&self.input_transcript);
                                             rec["selection"] = json!(target.outcome(
                                                 applied["query"].as_str().unwrap_or_default()
                                             ));
@@ -903,10 +930,17 @@ struct Recording {
 
 fn safe_failure(error: &str) -> &'static str {
     let lower = error.to_lowercase().replace(['_', '-'], " ");
+    if lower.contains("http 403") || lower.contains("http 401") {
+        return "provider_error";
+    }
     if [
         "credits are depleted",
-        "quota exhausted",
+        "credits depleted",
+        "credit balance is too low",
+        "insufficient credits",
         "insufficient quota",
+        "exceeded your current quota",
+        "usage limit reached",
         "out of credits",
         "http 402",
         "payment required",
@@ -915,8 +949,22 @@ fn safe_failure(error: &str) -> &'static str {
     .any(|s| lower.contains(s))
     {
         "skipped_depleted"
+    } else if lower.contains("http 429") || lower.contains("rate limit") {
+        "rate_limited"
+    } else if lower.contains("quota exhausted") {
+        "skipped_depleted"
     } else {
         "provider_error"
+    }
+}
+
+fn connection_failure(kind: &'static str, detail: &str) -> &'static str {
+    if kind.ends_with("missing_credentials") || kind.ends_with("auth_refused") {
+        return kind;
+    }
+    match safe_failure(detail) {
+        "provider_error" => kind,
+        reason => reason,
     }
 }
 
@@ -1011,7 +1059,7 @@ pub async fn replay(
                     spike_connect_options(true),
                 )
                 .await
-                .map_err(|e| e.kind_tag())?,
+                .map_err(|e| connection_failure(e.kind_tag(), &e.to_string()))?,
             ),
             DEFAULT_CODEX_LIVE_MODEL => Box::new(
                 OpenAiCodexLiveSession::connect_from_state_dir(
@@ -1020,7 +1068,7 @@ pub async fn replay(
                     CodexVoiceConnectOptions::default(),
                 )
                 .await
-                .map_err(|e| e.kind_tag())?,
+                .map_err(|e| connection_failure(e.kind_tag(), &e.to_string()))?,
             ),
             _ => return Err("unsupported_model"),
         };
@@ -1069,6 +1117,8 @@ pub async fn replay(
             "held_back":capture.response_started_ms.is_some() && !capture.response_released,
             "speech_start_ms": capture.input_speech_started_ms, "eos_ms": capture.end_of_speech_ms,
             "first_input_text_ms":capture.first_input_text_ms, "final_input_text_ms":capture.final_input_text_ms,
+            "last_input_text_ms":capture.last_input_text_ms, "input_finals": capture.input_finals,
+            "input_words":capture.input_transcript.split_whitespace().count(),
             "first_audio_ms": capture.first_audio_ms, "first_tool_ms": capture.first_tool_ms,
             "first_voiced_ms":capture.first_voiced_ms, "voiced_ms":capture.voiced_ms,
             "playout_until_ms":capture.playout_until.map(|d|d.saturating_duration_since(turn_started).as_millis() as u64),
@@ -1144,6 +1194,44 @@ mod spike_tests {
             let call = fixture_tool_call(&tools, tool, &args, Some("bird")).unwrap();
             assert_eq!(call["query_match"], false);
         }
+    }
+
+    #[test]
+    fn projection_keeps_confirmed_words_on_vad_and_discards_them_on_interrupt() {
+        let mut trace = SpikeCapture {
+            input_transcript: "Sing".into(),
+            ..Default::default()
+        };
+        trace.observe_admission(false, 300);
+        trace.observe_onset(false, 350);
+        assert_eq!(trace.granted_ms, Some(300));
+        trace.observe_response(400);
+        trace.observe_onset(true, 550);
+        assert!(trace.input_transcript.is_empty());
+        assert!(trace.granted_ms.is_none());
+        assert!(trace.response_released);
+    }
+
+    #[test]
+    fn exhausted_billing_is_distinct_from_temporary_rate_limits_or_auth() {
+        let kind = "codex_quota_exhausted";
+        for limit in [
+            "quota exhausted (HTTP 429): too many requests",
+            "rate_limit_exceeded",
+        ] {
+            assert_eq!(connection_failure(kind, limit), "rate_limited");
+        }
+        for depleted in [
+            "HTTP 402",
+            "insufficient_quota",
+            "HTTP 429: credits depleted",
+        ] {
+            assert_eq!(connection_failure(kind, depleted), "skipped_depleted");
+        }
+        assert_eq!(
+            connection_failure("xai_auth_refused", "HTTP 403 quota exhausted"),
+            "xai_auth_refused"
+        );
     }
 
     #[test]
