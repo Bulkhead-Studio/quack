@@ -663,6 +663,26 @@ impl<S: Copy + PartialEq + Eq> DuplexTurnController<S> {
         self.uplink_unmute_at.is_none_or(|until| now >= until)
     }
 
+    /// A spoken question and its clue precede the player's answer window.
+    /// Keep the original hard cap, never confirm speech or extend a new wake,
+    /// a false interruption, an existing utterance or Sound Pack follow-up.
+    pub fn on_game_audio(&mut self, now: Instant) {
+        if let DuplexState::Listening {
+            followup: true,
+            media_origin: false,
+            followup_speech_confirmed: false,
+            no_speech_deadline: None,
+            started_at,
+            ref mut deadline,
+            ..
+        } = self.state
+        {
+            let end = (now + self.policy.conversation_base)
+                .min(started_at + self.policy.conversation_max);
+            *deadline = (*deadline).max(end);
+        }
+    }
+
     /// True when the active `Listening` deadline (or wake dead-air retract deadline) has elapsed.
     pub fn is_listen_expired(&self, now: Instant) -> bool {
         match self.state {
@@ -1288,6 +1308,32 @@ mod tests {
         assert!(ctrl.on_media_finished(sid, t0 + Duration::from_secs(4), true));
         assert!(ctrl.is_media_origin_followup());
         assert!(ctrl.epoch() > e4);
+    }
+
+    #[test]
+    fn a_long_game_clue_preserves_answer_time_without_claiming_speech_or_renewing_forever() {
+        let mut controller = DuplexTurnController::<u64>::default();
+        let start = Instant::now();
+        let secs = |n| start + Duration::from_secs(n);
+        controller.resume_followup(start, false);
+        for s in 1..=10 {
+            controller.on_game_audio(secs(s));
+            assert!(!controller.is_listen_expired(secs(s)));
+            assert!(!controller.is_followup_speech_confirmed());
+        }
+        assert_eq!(controller.listen_deadline(), Some(secs(17)));
+        controller.on_game_audio(secs(16));
+        assert!(controller.is_listen_expired(secs(20)));
+        for media in [false, true] {
+            controller.resume_followup_with_confirmation(start, media, !media);
+            let before = controller.listen_deadline();
+            controller.on_game_audio(secs(5));
+            assert_eq!(controller.listen_deadline(), before);
+        }
+        controller.start_listening_for(start, true);
+        let before = controller.listen_deadline();
+        controller.on_game_audio(secs(5));
+        assert_eq!(controller.listen_deadline(), before);
     }
 
     #[test]

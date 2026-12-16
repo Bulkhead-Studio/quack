@@ -74,7 +74,7 @@ pub(crate) fn parse_cue(raw: &str) -> Option<Cue> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StageKey {
     pub session: u64,
-    pub round_index: u32,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -587,7 +587,7 @@ mod tests {
 
     const S1: StageKey = StageKey {
         session: 1,
-        round_index: 0,
+        revision: 0,
     };
 
     fn rig(stage: StageKey) -> (Q, FakeSink, Vec<CueEvent>, Instant) {
@@ -655,7 +655,7 @@ mod tests {
         q.complete_decode("duck", Ok("duck.wav"));
         let old = StageKey {
             session: 1,
-            round_index: 7,
+            revision: 7,
         };
         q.tick(t0 + ms(500), false, None, &mut sink, &mut ev);
         q.tick(t0 + ms(900), false, Some(old), &mut sink, &mut ev);
@@ -757,7 +757,7 @@ mod tests {
         assert_eq!(sink.log, ["clip:duck.wav"]);
         let s2 = StageKey {
             session: 1,
-            round_index: 1,
+            revision: 1,
         };
         q.sync_stage(Some(s2), &mut sink, &mut ev);
         q.enqueue("correct", t0 + ms(500), &mut ev);
@@ -786,7 +786,7 @@ mod tests {
         assert!(!q.busy(), "nothing queues while closed");
         let s2 = StageKey {
             session: 2,
-            round_index: 0,
+            revision: 0,
         };
         q.sync_stage(Some(s2), &mut sink, &mut ev);
         q.complete_decode("duck", Ok("duck.wav"));

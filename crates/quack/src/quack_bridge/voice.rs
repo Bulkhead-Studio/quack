@@ -2609,6 +2609,7 @@ impl QuackApplianceController {
             }
             enum LoopAction {
                 Voice(Result<Option<VoiceEvent>, String>),
+                LocalDisplayComplete,
                 ToolStarted(StartedToolCall),
                 ToolDone(CompletedToolCall),
                 PrefetchPoll,
@@ -3788,6 +3789,7 @@ impl QuackApplianceController {
             let mut prompt_base = session.device_prompt_count();
             let mut activity_input = quack_agent::voice::activity::ActivityInput::default();
             let mut activity_completed_locally = false;
+            let mut display_output_retired = false;
             let mut asked_a_question = false;
             let mut unprompted_followup_logged_in_turn = false;
             let mut pending_silent_job_notes: Vec<PendingSilentJobNote> = Vec::new();
@@ -4091,7 +4093,7 @@ impl QuackApplianceController {
                     LoopAction::LocalBargeIn
                 } else if std::mem::take(&mut activity_completed_locally) {
                     // A fast local move and a provider completion must rotate exactly once.
-                    LoopAction::Voice(Ok(Some(VoiceEvent::TurnComplete)))
+                    LoopAction::LocalDisplayComplete
                 } else if turn_complete_pending && in_flight_tools.is_empty() {
                     turn_complete_pending = false;
                     LoopAction::PlaybackComplete
@@ -4181,11 +4183,16 @@ impl QuackApplianceController {
                 let sound_handoff = sound_post_turn_fence && voice_sound_owning_speaker(
                     &runtime, pending_sound, draining_sound, &sound_boundary, voice_sound,
                 );
+                // An interrupt can race response.created or be a no-op on
+                // this transport. The retired response must never enter the
+                // next user's recognition queue, even after a long clue.
+                let display_tail = display_output_retired && !saw_user_input_transcript
+                    && !proactive_prompt_sent_in_turn && admission != Admission::NativeRequest;
                 let action = match action {
                     LoopAction::Voice(Ok(Some(ev @ (VoiceEvent::AudioPcm24k(_)
                         | VoiceEvent::OutputTranscript(_) | VoiceEvent::ToolCall { .. }
-                        | VoiceEvent::TurnComplete)))) if awaiting_words => {
-                        if sound_handoff && !saw_user_input_transcript {
+                        | VoiceEvent::TurnComplete)))) if awaiting_words || display_tail => {
+                        if display_tail || (sound_handoff && !saw_user_input_transcript) {
                             // A provider tail cannot claim a new turn while the
                             // microphone is paused for the preceding presentation.
                             // A real interrupt separately releases the speaker.
@@ -4196,7 +4203,7 @@ impl QuackApplianceController {
                                 VoiceEvent::AudioPcm24k(_) => {
                                     timer.trace.suppressed_audio_chunks =
                                         timer.trace.suppressed_audio_chunks.saturating_add(1);
-                                    timer.trace.duplicate_leadin_suppressed = true;
+                                    timer.trace.duplicate_leadin_suppressed |= sound_handoff;
                                 }
                                 _ => {}
                             }
@@ -4251,6 +4258,7 @@ impl QuackApplianceController {
                 }
                 sound_post_turn_fence = sound_handoff;
                 let is_local_barge_in = matches!(action, LoopAction::LocalBargeIn);
+                let local_display_complete = matches!(action, LoopAction::LocalDisplayComplete);
                 let mut voice_event = None;
                 match action {
                     LoopAction::Cancelled => break,
@@ -5086,6 +5094,9 @@ impl QuackApplianceController {
                     LoopAction::ScreenSyncReady => {
                         let _ = post_tool_stray_fence.is_active(Instant::now());
                     }
+                    LoopAction::LocalDisplayComplete => {
+                        voice_event = Some(Ok(Some(VoiceEvent::TurnComplete)));
+                    }
                     LoopAction::Voice(event) => voice_event = Some(event),
                 }
                 if let Some(event) = voice_event {
@@ -5508,6 +5519,9 @@ impl QuackApplianceController {
                                             timer.retract_provisional_eos();
                                             let _ = core_tx.send(CoreEvent::QuackVoiceSpeechResumed);
                                         }
+                                        // An aside has no claim on a subsequent answer,
+                                        // even if touch advances the game in between.
+                                        activity_input = Default::default();
                                         finalized_input = false;
                                         heard.clear();
                                         saw_user_input_transcript = false;
@@ -6021,7 +6035,7 @@ impl QuackApplianceController {
                             pending_interrupted_turn_complete = false;
                             local_barge_in_generation = None;
                             barge_in_fence_until_input = false;
-                            if activity_input.speculative_pick(&name, &arguments) {
+                            if activity_input.speculative_game_move(&name) {
                                 log::info!(event = "quack_voice_game_unclear";
                                     "Ignored an inferred move without a matching spoken choice");
                                 send_response!(&call_id, &name, json!({"ok":false,"error":"choice_unclear",
@@ -6954,6 +6968,7 @@ impl QuackApplianceController {
                             prompt_base = session.device_prompt_count();
                             activity_input = Default::default();
                             activity_completed_locally = false;
+                            display_output_retired = local_display_complete;
                             provider_turn = provider_turn.wrapping_add(1);
                             admission = Admission::Pending;
                             asked_a_question = answer.trim_end().ends_with('?');

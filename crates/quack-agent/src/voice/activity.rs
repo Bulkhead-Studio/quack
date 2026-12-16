@@ -79,13 +79,8 @@ impl ActivityInput {
 
     /// Do not let a second, inferred selection override the spoken move, or
     /// turn an ambiguous answer into a guess. Non-game boards keep their API.
-    pub fn speculative_pick(self, name: &str, args: &Value) -> bool {
-        self.presented()
-            && matches!(name, "canvas_interact" | "canvas.interact")
-            && matches!(
-                args["command"].as_str(),
-                Some("select_answer" | "choose_branch" | "flip_card")
-            )
+    pub fn speculative_game_move(self, name: &str) -> bool {
+        self.presented() && matches!(name, "canvas_interact" | "canvas.interact")
     }
 }
 

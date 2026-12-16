@@ -3545,7 +3545,10 @@ impl Core {
         } else if unconfirmed_followup {
             // Keep a possible follow-up local until speech is sustained. The duplex
             // controller requires more evidence after media than after conversation.
-            if !wake_preroll && !voice_audible {
+            if !wake_preroll
+                && !voice_audible
+                && (self.cfg.aec_enabled || !self.quack.game_audio_active())
+            {
                 if self.followup_preroll.len() >= FOLLOWUP_RING_FRAMES {
                     self.followup_preroll.pop_front();
                 }
@@ -4995,6 +4998,9 @@ impl Core {
             );
             self.set_phase(synced_phase);
         }
+        if self.phase == Phase::Listening && self.quack.game_audio_active() {
+            self.duplex.on_game_audio(now);
+        }
         if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
             let mut dead_air_retract = false;
             let speech_seen_without_reply = if self.duplex.is_wake_no_speech_expired(now) {
@@ -6429,6 +6435,19 @@ mod tests {
         core.handle(CoreEvent::Ui(UiEvent::Talk));
         core.resume_quack_listening(false);
         assert!(core.duplex.is_followup());
+
+        // A ten-second spoken chapter and recording can outlast the base
+        // window. Its final seconds must still leave time for a first answer.
+        let start = Instant::now();
+        quack.set_game_audio_active(true);
+        for secs in 1..=10 {
+            core.tick_at(start + Duration::from_secs(secs));
+            assert!(core.duplex.is_followup());
+        }
+        quack.set_game_audio_active(false);
+        core.tick_at(start + Duration::from_secs(16));
+        assert!(core.duplex.is_followup());
+        assert!(!core.duplex.is_followup_speech_confirmed());
 
         // Pull deadline to 1 s from now as if 6 s elapsed silently.
         let now = Instant::now();

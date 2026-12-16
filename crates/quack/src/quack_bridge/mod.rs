@@ -251,6 +251,7 @@ pub struct QuackApplianceController {
     pub(crate) before_airplay_teardown_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     music_native_player: Mutex<Option<Arc<crate::music::NativeAudioPlayer>>>,
     voice_speaking: Arc<AtomicBool>,
+    game_audio_active: AtomicBool,
     voice_in_conversation: AtomicBool,
     live_turns: Arc<Mutex<usize>>,
     voice_tool_pill: Arc<Mutex<Option<VoiceToolPillState>>>,
@@ -735,6 +736,7 @@ impl QuackApplianceController {
             wake_enroll: Arc::new(Mutex::new(None)),
             wake_toast: Arc::new(Mutex::new(None)),
             voice_speaking: Arc::new(AtomicBool::new(false)),
+            game_audio_active: AtomicBool::new(false),
             voice_in_conversation: AtomicBool::new(false),
             live_turns: Arc::new(Mutex::new(0)),
             voice_tool_pill: Arc::new(Mutex::new(None)),
@@ -1473,6 +1475,14 @@ impl QuackApplianceController {
                 }
             }
         });
+    }
+
+    pub(crate) fn set_game_audio_active(&self, active: bool) {
+        self.game_audio_active.store(active, Ordering::Release);
+    }
+
+    pub(crate) fn game_audio_active(&self) -> bool {
+        self.game_audio_active.load(Ordering::Acquire)
     }
 
     pub fn is_voice_speaking(&self) -> bool {

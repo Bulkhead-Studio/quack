@@ -119,7 +119,6 @@ pub struct CanvasUiState {
 struct RenderedStage {
     session_id: u64,
     round_id: u64,
-    round_index: u32,
     game: bool,
 }
 
@@ -128,7 +127,6 @@ impl RenderedStage {
         Self {
             session_id: snap.session_id,
             round_id: snap.round_id,
-            round_index: snap.round_index,
             game: matches!(
                 snap.template_kind,
                 Some(
@@ -143,7 +141,7 @@ impl RenderedStage {
     fn stage(self) -> StageKey {
         StageKey {
             session: self.session_id,
-            round_index: self.round_index,
+            revision: self.round_id,
         }
     }
 }
@@ -562,15 +560,15 @@ fn log_cue_event(event: &CueEvent) {
             restart,
         } => log::info!(
             event = "canvas_cue_started", kind = cue.kind(),
-            round_index = stage.round_index, restart = *restart;
+            revision = stage.revision, restart = *restart;
             "Game audio started"
         ),
         CueEvent::Unavailable { stage, reason, .. } => log::warn!(
             event = "canvas_cue_unavailable", reason = reason.as_str(),
-            round_index = stage.round_index; "No playable game recording"
+            revision = stage.revision; "No playable game recording"
         ),
         CueEvent::Expired { stage, .. } => log::warn!(
-            event = "canvas_cue_expired", round_index = stage.round_index;
+            event = "canvas_cue_expired", revision = stage.revision;
             "Game audio deadline expired"
         ),
         CueEvent::Preempted { requeued, .. } => log::info!(
@@ -661,7 +659,8 @@ impl CanvasUiState {
         {
             let c = Arc::clone(&controller);
             screen.on_quack_play_open_pack(move |id| {
-                c.invoke_touch("canvas.show", json!({ "pack_id": id }));
+                let lang = c.runtime().ctx.locale().ui_language;
+                c.invoke_touch("canvas.show", json!({ "pack_id": id, "lang": lang }));
             });
         }
         {
@@ -918,10 +917,8 @@ impl CanvasUiState {
                 self.cue_audio.script = Some((snap.lang.clone(), script));
             }
         }
-        let live_stage = (snap.active && !snap.parked).then_some(StageKey {
-            session: snap.session_id,
-            round_index: snap.round_index,
-        });
+        let stage = RenderedStage::of(&snap).stage();
+        let live_stage = (snap.active && !snap.parked).then_some(stage);
         let host_turn = controller.is_voice_speaking()
             || matches!(
                 phase,
@@ -1072,10 +1069,7 @@ impl CanvasUiState {
             }
             let wpe_frame_seq = wpe_frame.as_ref().map(|(seq, _)| *seq);
             let mut stage_fp = StageFingerprint::from_snapshot(&snap, wpe_frame_seq);
-            stage_fp.clue_unavailable = self.cue_audio.clue_unavailable(StageKey {
-                session: snap.session_id,
-                round_index: snap.round_index,
-            });
+            stage_fp.clue_unavailable = self.cue_audio.clue_unavailable(stage);
             // Session and round IDs are part of the fingerprint, along with live WPE frame sequence.
             let changed = self.last_stage_fingerprint.as_ref() != Some(&stage_fp);
             let previous = self.last_stage_fingerprint.as_ref();
@@ -1281,6 +1275,7 @@ impl CanvasUiState {
         self.cue_audio.step(
             player, &handle, stage, cues, host_turn, rendered, revision, now,
         );
+        controller.set_game_audio_active(stage.is_some() && self.cue_audio.busy());
     }
 }
 
@@ -1788,7 +1783,6 @@ mod tests {
         let game = RenderedStage {
             session_id: 4,
             round_id: 9,
-            round_index: 2,
             game: true,
         };
         let mut request = json!({"command": "select_answer"});
@@ -1825,9 +1819,16 @@ mod tests {
             RenderedStage {
                 session_id: 3,
                 round_id: 8,
-                round_index: 1,
                 game: true
             }
+        );
+        // Two flips or the last question and its victory screen can have
+        // identical progress. Only the displayed revision owns the clue.
+        let mut changed = snap.clone();
+        changed.round_id += 1;
+        assert_ne!(
+            RenderedStage::of(&snap).stage(),
+            RenderedStage::of(&changed).stage()
         );
         let board = CanvasSessionSnapshot {
             template_kind: Some(TemplateKind::Board),
@@ -1894,7 +1895,7 @@ mod tests {
         let mut audio = CanvasCueAudio::new(Some(decoder));
         let stage = StageKey {
             session: 7,
-            round_index: 0,
+            revision: 1,
         };
         let mut cues: Vec<String> = ["correct", "sound:duck", "sound:ghost"]
             .map(String::from)

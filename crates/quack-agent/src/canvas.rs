@@ -1188,6 +1188,8 @@ struct MemoryCardSlot {
 
 #[derive(Clone, Copy)]
 enum PresentedSession {
+    /// A tool without a game revision may still operate on a board or document.
+    NonGame,
     Board(u64),
     Game(u64),
 }
@@ -2439,6 +2441,14 @@ impl CanvasService {
                         || inner.snapshot.template_kind != Some(TemplateKind::Board)
                 }
                 PresentedSession::Game(id) => id != inner.snapshot.session_id,
+                PresentedSession::NonGame => matches!(
+                    inner.snapshot.template_kind,
+                    Some(
+                        TemplateKind::MemoryGrid
+                            | TemplateKind::ChoiceQuiz
+                            | TemplateKind::SpotlightStory
+                    )
+                ),
             }) {
                 return Err("stale canvas".into());
             }
@@ -3811,7 +3821,9 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                             let id=cmd_args.get("id").or_else(||cmd_args.get("value"));
                             return svc.interact("check",json!({"id":id,"checked":command=="check"}),round_id).map_err(canvas_tool_err);
                         }
-                        svc.interact(command, cmd_args, round_id)
+                        // Check under the same lock as the mutation. A touch can
+                        // replace a board with a game while a tool call is pending.
+                        svc.interact_for_session(command, cmd_args, round_id, Some(PresentedSession::NonGame))
                             .map_err(canvas_tool_err)
                     }
                 },
@@ -4386,6 +4398,16 @@ duration_ms = 100
         assert_eq!(svc.snapshot().score, 0);
         assert_eq!(invoke(request.clone()).await.unwrap()["scene_id"], "meadow");
         assert_eq!(invoke(request).await.unwrap()["status"], "stale_round");
+        let next = presented(&svc);
+        for command in ["advance", "restart", "next_round", "show_hint", "close"] {
+            assert!(invoke(json!({"command":command})).await.is_err());
+            assert!(
+                invoke(json!({"command":command,"round_id":next.round_id}))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(svc.game_revision(), Some((next.session_id, next.round_id)));
+        }
         assert_eq!(svc.snapshot().score, 1);
     }
 
@@ -4820,7 +4842,9 @@ duration_ms = 100
         assert_eq!(show_res["status"], "shown");
 
         // 3. canvas.interact
-        let interact_args = json!({ "command": "select_answer", "round_id": 1, "args": { "id": "mars" } });
+        let game = presented(&svc);
+        let interact_args = json!({ "command": "select_answer", "session_id":game.session_id,
+            "round_id":game.round_id, "args": { "id": "mars" } });
         let interact_res = find("canvas.interact")
             .execute(ctx("canvas.interact", interact_args.clone()), interact_args)
             .await
