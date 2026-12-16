@@ -585,7 +585,7 @@ Delegation policy:
 * Delegate actions, sound questions, lookups, and their follow-ups in the speaker's own words. Preserve song title, artist, version and corrections together. Silently delegate goodbyes to end the conversation.
 * ANY question asking what sound an animal, vehicle, or object makes (e.g. "what sound does a cat make?", "איזה צליל עושה חתול?", "do you have a cat sound?", "play a dog sound", "again", "another one") requires the backend to play the real audio Sound Pack and show the full-bleed photo on the display — ALWAYS delegate it to the backend immediately and NEVER answer "Meow" yourself!
 * ALWAYS delegate smart home lights/switches/climate/scenes, timers, alarms, time/date, weather, music, Spotify, YouTube, stop/pause/resume, volume, brightness, Focus/sleep, cameras, photos, quizzes/stories/canvas, calendar, web search, memory, screen questions, settings, and corrections/follow-ups.
-* Respond directly to social conversation, greetings and jokes. When invited to play, use a little mischief. Give a riddle one clue at a time and wait for a guess. Ask one short clarification only for a clear request missing a detail.
+* Respond directly to social conversation, greetings and jokes. When invited to play, use a little mischief. Give a riddle one clue at a time and wait for a guess. For spoken word games, remember the rule and say only the matching word on each cue. A cue is a real answer, even a single word. Never delegate a spoken game or an example quoted in it. Ask one short clarification only for a clear request missing a detail.
 * Stay completely silent while delegating (zero stalling filler like "just a second to think about that").
 
 ## Presenting backend results
@@ -715,17 +715,33 @@ pub(crate) fn enrich_realtime_tool_description(name: &str, raw: Option<&str>) ->
 
 /// Convert Quack's `ToolDefinition` declarations into OpenAI Responses function tools.
 pub fn to_responses_tools(tools: &[ToolDefinition]) -> Vec<Value> {
-    tools
-        .iter()
-        .map(|t| {
-            json!({
-                "type": "function",
-                "name": t.name,
-                "description": enrich_realtime_tool_description(&t.name, t.description.as_deref()),
-                "parameters": t.parameters.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-            })
+    tools.iter().map(|t| {
+        let mut parameters = t.parameters.clone().unwrap_or_else(|| json!({"type":"object","properties":{}}));
+        let fields = &mut parameters["properties"];
+        let hints: &[(&str, &str)] = match t.name.as_str() {
+            "sounds" => &[
+                ("subject", "English name for play. Omit on replay or different. Those act on the last sound."),
+                ("lang", "Language of the current speaker, including follow-ups. Ignore the English subject."),
+            ],
+            "music" => &[
+                ("query", "Exact song title by exact artist. For the original keep only those credits. Omit fillers, version instructions and rejected variants."),
+                ("action", "Pause keeps the track. Resume continues it. Play starts a new track."),
+            ],
+            "timer" => &[("duration_secs", "Whole seconds in the final corrected duration. Set only once.")],
+            _ => &[],
+        };
+        for &(key, hint) in hints {
+            if let Some(field) = fields.get_mut(key).and_then(Value::as_object_mut) {
+                field.insert("description".into(), Value::String(hint.into()));
+            }
+        }
+        json!({
+            "type": "function",
+            "name": t.name,
+            "description": enrich_realtime_tool_description(&t.name, t.description.as_deref()),
+            "parameters": parameters,
         })
-        .collect()
+    }).collect()
 }
 
 /// Exchange an SDP offer with `POST {base_url}/realtime/calls?intent=quicksilver&architecture=avas`.
@@ -2531,7 +2547,7 @@ async fn run_webrtc_pump(
                                             continue;
                                         }
                                         assistant_turn_closed_since_user = true;
-                                        let streamed_caption = !recent_assistant_transcript.trim().is_empty();
+                                        let streamed_caption = PendingUserTranscript::has_text(&recent_assistant_transcript);
                                         let assistant_text = transcript
                                             .as_deref()
                                             .map(str::trim)
@@ -4009,6 +4025,19 @@ pub fn should_recover_missed_delegation_with_context(
         return false;
     }
     let a = assistant_text.trim().to_lowercase();
+    let norm_u = normalize_utterance_key(&u);
+    // A spoken game may quote words such as play, light or rain. No
+    // appliance action should be inferred from the example or the cue.
+    if ["let s play a word game", "play a word game", "let us play a word game",
+        "בוא נשחק משחק מילים", "בואי נשחק משחק מילים", "давай сыграем в слова",
+        "сыграем в слова"].iter().any(|prefix| norm_u.starts_with(prefix))
+        || norm_u == "שמש"
+    {
+        return false;
+    }
+    if local_reply::transport(&norm_u).is_some() {
+        return true;
+    }
     if is_pure_social_banter(&u) && a.is_empty() {
         return false;
     }
@@ -4025,7 +4054,6 @@ pub fn should_recover_missed_delegation_with_context(
         "camera", "cameras", "photo", "photos", "picture", "pictures", "music", "spotify",
         "youtube", "calendar", "weather", "forecast", "temperature", "thermostat", "screensaver",
     ];
-    let norm_u = normalize_utterance_key(&u);
     if norm_u
         .split_whitespace()
         .any(|w| USER_TOOL_WORDS.contains(&w))
@@ -4397,17 +4425,20 @@ pub(crate) fn mock_prod_facade_tool_response(
                 .get("action")
                 .and_then(Value::as_str)
                 .unwrap_or("play");
-            let subj = arguments
-                .get("subject")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    *last_played_subject = s.to_string();
-                    s.to_string()
-                })
-                .unwrap_or_else(|| last_played_subject.clone());
+            // Replay/different refer to the active presentation. A search,
+            // failed play or fabricated subject must never change that state.
+            let subj = match action {
+                "replay" | "different" => last_played_subject.clone(),
+                _ => arguments["subject"].as_str().unwrap_or_default().trim().to_owned(),
+            };
+            if action == "play" && !subj.is_empty() && !subj.eq_ignore_ascii_case("platypus") {
+                last_played_subject.clone_from(&subj);
+            } else if action == "close" {
+                last_played_subject.clear();
+            }
             match action {
+                "play" | "replay" | "different" if subj.is_empty() =>
+                    json!({"ok":false,"error":"missing_subject","presentation":{"playing":false}}),
                 "search" => json!({
                     "matches": [{"pack_id": "cat", "title": "Cat"}, {"pack_id": "dog", "title": "Dog"}]
                 }),
@@ -6023,6 +6054,33 @@ You are Quack.\n\n\
         assert_eq!(out.spoken_text, "Lights are on.");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(*client.resolved_model.lock().await, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn spoken_games_do_not_become_actions_and_explicit_transport_commands_do() {
+        for game in [
+            "Let's play a word game. When I say tree, say leaf.",
+            "בוא נשחק משחק מילים. כשאני אומרת אור, תגיד חושך.",
+            "Давай сыграем в слова. Когда я скажу дождь, отвечай зонт.",
+        ] {
+            assert!(!should_mute_streaming_user_delta(game, true), "{game}");
+            assert!(!should_recover_missed_delegation(game, ""), "{game}");
+        }
+        for command in ["Stop playback", "תפסיק את הנגינה", "Останови воспроизведение"] {
+            assert!(should_recover_missed_delegation(command, ""), "{command}");
+        }
+    }
+
+    #[test]
+    fn replay_and_different_use_the_active_subject_even_if_the_model_supplies_another() {
+        let mut subject = String::new();
+        for (action, name) in [("play", "horse"), ("search", "cow"), ("replay", "frog"), ("different", "dog")] {
+            let res = mock_prod_facade_tool_response("sounds", &json!({"action":action,"subject":name}), &mut subject);
+            assert_eq!(subject, "horse");
+            if matches!(action, "replay" | "different") {
+                assert_eq!(res["presentation"]["subject"], "horse");
+            }
+        }
     }
 
     #[test]

@@ -583,16 +583,20 @@ impl SpikeCapture {
                                     fixture_tool_call(tools, &name, &arguments, expected_query)?;
                                 if let Some(expected) = expected_query {
                                     if name == "sounds"
-                                        && arguments.get("subject").is_none()
                                         && matches!(
                                             arguments["action"].as_str(),
                                             Some("replay" | "different")
                                         )
                                     {
-                                        rec["query_match"] = json!(spike_query_matches(
-                                            expected,
-                                            last_played_subject
-                                        ));
+                                        let matched =
+                                            spike_query_matches(expected, last_played_subject);
+                                        rec["effective_query_match"] = json!(matched);
+                                        if arguments["subject"]
+                                            .as_str()
+                                            .is_none_or(|s| s.trim().is_empty())
+                                        {
+                                            rec["query_match"] = json!(matched);
+                                        }
                                     }
                                     if name == "music" {
                                         let mut applied = arguments.clone();

@@ -181,20 +181,8 @@ impl Default for XaiVoiceConnectOptions {
 
 /// Convert Quack `ToolDefinition`s into OpenAI-Realtime function tool declarations for `session.update`.
 pub fn to_grok_realtime_tools(tools: &[ToolDefinition]) -> Vec<Value> {
-    tools
-        .iter()
-        .map(|t| {
-            json!({
-                "type": "function",
-                "name": t.name,
-                "description": crate::voice_openai_codex::enrich_realtime_tool_description(
-                    &t.name,
-                    t.description.as_deref(),
-                ),
-                "parameters": t.parameters.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-            })
-        })
-        .collect()
+    // xAI realtime and GPT's delegated solver use the same flat schema.
+    crate::voice_openai_codex::to_responses_tools(tools)
 }
 
 /// Construct the exact system instruction string sent to Grok Voice (`grok-voice-latest`),

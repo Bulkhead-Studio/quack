@@ -237,6 +237,13 @@ def self_test():
     check.assertCountEqual(grade(sound, wrong, "en")["issues"], ["wrong_target", "wrong_tool_language"])
     correction = dict(play, calls=[dict(name="music", arguments={"action":"play"}, query_match=False,
                                         effective_query_match=True)])
+    # A conflicting subject is visible in the raw score. The device uses
+    # its active sound for replay/different, even with a stray subject.
+    previous = dict(good, calls=[dict(name="sounds", arguments={"action":"different"},
+                                     query_match=False, effective_query_match=True)])
+    repeat = grade(dict(call="sounds", action=["different"], query="frog", reply="speech"), previous, "en")
+    check.assertEqual(repeat["issues"], ["wrong_target"])
+    check.assertEqual(repeat["projected_issues"], [])
     check.assertIn("wrong_target", grade(song, correction, "en")["issues"])
     check.assertEqual(grade(song, correction, "en")["projected_issues"], [])
     check.assertEqual(grade(case, good, "en")["response_ms"], 1020)
@@ -395,7 +402,7 @@ def grade(case, result, lang):
             projected.remove("wrong_tool_language")
         if applied not in (None, lang) and "wrong_tool_language" not in projected:
             projected.append("wrong_tool_language")
-    if expected == "music" and len(calls) == 1 and calls[0]["name"] == "music":
+    if expected in ("music", "sounds") and len(calls) == 1 and calls[0]["name"] == expected:
         if calls[0].get("effective_query_match") is True and "wrong_target" in projected:
             projected.remove("wrong_target")
         if calls[0].get("effective_query_match") is False and "wrong_target" not in projected:

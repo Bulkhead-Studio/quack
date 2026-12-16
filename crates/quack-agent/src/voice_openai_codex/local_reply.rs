@@ -150,8 +150,8 @@ fn sound(key: &str) -> Option<Value> {
     Some(json!({"action":"play","subject":subject,"lang":lang}))
 }
 
-fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str, Value)> {
-    let (name, args) = match key {
+pub(super) fn transport(key: &str) -> Option<(&'static str, Value)> {
+    Some(match key {
         "pause the music"
         | "pause my music"
         | "pause music"
@@ -171,6 +171,13 @@ fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str
         | "תפסיק את הנגינה"
         | "עצור את הנגינה"
         | "останови воспроизведение" => ("media_stop", json!({})),
+        _ => return None,
+    })
+}
+
+fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str, Value)> {
+    let (name, args) = match key {
+        _ if let Some(control) = transport(key) => control,
         "that s all goodbye"
         | "goodbye"
         | "bye"
