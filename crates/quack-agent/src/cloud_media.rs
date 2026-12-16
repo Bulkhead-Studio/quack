@@ -23,9 +23,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -33,8 +33,9 @@ use serde_json::{Value, json};
 
 use crate::decisions::{DecisionChoice, DecisionRequest, DecisionSelector};
 use crate::sounds_pipeline::{
-    AudioAsset, AudioProvider, MIN_VISUAL_HEIGHT, MIN_VISUAL_WIDTH, MediaFetchHint, VisualAsset,
-    VisualProvider, encode_pcm16_wav, validate_audio_bytes, validate_visual_bytes,
+    AudioAsset, AudioProvider, MIN_VISUAL_HEIGHT, MIN_VISUAL_WIDTH, MediaFetchHint,
+    SoundCreateFailure, VisualAsset, VisualProvider, encode_pcm16_wav, validate_audio_bytes,
+    validate_visual_bytes,
 };
 use crate::voice::ensure_rustls_crypto_provider;
 
@@ -63,6 +64,8 @@ const DEFAULT_GEMINI_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(3500),
 ];
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const VISUAL_RECHECK_AFTER: Duration = Duration::from_secs(15 * 60);
+const VISUAL_DEPLETED: &str = SoundCreateFailure::VisualCreditsDepleted.code();
 const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/Guydada/quack)";
 
 const BAD_WIKIMEDIA_VISUAL_TERMS: &[&str] = &[
@@ -445,6 +448,7 @@ impl HttpVisualProvider {
                     .await
                     .map_err(|e| format!("visual HTTP error: {e}"))?;
                 if !resp.status().is_success() {
+                    check_visual_credits(resp.status())?;
                     return Err(format!("visual HTTP status {}", resp.status()));
                 }
                 let content_type = resp
@@ -906,11 +910,21 @@ async fn sleep_with_cancel(delay: Duration, cancel_flag: Option<&AtomicBool>) ->
     Ok(())
 }
 
+// Only a transport status may open the credit cooldown. Provider bodies can echo
+// a subject, a credential, or an unrelated status (including a safety retry cue).
+fn check_visual_credits(status: reqwest::StatusCode) -> Result<(), String> {
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return Err(VISUAL_DEPLETED.into());
+    }
+    Ok(())
+}
+
 async fn read_bounded_error_snippet(
     mut resp: reqwest::Response,
     max_bytes: usize,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<String, String> {
+    check_visual_credits(resp.status())?;
     let mut buf = Vec::with_capacity(max_bytes.min(4096));
     while buf.len() < max_bytes {
         let Ok(Some(chunk)) = resp.chunk().await else {
@@ -1026,15 +1040,12 @@ impl HttpVisualProvider {
                 self.check_cancelled()?;
                 match attempt_fn(active_prompt.clone()).await {
                     Ok(res) => break Ok(res),
-                    Err((transient, err)) if transient && attempt < self.retry_delays.len() => {
+                    Err((transient, _)) if transient && attempt < self.retry_delays.len() => {
                         let delay = self.retry_delays[attempt];
                         tracing::warn!(
                             backend = backend_label,
-                            model = %model,
-                            subject,
                             attempt = attempt + 1,
                             delay_ms = delay.as_millis() as u64,
-                            error = %err,
                             "Gemini visual generation transient failure; retrying"
                         );
                         sleep_with_cancel(delay, self.cancel_flag.as_deref()).await?;
@@ -1049,10 +1060,7 @@ impl HttpVisualProvider {
                 Ok(GeminiAttemptOutcome::SafetyOrNoImage { reason }) => {
                     tracing::warn!(
                         backend = backend_label,
-                        model = %model,
-                        subject,
                         safety_retried,
-                        reason = %reason,
                         "Gemini visual generation blocked/no image"
                     );
                     if !safety_retried {
@@ -1070,9 +1078,6 @@ impl HttpVisualProvider {
                     if !safety_retried && error_body_mentions_safety(&err) {
                         tracing::warn!(
                             backend = backend_label,
-                            model = %model,
-                            subject,
-                            error = %err,
                             "Gemini visual generation safety error; retrying once with gentle storybook prompt"
                         );
                         safety_retried = true;
@@ -1083,13 +1088,6 @@ impl HttpVisualProvider {
                         )?;
                         continue;
                     }
-                    tracing::warn!(
-                        backend = backend_label,
-                        model = %model,
-                        subject,
-                        error = %err,
-                        "Gemini visual generation failed"
-                    );
                     return Err(err);
                 }
             }
@@ -3686,9 +3684,7 @@ impl VisualCritic for GeminiVisualCritic {
             .map_err(|e| format!("visual critic HTTP error: {}", e.without_url()))?;
         let status = resp.status();
         if !status.is_success() {
-            let snippet = read_bounded_error_snippet(resp, 1024, None)
-                .await
-                .unwrap_or_default();
+            let snippet = read_bounded_error_snippet(resp, 1024, None).await?;
             return Err(format!("visual critic HTTP {status}: {snippet}"));
         }
         let body = read_bounded_body(resp, 64 * 1024, None).await?;
@@ -3770,6 +3766,8 @@ pub struct ChainedVisualProvider {
     providers: Vec<(String, Arc<dyn VisualProvider>)>,
     decisions: Option<Arc<DecisionSelector>>,
     critic: Option<Arc<dyn VisualCritic>>,
+    // Bounded by this chain's configured services. Rebuilding the chain resets the pause.
+    depleted_until: Mutex<BTreeMap<String, Instant>>,
 }
 
 impl ChainedVisualProvider {
@@ -3778,7 +3776,33 @@ impl ChainedVisualProvider {
             providers,
             decisions: None,
             critic: None,
+            depleted_until: Mutex::default(),
         }
+    }
+
+    fn paused(&self, service: &str) -> bool {
+        self.depleted_until
+            .lock()
+            .unwrap()
+            .get(service)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn pause(&self, service: &str) {
+        let mut deadlines = self.depleted_until.lock().unwrap();
+        let now = Instant::now();
+        if deadlines.get(service).is_some_and(|until| now < *until) {
+            return; // A late response from a concurrent job cannot extend the pause.
+        }
+        deadlines.insert(service.to_owned(), now + VISUAL_RECHECK_AFTER);
+        drop(deadlines);
+        let provider = match service {
+            "gemini" | "openai-images" | "direct-url" | "visual-critic" => service,
+            _ => "other",
+        };
+        log::warn!(event = "sounds_visual_credits_depleted", provider,
+            retry_after_secs = VISUAL_RECHECK_AFTER.as_secs();
+            "Paused visual service after HTTP 402");
     }
 
     pub fn with_decisions(mut self, decisions: Option<Arc<DecisionSelector>>) -> Self {
@@ -3980,7 +4004,8 @@ impl VisualProvider for ChainedVisualProvider {
         hint: &MediaFetchHint,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<VisualAsset, String> {
-        let mut errors = Vec::new();
+        let mut depleted = false;
+        let mut rejection = None;
         let mut order: Vec<_> = (0..self.providers.len()).collect();
         if hint.prefer_generated {
             order.sort_by_key(|&i| {
@@ -3998,6 +4023,11 @@ impl VisualProvider for ChainedVisualProvider {
         for attempt in 0..order.len() {
             if cancelled() {
                 return Err("cancelled".into());
+            }
+            // No new cloud candidate can pass a required critic while it is paused.
+            if self.critic.is_some() && self.paused("visual-critic") {
+                depleted = true;
+                break;
             }
             let (name, provider) = &self.providers[order[attempt]];
             // Live image remixing requires an image-editing provider; never fall back to
@@ -4017,10 +4047,25 @@ impl VisualProvider for ChainedVisualProvider {
             {
                 continue;
             }
+            // The three production Gemini model entries share one generation account.
+            let service = match name.as_str() {
+                "gemini-image" | "gemini-image-fallback" | "gemini-imagen" => "gemini",
+                other => other,
+            };
+            if self.paused(service) {
+                depleted = true;
+                continue;
+            }
             let failure = match provider
                 .fetch_visual_planned(subject, qualifier, hint, cancelled)
                 .await
             {
+                Err(err) if err == VISUAL_DEPLETED => {
+                    self.pause(service);
+                    depleted = true;
+                    continue;
+                }
+                _ if cancelled() => return Err("cancelled".into()),
                 Ok(asset) => match validate_visual_bytes(&asset.bytes) {
                     Ok(_) => {
                         if let Some(critic) = &self.critic {
@@ -4033,43 +4078,26 @@ impl VisualProvider for ChainedVisualProvider {
                                 )
                                 .await
                             {
+                                Err(err) if err == VISUAL_DEPLETED => {
+                                    self.pause("visual-critic");
+                                    depleted = true;
+                                    break;
+                                }
+                                _ if cancelled() => return Err("cancelled".into()),
                                 Ok(verdict) if verdict.family_safe && verdict.subject_match => {
                                     return Ok(asset);
                                 }
                                 Ok(verdict) if !verdict.family_safe => {
-                                    tracing::warn!(
-                                        provider = %name,
-                                        subject,
-                                        reason = %verdict.reason,
-                                        "pre-display visual critic blocked unsafe candidate"
-                                    );
-                                    errors.push(format!(
-                                        "{name}: visual critic safety block ({})",
-                                        verdict.reason
-                                    ));
+                                    rejection = Some(SoundCreateFailure::PolicyBlocked);
                                     "safety_blocked"
                                 }
-                                Ok(verdict) => {
-                                    tracing::warn!(
-                                        provider = %name,
-                                        subject,
-                                        reason = %verdict.reason,
-                                        "pre-display visual critic rejected mismatched candidate; trying next"
-                                    );
-                                    errors.push(format!(
-                                        "{name}: visual critic subject mismatch ({})",
-                                        verdict.reason
-                                    ));
+                                Ok(_) => {
+                                    rejection.get_or_insert(SoundCreateFailure::VisualRejected);
                                     "subject_mismatch"
                                 }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        provider = %name,
-                                        subject,
-                                        error = %err,
-                                        "pre-display visual critic error; failing closed and trying next"
-                                    );
-                                    errors.push(format!("{name}: visual critic error ({err})"));
+                                Err(err) if err == "cancelled" => return Err(err),
+                                Err(_) => {
+                                    rejection.get_or_insert(SoundCreateFailure::VisualRejected);
                                     "critic_error"
                                 }
                             }
@@ -4077,27 +4105,26 @@ impl VisualProvider for ChainedVisualProvider {
                             && matches!(name.as_str(), "gemini-image" | "gemini-image-fallback")
                         {
                             // Production Gemini image remix MUST have an affirmative critic verdict.
-                            errors.push(format!(
-                                "{name}: pre-display visual critic required for cloud image remix"
-                            ));
+                            rejection.get_or_insert(SoundCreateFailure::VisualRejected);
                             "critic_missing"
                         } else {
                             return Ok(asset);
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(provider = %name, subject, error = %err, "visual provider asset failed validation; trying next");
-                        errors.push(format!("{name}: {err}"));
+                    Err(_) => {
+                        rejection.get_or_insert(SoundCreateFailure::VisualRejected);
                         "invalid_asset"
                     }
                 },
                 Err(err) if err == "cancelled" => return Err(err),
-                Err(err) => {
-                    tracing::warn!(provider = %name, subject, error = %err, "visual provider failed; trying next");
-                    errors.push(format!("{name}: {err}"));
-                    "fetch_failed"
+                Err(err) if error_body_mentions_safety(&err) => {
+                    rejection = Some(SoundCreateFailure::PolicyBlocked);
+                    "safety_blocked"
                 }
+                Err(_) => "fetch_failed",
             };
+            log::warn!(event = "sounds_visual_attempt_failed", reason = failure;
+                "Visual candidate unavailable");
             if attempt == 0
                 && !cancelled()
                 && let Some(decisions) = &self.decisions
@@ -4108,10 +4135,14 @@ impl VisualProvider for ChainedVisualProvider {
                 ).await;
             }
         }
-        Err(format!(
-            "all visual providers failed for '{subject}': {}",
-            errors.join("; ")
-        ))
+        check_media_cancelled(cancelled)?;
+        // An explicit rejection must never be downgraded to a recoverable credit error.
+        let reason = rejection.unwrap_or(if depleted {
+            SoundCreateFailure::VisualCreditsDepleted
+        } else {
+            SoundCreateFailure::VisualUnavailable
+        });
+        Err(reason.code().into())
     }
 }
 
@@ -4317,7 +4348,7 @@ impl AudioProvider for ChainedAudioProvider {
         hint: &MediaFetchHint,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<AudioAsset, String> {
-        let mut errors = Vec::new();
+        let mut reason = SoundCreateFailure::AudioUnavailable;
         let mut order: Vec<_> = (0..self.providers.len()).collect();
         if hint.prefer_generated {
             order.sort_by_key(|&i| {
@@ -4333,26 +4364,28 @@ impl AudioProvider for ChainedAudioProvider {
             if cancelled() {
                 return Err("cancelled".into());
             }
-            let (name, provider) = &self.providers[order[attempt]];
+            let (_, provider) = &self.providers[order[attempt]];
             let failure = match provider
                 .fetch_audio_planned(subject, qualifier, hint, cancelled)
                 .await
             {
                 Ok(asset) => match validate_audio_bytes(&asset.bytes) {
                     Ok(_) => return Ok(asset),
-                    Err(err) => {
-                        tracing::warn!(provider = %name, subject, error = %err, "audio provider asset failed validation; trying next");
-                        errors.push(format!("{name}: {err}"));
+                    Err(_) => {
+                        reason = SoundCreateFailure::AudioDecodeFailed;
                         "invalid_asset"
                     }
                 },
                 Err(err) if err == "cancelled" => return Err(err),
                 Err(err) => {
-                    tracing::warn!(provider = %name, subject, error = %err, "audio provider failed; trying next");
-                    errors.push(format!("{name}: {err}"));
+                    if reason == SoundCreateFailure::AudioUnavailable {
+                        reason = SoundCreateFailure::audio(&err);
+                    }
                     "fetch_failed"
                 }
             };
+            log::warn!(event = "sounds_audio_attempt_failed", reason = failure;
+                "Audio candidate unavailable");
             if attempt == 0
                 && !cancelled()
                 && let Some(decisions) = &self.decisions
@@ -4363,11 +4396,8 @@ impl AudioProvider for ChainedAudioProvider {
                 ).await;
             }
         }
-        Err(format!(
-            "all audio providers failed for '{subject}': {} [{}]",
-            errors.join("; "),
-            self.readiness().summary()
-        ))
+        check_media_cancelled(cancelled)?;
+        Err(reason.code().into())
     }
 
     fn readiness_diagnostics(&self) -> Option<String> {
@@ -4437,6 +4467,9 @@ fn env_non_empty(var: &str) -> Option<String> {
         Some(cleaned)
     }
 }
+
+#[cfg(test)]
+mod credit_tests;
 
 #[cfg(test)]
 mod tests {

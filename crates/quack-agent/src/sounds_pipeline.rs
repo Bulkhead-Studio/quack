@@ -164,6 +164,8 @@ pub struct MediaFetchHint {
 }
 
 /// Pluggable async visual provider (licensed photos or cloud image generation).
+/// A payment-required HTTP status maps to `SoundCreateFailure::VisualCreditsDepleted.code()`.
+/// No free-form body or error text can opt a job into local artwork reuse.
 #[async_trait]
 pub trait VisualProvider: Send + Sync {
     async fn fetch_visual(
@@ -412,6 +414,9 @@ impl VisualProvider for BoundedHttpProvider {
             .await
             .map_err(|e| format!("visual http error: {}", e.without_url()))?;
         if !resp.status().is_success() {
+            if resp.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
+                return Err(SoundCreateFailure::VisualCreditsDepleted.code().into());
+            }
             return Err(format!("visual http status {}", resp.status()));
         }
         let bytes = read_bounded_http_bytes(resp, self.max_bytes, "visual").await?;
@@ -512,6 +517,108 @@ pub enum CreateJobState {
     Cancelled,
 }
 
+/// Stable, zero-PII reasons shared by `sounds.create`, JobRegistry and voice.
+/// Only `VisualCreditsDepleted` permits trying already-installed artwork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundCreateFailure {
+    VisualCreditsDepleted,
+    VisualUnavailable,
+    VisualRejected,
+    PolicyBlocked,
+    AudioUnavailable,
+    AudioNotFound,
+    AudioDecodeFailed,
+    AudioAndVisualUnavailable,
+    TimedOut,
+    RateLimited,
+    NetworkError,
+    ChecksumMismatch,
+    StorageLimit,
+    InstallFailed,
+    Cancelled,
+}
+
+impl SoundCreateFailure {
+    /// Decode an exact registry reason without interpreting arbitrary provider prose.
+    pub fn from_job_error(raw: &str) -> Option<Self> {
+        use serde::de::value::{Error, StrDeserializer};
+        Self::deserialize(StrDeserializer::<Error>::new(raw)).ok()
+    }
+
+    /// Exact value published as `JobRecord.error` on the existing job event channel.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::VisualCreditsDepleted => "visual_credits_depleted",
+            Self::VisualUnavailable => "visual_unavailable",
+            Self::VisualRejected => "visual_rejected",
+            Self::PolicyBlocked => "policy_blocked",
+            Self::AudioUnavailable => "audio_unavailable",
+            Self::AudioNotFound => "audio_not_found",
+            Self::AudioDecodeFailed => "audio_decode_failed",
+            Self::AudioAndVisualUnavailable => "audio_and_visual_unavailable",
+            Self::TimedOut => "timed_out",
+            Self::RateLimited => "rate_limited",
+            Self::NetworkError => "network_error",
+            Self::ChecksumMismatch => "checksum_mismatch",
+            Self::StorageLimit => "storage_limit",
+            Self::InstallFailed => "install_failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub(crate) fn audio(error: &str) -> Self {
+        if let Some(
+            reason @ (Self::AudioNotFound
+            | Self::AudioDecodeFailed
+            | Self::TimedOut
+            | Self::RateLimited
+            | Self::PolicyBlocked
+            | Self::NetworkError),
+        ) = Self::from_job_error(error)
+        {
+            return reason;
+        }
+        let lower = error.to_ascii_lowercase();
+        let mentions = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+        if mentions(&["family safety", "policy", "blocked"]) {
+            Self::PolicyBlocked
+        } else if mentions(&["timeout", "timed out"]) {
+            Self::TimedOut
+        } else if mentions(&["429", "rate limit", "quota"]) {
+            Self::RateLimited
+        } else if mentions(&[
+            "no free recording",
+            "no matching",
+            "no results",
+            "not found",
+            "404",
+        ]) {
+            Self::AudioNotFound
+        } else if mentions(&["decode", "ffmpeg", "mp3", "ogg", "wav"]) {
+            Self::AudioDecodeFailed
+        } else if mentions(&["connect", "dns", "network", "http"]) {
+            Self::NetworkError
+        } else {
+            Self::AudioUnavailable
+        }
+    }
+}
+
+// Remaining fallible operations are local staging, integrity and publication.
+// Filesystem, codec and database errors can contain paths or manifest fields.
+impl From<String> for SoundCreateFailure {
+    fn from(error: String) -> Self {
+        if error.contains("checksum") {
+            Self::ChecksumMismatch
+        } else if error.contains("budget") || error.contains("cap exceeded") {
+            Self::StorageLimit
+        } else {
+            Self::InstallFailed
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateJobRecord {
     pub job_id: String,
@@ -524,6 +631,10 @@ pub struct CreateJobRecord {
     pub pack_id: Option<String>,
     pub ready_decision: Option<ReadyPromptDecision>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<SoundCreateFailure>,
+    #[serde(default)]
+    pub reused_visual: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -592,6 +703,13 @@ pub enum ReadyPreference {
     Default,
     WhenConvenient,
     Quiet,
+}
+
+struct InstalledPack {
+    manifest: PackManifest,
+    titles: BTreeMap<String, String>,
+    ready_decision: ReadyPromptDecision,
+    reused_visual: bool,
 }
 
 struct PendingCreate {
@@ -989,6 +1107,8 @@ impl SoundsPipeline {
             pack_id: None,
             ready_decision: None,
             error: None,
+            failure_code: None,
+            reused_visual: false,
             created_at: Utc::now(),
         };
 
@@ -1748,6 +1868,30 @@ impl SoundsPipeline {
         self.jobs.lock().unwrap().get(job_id).cloned()
     }
 
+    fn failure_detail(&self, reason: SoundCreateFailure) -> String {
+        use SoundCreateFailure::*;
+        let mut detail = match reason {
+            VisualRejected => "no approved landscape visual".into(),
+            AudioNotFound => "no free recording matched".into(),
+            _ => reason.code().replace('_', " "),
+        };
+        if matches!(
+            reason,
+            AudioNotFound | AudioUnavailable | AudioDecodeFailed | AudioAndVisualUnavailable
+        ) && let Some(readiness) = self.audio_provider_readiness()
+        {
+            // Providers are pluggable. Never forward arbitrary diagnostics or provider bodies.
+            let missing: Vec<_> = ["FREESOUND_API_KEY", "ELEVENLABS_API_KEY", "FAL_KEY"]
+                .into_iter()
+                .filter(|&key| readiness.contains(key))
+                .collect();
+            if !missing.is_empty() {
+                detail.push_str(&format!(" [optional SFX keys: {}]", missing.join(", ")));
+            }
+        }
+        detail
+    }
+
     async fn run_job(
         &self,
         job_id: &str,
@@ -1773,6 +1917,7 @@ impl SoundsPipeline {
             let _ = tokio::fs::remove_dir_all(&stage_path).await;
         }
 
+        let detail = result.as_ref().err().map(|&reason| self.failure_detail(reason));
         let mut ready_event = None;
         {
             let mut pending = self.pending_by_key.lock().unwrap();
@@ -1788,12 +1933,12 @@ impl SoundsPipeline {
                 // failure may rewrite the outcome to `Cancelled`.
                 let result = match result {
                     Ok(installed) => {
-                        self.job_registry.mark_ready(job_id, &installed.0.id);
+                        self.job_registry.mark_ready(job_id, &installed.manifest.id);
                         Ok(installed)
                     }
                     Err(err) => {
                         if !self.job_registry.is_committing(job_id) && self.is_cancelled(job_id) {
-                            Err("cancelled".into())
+                            Err(SoundCreateFailure::Cancelled)
                         } else {
                             Err(err)
                         }
@@ -1806,8 +1951,11 @@ impl SoundsPipeline {
                     pending.remove(&rec.dedupe_key);
                 }
                 match result {
-                    Ok((manifest, titles, ready_decision)) => {
+                    Ok(InstalledPack { manifest, titles, ready_decision, reused_visual }) => {
+                        log::info!(event = "sounds_create_terminal", outcome = "installed",
+                            reused_visual; "Sound Pack installed");
                         rec.state = CreateJobState::Installed;
+                        rec.reused_visual = reused_visual;
                         rec.pack_id = Some(manifest.id.clone());
                         rec.ready_decision = Some(if preference == ReadyPreference::Quiet {
                             ReadyPromptDecision::BackgroundInstalledQuiet
@@ -1828,7 +1976,7 @@ impl SoundsPipeline {
                                     title,
                                     titles,
                                     lang,
-                                    is_new_take,
+                                    is_new_take: is_new_take || reused_visual,
                                 },
                                 delivery.map(|decisions| (
                                     decisions,
@@ -1839,20 +1987,23 @@ impl SoundsPipeline {
                             ));
                         }
                     }
-                    Err(err) if err == "cancelled" => {
-                        let _ = self.job_registry.cancel(job_id);
-                        rec.state = CreateJobState::Cancelled;
-                        rec.error = Some(err);
+                    Err(reason) if reason != SoundCreateFailure::Cancelled
+                        && self.job_registry.mark_failed(job_id, reason.code()) =>
+                    {
+                        log::warn!(event = "sounds_create_terminal", outcome = "failed",
+                            reason = reason.code(); "Sound Pack creation failed");
+                        rec.state = CreateJobState::Failed;
+                        rec.failure_code = Some(reason);
+                        rec.error = detail;
                     }
-                    Err(err) => {
-                        if self.job_registry.mark_failed(job_id, &err) {
-                            tracing::warn!(job_id, subject, qualifier = qualifier.unwrap_or(""), error = %err, "sounds.create job failed");
-                            rec.state = CreateJobState::Failed;
-                            rec.error = Some(err);
-                        } else {
-                            rec.state = CreateJobState::Cancelled;
-                            rec.error = Some("cancelled".into());
+                    Err(reason) => {
+                        if reason == SoundCreateFailure::Cancelled {
+                            let _ = self.job_registry.cancel(job_id);
                         }
+                        log::info!(event = "sounds_create_terminal", outcome = "cancelled";
+                            "Sound Pack creation cancelled");
+                        rec.state = CreateJobState::Cancelled;
+                        rec.error = Some("cancelled".into());
                     }
                 }
             }
@@ -1923,6 +2074,160 @@ impl SoundsPipeline {
         self.job_registry.is_cancelled(job_id)
     }
 
+    /// Append just the verified recording to an identical installed pack, under the
+    /// usual publication locks. Preserve all photo IDs, licensing and take metadata.
+    fn stage_take_with_installed_visual(
+        &self,
+        stage_path: &Path,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+        audio: &AudioAsset,
+        info: &AudioInfo,
+    ) -> Result<(PackManifest, SoundPackTomlManifest), SoundCreateFailure> {
+        use SoundCreateFailure::*;
+        if audio
+            .provenance
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("fixture")
+        {
+            return Err(AudioUnavailable);
+        }
+        // Playback can broaden qualifiers. A related pack is never a valid source.
+        let pack = self
+            .catalog
+            .find_pack(subject, qualifier)
+            .filter(|p| {
+                normalize_subject(&p.subject) == normalize_subject(subject)
+                    && p.qualifier.as_deref().map(normalize_subject) == qualifier.map(normalize_subject)
+            })
+            .ok_or(VisualCreditsDepleted)?;
+        let image = pack.images.first().ok_or(VisualCreditsDepleted)?;
+        if Path::new(&pack.id).file_name().and_then(|s| s.to_str()) != Some(pack.id.as_str()) {
+            return Err(VisualRejected);
+        }
+        let root = self.installed_dir().join(&pack.id);
+        let dir = self
+            .root_dir_fd
+            .open_subdir(&pack.id, false)
+            .map_err(|_| VisualRejected)?;
+        let (_, bytes) = dir
+            .read_file("pack.toml", 1024 * 1024)
+            .map_err(|_| VisualRejected)?;
+        let raw = std::str::from_utf8(&bytes).map_err(|_| VisualRejected)?;
+        let prior: SoundPackTomlManifest = toml::from_str(raw).map_err(|_| VisualRejected)?;
+        let photo = prior.images.first().ok_or(VisualRejected)?;
+        let provenance = photo.provenance.as_deref().ok_or(VisualRejected)?;
+        let prior_subject = if prior.subject.is_empty() {
+            &prior.id
+        } else {
+            &prior.subject
+        };
+        if prior.id != pack.id
+            || normalize_subject(prior_subject) != normalize_subject(subject)
+            || prior.qualifier.as_deref().map(normalize_subject) != qualifier.map(normalize_subject)
+            || image.id.is_empty()
+            || (!photo.id.is_empty() && photo.id != image.id)
+            || Path::new(&photo.path).is_absolute()
+            || root.join(&photo.path) != Path::new(&image.path)
+            || photo.provenance != image.provenance
+            || provenance.trim().to_ascii_lowercase().starts_with("fixture")
+        {
+            return Err(VisualRejected);
+        }
+        let (_, visual) = dir
+            .open_validated_non_personal_visual(
+                dir.canonical_path(),
+                &dir.canonical_path().join(&photo.path),
+                Some(provenance),
+                crate::cloud_media::MAX_VISUAL_BODY_BYTES as u64,
+            )
+            .map_err(|_| VisualRejected)?;
+        let mut doc: toml::Table = toml::from_str(raw).map_err(|_| VisualRejected)?;
+        let digest = sha256_hex(&visual);
+        let images_key = if doc.contains_key("images") {
+            "images"
+        } else {
+            "photos"
+        };
+        let primary = doc
+            .get_mut(images_key)
+            .and_then(toml::Value::as_array_mut)
+            .and_then(|images| images.first_mut())
+            .and_then(toml::Value::as_table_mut)
+            .ok_or(VisualRejected)?;
+        if let Some(expected) = primary.get("sha256")
+            && expected.as_str() != Some(digest.as_str())
+        {
+            return Err(ChecksumMismatch);
+        }
+        // Stock photos can have a catalog-assigned ID absent from the on-disk table.
+        primary.insert("id".into(), toml::Value::String(image.id.clone()));
+        primary.insert("sha256".into(), toml::Value::String(digest.clone()));
+        let (_, _, _, _, _, thumb) =
+            validate_and_compact_visual_with_thumb(&visual).map_err(|_| VisualRejected)?;
+
+        let takes = doc
+            .get_mut("takes")
+            .and_then(toml::Value::as_array_mut)
+            .ok_or(VisualRejected)?;
+        let index = takes.len() + 1;
+        let take = SoundTake {
+            id: format!("{}-take-{index}", pack.id),
+            path: format!("take-{index}.{}", info.extension),
+            labels: BTreeMap::new(),
+            image_id: Some(image.id.clone()),
+            duration_ms: info.duration_ms,
+            generated: audio.generated,
+            provenance: Some(audio.provenance.clone()),
+        };
+        if prior
+            .takes
+            .iter()
+            .any(|existing| existing.id == take.id || existing.path == take.path)
+        {
+            return Err(InstallFailed);
+        }
+        takes.push(toml::Value::try_from(&take).map_err(|_| InstallFailed)?);
+        doc.insert("subject".into(), toml::Value::String(pack.subject.clone()));
+        doc.insert("title".into(), toml::Value::String(pack.title.clone()));
+        doc.insert("pinned".into(), toml::Value::Boolean(pinned || prior.pinned));
+        doc.insert(
+            "generated".into(),
+            toml::Value::Boolean(prior.generated || audio.generated),
+        );
+        doc.insert("thumb".into(), toml::Value::String("thumb.jpg".into()));
+        doc.insert("thumb_sha256".into(), toml::Value::String(sha256_hex(&thumb)));
+        let updated = toml::to_string_pretty(&doc).map_err(|_| InstallFailed)?;
+        let bytes = dir_size_bytes(&self.staging_dir())
+            .saturating_add(dir_size_bytes(&root))
+            .saturating_add((audio.bytes.len() + thumb.len() + updated.len()) as u64);
+        if bytes > self.budget.staging_cap_bytes {
+            return Err(StorageLimit);
+        }
+        copy_dir_files(&root, stage_path)?;
+        drop_stale_legacy_manifest(stage_path)?;
+        let path = stage_path.join(&take.path);
+        if path.exists() {
+            return Err(InstallFailed);
+        }
+        std::fs::write(&path, &audio.bytes).map_err(|_| InstallFailed)?;
+        std::fs::write(stage_path.join("thumb.jpg"), thumb).map_err(|_| InstallFailed)?;
+        std::fs::write(stage_path.join("pack.toml"), updated).map_err(|_| InstallFailed)?;
+        let mut manifest = verify_staged_pack(stage_path)?;
+        if manifest.visual_sha256 != digest
+            || std::fs::read(&path).map_err(|_| InstallFailed)? != audio.bytes
+        {
+            return Err(ChecksumMismatch);
+        }
+        manifest.total_bytes = dir_size_bytes(stage_path);
+        if dir_size_bytes(&self.staging_dir()) > self.budget.staging_cap_bytes {
+            return Err(StorageLimit);
+        }
+        Ok((manifest, prior))
+    }
+
     async fn execute_pipeline(
         &self,
         job_id: &str,
@@ -1931,9 +2236,9 @@ impl SoundsPipeline {
         qualifier: Option<&str>,
         pinned: bool,
         metadata: &CreatePackMetadata,
-    ) -> Result<(PackManifest, BTreeMap<String, String>, ReadyPromptDecision), String> {
+    ) -> Result<InstalledPack, SoundCreateFailure> {
         if self.is_cancelled(job_id) {
-            return Err("cancelled".into());
+            return Err(SoundCreateFailure::Cancelled);
         }
 
         // 0. Optional System 2 SoundAuthor planning (real vs fictional, multilingual metadata,
@@ -1956,7 +2261,7 @@ impl SoundsPipeline {
             None
         };
         if self.is_cancelled(job_id) {
-            return Err("cancelled".into());
+            return Err(SoundCreateFailure::Cancelled);
         }
 
         // For live on-demand creation, ALWAYS prefer photorealistic dual-orientation generated
@@ -2015,49 +2320,57 @@ impl SoundsPipeline {
             self.audio_provider
                 .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled),
         );
-        let (mut visual, mut audio) = match (visual_res, audio_res) {
-            (Ok(v), Ok(a)) => (v, a),
-            (Err(ve), Err(ae)) => {
-                let diag = self
-                    .audio_provider
-                    .readiness_diagnostics()
-                    .filter(|d| !ae.contains(d))
-                    .map(|d| format!(" [{d}]"))
-                    .unwrap_or_default();
-                return Err(format!("visual failed ({ve}); audio failed ({ae}){diag}"));
+        if cancelled()
+            || visual_res.as_ref().is_err_and(|err| err == "cancelled")
+            || audio_res.as_ref().is_err_and(|err| err == "cancelled")
+        {
+            return Err(SoundCreateFailure::Cancelled);
+        }
+        let mut audio = audio_res.map_err(|err| {
+            if visual_res.is_err() {
+                SoundCreateFailure::AudioAndVisualUnavailable
+            } else {
+                SoundCreateFailure::audio(&err)
             }
-            (Err(ve), Ok(_)) => return Err(ve),
-            (Ok(v), Err(ae)) => {
-                let diag = self.audio_provider.readiness_diagnostics();
-                tracing::warn!(
-                    subject,
-                    visual_provenance = %crate::cloud_media::sanitize_media_provenance(&v.provenance),
-                    audio_error = %ae,
-                    readiness = diag.as_deref().unwrap_or(""),
-                    "sounds.create visual succeeded but audio chain failed"
-                );
-                let suffix = diag
-                    .filter(|d| !ae.contains(d))
-                    .map(|d| format!(" [{d}]"))
-                    .unwrap_or_default();
-                return Err(format!("{ae}{suffix}"));
+        })?;
+        // 2. Check the supplied sound even if the optional image service is depleted.
+        let audio_info = validate_audio_bytes(&audio.bytes)
+            .map_err(|_| SoundCreateFailure::AudioDecodeFailed)?;
+
+        audio.provenance = crate::cloud_media::sanitize_media_provenance(&audio.provenance);
+        let mut visual = match visual_res.map_err(|err| SoundCreateFailure::from_job_error(&err)) {
+            Ok(visual) => visual,
+            Err(Some(SoundCreateFailure::VisualCreditsDepleted)) => {
+                if [Some(subject), qualifier, visual_hint.generation_prompt.as_deref()]
+                    .into_iter().flatten().any(|text| crate::policy::check_family_safe(text).is_err())
+                {
+                    return Err(SoundCreateFailure::PolicyBlocked);
+                }
+                let (_publication, dir_lock) = self.acquire_publication_locks().await?;
+                if cancelled() {
+                    return Err(SoundCreateFailure::Cancelled);
+                }
+                let (manifest, pack) = self.stage_take_with_installed_visual(
+                    stage_path, subject, qualifier, pinned, &audio, &audio_info,
+                )?;
+                return self.publish_pack(job_id, stage_path, manifest, pack, &dir_lock, true).await;
             }
+            Err(Some(reason @ (SoundCreateFailure::PolicyBlocked | SoundCreateFailure::VisualRejected))) => {
+                return Err(reason);
+            }
+            Err(_) => return Err(SoundCreateFailure::VisualUnavailable),
         };
 
-        if self.is_cancelled(job_id) {
-            return Err("cancelled".into());
-        }
-
         visual.provenance = crate::cloud_media::sanitize_media_provenance(&visual.provenance);
-        audio.provenance = crate::cloud_media::sanitize_media_provenance(&audio.provenance);
 
-        // 2. Validate decoded image dimensions (MUST be landscape >= 1280x800 & 16:10-compatible),
+        // 3. Validate decoded image dimensions (MUST be landscape >= 1280x800 & 16:10-compatible),
         //    compact visual to compressed JPEG (q82) unless already WebP/JPEG, estimate saliency
         //    focal point for portrait framing, AND generate a compact 320x200 JPEG thumbnail.
         self.job_registry
             .update_stage(job_id, JobStatus::Running, "Validating…", 0.80);
         let (width, height, compact_visual_bytes, visual_ext, visual_format, thumb_bytes_vec) =
-            validate_and_compact_visual_with_thumb(&visual.bytes)?;
+            validate_and_compact_visual_with_thumb(&visual.bytes)
+                .map_err(|_| SoundCreateFailure::VisualRejected)?;
         let (focal_x, focal_y) = estimate_focal_point_from_bytes(&compact_visual_bytes);
         let portrait_mode = plan
             .as_ref()
@@ -2065,18 +2378,12 @@ impl SoundsPipeline {
             .unwrap_or_else(|| "cover".to_string());
         let thumb_bytes = thumb_bytes_vec.len() as u64;
 
-        // 3. Validate audio (supports both Ogg/Opus compact container and RIFF/WAVE PCM16).
-        let audio_info = validate_audio_bytes(&audio.bytes)?;
-
         // 4. Enforce 16 MiB staging cap BEFORE writing/installing (including thumbnail bytes).
         let staged_bytes =
             compact_visual_bytes.len() as u64 + thumb_bytes + audio.bytes.len() as u64 + 4096;
         let current_staging = dir_size_bytes(&self.staging_dir());
         if current_staging + staged_bytes > self.budget.staging_cap_bytes {
-            return Err(format!(
-                "staging budget exceeded: {} + {} > {} bytes",
-                current_staging, staged_bytes, self.budget.staging_cap_bytes
-            ));
+            return Err(SoundCreateFailure::StorageLimit);
         }
 
         // 5. Write files + thumbnail + manifest into staging and re-verify SHA-256 checksums on disk.
@@ -2122,7 +2429,7 @@ impl SoundsPipeline {
         // or mutating the shared LRU budget, archive, installed directory, stock stamp, and index.
         let (_publication, _dir_lock) = self.acquire_publication_locks().await?;
         if self.is_cancelled(job_id) {
-            return Err("cancelled".into());
+            return Err(SoundCreateFailure::Cancelled);
         }
         let existing_dest = self.installed_dir().join(&pack_id);
         let mut toml_images: Vec<SoundImage> = Vec::new();
@@ -2135,7 +2442,7 @@ impl SoundsPipeline {
         // `photos/remix_*.jpg`) & manifest lists; fail closed if any copy/symlink check fails.
         if metadata.add_take && existing_dest.is_dir() {
             copy_dir_files(&existing_dest, stage_path)?;
-            drop_stale_legacy_manifest(stage_path, &pack_id)?;
+            drop_stale_legacy_manifest(stage_path)?;
             if let Ok(prev_toml_raw) = std::fs::read_to_string(existing_dest.join("pack.toml"))
                 && let Ok(prev) = toml::from_str::<SoundPackTomlManifest>(&prev_toml_raw)
             {
@@ -2355,16 +2662,16 @@ impl SoundsPipeline {
             id: pack_id.clone(),
             subject: subject.trim().to_string(),
             title: title.clone(),
-            titles: titles.clone(),
-            aliases: aliases_map.clone(),
+            titles,
+            aliases: aliases_map,
             qualifier: qualifier
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from),
-            category: resolved_category.clone(),
+            category: resolved_category,
             thumb: Some(thumb_file.clone()),
             thumb_sha256: Some(thumb_sha256.clone()),
-            tags: pack_tags.clone(),
+            tags: pack_tags,
             generated: visual.generated || audio.generated,
             pinned,
             images: toml_images,
@@ -2429,18 +2736,37 @@ impl SoundsPipeline {
         // Re-verify staged `pack.toml` + media integrity from staging disk before atomic swap.
         verify_staged_pack(stage_path)?;
 
+        self.publish_pack(job_id, stage_path, manifest, toml_manifest, &_dir_lock, false).await
+    }
+
+    async fn publish_pack(
+        &self,
+        job_id: &str,
+        stage_path: &Path,
+        manifest: PackManifest,
+        pack: SoundPackTomlManifest,
+        dir_lock: &crate::stock_packs::StockPacksDirLock,
+        reused_visual: bool,
+    ) -> Result<InstalledPack, SoundCreateFailure> {
+        let pack_id = &manifest.id;
+        let now_ts = manifest.last_used_unix;
+        let (default_en, default_he, default_ru) = multilingual_aliases_for(&manifest.subject);
+        let SoundPackTomlManifest {
+            titles, aliases: aliases_map, tags: pack_tags, category: resolved_category, ..
+        } = pack;
+
         // Linearize cancellation against irreversible publication (archive, LRU eviction, atomic
         // swap, and stock shadow stamping) under the JobRegistry mutex. The commit fence stays
         // active all the way through terminal `mark_ready` / `mark_failed` so neither concurrent
         // `cancel()` nor `dismiss()` can rewrite a committed install or post-commit failure into
         // `Cancelled`.
         if !self.job_registry.try_begin_commit(job_id) {
-            return Err("cancelled".into());
+            return Err(SoundCreateFailure::Cancelled);
         }
 
         // 6. Optional archive sync (before moving staging so archive is always complete & verified).
         let archive_uri = if let Some(ref adir) = self.archive_dir {
-            let arch_dest = adir.join(&pack_id);
+            let arch_dest = adir.join(pack_id);
             let arch_tmp = adir.join(format!(".{pack_id}.tmp-{}", uuid::Uuid::new_v4()));
             let result = copy_dir_files(stage_path, &arch_tmp)
                 .and_then(|()| publish_archive(&arch_tmp, &arch_dest)
@@ -2455,11 +2781,11 @@ impl SoundsPipeline {
 
         // 7. Enforce 112 MiB installed cap (with 32 MiB reserved for pinned Packs) via LRU eviction
         // of unpinned packs ONLY — preserving SQLite FTS5 rows with `local_path = NULL`!
-        self.evict_for_install(manifest.total_bytes, manifest.pinned, &pack_id)?;
+        self.evict_for_install(manifest.total_bytes, manifest.pinned, pack_id)?;
 
         // 8. Atomic install directly into `<packs_dir>/<pack_id>` preserving working packs on error.
         let dest = self
-            .install_staged_pack_locked(stage_path, &manifest, &_dir_lock)
+            .install_staged_pack_locked(stage_path, &manifest, dir_lock)
             .await?;
 
         // 9. Update SQLite FTS5 Pack index + live hot Sounds catalog.
@@ -2558,7 +2884,7 @@ impl SoundsPipeline {
             ReadyPromptDecision::BackgroundInstalledFenced
         };
 
-        Ok((manifest, titles, decision))
+        Ok(InstalledPack { manifest, titles, ready_decision: decision, reused_visual })
     }
 
     /// Enforce installed cap & pinned reserve by LRU-evicting unpinned local media files only.
@@ -3135,14 +3461,10 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<WavInfo, String> {
 ///
 /// WHY: staging rewrites `thumb.jpg` and `pack.toml` only, so a carried-over v1 manifest keeps
 /// the previous thumbnail SHA-256 and would fail verification (`sounds.different` on hybrid packs).
-fn drop_stale_legacy_manifest(stage_dir: &Path, pack_id: &str) -> Result<(), String> {
+fn drop_stale_legacy_manifest(stage_dir: &Path) -> Result<(), String> {
     match std::fs::remove_file(stage_dir.join("manifest.json")) {
         Ok(()) => {
-            tracing::info!(
-                event = "sounds_legacy_manifest_dropped",
-                pack_id = %pack_id,
-                "dropped stale legacy manifest.json while staging pack.toml"
-            );
+            log::info!(event = "sounds_legacy_manifest_dropped"; "Dropped stale legacy manifest");
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -3428,14 +3750,14 @@ fn publish_archive(staged: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 fn copy_dir_files(src: &Path, dst: &Path) -> Result<(), String> {
+    if !std::fs::symlink_metadata(src).is_ok_and(|meta| meta.is_dir()) {
+        return Err("expected a real pack directory".into());
+    }
     std::fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
-    for entry in std::fs::read_dir(src)
-        .map_err(|e| format!("read dir {}: {e}", src.display()))?
-        .flatten()
-    {
+    for entry in std::fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("read pack directory entry: {e}"))?;
         let p = entry.path();
-        let meta = std::fs::symlink_metadata(&p)
-            .map_err(|e| format!("stat {}: {e}", p.display()))?;
+        let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("stat {}: {e}", p.display()))?;
         if meta.file_type().is_symlink() {
             return Err(format!("symlink '{}' forbidden in pack directory", p.display()));
         }
@@ -3453,11 +3775,12 @@ fn dir_size_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                total += dir_size_bytes(&p);
-            } else if let Ok(meta) = p.metadata() {
-                total += meta.len();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    total = total.saturating_add(dir_size_bytes(&entry.path()));
+                } else if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                }
             }
         }
     }
@@ -3478,6 +3801,9 @@ fn title_case(s: &str) -> String {
         None => String::new(),
     }
 }
+
+#[cfg(test)]
+mod credit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4860,10 +5186,11 @@ mod tests {
             matches!(record.state, CreateJobState::Failed),
             "expected Failed job state, got {record:?}"
         );
+        assert_eq!(record.failure_code, Some(SoundCreateFailure::AudioNotFound));
         let err = record.error.expect("failed job error");
         assert!(
-            err.contains("no free recording matched 'Portuguese Water Dog'"),
-            "missing root audio error: {err}"
+            err.contains("no free recording matched") && !err.contains("Portuguese Water Dog"),
+            "expected the root cause without the request text: {err}"
         );
         assert!(
             err.contains("FREESOUND_API_KEY"),
