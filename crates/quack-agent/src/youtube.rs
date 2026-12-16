@@ -7030,7 +7030,7 @@ pub(crate) enum MusicSearch<'a> {
 // supplied instead of guessing whether two names are transliterations.
 fn music_metadata_language(query: &str) -> &'static str {
     let credit = crate::music::requested_pair(query).map_or(query, |(_, _, artist)| artist);
-    match crate::classify_transcript_script(credit) {
+    match crate::classify_transcript_script(&crate::music::requested_artist_name(credit).join(" ")) {
         crate::TranscriptClass::He => "he",
         crate::TranscriptClass::Ru => "ru",
         _ => "en",
@@ -7042,11 +7042,11 @@ fn music_metadata_language(query: &str) -> &'static str {
 /// artist page. The title, edition, track and policy identifiers never change.
 fn localize_song_credit(rows: &mut [WebRemixCandidate], credit: &str) {
     use crate::TranscriptClass::{En, He, Ru};
-    let requested = crate::classify_transcript_script(credit);
+    let key = crate::music::requested_artist_name(credit);
+    let requested = crate::classify_transcript_script(&key.join(" "));
     if !matches!(requested, En | He | Ru) {
         return;
     }
-    let key = crate::music::requested_artist_name(credit);
     let mut matches = rows.iter().filter(|row| {
         row.single_artist_page
             && crate::music::unqualified_artist_name(&row.track.artist).as_ref() == Some(&key)
@@ -7062,9 +7062,9 @@ fn localize_song_credit(rows: &mut [WebRemixCandidate], credit: &str) {
     for row in rows {
         if row.single_artist_page
             && row.track.channel_id.as_ref() == Some(&channel)
-            && let script @ (En | He | Ru) = crate::classify_transcript_script(&row.track.artist)
+            && let Some(name) = crate::music::unqualified_artist_name(&row.track.artist)
+            && let script @ (En | He | Ru) = crate::classify_transcript_script(&name.join(" "))
             && script != requested
-            && crate::music::unqualified_artist_name(&row.track.artist).is_some()
         {
             row.track.artist.clone_from(&label);
         }
@@ -10304,12 +10304,18 @@ mod tests {
         ambiguous.push(item("שיר", song, artist("קו החוף", other)));
         localize_song_credit(&mut ambiguous, "קו החוף");
         assert_eq!(ambiguous[1].track.artist, "Coastline");
-        for requested in ["קו החוף", "קו החוף לייב"] {
+        for requested in ["קו החוף", "קו החוף לייב", "קו החוף live"] {
             let mut localized = pair.clone();
             localize_song_credit(&mut localized, requested);
             assert_eq!(localized[1].track.artist, "קו החוף");
             assert_eq!(localized[2].track.artist, "Coastline Karaoke");
         }
+        let mut accented = [
+            item("שיר", song, artist("קו החוף", page)),
+            item("Song", song, artist("Côte", page)),
+        ];
+        localize_song_credit(&mut accented, "קו החוף");
+        assert_eq!(accented[1].track.artist, "קו החוף");
     }
 
     #[test]
@@ -10319,6 +10325,8 @@ mod tests {
             ("שיר של אור אביב", "he", "שיר"),
             ("Январь группы Тихая река", "ru", "Песня"),
             ("North Star של אור אביב", "he", "שיר"),
+            ("North Star של אור אביב live", "he", "שיר"),
+            ("Январь группы Тихая река live", "ru", "Песня"),
             ("ספינה של North Bay", "en", "Song"),
         ] {
             assert_eq!(music_metadata_language(query), language);
