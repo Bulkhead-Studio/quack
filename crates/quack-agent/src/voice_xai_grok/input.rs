@@ -21,9 +21,11 @@ enum Evidence {
 #[derive(Default)]
 struct Input {
     id: Option<String>,
+    started: bool,
     stopped: bool,
     committed: bool,
     transcribed: bool,
+    early_final: Option<String>,
     completed: bool,
     required: Evidence,
 }
@@ -118,7 +120,44 @@ impl GrokInputAsrState {
                 required
             },
         );
+        self.active.as_mut().expect("started an input").started = true;
         true
+    }
+
+    /// While VAD is open the peer can send several completed snapshots.
+    /// The last one survives until the speech boundary, unless a newer
+    /// update or an interruption replaces it. Updates alone never qualify.
+    pub(super) fn partial(&mut self, id: Option<&str>, text: &str, completed: bool) -> bool {
+        if self.stale(id) || self.after_interrupt.is_some() {
+            return false;
+        }
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        if !active.started
+            || active.stopped
+            || active.committed
+            || active.completed
+            || matches!((active.id.as_deref(), id), (Some(a), Some(b)) if a != b)
+            || (active.id.is_some() && id.is_none() && !matches!(active.required, Evidence::Any))
+        {
+            return false;
+        }
+        active.early_final =
+            (completed && !text.is_empty() && text.len() <= 16 * 1024).then(|| text.to_owned());
+        true
+    }
+
+    pub(super) fn take_early_final(&mut self) -> Option<String> {
+        self.active.as_mut()?.early_final.take()
+    }
+
+    pub(super) fn retract_early_final(&mut self, id: Option<&str>) {
+        if let Some(active) = self.active.as_mut()
+            && (id.is_none() || active.id.as_deref() == id)
+        {
+            active.early_final = None;
+        }
     }
 
     pub(super) fn on_speech_stopped(&mut self, id: Option<&str>) -> bool {
@@ -189,6 +228,9 @@ impl GrokInputAsrState {
     }
 
     pub(super) fn on_response_created(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.started = false;
+        }
         self.response = Response::Running(self.epoch);
     }
 
@@ -296,5 +338,25 @@ mod tests {
         assert!(!asr.accept_transcription_completed(Some("turn_0")));
         let latest = format!("turn_{}", MAX_TRACKED_INPUT_ITEMS * 2 - 1);
         assert!(asr.accept_transcription_completed(Some(&latest)));
+    }
+
+    #[test]
+    fn speech_revisions_never_survive_retraction_barge_in_or_a_new_item() {
+        for cause in ["update", "interrupt", "replacement", "empty", "failed"] {
+            let mut s = GrokInputAsrState::default();
+            assert!(s.on_speech_started(Some("current"), false, false));
+            assert!(s.accept_transcription_completed(Some("current")));
+            assert!(s.partial(Some("current"), "First", true));
+            assert!(!s.partial(Some("unrelated"), "stale", true));
+            match cause {
+                "update" => assert!(s.partial(Some("current"), "another", false)),
+                "interrupt" => s.on_local_interrupt(false),
+                "replacement" => assert!(s.on_speech_started(Some("new"), false, false)),
+                "empty" => assert!(s.partial(Some("current"), "", true)),
+                "failed" => s.retract_early_final(Some("current")),
+                _ => unreachable!(),
+            }
+            assert!(s.take_early_final().is_none(), "{cause}");
+        }
     }
 }

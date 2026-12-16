@@ -1274,6 +1274,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         .and_then(|v| normalize_item_id(v, "previous_item_id"));
                     let mut barge_in_from_thinking_or_tool = false;
                     let mut drop_stale_input_event = false;
+                    let mut early_final = None;
                     match parsed_ev_type {
                         Some("input_audio_buffer.speech_started") => {
                             let mut batch = self.tool_batch.lock().unwrap();
@@ -1292,19 +1293,18 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             }
                         }
                         Some("input_audio_buffer.speech_stopped") => {
-                            if self.input_asr.lock().unwrap().on_speech_stopped(item_id) {
+                            let mut asr = self.input_asr.lock().unwrap();
+                            if asr.on_speech_stopped(item_id) {
+                                early_final = asr.take_early_final();
                                 self.audio_bytes_since_commit.store(0, Ordering::Release);
                             } else {
                                 drop_stale_input_event = true;
                             }
                         }
                         Some("input_audio_buffer.committed") => {
-                            if self
-                                .input_asr
-                                .lock()
-                                .unwrap()
-                                .on_committed(item_id, previous_item_id)
-                            {
+                            let mut asr = self.input_asr.lock().unwrap();
+                            if asr.on_committed(item_id, previous_item_id) {
+                                early_final = asr.take_early_final();
                                 self.audio_bytes_since_commit.store(0, Ordering::Release);
                             }
                         }
@@ -1313,6 +1313,27 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             let mut asr = self.input_asr.lock().unwrap();
                             batch.reset_for_new_response();
                             asr.on_response_created();
+                            early_final = asr.take_early_final();
+                        }
+                        Some("conversation.item.input_audio_transcription.updated") => {
+                            let text = parsed.as_ref().and_then(|v| v["transcript"].as_str())
+                                .unwrap_or_default().trim();
+                            if self.input_asr.lock().unwrap().partial(item_id, text, false)
+                                && text.len() <= 16 * 1024
+                            {
+                                return Ok(Some(VoiceEvent::InputTranscriptSnapshot(text.to_owned())));
+                            }
+                            continue;
+                        }
+                        Some("conversation.item.input_audio_transcription.failed") => {
+                            self.input_asr.lock().unwrap().retract_early_final(item_id);
+                        }
+                        Some("conversation.item.input_audio_transcription.completed")
+                            if parsed.as_ref().and_then(|v| v["transcript"].as_str())
+                                .is_none_or(|s| s.trim().is_empty() || s.len() > 16 * 1024) =>
+                        {
+                            self.input_asr.lock().unwrap().retract_early_final(item_id);
+                            continue;
                         }
                         _ => {}
                     }
@@ -1331,12 +1352,8 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         == Some("conversation.item.input_audio_transcription.completed")
                         && !raw_events.is_empty()
                     {
-                        let accepted = self
-                            .input_asr
-                            .lock()
-                            .unwrap()
-                            .accept_transcription_completed(item_id);
-                        if !accepted {
+                        let mut asr = self.input_asr.lock().unwrap();
+                        if !asr.accept_transcription_completed(item_id) {
                             log::info!(
                                 event = "xai_grok_stale_input_transcript_dropped",
                                 has_item_id = item_id.is_some();
@@ -1344,8 +1361,16 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             );
                             continue;
                         }
+                        if let Some(VoiceEvent::InputTranscript(text)) = raw_events.first()
+                            && asr.partial(item_id, text, true)
+                        {
+                            return Ok(Some(VoiceEvent::InputTranscriptSnapshot(text.clone())));
+                        }
                     }
                     let mut events = Vec::with_capacity(raw_events.len() + 1);
+                    if let Some(text) = early_final {
+                        events.push(VoiceEvent::InputTranscriptComplete(Some(text)));
+                    }
                     {
                         let mut batch = self.tool_batch.lock().unwrap();
                         for ev in raw_events {
@@ -2621,6 +2646,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grok_live_revisions_seal_only_the_latest_request_after_speech_stops() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            for frame in [
+                json!({"type":"input_audio_buffer.speech_started","item_id":"q"}),
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"q","transcript":"Play a sound"}),
+                json!({"type":"conversation.item.input_audio_transcription.updated","item_id":"q","transcript":"Play a sound of a crow"}),
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"q","transcript":"Play a sound of a cow"}),
+                json!({"type":"input_audio_buffer.speech_stopped","item_id":"q"}),
+                json!({"type":"input_audio_buffer.committed","item_id":"q"}),
+                json!({"type":"response.created"}),
+                json!({"type":"response.done","response":{"status":"completed"}}),
+            ] {
+                ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+            }
+            let _ = ws.next().await;
+        });
+        let session = connect_grok_loopback(addr).await;
+        let mut complete = Vec::new();
+        let mut updates = Vec::new();
+        loop {
+            match session.next_event(Duration::from_secs(2)).await.unwrap().unwrap() {
+                VoiceEvent::InputTranscriptComplete(t) => complete.push(t.unwrap()),
+                VoiceEvent::InputTranscriptSnapshot(s) => updates.push(s),
+                VoiceEvent::TurnComplete => break,
+                _ => {}
+            }
+        }
+        assert_eq!(complete, ["Play a sound of a cow"]);
+        assert_eq!(updates, ["Play a sound", "Play a sound of a crow", "Play a sound of a cow"]);
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn grok_barge_in_and_local_interrupt_reject_late_previous_asr_and_accept_fresh_turn() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2767,7 +2829,7 @@ mod tests {
         ));
         assert!(matches!(
             session.next_event(Duration::from_secs(2)).await.unwrap(),
-            Some(VoiceEvent::InputTranscript(ref t)) if t == "Fresh turn four early"
+            Some(VoiceEvent::InputTranscriptSnapshot(ref t)) if t == "Fresh turn four early"
         ));
         assert!(matches!(
             session.next_event(Duration::from_secs(2)).await.unwrap(),
@@ -3081,7 +3143,7 @@ mod tests {
         ));
         assert!(matches!(
             session.next_event(Duration::from_secs(2)).await.unwrap(),
-            Some(VoiceEvent::InputTranscript(ref t)) if t == "Early raw Grok turn"
+            Some(VoiceEvent::InputTranscriptSnapshot(ref t)) if t == "Early raw Grok turn"
         ));
         assert!(matches!(
             session.next_event(Duration::from_secs(2)).await.unwrap(),

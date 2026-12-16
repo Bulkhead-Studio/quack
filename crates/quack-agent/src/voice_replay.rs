@@ -522,6 +522,13 @@ impl SpikeCapture {
                     VoiceEvent::InputSpeechEnded => {
                         self.end_of_speech_ms.get_or_insert(ms);
                     }
+                    VoiceEvent::InputTranscriptSnapshot(text) => {
+                        if text.chars().any(char::is_alphanumeric) {
+                            self.first_input_text_ms.get_or_insert(ms);
+                            self.last_input_text_ms = Some(ms);
+                        }
+                        self.input_transcript = text;
+                    }
                     VoiceEvent::InputTranscript(t) => {
                         if t.chars().any(char::is_alphanumeric) {
                             self.first_input_text_ms.get_or_insert(ms);

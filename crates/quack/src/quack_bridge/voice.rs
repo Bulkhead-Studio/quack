@@ -4995,6 +4995,17 @@ impl QuackApplianceController {
                             resume_temporarily_unavailable = true;
                             wedged_signal_bg.store(true, Ordering::Release);
                         }
+                        Ok(Some(VoiceEvent::InputTranscriptSnapshot(text))) => {
+                            // A complete replacement of the live caption, not an
+                            // ASR delta. Keep it out of turn ownership and memory.
+                            let langs = runtime.ctx.locale().spoken_languages;
+                            let clean = quack_agent::sanitize_input_transcript(&text, &langs)
+                                .unwrap_or_default();
+                            prefetcher.on_partial_transcript(&clean, Instant::now());
+                            prefetch_deadline = Some(tokio::time::Instant::now()
+                                + super::prefetch::PREFETCH_DEBOUNCE);
+                            dialogue(DialogueUpdate::Heard(clean));
+                        }
                         Ok(Some(VoiceEvent::InputTranscript(delta))) => {
                             if matches!(admission, Admission::Noise | Admission::Aside)
                                 && delta.chars().any(char::is_alphanumeric)
@@ -7412,7 +7423,8 @@ impl QuackApplianceController {
                     VoiceEvent::InputTranscript(s) => {
                         input_transcript.push_str(&s);
                     }
-                    VoiceEvent::InputSpeechStarted | VoiceEvent::InputDelegated => {}
+                    VoiceEvent::InputSpeechStarted | VoiceEvent::InputDelegated
+                    | VoiceEvent::InputTranscriptSnapshot(_) => {}
                     VoiceEvent::InputSpeechEnded => timer.mark_server_vad_eos(),
                     VoiceEvent::InputTranscriptComplete(transcript) => {
                         if let Some(transcript) = transcript {
@@ -14940,6 +14952,7 @@ mod capture_tests {
     fn kitchen_replay_rejects_vad_only_loops_and_unrequested_tools() {
         for (case, input) in [
         ("local", None), ("server", Some("")), ("babble", Some("ba ba ba ba")),
+        ("unconfirmed revision", None),
         ("aside-en", Some("I put the towels in the other room.")),
         ("aside-he", Some("לקחתי את הכביסה לחדר.")),
         ("aside-ru", Some("Я убрала бельё в шкаф.")),
@@ -14962,6 +14975,12 @@ mod capture_tests {
             assert!(controller.runtime().ctx.traces.recent(4)[0].first_audio_ms.is_some());
             std::thread::sleep(Duration::from_millis(60));
             handle.mark_local_vad_eos();
+            if case == "unconfirmed revision" {
+                session.push_ok(VoiceEvent::InputSpeechStarted);
+                session.push_ok(VoiceEvent::InputTranscriptSnapshot("Play a duck".into()));
+                session.push_ok(VoiceEvent::InputTranscriptSnapshot("Never mind".into()));
+                session.push_ok(VoiceEvent::InputSpeechEnded);
+            }
             if let Some(s) = input {
                 session.push_ok(VoiceEvent::InputSpeechStarted);
                 session.push_ok(VoiceEvent::InputSpeechEnded);

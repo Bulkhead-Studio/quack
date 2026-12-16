@@ -281,6 +281,9 @@ pub enum VoiceEvent {
     /// Actual spoken words (`outputTranscription.text` / `TranscriptDelta`).
     OutputTranscript(String),
     InputTranscript(String),
+    /// Replaces the entire provisional caption. May be corrected or withdrawn.
+    /// Never seals a memory capture or authorizes a tool or spoken response.
+    InputTranscriptSnapshot(String),
     InputTranscriptComplete(Option<String>),
     /// The transport accepted a current explicit or streamed backend request before
     /// a final transcript. An empty handoff or bare VAD boundary cannot emit this.
