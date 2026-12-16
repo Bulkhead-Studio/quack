@@ -17,6 +17,7 @@ use quack_agent::tools::{SpeakerVolumeAction, SpeakerVolumeReply, SpeakerVolumeS
 use crate::alarms::{Alarm, Alarms};
 use crate::cues::Cues;
 use crate::duplex::{DuplexTurnController, DuplexVadAction};
+use crate::room_vad::{FOLLOWUP_RING_FRAMES, followup_frames, phrase_frames};
 use crate::settings::{Settings, WakeSensitivity};
 use crate::timers::{TimerView, Timers, now_unix};
 use crate::volume::{Volume, VolumeRequest};
@@ -680,11 +681,6 @@ pub struct Deps {
 }
 
 const BARS: usize = 72;
-/// Rolling 448 ms (`28 × 16 ms`) post-tail-mute pre-roll held during unconfirmed follow-up
-/// listening so `<250 ms` ambient grunts/clinks never reach Gemini Live while preserving ~160 ms
-/// of pre-onset headroom ahead of the `260–288 ms` VAD confirmation window so opening consonants
-/// in follow-up speech are never clipped.
-const FOLLOWUP_PREROLL_FRAMES: usize = 28;
 /// Digital zero-PCM prefix (`4 × 20 ms = 80 ms`) sent immediately before replayed Speaking
 /// barge-in pre-roll so Gemini Live's `START_OF_ACTIVITY_INTERRUPTS` sees a clean
 /// silence-to-speech onset edge and emits `VoiceEvent::Interrupted` reliably.
@@ -1400,7 +1396,7 @@ pub struct Core {
     duplex: DuplexTurnController,
     /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in, wake dead-air
     /// retract, follow-up pre-roll onset confirmation, and sustained-speech follow-up extension.
-    vad: audio::NeuralVad,
+    vad: crate::room_vad::RoomVad,
     /// Rolling 1,000 ms (50 x 20 ms) post-AEC3 pre-roll held during `Phase::Speaking` so raw
     /// residual echo / cold-boot AEC3 burps never hit Gemini Live's server VAD directly, while a
     /// confirmed local neural-VAD barge-in (even when 220 ms VAD confirmation finishes on the
@@ -1412,7 +1408,7 @@ pub struct Core {
     /// Rolling 360 ms (`18 × 20 ms`) pre-roll held during unconfirmed follow-up listening
     /// (`followup == true && !followup_speech_confirmed`) until neural VAD confirms `>= 260 ms`
     /// of sustained human speech.
-    followup_preroll: VecDeque<CaptureFrame>,
+    followup_preroll: VecDeque<(CaptureFrame, bool)>,
     /// Bidirectional pre-speech (`320 ms` ring) & post-speech (`560 ms` hold + `40 ms` lookback)
     /// noise-floor gate that replaces ambient room noise with digital silence (`0i16`) during
     /// `Phase::Listening` so Gemini Live closes turns promptly in noisy kitchens.
@@ -1445,27 +1441,9 @@ pub struct Core {
 /// 120 ms (6 frames, e.g. `"Stop the [pause] music"`), stop at any wider non-speech gap so
 /// earlier residual TTS echo blips are trimmed off, and back up 80 ms (4 frames) for consonant onset.
 fn barge_in_preroll_start_index(preroll: &VecDeque<(CaptureFrame, bool)>) -> usize {
-    const MAX_INTRA_PHRASE_GAP_FRAMES: usize = 6;
-    const CONSONANT_LEAD_IN_FRAMES: usize = 4;
-    let Some(last_speech) = preroll.iter().rposition(|(_, speech)| *speech) else {
-        return preroll.len().saturating_sub(20);
-    };
-    let mut onset = last_speech;
-    let mut gap = 0usize;
-    let mut idx = last_speech;
-    while idx > 0 {
-        idx -= 1;
-        if preroll[idx].1 {
-            onset = idx;
-            gap = 0;
-        } else {
-            gap += 1;
-            if gap > MAX_INTRA_PHRASE_GAP_FRAMES {
-                break;
-            }
-        }
-    }
-    onset.saturating_sub(CONSONANT_LEAD_IN_FRAMES)
+    let voiced = phrase_frames(preroll.iter().map(|(_, speech)| *speech));
+    let keep = if voiced == 0 { 20 } else { voiced + 4 };
+    preroll.len().saturating_sub(keep)
 }
 
 fn alarm_to_summary(a: &Alarm) -> quack_agent::AlarmSummary {
@@ -1682,9 +1660,9 @@ impl Core {
             last_wake_rollup_snap: crate::wake_thread::WakeTelemetrySnapshot::default(),
             last_forwarded_aec_erle_seq: 0,
             duplex: DuplexTurnController::default(),
-            vad: audio::NeuralVad::new(audio::VadConfig::for_speaking_barge_in()),
+            vad: crate::room_vad::RoomVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(50),
-            followup_preroll: VecDeque::with_capacity(FOLLOWUP_PREROLL_FRAMES),
+            followup_preroll: VecDeque::with_capacity(FOLLOWUP_RING_FRAMES),
             listening_gate: ListeningAudioGate::new(),
             quack_pending_ready: VecDeque::new(),
             enroll_active: false,
@@ -2755,8 +2733,17 @@ impl Core {
         }
     }
 
-    fn flush_followup_preroll(&mut self, locally_confirmed: bool) {
-        let frames: Vec<CaptureFrame> = self.followup_preroll.drain(..).collect();
+    fn flush_followup_preroll(&mut self, locally_confirmed: bool) -> usize {
+        let keep = followup_frames(
+            self.followup_preroll.iter().map(|(_, voiced)| *voiced),
+            locally_confirmed,
+        );
+        let skip = self.followup_preroll.len().saturating_sub(keep);
+        let frames: Vec<CaptureFrame> = self.followup_preroll
+            .drain(..)
+            .skip(skip)
+            .map(|(frame, _)| frame)
+            .collect();
         if let Some(handle) = self.quack_voice.as_ref() {
             for pre in &frames {
                 handle.push_capture_frame(pre, true);
@@ -2765,7 +2752,9 @@ impl Core {
                 self.record_wedged_retry_frame(pre);
             }
             let _ = self.listening_gate.mark_speech_seen(locally_confirmed);
+            return frames.len();
         }
+        0
     }
 
     fn should_play_wake_chime(&self, trigger: VoiceTrigger) -> bool {
@@ -3480,14 +3469,14 @@ impl Core {
                 !wake_preroll && (thinking_armed || self.duplex.can_local_barge_in(now, self.cfg.aec_enabled));
             let mut vad_update = None;
             if barge_in_armed {
-                vad_update = Some(self.vad.feed_during_playback(&f.samples));
+                vad_update = Some(self.vad.feed_armed(&f.samples, true));
             } else if !wake_preroll
                 && let Some(handle) = self.quack_voice.as_ref()
             {
                 handle.record_barge_in_vad_grace_blocked_for_epoch(self.barge_in_vad_epoch, 20);
             }
             if !wake_preroll {
-                let speech_candidate = vad_update.is_some() && self.vad.last_chunk_voiced();
+                let speech_candidate = vad_update.is_some() && self.vad.interruption_voiced();
                 if self.speaking_barge_in_preroll.len() >= SPEAKING_BARGE_IN_PREROLL_FRAMES {
                     self.speaking_barge_in_preroll.pop_front();
                 }
@@ -3506,6 +3495,7 @@ impl Core {
                     handle.record_barge_in_vad_frame_for_epoch(
                         self.barge_in_vad_epoch,
                         20,
+                        self.vad.is_recurrent(),
                         update,
                         interrupted,
                     );
@@ -3516,16 +3506,17 @@ impl Core {
                     let replay_count = self.speaking_barge_in_preroll.len().saturating_sub(start_idx);
                     log::info!(
                         event = "quack_local_barge_in_speaking",
+                        detector = self.vad.detector(),
                         capture_rms_dbfs = f.level.rms_dbfs as f64,
                         noise_floor_dbfs = self.vad.noise_floor_dbfs() as f64,
                         epoch = epoch,
                         peak_prob = update.peak_prob as f64,
-                        sustained_ms = update.sustained_speech_ms as u64,
+                        sustained_ms = update.barge_in_streak_ms as u64,
                         preroll_frames = replay_count as u64,
                         trimmed_frames = start_idx as u64;
                         "Local neural VAD barge-in during Speaking (prob={:.2}, sustained={}ms); flushing speaker and replaying {} pre-roll frames (trimmed {} leading echo frames)",
                         update.peak_prob,
-                        update.sustained_speech_ms,
+                        update.barge_in_streak_ms,
                         replay_count,
                         start_idx
                     );
@@ -3552,25 +3543,20 @@ impl Core {
                 }
             }
         } else if unconfirmed_followup {
-            // Buffer post-tail-mute follow-up frames locally in a ~448 ms ring until neural VAD
-            // confirms >= 260 ms of sustained speech. Blocks <250 ms baby grunts/clinks and
-            // lingering TTS speaker tail (`voice_audible`) from triggering Gemini turns while
-            // flushing real speech cleanly with pre-onset headroom.
+            // Keep a possible follow-up local until speech is sustained. The duplex
+            // controller requires more evidence after media than after conversation.
             if !wake_preroll && !voice_audible {
-                if self.followup_preroll.len() >= FOLLOWUP_PREROLL_FRAMES {
+                if self.followup_preroll.len() >= FOLLOWUP_RING_FRAMES {
                     self.followup_preroll.pop_front();
                 }
-                self.followup_preroll.push_back(f.clone());
-                let update = if aec_playback_active {
-                    self.vad.feed_during_playback(&f.samples)
-                } else {
-                    self.vad.feed(&f.samples)
-                };
+                let update = self.vad.feed_followup(&f.samples, aec_playback_active);
+                self.followup_preroll.push_back((f.clone(), self.vad.followup_candidate()));
                 let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
                 if self.duplex.is_followup_speech_confirmed() {
-                    let flushed = self.followup_preroll.len();
+                    let flushed = self.flush_followup_preroll(true);
                     log::info!(
                         event = "quack_followup_preroll_flushed",
+                        detector = self.vad.detector(),
                         frames = flushed as u64,
                         sustained_ms = update.sustained_speech_ms as u64,
                         media_origin = self.duplex.is_media_origin_followup();
@@ -3578,7 +3564,6 @@ impl Core {
                         update.sustained_speech_ms,
                         flushed
                     );
-                    self.flush_followup_preroll(true);
                 }
             }
         } else if self.phase == Phase::Listening {
@@ -11328,6 +11313,11 @@ mod tests {
 
     #[test]
     fn speaking_barge_in_vad_telemetry_tracks_grace_subthreshold_trigger_and_never_leaks() {
+        check_barge_in_telemetry(true);
+        check_barge_in_telemetry(false);
+    }
+
+    fn check_barge_in_telemetry(force_fallback: bool) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
@@ -11362,6 +11352,14 @@ mod tests {
             Arc::clone(&quack),
             core_tx,
         );
+
+        if force_fallback {
+            core.vad = crate::room_vad::RoomVad::without_runtime(audio::VadConfig::for_speaking_barge_in());
+        } else if std::env::var_os("QUACK_ORT_LIB").is_some_and(|p| std::path::Path::new(&p).is_file()) {
+            assert!(core.vad.is_recurrent(), "mounted runtime must run the embedded detector");
+        }
+        let recurrent = core.vad.is_recurrent();
+        let (floor, minimum_ms, probability) = if recurrent { (-39., 192, 0.90) } else { (-30., 240, 0.62) };
 
         let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
         voice.push(quack_agent::voice::VoiceEvent::SessionReady);
@@ -11425,7 +11423,7 @@ mod tests {
         assert_eq!(grace_snap.max_streak_ms, 0);
         assert!(!grace_snap.triggered);
 
-        // (b) Once armed: sub-threshold speech (-33 dBFS per frame < -30 dBFS floor) records
+        // (b) Once armed: sub-threshold speech (3 dB below the detector floor) records
         //     armed_ms > 0, peak_rms_dbfs, min/max_threshold_dbfs, peak_prob, max_streak_ms == 0,
         //     and triggered == false.
         core.vad.reset();
@@ -11435,7 +11433,7 @@ mod tests {
         );
         core.set_phase(Phase::Speaking);
         for (i, chunk) in speech_samples.chunks_exact(320).take(25).enumerate() {
-            let quiet = scale_chunk_dbfs(chunk, -33.0);
+            let quiet = scale_chunk_dbfs(chunk, floor - 3.0);
             core.handle(CoreEvent::MicFrame {
                 frame: CaptureFrame {
                     level: audio::Level::of(&quiet),
@@ -11454,23 +11452,24 @@ mod tests {
             .expect("armed sub-threshold frames must populate barge_in_vad");
         assert_eq!(sub_snap.grace_blocked_ms, 0);
         assert_eq!(sub_snap.armed_ms, 500);
+        assert_eq!(sub_snap.silero_ms, Some(if recurrent { 500 } else { 0 }));
         assert!(
-            sub_snap.peak_rms_dbfs.is_some_and(|v| v < -30.0),
-            "expected sub-threshold peak_rms_dbfs < -30 dBFS, got {:?}",
+            sub_snap.peak_rms_dbfs.is_some_and(|v| v < floor),
+            "expected sub-threshold peak_rms_dbfs < {floor} dBFS, got {:?}",
             sub_snap.peak_rms_dbfs
         );
         assert!(
             sub_snap
                 .min_threshold_dbfs
-                .is_some_and(|v| (v - (-30.0)).abs() < 0.1),
-            "expected min_threshold_dbfs near -30 dBFS, got {:?}",
+                .is_some_and(|v| (v - floor).abs() < 0.1),
+            "expected min_threshold_dbfs near {floor} dBFS, got {:?}",
             sub_snap.min_threshold_dbfs
         );
         assert!(
             sub_snap
                 .max_threshold_dbfs
-                .is_some_and(|v| (v - (-30.0)).abs() < 0.1),
-            "expected max_threshold_dbfs near -30 dBFS, got {:?}",
+                .is_some_and(|v| (v - floor).abs() < 0.1),
+            "expected max_threshold_dbfs near {floor} dBFS, got {:?}",
             sub_snap.max_threshold_dbfs
         );
         assert!(sub_snap.peak_prob.is_some(), "expected peak_prob populated");
@@ -11478,7 +11477,7 @@ mod tests {
         assert!(!sub_snap.triggered);
 
         // (c) Grace-blocked frames followed by armed sustained loud speech trigger local barge-in
-        //     and attach `barge_in_vad` with `triggered == true` and `max_streak_ms >= 240` to the
+        //     and attach `barge_in_vad` with `triggered == true` and a full speech streak to the
         //     interrupted TurnTrace.
         core.vad.reset();
         assert!(core.duplex.on_speaking(Instant::now(), true));
@@ -11552,14 +11551,15 @@ mod tests {
             .as_ref()
             .expect("interrupted TurnTrace must carry barge_in_vad telemetry");
         assert_eq!(vad.grace_blocked_ms, 60);
-        assert!(vad.armed_ms >= 240, "expected armed_ms >= 240, got {}", vad.armed_ms);
+        assert!(vad.armed_ms >= minimum_ms, "expected armed_ms >= {minimum_ms}, got {}", vad.armed_ms);
+        assert_eq!(vad.silero_ms, Some(if recurrent { vad.armed_ms } else { 0 }));
         assert!(vad.peak_rms_dbfs.is_some());
         assert!(vad.min_threshold_dbfs.is_some());
         assert!(vad.max_threshold_dbfs.is_some());
-        assert!(vad.peak_prob.is_some_and(|p| p >= 0.62));
+        assert!(vad.peak_prob.is_some_and(|p| p >= probability));
         assert!(
-            vad.max_streak_ms >= 240,
-            "expected triggered barge-in max_streak_ms >= 240, got {}",
+            vad.max_streak_ms >= minimum_ms,
+            "expected triggered barge-in max_streak_ms >= {minimum_ms}, got {}",
             vad.max_streak_ms
         );
         assert!(vad.triggered);

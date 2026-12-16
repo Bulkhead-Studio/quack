@@ -800,7 +800,7 @@ pub fn stop_word_passes_media_gate(
 }
 
 struct MediaBargeInGuard {
-    vad: audio::NeuralVad,
+    vad: crate::room_vad::RoomVad,
     armed: bool,
     elapsed_ms: u32,
     fired: bool,
@@ -810,7 +810,7 @@ struct MediaBargeInGuard {
 impl MediaBargeInGuard {
     fn new() -> Self {
         Self {
-            vad: audio::NeuralVad::new(audio::VadConfig::for_media_barge_in()),
+            vad: crate::room_vad::RoomVad::new(audio::VadConfig::for_media_barge_in()),
             armed: false,
             elapsed_ms: 0,
             fired: false,
@@ -849,12 +849,12 @@ impl MediaBargeInGuard {
         while self.preroll.len() > MEDIA_BARGE_IN_PREROLL_FRAMES {
             self.preroll.pop_front();
         }
-        let update = self.vad.feed(&frame.samples);
+        let update = self.vad.feed_armed(&frame.samples, false);
         if update.barge_in_triggered {
             self.fired = true;
             let preroll: Vec<CaptureFrame> = self.preroll.drain(..).collect();
             self.vad.reset();
-            return Some((update.peak_prob, update.sustained_speech_ms, preroll));
+            return Some((update.peak_prob, update.barge_in_streak_ms, preroll));
         }
         None
     }

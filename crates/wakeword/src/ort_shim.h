@@ -16,6 +16,7 @@ extern "C" {
 #endif
 
 typedef struct QuackOrtSession QuackOrtSession;
+typedef struct QuackSpeechModel QuackSpeechModel;
 
 // Loads `libonnxruntime` dynamically (trying `ort_lib_path` if non-empty, then standard Quack
 // locations) and opens the ONNX model at `model_path` using `intra_threads` CPU threads.
@@ -37,6 +38,13 @@ const char* ort_last_error(void);
 
 // Releases the ONNX Runtime session (the loaded shared library stays resident for process safety).
 void ort_session_free(QuackOrtSession* sess);
+
+// One stateful Silero VAD stream. All tensor buffers have fixed sizes and stay
+// owned by the stream. Each call consumes exactly 32 ms at 16 kHz mono.
+QuackSpeechModel* speech_model_new(const uint8_t* bytes, size_t len, const char* ort_lib_path);
+int speech_model_predict(QuackSpeechModel* model, const int16_t* frame, float* probability);
+void speech_model_reset(QuackSpeechModel* model);
+void speech_model_free(QuackSpeechModel* model);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -3,13 +3,14 @@
 
 # Third-party code compiled into `wakeword`
 
-`build.rs` compiles the following sources (fetched by `tools/fetch-tflm.sh` into the git-ignored
-`third_party/`) into the crate, and so into every binary that uses it (`home-companion`, `wakeword-run`). Their licences
-are compatible with the GPL-3.0-or-later of this project (Apache-2.0 is GPLv3-compatible; BSD-3-Clause is
-permissive). Binary distributions must carry these notices; the packaging copies this file.
+The appliance embeds the licensed [speech model](../../third_party/README.md).
+`build.rs` also compiles the streaming keyword components fetched by
+`tools/fetch-tflm.sh`. Binary distributions carry these notices. Run
+`quack --voice-licenses` for the bundled notices and speech model licence.
 
 | Component | Version | Licence | Copyright |
 |---|---|---|---|
+| [Silero VAD](https://github.com/snakers4/silero-vad/tree/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01) · embedded speech model | v6.3 | [MIT](../../third_party/silero-vad/LICENSE) · `quack --voice-licenses` | Copyright (c) 2020-present Silero Team |
 | TensorFlow Lite Micro (core, reference kernels, flatbuffer schema) | github.com/tensorflow/tflite-micro commit `964e43d7ee3e82fe6abb6075b7f50506eafce79b` | Apache-2.0 | Copyright The TensorFlow Authors |
 | microfrontend (`tensorflow/lite/experimental/microfrontend/lib`: frontend, window, filterbank, noise reduction, PCAN gain control, log scale, `fft.cc`, `fft_util.cc`) | github.com/tensorflow/tensorflow commit `e166dba74d0ff24174457522e3bf5655a117ab40` | Apache-2.0 | Copyright 2018 The TensorFlow Authors |
 | FlatBuffers (headers only) | v25.9.23 | Apache-2.0 | Copyright Google Inc. |

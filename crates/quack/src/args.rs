@@ -8,7 +8,7 @@ use std::path::PathBuf;
 pub const USAGE: &str =
     "usage: quack [--config FILE] [--simulator] [--renderer auto|gpu|software|window|headless]
            [--state home|listening|thinking|speaking|error|offline|ringing|volume] [--screenshot FILE.png]
-           [--exit-after SECONDS] [--print-config] [--version] [--reset-console]
+           [--exit-after SECONDS] [--print-config] [--version] [--voice-licenses] [--reset-console]
        quack audio-probe [--config FILE]
        quack presence-probe [--vcnl4200] [--ultrasound] [--simulate] [--hf-rolloff-db DB] [--samples N] [--config FILE]
        quack mic-levels [--seconds N] [--config FILE]
@@ -53,6 +53,7 @@ pub enum Command {
     HaSetup { action: String },
     PrintConfig,
     Version,
+    VoiceLicenses,
     ResetConsole,
 }
 
@@ -148,6 +149,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "--print-config" => a.command = Command::PrintConfig,
             "--version" | "-V" => a.command = Command::Version,
+            "--voice-licenses" => a.command = Command::VoiceLicenses,
             "--reset-console" => a.command = Command::ResetConsole,
             "--help" | "-h" => return Err(String::new()),
             f if !f.starts_with('-')

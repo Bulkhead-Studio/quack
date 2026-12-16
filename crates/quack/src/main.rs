@@ -38,6 +38,11 @@ fn main() -> ExitCode {
         }
     };
     match a.command {
+        Command::VoiceLicenses => {
+            println!("{}", include_str!("../../wakeword/THIRD_PARTY.md"));
+            println!("Silero VAD v6.3\n{}", include_str!("../../../third_party/silero-vad/LICENSE"));
+            return ExitCode::SUCCESS;
+        }
         Command::Version => {
             println!("quack {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -116,7 +121,7 @@ fn main() -> ExitCode {
             }
             return code;
         }
-        Command::Version | Command::ResetConsole | Command::PrepareStage { .. } => unreachable!(),
+        Command::Version | Command::VoiceLicenses | Command::ResetConsole | Command::PrepareStage { .. } => unreachable!(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

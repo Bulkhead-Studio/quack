@@ -33,3 +33,11 @@ dispatching `WindowEvent::Resized` in-place on the next frame with zero DRM mode
 recreation, and zero audio/voice interruption. It also drains pending page flips and retries
 transient DRM `EBUSY` (`os error 16`) inside `DrmOutput::present` so Freedreno/msm displays never
 drop out of the event loop during rapid screenshot readbacks or wake bursts.
+
+## Silero VAD 6.3 (MIT)
+
+The appliance loads [silero-vad-6.3.onnx](silero-vad/silero-vad-6.3.onnx) from
+its own executable. The model comes from the [upstream graph](https://github.com/snakers4/silero-vad/blob/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad.onnx)
+with SHA-256 `f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31`.
+The [licence](silero-vad/LICENSE) ships in the executable. No model download
+or network call is required at startup.

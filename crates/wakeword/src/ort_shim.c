@@ -39,6 +39,7 @@ enum {
   SLOT_GET_ERROR_MESSAGE = 2,
   SLOT_CREATE_ENV = 3,
   SLOT_CREATE_SESSION = 7,
+  SLOT_CREATE_SESSION_FROM_ARRAY = 8,
   SLOT_RUN = 9,
   SLOT_CREATE_SESSION_OPTIONS = 10,
   SLOT_SET_GRAPH_OPT_LEVEL = 23,
@@ -68,12 +69,15 @@ enum {
   QUACK_ORT_ARENA_ALLOCATOR = 1,
   QUACK_ORT_MEM_TYPE_DEFAULT = 0,
   QUACK_ONNX_TENSOR_FLOAT = 1,
+  QUACK_ONNX_TENSOR_INT64 = 7,
 };
 
 typedef const char* (*FnGetErrorMessage)(const OrtStatus*);
 typedef OrtStatus* (*FnCreateEnv)(int, const char*, OrtEnv**);
 typedef OrtStatus* (*FnCreateSession)(const OrtEnv*, const char*, const OrtSessionOptions*,
                                       OrtSession**);
+typedef OrtStatus* (*FnCreateSessionFromArray)(const OrtEnv*, const void*, size_t,
+                                             const OrtSessionOptions*, OrtSession**);
 typedef OrtStatus* (*FnRun)(OrtSession*, const OrtRunOptions*, const char* const*,
                             const OrtValue* const*, size_t, const char* const*, size_t, OrtValue**);
 typedef OrtStatus* (*FnCreateSessionOptions)(OrtSessionOptions**);
@@ -101,6 +105,7 @@ typedef struct OrtVtable {
   FnGetErrorMessage GetErrorMessage;
   FnCreateEnv CreateEnv;
   FnCreateSession CreateSession;
+  FnCreateSessionFromArray CreateSessionFromArray;
   FnRun Run;
   FnCreateSessionOptions CreateSessionOptions;
   FnSetGraphOptLevel SetGraphOptLevel;
@@ -155,6 +160,7 @@ static int populate_vtable(const void* raw_api, uint32_t api_ver, OrtVtable* dst
   LOAD_SLOT(GetErrorMessage, SLOT_GET_ERROR_MESSAGE);
   LOAD_SLOT(CreateEnv, SLOT_CREATE_ENV);
   LOAD_SLOT(CreateSession, SLOT_CREATE_SESSION);
+  LOAD_SLOT(CreateSessionFromArray, SLOT_CREATE_SESSION_FROM_ARRAY);
   LOAD_SLOT(Run, SLOT_RUN);
   LOAD_SLOT(CreateSessionOptions, SLOT_CREATE_SESSION_OPTIONS);
   LOAD_SLOT(SetGraphOptLevel, SLOT_SET_GRAPH_OPT_LEVEL);
@@ -280,10 +286,10 @@ struct QuackOrtSession {
 
 const char* ort_last_error(void) { return g_err; }
 
-QuackOrtSession* ort_session_new(const char* model_path, const char* ort_lib_path,
-                                 int intra_threads) {
+static QuackOrtSession* open_session(const char* model_path, const uint8_t* bytes, size_t len,
+                                     const char* ort_lib_path, int intra_threads) {
   g_err[0] = '\0';
-  if (model_path == NULL || model_path[0] == '\0') {
+  if ((bytes == NULL || len == 0) && (model_path == NULL || model_path[0] == '\0')) {
     set_err("empty model_path");
     return NULL;
   }
@@ -322,8 +328,10 @@ QuackOrtSession* ort_session_new(const char* model_path, const char* ort_lib_pat
   }
 
   OrtSession* session = NULL;
-  if (check_status(&g_api, g_api.CreateSession(g_env, model_path, opts, &session),
-                   "CreateSession") != 0) {
+  OrtStatus* created = bytes != NULL
+      ? g_api.CreateSessionFromArray(g_env, bytes, len, opts, &session)
+      : g_api.CreateSession(g_env, model_path, opts, &session);
+  if (check_status(&g_api, created, "CreateSession") != 0) {
     g_api.ReleaseSessionOptions(opts);
     return NULL;
   }
@@ -348,6 +356,81 @@ QuackOrtSession* ort_session_new(const char* model_path, const char* ort_lib_pat
   s->session = session;
   s->mem_info = mem_info;
   return s;
+}
+
+QuackOrtSession* ort_session_new(const char* model_path, const char* ort_lib_path,
+                                 int intra_threads) {
+  return open_session(model_path, NULL, 0, ort_lib_path, intra_threads);
+}
+
+// Silero v6.3. Keep a private 64-sample context and two recurrent states.
+// Pre-bind input and output shapes once. No borrowed caller memory survives Run.
+struct QuackSpeechModel {
+  QuackOrtSession* engine;
+  float window[64 + 512];
+  float state[2 * 128];
+  float next_state[2 * 128];
+  float score;
+  int64_t rate;
+  OrtValue* in[3];
+  OrtValue* out[2];
+};
+
+void speech_model_free(QuackSpeechModel* model) {
+  if (!model) return;
+  for (size_t i = 0; i < 3; ++i) if (model->in[i]) g_api.ReleaseValue(model->in[i]);
+  for (size_t i = 0; i < 2; ++i) if (model->out[i]) g_api.ReleaseValue(model->out[i]);
+  ort_session_free(model->engine);
+  free(model);
+}
+
+QuackSpeechModel* speech_model_new(const uint8_t* bytes, size_t len, const char* ort_lib_path) {
+  QuackSpeechModel* m = calloc(1, sizeof(*m));
+  if (!m) return NULL;
+  m->engine = open_session(NULL, bytes, len, ort_lib_path, 1);
+  if (!m->engine) {
+    free(m);
+    return NULL;
+  }
+  m->rate = 16000;
+  const int64_t input[] = {1, 576}, recurrent[] = {2, 1, 128}, scalar[] = {1, 1};
+  const OrtMemoryInfo* mem = m->engine->mem_info;
+  if (check_status(&g_api, g_api.CreateTensorWithData(mem, m->window, sizeof(m->window), input, 2,
+          QUACK_ONNX_TENSOR_FLOAT, &m->in[0]), "speech input") ||
+      check_status(&g_api, g_api.CreateTensorWithData(mem, m->state, sizeof(m->state), recurrent, 3,
+          QUACK_ONNX_TENSOR_FLOAT, &m->in[1]), "speech state") ||
+      check_status(&g_api, g_api.CreateTensorWithData(mem, &m->rate, sizeof(m->rate), scalar, 0,
+          QUACK_ONNX_TENSOR_INT64, &m->in[2]), "speech rate") ||
+      check_status(&g_api, g_api.CreateTensorWithData(mem, &m->score, sizeof(m->score), scalar, 2,
+          QUACK_ONNX_TENSOR_FLOAT, &m->out[0]), "speech score") ||
+      check_status(&g_api, g_api.CreateTensorWithData(mem, m->next_state, sizeof(m->next_state), recurrent, 3,
+          QUACK_ONNX_TENSOR_FLOAT, &m->out[1]), "speech next state")) {
+    speech_model_free(m);
+    return NULL;
+  }
+  return m;
+}
+
+void speech_model_reset(QuackSpeechModel* m) {
+  if (!m) return;
+  memset(m->window, 0, sizeof(m->window));
+  memset(m->state, 0, sizeof(m->state));
+  memset(m->next_state, 0, sizeof(m->next_state));
+}
+
+int speech_model_predict(QuackSpeechModel* m, const int16_t* frame, float* probability) {
+  if (!m || !frame || !probability) return -1;
+  for (size_t i = 0; i < 512; ++i) m->window[i + 64] = frame[i] / 32768.0f;
+  const char* in[] = {"input", "state", "sr"};
+  const char* out[] = {"output", "stateN"};
+  const OrtValue* values[] = {m->in[0], m->in[1], m->in[2]};
+  if (check_status(&g_api, g_api.Run(m->engine->session, NULL, in, values, 3, out, 2, m->out),
+                   "speech inference") != 0) return -1;
+  if (!(m->score >= 0 && m->score <= 1)) return -1;
+  memcpy(m->window, m->window + 512, 64 * sizeof(float));
+  memcpy(m->state, m->next_state, sizeof(m->state));
+  *probability = m->score;
+  return 0;
 }
 
 int whisper_enc_session_run(QuackOrtSession* sess, const float* mel, int64_t num_frames,

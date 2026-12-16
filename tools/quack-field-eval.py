@@ -105,7 +105,20 @@ def distribution(values):
 def room_quality(rows):
     """Count actual windows only. A missing microphone observation is unknown."""
     samples = []
+    armed = scored = unknown = 0
     for _, turn, _ in rows:
+        vad = turn.get("barge_in_vad")
+        if vad is not None:
+            duration, active = vad["armed_ms"], vad.get("silero_ms")
+            if type(duration) is not int or not 0 <= duration < 2**32:
+                raise ValueError
+            if active is None:
+                unknown += duration
+            elif type(active) is int and 0 <= active <= duration:
+                armed += duration
+                scored += active
+            else:
+                raise ValueError
         window = (turn.get("spatial") or {}).get("acoustics")
         if window is None:
             continue
@@ -119,6 +132,7 @@ def room_quality(rows):
             raise ValueError
         samples.append(window)
     return dict(
+        interruption_ms=dict(silero=scored, earshot=armed-scored, unknown=unknown),
         measured_turns=len(samples), unmeasured_turns=len(rows)-len(samples),
         input_clip_turns=sum(any(s["capture_clip_samples"]) for s in samples),
         both_inputs_clip_turns=sum(all(s["capture_clip_samples"]) for s in samples),
@@ -548,6 +562,13 @@ def self_test():
     check.assertEqual(observed["acoustics"]["processed_clip_samples"], 7)
     check.assertEqual(observed["acoustics"]["peak_imbalance_db"]["p50"], 15)
     check.assertNotIn("PRIVATE", json.dumps(observed))
+    windows = [dict(empty, barge_in_vad=item) for item in
+               [dict(armed_ms=100), dict(armed_ms=500, silero_ms=460), dict(armed_ms=40, silero_ms=0)]]
+    measured = summarize(json.dumps(windows), 7200, now)["groups"][0]["quality"]
+    check.assertEqual(measured["acoustics"]["interruption_ms"], dict(silero=460, earshot=80, unknown=100))
+    for active in (True, -1, 61):
+        with check.assertRaises(ValueError):
+            summarize(json.dumps([dict(empty, barge_in_vad=dict(armed_ms=60, silero_ms=active))]), 7200, now)
     for bad in (dict(acoustic, processed_clip_samples=-1), dict(acoustic, capture_clip_samples=[0]),
                 dict(acoustic, peak_imbalance_db=float("nan"))):
         with check.assertRaises(ValueError):

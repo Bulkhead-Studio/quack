@@ -83,6 +83,9 @@ pub enum BargeInSource {
 pub struct BargeInVadTelemetry {
     #[serde(default)]
     pub armed_ms: u32,
+    /// None for older clients. A partial count signals mid-window failover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silero_ms: Option<u32>,
     #[serde(default)]
     pub grace_blocked_ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +141,9 @@ impl BargeInVadTelemetry {
     /// Merges playback-tail barge-in VAD telemetry from the same speaking turn into `self`.
     pub fn merge_from(&mut self, other: &Self) {
         self.armed_ms = self.armed_ms.saturating_add(other.armed_ms);
+        if let Some(ms) = other.silero_ms {
+            self.silero_ms = Some(self.silero_ms.unwrap_or_default().saturating_add(ms));
+        }
         self.grace_blocked_ms = self.grace_blocked_ms.saturating_add(other.grace_blocked_ms);
         if let Some(rms) = other.peak_rms_dbfs.filter(|v| v.is_finite()) {
             self.peak_rms_dbfs = Some(self.peak_rms_dbfs.map_or(rms, |cur| cur.max(rms)));

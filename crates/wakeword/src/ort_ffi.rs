@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Safe Rust wrapper over `src/ort_shim.c` (`dlopen`-based ONNX Runtime loader for WhisperWake).
+//! Safe Rust wrapper over the dynamically loaded ONNX Runtime sessions.
 
 use std::ffi::{CStr, CString};
 use std::path::Path;
@@ -12,7 +12,24 @@ struct QuackOrtSessionRaw {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct SpeechModelRaw {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
+    fn speech_model_new(
+        bytes: *const u8,
+        len: usize,
+        ort_lib_path: *const std::ffi::c_char,
+    ) -> *mut SpeechModelRaw;
+    fn speech_model_predict(
+        session: *mut SpeechModelRaw,
+        frame: *const i16,
+        probability: *mut f32,
+    ) -> i32;
+    fn speech_model_reset(session: *mut SpeechModelRaw);
+    fn speech_model_free(session: *mut SpeechModelRaw);
     fn ort_session_new(
         model_path: *const std::ffi::c_char,
         ort_lib_path: *const std::ffi::c_char,
@@ -29,6 +46,51 @@ unsafe extern "C" {
     ) -> i32;
     fn ort_last_error() -> *const std::ffi::c_char;
     fn ort_session_free(sess: *mut QuackOrtSessionRaw);
+}
+
+/// Owns one recurrent Silero VAD v6.3 stream. Sharing recurrent state across
+/// independent streams could join speech on opposite sides of a turn boundary.
+pub struct SileroVad(NonNull<SpeechModelRaw>);
+
+// SAFETY: a move transfers sole ownership of a stream. All state access needs &mut self.
+unsafe impl Send for SileroVad {}
+
+impl SileroVad {
+    pub fn open(ort_lib_path: Option<&Path>) -> Result<Self, String> {
+        // SHA-256 f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31
+        const MODEL: &[u8] = include_bytes!("../../../third_party/silero-vad/silero-vad-6.3.onnx");
+        let library = ort_lib_path
+            .map(|p| CString::new(p.to_string_lossy().as_bytes()))
+            .transpose()
+            .map_err(|_| "invalid runtime path")?;
+        let path = library.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+        // SAFETY: the graph is immutable static storage. The optional library
+        // name is NUL-terminated and the shim does not keep a pointer to it.
+        NonNull::new(unsafe { speech_model_new(MODEL.as_ptr(), MODEL.len(), path) })
+            .map(Self)
+            .ok_or_else(last_error)
+    }
+
+    pub fn predict(&mut self, frame: &[i16; 512]) -> Option<f32> {
+        let mut posterior = 0.0;
+        // SAFETY: the fixed-size input and one output scalar live through this
+        // call. The shim copies the input into its private pre-bound tensors.
+        let status =
+            unsafe { speech_model_predict(self.0.as_ptr(), frame.as_ptr(), &mut posterior) };
+        (status == 0).then_some(posterior)
+    }
+
+    pub fn reset(&mut self) {
+        // SAFETY: self owns a live stream and no other reference is using it.
+        unsafe { speech_model_reset(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for SileroVad {
+    fn drop(&mut self) {
+        // SAFETY: the stream is created once in open() and has a single owner.
+        unsafe { speech_model_free(self.0.as_ptr()) }
+    }
 }
 
 fn last_error() -> String {
@@ -68,16 +130,14 @@ impl OrtSession {
         let threads = i32::try_from(intra_threads.clamp(1, 8)).unwrap_or(4);
         // SAFETY: valid NUL-terminated C strings.
         let p = unsafe { ort_session_new(model_c.as_ptr(), ort_ptr, threads) };
-        NonNull::new(p)
-            .map(|raw| Self { raw })
-            .ok_or_else(|| {
-                let err = last_error();
-                if err.is_empty() {
-                    "failed to initialize ONNX Runtime session".to_string()
-                } else {
-                    err
-                }
-            })
+        NonNull::new(p).map(|raw| Self { raw }).ok_or_else(|| {
+            let err = last_error();
+            if err.is_empty() {
+                "failed to initialize ONNX Runtime session".to_string()
+            } else {
+                err
+            }
+        })
     }
 
     /// Runs one `[1, 80, num_frames]` Whisper Slaney log-mel window (`num_frames` even, `2..=3000`)
@@ -90,7 +150,10 @@ impl OrtSession {
         num_frames: usize,
         out_buf: &mut Vec<f32>,
     ) -> Result<(usize, usize), String> {
-        if num_frames < 2 || (num_frames % 2) != 0 || num_frames > 3000 || mel.len() < 80 * num_frames
+        if num_frames < 2
+            || (num_frames % 2) != 0
+            || num_frames > 3000
+            || mel.len() < 80 * num_frames
         {
             return Err(format!("invalid Whisper mel shape [80, {num_frames}]"));
         }

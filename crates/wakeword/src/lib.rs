@@ -36,7 +36,7 @@ pub use enroll::{
     write_qwake,
 };
 pub use manifest::{Manifest, Micro, Model};
-pub use ort_ffi::OrtSession;
+pub use ort_ffi::{OrtSession, SileroVad};
 pub use whisper_wake::{
     ADAPT_NEG_BANK_MAX_RISE, ADAPT_NEG_BANK_MIN_MARGIN, AdaptationOutcome, NegativeEmbeddingBank,
     WhisperMelExtractor, WhisperPhraseProbe, WhisperWakeEngine, WhisperWakeGroup, WhisperWakePack,

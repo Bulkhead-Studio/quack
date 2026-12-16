@@ -23,6 +23,7 @@ pub mod music;
 mod net;
 pub mod preload;
 pub mod presence;
+pub mod room_vad;
 pub mod quack_bridge;
 pub mod settings;
 pub mod spectrum;

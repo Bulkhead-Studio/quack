@@ -1516,6 +1516,7 @@ impl BargeInVadWindowState {
         &mut self,
         epoch: Option<u64>,
         frame_ms: u32,
+        silero: bool,
         peak_rms_dbfs: Option<f32>,
         threshold_dbfs: Option<f32>,
         peak_prob: f32,
@@ -1525,16 +1526,17 @@ impl BargeInVadWindowState {
         if !self.accepts_epoch(epoch) {
             return;
         }
-        self.telemetry
-            .get_or_insert_with(BargeInVadTelemetry::default)
-            .record_armed_frame(
-                frame_ms,
-                peak_rms_dbfs,
-                threshold_dbfs,
-                peak_prob,
-                streak_ms,
-                triggered,
-            );
+        let telemetry = self.telemetry.get_or_insert_with(BargeInVadTelemetry::default);
+        let applied = if silero { frame_ms } else { 0 };
+        telemetry.silero_ms = Some(telemetry.silero_ms.unwrap_or_default().saturating_add(applied));
+        telemetry.record_armed_frame(
+            frame_ms,
+            peak_rms_dbfs,
+            threshold_dbfs,
+            peak_prob,
+            streak_ms,
+            triggered,
+        );
     }
 
     fn take_draining_and_close(
@@ -1806,6 +1808,7 @@ impl LiveVoiceTurnHandle {
         self.barge_in_vad.lock().unwrap().record_armed_frame(
             None,
             frame_ms,
+            false,
             update.peak_rms_dbfs,
             update.barge_in_threshold_dbfs,
             update.peak_prob,
@@ -1819,12 +1822,14 @@ impl LiveVoiceTurnHandle {
         &self,
         epoch: u64,
         frame_ms: u32,
+        silero: bool,
         update: audio::VadFrameUpdate,
         triggered: bool,
     ) {
         self.barge_in_vad.lock().unwrap().record_armed_frame(
             Some(epoch),
             frame_ms,
+            silero,
             update.peak_rms_dbfs,
             update.barge_in_threshold_dbfs,
             update.peak_prob,

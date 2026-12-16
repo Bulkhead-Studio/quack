@@ -79,7 +79,7 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "youtube::",
 )
 CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::",)
-ROOM_VOICE_PREFIXES = ("quack_bridge::voice::capture_tests::kitchen_replay_",
+ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitchen_replay_",
                        "quack_bridge::voice::capture_tests::household_replay::",
                        "quack_bridge::prefetch::tests::")
 ROOM_VOICE_ARGS = ["cargo", "test", "--locked", "-p", "quack", "--lib", "--no-default-features",
