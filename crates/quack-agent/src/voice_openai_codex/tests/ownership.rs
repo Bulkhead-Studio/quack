@@ -14,6 +14,9 @@ const MUTED_CLOSE: &str =
 const CLOSE: &str = r#"{"type":"turn.done","turn":{"role":"assistant"}}"#;
 const BARRIER: &str = r#"{"type":"turn.done","turn":{"role":"user"}}"#;
 const CAT: &str = r#"{"type":"output_transcript.added","item":{"text":"Here's a cat."}}"#;
+const TREE: &str = r#"{"type":"session.input_transcript.delta","delta":"Tree"}"#;
+const TREE_FINAL: &str = r#"{"type":"turn.done","turn":{"role":"user","transcript":"Tree"}}"#;
+const LEAF: &str = r#"{"type":"session.output_transcript.delta","delta":"Leaf!"}"#;
 
 enum Request {
     Sound,
@@ -25,6 +28,7 @@ enum Handoff {
     AfterReceipt,
     Absent,
     OnDevice,
+    OnDeviceAfterInterrupt,
 }
 
 struct Peer {
@@ -37,6 +41,12 @@ struct Peer {
 impl Peer {
     async fn next(&self) -> VoiceEvent {
         next_loopback_event(&self.session).await
+    }
+
+    async fn expect_no_output_on_packet(&self) {
+        self.audio.send(()).await.unwrap();
+        let event = self.session.next_event(Duration::from_millis(100)).await;
+        assert!(event.is_err(), "Opus escaped before the user final");
     }
 
     // The empty user final is ordered behind every data frame in the batch.
@@ -80,12 +90,10 @@ impl Peer {
             ),
         };
         let tool_name = tool.name.clone();
-        let (session, wire, context, audio) = codex_channel_with_prompts(
-            "offline".into(),
-            vec![tool],
-            matches!(handoff, Handoff::OnDevice),
-        )
-        .await;
+        let interrupted = matches!(handoff, Handoff::OnDeviceAfterInterrupt);
+        let on_device = interrupted || matches!(handoff, Handoff::OnDevice);
+        let (session, wire, context, audio) =
+            codex_channel_with_prompts("offline".into(), vec![tool], on_device).await;
         let mut peer = Self {
             session,
             wire,
@@ -93,7 +101,17 @@ impl Peer {
             audio,
         };
         assert!(matches!(peer.next().await, SessionReady));
-        peer.wire.send(vec![delta, MUTED, user]).await.unwrap();
+        if interrupted {
+            peer.wire.send(vec![MUTED]).await.unwrap();
+            assert!(matches!(peer.next().await, OutputTranscript(_)));
+            peer.audio.send(()).await.unwrap();
+            assert!(matches!(peer.next().await, AudioPcm24k(_)));
+            peer.session.interrupt().await.unwrap();
+            peer.audio.send(()).await.unwrap();
+            peer.wire.send(vec![delta, user]).await.unwrap();
+        } else {
+            peer.wire.send(vec![delta, MUTED, user]).await.unwrap();
+        }
         assert!(matches!(peer.next().await, InputTranscript(_)));
         assert!(matches!(peer.next().await, InputSpeechEnded));
         assert!(matches!(
@@ -117,13 +135,18 @@ impl Peer {
             .send_tool_response(&call_id, &name, receipt)
             .await
             .unwrap();
-        if matches!(handoff, Handoff::OnDevice) {
+        if on_device {
             // The remote assistant is still open and will send no fresh audio.
             // A matching native handoff and its close must not reapply the tool.
             assert!(matches!(peer.next().await, OutputTranscript(t) if t == speech));
             assert!(matches!(peer.next().await, AudioPcm24k(data) if data.len() > 12000));
             assert!(matches!(peer.next().await, TurnComplete));
-            peer.barrier(vec![native, MUTED_CLOSE, CAT, CLOSE]).await;
+            if interrupted {
+                // The next user turn can race the interrupted answer's close.
+                peer.barrier(vec![native]).await;
+            } else {
+                peer.barrier(vec![native, MUTED_CLOSE, CAT, CLOSE]).await;
+            }
             assert_eq!(peer.session.device_prompt_count(), 1);
             let local = next_context(&mut peer.context).await;
             assert_eq!(local["channel"], "commentary");
@@ -215,6 +238,79 @@ async fn loopback_recovered_timer_waits_for_first_opus_beyond_the_normal_drain()
     // This delay exceeds the normal 250 ms drain for an already audible answer.
     tokio::time::sleep(Duration::from_millis(350)).await;
     peer.finish().await;
+}
+
+#[tokio::test]
+async fn loopback_interrupt_after_early_close_blocks_delayed_and_streaming_opus() {
+    for (started, repeat) in [(false, false), (false, true), (true, true)] {
+        let peer = Peer::recover(Request::Timer, Handoff::Absent).await;
+        peer.barrier(vec![CLOSE]).await;
+        if started {
+            peer.audio.send(()).await.unwrap();
+            assert!(matches!(peer.next().await, AudioPcm24k(_)));
+        }
+        peer.session.interrupt().await.unwrap();
+        if repeat {
+            peer.barrier(vec![]).await;
+            peer.session.interrupt().await.unwrap();
+        }
+        peer.wire.send(vec![TREE]).await.unwrap();
+        assert!(matches!(peer.next().await, InputTranscript(t) if t == "Tree"));
+        peer.expect_no_output_on_packet().await;
+        peer.wire.send(vec![MUTED, TREE_FINAL]).await.unwrap();
+        assert!(matches!(peer.next().await, InputSpeechEnded));
+        assert!(matches!(peer.next().await, InputTranscriptComplete(Some(t)) if t == "Tree"));
+        tokio::time::sleep(INTERRUPTED_AUDIO_QUIET).await;
+        peer.wire.send(vec![LEAF, CLOSE]).await.unwrap();
+        assert!(matches!(peer.next().await, OutputTranscript(t) if t == "Leaf!"));
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn loopback_interrupt_after_normal_speakable_close_allows_short_reply() {
+    let peer = Peer::recover(Request::Timer, Handoff::Absent).await;
+    peer.audio.send(()).await.unwrap();
+    assert!(matches!(peer.next().await, AudioPcm24k(_)));
+    peer.barrier(vec![CLOSE]).await;
+    peer.session.interrupt().await.unwrap();
+    peer.wire
+        .send(vec![TREE, LEAF, TREE_FINAL, CLOSE])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputTranscript(t) if t == "Tree"));
+    assert!(matches!(peer.next().await, OutputTranscript(t) if t == "Leaf!"));
+    assert!(matches!(peer.next().await, InputSpeechEnded));
+    assert!(matches!(peer.next().await, InputTranscriptComplete(Some(t)) if t == "Tree"));
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn loopback_interrupt_close_after_device_prompt_allows_early_direct_reply() {
+    for (request, frames) in [
+        // No peer close for the local prompt. Only the interrupted answer
+        // closes, just before or just after the following user's first word.
+        (Request::Timer, vec![MUTED_CLOSE, CAT, TREE, LEAF]),
+        (Request::Sound, vec![TREE, MUTED_CLOSE, LEAF]),
+    ] {
+        let peer = Peer::recover(request, Handoff::OnDeviceAfterInterrupt).await;
+        peer.wire.send(frames).await.unwrap();
+        assert!(matches!(peer.next().await, InputTranscript(t) if t == "Tree"));
+        peer.expect_no_output_on_packet().await;
+        peer.wire.send(vec![CLOSE, TREE_FINAL]).await.unwrap();
+        assert!(matches!(peer.next().await, InputSpeechEnded));
+        assert!(matches!(peer.next().await, InputTranscriptComplete(Some(t)) if t == "Tree"));
+        let reply = peer
+            .session
+            .next_event(INTERRUPTED_AUDIO_QUIET)
+            .await
+            .unwrap();
+        assert!(matches!(reply, Some(OutputTranscript(t)) if t == "Leaf!"));
+        assert!(matches!(peer.next().await, AudioPcm24k(pcm) if pcm.len() == 960));
+        assert!(matches!(peer.next().await, TurnComplete));
+        assert_eq!(peer.session.device_prompt_count(), 1);
+        peer.session.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

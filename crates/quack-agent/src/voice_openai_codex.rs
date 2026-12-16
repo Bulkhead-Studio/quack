@@ -2125,21 +2125,28 @@ async fn run_webrtc_pump(
                 sound_focus = Default::default();
                 playback = Default::default();
                 pending_receipt = None;
-                playout = None;
-                // A peer close outranks trailing RTP while the speaker drains.
-                // An unclosed peer can still stream across repeated interrupts.
-                let was_assistant_active = assistant_turn_open
+                // An early close can precede the entire speakable. A normal
+                // close still outranks trailing RTP while the speaker drains.
+                let early_close = playout.take().is_some_and(|reply| reply.early_close());
+                let was_assistant_active = early_close
+                    || assistant_turn_open
                     || after_silent_action.as_ref().is_some_and(SilentFollowup::in_flight)
                     || (!assistant_turn_closed_since_user
-                        && last_downlink_audio_at
-                            .is_some_and(|at| at.elapsed() < Duration::from_millis(600)));
+                        && (!saw_fresh_user_since_interrupt
+                            || last_downlink_audio_at
+                                .is_some_and(|at| at.elapsed() < Duration::from_millis(600))));
                 let next_gate = if was_assistant_active {
                     DownlinkGateState::DiscardingInterruptedResponse
                 } else {
                     DownlinkGateState::AwaitingFreshResponse
                 };
                 downlink_gate.store(next_gate as u8, Ordering::Release);
+                // A repeated interrupt must preserve the discard even before
+                // the first packet. Only a close or fresh input can retire it.
+                assistant_turn_closed_since_user = !was_assistant_active;
                 saw_fresh_user_since_interrupt = false;
+                log::debug!(event = "codex_downlink_interrupted", early_close, discarding = was_assistant_active;
+                    "Reset assistant playout on local interruption");
                 direct_reply_deadline = None;
                 emitted_input_speech_ended_for_turn = false;
                 delegation_generation = delegation_generation.wrapping_add(1);
@@ -2662,16 +2669,6 @@ async fn run_webrtc_pump(
                                         let had_output = assistant_turn_open;
                                         assistant_turn_open = false;
                                         emitted_input_speech_ended_for_turn = false;
-                                        if (turn_complete_emitted_since_last_user || after_silent_action.is_some())
-                                            && pending_speak_after_muted_turn.is_none()
-                                        {
-                                            assistant_turn_closed_since_user = true;
-                                            if can_hold_followup && let Some(held) = &mut after_silent_action {
-                                                held.close(transcript);
-                                            }
-                                            recent_assistant_transcript.clear();
-                                            continue;
-                                        }
                                         let response_epoch = interrupt_epoch.load(Ordering::Acquire);
                                         if response_epoch != last_seen_interrupt_epoch {
                                             continue;
@@ -2684,8 +2681,14 @@ async fn run_webrtc_pump(
                                             if gate
                                                 == DownlinkGateState::DiscardingInterruptedResponse
                                             {
-                                                assistant_turn_closed_since_user = !saw_fresh_user_since_interrupt;
-                                                if saw_fresh_user_since_interrupt {
+                                                // A device prompt may have already answered the
+                                                // intervening user. Wait for fresh speech in that case.
+                                                let resume = saw_fresh_user_since_interrupt
+                                                    && !turn_complete_emitted_since_last_user;
+                                                assistant_turn_closed_since_user = !resume;
+                                                log::debug!(event = "codex_interrupted_response_closed", resume;
+                                                    "Retired interrupted assistant response");
+                                                if resume {
                                                     downlink_gate.store(
                                                         DownlinkGateState::Open as u8,
                                                         Ordering::Release,
@@ -2712,6 +2715,15 @@ async fn run_webrtc_pump(
                                             continue;
                                         }
                                         assistant_turn_closed_since_user = true;
+                                        if (turn_complete_emitted_since_last_user || after_silent_action.is_some())
+                                            && pending_speak_after_muted_turn.is_none()
+                                        {
+                                            if can_hold_followup && let Some(held) = &mut after_silent_action {
+                                                held.close(transcript);
+                                            }
+                                            recent_assistant_transcript.clear();
+                                            continue;
+                                        }
                                         let streamed_caption = PendingUserTranscript::has_text(&recent_assistant_transcript);
                                         let assistant_text = transcript
                                             .as_deref()
