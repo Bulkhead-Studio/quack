@@ -89,7 +89,7 @@ SPATIAL_SCORECARD_REPRO = (
 )
 CONTAINER_VOICE_REPRO = "./tools/quack-cargo.sh exec '/target/release/quackctl eval'"
 VOICE_LIVE_REPRO = (
-    "QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate release --json"
+    "QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate live --json"
 )
 
 VOICE_HEALTH_COUNTERS: dict[str, tuple[str, ...]] = {
@@ -2925,34 +2925,20 @@ def compare_metrics_against_baseline(
 
 def write_eval_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
     """Write a SHA-stamped release eval receipt for deploy-unit01.sh verification."""
-    failed_gates = [
-        {
-            "id": g.get("id"),
-            "status": g.get("status"),
-            "details": str(g.get("details") or "")[:240],
-        }
-        for g in (payload.get("gates") or [])
-        if isinstance(g, dict) and g.get("status") not in ("pass", "skip")
-    ]
-    stochastic_rates = payload.get("stochastic_rates") or {}
-    blocked_reason = payload.get("blocked_reason")
-    if not blocked_reason and isinstance(stochastic_rates, dict):
-        blocked_reason = stochastic_rates.get("blocked_reason")
-    receipt: dict[str, Any] = {
-        "schema_version": 2,
-        "gate": payload.get("gate"),
-        "status": payload.get("status"),
-        "git_sha": payload.get("git_sha"),
-        "baseline_sha": payload.get("baseline_sha"),
+    if payload["gate"] != "release" or payload.get("stochastic_rates"):
+        raise ValueError("Only an offline release can issue a deployment receipt")
+    receipt = {
+        "schema_version": 3,
+        "mode": "offline",
+        "gate": "release",
+        "status": payload["status"],
+        "git_sha": payload["git_sha"],
+        "baseline_sha": payload["baseline_sha"],
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "hard_failures": payload.get("hard_failures") or [],
-        "failed_gates": failed_gates,
-        "stochastic_rates": stochastic_rates,
-        "deltas_vs_baseline": payload.get("deltas_vs_baseline") or {},
-        "repro_cmd": payload.get("repro_cmd") or "",
+        "hard_failures": payload["hard_failures"],
+        "checks": {g["id"]: g["status"] for g in payload["gates"]},
+        "deltas_vs_baseline": payload["deltas_vs_baseline"],
     }
-    if blocked_reason:
-        receipt["blocked_reason"] = str(blocked_reason)
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = receipt_path.with_suffix(receipt_path.suffix + ".tmp")
     tmp.write_text(_dumps_strict_json(receipt, indent=2) + "\n", encoding="utf-8")
@@ -3043,7 +3029,7 @@ def run_fast_voice_closed_loop_gate(require_runnable: bool = True) -> GateResult
         (line.strip() for line in reversed(combined.splitlines()) if "test result:" in line),
         _tail_line(combined, f"exit {res.returncode}"),
     )
-    ok = res.returncode == 0
+    ok = res.returncode == 0 and bool(re.search(r"test result: ok\. [1-9]\d* passed; 0 failed; 0 ignored;", summary_line))
     return GateResult(
         id="voice-fast-closed-loop",
         status="pass" if ok else "fail",
@@ -3836,7 +3822,7 @@ def aggregate_stochastic_v2_trials(
         if isinstance(rep, dict) and str(rep.get("status") or "").strip().lower() == "blocked":
             reason = str(rep.get("blocked_reason") or "live V2 trial reported status=blocked").strip()
             gate = GateResult(
-                id="voice-release-v2-trials",
+                id="voice-live-v2-trials",
                 status="blocked",
                 duration_ms=0.0,
                 details=f"blocked on trial {t_idx}/{trials}: {reason}",
@@ -4027,7 +4013,7 @@ def aggregate_stochastic_v2_trials(
             }
         )
     gate = GateResult(
-        id="voice-release-v2-trials",
+        id="voice-live-v2-trials",
         status="pass" if ok else "fail",
         duration_ms=0.0,
         details=(
@@ -4041,20 +4027,20 @@ def aggregate_stochastic_v2_trials(
     return gate, hard_failures, stochastic_rates, cand_metrics
 
 
-def run_release_live_v2_trials(
+def run_live_v2_trials(
     trials: int,
     out_dir_override: str | None,
     baseline: dict[str, Any],
 ) -> tuple[list[GateResult], list[dict[str, Any]], dict[str, Any], dict[str, float]]:
     """Run k trials of the canonical WhisperWake live V2 duplex suite strictly at 0 dB."""
-    repro = f"QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate release --trials {trials} --json"
+    repro = f"QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate live --trials {trials} --json"
     t0 = time.perf_counter()
     if os.environ.get("QUACK_VOICE_LIVE_EVAL", "").strip() != "1":
         gate = GateResult(
-            id="voice-release-v2-trials",
+            id="voice-live-v2-trials",
             status="fail",
             duration_ms=0.0,
-            details="QUACK_VOICE_LIVE_EVAL=1 required for --gate release live V2 duplex trials (strictly 0 dB)",
+            details="QUACK_VOICE_LIVE_EVAL=1 required for --gate live V2 duplex trials (strictly 0 dB)",
             repro_cmd=repro,
         )
         return [gate], [{"invariant": "live_eval_opt_in", "details": gate.details}], {}, {}
@@ -4063,7 +4049,7 @@ def run_release_live_v2_trials(
     if not api_key:
         reason = "GEMINI_API_KEY / GOOGLE_API_KEY missing in env and ~/.config/quack/secrets.env"
         gate = GateResult(
-            id="voice-release-v2-trials",
+            id="voice-live-v2-trials",
             status="blocked",
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             details=f"blocked: {reason}",
@@ -4125,6 +4111,19 @@ def run_release_live_v2_trials(
                 str(trial_rep.get("blocked_reason") or "live V2 trial reported status=blocked").strip(),
                 api_key,
             )
+            if re.search(r"(?i)\b(?:HTTP 402|prepayment credits are depleted|insufficient[_ ](?:credits?|quota)|out of credits|billing depleted|credit balance is too low)\b", reason):
+                # Skipping a paid evaluation must never turn a prior failure into a pass.
+                skipped = [
+                    GateResult(id=gid, status="skip", duration_ms=duration,
+                               details="skipped_depleted", repro_cmd=repro)
+                    for gid, duration in (
+                        (f"voice-v2-trial-{trial_idx}", trial_ms),
+                        ("voice-live-v2-trials", (time.perf_counter() - t0) * 1000.0),
+                    )
+                ]
+                return [*trial_gates, *skipped], [], {
+                    "skip_reason": "skipped_depleted", "trials": trials, "trials_completed": trial_idx - 1,
+                }, {}
             artifacts = [str(report_path)] if report_path.is_file() else []
             trial_gates.append(
                 GateResult(
@@ -4137,7 +4136,7 @@ def run_release_live_v2_trials(
                 )
             )
             agg_gate = GateResult(
-                id="voice-release-v2-trials",
+                id="voice-live-v2-trials",
                 status="blocked",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 details=f"blocked on trial {trial_idx}/{trials}: {reason}",
@@ -4157,7 +4156,7 @@ def run_release_live_v2_trials(
             )
         # A trial gate fails directly only on harness crash / missing report / hard-invariant
         # breach; per-scenario stochastic outcomes are aggregated across k trials by
-        # `voice-release-v2-trials` (pass^k >= 0.85 and pass@k == 1.0 per scenario).
+        # `voice-live-v2-trials` (pass^k >= 0.85 and pass@k == 1.0 per scenario).
         trial_hard_bad: list[str] = []
         if trial_rep is None:
             trial_hard_bad.append("invalid v2-report.json" if invalid_trial_report else "missing v2-report.json")
@@ -5322,7 +5321,7 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         )
         return 1
 
-    # Also verify run_release_live_v2_trials short-circuits after trial 1 blocked & fails fast on missing key
+    # Also verify run_live_v2_trials short-circuits after trial 1 blocked & fails fast on missing key
     with tempfile.TemporaryDirectory(prefix="quack-blocked-trial-") as btd:
         calls_seen = 0
 
@@ -5340,7 +5339,13 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             patch(__name__ + "._load_gemini_api_key_silent", return_value="test-fixture-key"),
             patch.object(subprocess, "run", side_effect=_fake_blocked_trial),
         ):
-            rel_gates, rel_hf, rel_sr, rel_cm = run_release_live_v2_trials(3, btd, baseline)
+            rel_gates, rel_hf, rel_sr, rel_cm = run_live_v2_trials(3, btd, baseline)
+            if (calls_seen != 1 or rel_hf or rel_cm or rel_sr.get("skip_reason") != "skipped_depleted"
+                    or [g.status for g in rel_gates] != ["skip", "skip"]):
+                raise AssertionError("depleted credit must skip remaining live trials")
+            blocked_stub["blocked_reason"] = "HTTP 401 unauthorized"
+            calls_seen = 0
+            rel_gates, rel_hf, rel_sr, rel_cm = run_live_v2_trials(3, btd, baseline)
         if (
             calls_seen != 1
             or not rel_gates
@@ -5350,33 +5355,18 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             or any(f.get("invariant") in ("trial_turn_coverage", "trial_scenario_coverage", "baseline_regression") for f in rel_hf)
         ):
             print(
-                f"run_release_live_v2_trials did not fail fast on blocked trial 1: calls={calls_seen} gates={rel_gates} hf={rel_hf}",
+                f"run_live_v2_trials did not fail fast on blocked trial 1: calls={calls_seen} gates={rel_gates} hf={rel_hf}",
                 file=sys.stderr,
             )
             return 1
 
-        # Verify blocked_reason + failed_gates are preserved in scorecard & .quack-eval-receipt.json
-        sc_blk = build_eval_scorecard_v2(
-            gate_label="release",
-            scope_label=None,
-            gates=[g_pass, *rel_gates],
-            git_sha="deadbeef1234",
-            baseline_sha=str(baseline["baseline_sha"]),
-            deltas_vs_baseline={},
-            hard_failures=rel_hf,
-            stochastic_rates=rel_sr,
-            repro_cmd="test",
-            total_ms=5.0,
-        )
-        rcpt_blk_path = write_eval_receipt(Path(btd) / ".quack-eval-receipt.json", sc_blk)
-        rcpt_blk = json.loads(rcpt_blk_path.read_text(encoding="utf-8"))
-        if (
-            rcpt_blk.get("status") != "blocked"
-            or rcpt_blk.get("blocked_reason") != blocked_stub["blocked_reason"]
-            or not any(fg.get("id") == "voice-release-v2-trials" and fg.get("status") == "blocked" for fg in rcpt_blk.get("failed_gates") or [])
-        ):
-            print(f"blocked receipt erased diagnostics: {rcpt_blk}", file=sys.stderr)
-            return 1
+        # An optional evaluation can never replace a valid release receipt.
+        try:
+            write_eval_receipt(Path(btd) / "receipt.json", {"gate": "live"})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("live trial produced a release receipt")
 
         # Preflight missing Gemini API key must fail fast with 0 subprocess calls
         calls_missing = 0
@@ -5391,7 +5381,7 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             patch(__name__ + "._load_gemini_api_key_silent", return_value=None),
             patch.object(subprocess, "run", side_effect=_should_not_run),
         ):
-            pre_gates, pre_hf, pre_sr, pre_cm = run_release_live_v2_trials(3, btd, baseline)
+            pre_gates, pre_hf, pre_sr, pre_cm = run_live_v2_trials(3, btd, baseline)
         if calls_missing != 0 or pre_gates[-1].status != "blocked" or not pre_sr.get("blocked_reason") or pre_cm:
             print(f"preflight missing key did not fail fast: calls={calls_missing} gates={pre_gates} sr={pre_sr}", file=sys.stderr)
             return 1
@@ -5888,9 +5878,69 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             print(f"soak violation {bad_soak} was not rejected", file=sys.stderr)
             return 1
 
-    # Schema v2 + receipt write roundtrip
+    # Exercise the actual CLI and on-disk receipt, without depending on host credentials.
+    from contextlib import ExitStack, redirect_stdout
+    from io import StringIO
+
+    with tempfile.TemporaryDirectory(prefix="offline-release-") as td, ExitStack() as stack:
+        receipt = Path(td) / "receipt.json"
+        for name in ("_load_gemini_api_key_silent", "run_live_v2_trials"):
+            stack.enter_context(patch(f"{__name__}.{name}", side_effect=AssertionError(name)))
+        stack.enter_context(patch.object(sys, "argv", [
+            "quack-eval.py", "--gate", "release", "--write-receipt", str(receipt), "--json",
+        ]))
+        stack.enter_context(patch(__name__ + "._current_git_sha", return_value="abcd" * 3))
+        stack.enter_context(patch.dict(os.environ, {}, clear=True))
+        results = [GateResult(gid, "pass", 1, "fixture", "test") for gid in (
+            "docs-check", "invariants-check", "invariants-selftest", "spdx-check",
+            "private-check", "brand-assets-check", "knowledge-stack",
+        )]
+        stack.enter_context(patch(__name__ + ".run_hygiene_gates", return_value=results))
+        for runner, gid in [
+            ("run_voice_bakeoff_selftest_gate", "voice-bakeoff-selftest"),
+            ("run_quack_qa_selftest_gate", "quack-qa-selftest"),
+            ("run_wake_bench_selftest_gate", "wake-bench-selftest"),
+            ("run_core_lib_tests_gate", "core-lib-tests"),
+            ("run_voice_gate", "voice-eval"),
+            ("run_voice_facade_ab_gate", "voice-facade-ab"),
+            ("run_fast_voice_closed_loop_gate", "voice-fast-closed-loop"),
+            ("run_quackctl_health_selfcheck_gate", "quackctl-health-selfcheck"),
+            ("run_spatial_scorecard_gate", "spatial-acoustic-scorecard"),
+            ("run_stop_tflite_recall_gate", "stop-tflite-0db-recall"),
+        ]:
+            stack.enter_context(patch(f"{__name__}.{runner}", return_value=GateResult(gid, "pass", 1, "", "")))
+        metrics = dict(faph=0.1, frr=0.01, eval_duty_pct=1.0, eval_total_cpu_pct=2.0, adapt_max_neg_margin=0.9)
+        stack.enter_context(patch(__name__ + ".run_whisper_wake_bench_gate",
+                                  return_value=(GateResult("whisper-wake-bench", "pass", 1, "", ""), metrics)))
+        def release_status() -> tuple[int, dict]:
+            with redirect_stdout(StringIO()):
+                rc = main()
+            return rc, json.loads(receipt.read_text())
+
+        rc, data = release_status()
+        if rc or data.get("mode") != "offline" or data["status"] != "pass" or "stochastic_rates" in data:
+            raise AssertionError("credential-free release must produce a deterministic receipt")
+        os.environ["QUACK_VOICE_LIVE_EVAL"] = "1"
+        if release_status()[0]:
+            raise AssertionError("an inherited live opt-in must not change release behavior")
+        results[0].subchecks = [{"id": "required", "status": "skip"}]
+        if not release_status()[0]:
+            raise AssertionError("nested skip accepted")
+        results[0].subchecks = None
+        metrics["frr"] = 1.0
+        if not release_status()[0]:
+            raise AssertionError("wake regression accepted")
+        del metrics["frr"]
+        if not release_status()[0]:
+            raise AssertionError("missing deterministic metric accepted")
+        metrics["frr"] = 0.01
+        results.pop()
+        if not release_status()[0]:
+            raise AssertionError("missing gate accepted")
+
+    # Schema v2 scorecard remains compatible with existing evaluation consumers.
     sc_v2 = build_eval_scorecard_v2(
-        gate_label="release",
+        gate_label="live",
         scope_label=None,
         gates=[g_pass],
         git_sha="deadbeef1234",
@@ -5898,7 +5948,7 @@ def run_verdict_selftest(as_json: bool = False) -> int:
         deltas_vs_baseline=deltas_ok,
         hard_failures=[],
         stochastic_rates=sr_pass,
-        repro_cmd="python3 tools/quack-eval.py --gate release --json",
+        repro_cmd=VOICE_LIVE_REPRO,
         total_ms=12.5,
     )
     req_v2 = {
@@ -5916,17 +5966,10 @@ def run_verdict_selftest(as_json: bool = False) -> int:
     if sc_v2["schema_version"] != 2 or not req_v2.issubset(sc_v2.keys()):
         print(f"schema v2 envelope incomplete: {sc_v2.keys()}", file=sys.stderr)
         return 1
-    with tempfile.TemporaryDirectory(prefix="quack-receipt-") as rtd:
-        rp = write_eval_receipt(Path(rtd) / ".quack-eval-receipt.json", sc_v2)
-        rcpt = json.loads(rp.read_text(encoding="utf-8"))
-        if rcpt["git_sha"] != "deadbeef1234" or rcpt["status"] != "pass":
-            print(f"receipt roundtrip failed: {rcpt}", file=sys.stderr)
-            return 1
-
     msg = (
         "quack-eval self-test: container runtime, OS, voice, media, baseline monotonicity, 3-trial pass^3/pass@3, "
         "hard-invariant separation (incl. 5 double-response/barge-in counters), per-language end_of_speech_ms, "
-        "multi-thread wake CPU, soak violations, schema v2, and receipt roundtrip passed"
+        "multi-thread wake CPU, soak violations, schema v2, and offline receipt v3 passed"
     )
     if as_json:
         print(
@@ -5956,9 +5999,9 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="Test OS, voice, 3-gate baseline, stochastic pass^k, and soak verdicts")
     parser.add_argument(
         "--gate",
-        choices=["fast", "audio", "release", "soak"],
+        choices=["fast", "audio", "release", "live", "soak"],
         default=None,
-        help="Canonical 3-gate + soak release workflow: fast (<60s $0), audio (<3m $0), release (k=3 live 0 dB), soak (remote unit health)",
+        help="Release combines offline fast and audio gates. Live runs optional Gemini V2 trials. Soak reads unit health.",
     )
     parser.add_argument(
         "--scope",
@@ -5969,8 +6012,8 @@ def main() -> int:
     parser.add_argument(
         "--trials",
         type=int,
-        default=3,
-        help="Number of trials k for --gate release stochastic pass^k / pass@k evaluation (default: 3)",
+        default=None,
+        help="Number of trials k for --gate live stochastic pass^k / pass@k evaluation (default: 3)",
     )
     parser.add_argument(
         "--unit",
@@ -6022,6 +6065,18 @@ def main() -> int:
     if args.self_test:
         return run_verdict_selftest(as_json=args.json)
 
+    if args.gate and args.scope:
+        parser.error("Choose a gate or a scope")
+    if args.write_receipt and args.gate != "release":
+        parser.error("Only --gate release writes deployment receipts")
+    if args.trials is not None and (args.gate != "live" or args.trials < 1):
+        parser.error("--trials requires --gate live and a positive count")
+    if args.gate == "release":
+        # Child QA processes inherit the environment, including stale live opt-ins.
+        for name in ("QUACK_VOICE_LIVE_EVAL", "QUACK_ALLOW_SPEAKER_AUDIO", "QUACK_CARGO_MOUNT_SECRETS"):
+            os.environ.pop(name, None)
+        os.environ["QUACK_0DB_QA"] = "1"
+
     if args.gate == "soak" and not args.unit:
         print("Error: --gate soak requires --unit <user@host>", file=sys.stderr)
         return 2
@@ -6058,6 +6113,8 @@ def main() -> int:
 
     def _run_gate_fast() -> None:
         gates.extend(run_hygiene_gates())
+        field_cmd = [sys.executable, "tools/quack-field-eval.py", "--self-test", "--json"]
+        gates.append(run_simple_gate("field-eval-selftest", field_cmd, shlex.join(field_cmd)))
         gates.append(run_voice_bakeoff_selftest_gate())
         gates.append(run_quack_qa_selftest_gate())
         gates.append(run_wake_bench_selftest_gate())
@@ -6088,8 +6145,12 @@ def main() -> int:
     elif args.gate == "release":
         _run_gate_fast()
         _run_gate_audio()
-        rel_gates, rel_hard, rel_stoch, rel_metrics = run_release_live_v2_trials(
-            trials=max(1, int(args.trials)),
+        require_executed_gates(gates)
+        repro_cmd = "python3 tools/quack-eval.py --gate release --json"
+    elif args.gate == "live":
+        trials = args.trials or baseline["stochastic_thresholds"].get("default_trials", 3)
+        rel_gates, rel_hard, rel_stoch, rel_metrics = run_live_v2_trials(
+            trials=trials,
             out_dir_override=args.out,
             baseline=baseline,
         )
@@ -6097,8 +6158,7 @@ def main() -> int:
         hard_failures.extend(rel_hard)
         stochastic_rates.update(rel_stoch)
         candidate_metrics.update(rel_metrics)
-        require_executed_gates(gates)
-        repro_cmd = f"QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate release --trials {args.trials} --json"
+        repro_cmd = f"QUACK_VOICE_LIVE_EVAL=1 python3 tools/quack-eval.py --gate live --trials {trials} --json"
     elif args.gate == "soak":
         soak_gate, soak_hard, soak_deltas = run_soak_gate(
             args.unit,
@@ -6199,6 +6259,22 @@ def main() -> int:
             )
         )
 
+    if args.gate == "release":
+        required = baseline.get("release_checks") or []
+        if not required or sorted(g.id for g in gates) != sorted(required):
+            hard_failures.append({"invariant": "release_check_coverage"})
+        for metric in ("faph", "frr", "eval_duty_pct", "adapt_max_neg_margin", "eval_total_cpu_pct"):
+            if metric not in deltas_vs_baseline:
+                hard_failures.append({"invariant": "missing_release_metric", "metric": metric})
+        for gate in gates:
+            pending = list(gate.subchecks or [])
+            while pending:
+                check = pending.pop()
+                if check.get("status") != "pass":
+                    hard_failures.append({"invariant": "incomplete_subcheck", "gate": gate.id})
+                    break
+                pending.extend(check.get("subchecks") or [])
+
     total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
     passed = sum(1 for g in gates if g.status == "pass")
     skipped = sum(1 for g in gates if g.status == "skip")
@@ -6222,6 +6298,9 @@ def main() -> int:
         if ok_overall
         else ("blocked" if blocked > 0 and failed == 0 and not non_block_hard_failures else "fail")
     )
+    if (args.gate == "live" and stochastic_rates.get("skip_reason") == "skipped_depleted"
+            and not failed and not hard_failures):
+        overall_status = "skip"
     scorecard = build_eval_scorecard_v2(
         gate_label=gate_label,
         scope_label=effective_scope,
@@ -6264,7 +6343,7 @@ def main() -> int:
             f"hard_failures={len(hard_failures)} -> {scorecard['status'].upper()}"
         )
 
-    return 0 if ok_overall else 1
+    return 0 if overall_status in ("pass", "skip") else 1
 
 
 if __name__ == "__main__":

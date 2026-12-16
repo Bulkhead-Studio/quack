@@ -216,8 +216,8 @@ def spike_result(model, process):
                      r"api key not valid|http (?:401|403)\b|permission denied", detail):
             return "failed"
         if re.search(r"\b(?:insufficient (?:quota|credits?)|out of credits|payment required|"
-                     r"exceeded your (?:current )?quota|billing depleted|resource exhausted|"
-                     r"(?:quota|credits?) (?:(?:are|is) )?(?:exhausted|depleted|exceeded)|"
+                     r"exceeded your (?:current )?quota|billing depleted|"
+                     r"(?:quota|credits?) (?:(?:are|is) )?(?:exhausted|depleted)|"
                      r"credit balance (?:is )?too low|http 402)\b", detail):
             return "skipped_depleted"
         return "failed"
@@ -357,6 +357,7 @@ def self_test():
     check.assertEqual(spike_result(codex, passed), "invalid_report")
     check.assertEqual(spike_result(xai, result()), "invalid_report")
     check.assertEqual(spike_result(xai, result(1, "HTTP 403 quota exceeded")), "failed")
+    check.assertEqual(spike_result(gemini, result(1, "HTTP 429 RESOURCE_EXHAUSTED rate limit")), "failed")
     check.assertEqual(spike_result(gemini, result(1, "Your prepayment credits are depleted")),
                       "skipped_depleted")
     good = result(model=gemini, turns=[dict(passed=True)] * 3, barge_in_passed=True)
