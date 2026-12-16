@@ -1034,7 +1034,22 @@ impl CanvasSessionSnapshot {
         if !self.rendered_game() {
             return None;
         }
+        let response = crate::voice::spoken::key(utterance);
+        let yes = matches!(response.as_str(), "yes" | "yes please" | "כן" | "да");
         if self.completed {
+            // Only a narrated invitation to play again is a yes/no prompt.
+            if matches!(
+                self.pack_id.as_deref(),
+                Some(BUILTIN_GUESS_SOUND_ID | BUILTIN_SOUND_MEMORY_ID)
+            ) && crate::voice::prompts::game(&self.lang, "victory").is_some()
+            {
+                if yes {
+                    return Some(("restart", json!({})));
+                }
+                if matches!(response.as_str(), "no" | "no thanks" | "לא" | "нет") {
+                    return Some(("close", json!({})));
+                }
+            }
             let command =
                 match spoken::resolve(utterance, Targets::Controls(&self.finish_choices()))? {
                     Action::Pick(0) => "restart",
@@ -1069,6 +1084,15 @@ impl CanvasSessionSnapshot {
             }
             FastPackPayload::SpotlightStory(story) => {
                 let scene = story.scenes.get(current)?;
+                if yes
+                    && self.pack_id.as_deref() == Some(BUILTIN_DUCK_STORY_ID)
+                    && scene.choices.len() == 1
+                    && matches!(scene.id.as_str(), "pond" | "meadow")
+                    && crate::voice::prompts::game(&self.lang, &scene.id)
+                        .is_some_and(|(body, _)| body == scene.body)
+                {
+                    return Some(("choose_branch", json!({"index":0})));
+                }
                 let mut labels: Vec<_> = scene.choices.iter().map(|c| c.label.as_str()).collect();
                 if labels.is_empty() {
                     labels.push(self.continue_label());
@@ -4181,6 +4205,10 @@ duration_ms = 100
             "restart"
         );
         assert_eq!(done.resolve_spoken_choice("1").unwrap().0, "restart");
+        for (yes, no) in [("Yes!", "No"), ("כן", "לא"), ("Да", "Нет")] {
+            assert_eq!(done.resolve_spoken_choice(yes).unwrap().0, "restart");
+            assert_eq!(done.resolve_spoken_choice(no).unwrap().0, "close");
+        }
         assert_eq!(done.resolve_spoken_choice("done").unwrap().0, "close");
         assert!(done.resolve_spoken_choice("3").is_none());
         assert!(done.resolve_spoken_choice("replay the sound").is_none());
@@ -4331,6 +4359,15 @@ duration_ms = 100
                     .resolve_spoken_choice(&story.scenes[0].choices[1].label)
                     .is_none()
             );
+            let onward = presented(&svc);
+            for yes in ["yes", "כן", "да"] {
+                assert!(s.resolve_spoken_choice(yes).is_none());
+                assert_eq!(
+                    onward.resolve_spoken_choice(yes),
+                    Some(("choose_branch", json!({"index":0})))
+                );
+            }
+            assert!(onward.resolve_spoken_choice("no").is_none());
             assert_eq!(say(&svc, "continue")["scene_id"], "ending");
             let ending = presented(&svc);
             assert_eq!(ending.resolve_spoken_choice("one").unwrap().0, "advance");

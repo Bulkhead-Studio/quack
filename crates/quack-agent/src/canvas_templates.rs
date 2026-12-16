@@ -512,7 +512,7 @@ pub fn validate_asset_uri(uri: &str) -> Result<(), String> {
 }
 
 /// Validate a safe audio cue identifier (`tap`, `correct`, `wrong`, `flip`, `cheer`, `win`,
-/// `tick`, `whoosh`, or `sound:<slug>`).
+/// `tick`, `whoosh`, a musical pattern, or `sound:<slug>`).
 pub fn validate_audio_cue(cue: &str) -> Result<(), String> {
     let trimmed = cue.trim();
     if trimmed.is_empty() || trimmed.len() > 80 {
@@ -522,6 +522,9 @@ pub fn validate_audio_cue(cue: &str) -> Result<(), String> {
         trimmed,
         "tap" | "correct" | "wrong" | "flip" | "cheer" | "win" | "tick" | "whoosh"
     ) {
+        return Ok(());
+    }
+    if musical_clue(trimmed).is_some() {
         return Ok(());
     }
     if let Some(slug) = trimmed.strip_prefix("sound:") {
@@ -1251,6 +1254,13 @@ pub(crate) fn is_counting_quiz(labels: &[&str]) -> bool {
             .all(|(label, (_, en, he, ru))| [en, he, ru].contains(label))
 }
 
+/// A melody can be the question or feedback. Only the former must be
+/// cancelled when a different question replaces the one on screen.
+pub fn musical_clue(cue: &str) -> Option<&'static str> {
+    let name = cue.strip_prefix("notes:")?;
+    MUSIC_PATTERNS.iter().find(|p| p.0 == name).map(|p| p.0)
+}
+
 fn music_patterns(lang: &str) -> Vec<MemoryPair> {
     MUSIC_PATTERNS
         .into_iter()
@@ -1260,7 +1270,7 @@ fn music_patterns(lang: &str) -> Vec<MemoryPair> {
             label: local(lang, en, he, ru).into(),
             emoji: "🎵".into(),
             image_uri: None,
-            audio_cue: Some(cue.into()),
+            audio_cue: Some(format!("notes:{cue}")),
         })
         .collect()
 }
@@ -1756,7 +1766,7 @@ mod tests {
         for round in q.rounds {
             assert!(matches!(
                 round.audio_cue.as_deref(),
-                Some("tap" | "flip" | "correct" | "win")
+                Some("notes:tap" | "notes:flip" | "notes:correct" | "notes:win")
             ));
             assert!(round.choices.iter().all(|c| c.audio_cue.is_none()));
         }

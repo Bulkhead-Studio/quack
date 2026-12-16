@@ -249,6 +249,9 @@ fn installed_clue_decoder(index: Arc<PackIndex>, packs_root: PathBuf) -> ClueDec
                 .ok_or_else(|| "no_narration".to_string())?;
             return Clip::from_opus_or_ogg(bytes).map_err(|_| "narration_decode".to_string());
         }
+        if let Some(pattern) = quack_agent::canvas_templates::musical_clue(id) {
+            return Ok(synthesize_sfx_clip(pattern));
+        }
         let (dir, entry) = installed_pack(&index, &packs_root, id)?;
         let mut takes =
             cue_audio::installed_take_paths(entry.takes.iter().map(|t| t.path.as_str()));
@@ -912,7 +915,9 @@ impl CanvasUiState {
                 // Do not read a story over a transition jingle, or mask the
                 // opening question. Keep the actual quiz clue in queue.
                 if !matches!(script, "quiz" | "ear") {
-                    cues.retain(|cue| cue.starts_with("sound:"));
+                    cues.retain(|cue| {
+                        matches!(cue_audio::parse_cue(cue), Some(cue_audio::Cue::Clue(_)))
+                    });
                 }
                 self.cue_audio.script = Some((snap.lang.clone(), script));
             }

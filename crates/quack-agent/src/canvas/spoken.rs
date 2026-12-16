@@ -16,6 +16,7 @@ pub(super) enum Action {
     Next,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Targets<'a> {
     Labels(&'a [&'a str]),
     Controls(&'a [&'a str]),
@@ -33,6 +34,25 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
     {
         return None;
     }
+    // A speaker may give both number and label, in either order. Resolve
+    // each whole part independently. Never use one to overrule the other.
+    if let Targets::Labels(_) = targets
+        && let Some((left, right)) = raw.split_once([',', '،', '—'])
+        && !right.contains([',', '،', '—'])
+    {
+        match (single(left, targets), single(right, targets)) {
+            (Some(Action::Pick(a)), Some(Action::Pick(b))) => {
+                return (a == b).then_some(Action::Pick(a));
+            }
+            (Some(_), Some(_)) => return None,
+            // Retain polite single answers such as “the meadow, please”.
+            _ => {}
+        }
+    }
+    single(raw, targets)
+}
+
+fn single(raw: &str, targets: Targets<'_>) -> Option<Action> {
     let clean = raw
         .to_lowercase()
         .replace(['\u{301}', '\u{200e}', '\u{200f}', '\'', '’'], "")
@@ -760,6 +780,31 @@ mod tests {
     }
 
     #[test]
+    fn game_spoken_paired_answer_must_agree_on_one_displayed_position() {
+        for (label, spoken, number, other) in [
+            ("Duck", "the duck", "Number two", "number one"),
+            ("ברווז", "הברווז", "מספר שתיים", "מספר אחת"),
+            ("Утка", "утка", "Номер два", "номер один"),
+        ] {
+            let labels = ["Tiger", label, "Cow"];
+            for (a, b) in [(number, spoken), (spoken, number)] {
+                assert_pick(&labels, &format!("{a}, {b}"), 1);
+            }
+            for (a, b) in [
+                (other, spoken),
+                (spoken, other),
+                (number, "no"),
+                (number, "Tiger"),
+            ] {
+                assert_eq!(
+                    resolve(&format!("{a}, {b}"), Targets::Labels(&labels)),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
     fn game_spoken_counts_match_the_cue_and_button_on_every_deal() {
         for (lang, counts, replies) in [
             (
@@ -787,7 +832,12 @@ mod tests {
                     let round = quiz
                         .rounds
                         .iter()
-                        .find(|r| r.audio_cue.as_deref() == Some(cue))
+                        .find(|r| {
+                            r.audio_cue
+                                .as_deref()
+                                .and_then(crate::canvas_templates::musical_clue)
+                                == Some(cue)
+                        })
                         .unwrap();
                     let labels: Vec<_> = round.choices.iter().map(|c| c.label.as_str()).collect();
                     assert_eq!(round.choices[i].id, round.correct_choice_id, "{lang} {cue}");

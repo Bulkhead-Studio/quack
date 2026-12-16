@@ -19,12 +19,55 @@ fn normalize(text: &str) -> Option<String> {
     (text.len() <= 1024).then(|| super::key(text))
 }
 
+// Recognition is broader than execution. Keep these inflections local to
+// quote matching so they never widen permission to start a real countdown.
+fn cue_quantity(word: &str) -> Option<u64> {
+    crate::voice::countdown::quantity(word).or_else(|| {
+        Some(match word {
+            "zero" | "אפס" | "ноль" | "нуль" => 0,
+            "одно" | "одной" | "одного" => 1,
+            "שתיים" | "שתים" | "שניים" | "двух" => 2,
+            "שלושה" | "שלש" | "שלשה" | "трех" => 3,
+            "ארבעה" | "четырех" => 4,
+            "חמישה" | "חמשה" | "пяти" => 5,
+            "שישה" | "ששה" | "шести" => 6,
+            "שבעה" | "семи" => 7,
+            "восьми" => 8,
+            "תשעה" | "девяти" => 9,
+            "עשרה" | "десяти" => 10,
+            "одиннадцати" => 11,
+            "двенадцати" => 12,
+            "thirteen" | "тринадцать" | "тринадцати" => 13,
+            "fourteen" | "четырнадцать" | "четырнадцати" => 14,
+            "пятнадцати" => 15,
+            "sixteen" | "шестнадцать" | "шестнадцати" => 16,
+            "seventeen" | "семнадцать" | "семнадцати" => 17,
+            "eighteen" | "восемнадцать" | "восемнадцати" => 18,
+            "nineteen" | "девятнадцать" | "девятнадцати" => 19,
+            "seventy" | "שבעים" | "семьдесят" => 70,
+            "eighty" | "שמונים" | "восемьдесят" => 80,
+            "ninety" | "תשעים" | "девяносто" => 90,
+            "hundred" | "מאה" | "сто" => 100,
+            "מאתיים" | "двести" => 200,
+            "триста" => 300,
+            "четыреста" => 400,
+            "пятьсот" => 500,
+            "шестьсот" => 600,
+            "семьсот" => 700,
+            "восемьсот" => 800,
+            "девятьсот" => 900,
+            "thousand" | "אלף" | "тысяча" | "тысячу" => 1000,
+            _ => return None,
+        })
+    })
+}
+
 // Recognizers freely alternate cardinals and digits. Use the countdown
 // vocabulary so a command the appliance understands stays a quoted cue.
 // Preserve separate numeric fields, including decimal components. Never
 // fuzzy-match a changed quantity, verb, unit, label or negation.
 fn numeric_cue(text: &str) -> String {
-    use crate::voice::countdown::quantity;
+    use self::cue_quantity as quantity;
     let mut input = text.split_whitespace().peekable();
     let mut output = Vec::new();
     let mut timer = false;
@@ -50,7 +93,13 @@ fn numeric_cue(text: &str) -> String {
             quantity(word)
         };
         if let Some(mut n) = value {
-            if (20..=90).contains(&n)
+            if (1..=9).contains(&n)
+                && matches!(input.peek(), Some(&"עשרה" | &"עשר"))
+                && word.chars().all(|c| ('א'..='ת').contains(&c))
+            {
+                input.next();
+                n += 10;
+            } else if (20..=90).contains(&n)
                 && n % 10 == 0
                 && word.chars().all(char::is_alphabetic)
                 && let Some(&next) = input.peek()
@@ -374,6 +423,83 @@ mod tests {
             assert!(!game.protects(different));
             game.observe(different);
             assert!(!game.protects(same));
+        }
+    }
+
+    #[test]
+    fn quoted_numbers_cover_all_minutes_and_drawing_counts_without_tool_permission() {
+        for (lang, units, tens) in [
+            (
+                "en",
+                "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen",
+                "twenty thirty forty fifty sixty seventy eighty ninety",
+            ),
+            (
+                "he",
+                "אחת שתי שלוש ארבע חמש שש שבע שמונה תשע עשר",
+                "עשרים שלושים ארבעים חמישים שישים שבעים שמונים תשעים",
+            ),
+            (
+                "ru",
+                "одну две три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать",
+                "двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто",
+            ),
+        ] {
+            let ones = units.split_whitespace().collect::<Vec<_>>();
+            let decades = tens.split_whitespace().collect::<Vec<_>>();
+            for value in 1..100 {
+                let words = match value {
+                    1..=10 => ones[value - 1].to_owned(),
+                    11..=19 if lang == "he" => format!("{} עשרה", ones[value - 11]),
+                    11..=19 => ones[value - 1].to_owned(),
+                    _ if value % 10 == 0 => decades[value / 10 - 2].to_owned(),
+                    _ => format!(
+                        "{} {}{}",
+                        decades[value / 10 - 2],
+                        if lang == "he" { "ו" } else { "" },
+                        ones[value % 10 - 1]
+                    ),
+                };
+                let say = |n: &str| match lang {
+                    "he" => format!("שים טיימר ל{n} דקות"),
+                    "ru" => format!("поставь таймер на {n} минут"),
+                    _ => format!("set a timer for {n} minutes"),
+                };
+                for (spoken, recognized) in [
+                    (say(&words), say(&value.to_string())),
+                    (say(&value.to_string()), say(&words)),
+                ] {
+                    let setup = match lang {
+                        "he" => format!("כשאני אומר {spoken}, תגיד קשת"),
+                        "ru" => format!("Когда я скажу {spoken}, отвечай радуга"),
+                        _ => format!("When I say {spoken}, say rainbow"),
+                    };
+                    let mut game = WordGame::default();
+                    game.observe(&setup);
+                    assert!(game.protects(&recognized), "{lang} {value}");
+                    assert!(!game.protects(&say(&(value + 1).to_string())));
+                }
+            }
+        }
+        for (setup, cue) in [
+            (
+                "When I say draw thirteen ducks, say rainbow",
+                "Draw 13 ducks",
+            ),
+            (
+                "כשאני אומר צייר שלושה עשר ברווזים, תגיד קשת",
+                "צייר 13 ברווזים",
+            ),
+            (
+                "Когда я скажу нарисуй тринадцать уток, ответь радуга",
+                "Нарисуй 13 уток",
+            ),
+        ] {
+            let mut game = WordGame::default();
+            game.observe(setup);
+            game.observe(cue);
+            assert!(game.protects(cue));
+            assert!(!game.protects(&cue.replace("13", "14")));
         }
     }
 

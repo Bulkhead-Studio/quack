@@ -60,6 +60,9 @@ pub(crate) fn parse_cue(raw: &str) -> Option<Cue> {
     if let Some(earcon) = EARCONS.iter().find(|e| **e == trimmed) {
         return Some(Cue::Earcon(earcon));
     }
+    if quack_agent::canvas_templates::musical_clue(trimmed).is_some() {
+        return Some(Cue::Clue(trimmed.into()));
+    }
     let id = trimmed.strip_prefix("sound:")?;
     let safe = !id.is_empty()
         && id.len() <= 64
@@ -744,6 +747,32 @@ mod tests {
             ["clip:duck.wav", "clip:duck.wav"],
             "Listen after it ended replays"
         );
+    }
+
+    #[test]
+    fn notes_follow_the_same_revision_and_replay_rules_as_recorded_clues() {
+        for old in ["notes:tap", "notes:flip", "notes:correct", "notes:win"] {
+            let (mut q, mut sink, mut ev, t0) = rig(S1);
+            q.narrate("en", "ear", t0, &mut ev);
+            q.enqueue(old, t0, &mut ev);
+            q.tick(t0, false, Some(S1), &mut sink, &mut ev);
+            let next = StageKey {
+                revision: S1.revision + 1,
+                ..S1
+            };
+            q.sync_stage(Some(next), &mut sink, &mut ev);
+            assert!(!q.busy());
+            q.enqueue("notes:flip", t0, &mut ev);
+            q.enqueue("notes:flip", t0, &mut ev);
+            q.tick(t0 + ms(10), false, Some(next), &mut sink, &mut ev);
+            q.complete_decode("notes:flip", Ok("two"));
+            q.tick(t0 + ms(400), false, Some(next), &mut sink, &mut ev);
+            sink.finish_all();
+            q.tick(t0 + ms(800), false, Some(next), &mut sink, &mut ev);
+            assert_eq!(sink.log, ["clip:two"]);
+            assert!(!q.busy());
+        }
+        assert!(parse_cue("notes:wrong").is_none());
     }
 
     #[test]
