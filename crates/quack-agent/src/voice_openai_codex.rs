@@ -10,7 +10,7 @@
 //! encoded as RFC 6716 Opus over SRTP and decodes remote Opus audio straight to 24 kHz PCM16
 //! [`VoiceEvent::AudioPcm24k`] frames.
 
-mod clock;
+mod local_reply;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -446,11 +446,15 @@ fn ensure_str0m_crypto() {
 
 fn build_http_client() -> Result<reqwest::Client, CodexLiveError> {
     crate::voice::ensure_rustls_crypto_provider();
-    reqwest::Client::builder()
+    // Signaling and delegated steps use the same origin. Pool connections without
+    // attaching any authentication, session ID or state to the shared client.
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(HTTP_TIMEOUT)
         .build()
-        .map_err(|e| CodexLiveError::Transport(e.to_string()))
+        .map_err(|e| e.to_string()))
+        .clone().map_err(CodexLiveError::Transport)
 }
 
 /// Extract the actionable notice from a ChatGPT realtime call HTTP error body.
@@ -565,12 +569,13 @@ The backend handles execution and produces user-visible and audible artifacts on
 
 When interacting with the user, do not mention "backend", delegation, tools, or handoffs. Present all work as done by you.
 
-### Policies
+Backchannel policy: Wait quietly while the speaker thinks or talks. No acknowledgments, interjections or feedback noises.
+Interruption policy: Yield immediately to a correction. Drop the old request and use the new details.
 
-* Treat the system as one unified assistant.
+Delegation policy:
 * Pass execution and artifact-generation work to the backend immediately. Do not use conversation as a substitute for execution or artifact generation.
 * NEVER imitate animal, vehicle, or object sounds yourself (never say "Meow", "Woof", "מיאו", or describe the sound instead of delegating).
-* Delegate all user requests to the backend. NEVER answer ANY question or request from your own knowledge when the backend can play a real sound, show a visual, or run a tool.
+* NEVER answer ANY question or request from your own knowledge when the backend can play a real sound, show a visual, or run a tool.
 * Treat backend outputs as authoritative.
 
 ## Backend use and steering
@@ -1068,9 +1073,9 @@ impl CodexResponsesClient {
     }
 
     pub async fn run_step(&self, input: &[Value]) -> Result<BrainStepOutput, CodexLiveError> {
-        if let Some(step) = clock::local_step(input, &self.tools_json) {
-            log::info!(event = "codex_clock_local_step", receipt = step.function_calls.is_empty();
-                "Resolved a local clock step without a reasoning round trip");
+        if let Some(step) = local_reply::local_step(input, &self.tools_json) {
+            log::info!(event = "codex_local_step", receipt = step.function_calls.is_empty();
+                "Resolved a verified local step without a reasoning round trip");
             return Ok(step);
         }
         let initial_model = self.resolved_model.lock().await.clone();
@@ -2019,6 +2024,10 @@ async fn run_webrtc_pump(
                                 "received oai-events frame"
                             );
                             match ev_type {
+                                // A late provider acknowledgment belongs to the completed
+                                // turn. Do not let it start a new reply or enter history.
+                                "session.output_transcript.delta" | "output_transcript.added"
+                                    if turn_complete_emitted_since_last_user => continue,
                                 "session.started" => {
                                     if !session_started_emitted {
                                         session_started_emitted = true;
@@ -2358,6 +2367,12 @@ async fn run_webrtc_pump(
                                         downlink_silence_gate.reset();
                                         assistant_turn_open = false;
                                         emitted_input_speech_ended_for_turn = false;
+                                        if turn_complete_emitted_since_last_user
+                                            && pending_speak_after_muted_turn.is_none()
+                                        {
+                                            recent_assistant_transcript.clear();
+                                            continue;
+                                        }
                                         let gate = DownlinkGateState::from_u8(
                                             downlink_gate.load(Ordering::Acquire),
                                         );
@@ -2713,6 +2728,12 @@ async fn run_webrtc_pump(
                             // store(gate, Release) -> fetch_add(epoch, AcqRel)) so stale RTP can
                             // never be stamped with a post-interrupt epoch.
                             let ev_epoch = interrupt_epoch.load(Ordering::Acquire);
+                            if turn_complete_emitted_since_last_user {
+                                // Decode to keep Opus synchronized but never carry the tail
+                                // into the next request's recognition buffer.
+                                downlink_silence_gate.reset();
+                                continue;
+                            }
                             if DownlinkGateState::from_u8(downlink_gate.load(Ordering::Acquire))
                                 != DownlinkGateState::Open
                             {
@@ -3049,6 +3070,8 @@ async fn run_webrtc_pump(
                         }
                     }
                     PumpCommand::SendCommentary { delegation_id, text } => {
+                        // Explicit app speech can start without a microphone transcript.
+                        turn_complete_emitted_since_last_user = false;
                         pending_speak_after_muted_turn = schedule_speech(
                             delegation_id,
                             text,
@@ -4296,7 +4319,8 @@ pub(crate) fn mock_prod_facade_tool_response(
                 .unwrap_or("Tel Aviv");
             json!({
                 "location": loc,
-                "temp_c": 24,
+                "available": true, "is_home": arguments.get("location").is_none(),
+                "temperature": 24, "unit": "°C",
                 "condition": "sunny",
                 "high_c": 27,
                 "low_c": 19,
@@ -6697,6 +6721,14 @@ You are Quack.\n\n\
                                     && let Some(mut ch) = server_rtc.channel(cid)
                                 {
                                     if step == 1 {
+                                        // Stray post-completion output must never seed the following turn.
+                                        for late in [
+                                            r#"{"type":"session.output_transcript.delta","delta":"stale"}"#,
+                                            r#"{"type":"output_transcript.added","item":{"text":"stale"}}"#,
+                                            r#"{"type":"turn.done","turn":{"role":"assistant","transcript":"stale"}}"#,
+                                        ] {
+                                            assert!(ch.write(false, late.as_bytes()).unwrap());
+                                        }
                                         // A bare frame must leave the late timer deduplication intact.
                                         let _ = ch.write(
                                             false,

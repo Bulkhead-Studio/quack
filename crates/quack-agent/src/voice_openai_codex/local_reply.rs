@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! Avoid a network reasoning pass for simple local lookups and verified timer receipts.
+//! Clock and temperature still use real declared read tools. Only the model can set
+//! a timer. Compound, missing-data, correction and error cases stay with the model.
+
+use super::{BrainFunctionCall, BrainStepOutput, RECOVERY_BRAIN_NOTE, normalize_utterance_key};
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy)]
+enum Language {
+    English,
+    Hebrew,
+    Russian,
+}
+
+impl Language {
+    fn select(self, options: [&'static str; 3]) -> &'static str {
+        options[match self {
+            Self::English => 0,
+            Self::Hebrew => 1,
+            Self::Russian => 2,
+        }]
+    }
+
+    fn reply_language(self, data: &Value) -> Option<Self> {
+        match data.get("reply_lang") {
+            None => Some(self),
+            Some(tag) => match tag.as_str()? {
+                "en" => Some(Self::English),
+                "he" => Some(Self::Hebrew),
+                "ru" => Some(Self::Russian),
+                _ => None,
+            },
+        }
+    }
+}
+
+fn user_text(item: &Value) -> Option<&str> {
+    if item["role"] != "user" {
+        return None;
+    }
+    let [content] = item["content"].as_array()?.as_slice() else {
+        return None;
+    };
+    (content["type"] == "input_text").then(|| content["text"].as_str())?
+}
+
+fn simple_lookup(key: &str) -> Option<(&'static str, Language)> {
+    let key = ["actually ", "and ", "please ", "רגע ", "подожди ", "а "]
+        .iter()
+        .find_map(|s| key.strip_prefix(*s))
+        .unwrap_or(key);
+    let key = key.strip_suffix(" please").unwrap_or(key);
+    use Language::*;
+    Some(match key {
+        "what time is it"
+        | "what time is it now"
+        | "what s the time"
+        | "tell me the time"
+        | "what is the time"
+        | "what s the time now"
+        | "what is the current time"
+        | "what time is it right now"
+        | "tell me what time it is" => ("clock_now", English),
+        "מה השעה" | "מה השעה עכשיו" | "תגיד לי מה השעה" | "כמה השעה" => {
+            ("clock_now", Hebrew)
+        }
+        "который час"
+        | "сколько времени"
+        | "сколько сейчас времени"
+        | "который сейчас час"
+        | "скажи сколько времени"
+        | "сколько время" => ("clock_now", Russian),
+        "what s the temperature"
+        | "what is the temperature"
+        | "what s the temperature outside"
+        | "what is the temperature outside"
+        | "how warm is it outside"
+        | "how hot is it outside"
+        | "how cold is it outside"
+        | "what s the current temperature" => ("weather", English),
+        "מה הטמפרטורה בחוץ"
+        | "מה הטמפרטורה"
+        | "כמה מעלות"
+        | "כמה מעלות עכשיו"
+        | "כמה מעלות בחוץ"
+        | "וכמה מעלות בחוץ" => ("weather", Hebrew),
+        "сколько градусов на улице"
+        | "сколько градусов сейчас"
+        | "сколько сейчас градусов"
+        | "какая температура на улице"
+        | "сколько градусов" => ("weather", Russian),
+        _ => return None,
+    })
+}
+
+fn format_clock(data: &Value, language: Language) -> Option<String> {
+    let (hour, minute) = data["time_24h"].as_str()?.split_once(':')?;
+    if hour.len() != 2
+        || minute.len() != 2
+        || !hour
+            .bytes()
+            .chain(minute.bytes())
+            .all(|b| b.is_ascii_digit())
+        || hour.parse::<u8>().ok()? > 23
+        || minute.parse::<u8>().ok()? > 59
+    {
+        return None;
+    }
+    let prefix = language.select(["It's", "השעה", "Сейчас"]);
+    Some(format!("{prefix} {}:{minute}.", hour.parse::<u8>().ok()?))
+}
+
+fn format_temperature(data: &Value, language: Language) -> Option<String> {
+    if data["available"] != true || data["is_home"] != true {
+        return None;
+    }
+    let temperature = data["temperature"].as_f64()?;
+    if !(-150.0..=180.0).contains(&temperature) {
+        return None;
+    }
+    let unit = match data["unit"].as_str()? {
+        "°C" => "°C",
+        "°F" => "°F",
+        _ => return None,
+    };
+    let prefix = language.select(["It's", "בחוץ", "На улице"]);
+    Some(format!("{prefix} {}{unit}.", temperature.round() as i32))
+}
+
+// No model bypass for mutations. Confirm one successful anonymous countdown
+// after the returned duration agrees with the model's actual submitted call.
+fn timer_ack(key: &str, args: &Value, data: &Value) -> Option<String> {
+    let timer = &data["timer"];
+    if args["action"] != "set"
+        || args.get("label").is_some()
+        || timer["id"].as_str()?.trim().is_empty()
+        || timer["duration_secs"] != args["duration_secs"]
+    {
+        return None;
+    }
+    let secs = timer["duration_secs"].as_u64()?;
+    if !(1..=86_400).contains(&secs) || key.split_whitespace().count() > 9 {
+        return None;
+    }
+    let words: Vec<_> = key.split_whitespace().collect();
+    let (lang, units) = match words.as_slice() {
+        ["set" | "start", "a" | "the", "timer", ..] | ["set" | "start", "timer", ..] => (
+            Language::English,
+            &["minute", "minutes", "second", "seconds", "hour", "hours"][..],
+        ),
+        ["תפעיל" | "שים" | "הפעל" | "תתחיל", "טיימר", ..] => (
+            Language::Hebrew,
+            &["דקה", "דקות", "שניות", "שעה", "שעות"][..],
+        ),
+        ["поставь" | "установи" | "запусти", "таймер", ..] => (
+            Language::Russian,
+            &[
+                "секунд",
+                "секунды",
+                "секунду",
+                "минут",
+                "минуты",
+                "минуту",
+                "час",
+                "часа",
+                "часов",
+            ][..],
+        ),
+        _ => return None,
+    };
+    if !units.contains(words.last()?)
+        || words.iter().any(|w| {
+            matches!(
+                *w,
+                "and" | "then" | "also" | "и" | "потом" | "וגם" | "ואז" | "עוד" | "но" | "but"
+            )
+        })
+    {
+        return None;
+    }
+    let lang = lang.reply_language(data)?;
+    let (n, unit) = if secs % 3600 == 0 {
+        (secs / 3600, ["hours", "שעות", "ч."])
+    } else if secs % 60 == 0 {
+        (secs / 60, ["minutes", "דקות", "мин."])
+    } else {
+        (secs, ["seconds", "שניות", "сек."])
+    };
+    // Leave complex durations and singular forms to natural language generation.
+    if n == 1 || n > 59 {
+        return None;
+    }
+    let start = lang.select(["Timer set for", "הפעלתי טיימר ל־", "Таймер на"]);
+    Some(format!("{start} {n} {}", lang.select(unit)))
+}
+
+pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOutput> {
+    let (messages, receipt) = match input {
+        [prefix @ .., call, output]
+            if call["type"] == "function_call"
+                && output["type"] == "function_call_output"
+                && call["call_id"].as_str().is_some_and(|s| !s.is_empty())
+                && call["call_id"] == output["call_id"] =>
+        {
+            (prefix, Some((call, output)))
+        }
+        _ => (input, None),
+    };
+    let (last, before) = messages.split_last()?;
+    let mut request = user_text(last)?;
+    if request == RECOVERY_BRAIN_NOTE {
+        request = user_text(before.last()?)?;
+    }
+    let key = normalize_utterance_key(request);
+    let declared = |name: &str| tools.iter().any(|t| t["name"] == name);
+    if let Some((call, output)) = receipt {
+        let name = call["name"].as_str()?;
+        if !declared(name) {
+            return None;
+        }
+        let data: Value = serde_json::from_str(output["output"].as_str()?).ok()?;
+        if data.get("ok").is_some_and(|ok| ok != true)
+            || data.get("error").is_some()
+            || data.get("status").is_some()
+            || crate::voice::is_silent_tool_response_payload(&data)
+        {
+            return None;
+        }
+        let args: Value = serde_json::from_str(call["arguments"].as_str()?).ok()?;
+        let text = if name == "timer" {
+            timer_ack(&key, &args, &data)?
+        } else {
+            let (tool, lang) = simple_lookup(&key)?;
+            if name != tool {
+                return None;
+            }
+            let language = lang.reply_language(&data)?;
+            match tool {
+                "clock_now" if args == json!({}) => format_clock(&data, language)?,
+                "weather" if args == json!({"action":"get"}) => {
+                    format_temperature(&data, language)?
+                }
+                _ => return None,
+            }
+        };
+        return Some(BrainStepOutput {
+            spoken_text: text,
+            ..Default::default()
+        });
+    }
+    let (name, _) = simple_lookup(&key)?;
+    if !declared(name) {
+        return None;
+    }
+    let arguments = if name == "weather" {
+        json!({"action":"get"})
+    } else {
+        json!({})
+    };
+    Some(BrainStepOutput {
+        function_calls: vec![BrainFunctionCall {
+            call_id: format!("local_{}", uuid::Uuid::new_v4().simple()),
+            name: name.into(),
+            raw_arguments: arguments.to_string(),
+            arguments,
+        }],
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    fn message(text: &str) -> Value {
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
+    }
+
+    #[tokio::test]
+    async fn clock_replay_only_answers_verified_local_time_in_the_requested_language() {
+        let client = CodexResponsesClient::new(
+            "no-network".into(),
+            "fixture".into(),
+            "offline".into(),
+            "test".into(),
+            &[ToolDefinition::new("clock_now")],
+        );
+        for (request, expected) in [
+            ("What time is it?", "It's 9:05."),
+            ("מה השעה עכשיו?", "השעה 9:05."),
+            ("Сколько сейчас времени?", "Сейчас 9:05."),
+        ] {
+            let mut input = vec![message(request), message(RECOVERY_BRAIN_NOTE)];
+            let call = client
+                .run_step(&input)
+                .await
+                .expect("local time must not call the network");
+            assert!(call.spoken_text.is_empty());
+            assert_eq!(call.function_calls.len(), 1);
+            let fc = &call.function_calls[0];
+            assert_eq!(fc.name, "clock_now");
+            assert_eq!(fc.arguments, json!({}));
+            input.push(json!({"type":"function_call","call_id":fc.call_id,"name":fc.name,"arguments":"{}"}));
+            input.push(json!({"type":"function_call_output","call_id":fc.call_id,"output":r#"{"time_24h":"09:05"}"#}));
+            let reply = client.run_step(&input).await.unwrap();
+            assert_eq!(reply.spoken_text, expected);
+            assert!(reply.function_calls.is_empty());
+            for bad in [
+                r#"{"ok":false,"time_24h":"09:05"}"#,
+                r#"{"time_24h":"99:66"}"#,
+                r#"{"time_24h":"09:05 extra"}"#,
+                r#"{"error":"no time"}"#,
+            ] {
+                input.last_mut().unwrap()["output"] = json!(bad);
+                assert!(client.run_step(&input).await.is_err());
+            }
+        }
+        for question in [
+            "What time is it in Paris?",
+            "What time is it and what's the date?",
+            "Don't tell me the time",
+            "Сколько времени до утра?",
+            "מה השעה בלונדון?",
+            "Set a timer",
+            "What time is my next alarm?",
+            "",
+        ] {
+            assert!(client.run_step(&[message(question)]).await.is_err());
+        }
+        let no_clock = CodexResponsesClient::new(
+            "no-network".into(),
+            "fixture".into(),
+            "offline".into(),
+            "test".into(),
+            &[],
+        );
+        assert!(
+            no_clock
+                .run_step(&[message("What time is it?")])
+                .await
+                .is_err()
+        );
+    }
+
+    fn receipt(request: &str, name: &str, args: Value, data: Value) -> Vec<Value> {
+        vec![
+            message(request),
+            json!({"type":"function_call","call_id":"fixture","name":name,"arguments":args.to_string()}),
+            json!({"type":"function_call_output","call_id":"fixture","output":data.to_string()}),
+        ]
+    }
+
+    #[test]
+    fn only_matching_simple_temperature_readings_take_the_short_path() {
+        let tools = [json!({"name":"weather"}), json!({"name":"clock_now"})];
+        for (question, reply) in [
+            ("How cold is it outside?", "It's -2°C."),
+            ("כמה מעלות עכשיו?", "בחוץ -2°C."),
+            ("Сколько сейчас градусов?", "На улице -2°C."),
+        ] {
+            let read = super::local_step(&[message(question)], &tools).unwrap();
+            assert_eq!(read.function_calls.len(), 1);
+            assert_eq!(read.function_calls[0].name, "weather");
+            let args = &read.function_calls[0].arguments;
+            assert_eq!(args, &json!({"action":"get"}));
+            let data = json!({"temperature":-2.3,"unit":"°C","available":true,"is_home":true});
+            let mut input = receipt(question, "weather", args.clone(), data.clone());
+            assert_eq!(
+                super::local_step(&input, &tools).unwrap().spoken_text,
+                reply
+            );
+            input[2]["call_id"] = json!("stale");
+            assert!(super::local_step(&input, &tools).is_none());
+            for (key, value) in [
+                ("available", json!(false)),
+                ("temperature", json!("22")),
+                ("unit", json!("K")),
+                ("is_home", json!(false)),
+                ("silent_ack", json!(true)),
+                ("reply_lang", json!("other")),
+                ("ok", json!(false)),
+            ] {
+                let mut wrong = data.clone();
+                wrong[key] = value;
+                assert!(
+                    super::local_step(&receipt(question, "weather", args.clone(), wrong), &tools)
+                        .is_none()
+                );
+            }
+        }
+        for other in [
+            "How cold will it be?",
+            "How warm is it in Paris?",
+            "What's the temperature in here?",
+            "Что с погодой завтра?",
+            "מה הטמפרטורה במזגן?",
+            "What time is it in London?",
+        ] {
+            assert!(super::local_step(&[message(other)], &tools).is_none());
+        }
+    }
+
+    #[test]
+    fn timer_acknowledgment_never_creates_a_timer_or_claims_an_unverified_duration() {
+        let tools = [json!({"name":"timer"})];
+        let args = json!({"action":"set","duration_secs":300});
+        let data = json!({"timer":{"id":"mock","duration_secs":300}});
+        for (request, language) in [
+            (
+                "Start a timer for five minutes.",
+                crate::TranscriptClass::En,
+            ),
+            ("שים טיימר לחמש דקות.", crate::TranscriptClass::He),
+            ("Установи таймер на пять минут.", crate::TranscriptClass::Ru),
+        ] {
+            assert!(super::local_step(&[message(request)], &tools).is_none());
+            let input = receipt(request, "timer", args.clone(), data.clone());
+            let response = super::local_step(&input, &tools).unwrap();
+            assert_eq!(
+                crate::classify_transcript_script(&response.spoken_text),
+                language
+            );
+            assert!(response.spoken_text.contains('5') && response.function_calls.is_empty());
+            assert!(super::local_step(&input, &[]).is_none());
+            for failed in [
+                json!({"timer":{"id":"old","duration_secs":10}}),
+                json!({"ok":false}),
+                json!({"error":"failed"}),
+                json!({"timer":{"duration_secs":300}}),
+            ] {
+                assert!(
+                    super::local_step(&receipt(request, "timer", args.clone(), failed), &tools)
+                        .is_none()
+                );
+            }
+        }
+        for request in [
+            "Cancel the timer",
+            "Set a timer for five minutes and another for two minutes",
+            "Set a timer for five minutes and tell me a joke",
+            "No, I meant 10 minutes",
+        ] {
+            assert!(
+                super::local_step(
+                    &receipt(request, "timer", args.clone(), data.clone()),
+                    &tools
+                )
+                .is_none()
+            );
+        }
+    }
+}
