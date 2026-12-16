@@ -14545,6 +14545,51 @@ mod tests {
             .unwrap();
         let member_tok = member_claim["token"].as_str().unwrap().to_string();
 
+        // Only the owner can pick a generator. Exercise the same TouchUi
+        // requests the real Companion uses, including the settings read-back.
+        let voice = rt.ctx.settings.get().voice_provider;
+        for (before, pin) in [("auto", "xai"), ("xai", "auto")] {
+            let current: Value = client
+                .get(format!("{base}/api/state"))
+                .bearer_auth(&owner_tok)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(current["settings"]["settings"]["image_provider"], before);
+            let chosen: Value = client
+                .post(format!("{base}/api/tool"))
+                .bearer_auth(&owner_tok)
+                .json(&json!({"tool":"settings.patch","args":{"image_provider":pin}}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(chosen["ok"], true);
+            let undone: Value = client
+                .post(format!("{base}/api/tool"))
+                .bearer_auth(&member_tok)
+                .json(&json!({"tool":"settings.undo","args":{}}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(undone["ok"], true);
+            let after = rt.ctx.settings.get();
+            assert_eq!(json!(after.image_provider), pin);
+            assert_eq!(after.voice_provider, voice);
+        }
+
         // 1. Owner sets monthly credit budget ($10, reset day 15) via POST /api/usage/budget.
         let set_resp = client
             .post(format!("{base}/api/usage/budget"))

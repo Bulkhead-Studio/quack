@@ -982,7 +982,6 @@ fn default_true() -> bool {
 
 // Installation settings and legacy pack controls remain available to maintenance tools.
 pub(crate) const MAINTENANCE_SETTINGS: &[&str] = &[
-    "image_provider",
     "active_character_id",
     "lead_character_id",
     "disabled_characters",
@@ -1930,9 +1929,10 @@ impl SettingsStore {
                     return Err("restoring installation or pack settings requires a maintainer".into());
                 }
             }
-            // Owner-only API credit budget & voice provider settings are never reverted by `settings.undo`.
+            // Preserve the owner's budget and provider choices across all undo requests.
             previous.monthly_budget_usd = g.current.monthly_budget_usd;
             previous.budget_reset_day = g.current.budget_reset_day;
+            previous.image_provider = g.current.image_provider;
             previous.voice_provider = g.current.voice_provider.clone();
             previous.voice_provider_explicit = g.current.voice_provider_explicit;
             previous.codex_voice = g.current.codex_voice.clone();

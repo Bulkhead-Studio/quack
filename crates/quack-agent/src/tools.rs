@@ -13239,9 +13239,13 @@ mod tests {
             assert_eq!(original.home_overrides, settings.home_overrides);
         }
         assert!(
-            !rt.invoke(CallerPrincipal::FamilyVoice, "settings.undo", json!({}))
+            rt.invoke(CallerPrincipal::FamilyVoice, "settings.undo", json!({}))
                 .await
                 .ok
+        );
+        assert_eq!(
+            rt.ctx.settings.get().image_provider,
+            ImageProviderChoice::Xai
         );
         let reopened = SettingsStore::open(dir.path()).unwrap();
         assert_eq!(reopened.get().image_provider, ImageProviderChoice::Xai);

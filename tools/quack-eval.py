@@ -70,6 +70,7 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "canvas::",
     "canvas_templates::",
     "tools::tests::image_provider_is_local_to_the_display_",
+    "companion::tests::api_usage_state_diagnostics_and_owner_only_budget_controls",
     "cloud_media::xai::",
     "cloud_media::tests::gemini_",
     "cloud_media::tests::visual_critic",
