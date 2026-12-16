@@ -183,6 +183,8 @@ pub struct HealthShaRollup {
     pub pcm24k_zero_dropout_count: u64,
     pub self_echo_count: u64,
     pub duplicate_tts_count: u64,
+    #[serde(default)]
+    pub repeated_unprompted_reply_count: u64,
     pub out_of_household_asr_count: u64,
     pub empty_said_reply_count: u64,
     pub voice_sound_overlap_count: u64,
@@ -245,6 +247,8 @@ pub struct HealthScorecard {
     pub pcm24k_zero_dropout_count: u64,
     pub self_echo_count: u64,
     pub duplicate_tts_count: u64,
+    #[serde(default)]
+    pub repeated_unprompted_reply_count: u64,
     pub out_of_household_asr_count: u64,
     pub empty_said_reply_count: u64,
     pub voice_sound_overlap_count: u64,
@@ -304,6 +308,18 @@ fn normalize_text_words(input: &str) -> Vec<String> {
         words.push(current);
     }
     words
+}
+
+/// Compare complete ordered replies. Set overlap would confuse a correction
+/// or a shorter answer with a repeated recording.
+pub fn unprompted_repeat(previous: &str, current: &str, trace: &TurnTrace) -> bool {
+    if trace.trigger.as_deref() != Some("followup") || trace.saw_input_transcript
+        || trace.first_audio_ms.is_none() || previous.is_empty() || current.is_empty()
+    {
+        return false;
+    }
+    let words = normalize_text_words(current);
+    !words.is_empty() && normalize_text_words(previous) == words
 }
 
 fn char_trigrams(text: &str) -> HashSet<String> {
@@ -1321,6 +1337,7 @@ fn compute_rollup(
     let mut pcm24k_zero_dropout_count: u64 = 0;
     let mut self_echo_count: u64 = 0;
     let mut duplicate_tts_count: u64 = 0;
+    let mut repeated_unprompted_reply_count = 0;
     let mut out_of_household_asr_count: u64 = 0;
     let mut empty_said_reply_count: u64 = 0;
     let mut voice_sound_overlap_count: u64 = 0;
@@ -1344,6 +1361,7 @@ fn compute_rollup(
     let mut pcm24k_zero_turns = SampleTurns::default();
     let mut self_echo_turns = SampleTurns::default();
     let mut duplicate_tts_turns = SampleTurns::default();
+    let mut repeated_reply_turns = SampleTurns::default();
     let mut ooh_asr_turns = SampleTurns::default();
     let mut empty_said_turns = SampleTurns::default();
     let mut overlap_turns = SampleTurns::default();
@@ -1396,6 +1414,10 @@ fn compute_rollup(
             self_echo_turns.push(trace);
         }
 
+        if trace.repeated_unprompted_reply {
+            repeated_unprompted_reply_count += 1;
+            repeated_reply_turns.push(trace);
+        }
         if trace.duplicate_tts_phrase {
             duplicate_tts_count += 1;
             duplicate_tts_turns.push(trace);
@@ -1643,6 +1665,15 @@ fn compute_rollup(
         ));
     }
 
+    if repeated_unprompted_reply_count > 0 {
+        hard_violations.push(make_violation(
+            "repeated_unprompted_reply",
+            "hard",
+            repeated_unprompted_reply_count,
+            format!("{repeated_unprompted_reply_count} repeated replies without a fresh request"),
+            repeated_reply_turns,
+        ));
+    }
     if duplicate_tts_count > 0 {
         hard_violations.push(make_violation(
             "duplicate_tts_phrase",
@@ -1961,6 +1992,7 @@ fn compute_rollup(
         pcm24k_zero_dropout_count,
         self_echo_count,
         duplicate_tts_count,
+        repeated_unprompted_reply_count,
         out_of_household_asr_count,
         empty_said_reply_count,
         voice_sound_overlap_count,
@@ -2074,6 +2106,7 @@ pub fn evaluate_health_window(
         pcm24k_zero_dropout_count: overall.pcm24k_zero_dropout_count,
         self_echo_count: overall.self_echo_count,
         duplicate_tts_count: overall.duplicate_tts_count,
+        repeated_unprompted_reply_count: overall.repeated_unprompted_reply_count,
         out_of_household_asr_count: overall.out_of_household_asr_count,
         empty_said_reply_count: overall.empty_said_reply_count,
         voice_sound_overlap_count: overall.voice_sound_overlap_count,
@@ -2161,6 +2194,11 @@ fn invariant_spec_for_code(code: &str) -> Value {
         "self_echo" => json!({
             "metric": "self_echo_count",
             "assertion": format!("self_echo_count == 0 (all turns self_echo_ratio < {SELF_ECHO_THRESHOLD})"),
+            "max_allowed": 0,
+        }),
+        "repeated_unprompted_reply" => json!({
+            "metric": "repeated_unprompted_reply_count",
+            "assertion": "repeated_unprompted_reply_count == 0",
             "max_allowed": 0,
         }),
         "duplicate_tts_phrase" => json!({
@@ -2913,6 +2951,30 @@ mod tests {
             assert_eq!(he.ttfa_p50_ms, Some(expected_ttfa), "{server:?} {legacy:?}");
             assert_eq!(he.end_of_speech_p50_ms, server.or(legacy));
         }
+    }
+
+    #[test]
+    fn repeated_replies_are_distinct_from_stuttering_within_a_turn() {
+        let mut t = ActiveTurnTimer::start(1, 1);
+        t.trace.trigger = Some("followup".into());
+        assert!(!unprompted_repeat("A bell", "A bell", &t.trace));
+        t.mark_first_audio();
+        for (previous, current) in [
+            ("A bell", "A BELL!"), ("הנה ציפור", "הנה ציפור!"), ("Вот птица", "Вот птица."),
+        ] {
+            assert!(unprompted_repeat(previous, current, &t.trace));
+        }
+        assert!(!unprompted_repeat("A bell", "A bell rang", &t.trace));
+        assert!(!unprompted_repeat("A bell", "Bell a", &t.trace));
+        t.trace.saw_input_transcript = true;
+        assert!(!unprompted_repeat("A bell", "A bell", &t.trace));
+        t.trace.saw_input_transcript = false;
+        t.trace.repeated_unprompted_reply = unprompted_repeat("A bell", "A bell!", &t.trace);
+        let card = evaluate_health_window(&[t.finish("ok")], &[], None, 1.0);
+        assert_eq!(card.duplicate_tts_count, 0);
+        assert_eq!(card.repeated_unprompted_reply_count, 1);
+        assert!(card.hard_violations.iter().any(|v| v.code == "repeated_unprompted_reply"));
+        assert!(!serde_json::to_string(&card).unwrap().contains("bell"));
     }
 
     #[test]

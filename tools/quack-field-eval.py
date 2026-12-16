@@ -191,7 +191,7 @@ def issues(t):
         value = t.get(key)
         if value is not None and (type(value) is not int or not 0 <= value < 2**64):
             raise ValueError
-    for key in ("local_barge_in_retracted", "duplicate_tts_phrase", "wedged_resume_triggered",
+    for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "wedged_resume_triggered",
                 "saw_input_transcript", "unrecognized_reply_blocked"):
         if type(t.get(key, False)) is not bool:
             raise ValueError
@@ -200,7 +200,7 @@ def issues(t):
     for key in ("voice_sound_overlap", "mic_open_during_sound"):
         if t.get(key + "_ms"):
             c[key] = 1
-    for key in ("local_barge_in_retracted", "duplicate_tts_phrase"):
+    for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase"):
         if t.get(key):
             c[key] = 1
     if t.get("wedged_resume_triggered") or "wedged" in (t.get("resume_fallback_reason") or "").lower():
@@ -274,7 +274,7 @@ def choose_scene(turn, counters):
     tools = {t.get("tool") for t in turn.get("tools", [])}
     if "false_wake" in counters:
         return 6, "quiet-none"
-    if counters.keys() & {"audible_empty_said_reply", "empty_said_reply",
+    if counters.keys() & {"audible_empty_said_reply", "empty_said_reply", "repeated_unprompted_reply",
                            "wedged_resume_without_transcript", "self_echo"}:
         return 5, f"kitchen-{lang}"
     if "music.play" in tools:
@@ -522,11 +522,12 @@ def self_test():
                    status="not_addressed", unrecognized_reply_blocked=True, recognition_wait_ms=800)
     plays = dict(base, voice_model_id=xai, session_id=9, input_transcript_class="en",
                  tools=[dict(tool="music.play", ok=True, duration_ms=2150)])
-    batch = [clean_turn, empty, empty, blocked, dict(empty, session_id=8), late, plays]
+    batch = [clean_turn, empty, dict(empty, repeated_unprompted_reply=True), blocked, dict(empty, session_id=8), late, plays]
     for index, row in enumerate(batch):
         batch[index] = dict(row, started_at=f"2026-01-01T23:00:{index:02d}Z")
     stats = summarize(json.dumps(batch[::-1]), 7200, now)["groups"][0]
     check.assertEqual(stats["counters"]["audible_empty_said_reply"], 3)
+    check.assertEqual(stats["counters"]["repeated_unprompted_reply"], 1)
     check.assertEqual(stats["counters"]["slow_spoken_reply"], 1)
     check.assertEqual(stats["counters"]["reply_language_mismatch"], 1)
     q = stats["quality"]

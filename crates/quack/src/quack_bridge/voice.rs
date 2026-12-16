@@ -3619,6 +3619,7 @@ impl QuackApplianceController {
             let mut resume_temporarily_unavailable = false;
             let mut pcm24k_zero_dropout_triggered = false;
             let mut last_assistant_output = String::new();
+            let mut previous_reply_audible = false;
             let mut last_assistant_playback_ended_at: Option<Instant> = None;
             let mut turn_self_echo_ratio: f32 = 0.0;
             let mut self_echo_suppressed_in_turn = false;
@@ -6371,6 +6372,7 @@ impl QuackApplianceController {
                             timer.trace.dropped_pcm_frames = take_turn_dropped_pcm();
                             timer.trace.go_away = go_away_received;
                             let interrupted_echo_ratio = std::mem::take(&mut turn_self_echo_ratio);
+                            previous_reply_audible = false;
                             let interrupted_self_echo =
                                 std::mem::take(&mut self_echo_suppressed_in_turn);
                             let _ = stamp_turn_transcript_telemetry(
@@ -6706,6 +6708,8 @@ impl QuackApplianceController {
                             if std::mem::take(&mut resume_temporarily_unavailable) {
                                 runtime.ctx.clear_resume_token();
                             }
+                            let prompted = proactive_prompt_sent_in_turn || awaiting_unvoiced_tool_rotation_reply
+                                || admission == Admission::NativeRequest;
                             provider_turn = provider_turn.wrapping_add(1);
                             admission = Admission::Pending;
                             asked_a_question = answer.trim_end().ends_with('?');
@@ -6727,6 +6731,13 @@ impl QuackApplianceController {
                                 has_prev_output,
                                 local_barge_in_retracted_bg.swap(false, Ordering::AcqRel),
                             );
+                            timer.trace.repeated_unprompted_reply = !prompted && previous_reply_audible
+                                && quack_agent::health::unprompted_repeat(
+                                    &last_assistant_output, &answer, &timer.trace,
+                                );
+                            previous_reply_audible = timer.trace.first_audio_ms.is_some()
+                                && !answer.trim().is_empty() && !meta_asr_suppressed_turn
+                                && !post_tool_output_suppressed;
                             let this_turn_draining = playback_pending
                                 && audio_drain_rx.is_none()
                                 && timer.trace.first_audio_ms.is_some();

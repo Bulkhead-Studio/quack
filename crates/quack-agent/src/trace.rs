@@ -354,6 +354,10 @@ pub struct TurnTrace {
     pub self_echo_ratio: Option<f32>,
     #[serde(default)]
     pub duplicate_tts_phrase: bool,
+    /// Same spoken answer in consecutive turns with no fresh request.
+    /// The comparison happens in memory. No text or fingerprint is retained.
+    #[serde(default)]
+    pub repeated_unprompted_reply: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_transcript_class: Option<TranscriptClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,6 +555,7 @@ impl ActiveTurnTimer {
                 wake_feedback: None,
                 self_echo_ratio: None,
                 duplicate_tts_phrase: false,
+                repeated_unprompted_reply: false,
                 input_transcript_class: None,
                 output_transcript_class: None,
                 saw_input_transcript: false,
