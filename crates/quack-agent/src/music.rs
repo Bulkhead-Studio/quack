@@ -44,6 +44,9 @@ use crate::youtube::{
     read_bounded_json,
 };
 
+mod selection;
+use selection::Source;
+
 pub const DEFAULT_SPOTIFY_ZEROCONF_PORT: u16 = 57621;
 pub const DEFAULT_SPOTIFY_AUTH_URL: &str = "https://accounts.spotify.com/authorize";
 pub const DEFAULT_SPOTIFY_TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
@@ -62,6 +65,8 @@ pub enum MusicError {
     ProviderNotFound(String),
     #[error("no music providers enabled")]
     NoProviders,
+    #[error("no confident music match")]
+    NoConfidentMatch,
     #[error("invalid music provider configuration: {0}")]
     InvalidConfig(String),
     #[error("account not found: {0}")]
@@ -112,6 +117,11 @@ impl MusicError {
                 "no_providers",
                 false,
                 "Enable Spotify, YouTube Music, or a Music Plugin in settings.".into(),
+            ),
+            Self::NoConfidentMatch => (
+                "no_confident_match",
+                false,
+                "Ask for the song title and artist before trying again.".into(),
             ),
             Self::Unsupported { detail, .. } => ("unsupported_operation", false, detail.clone()),
             Self::Backend(msg) => ("backend_error", true, msg.clone()),
@@ -3538,7 +3548,7 @@ impl MusicService {
     }
 
     fn resolve_pinned_ogg_for_track(&self, track: &MusicTrack) -> Option<PathBuf> {
-        if track.provider_kind == MusicProviderKind::YouTube {
+        if track.provider_kind != MusicProviderKind::YouTubeMusic {
             return None;
         }
         self.pinned_audio_cache()
@@ -3550,37 +3560,14 @@ impl MusicService {
         query: &str,
         provider: &dyn MusicProvider,
     ) -> Option<(MusicTrack, PathBuf)> {
-        if provider.kind() != MusicProviderKind::YouTubeMusic {
+        if provider.kind() != MusicProviderKind::YouTubeMusic || query.trim().is_empty() {
             return None;
         }
         let cache = self.pinned_audio_cache()?;
-        let norm_q = TrackMemoryCache::normalize_query(query);
-        if norm_q.is_empty() {
-            return None;
-        }
-        let policy = self.policy_store();
-        for entry in cache.list() {
-            if let Some(ref p) = policy
-                && !p.is_channel_allowed(entry.channel_id.as_deref())
-            {
-                continue;
-            }
-            let id_match = entry.id.eq_ignore_ascii_case(query.trim());
-            let title_norm = TrackMemoryCache::normalize_query(&entry.title);
-            let combined_norm =
-                TrackMemoryCache::normalize_query(&format!("{} {}", entry.title, entry.artist));
-            let text_match = norm_q.len() >= 2
-                && (title_norm == norm_q
-                    || combined_norm == norm_q
-                    || title_norm.contains(&norm_q)
-                    || combined_norm.contains(&norm_q));
-            if !id_match && !text_match {
-                continue;
-            }
-            let Some(local_path) = cache.resolve_local_ogg(&entry.id) else {
-                continue;
-            };
-            let track = MusicTrack {
+        let tracks = cache
+            .list()
+            .into_iter()
+            .map(|entry| MusicTrack {
                 track_id: entry.id.clone(),
                 provider_id: provider.id().to_string(),
                 provider_kind: provider.kind(),
@@ -3591,10 +3578,32 @@ impl MusicService {
                 duration_ms: None,
                 cover_url: Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", entry.id)),
                 play_uri: format!("https://music.youtube.com/watch?v={}", entry.id),
-            };
-            return Some((track, local_path));
-        }
-        None
+            })
+            .filter(|track| self.is_track_allowed_by_policy(track))
+            .collect();
+        // Verify only likely matches, in rank order. A broken file must not mask a valid pin.
+        selection::ranked(query, Source::Pinned, tracks)
+            .into_iter()
+            .find_map(|track| {
+                cache
+                    .resolve_local_ogg(&track.track_id)
+                    .map(|path| (track, path))
+            })
+    }
+
+    fn cached_music_match(
+        &self,
+        query: &str,
+        provider: &dyn MusicProvider,
+        source: Source,
+        mut tracks: Vec<MusicTrack>,
+    ) -> Option<MusicTrack> {
+        tracks.retain(|track| {
+            track.provider_kind == provider.kind()
+                && track.provider_id == provider.id()
+                && self.is_track_allowed_by_policy(track)
+        });
+        selection::ranked(query, source, tracks).into_iter().next()
     }
 
     fn resolve_youtube_audio_resolver(
@@ -5227,10 +5236,12 @@ impl MusicService {
         let Ok(fresh_acc) = self.ensure_fresh_account(provider.as_ref(), account).await else {
             return;
         };
-        let Ok(mut tracks) = provider.search(trimmed, 3, fresh_acc.as_ref()).await else {
+        let limit = selection::search_limit(provider.kind());
+        let Ok(mut tracks) = provider.search(trimmed, limit, fresh_acc.as_ref()).await else {
             return;
         };
         tracks.retain(|t| self.is_track_allowed_by_policy(t));
+        let tracks = selection::ranked(trimmed, Source::Prefetch, tracks);
         if tracks.is_empty() {
             return;
         }
@@ -5564,16 +5575,15 @@ impl MusicService {
             && let Some(hit) =
                 self.prefetch_cache
                     .get(query, provider.id(), account_id, Instant::now())
-            && let Some(t) = hit
-                .tracks
-                .into_iter()
-                .find(|t| self.is_track_allowed_by_policy(t))
+            && let Some(t) =
+                self.cached_music_match(query, provider.as_ref(), Source::Prefetch, hit.tracks)
         {
             t
         } else if recent.is_none()
             && let Some(ref cache) = self.track_cache
-            && let Some(t) = cache.lookup(query, provider.id(), now_epoch() as i64)
-            && self.is_track_allowed_by_policy(&t)
+            && let Some(hit) = cache.lookup(query, provider.id(), now_epoch() as i64)
+            && let Some(t) =
+                self.cached_music_match(query, provider.as_ref(), Source::Memory, vec![hit])
         {
             t
         } else if recent.is_none()
@@ -5583,14 +5593,30 @@ impl MusicService {
             pinned_ogg_path = Some(local_path);
             pinned_track
         } else {
+            let limit = if recent.is_some() {
+                5
+            } else {
+                selection::search_limit(provider.kind())
+            };
             let mut tracks = provider
-                .search(query, 5, fresh_account.as_ref())
-                .await?
-                .into_iter()
-                .filter(|t| self.is_track_allowed_by_policy(t));
+                .search(query, limit, fresh_account.as_ref())
+                .await?;
+            tracks.retain(|t| self.is_track_allowed_by_policy(t));
+            if tracks.is_empty()
+                && is_youtube_provider(provider.kind())
+                && self.policy_store().is_some_and(|p| p.is_kids_mode_active())
+            {
+                return Err(MusicError::Unavailable(
+                    "No allowlisted tracks found in Kids Mode".into(),
+                ));
+            }
             match recent {
-                None => tracks.next(),
+                None => selection::ranked(query, Source::Catalog, tracks)
+                    .into_iter()
+                    .next()
+                    .ok_or(MusicError::NoConfidentMatch)?,
                 Some(recent) => tracks
+                    .into_iter()
                     .enumerate()
                     .max_by_key(|(index, track)| {
                         let key = format!("{} {}", track.title, track.artist)
@@ -5601,24 +5627,9 @@ impl MusicService {
                         let age = recent.iter().position(|previous| previous == &key);
                         (age.unwrap_or(usize::MAX), std::cmp::Reverse(*index))
                     })
-                    .map(|(_, track)| track),
+                    .map(|(_, track)| track)
+                    .ok_or_else(|| MusicError::Backend("No music found for discovery".into()))?,
             }
-            .ok_or_else(|| {
-                if is_youtube_provider(provider.kind())
-                    && self
-                        .policy_store()
-                        .is_some_and(|p| p.is_kids_mode_active())
-                {
-                    MusicError::Unavailable(
-                        "No allowlisted tracks found in Kids Mode".into(),
-                    )
-                } else {
-                    MusicError::Backend(format!(
-                        "no results for '{query}' on {}",
-                        provider.display_name()
-                    ))
-                }
-            })?
         };
         if !self.is_track_allowed_by_policy(&track) {
             return Err(MusicError::Unavailable(
@@ -7674,6 +7685,170 @@ mod tests {
         let (track, _, _) = service.play("Second Song", None, None).await.unwrap();
         assert_eq!(track.track_id, "fixture:b");
         server.await.unwrap();
+    }
+
+    fn catalog_track(id: &str, title: &str, artist: &str) -> MusicTrack {
+        MusicTrack {
+            track_id: id.into(),
+            provider_id: "youtube_music".into(),
+            provider_kind: MusicProviderKind::YouTubeMusic,
+            title: title.into(),
+            artist: artist.into(),
+            channel_id: Some("UCQuackFixture0000000001".into()),
+            album: Some("Lantern".into()),
+            duration_ms: Some(193_000),
+            cover_url: None,
+            play_uri: format!("https://music.youtube.com/watch?v={id}"),
+        }
+    }
+
+    fn offline_catalog(dir: &Path, tracks: Vec<MusicTrack>) -> MusicService {
+        let mut provider = YouTubeMusicProvider::with_fixture_fallback(
+            MusicSourceConfig {
+                kind: MusicProviderKind::YouTubeMusic,
+                ..Default::default()
+            },
+            true,
+        );
+        provider.fixture_tracks = tracks;
+        MusicService::with_providers(
+            vec![Arc::new(provider)],
+            Arc::new(MusicAccountStore::open(dir).unwrap()),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn explicit_music_rechecks_prefetch_and_replaces_a_repeated_wrong_play() {
+        let dir = tempfile::tempdir().unwrap();
+        let query = "Lantern Mira Vale";
+        let wrong = catalog_track("qkOther0001", "Paper River", "Mira Vale");
+        let karaoke = catalog_track(
+            "qkOther0002",
+            "Lantern Lantern (Karaoke Version)",
+            "Mira Vale",
+        );
+        let original = catalog_track("qkRight0001", "Lantern", "Mira Vale");
+        let service = offline_catalog(
+            dir.path(),
+            vec![wrong.clone(), karaoke.clone(), original.clone()],
+        );
+        let cache = service.track_cache().unwrap();
+        for _ in 0..5 {
+            cache
+                .record_play(query, &wrong, now_epoch() as i64)
+                .unwrap();
+        }
+        service.prefetch_cache().insert(
+            query,
+            "youtube_music",
+            None,
+            vec![karaoke.clone(), wrong.clone()],
+            None,
+            Instant::now(),
+        );
+        let (track, dispatch, _) = service.play(query, None, None).await.unwrap();
+        assert!(dispatch.started);
+        assert_eq!(track.track_id, original.track_id);
+        assert_eq!(
+            cache
+                .lookup(query, "youtube_music", now_epoch() as i64)
+                .unwrap(),
+            original
+        );
+
+        // A later valid speculative hit wins without falling back to the previous play.
+        let alternate = catalog_track("qkRight0002", "Lantern", "Mira Vale - Topic");
+        service.prefetch_cache().insert(
+            query,
+            "youtube_music",
+            None,
+            vec![wrong, karaoke, alternate.clone()],
+            None,
+            Instant::now(),
+        );
+        assert_eq!(service.play(query, None, None).await.unwrap().0, alternate);
+
+        let correction = "Lantern Lantern by Mira Vale";
+        let epoch = service.playback_session_epoch();
+        service.prefetch_search(correction, None).await;
+        assert_eq!(service.playback_session_epoch(), epoch);
+        let hit = service
+            .prefetch_cache()
+            .get(correction, "youtube_music", None, Instant::now())
+            .unwrap();
+        assert_eq!(hit.tracks, vec![original]);
+    }
+
+    #[tokio::test]
+    async fn explicit_music_refusal_is_private_and_does_not_replace_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrong = catalog_track("qkOther0001", "Paper River", "Mira Vale");
+        let service = offline_catalog(
+            dir.path(),
+            vec![
+                wrong,
+                catalog_track("qkOther0002", "Lantern (Karaoke)", "Mira Vale"),
+            ],
+        );
+        let (previous, _, _) = service.play("Mira Vale", None, None).await.unwrap();
+        let epoch = service.playback_session_epoch();
+        let query = "Lantern Mira Vale";
+        let err = service.play(query, None, None).await.unwrap_err();
+        assert_eq!(err, MusicError::NoConfidentMatch);
+        let refusal = err.to_refusal(None);
+        assert_eq!(refusal.code, "no_confident_match");
+        assert!(!refusal.retryable);
+        assert!(!refusal.remediation.contains("Lantern"));
+        assert_eq!(service.playback_session_epoch(), epoch);
+        assert_eq!(
+            service.now_playing().track_id.as_deref(),
+            Some(previous.track_id.as_str())
+        );
+        assert!(
+            service
+                .track_cache()
+                .unwrap()
+                .lookup(query, "youtube_music", now_epoch() as i64)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_music_ranks_verified_pins_and_respects_case_sensitive_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = offline_catalog(dir.path(), vec![]);
+        let pinned = Arc::new(crate::music_pinned::PinnedAudioCache::open(dir.path()));
+        let bytes = crate::sounds_pipeline::encode_minimal_ogg_opus_fixture(48_000, 2, 128);
+        // Newest first in the manifest. A substring spanning the title and artist is misleading.
+        for (id, title) in [
+            ("qkRight0001", "Mira Vale — Lantern (Official Audio)"),
+            ("qkOther0002", "Paper Lantern"),
+            ("qkOther0003", "Karaoke: Lantern"),
+        ] {
+            pinned
+                .pin_from_bytes(id, title, "Mira Vale", None, &bytes)
+                .unwrap();
+        }
+        service.set_pinned_audio_cache(pinned);
+        service.attach_local_play_request_hook(Arc::new(|req| {
+            assert!(req.local_ogg_path.as_ref().is_some_and(|p| p.is_file()));
+            Ok(())
+        }));
+        let (track, dispatch, _) = service.play("Lantern Mira Vale", None, None).await.unwrap();
+        assert_eq!(track.track_id, "qkRight0001");
+        assert_eq!(dispatch.mode, "native_audio");
+        assert_eq!(
+            service
+                .play("qkOther0003", None, None)
+                .await
+                .unwrap()
+                .0
+                .track_id,
+            "qkOther0003"
+        );
+        assert!(service.play("qkother0003", None, None).await.is_err());
     }
 
     #[tokio::test]
@@ -11860,7 +12035,31 @@ mod tests {
                         }
                     }
                     let req = String::from_utf8_lossy(&buf);
-                    let body = if req.contains("\"fallback only\"") {
+                    let body = if req.contains("\"Lantern Lantern by Mira Vale\"") {
+                        let row = |id: &str, title: &str, kind: &str| json!({
+                            "musicResponsiveListItemRenderer": {
+                                "playlistItemData": { "videoId": id },
+                                "flexColumns": [
+                                    { "musicResponsiveListItemFlexColumnRenderer": {
+                                        "text": { "runs": [{ "text": title }] }
+                                    }},
+                                    { "musicResponsiveListItemFlexColumnRenderer": {
+                                        "text": { "runs": [
+                                            { "text": kind }, { "text": " • " }, { "text": "Mira Vale" },
+                                            { "text": " • " }, { "text": "Lantern" },
+                                            { "text": " • " }, { "text": "3:13" }
+                                        ] }
+                                    }}
+                                ]
+                            }
+                        });
+                        let mut rows: Vec<_> = (1..=6)
+                            .map(|i| row(&format!("qkWrong{i:04}"), &format!("Paper River {i}"), "Song"))
+                            .collect();
+                        rows.push(row("qkOther0002", "Lantern Lantern (Karaoke)", "Song"));
+                        rows.push(row("qkRight0001", "Lantern", "Video"));
+                        json!({ "contents": { "musicShelfRenderer": { "contents": rows } } })
+                    } else if req.contains("\"fallback only\"") {
                         if req.contains("\"WEB_REMIX\"") {
                             json!({ "contents": {} })
                         } else {
@@ -12095,6 +12294,16 @@ mod tests {
         );
         assert!(!svc.now_playing().playing);
         assert_eq!(svc.up_next_snapshot().len(), 1);
+
+        // WEB_REMIX's album and Song bonuses push the correct video beyond the
+        // first five results. Playback must check the full shortlist.
+        let query = "Lantern Lantern by Mira Vale";
+        let first_five = svc.search(query, Some("ytm"), 5).await.unwrap();
+        assert_eq!(first_five.len(), 5);
+        assert!(first_five.iter().all(|t| t.track_id != "qkRight0001"));
+        let (chosen, dispatch, _) = svc.play(query, Some("ytm"), None).await.unwrap();
+        assert!(dispatch.started);
+        assert_eq!(chosen.track_id, "qkRight0001");
 
         server.abort();
     }
