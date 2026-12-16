@@ -583,7 +583,7 @@ private struct ImageProviderPicker: View {
     @Environment(\.quackPalette) private var palette
     @Environment(\.locale) private var locale
     let current: ImageProviderOption
-    let select: (ImageProviderOption) -> Void
+    let select: @MainActor @Sendable (ImageProviderOption) -> Void
 
     private var copy: (title: String, automatic: String, hint: String) {
         let title: String
