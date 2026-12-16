@@ -172,7 +172,8 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
         self.active.is_some() || !self.pending.is_empty()
     }
 
-    pub(crate) fn pending_len(&self) -> usize {
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
         self.pending.len()
     }
 

@@ -1665,6 +1665,10 @@ fn game_local_turn_ignores_a_late_provider_launch_and_keeps_listening() {
             == 1));
         let first = svc.snapshot();
         svc.set_render_state(first.session_id, first.round_id, "native");
+        // A provider frame can contain the triggering transcript first, then
+        // its endpoint and completion. None of these starts the next question.
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::TurnComplete);
         for _ in 0..2 {
             session.push_ok(VoiceEvent::ToolCall {
                 call_id: "stale".into(),

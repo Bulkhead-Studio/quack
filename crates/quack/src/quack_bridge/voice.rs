@@ -5115,8 +5115,14 @@ impl QuackApplianceController {
                     }
                     if after_display == AfterDisplay::RetiringReply {
                         let onset = match &event {
-                            Ok(Some(VoiceEvent::InputSpeechStarted | VoiceEvent::InputSpeechEnded)) => true,
-                            Ok(Some(VoiceEvent::InputTranscriptSnapshot(s) | VoiceEvent::InputTranscript(s))) =>
+                            // A single server frame can finalize the words that opened
+                            // the display and then signal their endpoint. Do not bind a
+                            // new screen, arm a timeout or queue a reply for that tail.
+                            Ok(Some(VoiceEvent::InputSpeechEnded)) => continue,
+                            Ok(Some(VoiceEvent::InputSpeechStarted)) => true,
+                            Ok(Some(VoiceEvent::InputTranscriptSnapshot(s)
+                                | VoiceEvent::InputTranscript(s)
+                                | VoiceEvent::InputTranscriptComplete(Some(s)))) =>
                                 s.chars().any(char::is_alphanumeric),
                             _ => false,
                         };
