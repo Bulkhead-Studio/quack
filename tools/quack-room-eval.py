@@ -217,8 +217,16 @@ def run(args):
             if args.fleurs:
                 speech = measure_speech(probe, args, control["detector"])
             else:
+                check = {}
                 for category, path in corpus(args.esc, args.fixtures):
-                    samples, capped = level(decode(path), args.level)
+                    clip = decode(path)
+                    if category.startswith("prompt_") and category not in check:
+                        # Score a known audible-level positive independently of
+                        # the experiment. All quiet samples may legitimately miss.
+                        ref = send(probe, level(clip, -20)[0])
+                        require(ref["detector"] == control["detector"], "reference detector changed")
+                        check[category] = ref["barge_ms"] is not None
+                    samples, capped = level(clip, args.level)
                     res = send(probe, samples)
                     require(res["detector"] == control["detector"], "detector changed during evaluation")
                     require(bool(res["windows"]) == bool(args.wake_pack), "missing wake results")
@@ -233,10 +241,11 @@ def run(args):
     require(all(len(groups[name]) == 40 for name in ROOMS), "incomplete classes")
     negatives = [r for name, rows in groups.items() if name in ROOMS for r in rows]
     positives = [r for name, rows in groups.items() if name.startswith("prompt_") for r in rows]
-    require(positives and any(r["barge_ms"] is not None for r in positives), "no speech control")
+    require(positives and len(check) == 3 and any(check.values()), "no speech control")
     return dict(suite="room-candidates", version=2, esc_digest=AUDIO, detector=control["detector"],
                 prompt_digest=digest(args.fixtures/"manifest.json"), probe_digest=digest(args.probe),
                 frame_p90_dbfs=args.level, silence_ok=True, wake_controls=dict(controls),
+                speech_controls_at_minus20=check,
                 environment=summarize(negatives), prompts=summarize(positives),
                 groups={name:summarize(rows) for name,rows in sorted(groups.items())})
 
