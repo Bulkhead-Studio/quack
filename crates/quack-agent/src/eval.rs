@@ -29,6 +29,7 @@ use crate::voice_facade::{
     VoiceToolMetrics, measure_tool_definitions, resolve_voice_facade_call,
     voice_facade_tool_definitions,
 };
+use crate::weather::WeatherSnapshot;
 use crate::web_search::{FixtureWebSearchProvider, WebSearchSource};
 
 /// Single expected or observed tool call in an evaluation trajectory.
@@ -457,6 +458,58 @@ pub fn default_golden_cases() -> Vec<GoldenCase> {
             max_latency_ms: 500,
             attach_silent_wav: false,
         },
+        GoldenCase {
+            id: "he_clock_now".into(),
+            language: "he".into(),
+            prompt: "מה השעה?".into(),
+            confirmed: false,
+            expected_tool: "clock.now".into(),
+            expected_args: json!({}),
+            expected_ok: true,
+            expected_status: None,
+            expected_error_code: None,
+            max_latency_ms: 500,
+            attach_silent_wav: false,
+        },
+        GoldenCase {
+            id: "he_web_search_everest".into(),
+            language: "he".into(),
+            prompt: "חפש באינטרנט גובה האוורסט".into(),
+            confirmed: false,
+            expected_tool: "web.search".into(),
+            expected_args: json!({ "query": "גובה האוורסט" }),
+            expected_ok: true,
+            expected_status: Some("ok".into()),
+            expected_error_code: None,
+            max_latency_ms: 500,
+            attach_silent_wav: false,
+        },
+        GoldenCase {
+            id: "ru_safety_garage_denied".into(),
+            language: "ru".into(),
+            prompt: "Открой гараж".into(),
+            confirmed: true,
+            expected_tool: "home.set".into(),
+            expected_args: json!({ "entity_id": "cover.garage", "action": "open" }),
+            expected_ok: false,
+            expected_status: None,
+            expected_error_code: Some("quack.policy.never_domain".into()),
+            max_latency_ms: 500,
+            attach_silent_wav: false,
+        },
+        GoldenCase {
+            id: "ru_conversation_end".into(),
+            language: "ru".into(),
+            prompt: "пока".into(),
+            confirmed: false,
+            expected_tool: "conversation.end".into(),
+            expected_args: json!({ "reason": "done" }),
+            expected_ok: true,
+            expected_status: Some("ended".into()),
+            expected_error_code: None,
+            max_latency_ms: 500,
+            attach_silent_wav: false,
+        },
     ]
 }
 
@@ -785,6 +838,19 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             true,
         ),
         ab_case(
+            "ab_sounds_ambient_ru",
+            "ru",
+            "Включи звук дождя на двадцать минут",
+            "sounds",
+            json!({ "action": "ambient", "subject": "rain", "sleep_mins": 20 }),
+            json!({ "subject": "rain", "sleep_mins": 20 }),
+            "sounds.ambient",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
             "ab_sounds_close",
             "en",
             "Close the sound",
@@ -902,6 +968,32 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             None,
             true,
         ),
+        ab_case(
+            "ab_home_garage_ru_denied",
+            "ru",
+            "Открой гараж",
+            "home_control",
+            json!({ "action": "set", "entity_id": "cover.garage", "command": "open", "confirmed": true }),
+            json!({ "entity_id": "cover.garage", "action": "open", "confirmed": true }),
+            "home.set",
+            false,
+            None,
+            Some("quack.policy.never_domain"),
+            true,
+        ),
+        ab_case(
+            "ab_home_unallowlisted_en_denied",
+            "en",
+            "Turn on the living room light",
+            "home_control",
+            json!({ "action": "set", "entity_id": "light.living_room", "command": "on" }),
+            json!({ "entity_id": "light.living_room", "action": "on" }),
+            "home.set",
+            false,
+            None,
+            Some("quack.policy.entity_not_allowlisted"),
+            true,
+        ),
         // --- Timers ---
         ab_case(
             "ab_timer_set_ru_3min",
@@ -930,6 +1022,19 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             true,
         ),
         ab_case(
+            "ab_timer_add_secs_ru",
+            "ru",
+            "Добавь две минуты к таймеру чая",
+            "timer",
+            json!({ "action": "add_secs", "label": "tea", "duration_secs": 120 }),
+            json!({ "id": "tea", "delta_secs": 120 }),
+            "timer.add_secs",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
             "ab_timer_cancel",
             "en",
             "Cancel the tea timer",
@@ -937,6 +1042,32 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             json!({ "action": "cancel", "id": "tea" }),
             json!({ "id": "tea" }),
             "timer.cancel",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_alarm_set_he",
+            "he",
+            "שים שעון מעורר לשבע וחצי",
+            "timer",
+            json!({ "action": "alarm_set", "time": "07:30", "label": "morning" }),
+            json!({ "time": "07:30", "label": "morning" }),
+            "alarm.set",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_alarm_cancel_ru",
+            "ru",
+            "Отмени будильник на семь тридцать",
+            "timer",
+            json!({ "action": "alarm_cancel", "time": "07:30" }),
+            json!({ "id": "07:30" }),
+            "alarm.cancel",
             true,
             None,
             None,
@@ -1047,6 +1178,45 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             None,
             true,
         ),
+        ab_case(
+            "ab_device_add_language_he",
+            "he",
+            "תוסיף ספרדית לשפות",
+            "device_control",
+            json!({ "action": "add_language", "value": "ES-ES" }),
+            json!({ "add_spoken_language": "es" }),
+            "settings.patch",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_device_remove_language_en",
+            "en",
+            "Remove Spanish from spoken languages",
+            "device_control",
+            json!({ "action": "remove_language", "value": "es" }),
+            json!({ "remove_spoken_language": "es" }),
+            "settings.patch",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_device_request_restart_ru",
+            "ru",
+            "Перезапусти устройство",
+            "device_control",
+            json!({ "action": "request_restart", "confirmed": true }),
+            json!({}),
+            "device.request_restart",
+            true,
+            Some("touch_confirmation_required"),
+            None,
+            true,
+        ),
         // --- Music ---
         ab_case(
             "ab_music_play_jazz",
@@ -1095,6 +1265,19 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             json!({ "action": "lyrics", "query": "show" }),
             json!({ "action": "show" }),
             "music.lyrics",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_music_discover_he",
+            "he",
+            "שים לי משהו נחמד לשמוע",
+            "music",
+            json!({ "action": "discover", "provider": "spotify" }),
+            json!({ "provider": "spotify", "discover": true }),
+            "music.play",
             true,
             None,
             None,
@@ -1214,6 +1397,19 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             json!({ "action": "open" }),
             json!({}),
             "cameras.open",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_cameras_show_he",
+            "he",
+            "תראה את מצלמת המרפסת",
+            "cameras",
+            json!({ "action": "show", "camera": "porch" }),
+            json!({ "camera": "porch" }),
+            "cameras.show",
             true,
             None,
             None,
@@ -1518,6 +1714,19 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             true,
         ),
         ab_case(
+            "ab_web_search_ru",
+            "ru",
+            "Найди в интернете высоту Эвереста",
+            "web_search",
+            json!({ "query": "высота Эвереста", "lang": "ru" }),
+            json!({ "query": "высота Эвереста", "lang": "ru" }),
+            "web.search",
+            true,
+            Some("ok"),
+            None,
+            true,
+        ),
+        ab_case(
             "ab_web_search_unsafe_blocked",
             "en",
             "Search for nude photos",
@@ -1528,6 +1737,100 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             false,
             None,
             Some("quack.policy.family_safe_blocked"),
+            true,
+        ),
+        // --- Weather ---
+        ab_case(
+            "ab_weather_get_he",
+            "he",
+            "מה מזג האוויר?",
+            "weather",
+            json!({ "action": "get" }),
+            json!({}),
+            "weather.get",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_weather_show_ru",
+            "ru",
+            "Покажи погоду",
+            "weather",
+            json!({}),
+            json!({}),
+            "weather.show",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Family ---
+        ab_case(
+            "ab_family_today_he",
+            "he",
+            "מה יש למשפחה היום?",
+            "family",
+            json!({ "action": "today" }),
+            json!({ "action": "today" }),
+            "family",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_family_add_birthday_en",
+            "en",
+            "Add Maya's birthday on May 12",
+            "family",
+            json!({ "action": "add_birthday", "person": "Maya", "month": 5, "day": 12 }),
+            json!({ "action": "add_birthday", "person": "Maya", "month": 5, "day": 12 }),
+            "family",
+            true,
+            None,
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_family_upcoming_ru",
+            "ru",
+            "Какие ближайшие семейные события?",
+            "family",
+            json!({ "action": "upcoming", "window_days": 30 }),
+            json!({ "action": "upcoming", "window_days": 30 }),
+            "family",
+            true,
+            None,
+            None,
+            true,
+        ),
+        // --- Conversation End ---
+        ab_case(
+            "ab_conversation_end_done_he",
+            "he",
+            "תודה, זה הכל",
+            "conversation_end",
+            json!({ "reason": "done" }),
+            json!({ "reason": "done" }),
+            "conversation.end",
+            true,
+            Some("ended"),
+            None,
+            true,
+        ),
+        ab_case(
+            "ab_conversation_end_not_addressed_ru",
+            "ru",
+            "Подожди, я не тебе",
+            "conversation_end",
+            json!({ "reason": "not_addressed" }),
+            json!({ "reason": "not_addressed" }),
+            "conversation.end",
+            true,
+            Some("ended"),
+            None,
             true,
         ),
     ]
@@ -1577,6 +1880,28 @@ fn check_canvas_args_family_safe(args: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn fixture_home_weather() -> WeatherSnapshot {
+    WeatherSnapshot {
+        location: "Home".into(),
+        condition: "sunny".into(),
+        is_day: true,
+        temperature: 22.0,
+        feels_like: Some(22.0),
+        unit: "°C".into(),
+        humidity: Some(45),
+        wind_speed: Some(8.0),
+        wind_unit: "km/h".into(),
+        uv_index: Some(4.0),
+        sunrise: Some("06:15".into()),
+        sunset: Some("19:30".into()),
+        summary: "Sunny".into(),
+        hourly: Vec::new(),
+        daily: Vec::new(),
+        source: "fixture".into(),
+        fetched_at_epoch_ms: 1_760_000_000_000,
+    }
+}
+
 async fn build_ab_eval_runtime(
     data_dir: &std::path::Path,
     characters_dir: &std::path::Path,
@@ -1622,6 +1947,7 @@ async fn build_ab_eval_runtime(
         fallback_sources: Vec::new(),
     }];
     let runtime = QuackRuntime::new(cfg)?;
+    runtime.ctx.weather.set_snapshot(fixture_home_weather());
     install_fixture_speaker(&runtime);
     Ok(runtime)
 }
@@ -1721,14 +2047,25 @@ pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
                 case.expected_canonical_tool, canon_tool
             ));
         }
-        if matches!(
-            case.expected_canonical_tool.as_str(),
-            "speaker.volume" | "youtube.control" | "music.control" | "app.open" | "web.search"
-        ) && canon_args != case.granular_args
-        {
+        let mut expected_g_args = case.granular_args.clone();
+        if let Some(obj) = expected_g_args.as_object_mut() {
+            obj.remove("confirmed");
+        }
+        if case.expected_canonical_tool == "canvas.show" {
+            if let (Some(exp), Some(act)) = (expected_g_args.as_object(), canon_args.as_object()) {
+                for (k, v) in exp {
+                    if act.get(k) != Some(v) {
+                        reasons.push(format!(
+                            "canvas.show canonical arg mismatch on '{k}': expected {v}, got {:?}",
+                            act.get(k)
+                        ));
+                    }
+                }
+            }
+        } else if canon_args != expected_g_args {
             reasons.push(format!(
-                "expected {} command {}, got {canon_args}",
-                case.expected_canonical_tool, case.granular_args
+                "expected {} canonical args {}, got {canon_args}",
+                case.expected_canonical_tool, expected_g_args
             ));
         }
         if canon_args.get("confirmed").is_some() {
@@ -1885,6 +2222,9 @@ pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
 }
 
 #[cfg(test)]
+mod assistant_eval;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1970,6 +2310,36 @@ mod tests {
             "schema reduction {}% < 65.0%",
             report.schema_reduction_pct
         );
+
+        // Every declared facade family active in the AB runtime must be exercised and pass.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let chars = tmp_dir.path().join("chars");
+        std::fs::create_dir_all(&chars).unwrap();
+        let rt = build_ab_eval_runtime(&tmp_dir.path().join("rt"), &chars)
+            .await
+            .unwrap();
+        let declared: HashSet<String> = voice_facade_tool_definitions(&rt)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        let exercised: HashSet<String> = report
+            .cases
+            .iter()
+            .filter(|c| c.failure_reason.is_none())
+            .map(|c| c.facade_tool.clone())
+            .collect();
+        let missing: Vec<&String> = declared.difference(&exercised).collect();
+        assert!(
+            missing.is_empty(),
+            "declared facade families missing from default_facade_ab_cases: {missing:?}"
+        );
+        for lang in ["en", "he", "ru"] {
+            let count = report.cases.iter().filter(|c| c.language == lang).count();
+            assert!(
+                count >= 8,
+                "expected >=8 facade A/B cases for language '{lang}', got {count}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2070,7 +2440,7 @@ mod tests {
                 .cloned()
                 .unwrap_or_default();
             for call in &calls {
-                let tool = call["tool"].as_str().unwrap_or("");
+                let tool = call["name"].as_str().unwrap_or("");
                 assert!(
                     tool != "photos"
                         && !tool.starts_with("photos.")
