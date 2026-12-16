@@ -194,9 +194,31 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
                         | "ללא"
                 ))
     });
-    if model != joined && model != reversed && model != title_words && model != artist_words {
+    let same_credits = |proposed: &[String]| {
+        [&joined, &reversed].iter().any(|credit| {
+            // The full spoken credits form a boundary. A model-supplied
+            // suffix can be an unwanted recording label or an extension
+            // of the performer's name. Never drop a word inside a title.
+            let tags = |rest: &[String]| rest.iter().all(|w| version(w).is_some());
+            proposed.starts_with(credit)
+                || proposed.strip_suffix(credit.as_slice()).is_some_and(tags)
+        })
+    };
+    let shortened_artist = model
+        .strip_prefix(title_words.as_slice())
+        .is_some_and(|part| {
+            !part.is_empty()
+                && artist_words.starts_with(part)
+                && !artist_words.iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "and" | "then" | "instead" | "ואז" | "ותנגן" | "потом" | "затем"
+                    )
+                })
+        });
+    if !same_credits(&model) && !shortened_artist && model != title_words && model != artist_words {
         model.dedup();
-        if model != joined && model != reversed {
+        if !same_credits(&model) {
             return;
         }
     }
@@ -240,6 +262,46 @@ mod tests {
             "Путь в горах Лес",
             "Путь в горах группы Лес"
         ));
+    }
+
+    #[test]
+    fn the_title_cannot_license_an_extra_recording_tag_on_the_wire() {
+        for (heard, model, expected) in [
+            (
+                "Play the original Live Current by Valley, without a live version.",
+                "Live Current Valley live",
+                "Live Current by Valley",
+            ),
+            (
+                "תנגן את הגרסה המקורית של Live Current של Valley, בלי הופעה חיה.",
+                "Valley Live Current בהופעה חיה",
+                "Live Current של Valley",
+            ),
+            (
+                "Включи оригинал Live Current группы Valley, без живого исполнения.",
+                "Live Current Valley live",
+                "Live Current группы Valley",
+            ),
+            (
+                "Play the live version of Live Current by Valley.",
+                "live version of Live Current by Valley",
+                "live version of Live Current by Valley",
+            ),
+            (
+                "Play Live Current by Valley Orchestra.",
+                "Live Current Valley",
+                "Live Current by Valley Orchestra",
+            ),
+            (
+                "Play Live Current by Valley.",
+                "Live Current Valley Orchestra",
+                "Live Current by Valley",
+            ),
+        ] {
+            let mut args = serde_json::json!({"action":"play","query":model});
+            ground_song_query("music", &mut args, heard);
+            assert_eq!(args["query"], expected);
+        }
     }
 
     #[test]

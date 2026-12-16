@@ -61,8 +61,13 @@ pub(super) fn words(raw: &str) -> Vec<String> {
             }
         })
         .collect();
-    for phrase in ["בהופעה חיה", "הופעה חיה", "живое исполнение", "живой звук"]
-    {
+    for phrase in [
+        "בהופעה חיה",
+        "הופעה חיה",
+        "живое исполнение",
+        "живого исполнения",
+        "живой звук",
+    ] {
         text = text.replace(phrase, "live");
     }
     // Keep short words and repetitions. A Hebrew vowel point or a geresh inside
