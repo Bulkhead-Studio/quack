@@ -3453,6 +3453,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let diag = c.traces.snapshot(limit);
                     Ok(json!({
                         "diagnostics": diag,
+                        "sound_creation": c.sounds_pipeline.creation_stats(),
                         "session": c.sessions.status(),
                         "api_usage": c.api_usage.summary(),
                     }))

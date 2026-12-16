@@ -168,6 +168,11 @@ pub struct MediaFetchHint {
 /// No free-form body or error text can opt a job into local artwork reuse.
 #[async_trait]
 pub trait VisualProvider: Send + Sync {
+    /// True only if a recorded billing failure blocks every approved visual path.
+    fn credits_paused(&self) -> bool {
+        false
+    }
+
     async fn fetch_visual(
         &self,
         subject: &str,
@@ -636,6 +641,19 @@ pub struct CreateJobRecord {
     #[serde(default)]
     pub reused_visual: bool,
     pub created_at: DateTime<Utc>,
+}
+
+/// In-process terminal outcome counts, independent of the initial tool receipt
+/// and of whether a completed job has been dismissed from the display.
+#[derive(Default, Serialize)]
+pub struct SoundCreationStats {
+    pub pending: u64,
+    pub installed: u64,
+    pub reused_visual: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub failures: BTreeMap<&'static str, u64>,
+    pub visual_credits_paused: bool,
 }
 
 /// Validated WAV audio metadata.
@@ -1868,6 +1886,29 @@ impl SoundsPipeline {
         self.jobs.lock().unwrap().get(job_id).cloned()
     }
 
+    pub fn creation_stats(&self) -> SoundCreationStats {
+        let mut stats = SoundCreationStats {
+            visual_credits_paused: self.visual_provider.credits_paused(),
+            ..Default::default()
+        };
+        for job in self.jobs.lock().unwrap().values() {
+            match job.state {
+                CreateJobState::Pending => stats.pending += 1,
+                CreateJobState::Installed => {
+                    stats.installed += 1;
+                    stats.reused_visual += u64::from(job.reused_visual);
+                }
+                CreateJobState::Failed => {
+                    stats.failed += 1;
+                    let reason = job.failure_code.map_or("unknown", SoundCreateFailure::code);
+                    *stats.failures.entry(reason).or_default() += 1;
+                }
+                CreateJobState::Cancelled => stats.cancelled += 1,
+            }
+        }
+        stats
+    }
+
     fn failure_detail(&self, reason: SoundCreateFailure) -> String {
         use SoundCreateFailure::*;
         let mut detail = match reason {
@@ -2241,6 +2282,18 @@ impl SoundsPipeline {
             return Err(SoundCreateFailure::Cancelled);
         }
 
+        // After a confirmed billing error, avoid paying for planning or a new
+        // recording that cannot be installed. Recheck exact artwork, rights,
+        // integrity and safety under the publication locks before any reuse.
+        if self.visual_provider.credits_paused()
+            && !self.catalog.find_pack(subject, qualifier).is_some_and(|pack| {
+                !pack.images.is_empty()
+                    && normalize_subject(&pack.subject) == normalize_subject(subject)
+                    && pack.qualifier.as_deref().map(normalize_subject) == qualifier.map(normalize_subject)
+            })
+        {
+            return Err(SoundCreateFailure::VisualCreditsDepleted);
+        }
         // 0. Optional System 2 SoundAuthor planning (real vs fictional, multilingual metadata,
         //    clean English search queries, generative prompts, portrait framing hint).
         let plan = if self.system2.is_some() {

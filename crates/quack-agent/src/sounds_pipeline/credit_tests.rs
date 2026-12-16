@@ -145,7 +145,12 @@ async fn visual_credits_five_accepted_jobs_publish_five_safe_failures_once_each(
         assert_eq!((registered, failed), (1, 1));
     }
     assert_eq!(visual.0.load(Ordering::SeqCst), 1);
-    assert_eq!(audio.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(audio.calls.load(Ordering::SeqCst), 1, "no paid work during a known outage");
+    let stats = p.creation_stats();
+    assert_eq!((stats.installed, stats.failed, stats.pending), (0, 5, 0));
+    assert!(stats.visual_credits_paused);
+    assert_eq!(stats.failures["visual_credits_depleted"], 5);
+    assert!(!serde_json::to_string(&stats).unwrap().contains("private marker"));
     assert!(p.pop_ready_event().is_none() && p.catalog.list_packs().is_empty());
     assert_eq!(std::fs::read_dir(p.staging_dir()).unwrap().count(), 0);
 }
@@ -160,6 +165,8 @@ async fn visual_credits_reuse_only_the_installed_image_and_preserve_the_recordin
     let done = p.create_and_wait("owl", None, false).await.unwrap();
     assert!(matches!(done.state, CreateJobState::Installed), "{done:?}");
     assert!(done.reused_visual && done.failure_code.is_none() && done.error.is_none());
+    let stats = p.creation_stats();
+    assert_eq!((stats.installed, stats.reused_visual, stats.failed), (1, 1, 0));
     let mut ready = 0;
     while let Ok(event) = rx.try_recv() {
         if let JobEvent::Ready(job) = event {

@@ -3771,6 +3771,13 @@ pub struct ChainedVisualProvider {
 }
 
 impl ChainedVisualProvider {
+    fn service(name: &str) -> &str {
+        match name {
+            "gemini-image" | "gemini-image-fallback" | "gemini-imagen" => "gemini",
+            other => other,
+        }
+    }
+
     pub fn new(providers: Vec<(String, Arc<dyn VisualProvider>)>) -> Self {
         Self {
             providers,
@@ -3979,6 +3986,12 @@ impl ChainedVisualProvider {
 
 #[async_trait]
 impl VisualProvider for ChainedVisualProvider {
+    fn credits_paused(&self) -> bool {
+        (self.critic.is_some() && self.paused("visual-critic"))
+            || (!self.providers.is_empty()
+                && self.providers.iter().all(|(name, _)| self.paused(Self::service(name))))
+    }
+
     async fn fetch_visual(
         &self,
         subject: &str,
@@ -4048,10 +4061,7 @@ impl VisualProvider for ChainedVisualProvider {
                 continue;
             }
             // The three production Gemini model entries share one generation account.
-            let service = match name.as_str() {
-                "gemini-image" | "gemini-image-fallback" | "gemini-imagen" => "gemini",
-                other => other,
-            };
+            let service = Self::service(name);
             if self.paused(service) {
                 depleted = true;
                 continue;

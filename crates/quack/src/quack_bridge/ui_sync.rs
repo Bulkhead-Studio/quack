@@ -217,6 +217,8 @@ impl QuackApplianceController {
             })
             .map(|j| {
                 let status = job_status_str(j.status).to_string();
+                let failure = (j.kind == "sounds.create" && j.status == JobStatus::Failed)
+                    .then(|| sound_failure_message(j.error.as_deref(), &ui_lang_norm));
                 let action_label = if j.status == JobStatus::Ready {
                     match j.kind.as_str() {
                         "sounds.create" => "Play".to_string(),
@@ -230,10 +232,10 @@ impl QuackApplianceController {
                     kind: j.kind,
                     label: j.label,
                     status,
-                    stage: j.stage,
+                    stage: failure.map(str::to_owned).unwrap_or(j.stage),
                     progress: j.progress.clamp(0.0, 1.0),
                     action_label,
-                    error: j.error.unwrap_or_default(),
+                    error: failure.map(str::to_owned).or(j.error).unwrap_or_default(),
                 }
             })
             .collect();
@@ -723,6 +725,25 @@ pub(super) fn localize_create_toast(job_label: &str, ui_language: &str) -> Strin
     }
 }
 
+/// Only short, fixed descriptions belong in the clock and Jobs sheet.
+fn sound_failure_message(raw: Option<&str>, lang: &str) -> &'static str {
+    use quack_agent::sounds_pipeline::SoundCreateFailure::{self, *};
+    let [en, he, ru] = match raw.and_then(SoundCreateFailure::from_job_error) {
+        Some(VisualCreditsDepleted) => ["Image credits used up", "נגמרה המכסה ליצירת תמונות", "Лимит изображений исчерпан"],
+        Some(VisualUnavailable | VisualRejected) => ["No suitable image", "לא נמצאה תמונה מתאימה", "Нет подходящего изображения"],
+        Some(AudioNotFound | AudioUnavailable) => ["No matching sound", "לא נמצא צליל מתאים", "Нет подходящего звука"],
+        Some(PolicyBlocked) => ["Blocked by family settings", "נחסם בהגדרות המשפחה", "Ограничено настройками семьи"],
+        Some(TimedOut | RateLimited | NetworkError) => ["Service busy. Try later.", "השירות עמוס, נסו שוב מאוחר יותר", "Повторите попытку позже"],
+        Some(StorageLimit) => ["Not enough space", "אין מספיק מקום", "Недостаточно места"],
+        _ => ["Couldn’t create sound", "לא ניתן ליצור את הצליל", "Не удалось создать звук"],
+    };
+    match lang {
+        "he" => he,
+        "ru" => ru,
+        _ => en,
+    }
+}
+
 pub(super) fn job_status_str(status: JobStatus) -> &'static str {
     match status {
         JobStatus::Queued => "queued",
@@ -736,6 +757,17 @@ pub(super) fn job_status_str(status: JobStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_create_failure_is_readable_and_never_exposes_provider_detail() {
+        for (language, marker) in [("en", "credits"), ("he", "מכסה"), ("ru", "Лимит")] {
+            let notice = sound_failure_message(Some("visual_credits_depleted"), language);
+            assert!(notice.contains(marker));
+            assert!(!notice.contains('_'));
+            assert_eq!(sound_failure_message(Some("PRIVATE BODY"), language),
+                       sound_failure_message(None, language));
+        }
+    }
 
     #[test]
     fn formats_youtube_captions_with_rtl_isolation_per_line() {
