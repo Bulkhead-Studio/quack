@@ -58,13 +58,11 @@ fn recording(request: &str) -> Option<Value> {
     }
     let intent = crate::music_cache::extract_play_intent(request)?;
     let (title, link, artist) = crate::music::requested_pair(&intent.query)?;
-    // Mixed-script ASR often spells only one credit phonetically. Let the
-    // delegated model resolve it before spending a lookup. Exclude the
-    // connector so a local-language command with intact credits stays fast.
-    if matches!(
-        crate::classify_transcript_script(&format!("{title} {artist}")),
-        crate::TranscriptClass::Mixed | crate::TranscriptClass::OutOfHousehold
-    ) {
+    // Both credits can be phonetic even when the script is uniform. Let the
+    // existing delegation resolve spelling before the first catalog lookup.
+    // A command in any language can still carry literal Latin credits.
+    if crate::classify_transcript_script(&format!("{title} {artist}")) != crate::TranscriptClass::En
+    {
         return None;
     }
     let query = format!("{title}{link}{artist}");
@@ -614,14 +612,14 @@ mod tests {
                 json!({"action":"play","query":"Northern Skies группы Maple Grove"}),
             ),
             (
-                "תנגן את השיר חלום של אור אביב.",
+                "תנגן את השיר Northern Skies של Maple Grove.",
                 "music",
-                json!({"action":"play","query":"חלום של אור אביב"}),
+                json!({"action":"play","query":"Northern Skies של Maple Grove"}),
             ),
             (
-                "Нет, включи оригинал Ручей группы Новый День, без караоке.",
+                "Нет, включи оригинал Northern Skies группы Maple Grove, без караоке.",
                 "music",
-                json!({"action":"play","query":"Ручей группы Новый День"}),
+                json!({"action":"play","query":"Northern Skies группы Maple Grove"}),
             ),
             ("Pause my music.", "music", json!({"action":"pause"})),
             ("תמשיך את המוזיקה", "music", json!({"action":"resume"})),
@@ -662,6 +660,10 @@ mod tests {
         }
         for text in [
             "Don't pause my music",
+            "תנגן את השיר חלום של אור אביב.",
+            "Нет, включи оригинал Ручей группы Новый День, без караоке.",
+            "תנגן את נורת'רן סקייז של מייפל גרוב",
+            "Включи Нортерн Скайз группы Мейпл Гроув.",
             "Включи Северный Ветер группы Green River",
             "תנגן את Blue Sky של הנהר הירוק",
             "Play Northern Свет by Maple Grove",
