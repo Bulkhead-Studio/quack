@@ -4023,6 +4023,7 @@ fn start_speaking_and_warm_aec(
         period_24k,
         duration_ms,
         None,
+        None,
     );
 }
 
@@ -4035,6 +4036,7 @@ fn start_speaking_and_warm_aec_with_bg(
     period_24k: f32,
     duration_ms: usize,
     mut bg_noise: Option<&mut KitchenNoise>,
+    fixed_render_frames: Option<u32>,
 ) {
     monitor.reset_turn();
     voice.push(VoiceEvent::InputTranscriptComplete(Some(prompt.into())));
@@ -4048,19 +4050,22 @@ fn start_speaking_and_warm_aec_with_bg(
     let grace_clear = quack_agent::duplex::FollowupPolicy::default().speaking_barge_in_grace
         + Duration::from_millis(30);
     while Instant::now() < speaking_deadline {
-        let near = bg_noise
-            .as_deref_mut()
-            .map(|n| n.next_frame(FRAME_SAMPLES))
-            .unwrap_or_default();
-        app.tick_20ms(&near, Some(monitor));
+        tick_20ms_realtime(app, &[], Some(monitor), None, bg_noise.as_deref_mut());
         if app.snap()["state"] == "speaking" && app.recent_speaker_rms_dbfs > -42.0 {
             let entered = *speaking_entered_at.get_or_insert_with(Instant::now);
             far_ticks_in_speaking += 1;
-            if far_ticks_in_speaking >= 22 && entered.elapsed() >= grace_clear {
+            // A loaded debug host can render fewer frames than a real speaker
+            // in the same wall time. Hold the number of AEC reference frames
+            // fixed for the phase sweep, preserving the full onset grace.
+            if let Some(frames) = fixed_render_frames {
+                if far_ticks_in_speaking >= frames {
+                    std::thread::sleep(grace_clear.saturating_sub(entered.elapsed()));
+                    break;
+                }
+            } else if far_ticks_in_speaking >= 22 && entered.elapsed() >= grace_clear {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(
         app.snap()["state"],
@@ -4068,7 +4073,7 @@ fn start_speaking_and_warm_aec_with_bg(
         "appliance failed to enter Speaking before test window"
     );
     assert!(
-        app.recent_speaker_rms_dbfs > -42.0 && far_ticks_in_speaking >= 22,
+        app.recent_speaker_rms_dbfs > -42.0 && far_ticks_in_speaking >= fixed_render_frames.unwrap_or(22),
         "far-end TTS failed to warm AEC3 before speaking gate (far_ticks={far_ticks_in_speaking}, rms={:.1})",
         app.recent_speaker_rms_dbfs
     );
@@ -4079,40 +4084,39 @@ fn trigger_local_speaking_barge_in_and_measure_cutoff(
     monitor: &SessionMonitor,
     speech_frames: &[Vec<i16>],
 ) -> f64 {
+    let mut streaks = Vec::new();
     let mut triggered_at: Option<Instant> = None;
     for chunk in speech_frames {
-        app.tick_20ms(chunk, Some(monitor));
+        tick_20ms_realtime(app, chunk, Some(monitor), None, None);
+        streaks.push(app.core.speaking_barge_in_streak_ms());
         if app.snap()["state"] == "listening" {
             triggered_at = Some(Instant::now());
             break;
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
     if triggered_at.is_none() {
         for _ in 0..3 {
-            app.tick_20ms(&[], Some(monitor));
+            tick_20ms_realtime(app, &[], Some(monitor), None, None);
             if app.snap()["state"] == "listening" {
                 triggered_at = Some(Instant::now());
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
         }
     }
-    let trigger_instant = triggered_at.expect(
-        "sustained double-talk speech during Speaking must trigger LocalBargeInSpeaking",
-    );
+    let trigger_instant = triggered_at.unwrap_or_else(|| {
+        panic!("sustained double-talk speech during Speaking must trigger LocalBargeInSpeaking, streaks={streaks:?}")
+    });
     let mut cutoff_ms: Option<f64> = None;
     for _ in 0..25 {
         if app.recent_speaker_rms_dbfs < -55.0 {
             cutoff_ms = Some(trigger_instant.elapsed().as_secs_f64() * 1000.0);
             break;
         }
-        app.tick_20ms(&[], Some(monitor));
+        tick_20ms_realtime(app, &[], Some(monitor), None, None);
         if app.recent_speaker_rms_dbfs < -55.0 {
             cutoff_ms = Some(trigger_instant.elapsed().as_secs_f64() * 1000.0);
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
     cutoff_ms.unwrap_or_else(|| {
         panic!(
@@ -4123,6 +4127,10 @@ fn trigger_local_speaking_barge_in_and_measure_cutoff(
 }
 
 fn run_offline_mid_sentence_barge_in_scenario() -> OfflineScenarioOutcome {
+    mid_sentence_after_render(None)
+}
+
+fn mid_sentence_after_render(render_frames: Option<u32>) -> OfflineScenarioOutcome {
     let mut app = ClosedLoopAppliance::new(false);
     let wake_t0 = Instant::now();
     let (voice, monitor) = app.start_scripted_voice();
@@ -4133,7 +4141,7 @@ fn run_offline_mid_sentence_barge_in_scenario() -> OfflineScenarioOutcome {
     app.reset_window_metrics();
 
     // Epoch 1: 200 Hz TTS speaking mid-sentence (period 240.0 @ 48 kHz).
-    start_speaking_and_warm_aec(
+    start_speaking_and_warm_aec_with_bg(
         &mut app,
         &voice,
         &monitor,
@@ -4141,6 +4149,8 @@ fn run_offline_mid_sentence_barge_in_scenario() -> OfflineScenarioOutcome {
         "Once upon a very quiet autumn morning in a small mountain village ",
         120.0,
         2_200,
+        None,
+        render_frames,
     );
 
     // Inject sustained human double-talk speech mid-TTS and verify cutoff <= 250 ms.
@@ -4263,6 +4273,22 @@ fn run_offline_mid_sentence_barge_in_scenario() -> OfflineScenarioOutcome {
 fn closed_loop_mid_sentence_barge_in_and_followup_cutoff_under_250ms() {
     let outcome = run_offline_mid_sentence_barge_in_scenario();
     assert!(outcome.result.unwrap().passed);
+}
+
+#[test]
+fn closed_loop_interruptions_at_echo_cancellation_boundaries() {
+    let full = std::env::var("QUACK_QA_FULL_OVERLAP").as_deref() == Ok("1");
+    for frames in 22..=60 {
+        if !full && !matches!(frames, 22 | 29 | 48 | 49 | 50) {
+            continue;
+        }
+        // Each in-memory Slint backend must be created on a fresh thread.
+        let outcome = std::thread::spawn(move || mid_sentence_after_render(Some(frames)))
+            .join()
+            .unwrap_or_else(|_| panic!("interruption missed after {frames} render frames"));
+        assert!(outcome.result.unwrap().passed, "render frames={frames}");
+        assert_eq!(outcome.hw_nonzero_samples, 0);
+    }
 }
 
 fn run_offline_rapid_double_barge_in_scenario() -> OfflineScenarioOutcome {
@@ -4509,6 +4535,10 @@ fn transient_pair_reset_ms(
 }
 
 fn run_offline_short_transient_false_interruption_scenario() -> OfflineScenarioOutcome {
+    short_transients_after(None)
+}
+
+fn short_transients_after(render_frames: Option<u32>) -> OfflineScenarioOutcome {
     let mut app = ClosedLoopAppliance::new(false);
     let mut noise = KitchenNoise::new(-34.0, false);
     app.prime_ambient(40, &mut noise, None);
@@ -4533,6 +4563,7 @@ fn run_offline_short_transient_false_interruption_scenario() -> OfflineScenarioO
         120.0,
         2_400,
         Some(&mut noise),
+        render_frames,
     );
 
     let pcm_before_burst = monitor.pcm_bytes_total();
@@ -4598,6 +4629,55 @@ fn run_offline_short_transient_false_interruption_scenario() -> OfflineScenarioO
 fn closed_loop_short_transient_under_200ms_false_interruption_retract() {
     let outcome = run_offline_short_transient_false_interruption_scenario();
     assert!(outcome.result.unwrap().passed);
+}
+
+#[test]
+fn closed_loop_near_speech_still_interrupts_over_continuous_kitchen_noise() {
+    let full = std::env::var("QUACK_QA_FULL_OVERLAP").as_deref() == Ok("1");
+    for frames in (22..=40).chain([48,49,50]) {
+        if !full && !matches!(frames, 34 | 49) {
+            continue;
+        }
+        std::thread::spawn(move || {
+            let quiet = short_transients_after(Some(frames));
+            assert!(quiet.result.unwrap().passed);
+            assert_eq!(quiet.hw_nonzero_samples, 0);
+        }).join().unwrap_or_else(|_| panic!("false interruption after {frames} render frames"));
+        std::thread::spawn(move || speak_over_kitchen_noise(Some(frames)))
+            .join().unwrap_or_else(|_| panic!("speech missed after {frames} render frames"));
+    }
+}
+
+fn speak_over_kitchen_noise(render_frames: Option<u32>) {
+    let mut app = ClosedLoopAppliance::new(false);
+    let mut noise = KitchenNoise::new(-34.0, false);
+    app.prime_ambient(40, &mut noise, None);
+    let (voice, monitor) = app.start_scripted_voice();
+    assert!(app.wait_offline_with_bg(WAIT, Some(&monitor), &mut noise, |a| {
+        a.snap()["state"] == "listening"
+    }));
+    voice.push(VoiceEvent::SessionReady);
+    app.prime_ambient(20, &mut noise, Some(&monitor));
+    start_speaking_and_warm_aec_with_bg(
+        &mut app,
+        &voice,
+        &monitor,
+        "Tell me a story.",
+        "The story begins.",
+        120.0,
+        2_400,
+        Some(&mut noise),
+        render_frames,
+    );
+    let mut speech = load_continuous_active_speech_frames(32, -18.);
+    for period in &mut speech {
+        for (sample, room) in period.iter_mut().zip(noise.next_frame(FRAME_SAMPLES)) {
+            *sample = sample.saturating_add(room);
+        }
+    }
+    let cutoff = trigger_local_speaking_barge_in_and_measure_cutoff(&mut app, &monitor, &speech);
+    assert!(cutoff <= 250., "cutoff={cutoff}");
+    assert_eq!(app.hw_nonzero_samples, 0);
 }
 
 fn run_offline_web_search_multilingual_scenario() -> OfflineScenarioOutcome {

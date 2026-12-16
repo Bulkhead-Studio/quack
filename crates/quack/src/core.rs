@@ -8230,7 +8230,9 @@ mod tests {
         };
 
         // Start a live voice session (turn 1).
-        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        let transport = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        transport.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(transport.clone());
         core.handle(CoreEvent::QuackWakeDetected(make_det()));
         assert_eq!(core.phase, Phase::Listening);
         let initial_turn_id = quack.runtime().ctx.sessions.current_turn_id();
@@ -8251,7 +8253,7 @@ mod tests {
             "Thinking wake must NOT tear down or restart the active voice session"
         );
 
-        // 2. Phase::Speaking inside 350 ms onset grace: wake event MUST be ignored.
+        // 2. Phase::Speaking inside onset grace: wake event MUST be ignored.
         core.handle(CoreEvent::QuackVoiceSpeaking);
         assert_eq!(core.phase, Phase::Speaking);
         core.handle(CoreEvent::QuackWakeDetected(make_det()));
@@ -8263,8 +8265,8 @@ mod tests {
             "Speaking onset-grace wake must NOT tear down or interrupt the active session"
         );
 
-        // 3. Phase::Speaking past 350 ms grace: in-session barge-in transitions cleanly to
-        //    Phase::Listening WITHOUT dropping/reconnecting quack_voice, and arms 4.0 s
+        // 3. Phase::Speaking past grace: in-session barge-in transitions cleanly to
+        //    Phase::Listening WITHOUT dropping/reconnecting quack_voice, and arms a
         //    false-interruption retract.
         core.duplex
             .set_speaking_started_at_for_test(Instant::now() - Duration::from_millis(1_000));
@@ -8273,11 +8275,22 @@ mod tests {
         assert!(core.quack_voice.is_some());
         assert!(core.duplex.has_no_speech_deadline());
         assert_eq!(mic.mode(), MicMode::Stream);
-        assert_eq!(
-            quack.runtime().ctx.sessions.current_turn_id(),
-            initial_turn_id,
-            "Speaking post-grace wake must barge in on the warm session without cold reconnect"
-        );
+        // The async bridge fences the previous reply with a new turn ID
+        // while keeping the original transport and handle alive. Comparing
+        // the mutable turn counter to the initial ID races that transition.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while quack.runtime().ctx.sessions.current_turn_id() == initial_turn_id
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(quack.runtime().ctx.sessions.current_turn_id(), initial_turn_id + 1);
+        assert_eq!(core.quack_voice.as_ref().unwrap().turn_id(), initial_turn_id);
+        assert!(!transport.closed(), "wake must keep the original transport open");
+        let recent = quack.runtime().ctx.traces.recent(1);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].status, "interrupted");
+        assert_eq!(recent[0].session_id, Some(initial_turn_id));
 
         core.handle(CoreEvent::Ui(UiEvent::Stop));
     }
@@ -11359,7 +11372,7 @@ mod tests {
             assert!(core.vad.is_recurrent(), "mounted runtime must run the embedded detector");
         }
         let recurrent = core.vad.is_recurrent();
-        let (floor, minimum_ms, probability) = if recurrent { (-39., 192, 0.90) } else { (-30., 240, 0.62) };
+        let (floor, minimum_ms, probability) = if recurrent { (-39., 160, 0.90) } else { (-30., 240, 0.62) };
 
         let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
         voice.push(quack_agent::voice::VoiceEvent::SessionReady);

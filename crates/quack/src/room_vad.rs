@@ -11,8 +11,16 @@ use wakeword::SileroVad;
 const WINDOW: usize = 512;
 const WINDOW_MS: u32 = 32;
 const MIN_CONFIDENCE: f32 = 0.90;
+const SUPPORT_CONFIDENCE: f32 = 0.62;
+// The low-confidence rescue is only for close speech. Require a window
+// 8 dB above the conventional -30 dBFS playback threshold. Residual speech
+// from the speaker is periodic too, particularly in a reverberant room.
+const NEAR_SPEECH_DBFS: f32 = -22.;
 const FLOOR_DBFS: f32 = -39.0;
 const FLOOR_MARGIN_DB: f32 = 8.0;
+const NOISY_ROOM_GATE_DBFS: f32 = -32.;
+const PEAK_MARGIN_DB: f32 = 10.;
+const RESET_SAMPLES: usize = 40 * 16;
 const FOLLOWUP_FLOOR_DBFS: f32 = -45.0;
 const FOLLOWUP_MARGIN_DB: f32 = 4.5;
 pub const MIN_SPEECH_MS: u32 = 6 * WINDOW_MS;
@@ -51,13 +59,56 @@ pub(crate) fn phrase_frames(voiced: impl DoubleEndedIterator<Item = bool>) -> us
 #[derive(Default)]
 struct Evidence {
     streak: u32,
+    support: u8,
+    near: u8,
+    periodic: u8,
     gap: bool,
     voiced: bool,
 }
 
+// Only the assisted path uses this check. A cough can cross both voice
+// thresholds briefly. Test for a periodic waveform across a broad range,
+// without assigning a pitch, age or identity to a speaker.
+fn periodic(samples: &[i16; WINDOW]) -> bool {
+    // Decimate through a [1,2,1] low-pass and remove slow changes in level.
+    let mut x = [0.0f32; WINDOW / 2];
+    let mut previous = samples[0] as f32;
+    let mut hp = 0.;
+    for (i, out) in x.iter_mut().enumerate() {
+        let j = i * 2;
+        let mid = 0.25
+            * (samples[j.saturating_sub(1)] as f32
+                + 2. * samples[j] as f32
+                + samples[j + 1] as f32);
+        hp = mid - previous + 0.93 * hp;
+        previous = mid;
+        *out = hp;
+    }
+    let mut past_trough = false;
+    // 70–800 Hz at 8 kHz. Even the longest lag retains 142 overlapping samples.
+    for lag in 1..=114 {
+        let (mut xx, mut yy, mut xy) = (0f32, 0f32, 0f32);
+        for (&a, &b) in x.iter().zip(&x[lag..]) {
+            xx += a * a;
+            yy += b * b;
+            xy += a * b;
+        }
+        if xy <= 0. {
+            past_trough = true;
+        } else if past_trough && lag >= 10 && xy * xy >= 0.75 * 0.75 * xx * yy {
+            return true;
+        }
+    }
+    false
+}
+
 impl Evidence {
     fn observe(&mut self, probability: f32, rms: f32, floor: f32) -> bool {
-        self.voiced = probability >= MIN_CONFIDENCE && rms.is_finite() && rms >= floor;
+        let above_floor = rms.is_finite() && rms >= floor;
+        self.support =
+            (self.support << 1) | u8::from(above_floor && probability >= SUPPORT_CONFIDENCE);
+        self.near = (self.near << 1) | u8::from(above_floor && rms >= NEAR_SPEECH_DBFS);
+        self.voiced = probability >= MIN_CONFIDENCE && above_floor;
         if self.voiced {
             self.streak = self.streak.saturating_add(WINDOW_MS);
             self.gap = false;
@@ -68,19 +119,47 @@ impl Evidence {
         }
         self.voiced && self.streak >= MIN_SPEECH_MS
     }
+
+    /// Duration of the current acoustic candidate in either decision path.
+    /// A positive candidate need not qualify for an interruption.
+    fn candidate_ms(&self) -> u32 {
+        self.streak.max(self.support.trailing_ones() * WINDOW_MS)
+    }
+
+    /// Echo attenuation can break up individual model and energy streaks.
+    /// Require sustained first-stage speech plus agreement over recent
+    /// windows. Only a strongly periodic signal can bridge a model dropout.
+    fn corroborated(&self, base: VadFrameUpdate) -> bool {
+        let harmonic = self.periodic.count_ones();
+        // Deep cancellation can leave just one clear recurrent window.
+        // The independent detector may supply one vote only when there
+        // were multiple strong windows and it still hears speech now.
+        let near_voice = self.near.count_ones() >= 2 && base.peak_prob >= MIN_CONFIDENCE;
+        let supported = self.support.count_ones() + u32::from(near_voice);
+        self.near != 0
+            && base.sustained_speech_ms >= 160
+            && ((harmonic >= 3 && supported >= 3 && base.barge_in_streak_ms >= 80)
+                || (harmonic >= 4 && supported >= 2 && base.barge_in_streak_ms >= 48))
+    }
 }
 
 struct Stream {
     model: SileroVad,
+    started: bool,
     pending: [i16; WINDOW],
     used: usize,
     evidence: Evidence,
+    recent_peak: f32,
+    below_gate: usize,
 }
 
 impl Stream {
     fn reset(&mut self) {
         self.model.reset();
+        self.started = false;
         self.evidence = Evidence::default();
+        self.recent_peak = -120.;
+        self.below_gate = 0;
         self.pending.fill(0);
         self.used = 0;
     }
@@ -89,6 +168,7 @@ impl Stream {
         &mut self,
         mut samples: &[i16],
         floor: f32,
+        playback: bool,
         mut update: VadFrameUpdate,
     ) -> Option<VadFrameUpdate> {
         // Never let a 16 ms first-stage flag interrupt before a full recurrent
@@ -105,11 +185,27 @@ impl Stream {
                 self.used = 0;
                 let probability = self.model.predict(&self.pending)?;
                 let rms = Level::of(&self.pending).rms_dbfs;
-                update.barge_in_triggered |= self.evidence.observe(probability, rms, floor);
+                // In a loud room, gain recovery after a close burst can make
+                // the room itself cross the absolute floor. Hold a relative
+                // floor briefly, decaying by 1 dB per 32 ms. Keep the normal
+                // floor for far-field speech and ordinary follow-ups.
+                self.recent_peak = (self.recent_peak - 1.).max(rms);
+                let gate = if playback && floor > NOISY_ROOM_GATE_DBFS {
+                    floor.max(self.recent_peak - PEAK_MARGIN_DB)
+                } else {
+                    floor
+                };
+                update.barge_in_threshold_dbfs = Some(gate);
+                if playback {
+                    let voiced = rms >= gate && periodic(&self.pending);
+                    self.evidence.periodic =
+                        (self.evidence.periodic << 1 | u8::from(voiced)) & 0b1_1111;
+                }
+                update.barge_in_triggered |= self.evidence.observe(probability, rms, gate);
                 update.peak_prob = update.peak_prob.max(probability);
             }
         }
-        update.barge_in_streak_ms = self.evidence.streak;
+        update.barge_in_streak_ms = self.evidence.candidate_ms();
         Some(update)
     }
 }
@@ -125,9 +221,12 @@ impl RoomVad {
         let stream = SileroVad::open(None).ok().map(|model| {
             Box::new(Stream {
                 model,
+                started: false,
                 pending: [0; WINDOW],
                 used: 0,
                 evidence: Evidence::default(),
+                recent_peak: -120.,
+                below_gate: 0,
             })
         });
         let this = Self {
@@ -169,6 +268,24 @@ impl RoomVad {
     }
 
     pub fn feed_armed(&mut self, samples: &[i16], tts: bool) -> VadFrameUpdate {
+        // A wall-clock render grace can expire in the middle of an arbitrary
+        // silence run. Anchor both detectors to the first audible capture
+        // frame so the initial 16 ms and 32 ms windows share a sample origin.
+        if tts
+            && let Some(stream) = self.stream.as_mut()
+            && !stream.started
+        {
+            let floor = (self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB).max(FLOOR_DBFS);
+            let rms = Level::of(samples).rms_dbfs;
+            if floor <= NOISY_ROOM_GATE_DBFS && rms < floor - 6. {
+                return VadFrameUpdate {
+                    peak_rms_dbfs: rms.is_finite().then_some(rms),
+                    barge_in_threshold_dbfs: Some(floor),
+                    ..Default::default()
+                };
+            }
+            stream.started = true;
+        }
         self.refine(samples, tts, false)
     }
 
@@ -191,12 +308,40 @@ impl RoomVad {
             (self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB).max(FLOOR_DBFS)
         };
         if let Some(stream) = self.stream.as_mut() {
-            if let Some(mut verified) = stream.feed(samples, floor, update) {
+            if let Some(mut verified) = stream.feed(samples, floor, echo && !followup, update) {
+                if echo && !followup && floor > NOISY_ROOM_GATE_DBFS {
+                    // Observe the 20 ms capture boundary as well as the
+                    // overlapping 32 ms model windows. Residual room noise
+                    // between syllables must not replay earlier votes.
+                    let gate = floor.max(stream.recent_peak - PEAK_MARGIN_DB);
+                    verified.barge_in_threshold_dbfs = Some(gate);
+                    if Level::of(samples).rms_dbfs < gate {
+                        stream.below_gate = stream.below_gate.saturating_add(samples.len());
+                        if stream.below_gate >= RESET_SAMPLES {
+                            stream.evidence = Evidence::default();
+                            verified.barge_in_streak_ms = 0;
+                        }
+                    } else {
+                        stream.below_gate = 0;
+                    }
+                }
                 if followup {
                     verified.sustained_speech_ms = stream.evidence.streak;
                     verified.followup_speech_triggered =
                         stream.evidence.streak >= self.extension_ms;
                     verified.barge_in_triggered = false;
+                } else if echo && stream.evidence.corroborated(update) {
+                    verified.barge_in_triggered = true;
+                    verified.barge_in_streak_ms =
+                        verified.barge_in_streak_ms.max(update.sustained_speech_ms);
+                }
+                // A loud room can keep the first stage active across two
+                // separate grunts. Once the adaptive floor exceeds the
+                // media gate, require 224 ms of *above-floor* model votes in
+                // the current 256 ms, including the latest completed window.
+                let votes = stream.evidence.support;
+                if !followup && floor > NOISY_ROOM_GATE_DBFS {
+                    verified.barge_in_triggered &= votes & 1 != 0 && votes.count_ones() >= 7;
                 }
                 return verified;
             }
@@ -210,9 +355,10 @@ impl RoomVad {
     }
 
     pub fn interruption_voiced(&self) -> bool {
-        self.stream
-            .as_ref()
-            .map_or_else(|| self.base.last_chunk_voiced(), |s| s.evidence.voiced)
+        self.stream.as_ref().map_or_else(
+            || self.base.last_chunk_voiced(),
+            |s| s.evidence.voiced || (s.evidence.support & 1 != 0 && self.base.last_chunk_voiced()),
+        )
     }
 
     /// A lower-cost candidate can preserve an opening consonant in RAM.
@@ -222,9 +368,10 @@ impl RoomVad {
     }
 
     pub fn barge_in_speech_ms(&self) -> u32 {
-        self.stream
-            .as_ref()
-            .map_or_else(|| self.base.barge_in_speech_ms(), |s| s.evidence.streak)
+        self.stream.as_ref().map_or_else(
+            || self.base.barge_in_speech_ms(),
+            |s| s.evidence.candidate_ms(),
+        )
     }
 
     // Preserve the listening path separately from active speaker interruption.
@@ -248,6 +395,132 @@ impl RoomVad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harmonic_support_covers_low_and_high_voices_and_excludes_a_single_bump() {
+        let mut bump = [0; WINDOW];
+        bump[256] = 32000;
+        assert!(!periodic(&bump));
+        assert!(!periodic(&[0; WINDOW]));
+        for hz in [80., 140., 220., 340., 440., 600.] {
+            let tone = std::array::from_fn(|i| {
+                let angle = std::f32::consts::TAU * hz * i as f32 / 16000.;
+                (7200. * angle.sin() + 2600. * (angle * 2.).sin()) as i16
+            });
+            assert!(periodic(&tone), "{hz} Hz");
+            let mut evidence = Evidence {
+                periodic: 31,
+                ..Default::default()
+            };
+            for _ in 0..10 {
+                assert!(!evidence.observe(0.35, -12., -39.));
+            }
+            assert!(!evidence.corroborated(VadFrameUpdate {
+                sustained_speech_ms: 320,
+                barge_in_streak_ms: 320,
+                ..Default::default()
+            }));
+        }
+    }
+
+    #[test]
+    fn partial_model_evidence_is_measured_but_cannot_interrupt_on_its_own() {
+        let mut e = Evidence::default();
+        for p in [0.87, 0.85, 0.84] {
+            assert!(!e.observe(p, -19., -28.));
+        }
+        assert_eq!(e.candidate_ms(), 96);
+        assert_eq!(e.streak, 0);
+        assert!(!e.corroborated(VadFrameUpdate::default()));
+        assert!(!e.observe(0.9, -34., -28.));
+        assert_eq!(e.candidate_ms(), 0);
+    }
+
+    #[test]
+    fn attenuation_dips_need_joint_evidence_and_neither_detector_can_force_a_short_cutoff() {
+        let base = VadFrameUpdate {
+            sustained_speech_ms: 208,
+            barge_in_streak_ms: 128,
+            ..Default::default()
+        };
+        let mut e = Evidence {
+            periodic: 0b10101,
+            ..Default::default()
+        };
+        for p in [0.80, 0.7, 0.3, 0.5] {
+            assert!(!e.observe(p, -20., -39.));
+            assert!(!e.corroborated(base));
+        }
+        assert!(!e.observe(0.9, -24., -39.));
+        assert!(e.corroborated(base));
+        assert!(!e.corroborated(VadFrameUpdate {
+            sustained_speech_ms: 144,
+            ..base
+        }));
+        assert!(!e.corroborated(VadFrameUpdate {
+            barge_in_streak_ms: 64,
+            ..base
+        }));
+        e.periodic = 0b101;
+        assert!(!e.corroborated(base));
+        e.periodic = 0b10101;
+        for _ in 0..4 {
+            assert!(!e.observe(0.99, -57., -39.));
+        }
+        assert!(!e.corroborated(base));
+    }
+
+    #[test]
+    fn a_strong_first_stage_can_replace_only_one_corroborating_window() {
+        let strong = VadFrameUpdate {
+            peak_prob: 0.96,
+            sustained_speech_ms: 192,
+            barge_in_streak_ms: 64,
+            ..Default::default()
+        };
+        let mut e = Evidence {
+            periodic: 0b11011,
+            ..Default::default()
+        };
+        assert!(!e.observe(0.71, -18., -39.));
+        assert!(!e.corroborated(strong));
+        assert!(!e.observe(0.35, -17., -39.));
+        assert!(e.corroborated(strong));
+        assert!(!e.corroborated(VadFrameUpdate {
+            peak_prob: 0.76,
+            ..strong
+        }));
+        e.support = 0;
+        assert!(!e.corroborated(strong));
+    }
+
+    #[test]
+    fn periodic_echo_cannot_use_near_speech_rescue_or_borrow_an_expired_peak() {
+        let base = VadFrameUpdate {
+            sustained_speech_ms: 240,
+            barge_in_streak_ms: 96,
+            ..Default::default()
+        };
+        let mut e = Evidence {
+            periodic: 0b11111,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            assert!(!e.observe(0.82, -26., -39.));
+            assert!(!e.corroborated(base));
+        }
+        assert!(!e.observe(0.82, -19., -39.));
+        assert!(e.corroborated(base));
+        for _ in 0..8 {
+            assert!(!e.observe(0.82, -26., -39.));
+        }
+        assert!(!e.corroborated(base));
+        // Far-field speech still takes the normal high-confidence path.
+        for _ in 1..6 {
+            assert!(!e.observe(0.99, -36., -39.));
+        }
+        assert!(e.observe(0.99, -36., -39.));
+    }
 
     #[test]
     fn delayed_confirmation_keeps_connected_words_without_reviving_an_earlier_aside() {
