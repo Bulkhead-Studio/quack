@@ -11,6 +11,58 @@ pub(crate) struct Countdown {
     pub language: &'static str,
 }
 
+/// A bare cancellation can be resolved only against a single active timer.
+/// Resolve to its immutable ID rather than letting an ambiguous label choose
+/// whichever timer happens to be first in the store.
+pub(crate) fn cancellation(text: &str) -> Option<&str> {
+    let text = text.trim().trim_end_matches(['.', '!']);
+    let text = text.strip_prefix("please ").unwrap_or(text);
+    let text = text.strip_suffix(" please").unwrap_or(text);
+    if matches!(
+        text,
+        "cancel timer"
+            | "cancel my timer"
+            | "cancel the timer"
+            | "stop the timer"
+            | "בטל טיימר"
+            | "בטל את הטיימר"
+            | "תבטל את הטיימר"
+            | "תבטל טיימר"
+            | "отмени таймер"
+            | "останови таймер"
+    ) {
+        return Some("");
+    }
+    for (prefix, suffix) in [
+        ("cancel the ", " timer"),
+        ("cancel my ", " timer"),
+        ("cancel ", " timer"),
+        ("בטל את הטיימר ל", ""),
+        ("תבטל את הטיימר ל", ""),
+        ("בטל טיימר ל", ""),
+        ("отмени ", " таймер"),
+        ("отмени таймер ", ""),
+    ] {
+        if let Some(label) = text
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+            && !label.trim().is_empty()
+            && !label.contains(['?', ',', ';', '\n'])
+        {
+            return Some(label.trim());
+        }
+    }
+    None
+}
+
+pub(crate) fn mentions_timer(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphabetic()).any(|w| {
+        matches!(w, "timer" | "timers" | "countdown")
+            || w.starts_with("таймер")
+            || w.contains("טיימר")
+    })
+}
+
 fn quantity(token: &str) -> Option<u64> {
     Some(match token {
         "a" | "an" | "one" | "אחת" | "אחד" | "один" | "одну" => 1,

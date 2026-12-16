@@ -10654,7 +10654,20 @@ impl Tool for AgentTurnTool {
         timer.mark_ws_ready();
         timer.mark_end_of_speech();
 
-        let planned = route_utterance_to_tool(&text, confirmed);
+        let lower = text.to_lowercase();
+        let cancel = crate::voice::countdown::cancellation(&lower);
+        let planned = if let Some(label) = cancel {
+            let timers = rt.ctx.timers.list();
+            let mut matches = timers.iter().filter(|t| {
+                label.is_empty() || t.label.trim().to_lowercase() == label
+            });
+            match (matches.next(), matches.next()) {
+                (Some(timer), None) => Some(("timer.cancel".into(), json!({"id":timer.id}))),
+                _ => None,
+            }
+        } else {
+            route_utterance_to_tool(&text, confirmed)
+        };
         let mut executed_calls = Vec::new();
         let reply;
 
@@ -10680,6 +10693,13 @@ impl Tool for AgentTurnTool {
                 "duration_ms": res.duration_ms,
                 "output": res.output,
             }));
+        } else if cancel.is_some() {
+            timer.mark_first_audio();
+            reply = match lang.as_str() {
+                "he" => "איזה טיימר לבטל?".into(),
+                "ru" => "Какой таймер отменить?".into(),
+                _ => "Which timer should I cancel?".into(),
+            };
         } else {
             timer.mark_first_audio();
             reply = match lang.as_str() {
@@ -10944,9 +10964,16 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
     if let Some(timer) = crate::voice::countdown::explicit_countdown(&lower) {
         return Some(("timer.set".into(), json!({"duration_secs":timer.seconds})));
     }
+    if crate::voice::countdown::mentions_timer(&lower) {
+        return None;
+    }
 
     // Settings undo / patch
-    if lower.contains("undo") || lower.contains("בטל שינוי") || lower.contains("отмени") {
+    if matches!(lower.trim().trim_end_matches(['.', '!']),
+        "undo" | "undo last change" | "undo the last change" | "undo that"
+        | "בטל שינוי" | "בטל את השינוי האחרון" | "בטל שינוי אחרון"
+        | "отмени изменение" | "отмени последнее изменение")
+    {
         return Some(("settings.undo".into(), json!({})));
     }
     if lower.contains("night mode") || lower.contains("מצב לילה") || lower.contains("ночной режим") {
@@ -10984,10 +11011,14 @@ fn route_utterance_to_tool(text: &str, confirmed: bool) -> Option<(String, Value
         ));
     }
     if lower.contains("kitchen") || lower.contains("מטבח") || lower.contains("кухн") {
-        let action = if lower.contains("off") || lower.contains("כבה") || lower.contains("выключ") {
-            "off"
-        } else {
-            "on"
+        let action = match lower.trim().trim_end_matches(['.', '!']) {
+            "turn off the kitchen light" | "turn off the kitchen lights" | "turn the kitchen light off"
+            | "turn off kitchen lights" | "turn off kitchen light" | "כבה את האור במטבח"
+            | "תכבה את האור במטבח" | "выключи свет на кухне" => "off",
+            "turn on the kitchen light" | "turn on the kitchen lights" | "turn the kitchen light on"
+            | "turn on kitchen lights" | "turn on kitchen light" | "הדלק את האור במטבח"
+            | "תדליק את האור במטבח" | "включи свет на кухне" => "on",
+            _ => return None,
         };
         return Some((
             "home.set".into(),
@@ -11048,6 +11079,9 @@ fn summarize_tool_reply(tool: &str, res: &ToolInvocationResult, lang: &str) -> S
         ("timer.set", "he") => "הטיימר הוגדר.".into(),
         ("timer.set", "ru") => "Таймер установлен.".into(),
         ("timer.set", _) => "Timer set.".into(),
+        ("timer.cancel", "he") => "הטיימר בוטל.".into(),
+        ("timer.cancel", "ru") => "Таймер отменён.".into(),
+        ("timer.cancel", _) => "Timer cancelled.".into(),
         ("home.set", "he") => "בוצע.".into(),
         ("home.set", "ru") => "Готово.".into(),
         ("home.set", _) => "Done.".into(),
@@ -12067,9 +12101,11 @@ mod tests {
             "Set a timer", "Don't set a timer for three minutes", "Set a timer for 0 minutes",
             "Set a timer for 1.5 hours", "Start a timer for 3 minutes, no make it four",
             "תבטל את הטיימר", "כמה זמן נשאר בטיימר", "Отмени таймер", "Таймер уже закончился",
+            "Don't cancel the kitchen timer", "Cancel the kitchen timer", "My kitchen timer was loud",
+            "בטל טיימר למטבח", "Отмени кухонный таймер", "Таймер на кухне уже закончился",
         ] {
-            assert!(!matches!(route_utterance_to_tool(phrase, false), Some((t, _)) if t == "timer.set"),
-                "fabricated a timer for {phrase}");
+            assert!(route_utterance_to_tool(phrase, false).is_none(),
+                "a timer mention reached an unrelated tool for {phrase}");
         }
         for (phrase, duration) in [
             ("Start a seven minute timer",420), ("Set a timer for 2 hours",7200),
@@ -12079,6 +12115,37 @@ mod tests {
             let (tool, args) = route_utterance_to_tool(phrase, false).unwrap();
             assert_eq!(tool, "timer.set");
             assert_eq!(args["duration_secs"], duration);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_only_targets_a_unique_countdown_and_never_undo_or_a_light() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let caller = CallerPrincipal::MaintainerCli;
+        let changed = rt.invoke(caller, "settings.patch", json!({"night_mode":true})).await;
+        assert!(changed.ok);
+        for (text, label) in [
+            ("Отмени таймер", None), ("Cancel the kitchen timer", Some("kitchen")),
+            ("בטל את הטיימר למטבח", Some("מטבח")), ("תבטל את הטיימר", None),
+            ("Отмени кухонный таймер", Some("кухонный")), ("Cancel my timer", None),
+        ] {
+            let t = rt.ctx.timers.set(240, label.map(str::to_owned)).unwrap();
+            let r = rt.invoke(caller, "agent.turn", json!({"text":text})).await;
+            let calls = r.output["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["name"], "timer.cancel");
+            assert_eq!(calls[0]["arguments"]["id"], t.id);
+            assert_eq!(calls[0]["ok"], true);
+            assert!(rt.ctx.timers.list().is_empty());
+            assert!(rt.ctx.settings.get().night_mode);
+        }
+        for _ in 0..2 { rt.ctx.timers.set(300, Some("kitchen".into())).unwrap(); }
+        for text in ["Cancel the kitchen timer", "Отмени таймер", "Cancel the oven timer", "Don't cancel the kitchen timer"] {
+            let r = rt.invoke(caller, "agent.turn", json!({"text":text})).await;
+            assert_eq!(r.output["tool_calls"], json!([]));
+            assert_eq!(rt.ctx.timers.list().len(), 2);
+            assert!(rt.ctx.settings.get().night_mode);
         }
     }
 
