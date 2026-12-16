@@ -38,9 +38,14 @@ impl RecordingRetry {
         let query = args["query"].as_str().unwrap_or_default().trim();
         let complete = requested_pair(query).is_some()
             || super::selection::SEPARATORS.iter().any(|sep| {
-                query
-                    .split_once(sep)
-                    .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty())
+                query.split_once(sep).is_some_and(|(a, b)| {
+                    let a = a.trim();
+                    let b = b.trim();
+                    !a.is_empty()
+                        && !b.is_empty()
+                        && !is_generic_or_non_music_title(a)
+                        && !is_generic_or_non_music_title(b)
+                })
             });
         if matches!(self, Self::Missing) && complete && args["discover"] != true {
             // Claim before dispatch. Parallel calls cannot share this retry.
@@ -55,18 +60,25 @@ impl RecordingRetry {
     }
 }
 
-const CREDIT_LINKS: [&str; 7] = [
-    " by ",
-    " של ",
-    " מאת ",
-    " от ",
-    " группы ",
-    " в исполнении ",
-    " בביצוע ",
+const CREDIT_LINKS: [(&str, &str); 11] = [
+    (" by ", " by "),
+    (" performed by ", " by "),
+    (" של ", " של "),
+    (" מאת ", " מאת "),
+    (" בביצוע ", " בביצוע "),
+    (" בביצוע של ", " בביצוע "),
+    (" от ", " от "),
+    (" группы ", " группы "),
+    (" от группы ", " группы "),
+    (" в исполнении ", " в исполнении "),
+    (" исполняет ", " исполняет "),
 ];
 
 fn trim_prefix<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
     let lower = text.to_lowercase();
+    if lower.len() != text.len() {
+        return text.trim();
+    }
     prefixes
         .iter()
         .find_map(|p| lower.starts_with(p).then(|| text.get(p.len()..)).flatten())
@@ -74,11 +86,184 @@ fn trim_prefix<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
         .trim()
 }
 
+fn strip_polite_prefix(text: &str) -> &str {
+    trim_prefix(
+        text.trim_start(),
+        &[
+            "please, ",
+            "please ",
+            "בבקשה, ",
+            "בבקשה ",
+            "пожалуйста, ",
+            "пожалуйста ",
+        ],
+    )
+}
+
+fn is_version_word(w: &str) -> bool {
+    version(w).is_some()
+        || matches!(
+            w,
+            "remixes"
+                | "instrumentals"
+                | "кавера"
+                | "каверов"
+                | "ремикса"
+                | "ремиксов"
+                | "акустики"
+                | "акустической"
+                | "лайва"
+                | "концерта"
+                | "концертной"
+                | "минусовки"
+                | "инструментала"
+                | "קאברים"
+                | "רמיקסים"
+        )
+}
+
+fn is_generic_or_non_music_title(title: &str) -> bool {
+    matches!(
+        title.trim().to_lowercase().as_str(),
+        "a song"
+            | "the song"
+            | "song"
+            | "songs"
+            | "some songs"
+            | "a few songs"
+            | "top songs"
+            | "best songs"
+            | "music"
+            | "the music"
+            | "some music"
+            | "track"
+            | "tracks"
+            | "a track"
+            | "the track"
+            | "some tracks"
+            | "hits"
+            | "playlist"
+            | "a playlist"
+            | "the playlist"
+            | "album"
+            | "an album"
+            | "the album"
+            | "something"
+            | "anything"
+            | "game"
+            | "a game"
+            | "the game"
+            | "games"
+            | "word game"
+            | "a word game"
+            | "story"
+            | "a story"
+            | "the story"
+            | "podcast"
+            | "a podcast"
+            | "the podcast"
+            | "audiobook"
+            | "an audiobook"
+            | "the audiobook"
+            | "video"
+            | "a video"
+            | "the video"
+            | "videos"
+            | "movie"
+            | "a movie"
+            | "the movie"
+            | "sound"
+            | "a sound"
+            | "the sound"
+            | "sounds"
+            | "joke"
+            | "a joke"
+            | "שיר"
+            | "השיר"
+            | "שירים"
+            | "השירים"
+            | "משהו"
+            | "מוזיקה"
+            | "מוסיקה"
+            | "המוזיקה"
+            | "המוסיקה"
+            | "קצת מוזיקה"
+            | "קצת מוסיקה"
+            | "פלייליסט"
+            | "אלבום"
+            | "משחק"
+            | "משחק מילים"
+            | "סיפור"
+            | "פודקאסט"
+            | "סרטון"
+            | "סרט"
+            | "קול"
+            | "צליל"
+            | "צלילים"
+            | "בדיחה"
+            | "песня"
+            | "песню"
+            | "песни"
+            | "трек"
+            | "треки"
+            | "что-нибудь"
+            | "что нибудь"
+            | "музыка"
+            | "музыку"
+            | "хиты"
+            | "альбом"
+            | "плейлист"
+            | "игра"
+            | "игру"
+            | "в слова"
+            | "историю"
+            | "сказку"
+            | "подкаст"
+            | "аудиокнигу"
+            | "видео"
+            | "фильм"
+            | "звук"
+            | "звуки"
+            | "шутку"
+    )
+}
+
+fn is_non_artist_by_target(artist: &str) -> bool {
+    matches!(
+        artist.trim().to_lowercase().as_str(),
+        "myself"
+            | "yourself"
+            | "himself"
+            | "herself"
+            | "itself"
+            | "ourselves"
+            | "themselves"
+            | "hand"
+            | "heart"
+            | "mistake"
+            | "accident"
+            | "chance"
+            | "now"
+            | "then"
+            | "today"
+            | "tonight"
+            | "tomorrow"
+            | "here"
+            | "there"
+            | "someone"
+            | "anyone"
+            | "an artist"
+    )
+}
+
 pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
     if raw.chars().count() > 160 || raw.contains([';', '?', '!']) {
         return None;
     }
     let split = raw.to_lowercase();
+    if split.len() != raw.len() {
+        return None;
+    }
     let head = [
         " without ",
         " not ",
@@ -93,21 +278,32 @@ pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
     .filter_map(|negation| {
         let (main, rejected) = split.split_once(negation)?;
         let rejected = words(rejected);
-        (rejected.iter().any(|w| version(w).is_some())
+        (rejected.iter().any(|w| is_version_word(w))
             && rejected.iter().all(|w| {
-                version(w).is_some()
+                is_version_word(w)
                     || matches!(
                         w.as_str(),
                         "a" | "the"
+                            | "or"
+                            | "and"
                             | "version"
                             | "recording"
+                            | "track"
                             | "audiotrack"
                             | "גרסת"
+                            | "גרסה"
                             | "הגרסה"
+                            | "הקלטה"
+                            | "הקלטת"
                             | "של"
+                            | "או"
                             | "версия"
                             | "версии"
                             | "версию"
+                            | "запись"
+                            | "записи"
+                            | "или"
+                            | "и"
                     )
             }))
         .then_some(main.len())
@@ -124,48 +320,55 @@ pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
         head,
         &[
             "the original version of ",
+            "original version of ",
+            "the original recording of ",
+            "original recording of ",
+            "the studio version of ",
+            "studio version of ",
+            "the studio recording of ",
+            "studio recording of ",
             "the original ",
+            "הגרסה המקורית של ",
+            "גרסה מקורית של ",
+            "ההקלטה המקורית של ",
+            "הקלטה מקורית של ",
+            "оригинальную версию песни ",
+            "оригинальную версию трека ",
+            "оригинальную версию ",
+            "оригинал песни ",
+            "оригинал трека ",
+            "оригинал ",
+        ],
+    );
+    let head = trim_prefix(
+        head,
+        &[
             "the song ",
             "the track ",
-            "הגרסה המקורית של ",
+            "את השיר ",
             "השיר ",
             "שיר ",
-            "оригинал ",
-            "оригинальную версию ",
             "песню ",
             "трек ",
+            "композицию ",
         ],
     );
     let lower = head.to_lowercase();
-    let (i, connector) = CREDIT_LINKS
+    if lower.len() != head.len() {
+        return None;
+    }
+    let (i, raw_connector, connector) = CREDIT_LINKS
         .iter()
-        .filter_map(|s| lower.rfind(s).map(|i| (i, *s)))
-        .max_by_key(|item| item.0)?;
+        .filter_map(|&(raw_link, canonical)| {
+            lower.rfind(raw_link).map(|i| (i, raw_link, canonical))
+        })
+        .max_by_key(|(i, raw_link, _)| (i + raw_link.len(), raw_link.len()))?;
     let title = head.get(..i)?.trim();
-    let artist = head.get(i + connector.len()..)?.trim();
+    let artist = head.get(i + raw_connector.len()..)?.trim();
     if title.is_empty()
         || artist.is_empty()
-        || matches!(
-            title.to_lowercase().as_str(),
-            "a song"
-                | "the song"
-                | "song"
-                | "songs"
-                | "some songs"
-                | "music"
-                | "a track"
-                | "some music"
-                | "something"
-                | "anything"
-                | "שיר"
-                | "שירים"
-                | "משהו"
-                | "מוזיקה"
-                | "песню"
-                | "песни"
-                | "что-нибудь"
-                | "музыку"
-        )
+        || is_generic_or_non_music_title(title)
+        || (connector == " by " && is_non_artist_by_target(artist))
     {
         return None;
     }
@@ -179,6 +382,18 @@ fn is_connector(w: &str) -> bool {
     )
 }
 
+fn strip_boundary_phrase(tokens: &mut Vec<String>, joined: &[String], phrase: [&str; 2]) {
+    if joined.windows(2).any(|p| p == phrase) {
+        return;
+    }
+    while let Some(at) = tokens.windows(2).position(|p| p == phrase)
+        && at > 0
+        && at + 2 < tokens.len()
+    {
+        tokens.drain(at..at + 2);
+    }
+}
+
 pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
     if !((name == "music" && args["action"] == "play")
         || (name == "music.play" && args["discover"] != true))
@@ -188,7 +403,9 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
     let Some(query) = args["query"].as_str() else {
         return;
     };
-    let Some(intent) = extract_play_intent(heard) else {
+    let Some(intent) =
+        extract_play_intent(heard).or_else(|| extract_play_intent(strip_polite_prefix(heard)))
+    else {
         return;
     };
     let Some((title, separator, artist)) = requested_pair(&intent.query) else {
@@ -205,10 +422,12 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
     }
     let joined = [title_words.as_slice(), artist_words.as_slice()].concat();
     let reversed = [artist_words.as_slice(), title_words.as_slice()].concat();
+    strip_boundary_phrase(&mut model, &joined, ["в", "исполнении"]);
+    strip_boundary_phrase(&mut model, &joined, ["performed", "by"]);
     model.retain(|w| {
         joined.contains(w)
             || (!is_connector(w)
-                && version(w).is_none()
+                && !is_version_word(w)
                 && !matches!(
                     w.as_str(),
                     "original"
@@ -218,47 +437,77 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
                         | "official"
                         | "audio"
                         | "recording"
+                        | "track"
+                        | "album"
+                        | "song"
+                        | "of"
                         | "without"
                         | "no"
                         | "not"
                         | "the"
+                        | "песня"
+                        | "песню"
+                        | "трек"
                         | "оригинал"
                         | "оригинальная"
+                        | "оригинальную"
                         | "студийная"
+                        | "студийную"
+                        | "официальная"
                         | "версия"
+                        | "версию"
+                        | "запись"
                         | "без"
                         | "не"
+                        | "שיר"
+                        | "השיר"
                         | "מקורי"
                         | "מקורית"
                         | "המקורית"
                         | "גרסה"
+                        | "גרסת"
                         | "הגרסה"
+                        | "הקלטה"
+                        | "אולפן"
                         | "בלי"
                         | "ללא"
                 ))
     });
+    let tags = |rest: &[String]| rest.iter().all(|w| is_version_word(w));
+    let split_with_tags = |proposed: &[String], first: &[String], second: &[String]| {
+        (0..=proposed.len()).any(|start| {
+            tags(&proposed[..start])
+                && proposed[start..]
+                    .strip_prefix(first)
+                    .is_some_and(|after_first| {
+                        (0..=after_first.len()).any(|mid| {
+                            tags(&after_first[..mid])
+                                && after_first[mid..].strip_prefix(second).is_some_and(tags)
+                        })
+                    })
+        })
+    };
     let same_credits = |proposed: &[String]| {
         [&joined, &reversed].iter().any(|credit| {
             // The full spoken credits form a boundary. A model-supplied
             // suffix can be an unwanted recording label or an extension
             // of the performer's name. Never drop a word inside a title.
-            let tags = |rest: &[String]| rest.iter().all(|w| version(w).is_some());
             proposed.starts_with(credit)
                 || proposed.strip_suffix(credit.as_slice()).is_some_and(tags)
-        })
+        }) || split_with_tags(proposed, &title_words, &artist_words)
+            || split_with_tags(proposed, &artist_words, &title_words)
     };
-    let shortened_artist = model
-        .strip_prefix(title_words.as_slice())
-        .is_some_and(|part| {
-            !part.is_empty()
-                && artist_words.starts_with(part)
-                && !artist_words.iter().any(|w| {
-                    matches!(
-                        w.as_str(),
-                        "and" | "then" | "instead" | "ואז" | "ותנגן" | "потом" | "затем"
-                    )
-                })
-        });
+    let safe_artist = !artist_words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "and" | "then" | "instead" | "ואז" | "ותנגן" | "потом" | "затем"
+        )
+    });
+    let shortened_artist = safe_artist
+        && model
+            .strip_prefix(title_words.as_slice())
+            .or_else(|| model.strip_suffix(title_words.as_slice()))
+            .is_some_and(|part| !part.is_empty() && artist_words.starts_with(part));
     if !same_credits(&model) && !shortened_artist && model != title_words && model != artist_words {
         model.dedup();
         if !same_credits(&model) {
@@ -467,5 +716,112 @@ mod tests {
                 &format!("Meadow Silver Valley {extra}")
             ));
         }
+    }
+
+    #[test]
+    fn localized_credit_ordering_compound_links_and_interleaved_tags_ground_safely() {
+        for (heard, model, expected) in [
+            (
+                "Включи оригинал Live Current в исполнении Valley, без живого исполнения.",
+                "Live Current в исполнении Valley live",
+                "Live Current в исполнении Valley",
+            ),
+            (
+                "Play the original Live Current by Valley, without a live version.",
+                "Live Current (Live) by Valley",
+                "Live Current by Valley",
+            ),
+            (
+                "Play the original Live Current by Valley, without a live version.",
+                "live version of Live Current by Valley",
+                "Live Current by Valley",
+            ),
+            (
+                "Play Live Current by Valley Orchestra.",
+                "Valley — Live Current",
+                "Live Current by Valley Orchestra",
+            ),
+            (
+                "Включи песню Маяк группы Тихая Вода.",
+                "Тихая — Маяк",
+                "Маяк группы Тихая Вода",
+            ),
+            (
+                "Включи оригинал песни Ручей от группы Новый День, без кавера и ремикса.",
+                "Ручей группы Новый День студийная запись",
+                "Ручей группы Новый День",
+            ),
+            (
+                "תנגן את הגרסה המקורית של השיר שביל בביצוע של הר ירוק, בלי קאברים או רמיקסים.",
+                "שביל בביצוע הר ירוק גרסת אולפן",
+                "שביל בביצוע הר ירוק",
+            ),
+            (
+                "Please play the original version of the song Paper performed by Pine, without karaoke or cover.",
+                "Pine — Paper official track",
+                "Paper by Pine",
+            ),
+            // Cross-script model resolution must never be clobbered back to phonetic text.
+            (
+                "Включи Йеллоу группы Колдплей.",
+                "Yellow by Coldplay",
+                "Yellow by Coldplay",
+            ),
+            (
+                "תנגן את ילו של קולדפליי.",
+                "Yellow by Coldplay",
+                "Yellow by Coldplay",
+            ),
+            // Unrelated extra words inside a title cannot be discarded as version tags.
+            (
+                "Play Live Current by Valley.",
+                "Live Current Remix Band by Valley",
+                "Live Current Remix Band by Valley",
+            ),
+        ] {
+            let mut args = serde_json::json!({"action":"play","query":model});
+            ground_song_query("music", &mut args, heard);
+            assert_eq!(args["query"], expected, "{heard} | {model}");
+        }
+    }
+
+    #[test]
+    fn generic_non_music_titles_and_reflexive_by_targets_are_rejected() {
+        for rejected in [
+            "a game by myself",
+            "a podcast by Maple Grove",
+            "a story by Hans Andersen",
+            "tracks by Maple Grove",
+            "hits by Maple Grove",
+            "an album by Maple Grove",
+            "sounds by Nature",
+            "something by someone",
+            "outside by myself",
+            "Paper by hand",
+            "Paper by mistake",
+            "מוסיקה של Maple Grove",
+            "треки группы Maple Grove",
+            "хиты группы Maple Grove",
+        ] {
+            assert!(requested_pair(rejected).is_none(), "{rejected}");
+        }
+        assert_eq!(
+            requested_pair("Wicked Game by Chris Isaak"),
+            Some(("Wicked Game", " by ", "Chris Isaak"))
+        );
+        assert_eq!(
+            requested_pair("Stand by Me performed by Ben E King"),
+            Some(("Stand by Me", " by ", "Ben E King"))
+        );
+        assert_eq!(
+            requested_pair("Маяк исполняет Тихая Вода"),
+            Some(("Маяк", " исполняет ", "Тихая Вода"))
+        );
+        let mut retry = RecordingRetry::default();
+        retry.observe(&serde_json::json!({"code":"no_confident_match"}));
+        assert_eq!(
+            retry.block(&serde_json::json!({"query":"music — North Sea"})).unwrap()["retryable"],
+            false
+        );
     }
 }

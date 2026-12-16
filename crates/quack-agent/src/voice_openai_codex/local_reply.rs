@@ -50,13 +50,38 @@ fn user_text(item: &Value) -> Option<&str> {
     (content["type"] == "input_text").then(|| content["text"].as_str())?
 }
 
+fn strip_polite_prefix(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let lower = trimmed.to_lowercase();
+    if lower.len() != trimmed.len() {
+        return trimmed;
+    }
+    [
+        "please, ",
+        "please ",
+        "בבקשה, ",
+        "בבקשה ",
+        "пожалуйста, ",
+        "пожалуйста ",
+    ]
+    .iter()
+    .find_map(|p| lower.starts_with(p).then(|| trimmed.get(p.len()..)).flatten())
+    .unwrap_or(trimmed)
+    .trim_start()
+}
+
 /// A leading verb and an entire title/performer pair are both required.
 /// Leave requests with extra commands, qualifiers or routing to the model.
 fn recording(request: &str) -> Option<Value> {
-    if request.contains(['?', ';', '\n', ':', '/']) {
+    if request.contains(['?', ';', '\n', ':', '/', '"', '“', '”', '«', '»']) {
         return None;
     }
-    let intent = crate::music_cache::extract_play_intent(request)?;
+    let intent = crate::music_cache::extract_play_intent(request)
+        .or_else(|| crate::music_cache::extract_play_intent(strip_polite_prefix(request)))?;
+    // Guard English phrasal "play with ..." (e.g. activities/objects, not a song title).
+    if intent.query.to_lowercase().starts_with("with ") {
+        return None;
+    }
     let (title, link, artist) = crate::music::requested_pair(&intent.query)?;
     // Both credits can be phonetic even when the script is uniform. Let the
     // existing delegation resolve spelling before the first catalog lookup.
@@ -90,9 +115,18 @@ fn recording(request: &str) -> Option<Value> {
                 | "cover"
                 | "karaoke"
                 | "sound"
+                | "sounds"
                 | "volume"
                 | "playlist"
+                | "podcast"
+                | "podcasts"
+                | "audiobook"
                 | "video"
+                | "videos"
+                | "timer"
+                | "timers"
+                | "alarm"
+                | "alarms"
                 | "youtube"
                 | "spotify"
                 | "ואז"
@@ -127,34 +161,138 @@ fn recording(request: &str) -> Option<Value> {
     Some(args)
 }
 
+fn en_music_object(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["music" | "playback"]
+            | ["the" | "my" | "this" | "current", "music"]
+            | ["the", "current" | "playing", "music"]
+            | ["the" | "my" | "this", "song" | "track"]
+            | ["the", "current", "song" | "track"]
+            | ["music", "playback"]
+            | ["the" | "my" | "this", "music", "playback"]
+    )
+}
+
+fn he_music_object(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["מוזיקה" | "מוסיקה"]
+            | ["את", "המוזיקה" | "המוסיקה" | "השיר" | "הנגינה"]
+            | ["את", "המוזיקה" | "המוסיקה" | "השיר", "הזה" | "הזאת" | "הזו"]
+    )
+}
+
+fn ru_music_object(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["музыку" | "песню" | "трек" | "воспроизведение" | "проигрывание"]
+            | ["эту" | "текущую", "музыку" | "песню"]
+            | ["этот" | "текущий", "трек"]
+    )
+}
+
+/// Resolve unambiguous music/playback transport controls across EN / HE / RU.
+/// Requires an explicit transport verb and an explicit music/playback target;
+/// never matches bare verbs, generic "play", timers, negations, or extra clauses.
 pub(super) fn transport(key: &str) -> Option<(&'static str, Value)> {
-    Some(match key {
-        "pause the music"
-        | "pause my music"
-        | "pause music"
-        | "תעצור רגע את המוזיקה"
-        | "השהה את המוזיקה"
-        | "поставь музыку на паузу"
-        | "приостанови музыку" => ("music", json!({"action":"pause"})),
-        "resume the music"
-        | "resume music"
-        | "resume my music"
-        | "תמשיך את המוזיקה"
-        | "המשך את המוזיקה"
-        | "продолжи музыку"
-        | "возобнови музыку" => ("music", json!({"action":"resume"})),
-        "stop playback"
-        | "stop playing"
-        | "תפסיק את הנגינה"
-        | "עצור את הנגינה"
-        | "останови воспроизведение" => ("media_stop", json!({})),
-        _ => return None,
-    })
+    let words: Vec<&str> = key.split_whitespace().collect();
+    if words.is_empty() || words.len() > 10 {
+        return None;
+    }
+    let mut slice = words.as_slice();
+    slice = match slice {
+        ["hey" | "ok" | "okay", "quack", rest @ ..]
+        | ["quack", rest @ ..]
+        | ["היי", "קוואק", rest @ ..]
+        | ["קוואק", rest @ ..]
+        | ["привет", "кряк", rest @ ..]
+        | ["кряк", rest @ ..] => rest,
+        _ => slice,
+    };
+    slice = match slice {
+        ["please" | "actually" | "בבקשה" | "רגע" | "пожалуйста" | "подожди", rest @ ..] => rest,
+        _ => slice,
+    };
+    slice = match slice {
+        [rest @ .., "please" | "now" | "בבקשה" | "עכשיו" | "пожалуйста" | "сейчас"] => rest,
+        _ => slice,
+    };
+
+    let pause = || ("music", json!({"action":"pause"}));
+    let resume = || ("music", json!({"action":"resume"}));
+    let stop = || ("media_stop", json!({}));
+
+    match slice {
+        // English pause / resume / stop
+        ["pause", rest @ ..] if en_music_object(rest) => Some(pause()),
+        ["pause", rest @ .., "for", "a", "second" | "moment" | "sec"] if en_music_object(rest) => {
+            Some(pause())
+        }
+        ["put", rest @ .., "on", "pause"] if en_music_object(rest) => Some(pause()),
+        ["hold", "the" | "my", "music"] => Some(pause()),
+        ["resume" | "unpause" | "continue", rest @ ..] if en_music_object(rest) => Some(resume()),
+        ["resume" | "continue", "playing"] => Some(resume()),
+        ["resume" | "continue" | "keep", "playing", rest @ ..] if en_music_object(rest) => {
+            Some(resume())
+        }
+        ["stop", "playing"] => Some(stop()),
+        ["stop", "playing", rest @ ..] if en_music_object(rest) => Some(stop()),
+        ["stop", rest @ ..] if en_music_object(rest) => Some(stop()),
+        ["turn", "off", rest @ ..] if en_music_object(rest) => Some(stop()),
+
+        // Hebrew pause / resume / stop
+        ["השהה" | "השהי" | "תשהה" | "תשהי", rest @ ..] if he_music_object(rest) => Some(pause()),
+        ["תעצור" | "עצור" | "תעצרי" | "עצרי", "רגע", rest @ ..] if he_music_object(rest) => {
+            Some(pause())
+        }
+        ["תעצור" | "עצור" | "תעצרי" | "עצרי", rest @ .., "לרגע" | "רגע"]
+            if he_music_object(rest) =>
+        {
+            Some(pause())
+        }
+        ["שים" | "תשים" | "תשימי", rest @ .., "על", "פאוזה" | "השהיה"]
+            if he_music_object(rest) =>
+        {
+            Some(pause())
+        }
+        [
+            "תמשיך" | "המשך" | "תמשיכי" | "המשיכי" | "תחדש" | "חדש" | "תחדשי",
+            rest @ ..,
+        ] if he_music_object(rest) => Some(resume()),
+        ["תמשיך" | "המשך" | "תמשיכי" | "המשיכי", "לנגן"] => Some(resume()),
+        ["תמשיך" | "המשך" | "תמשיכי" | "המשיכי", "לנגן", rest @ ..] if he_music_object(rest) => {
+            Some(resume())
+        }
+        ["תפסיק" | "הפסק" | "תפסיקי" | "הפסיקי", rest @ ..] if he_music_object(rest) => {
+            Some(stop())
+        }
+        ["תפסיק" | "הפסק" | "תפסיקי" | "הפסיקי", "לנגן"] => Some(stop()),
+        ["תפסיק" | "הפסק" | "תפסיקי" | "הפסיקי", "לנגן", rest @ ..] if he_music_object(rest) => {
+            Some(stop())
+        }
+        ["עצור" | "תעצור" | "עצרי" | "תעצרי", "את", "הנגינה"] => Some(stop()),
+        ["כבה" | "תכבה" | "כבי" | "תכבי", rest @ ..] if he_music_object(rest) => Some(stop()),
+
+        // Russian pause / resume / stop
+        ["поставь", rest @ .., "на", "паузу"] if ru_music_object(rest) => Some(pause()),
+        ["поставь", "на", "паузу", rest @ ..] if ru_music_object(rest) => Some(pause()),
+        ["приостанови", rest @ ..] if ru_music_object(rest) => Some(pause()),
+        ["продолжи" | "продолжай" | "возобнови", rest @ ..] if ru_music_object(rest) => {
+            Some(resume())
+        }
+        ["продолжи" | "продолжай", "играть", rest @ ..] if ru_music_object(rest) => Some(resume()),
+        ["сними" | "убери", rest @ .., "с", "паузы"] if ru_music_object(rest) => Some(resume()),
+        ["останови" | "прекрати" | "выключи", rest @ ..] if ru_music_object(rest) => Some(stop()),
+        ["перестань", "играть", rest @ ..] if ru_music_object(rest) => Some(stop()),
+        _ => None,
+    }
 }
 
 fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str, Value)> {
+    let command_safe = !request.contains(['?', ';', '\n', ':', '/', '"', '“', '”', '«', '»']);
     let (name, args) = match key {
-        _ if let Some(control) = transport(key) => control,
+        _ if command_safe && let Some(control) = transport(key) => control,
         "that s all goodbye"
         | "goodbye"
         | "bye"
@@ -162,7 +300,11 @@ fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str
         | "להתראות"
         | "всё до свидания"
         | "все до свидания"
-        | "до свидания" => ("conversation_end", json!({"reason":"done"})),
+        | "до свидания"
+            if command_safe =>
+        {
+            ("conversation_end", json!({"reason":"done"}))
+        }
         _ if let Some(args) = sound(key) => ("sounds", args),
         _ => ("music", recording(request)?),
     };
@@ -862,6 +1004,103 @@ mod tests {
                     &tools
                 )
                 .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn multilingual_transport_variations_stay_exact_and_reject_generic_play_or_quotes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let (_, definitions) = build_prod_facade_spike_config(fixture.path()).unwrap();
+        let tools = to_responses_tools(&definitions);
+        for (text, name, args) in [
+            ("Please pause the music.", "music", json!({"action":"pause"})),
+            ("Pause the music playback.", "music", json!({"action":"pause"})),
+            ("Pause the current music.", "music", json!({"action":"pause"})),
+            ("Put the music on pause.", "music", json!({"action":"pause"})),
+            ("Pause the music for a moment.", "music", json!({"action":"pause"})),
+            ("Continue the music.", "music", json!({"action":"resume"})),
+            ("Resume playback.", "music", json!({"action":"resume"})),
+            ("Unpause the music.", "music", json!({"action":"resume"})),
+            ("Stop the music.", "media_stop", json!({})),
+            ("תשהה את המוזיקה.", "music", json!({"action":"pause"})),
+            ("תעצור את המוזיקה לרגע.", "music", json!({"action":"pause"})),
+            ("תמשיכי את המוזיקה.", "music", json!({"action":"resume"})),
+            ("תמשיך לנגן.", "music", json!({"action":"resume"})),
+            ("תפסיקי את הנגינה.", "media_stop", json!({})),
+            ("תפסיק את המוסיקה.", "media_stop", json!({})),
+            ("Поставь на паузу музыку.", "music", json!({"action":"pause"})),
+            ("Продолжай музыку.", "music", json!({"action":"resume"})),
+            ("Продолжи воспроизведение.", "music", json!({"action":"resume"})),
+            ("Сними музыку с паузы.", "music", json!({"action":"resume"})),
+            ("Останови музыку.", "media_stop", json!({})),
+            ("Выключи музыку.", "media_stop", json!({})),
+            (
+                "Please play the original version of the song Northern Skies performed by Maple Grove.",
+                "music",
+                json!({"action":"play","query":"Northern Skies by Maple Grove"}),
+            ),
+            (
+                "תנגן את הגרסה המקורית של השיר Northern Skies בביצוע של Maple Grove.",
+                "music",
+                json!({"action":"play","query":"Northern Skies בביצוע Maple Grove"}),
+            ),
+            (
+                "Включи оригинал песни Northern Skies от группы Maple Grove, без кавера.",
+                "music",
+                json!({"action":"play","query":"Northern Skies группы Maple Grove"}),
+            ),
+            (
+                "Play Wicked Game by Chris Isaak.",
+                "music",
+                json!({"action":"play","query":"Wicked Game by Chris Isaak"}),
+            ),
+        ] {
+            let step = super::local_step(&[message(text)], &tools)
+                .unwrap_or_else(|| panic!("missed {text}"));
+            assert_eq!(step.function_calls.len(), 1, "{text}");
+            assert_eq!(step.function_calls[0].name, name, "{text}");
+            assert_eq!(step.function_calls[0].arguments, args, "{text}");
+            assert!(
+                crate::voice_facade::resolve_voice_facade_call(
+                    &step.function_calls[0].name,
+                    step.function_calls[0].arguments.clone(),
+                )
+                .is_ok(),
+                "{text}"
+            );
+        }
+        for rejected in [
+            "Pause the music?",
+            "\"Pause the music\"",
+            "Goodbye?",
+            "Play.",
+            "Play music.",
+            "Play the music.",
+            "Keep playing.",
+            "Play it again.",
+            "Pause.",
+            "Resume.",
+            "Stop.",
+            "Pause the timer.",
+            "Resume the timer.",
+            "Stop the timer.",
+            "Don't pause the music.",
+            "אל תעצור את המוזיקה",
+            "Не ставь музыку на паузу.",
+            "Play a game by myself.",
+            "Play a podcast by Maple Grove.",
+            "Play a story by Hans Andersen.",
+            "Play tracks by Maple Grove.",
+            "Play hits by Maple Grove.",
+            "Play an album by Maple Grove.",
+            "Play with matches by the stove.",
+            "Play sounds by Nature.",
+            "\"Play Northern Skies by Maple Grove\"",
+        ] {
+            assert!(
+                super::local_step(&[message(rejected)], &tools).is_none(),
+                "{rejected}"
             );
         }
     }
