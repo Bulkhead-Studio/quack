@@ -11,6 +11,7 @@
 //! [`VoiceEvent::AudioPcm24k`] frames.
 
 mod local_reply;
+mod playout;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -2019,7 +2020,9 @@ async fn run_webrtc_pump(
     let mut last_delegated_was_recovery = false;
     let mut delegated_turn_saw_user_done = false;
     let mut last_sounds_tool_at: Option<Instant> = None;
-    let mut sound_focus=local_reply::SoundFocus::default();
+    let mut sound_focus = local_reply::SoundFocus::default();
+    let mut playout: Option<playout::Playout> = None;
+    let mut input_time = playout::InputTimeline::default();
     let mut pending_user_recovery_at: Option<Instant> = None;
     let mut pending_turn_complete_at: Option<Instant> = None;
     let mut turn_complete_emitted_since_last_user = false;
@@ -2088,6 +2091,13 @@ async fn run_webrtc_pump(
         }
     };
 
+    let append_speech = |rtc: &mut Rtc, cid, id: Option<&str>, spoken: &str| {
+        let sent = chunk_commentary(spoken, APPEND_BYTE_LIMIT).iter().all(|chunk| {
+            send_dc_json(rtc, cid, build_context_append_frame(id, "speakable", chunk))
+        });
+        sent.then(|| playout::Playout::new(Instant::now(), spoken))
+    };
+
     'pump: loop {
         // 1. Drain all str0m outputs until next Timeout.
         let next_timeout = loop {
@@ -2098,6 +2108,7 @@ async fn run_webrtc_pump(
                 last_seen_interrupt_epoch = latest_epoch;
                 timer_focus = Default::default();
                 sound_focus = Default::default();
+                playout = None;
                 // A peer close outranks trailing RTP while the speaker drains.
                 // An unclosed peer can still stream across repeated interrupts.
                 let was_assistant_active = assistant_turn_open
@@ -2225,6 +2236,11 @@ async fn run_webrtc_pump(
                                     }
                                 }
                                 "session.input_transcript.delta" | "input_transcript.added" => {
+                                    if input_time.covered(&parsed) {
+                                        log::debug!(event = "codex_sealed_input_delta";
+                                            "Discarded a late fragment of a finalized user turn");
+                                        continue;
+                                    }
                                     let delta = if ev_type == "session.input_transcript.delta" {
                                         parsed.get("delta")
                                     } else {
@@ -2271,6 +2287,7 @@ async fn run_webrtc_pump(
                                             emitted_input_speech_ended_for_turn = false;
                                         }
                                         if !late_asr {
+                                            playout = None;
                                             if queued_delegation && assistant_turn_open {
                                                 discard_superseded_reply(
                                                     &mut assistant_turn_open,
@@ -2350,9 +2367,11 @@ async fn run_webrtc_pump(
                                             }
                                             continue;
                                         }
-                                        assistant_turn_open = true;
-                                        assistant_turn_closed_since_user = false;
-                                        pending_turn_complete_at = None;
+                                        if !playout.as_ref().is_some_and(playout::Playout::early_close) {
+                                            assistant_turn_open = true;
+                                            assistant_turn_closed_since_user = false;
+                                            pending_turn_complete_at = None;
+                                        }
                                         append_bounded_transcript(
                                             &mut recent_assistant_transcript,
                                             delta,
@@ -2390,6 +2409,7 @@ async fn run_webrtc_pump(
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                     if role == "user" {
+                                        input_time.seal(&parsed["turn"]);
                                         let confirms_followup = after_silent_action.as_ref()
                                             .is_some_and(|held| !held.events.is_empty())
                                             && pending_user.streaming()
@@ -2492,6 +2512,7 @@ async fn run_webrtc_pump(
                                             }
                                             pending_user = PendingUserTranscript::default();
                                         } else if let Some(trimmed) = effective_user {
+                                            playout = None;
                                             word_game.observe(trimmed);
                                             sound_focus.observe(trimmed);
                                             let withdrawn = crate::voice::spoken::veto_countdown(trimmed);
@@ -2529,7 +2550,12 @@ async fn run_webrtc_pump(
                                             // `turn.done(user)`, those latches must stay active
                                             // until `turn.done(assistant)` closes that direct turn.
                                             pending_speak_after_muted_turn = None;
-                                            recent_assistant_transcript.clear();
+                                            // A direct answer can be wholly captioned before the
+                                            // peer seals the user's words. Its own close, not the
+                                            // user final, owns the streamed-caption evidence.
+                                            if !assistant_turn_open {
+                                                recent_assistant_transcript.clear();
+                                            }
                                             last_assistant_transcript.clear();
                                             let recent_sound_active = last_sounds_tool_at
                                                 .is_some_and(|at| {
@@ -2642,20 +2668,11 @@ async fn run_webrtc_pump(
                                                     {
                                                         suppress_undelegated_downlink = false;
                                                         suppressed_direct_audio_in_turn = false;
-                                                        for chunk in chunk_commentary(
-                                                            &spoken,
-                                                            APPEND_BYTE_LIMIT,
-                                                        ) {
-                                                            send_dc_json(
-                                                                &mut rtc,
-                                                                events_channel_id,
-                                                                build_context_append_frame(
-                                                                    wire_del_id.as_deref(),
-                                                                    "speakable",
-                                                                    &chunk,
-                                                                ),
-                                                            );
-                                                        }
+                                                        recent_assistant_transcript.clear();
+                                                        pending_turn_complete_at = None;
+                                                        playout = append_speech(
+                                                            &mut rtc, events_channel_id, wire_del_id.as_deref(), &spoken,
+                                                        );
                                                     }
                                                 } else {
                                                     downlink_gate.store(
@@ -2689,17 +2706,11 @@ async fn run_webrtc_pump(
                                             assistant_turn_closed_since_user = false;
                                             suppress_undelegated_downlink = false;
                                             suppressed_direct_audio_in_turn = false;
-                                            for chunk in chunk_commentary(&spoken, APPEND_BYTE_LIMIT) {
-                                                send_dc_json(
-                                                    &mut rtc,
-                                                    events_channel_id,
-                                                    build_context_append_frame(
-                                                        wire_del_id.as_deref(),
-                                                        "speakable",
-                                                        &chunk,
-                                                    ),
-                                                );
-                                            }
+                                            recent_assistant_transcript.clear();
+                                            pending_turn_complete_at = None;
+                                            playout = append_speech(
+                                                &mut rtc, events_channel_id, wire_del_id.as_deref(), &spoken,
+                                            );
                                         } else if active_delegation.is_none() {
                                             let was_muted_direct = suppress_undelegated_downlink;
                                             if !was_muted_direct && !delegated_last_user_turn
@@ -2715,8 +2726,11 @@ async fn run_webrtc_pump(
                                             if !was_muted_direct && !assistant_text.is_empty() {
                                                 // On brief answers the only caption can arrive in
                                                 // turn.done. Never repeat an already streamed caption.
-                                                if (pending_user.answered_stream || pending_user.finalized)
-                                                    && !streamed_caption && matches!(
+                                                let missing_caption = match &mut playout {
+                                                    Some(reply) => reply.accept_final(&assistant_text, streamed_caption),
+                                                    None => !streamed_caption && (pending_user.answered_stream || pending_user.finalized),
+                                                };
+                                                if missing_caption && matches!(
                                                     send_control_event(
                                                         &event_tx,
                                                         response_epoch,
@@ -2742,9 +2756,11 @@ async fn run_webrtc_pump(
                                             if !turn_complete_emitted_since_last_user
                                                 && pending_user_recovery_at.is_none()
                                             {
-                                                pending_turn_complete_at = Some(
-                                                    Instant::now() + ASSISTANT_TURN_DONE_DEFER,
-                                                );
+                                                let now = Instant::now();
+                                                pending_turn_complete_at = Some(match &mut playout {
+                                                    Some(reply) => reply.close(now),
+                                                    None => now + ASSISTANT_TURN_DONE_DEFER,
+                                                });
                                             }
                                         }
                                     }
@@ -2861,10 +2877,12 @@ async fn run_webrtc_pump(
                                                     && effective_incoming_norm
                                                         == last_delegated_asr_norm))
                                         {
-                                            // A late vendor delegation arrived AFTER client
-                                            // recovery already executed the exact same utterance
-                                            // (e.g. a 5-minute timer): dedup once so side-effect
-                                            // tools are never executed twice.
+                                            // Execution is over, but speech may still be queued behind
+                                            // the muted answer. Claim the vendor channel without
+                                            // resubmitting the tool or an already sent reply.
+                                            if let Some((id, _, _)) = &mut pending_speak_after_muted_turn {
+                                                *id = Some(del_id);
+                                            }
                                             last_delegated_was_recovery = false;
                                             log::info!(
                                                 event = "codex_late_delegation_deduped",
@@ -2874,6 +2892,7 @@ async fn run_webrtc_pump(
                                             continue;
                                         }
                                         if !effective_incoming_norm.is_empty() {
+                                            playout = None;
                                             pending_user_recovery_at = None;
                                             pending_turn_complete_at = None;
                                             pending_speak_after_muted_turn = None;
@@ -3124,7 +3143,12 @@ async fn run_webrtc_pump(
                                     ev_epoch,
                                     VoiceEvent::AudioPcm24k(pcm_bytes),
                                 )) {
-                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Ok(()) => {
+                                        if let Some(due) = playout.as_mut().and_then(|p| p.packet(Instant::now())) {
+                                            pending_turn_complete_at = Some(due);
+                                        }
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {}
                                     Err(mpsc::error::TrySendError::Closed(_)) => break 'pump,
                                 }
                             }
@@ -3206,13 +3230,11 @@ async fn run_webrtc_pump(
             assistant_turn_closed_since_user = false;
             suppress_undelegated_downlink = false;
             suppressed_direct_audio_in_turn = false;
-            for chunk in chunk_commentary(&spoken, APPEND_BYTE_LIMIT) {
-                send_dc_json(
-                    &mut rtc,
-                    events_channel_id,
-                    build_context_append_frame(wire_del_id.as_deref(), "speakable", &chunk),
-                );
-            }
+            recent_assistant_transcript.clear();
+            pending_turn_complete_at = None;
+            playout = append_speech(
+                &mut rtc, events_channel_id, wire_del_id.as_deref(), &spoken,
+            );
             // Writing to str0m queues SCTP data. Drain it before waiting on the
             // timeout computed before the write, even with a paused microphone.
             continue 'pump;
@@ -3410,6 +3432,7 @@ async fn run_webrtc_pump(
                             break 'pump;
                         }
                     }
+                    playout = None;
                     turn_complete_emitted_since_last_user = true;
                     if matches!(
                         send_control_event(
@@ -5148,6 +5171,7 @@ pub async fn run_codex_voice_spike_with_options(
 
 #[cfg(test)]
 mod tests {
+    mod ownership;
     mod timer;
 
     use super::*;
@@ -7416,10 +7440,13 @@ You are Quack.\n\n\
         // Turn 3: short Sound Pack follow-up ("What about a dog?") mutes "Woof!" and recovers sounds(play, dog)!
         turn_tx.send(3).await.unwrap();
         let mut saw_t3_dog = false;
+        let mut saw_t3_title = false;
         while let Some(ev) = session.next_event(Duration::from_secs(3)).await.unwrap() {
             match ev {
                 VoiceEvent::OutputTranscript(t) => {
-                    panic!("Turn 3 un-delegated imitation must be muted, leaked: {t:?}");
+                    assert!(saw_t3_dog && !saw_t3_title, "early or duplicate lead-in");
+                    assert_eq!(t, "Here's a dog.", "unrequested imitation leaked");
+                    saw_t3_title = true;
                 }
                 VoiceEvent::ToolCall { call_id, name, arguments } => {
                     assert_eq!(call_id, "call_dog_3");
@@ -7442,7 +7469,7 @@ You are Quack.\n\n\
                 _ => {}
             }
         }
-        assert!(saw_t3_dog);
+        assert!(saw_t3_dog && saw_t3_title);
         assert!(
             saw_played_cat_history.load(Ordering::Acquire),
             "Turn 3 brain history must include Turn 1's `[Played sound: cat]` summary"

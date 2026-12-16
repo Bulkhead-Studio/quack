@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+//! A settled tool and an audible answer have independent lifetimes. A late
+//! native handoff may claim a queued answer, but can never repeat the action.
+//! The ordered data channel can close before the first unordered Opus packet.
+
+use super::{ASSISTANT_TURN_DONE_DEFER, MUTED_TURN_SPEAK_MAX_WAIT, POST_EOS_RESPONSE_TIMEOUT};
+use std::time::Instant;
+
+/// A successful write only means SCTP accepted the text. Never infer that
+/// the room has heard it. In particular, do not let a late caption erase a
+/// close or let that close retire audio still crossing the other transport.
+pub(super) struct Playout {
+    sent: Instant,
+    expected_caption: Option<String>,
+    started: bool,
+    early_close: bool,
+}
+
+impl Playout {
+    pub fn new(now: Instant, spoken: &str) -> Self {
+        Self {
+            sent: now,
+            expected_caption: Some(super::normalize_utterance_key(spoken)),
+            started: false,
+            early_close: false,
+        }
+    }
+
+    /// The previous muted answer may still close after this append.
+    /// Never promote its unrelated final caption or the same caption twice.
+    pub fn accept_final(&mut self, text: &str, streamed: bool) -> bool {
+        if streamed {
+            self.expected_caption = None;
+            return false;
+        }
+        if self.expected_caption.as_ref().is_some_and(|expected| {
+            !expected.is_empty() && *expected == super::normalize_utterance_key(text)
+        }) {
+            self.expected_caption = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn early_close(&self) -> bool {
+        self.early_close
+    }
+
+    pub fn close(&mut self, now: Instant) -> Instant {
+        self.early_close = !self.started;
+        let drained = now + ASSISTANT_TURN_DONE_DEFER;
+        if self.early_close {
+            // This is an upper bound, not a delay on the ordinary audible path.
+            drained.max(self.sent + MUTED_TURN_SPEAK_MAX_WAIT)
+        } else {
+            drained
+        }
+    }
+
+    pub fn packet(&mut self, now: Instant) -> Option<Instant> {
+        self.started = true;
+        // Once a close raced ahead of speech, the old deadline is no longer
+        // meaningful. Keep the tail, even for a reply longer than the hold.
+        self.early_close
+            .then(|| (now + ASSISTANT_TURN_DONE_DEFER).min(self.sent + POST_EOS_RESPONSE_TIMEOUT))
+    }
+}
+
+/// Transcript intervals and finalized user turns share the provider's monotonic
+/// session timeline. Only suppress deltas wholly contained in a sealed interval.
+/// Untimed packets still use the bridge's existing correction and echo checks.
+#[derive(Default)]
+pub(super) struct InputTimeline {
+    sealed: Option<(u64, u64)>,
+}
+
+impl InputTimeline {
+    fn interval(value: &serde_json::Value) -> Option<(u64, u64)> {
+        let start = value["start_ms"].as_u64()?;
+        let end = value["end_ms"].as_u64()?;
+        (start < end).then_some((start, end))
+    }
+
+    pub fn seal(&mut self, value: &serde_json::Value) {
+        if let Some(interval) = Self::interval(value) {
+            self.sealed = Some(interval);
+        }
+    }
+
+    pub fn covered(&self, value: &serde_json::Value) -> bool {
+        let Some((start, end)) = self.sealed else {
+            return false;
+        };
+        Self::interval(value)
+            .or_else(|| Self::interval(&value["item"]))
+            .is_some_and(|(a, b)| a >= start && b <= end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn untimed_or_adjacent_corrections_remain_eligible() {
+        let mut input = InputTimeline::default();
+        input.seal(&json!({"start_ms":700,"end_ms":1600}));
+        assert!(input.covered(&json!({"item":{"start_ms":1400,"end_ms":1600}})));
+        assert!(input.covered(&json!({"start_ms":700,"end_ms":1000})));
+        for fresh in [
+            json!({}),
+            json!({"start_ms":1600,"end_ms":1800}),
+            json!({"start_ms":1400,"end_ms":1700}),
+            json!({"end_ms":1600}),
+            json!({"start_ms":1300,"end_ms":1250}),
+        ] {
+            assert!(!input.covered(&fresh));
+        }
+    }
+
+    #[test]
+    fn only_the_first_matching_final_can_supply_a_missing_caption() {
+        let mut answer = Playout::new(Instant::now(), "הנה הצליל.");
+        assert!(!answer.accept_final("An old answer", false));
+        assert!(answer.accept_final("הנה הצליל!", false));
+        assert!(!answer.accept_final("הנה הצליל!", false));
+        let mut answer = Playout::new(Instant::now(), "Вот кошка.");
+        assert!(!answer.accept_final("Вот кошка.", true));
+        assert!(!answer.accept_final("Вот кошка.", false));
+    }
+
+    #[test]
+    fn a_normal_close_keeps_the_drain_and_a_raced_close_is_finite() {
+        let now = Instant::now();
+        let mut reply = Playout::new(now, "Here is your answer.");
+        assert_eq!(reply.packet(now), None);
+        assert_eq!(reply.close(now), now + ASSISTANT_TURN_DONE_DEFER);
+        let mut reply = Playout::new(now, "Here is your answer.");
+        assert_eq!(reply.close(now), now + MUTED_TURN_SPEAK_MAX_WAIT);
+        let delayed = now + Duration::from_millis(380);
+        assert_eq!(
+            reply.packet(delayed),
+            Some(delayed + ASSISTANT_TURN_DONE_DEFER)
+        );
+        let cap = now + POST_EOS_RESPONSE_TIMEOUT;
+        assert_eq!(reply.packet(cap), Some(cap));
+    }
+}
