@@ -371,6 +371,43 @@ pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<Specu
     Some(intent)
 }
 
+/// Parse the imperative before applying any provider or speculative-search
+/// rules. A separately requested sound may have a one-word name.
+pub(crate) fn playback_target(s: &str) -> Option<&str> {
+    let lower_cmd = s.to_lowercase();
+    const PLAY_PREFIXES: &[&str] = &[
+        "put on ",
+        "listen to ",
+        "play ",
+        "stream ",
+        "תנגן לי את ",
+        "תנגן לי ",
+        "תנגן את ",
+        "תנגן ",
+        "נגן לי את ",
+        "נגן לי ",
+        "נגן את ",
+        "נגן ",
+        "תשים לי את ",
+        "תשים לי ",
+        "תשים את ",
+        "תשים ",
+        "שים לי את ",
+        "שים לי ",
+        "שים את ",
+        "שים ",
+        "включи мне ",
+        "включи ",
+        "поставь мне ",
+        "поставь ",
+        "сыграй ",
+    ];
+
+    let prefix = PLAY_PREFIXES.iter().find(|&&prefix| lower_cmd.starts_with(prefix))?;
+    let target = s.get(prefix.len()..)?.trim();
+    (!target.is_empty()).then_some(target)
+}
+
 pub(crate) fn extract_play_intent(transcript: &str) -> Option<SpeculativePlayIntent> {
     let mut s = transcript
         .trim()
@@ -405,49 +442,7 @@ pub(crate) fn extract_play_intent(transcript: &str) -> Option<SpeculativePlayInt
             break;
         }
     }
-    let lower_cmd = s.to_lowercase();
-    const PLAY_PREFIXES: &[&str] = &[
-        "put on ",
-        "listen to ",
-        "play ",
-        "stream ",
-        "תנגן לי את ",
-        "תנגן לי ",
-        "תנגן את ",
-        "תנגן ",
-        "נגן לי את ",
-        "נגן לי ",
-        "נגן את ",
-        "נגן ",
-        "תשים לי את ",
-        "תשים לי ",
-        "תשים את ",
-        "תשים ",
-        "שים לי את ",
-        "שים לי ",
-        "שים את ",
-        "שים ",
-        "включи мне ",
-        "включи ",
-        "поставь мне ",
-        "поставь ",
-        "сыграй ",
-    ];
-
-    let mut tail = None;
-    for prefix in PLAY_PREFIXES {
-        if lower_cmd.starts_with(prefix) {
-            let offset = prefix.len();
-            if let Some(slice) = s.get(offset..) {
-                tail = Some(slice.trim());
-                break;
-            }
-        }
-    }
-    let raw_tail = tail?;
-    if raw_tail.is_empty() {
-        return None;
-    }
+    let raw_tail = playback_target(s)?;
 
     let mut cleaned = raw_tail.to_string();
     for polite in [" please", " בבקשה", " пожалуйста"] {

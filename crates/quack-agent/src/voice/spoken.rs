@@ -79,18 +79,41 @@ impl WordGame {
     }
 }
 
-/// The subject of a spoken story may itself be a sound, game or song.
-/// Require both a story request and explicit audio-only direction so
-/// ordinary screen controls and illustrated stories stay available.
-pub fn spoken_story(text: &str) -> bool {
+#[derive(PartialEq)]
+enum Narration {
+    Alone,
+    WithPlayback,
+}
+
+/// A story in a title is not a request for narration. Even a narrator may
+/// receive a separate playback instruction. Only suppress tool recovery
+/// when the narration is the whole request.
+fn narration(text: &str) -> Option<Narration> {
     if text.len() > 1024 {
-        return false;
+        return None;
     }
     let s = format!(" {} ", key(text));
-    [" story ", " tale ", " סיפור ", " историю ", " сказку "]
+    if ![" story ", " tale ", " סיפור ", " историю ", " сказку "]
         .iter()
-        .any(|w| s.contains(w))
-        && [
+        .any(|word| s.contains(word))
+        || ![
+            " tell ",
+            " read ",
+            " narrate ",
+            " make up ",
+            " ספר ",
+            " ספרי ",
+            " תספר ",
+            " תספרי ",
+            " תקרא ",
+            " תקראי ",
+            " расскажи ",
+            " прочитай ",
+            " придумай ",
+        ]
+        .iter()
+        .any(|word| s.contains(word))
+        || ![
             " voice only ",
             " just with your voice ",
             " only your voice ",
@@ -111,20 +134,61 @@ pub fn spoken_story(text: &str) -> bool {
         ]
         .iter()
         .any(|w| s.contains(w))
+    {
+        return None;
+    }
+
+    // Match a command at the start of a clause, not a character in the
+    // story playing music, a negated command or a mention of the subject.
+    let playback = |clause: &str| {
+        let clause = clause.trim_start();
+        let request = ["please ", "בבקשה ", "пожалуйста "]
+            .iter()
+            .find_map(|prefix| clause.strip_prefix(prefix))
+            .unwrap_or(clause);
+        crate::music_cache::playback_target(request).is_some()
+    };
+    let separate = playback(&s)
+        || [
+            " and ",
+            " then ",
+            " и ",
+            " потом ",
+            " затем ",
+            " ו",
+            " ואז ",
+        ]
+        .iter()
+        .any(|sep| {
+            s.match_indices(sep)
+                .any(|(pos, _)| playback(&s[pos + sep.len()..]))
+        });
+    Some(if separate {
+        Narration::WithPlayback
+    } else {
+        Narration::Alone
+    })
+}
+
+pub fn spoken_story(text: &str) -> bool {
+    narration(text) == Some(Narration::Alone)
 }
 
 pub fn story_effect(name: &str, args: &Value, heard: &str) -> bool {
-    let presentation = match name {
-        "sounds" | "music" | "youtube" => matches!(
-            args["action"].as_str(),
-            Some("play" | "replay" | "different" | "create" | "remix" | "ambient" | "discover")
-        ),
+    match name {
+        "sounds" | "music" | "youtube" => {
+            matches!(
+                args["action"].as_str(),
+                Some("play" | "replay" | "different" | "create" | "remix" | "ambient" | "discover")
+            ) && spoken_story(heard)
+        }
+        "sounds.play" | "sounds.create" | "sounds.replay" | "music.play" | "youtube.play" => {
+            spoken_story(heard)
+        }
         "canvas_show" | "canvas_interact" | "canvas_close" | "canvas.show" | "canvas.interact"
-        | "canvas.close" | "sounds.play" | "sounds.create" | "sounds.replay" | "music.play"
-        | "youtube.play" | "app_open" | "app.open" => true,
+        | "canvas.close" | "app_open" | "app.open" => narration(heard).is_some(),
         _ => false,
-    };
-    presentation && spoken_story(heard)
+    }
 }
 
 /// Only complete sound questions about known local subjects qualify. New sounds,
@@ -302,7 +366,7 @@ impl Redirect {
     }
 
     pub fn story(&mut self) -> Value {
-        self.once("spoken_story", "Tell the story aloud, starting with the action. Do not call tools or change the screen.")
+        self.once("spoken_story", "Tell the story aloud. Leave the screen alone. Only start audio the speaker separately requested.")
     }
 }
 
@@ -423,6 +487,42 @@ pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narration_does_not_steal_a_recording_title_or_a_separate_playback_request() {
+        for text in [
+            "Play Story of My Life out loud.",
+            "Play Tale as Old as Time, no screen.",
+            "תנגן את סיפור ישן בלי מסך",
+            "Включи историю вслух без экрана.",
+        ] {
+            assert!(!spoken_story(text), "{text}");
+            assert!(!story_effect("music", &json!({"action":"play"}), text));
+        }
+        for text in [
+            "Tell me a bedtime story out loud and put on rain sounds.",
+            "Play rain and tell me a story, voice only.",
+            "Tell me a story, no screen. Then play rain.",
+            "ספר לי סיפור רק בקול ושים לי צלילי גשם",
+            "Расскажи сказку вслух и включи шум дождя.",
+        ] {
+            assert!(
+                !spoken_story(text),
+                "allow native media delegation for {text}"
+            );
+            assert!(!story_effect("sounds", &json!({"action":"ambient"}), text));
+            assert!(!story_effect("music.play", &json!({}), text));
+            assert!(story_effect("canvas_show", &json!({}), text));
+        }
+        for text in [
+            "Tell me a story about rain sounds. No screen, and do not play music.",
+            "ספר לי סיפור רק בקול ואל תנגן מוזיקה",
+            "Расскажи вслух сказку про дождь и не включай музыку.",
+        ] {
+            assert!(spoken_story(text));
+            assert!(story_effect("sounds", &json!({"action":"play"}), text));
+        }
+    }
 
     #[test]
     fn spoken_stories_do_not_launch_the_subject_of_the_story() {
