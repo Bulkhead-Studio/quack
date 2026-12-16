@@ -11219,7 +11219,7 @@ impl StandaloneAlarmRecord {
     }
 }
 
-fn extract_timer_or_alarm_target(args: &Value, tool: &str) -> Result<String, AdkError> {
+pub(crate) fn extract_timer_or_alarm_target(args: &Value, tool: &str) -> Result<String, AdkError> {
     if let Some(id_num) = args.get("id").and_then(Value::as_u64) {
         return Ok(id_num.to_string());
     }

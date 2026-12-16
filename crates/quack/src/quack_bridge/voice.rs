@@ -6149,7 +6149,7 @@ impl QuackApplianceController {
                                 super::prefetch::ground_song_query(&name, &mut arguments, &heard);
                             }
                             let started_ms = timer.elapsed_ms();
-                            let (canonical_tool, canonical_args) =
+                            let (canonical_tool, mut canonical_args) =
                                 quack_agent::voice_facade::resolve_voice_facade_call(
                                     &name,
                                     arguments.clone(),
@@ -6157,6 +6157,11 @@ impl QuackApplianceController {
                                 .unwrap_or_else(|_| (name.clone(), arguments.clone()));
                             let canonical_tool = runtime.resolve_tool(&canonical_tool)
                                 .map(|tool| tool.name().to_owned()).unwrap_or(canonical_tool);
+                            if let Some(id) = quack_agent::voice::TimerEffects::bind_extension(
+                                &runtime.ctx.timers, &canonical_tool, &mut canonical_args,
+                            ) {
+                                arguments["id"] = json!(id);
+                            }
                             let is_not_addressed = canonical_tool == "conversation.end"
                                 && canonical_args["reason"]
                                     .as_str()

@@ -2330,6 +2330,10 @@ impl TimerStore {
         })
     }
 
+    pub(crate) fn resolve_id(&self, id_or_label: &str) -> Result<String, String> {
+        Self::resolve_key_locked(&self.inner.lock().unwrap(), id_or_label)
+    }
+
     fn resolve_key_locked(inner: &TimerStoreInner, id_or_label: &str) -> Result<String, String> {
         if inner.timers.contains_key(id_or_label) {
             return Ok(id_or_label.to_string());

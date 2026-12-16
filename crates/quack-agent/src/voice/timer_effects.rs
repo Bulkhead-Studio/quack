@@ -67,6 +67,22 @@ enum Outcome {
 pub struct TimerEffects(HashMap<Effect, Outcome>);
 
 impl TimerEffects {
+    /// Resolve a label before reserving the extension. Dispatch the same ID so
+    /// a delayed call cannot extend a new timer that inherited the label.
+    pub fn bind_extension(
+        store: &crate::state::TimerStore,
+        tool: &str,
+        args: &mut Value,
+    ) -> Option<String> {
+        if tool != "timer.add_secs" {
+            return None;
+        }
+        let target = crate::tools::extract_timer_or_alarm_target(args, tool).ok()?;
+        let id = store.resolve_id(&target).ok()?;
+        args["id"] = json!(id);
+        Some(id)
+    }
+
     /// Return a silent duplicate receipt, or reserve the first call for dispatch.
     pub fn check_and_record(&mut self, tool: &str, args: &Value) -> Option<Value> {
         match self.0.entry(Effect::from_call(tool, args)?) {

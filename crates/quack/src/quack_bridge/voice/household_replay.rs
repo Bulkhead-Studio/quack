@@ -113,6 +113,35 @@ fn spoken_pause_rejects_contradictory_timer_effects_and_accepts_the_real_correct
 }
 
 #[test]
+fn parallel_extensions_by_label_and_id_apply_once() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let timers = &controller.runtime().ctx.timers;
+    let original = timers.set(180, Some("Tea".into())).unwrap();
+    let (core_tx, _core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(Player::headless(48_000), core_tx, ui_tx, None)
+        .unwrap();
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Add one minute".into())));
+    for (i, target) in ["tea", &original.id, "TEA"].into_iter().enumerate() {
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: format!("extend-{i}"),
+            name: "timer".into(),
+            arguments: json!({"action":"add_secs","id":target,"duration_secs":60}),
+        });
+    }
+    assert!(wait_until(DEADLINE, || session.tool_response_count.load(Ordering::Acquire) == 3));
+    assert_eq!(timers.list()[0].duration_secs, 240);
+    let duplicates = session.tool_responses.lock().unwrap().iter()
+        .filter(|(_, _, res)| res["deduplicated"] == true).count();
+    assert_eq!(duplicates, 2);
+    handle.cancel(&controller);
+}
+
+#[test]
 fn repeated_parallel_timer_calls_create_only_one_real_countdown_per_request() {
     let (_dir, controller) = duck_sound_controller();
     configure_household_locale(&controller);

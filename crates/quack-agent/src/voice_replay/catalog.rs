@@ -17,8 +17,9 @@ pub fn timer_reply(
     args: &Value,
     record: &mut Value,
 ) -> Option<Value> {
-    let (tool, args) =
+    let (tool, mut args) =
         crate::voice_facade::resolve_voice_facade_call("timer", args.clone()).ok()?;
+    crate::voice::TimerEffects::bind_extension(store, &tool, &mut args);
     if let Some(reply) = effects.check_and_record(&tool, &args) {
         record["deduplicated"] = json!(true);
         return Some(reply);
@@ -83,6 +84,33 @@ fn timer_contract_requires_the_real_id_and_retains_state_within_the_session() {
     }
     assert!(call(json!({"action":"set","duration_secs":0})).is_none());
     assert_eq!(timer_state(&store), "empty");
+}
+
+#[test]
+fn extension_retry_by_label_and_id_changes_only_one_timer_once() {
+    let store = crate::state::TimerStore::default();
+    let tea = store.set(180, Some("Tea".into())).unwrap();
+    let soup = store.set(180, Some("Soup".into())).unwrap();
+    let mut effects = crate::voice::TimerEffects::default();
+    let mut extend = |target: &str| {
+        timer_reply(
+            &store,
+            &mut effects,
+            &json!({"action":"add_secs","id":target,"duration_secs":60}),
+            &mut json!({}),
+        )
+    };
+    assert_eq!(extend("tea").unwrap()["timer"]["duration_secs"], 240);
+    let retry = extend(&tea.id).unwrap();
+    let actual = store.list().into_iter().find(|t| t.id == tea.id).unwrap();
+    assert_eq!(actual.duration_secs, 240);
+    assert_eq!(retry["deduplicated"], true);
+    assert_eq!(extend("TEA").unwrap()["deduplicated"], true);
+    assert_eq!(extend(&soup.id).unwrap()["timer"]["duration_secs"], 240);
+    assert_eq!(extend("Soup").unwrap()["deduplicated"], true);
+    assert!(store.list().iter().all(|timer| timer.duration_secs == 240));
+    store.set(180, Some("Tea".into())).unwrap();
+    assert!(extend("Tea").is_none(), "an ambiguous label cannot confirm a retry");
 }
 
 #[test]
