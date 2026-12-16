@@ -386,7 +386,7 @@ def spike_result(model, process):
         # A rate limit alone is not evidence of unpaid or spent credits.
         detail = re.sub(r"quota exhausted \(http 429\)", "", detail)
         if re.search(r"\b(?:insufficient (?:quota|credits?)|out of credits|payment required|"
-                     r"exceeded your (?:current )?quota|billing depleted|"
+                     r"exceeded your (?:current )?quota|usage limit reached|billing depleted|"
                      r"(?:quota|credits?) (?:(?:are|is) )?(?:exhausted|depleted)|"
                      r"credit balance (?:is )?too low|http 402)\b", detail):
             return "skipped_depleted"
@@ -449,6 +449,9 @@ def dialogue_probe(model, scene, quackctl, state_dir, fixtures):
         if not 1 <= len(turns) <= 8 or any(t["scene"] != scene for t in turns):
             return "invalid_report"
         statuses = {t["status"] for t in turns}
+        if any(t["status"] == "passed" and
+               (t.get("issues") != [] or t.get("projected_issues") != []) for t in turns):
+            return "failed"
         if data["status"] == "pass" and statuses == {"passed"} and not result.returncode:
             return "passed"
         if data["status"] == "skip" and statuses <= {"passed", "skipped_depleted"} and "skipped_depleted" in statuses:
@@ -600,12 +603,16 @@ def self_test():
             check.assertEqual(kwargs["env"]["QUACK_0DB_QA"], "1")
             depleted = model == codex
             return subprocess.CompletedProcess(argv, 0, json.dumps(dict(model=model, suite="quack-dialogue",
-                status="skip" if depleted else "pass", turns=[dict(scene=scene,
+                status="skip" if depleted else "pass", turns=[dict(scene=scene, issues=[], projected_issues=[],
                 status="skipped_depleted" if depleted else "passed")])).encode())
         call.side_effect = fake
         check.assertEqual(run_live(targeted, "stub", "profile", {}, "corpus"), 0)
         check.assertEqual(call.call_count, 2)
         check.assertEqual(targeted["live"], {codex:"skipped_depleted", xai:"passed"})
+    rejected = dict(model=xai, suite="quack-dialogue", status="pass",
+                    turns=[dict(scene="essentials-en", status="passed", issues=[], projected_issues=["false_rejection"])])
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps(rejected).encode())):
+        check.assertEqual(dialogue_probe(xai, "essentials-en", "stub", "profile", "corpus"), "failed")
     spoken = dict(base, audio_chunks_pre_tool=2, audio_chunks_post_tool=1)
     sound = dict(tool="sounds.play", ok=True, status="playing")
     check.assertEqual(issues(dict(spoken, tools=[sound, sound])),
@@ -626,6 +633,8 @@ def self_test():
         return subprocess.CompletedProcess([], code, json.dumps(data).encode() if data else b"", error.encode())
 
     depleted = result(1, "ChatGPT Live voice quota exhausted (HTTP 429): insufficient_quota PRIVATE")
+    check.assertEqual(spike_result(codex, result(1, "ChatGPT Live voice quota exhausted (HTTP 429): usage_limit_reached")),
+                      "skipped_depleted")
     check.assertEqual(spike_result(xai, result(1, "Grok Voice quota exhausted (HTTP 429): rate limit")), "failed")
     passed = result(model=xai, connected=True, errors=[], audio_stats={"sample_count": 16},
                     output_transcript="PRIVATE")

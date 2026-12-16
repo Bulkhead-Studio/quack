@@ -4096,6 +4096,7 @@ def run_live_v2_trials(
     trial_reports: list[dict[str, Any]] = []
     trial_manifests: list[dict[str, Any]] = []
     trial_gates: list[GateResult] = []
+    deferred_failures: list[GateResult] = []
 
     for trial_idx in range(1, max(1, trials) + 1):
         trial_dir = out_root / f"trial-{trial_idx:02d}"
@@ -4136,7 +4137,10 @@ def run_live_v2_trials(
                 api_key,
             )
             if re.search(r"(?i)\b(?:HTTP 402|prepayment credits are depleted|insufficient[_ ](?:credits?|quota)|out of credits|billing depleted|credit balance is too low)\b", reason):
-                # Skipping a paid evaluation must never turn a prior failure into a pass.
+                # A complete series uses the stochastic policy below. If the
+                # series stops here there is no aggregate to report any misses.
+                for prior in deferred_failures:
+                    prior.status = "fail"
                 skipped = [
                     GateResult(id=gid, status="skip", duration_ms=duration,
                                details="skipped_depleted", repro_cmd=repro)
@@ -4237,6 +4241,9 @@ def run_live_v2_trials(
                 artifacts=[str(report_path)] if report_path.is_file() else [],
             )
         )
+        if (res.returncode or not trial_sess or sess_passed != len(trial_sess)
+                or str((trial_rep or {}).get("status", "")).lower() in ("fail", "failed", "error")):
+            deferred_failures.append(trial_gates[-1])
 
     agg_gate, hard_failures, stochastic_rates, cand_metrics = aggregate_stochastic_v2_trials(
         trial_reports,
@@ -5367,6 +5374,24 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             if (calls_seen != 1 or rel_hf or rel_cm or rel_sr.get("skip_reason") != "skipped_depleted"
                     or [g.status for g in rel_gates] != ["skip", "skip"]):
                 raise AssertionError("depleted credit must skip remaining live trials")
+            for passed in (True, False):
+                calls_seen = 0
+                def _first_then_depleted(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    result = _fake_blocked_trial(cmd, **kwargs)
+                    if calls_seen == 1:
+                        report = _mk_trial()
+                        for session in report["sessions"]:
+                            session["passed"] = passed
+                        report["status"] = "pass" if passed else "fail"
+                        path = Path(cmd[cmd.index("--out")+1]) / "v2-report.json"
+                        path.write_text(json.dumps(report), encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, int(not passed), stdout="", stderr="")
+                    return result
+                with patch.object(subprocess, "run", side_effect=_first_then_depleted):
+                    partial, _, rates, _ = run_live_v2_trials(3, btd, baseline)
+                if (calls_seen != 2 or rates.get("trials_completed") != 1 or
+                        [g.status for g in partial] != ["pass" if passed else "fail", "skip", "skip"]):
+                    raise AssertionError("incomplete live series hid or invented a failure")
             blocked_stub["blocked_reason"] = "HTTP 401 unauthorized"
             calls_seen = 0
             rel_gates, rel_hf, rel_sr, rel_cm = run_live_v2_trials(3, btd, baseline)

@@ -74,7 +74,11 @@ fn timer_contract_requires_the_real_id_and_retains_state_within_the_session() {
 }
 
 /// A new in-memory index per session, never the user's installed library.
-pub(super) struct Sounds(PackIndex);
+pub(super) struct Sounds {
+    index: PackIndex,
+    takes: crate::state::SoundsCatalog,
+    active: std::sync::Mutex<Option<(String, usize, usize)>>,
+}
 
 impl Sounds {
     pub fn new() -> Result<Self, String> {
@@ -95,7 +99,36 @@ impl Sounds {
                 ..Default::default()
             })?;
         }
-        Ok(Self(index))
+        Ok(Self {
+            index,
+            takes: crate::state::SoundsCatalog::with_default_packs(),
+            active: Default::default(),
+        })
+    }
+
+    /// Use the production take history without opening any media. Advance it
+    /// once for the committed action, never while comparing a proposed call.
+    pub fn select_take(&self, action: &str, subject: &str) -> &'static str {
+        let Some(pack) = self.takes.get_pack(subject) else {
+            return "unknown";
+        };
+        let mut active = self.active.lock().unwrap();
+        let previous = active.as_ref().filter(|(id, _, _)| id == &pack.id);
+        let (image, take) = match (action, previous) {
+            ("play", _) => self.takes.select_indices_for_play(&pack),
+            ("replay", Some((_, image, take))) => (*image, *take),
+            ("different", Some((_, image, take))) => self
+                .takes
+                .select_indices_for_different(&pack, *image, *take),
+            _ => return "unknown",
+        };
+        let relation = match previous {
+            None => "initial",
+            Some((_, _, old)) if *old == take => "same",
+            Some(_) => "changed",
+        };
+        *active = Some((pack.id, image, take));
+        relation
     }
 
     /// The expected target is used for comparison only. The chosen presentation,
@@ -109,7 +142,7 @@ impl Sounds {
         if args["action"] != "play" {
             return Ok(());
         }
-        let chosen = self.0.resolve_sound_request(
+        let chosen = self.index.resolve_sound_request(
             args["subject"].as_str().unwrap_or_default(),
             args["qualifier"].as_str(),
             args["lang"].as_str(),
@@ -122,6 +155,17 @@ impl Sounds {
         args["subject"] = json!(id);
         Ok(())
     }
+}
+
+#[test]
+fn repeat_must_preserve_the_take_and_different_must_change_it() {
+    let index = Sounds::new().unwrap();
+    assert_eq!(index.select_take("replay", "duck"), "unknown");
+    assert_eq!(index.select_take("play", "duck"), "initial");
+    assert_eq!(index.select_take("replay", "duck"), "same");
+    assert_eq!(index.select_take("play", "duck"), "changed");
+    assert_eq!(index.select_take("different", "duck"), "changed");
+    assert_eq!(index.select_take("replay", "duck"), "same");
 }
 
 #[test]

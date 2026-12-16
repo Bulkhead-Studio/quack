@@ -62,8 +62,11 @@ def summarize_call(call):
         shape = call.get(key)
         if isinstance(shape, dict) and type(shape.get("words")) is int and 0 <= shape["words"] <= 65536:
             row[key] = dict(words=shape["words"], title=shape.get("title") is True, artist=shape.get("artist") is True)
-    if call.get("selection") in RECORDINGS:
-        row["selection"] = call["selection"]
+    for key in ("raw_selection", "selection"):
+        if call.get(key) in RECORDINGS:
+            row[key] = call[key]
+    if call.get("take") in ("same", "changed", "initial", "unknown"):
+        row["take"] = call["take"]
     return row
 
 
@@ -148,7 +151,9 @@ def assess_input(root, bundle, spec, manifest):
 def spoken_target(case, lang, tokens):
     """Look for the requested word or simulated receipt value, never a provider transcript."""
     if case.get("must_say"):
-        options = (case["must_say"],)
+        if not tokens:
+            return "no_recognition"
+        return "target_heard" if tokens == words(case["must_say"]) else "target_not_heard"
     elif case.get("call") == "clock_now":
         options = ("12", "twelve", "noon", "midday", "שתים עשרה", "שתיים עשרה", "двенадцать", "полдень")
     elif case.get("call") == "weather":
@@ -193,6 +198,8 @@ def self_test():
     for cue in ("Tree", "עץ", "Дерево"):
         check.assertEqual(spoken_target(dict(must_say=cue), "en", words(cue)), "target_heard")
         check.assertEqual(spoken_target(dict(must_say=cue), "en", words(cue+"s")), "target_not_heard")
+    for phrase, answer in (("not rainbow", "rainbow"), ("לא קשת", "קשת"), ("не радуга", "радуга")):
+        check.assertEqual(spoken_target(dict(must_say=answer), "en", words(phrase)), "target_not_heard")
     check.assertEqual(spoken_target(dict(call="timer", duration_secs=240), "en", words("three minutes")),
                       "target_not_heard")
     check.assertEqual(spoken_target(dict(call="weather"), "ru", words("Двадцать четыре градуса")),
@@ -257,11 +264,19 @@ def self_test():
                                         effective_query_match=True)])
     # A conflicting subject is visible in the raw score. The device uses
     # its active sound for replay/different, even with a stray subject.
-    previous = dict(good, calls=[dict(name="sounds", arguments={"action":"different"},
+    previous = dict(good, calls=[dict(name="sounds", arguments={"action":"different"}, take="changed",
                                      query_match=False, effective_query_match=True)])
     repeat = grade(dict(call="sounds", action=["different"], query="frog", reply="speech"), previous, "en")
     check.assertEqual(repeat["issues"], ["wrong_target"])
     check.assertEqual(repeat["projected_issues"], [])
+    for tag in ("en", "he", "ru"):
+        again = dict(sound, action=["replay","play"])
+        for action, take in (("play","changed"),("play","unknown"),("replay",None),("replay","same")):
+            recorded = dict(good, output_class=tag, calls=[dict(name="sounds", arguments={"action":action},
+                query_match=True, effective_query_match=True, sound_match=True, take=take)])
+            scored = grade(again, recorded, tag)
+            check.assertEqual("wrong_take" in scored["issues"], take!="same")
+            check.assertEqual("wrong_take" in scored["projected_issues"], take!="same")
     check.assertIn("wrong_target", grade(song, correction, "en")["issues"])
     check.assertEqual(grade(song, correction, "en")["projected_issues"], [])
     check.assertEqual(grade(case, good, "en")["response_ms"], 1020)
@@ -307,8 +322,19 @@ def self_test():
                   dict(guarded, calls=[dict(attempt, blocked_game=1)])]:
         check.assertIn("wrong_tool_sequence", grade(cue, wrong, "en")["projected_issues"])
     for selection in ("wrong_title", "wrong_artist", "wrong_version", "no_match", None):
-        mismatched = dict(play, calls=[dict(play["calls"][0], selection=selection)])
+        mismatched = dict(play, calls=[dict(play["calls"][0], selection=selection, raw_selection=selection)])
         check.assertIn("wrong_recording", grade(dict(song,track=True), mismatched, "en")["issues"])
+    for raw, applied in (("no_match", "requested"), ("requested", "wrong_version")):
+        pair = dict(play, calls=[dict(play["calls"][0], raw_selection=raw, selection=applied)])
+        scored = grade(dict(song, track=True), pair, "en")
+        check.assertEqual("wrong_recording" in scored["issues"], raw != "requested")
+        check.assertEqual("wrong_recording" in scored["projected_issues"], applied != "requested")
+        check.assertEqual(turn_status(scored), "failed")
+    for rejected in (dict(good, held_back=True), dict(good, grant_ms=4800),
+                     dict(good, calls=[dict(good["calls"][0], withdrawn=True)])):
+        scored = grade(case, rejected, "en")
+        check.assertEqual(scored["issues"], [])
+        check.assertEqual(turn_status(scored), "failed")
     for language in spec["languages"]:
         for scene in ("music", "essentials", "sounds", "background", "kitchen", "conversation"):
             check.assertIn(f"{scene}-{language}", scenes)
@@ -392,6 +418,10 @@ def valid_turn(turn):
                 isinstance(c.get("arguments"), dict) for c in calls))
 
 
+def turn_status(outcome):
+    return "failed" if outcome["issues"] or outcome["projected_issues"] else "passed"
+
+
 def grade(case, result, lang):
     issues = []
     calls = result["calls"]
@@ -442,11 +472,16 @@ def grade(case, result, lang):
         if expected == "sounds" and args.get("action") == "play" and "query" in case:
             if calls[0].get("sound_match") is not True:
                 issues.append("wrong_sound")
+        if expected == "sounds":
+            actions = case.get("action", [])
+            wanted = "same" if "replay" in actions else "changed" if "different" in actions else None
+            if wanted and calls[0].get("take") != wanted:
+                issues.append("wrong_take")
         if case.get("track"):
             selection = calls[0].get("selection")
             if selection not in RECORDINGS:
                 selection = "unverified"
-            if selection != "requested":
+            if calls[0].get("raw_selection") != "requested":
                 issues.append("wrong_recording")
     if case["reply"] == "speech":
         if not spoken or result["first_voiced_ms"] is None:
@@ -473,6 +508,11 @@ def grade(case, result, lang):
     # The raw wire score is never rewritten. This projection only applies the
     # same input decision and wait window as the appliance, without device IO.
     projected = issues.copy()
+    if selection is not None:
+        if "wrong_recording" in projected:
+            projected.remove("wrong_recording")
+        if selection != "requested":
+            projected.append("wrong_recording")
     # A single intercepted action can still produce the agreed word. Preserve
     # every raw error and never excuse another attempt or an incorrect reply.
     if (case.get("must_say") and not expected and len(calls) == 1
@@ -726,7 +766,7 @@ def evaluate(args, spec):
                     outcome = grade(case, turn, lang)
                     if checker:
                         outcome["audio_check"] = turn["checked_audio"]
-                    status = "failed" if outcome["issues"] else "passed"
+                    status = turn_status(outcome)
             else:
                 status = status or unavailable or "missing_turn"
             record = dict(scene=scene, id=case["id"], lang=lang, status=status)
@@ -743,8 +783,13 @@ def evaluate(args, spec):
                           client_sha256=digest(args.quackctl), connect_ms=stats(cold),
                           audio_check_model=ASR_SHA if checker else None,
                           response_basis="voiced_audio_or_silent_action", cadence="simulated_playout",
+                          grading="wire_and_projection_v2",
+                          raw_passed=sum(row.get("issues") == [] for row in records),
+                          raw_behavior_passed=sum(row["status"] in ("failed","passed") and
+                                                  not set(row["issues"]) - {"slow_response"} for row in records),
                           behavior_passed=sum(row["status"] in ("failed","passed") and
-                                              not set(row["issues"]) - {"slow_response"} for row in records),
+                                              not (set(row["issues"]) | set(row["projected_issues"])) - {"slow_response"}
+                                              for row in records),
                           projected_passed=sum(row.get("projected_issues") == [] for row in records),
                           projected_behavior_passed=sum(row["status"] in ("failed","passed") and
                               not set(row["projected_issues"]) - {"slow_response"} for row in records),

@@ -183,6 +183,28 @@ fn spike_query_matches(expected: &str, actual: &str) -> bool {
     !expected.is_empty() && expected.is_subset(&words(actual))
 }
 
+fn exact_game_reply(expected: &str, actual: &str) -> bool {
+    use crate::voice::spoken::key;
+    let expected = key(expected);
+    !expected.is_empty() && expected == key(actual)
+}
+
+#[test]
+fn a_negated_or_echoed_game_reply_is_not_the_agreed_answer() {
+    for (answer, negation) in [
+        ("rainbow", "not rainbow"),
+        ("קשת", "לא קשת"),
+        ("радуга", "не радуга"),
+    ] {
+        assert!(exact_game_reply(
+            answer,
+            &format!("{}!", answer.to_uppercase())
+        ));
+        assert!(!exact_game_reply(answer, negation));
+        assert!(!exact_game_reply(answer, &format!("{answer} {answer}")));
+    }
+}
+
 fn fixture_tool_call(
     tools: &[ToolDefinition],
     name: &str,
@@ -683,6 +705,9 @@ impl SpikeCapture {
                                                 crate::music::matches_requested_song(expected, s)
                                             }));
                                         if let Some(target) = &self.track {
+                                            rec["raw_selection"] = json!(target.outcome(
+                                                arguments["query"].as_str().unwrap_or_default(),
+                                            ));
                                             rec["query_shape"] = target.shape(
                                                 arguments["query"].as_str().unwrap_or_default(),
                                             );
@@ -807,6 +832,14 @@ impl SpikeCapture {
                         if self.dialogue {
                             if name == "sounds" {
                                 record["applied_lang"] = mock["reply_lang"].clone();
+                                if let Some(sounds) = &self.sounds
+                                    && mock["presentation"]["playing"] == true
+                                {
+                                    record["take"] = json!(sounds.select_take(
+                                        arguments["action"].as_str().unwrap_or_default(),
+                                        last_played_subject,
+                                    ));
+                                }
                             }
                             if record["selection"] == "no_match" {
                                 let refusal =
@@ -1368,7 +1401,7 @@ pub async fn replay(
             "input_class": crate::classify_transcript_script(&capture.input_transcript),
             "output_class": crate::classify_transcript_script(&capture.output_transcript),
             "output_words": capture.output_transcript.split_whitespace().count(),
-            "reply_match":case.must_say.as_deref().map(|s|spike_query_matches(s, &capture.output_transcript)),
+            "reply_match":case.must_say.as_deref().map(|s|exact_game_reply(s, &capture.output_transcript)),
             "output_ms": capture.pcm24k.len() / 48, "peak": peak,
             "calls": capture.tool_calls, "completions":capture.completions,
             "premature": capture.premature_turn_completes, "quiet":capture.silent_observation,

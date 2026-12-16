@@ -3675,7 +3675,7 @@ impl SoundsCatalog {
         None
     }
 
-    fn select_indices_for_play(&self, pack: &SoundPackEntry) -> (usize, usize) {
+    pub(crate) fn select_indices_for_play(&self, pack: &SoundPackEntry) -> (usize, usize) {
         let image_count = pack.images.len().max(1);
         let take_count = pack.takes.len().max(1);
         let mut history = self.play_history.lock().unwrap();
@@ -3714,7 +3714,7 @@ impl SoundsCatalog {
         (image_idx, take_idx)
     }
 
-    fn select_indices_for_different(
+    pub(crate) fn select_indices_for_different(
         &self,
         pack: &SoundPackEntry,
         prev_image: usize,
