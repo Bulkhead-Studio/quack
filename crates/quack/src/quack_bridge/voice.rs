@@ -940,7 +940,14 @@ impl PendingRecognition {
             trace.recognition_wait_ms = Some(started.elapsed().as_millis() as u64);
         }
         let event = self.events.pop_front();
-        if self.events.is_empty() {
+        if matches!(event, Some(VoiceEvent::AudioPcm24k(_))) {
+            self.audio_chunks = self.audio_chunks.saturating_sub(1);
+        }
+        if matches!(event, Some(VoiceEvent::TurnComplete)) && !self.events.is_empty() {
+            // One late recognition authorizes exactly one response. Retaining
+            // the burst tail would attach it to the next unrelated request.
+            self.discard(trace);
+        } else if self.events.is_empty() {
             *self = Self::default();
         }
         event
@@ -4076,10 +4083,30 @@ impl QuackApplianceController {
                 if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
                     break;
                 }
+                let sound_handoff = sound_post_turn_fence && voice_sound_owning_speaker(
+                    &runtime, pending_sound, draining_sound, &sound_boundary, voice_sound,
+                );
                 let action = match action {
                     LoopAction::Voice(Ok(Some(ev @ (VoiceEvent::AudioPcm24k(_)
                         | VoiceEvent::OutputTranscript(_) | VoiceEvent::ToolCall { .. }
                         | VoiceEvent::TurnComplete)))) if awaiting_words => {
+                        if sound_handoff && !saw_user_input_transcript {
+                            // A provider tail cannot claim a new turn while the
+                            // microphone is paused for the preceding presentation.
+                            // A real interrupt separately releases the speaker.
+                            match ev {
+                                VoiceEvent::ToolCall { call_id, .. } => {
+                                    let _ = session.settle_tool_call_batch(&[call_id]).await;
+                                }
+                                VoiceEvent::AudioPcm24k(_) => {
+                                    timer.trace.suppressed_audio_chunks =
+                                        timer.trace.suppressed_audio_chunks.saturating_add(1);
+                                    timer.trace.duplicate_leadin_suppressed = true;
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
                         if pending_recognition.hold(ev) {
                             continue;
                         }
@@ -4124,13 +4151,7 @@ impl QuackApplianceController {
                         );
                     }
                 }
-                if sound_post_turn_fence
-                    && !voice_sound_owning_speaker(
-                        &runtime, pending_sound, draining_sound, &sound_boundary, voice_sound,
-                    )
-                {
-                    sound_post_turn_fence = false;
-                }
+                sound_post_turn_fence = sound_handoff;
                 let is_local_barge_in = matches!(action, LoopAction::LocalBargeIn);
                 let mut voice_event = None;
                 match action {
@@ -5208,6 +5229,24 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
+                            if session.requires_transcribed_input()
+                                && (sound_handoff || (admission.allows_reply() && finalized_input
+                                    && (pending_sound.is_some() || provider_responded_in_turn
+                                        || !in_flight_tools.is_empty() || tool_completed_in_turn)))
+                                && !admit(transcript.as_deref().unwrap_or_default(),
+                                    &runtime.ctx.locale().spoken_languages, true, false, false).allows_reply()
+                            {
+                                // A non-lexical tail cannot replace an already
+                                // executing request or abort a confirmed clip.
+                                // Never transfer a speaker identity across it.
+                                if memory_request.enabled() {
+                                    capture_bg.lock().unwrap().cancel();
+                                }
+                                log::debug!(event = "quack_voice_unaddressed_tail",
+                                    sound_handoff = sound_handoff;
+                                    "Ignored non-directed speech during an active response");
+                                continue;
+                            }
                             if matches!(admission, Admission::Noise | Admission::Aside) {
                                 if !transcript.as_deref().is_some_and(|s| s.chars().any(char::is_alphanumeric)) {
                                     continue;
@@ -16358,5 +16397,10 @@ mod capture_tests {
             "Sound Pack must release cleanly after lead-in TTS finishes"
         );
         handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    mod household_replay {
+        include!("voice/household_replay.rs");
     }
 }

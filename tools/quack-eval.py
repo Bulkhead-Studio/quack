@@ -60,6 +60,10 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "asr_filter::",
     "eval::assistant_eval::",
     "music::selection::",
+    "music::request::",
+    "music_cache::",
+    "music::tests::play_joins_an_already_started_prefetch",
+    "music::tests::stalled_prefetch",
     "voice::room::",
     "voice_replay::",
     "voice_openai_codex::",
@@ -69,9 +73,11 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "youtube::",
 )
 CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::",)
-ROOM_VOICE_PREFIX = "quack_bridge::voice::capture_tests::kitchen_replay_"
+ROOM_VOICE_PREFIXES = ("quack_bridge::voice::capture_tests::kitchen_replay_",
+                       "quack_bridge::voice::capture_tests::household_replay::",
+                       "quack_bridge::prefetch::tests::")
 ROOM_VOICE_ARGS = ["cargo", "test", "--locked", "-p", "quack", "--lib", "--no-default-features",
-                   "--features", "fbdev,gpu,qa,webrtc-system", "--", ROOM_VOICE_PREFIX]
+                   "--features", "fbdev,gpu,qa,webrtc-system", "--", *ROOM_VOICE_PREFIXES]
 CORE_LIB_TESTS_REPRO = (
     "./tools/quack-cargo.sh cargo test --locked -p quack-agent --lib -- "
     + " ".join(CORE_LIB_AGENT_MODULES)
@@ -3125,7 +3131,7 @@ def run_core_lib_tests_gate(require_runnable: bool = True) -> GateResult:
             ["cargo", "test", "--locked", "-p", "audio", "--lib", "--", "mixer::tests"],
             CORE_LIB_AUDIO_FILTERS,
         ),
-        ("room-voice-replays", ROOM_VOICE_ARGS, (ROOM_VOICE_PREFIX,)),
+        ("room-voice-replays", ROOM_VOICE_ARGS, ROOM_VOICE_PREFIXES),
     )
     subchecks: list[dict[str, Any]] = []
     total_passed = 0

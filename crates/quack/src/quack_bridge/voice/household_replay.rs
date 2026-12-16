@@ -1,0 +1,1076 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+// Headless 0 dB household replay QA for transcribed sessions (`requires_transcript = true`,
+// `absorbs_subturn = true`) covering real `sounds.play` -> spoken lead-in -> Sound Pack WAV
+// playback & drain -> post-sound VAD-only loops, EN/HE/RU one-word follow-ups, wake barge-in,
+// and adjacent double-talk.
+
+use quack_agent::voice::room::Admission;
+
+use super::*;
+
+const DEADLINE: Duration = Duration::from_secs(4);
+const MIXER_CHUNK_FRAMES: usize = 960;
+
+#[derive(Clone, Copy)]
+enum PostSoundEndpoint {
+    LocalVad,
+    ServerEosNoTranscript,
+    ServerEosBlankTranscript,
+}
+
+fn household_session(barge_in_aware: bool) -> Arc<ScriptedResultVoiceSession> {
+    let mut session = ScriptedResultVoiceSession::new();
+    session.requires_transcript = true;
+    session.absorbs_subturn = true;
+    if barge_in_aware {
+        session = session
+            .with_explicit_barge_in_interrupt()
+            .with_drops_aborted_internally();
+    }
+    session.push_ok(VoiceEvent::SessionReady);
+    Arc::new(session)
+}
+
+fn configure_household_locale(controller: &QuackApplianceController) {
+    controller.runtime().ctx.set_locale(LocaleConfig {
+        ui_language: "en".into(),
+        spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+        follow_spoken_language: true,
+    });
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pred()
+}
+
+fn drain_non_empty_captions(ui_rx: &std::sync::mpsc::Receiver<UiCommand>) -> Vec<String> {
+    let mut captions = Vec::new();
+    while let Ok(cmd) = ui_rx.try_recv() {
+        if let UiCommand::Dialogue { update, .. } = cmd {
+            match update {
+                DialogueUpdate::Answer(text) if !text.trim().is_empty() => captions.push(text),
+                DialogueUpdate::Complete { answer, .. } if !answer.trim().is_empty() => {
+                    captions.push(answer);
+                }
+                _ => {}
+            }
+        }
+    }
+    captions
+}
+
+/// Drives the headless mixer at 0 dB until Turn `expected_traces` is recorded and `voice_sound_boundary`
+/// publishes `expected_pres_id`, asserting that the spoken lead-in actually rendered audio.
+fn drain_leadin_to_sound_boundary(
+    controller: &QuackApplianceController,
+    player: &Player,
+    expected_traces: usize,
+    expected_pres_id: u64,
+    context: &str,
+) {
+    let mut saw_nonzero_leadin = false;
+    let settled = wait_until(DEADLINE, || {
+        let samples = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+        if samples.iter().any(|&s| s != 0) {
+            saw_nonzero_leadin = true;
+        }
+        controller.runtime().ctx.traces.recent(8).len() >= expected_traces
+            && controller.voice_sound_boundary.load(Ordering::Acquire) == expected_pres_id
+    });
+    assert!(
+        settled,
+        "{context}: timed out waiting for trace #{expected_traces} and sound boundary {expected_pres_id} \
+         (traces={}, boundary={})",
+        controller.runtime().ctx.traces.recent(8).len(),
+        controller.voice_sound_boundary.load(Ordering::Acquire),
+    );
+    assert!(
+        saw_nonzero_leadin,
+        "{context}: spoken lead-in must render non-zero PCM on headless mixer before Sound Pack release"
+    );
+}
+
+/// Claims `voice_sound_boundary` (matching `MediaBridge::play_sound_when_quiet`), plays the real
+/// Sound Pack WAV clip on the headless mixer at 0 dB, renders until the source retires, and marks
+/// audio stopped on the runtime.
+fn play_and_drain_sound_pack(
+    controller: &QuackApplianceController,
+    player: &Player,
+    pres_id: u64,
+    context: &str,
+) {
+    assert!(
+        controller
+            .voice_sound_boundary
+            .compare_exchange(pres_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok(),
+        "{context}: expected voice_sound_boundary == {pres_id}"
+    );
+    let active = controller
+        .runtime()
+        .ctx
+        .sounds
+        .active()
+        .expect("active sound presentation must exist for playback");
+    assert_eq!(
+        active.presentation_id, pres_id,
+        "{context}: mismatched presentation_id"
+    );
+    assert!(
+        active.playing && !active.audio_stopped,
+        "{context}: sound presentation must be playing with audio active"
+    );
+
+    let clip = Clip::from_file(Path::new(&active.audio_path)).unwrap_or_else(|err| {
+        panic!(
+            "{context}: failed to load Sound Pack WAV {}: {err}",
+            active.audio_path
+        )
+    });
+    let source = player.play(&clip);
+
+    let mut saw_nonzero_sound = false;
+    let mut drained = false;
+    for _ in 0..400 {
+        let samples = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+        if samples.iter().any(|&s| s != 0) {
+            saw_nonzero_sound = true;
+        }
+        if !player.is_active(source) {
+            drained = true;
+            break;
+        }
+    }
+    assert!(
+        drained,
+        "{context}: Sound Pack clip did not drain within 400 mixer blocks"
+    );
+    assert!(
+        saw_nonzero_sound,
+        "{context}: Sound Pack WAV must render non-zero samples on headless mixer"
+    );
+    assert!(
+        player
+            .render_frames(MIXER_CHUNK_FRAMES, 2)
+            .iter()
+            .all(|&s| s == 0),
+        "{context}: headless mixer must be silent after Sound Pack drain"
+    );
+    assert!(
+        controller
+            .runtime()
+            .ctx
+            .sounds
+            .stop_audio_for_presentation(pres_id),
+        "{context}: stop_audio_for_presentation({pres_id}) must succeed"
+    );
+    let settled = controller
+        .runtime()
+        .ctx
+        .sounds
+        .active()
+        .expect("sound presentation remains visible with audio_stopped=true");
+    assert_eq!(settled.presentation_id, pres_id);
+    assert!(settled.audio_stopped);
+}
+
+/// Runs Turn 1 (`sounds.play("duck")` -> spoken lead-in -> actual Sound Pack playback & drain)
+/// and returns Turn 1's `presentation_id`.
+fn run_turn1_duck_sound_and_drain(
+    controller: &QuackApplianceController,
+    session: &ScriptedResultVoiceSession,
+    player: &Player,
+    core_rx: &std::sync::mpsc::Receiver<CoreEvent>,
+    ui_rx: &std::sync::mpsc::Receiver<UiCommand>,
+    context: &str,
+) -> u64 {
+    let pres_id = request_duck(controller, session, context);
+    send_duck_intro(session);
+    drain_leadin_to_sound_boundary(controller, player, 1, pres_id, context);
+
+    let turn1_core_events: Vec<CoreEvent> = core_rx.try_iter().collect();
+    assert!(
+        turn1_core_events
+            .iter()
+            .any(|ev| matches!(ev, CoreEvent::QuackVoicePauseMic)),
+        "{context}: mic must pause while lead-in drains into Sound Pack"
+    );
+    assert!(
+        !turn1_core_events
+            .iter()
+            .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening)),
+        "{context}: mic must not resume before Sound Pack plays"
+    );
+
+    play_and_drain_sound_pack(controller, player, pres_id, context);
+
+    // Clear Turn 1 UI/core events so subsequent assertions inspect strictly post-sound output.
+    let _ = core_rx.try_iter().count();
+    let _ = ui_rx.try_iter().count();
+    pres_id
+}
+
+fn push_four_repeated_phantom_turns(session: &ScriptedResultVoiceSession, tag: &str, caption: &str) {
+    for i in 0..4 {
+        session.push_ok(VoiceEvent::OutputTranscript(caption.into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![26u8; 4_800]));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![26u8; 4_800]));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: format!("phantom-duck-{tag}-{i}"),
+            name: "sounds".into(),
+            arguments: json!({ "action": "play", "subject": "duck", "lang": "en" }),
+        });
+        session.push_ok(VoiceEvent::TurnComplete);
+    }
+}
+
+fn wait_for_bounded_quiet_close(
+    controller: &QuackApplianceController,
+    session: &ScriptedResultVoiceSession,
+    player: &Player,
+    core_rx: &std::sync::mpsc::Receiver<CoreEvent>,
+    ui_rx: &std::sync::mpsc::Receiver<UiCommand>,
+    expected_traces: usize,
+    context: &str,
+) -> Duration {
+    let started = Instant::now();
+    let mut saw_done_ok = false;
+    let mut saw_unsolicited_audio = false;
+    let mut unsolicited_captions = Vec::new();
+
+    let closed = wait_until(DEADLINE, || {
+        let samples = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+        if samples.iter().any(|&s| s != 0) {
+            saw_unsolicited_audio = true;
+        }
+        while let Ok(ev) = core_rx.try_recv() {
+            if let CoreEvent::QuackVoiceDone { ok, .. } = ev {
+                assert!(
+                    ok,
+                    "{context}: expected clean ok=true QuackVoiceDone on bounded close"
+                );
+                saw_done_ok = true;
+            }
+        }
+        unsolicited_captions.extend(drain_non_empty_captions(ui_rx));
+        session.is_closed()
+            && saw_done_ok
+            && controller.runtime().ctx.traces.recent(8).len() >= expected_traces
+    });
+    let elapsed = started.elapsed();
+
+    // Flush any final mixer block or queued UI dialogue update after close.
+    if player
+        .render_frames(MIXER_CHUNK_FRAMES, 2)
+        .iter()
+        .any(|&s| s != 0)
+    {
+        saw_unsolicited_audio = true;
+    }
+    unsolicited_captions.extend(drain_non_empty_captions(ui_rx));
+
+    assert!(
+        closed,
+        "{context}: session did not close cleanly within {DEADLINE:?} \
+         (is_closed={}, saw_done_ok={}, traces={})",
+        session.is_closed(),
+        saw_done_ok,
+        controller.runtime().ctx.traces.recent(8).len(),
+    );
+    assert!(
+        !saw_unsolicited_audio,
+        "{context}: unsolicited PCM audio leaked onto headless mixer"
+    );
+    assert!(
+        unsolicited_captions.is_empty(),
+        "{context}: unsolicited captions leaked to UI: {unsolicited_captions:?}"
+    );
+    elapsed
+}
+
+#[test]
+fn post_sound_vad_without_transcript_blocks_four_repeated_turns_and_closes_bounded() {
+    for (case, endpoint, expected_filter) in [
+        (
+            "local_vad_no_transcript",
+            PostSoundEndpoint::LocalVad,
+            Admission::Pending,
+        ),
+        (
+            "server_eos_no_transcript",
+            PostSoundEndpoint::ServerEosNoTranscript,
+            Admission::Pending,
+        ),
+        (
+            "server_eos_blank_transcript",
+            PostSoundEndpoint::ServerEosBlankTranscript,
+            Admission::Noise,
+        ),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        let pres_id =
+            run_turn1_duck_sound_and_drain(&controller, &session, &player, &core_rx, &ui_rx, case);
+
+        match endpoint {
+            PostSoundEndpoint::LocalVad => {
+                handle.mark_local_vad_eos();
+            }
+            PostSoundEndpoint::ServerEosNoTranscript => {
+                session.push_ok(VoiceEvent::InputSpeechStarted);
+                session.push_ok(VoiceEvent::InputSpeechEnded);
+            }
+            PostSoundEndpoint::ServerEosBlankTranscript => {
+                session.push_ok(VoiceEvent::InputSpeechStarted);
+                session.push_ok(VoiceEvent::InputSpeechEnded);
+                session.push_ok(VoiceEvent::InputTranscriptComplete(Some(String::new())));
+            }
+        }
+        push_four_repeated_phantom_turns(&session, case, "Here's a duck.");
+
+        let close_elapsed =
+            wait_for_bounded_quiet_close(&controller, &session, &player, &core_rx, &ui_rx, 2, case);
+        assert!(
+            close_elapsed < Duration::from_millis(3_500),
+            "{case}: bounded close took too long ({close_elapsed:?})"
+        );
+
+        assert_eq!(
+            session.tool_response_count.load(Ordering::Acquire),
+            1,
+            "{case}: duplicate sounds.play executed on post-sound VAD loop"
+        );
+        let active_after = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .expect("Turn 1 Sound Pack card must remain intact");
+        assert_eq!(
+            active_after.presentation_id, pres_id,
+            "{case}: post-sound loop replaced Turn 1 presentation"
+        );
+        assert!(active_after.audio_stopped);
+
+        let traces = controller.runtime().ctx.traces.recent(8);
+        assert_eq!(
+            traces.len(),
+            2,
+            "{case}: 4 repeated unrecognized turns must collapse into 1 blocked close, got {traces:?}"
+        );
+        let blocked = &traces[0];
+        let turn1 = &traces[1];
+
+        assert_eq!(turn1.status, "ok", "{case}: Turn 1 trace={turn1:?}");
+        assert!(turn1.first_audio_ms.is_some());
+        assert_eq!(turn1.tools.len(), 1);
+        assert_eq!(turn1.tools[0].tool, "sounds.play");
+        assert_eq!(turn1.wake_feedback, Some(WakeFeedbackKind::Confirmed));
+
+        assert_eq!(
+            blocked.trigger.as_deref(),
+            Some("followup"),
+            "{case}: {blocked:?}"
+        );
+        assert_eq!(blocked.status, "not_addressed", "{case}: {blocked:?}");
+        assert!(blocked.unrecognized_reply_blocked, "{case}: {blocked:?}");
+        assert_eq!(
+            blocked.room_response_filter,
+            Some(expected_filter),
+            "{case}: {blocked:?}"
+        );
+        assert!(blocked.first_audio_ms.is_none(), "{case}: {blocked:?}");
+        assert_eq!(blocked.audio_chunks_pre_tool, 0);
+        assert_eq!(blocked.audio_chunks_post_tool, 0);
+        assert!(
+            blocked.tools.is_empty(),
+            "{case}: blocked turn must not execute tools"
+        );
+        assert!(
+            blocked.suppressed_audio_chunks >= 8,
+            "{case}: expected all 8 suppressed phantom audio chunks, got {blocked:?}"
+        );
+        assert!(blocked.recognition_wait_ms.is_some(), "{case}: {blocked:?}");
+        assert_eq!(
+            blocked.wake_feedback,
+            Some(WakeFeedbackKind::NotAddressedFollowup),
+            "{case}: {blocked:?}"
+        );
+        assert!(blocked.error_kind.is_none(), "{case}: {blocked:?}");
+
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn post_sound_genuine_one_word_followups_succeed_in_en_he_ru() {
+    for (lang, word, reply, expected_class) in [
+        ("en", "Again", "Again!", TranscriptClass::En),
+        ("he", "עוד", "עוד פעם!", TranscriptClass::He),
+        ("ru", "Ещё", "Ещё раз!", TranscriptClass::Ru),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some(lang.into()))
+            .unwrap();
+
+        let pres_id_1 =
+            run_turn1_duck_sound_and_drain(&controller, &session, &player, &core_rx, &ui_rx, lang);
+
+        // Late-ASR order: server EOS and tool call arrive before the one-word transcript completes.
+        // The bridge must hold `sounds.replay` until the word arrives, then run and replay cleanly.
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: format!("hh-replay-{lang}"),
+            name: "sounds".into(),
+            arguments: json!({ "action": "replay" }),
+        });
+
+        // Hold gate verification: observe `InputSpeechEnded` -> `QuackVoiceThinking` first, then
+        // confirm early `sounds.replay` stays held until the one-word ASR arrives.
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                core_rx
+                    .try_iter()
+                    .any(|ev| matches!(ev, CoreEvent::QuackVoiceThinking))
+            }),
+            "{lang}: expected provisional QuackVoiceThinking on InputSpeechEnded"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            session.tool_response_count.load(Ordering::Acquire),
+            1,
+            "{lang}: early sounds.replay must stay held until one-word ASR completes"
+        );
+
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(word.into())));
+
+        assert!(
+            wait_until(DEADLINE, || {
+                session.tool_response_count.load(Ordering::Acquire) >= 2
+            }),
+            "{lang}: genuine one-word follow-up {word:?} did not release sounds.replay"
+        );
+        {
+            let responses = session.tool_responses.lock().unwrap();
+            assert_eq!(responses.len(), 2);
+            assert_eq!(responses[1].0, format!("hh-replay-{lang}"));
+            assert_eq!(responses[1].2["status"], "replaying");
+        }
+        let pres_id_2 = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .expect("replayed duck sound must be active")
+            .presentation_id;
+        assert_ne!(
+            pres_id_2, pres_id_1,
+            "{lang}: replay must allocate a new presentation_id"
+        );
+
+        session.push_ok(VoiceEvent::OutputTranscript(reply.into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![33u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        drain_leadin_to_sound_boundary(&controller, &player, 2, pres_id_2, lang);
+        play_and_drain_sound_pack(&controller, &player, pres_id_2, lang);
+
+        let traces = controller.runtime().ctx.traces.recent(8);
+        assert_eq!(
+            traces.len(),
+            2,
+            "{lang}: expected Turn 1 + Turn 2 replay traces"
+        );
+        let followup = &traces[0];
+        assert_eq!(
+            followup.trigger.as_deref(),
+            Some("followup"),
+            "{lang}: {followup:?}"
+        );
+        assert_eq!(followup.status, "ok", "{lang}: {followup:?}");
+        assert!(followup.saw_input_transcript, "{lang}: {followup:?}");
+        assert!(!followup.unrecognized_reply_blocked, "{lang}: {followup:?}");
+        assert!(
+            followup.room_response_filter.is_none(),
+            "{lang}: {followup:?}"
+        );
+        assert_eq!(
+            followup.input_transcript_class,
+            Some(expected_class),
+            "{lang}: {followup:?}"
+        );
+        assert!(followup.first_audio_ms.is_some(), "{lang}: {followup:?}");
+        assert_eq!(followup.suppressed_audio_chunks, 0, "{lang}: {followup:?}");
+        assert_eq!(followup.tools.len(), 1, "{lang}: {followup:?}");
+        assert_eq!(
+            followup.tools[0].tool, "sounds.replay",
+            "{lang}: {followup:?}"
+        );
+        assert!(followup.tools[0].ok, "{lang}: {followup:?}");
+        assert_eq!(
+            followup.wake_feedback,
+            Some(WakeFeedbackKind::Confirmed),
+            "{lang}: {followup:?}"
+        );
+        assert!(followup.error_kind.is_none(), "{lang}: {followup:?}");
+
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn wake_sound_barge_in_stops_sound_pack_and_gates_phantom_vs_confirmed_request() {
+    for confirmed in [false, true] {
+        let case = if confirmed {
+            "barge_in_confirmed"
+        } else {
+            "barge_in_unrecognized_phantom"
+        };
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(true);
+        controller.inject_qa_voice(session.clone());
+
+        let wake = wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::WhisperWake,
+            language_hint: Some("en".into()),
+            score: 0.91,
+            threshold: 0.60,
+            at_samples: 16_000,
+            at: Duration::from_secs(1),
+        };
+        let handle = controller
+            .start_live_voice_turn_with_wake(
+                player.clone(),
+                core_tx,
+                ui_tx,
+                Some("en".into()),
+                Some(wake),
+                Some("wake"),
+            )
+            .unwrap();
+
+        // Turn 1: sounds.play -> spoken lead-in -> release Sound Pack boundary.
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What does a duck sound like?".into(),
+        )));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "wake-duck-1".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "play", "subject": "duck", "lang": "en" }),
+        });
+        assert!(
+            wait_until(DEADLINE, || {
+                session.tool_response_count.load(Ordering::Acquire) >= 1
+                    && controller.runtime().ctx.sounds.active().is_some()
+            }),
+            "{case}: Turn 1 sounds.play did not complete"
+        );
+        let pres_id = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .unwrap()
+            .presentation_id;
+
+        session.push_ok(VoiceEvent::OutputTranscript("Here's a duck.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        drain_leadin_to_sound_boundary(&controller, &player, 1, pres_id, case);
+
+        // Start actual Sound Pack playback on headless mixer and render a few blocks mid-clip.
+        assert!(
+            controller
+                .voice_sound_boundary
+                .compare_exchange(pres_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        );
+        let active = controller.runtime().ctx.sounds.active().unwrap();
+        let clip = Clip::from_file(Path::new(&active.audio_path)).unwrap();
+        let source = player.play(&clip);
+        let mid_samples = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+        assert!(
+            mid_samples.iter().any(|&s| s != 0) && player.is_active(source),
+            "{case}: duck Sound Pack must be actively playing before barge-in"
+        );
+
+        // Local barge-in mid-Sound-Pack: must interrupt provider and stop Sound Pack audio.
+        handle.local_barge_in(&controller);
+        assert!(
+            wait_until(DEADLINE, || {
+                session.interrupt_calls.load(Ordering::Acquire) >= 1
+                    && controller.runtime().ctx.traces.recent(8).len() >= 2
+                    && controller
+                        .runtime()
+                        .ctx
+                        .sounds
+                        .active()
+                        .is_some_and(|s| s.presentation_id == pres_id && s.audio_stopped)
+            }),
+            "{case}: local barge-in did not interrupt session and stop active Sound Pack"
+        );
+        assert_eq!(session.interrupt_calls.load(Ordering::Acquire), 1);
+
+        // Mirror `MediaBridge::prepare_sound` stopping the mixer source once `audio_stopped` is set,
+        // and drain any short anti-click fade-out before checking post-barge-in mixer silence.
+        player.stop(source);
+        for _ in 0..20 {
+            let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+            if !player.is_active(source) {
+                break;
+            }
+        }
+        assert!(
+            !player.is_active(source),
+            "{case}: stopped Sound Pack source did not retire cleanly"
+        );
+        let _ = core_rx.try_iter().count();
+        let _ = ui_rx.try_iter().count();
+
+        // Paired server acknowledgment for local barge-in.
+        session.push_ok(VoiceEvent::Interrupted);
+
+        if !confirmed {
+            // Post-barge-in VAD-only endpoint without transcript + 4 repeated phantom turns.
+            session.push_ok(VoiceEvent::InputSpeechStarted);
+            session.push_ok(VoiceEvent::InputSpeechEnded);
+            push_four_repeated_phantom_turns(&session, case, "Here's a duck.");
+
+            let close_elapsed = wait_for_bounded_quiet_close(
+                &controller,
+                &session,
+                &player,
+                &core_rx,
+                &ui_rx,
+                3,
+                case,
+            );
+            assert!(
+                close_elapsed < Duration::from_millis(3_500),
+                "{case}: post-barge-in bounded close took too long ({close_elapsed:?})"
+            );
+            assert_eq!(
+                session.tool_response_count.load(Ordering::Acquire),
+                1,
+                "{case}: phantom tool executed after barge-in"
+            );
+
+            let traces = controller.runtime().ctx.traces.recent(8);
+            assert_eq!(
+                traces.len(),
+                3,
+                "{case}: expected Turn 1 + interrupted + blocked barge-in"
+            );
+            let blocked = &traces[0];
+            let interrupted = &traces[1];
+
+            assert_eq!(interrupted.status, "interrupted", "{case}: {interrupted:?}");
+            assert_eq!(interrupted.barge_in_source, BargeInSource::LocalVad);
+            assert!(interrupted.barge_in_count >= 1);
+
+            assert_eq!(
+                blocked.trigger.as_deref(),
+                Some("barge_in"),
+                "{case}: {blocked:?}"
+            );
+            assert_eq!(blocked.status, "not_addressed", "{case}: {blocked:?}");
+            assert!(blocked.unrecognized_reply_blocked);
+            assert_eq!(blocked.room_response_filter, Some(Admission::Pending));
+            assert!(blocked.first_audio_ms.is_none());
+            assert!(blocked.tools.is_empty());
+            assert!(blocked.suppressed_audio_chunks >= 8);
+            assert_eq!(
+                blocked.wake_feedback,
+                Some(WakeFeedbackKind::NotAddressedFollowup)
+            );
+            assert_eq!(blocked.wake_engine.as_deref(), Some("whisper_wake"));
+            assert!(blocked.error_kind.is_none());
+        } else {
+            // Confirmed post-barge-in request must speak cleanly after paired server Interrupted.
+            session.push_ok(VoiceEvent::InputSpeechStarted);
+            session.push_ok(VoiceEvent::InputSpeechEnded);
+            session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                "What time is it?".into(),
+            )));
+            session.push_ok(VoiceEvent::OutputTranscript("It is ten o'clock.".into()));
+            session.push_ok(VoiceEvent::AudioPcm24k(vec![31u8; 4_800]));
+            session.push_ok(VoiceEvent::TurnComplete);
+
+            let mut saw_reply_audio = false;
+            assert!(
+                wait_until(DEADLINE, || {
+                    if player
+                        .render_frames(MIXER_CHUNK_FRAMES, 2)
+                        .iter()
+                        .any(|&s| s != 0)
+                    {
+                        saw_reply_audio = true;
+                    }
+                    controller.runtime().ctx.traces.recent(8).len() >= 3 && saw_reply_audio
+                }),
+                "{case}: confirmed barge-in reply did not complete and render audio"
+            );
+
+            let traces = controller.runtime().ctx.traces.recent(8);
+            assert_eq!(traces.len(), 3);
+            let barge_reply = &traces[0];
+            let interrupted = &traces[1];
+
+            assert_eq!(interrupted.status, "interrupted");
+            assert_eq!(interrupted.barge_in_source, BargeInSource::LocalVad);
+
+            assert_eq!(barge_reply.trigger.as_deref(), Some("barge_in"));
+            assert_eq!(barge_reply.status, "ok");
+            assert!(barge_reply.first_audio_ms.is_some());
+            assert!(barge_reply.saw_input_transcript);
+            assert!(!barge_reply.unrecognized_reply_blocked);
+            assert_eq!(barge_reply.suppressed_audio_chunks, 0);
+            assert_eq!(
+                barge_reply.input_transcript_class,
+                Some(TranscriptClass::En)
+            );
+            assert_eq!(barge_reply.wake_feedback, Some(WakeFeedbackKind::Confirmed));
+            assert_eq!(barge_reply.wake_engine.as_deref(), Some("whisper_wake"));
+            assert!(barge_reply.error_kind.is_none());
+        }
+
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn post_sound_adjacent_double_talk_discards_aside_and_serves_following_command() {
+    for (lang, aside, command, reply, expected_class) in [
+        (
+            "en",
+            "I put the towels in the other room.",
+            "Again",
+            "Again!",
+            TranscriptClass::En,
+        ),
+        (
+            "he",
+            "לקחתי את הכביסה לחדר.",
+            "עוד",
+            "עוד פעם!",
+            TranscriptClass::He,
+        ),
+        (
+            "ru",
+            "Я убрала бельё в шкаф.",
+            "Ещё",
+            "Ещё раз!",
+            TranscriptClass::Ru,
+        ),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some(lang.into()))
+            .unwrap();
+
+        let pres_id_1 =
+            run_turn1_duck_sound_and_drain(&controller, &session, &player, &core_rx, &ui_rx, lang);
+
+        // Background speaker delivers a declarative aside; provider speculatively emits audio,
+        // caption, and a duplicate sounds.play tool call.
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(aside.into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Playing duck again!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![55u8; 4_800]));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![55u8; 4_800]));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: format!("aside-duck-{lang}"),
+            name: "sounds".into(),
+            arguments: json!({ "action": "play", "subject": "duck", "lang": lang }),
+        });
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        // Wait for the provisional thinking retraction triggered by `Admission::Aside`,
+        // proving the aside was classified and its speculative output is held silently.
+        assert!(
+            wait_until(Duration::from_millis(650), || {
+                core_rx
+                    .try_iter()
+                    .any(|ev| matches!(ev, CoreEvent::QuackVoiceSpeechResumed))
+            }),
+            "{lang}: expected QuackVoiceSpeechResumed when aside retracted provisional EOS"
+        );
+        assert_eq!(
+            session.tool_response_count.load(Ordering::Acquire),
+            1,
+            "{lang}: speculative aside tool must never execute"
+        );
+        assert!(
+            player
+                .render_frames(MIXER_CHUNK_FRAMES, 2)
+                .iter()
+                .all(|&s| s == 0),
+            "{lang}: speculative aside audio must stay silent"
+        );
+        assert!(
+            drain_non_empty_captions(&ui_rx).is_empty(),
+            "{lang}: speculative aside caption must not reach UI"
+        );
+        assert!(
+            !session.is_closed(),
+            "{lang}: session must still accept an immediate real command"
+        );
+
+        // Adjacent user speech arrives directly without an intervening silence gap or
+        // `InputSpeechStarted`: must discard the held aside events and serve `sounds.replay`.
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(command.into())));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: format!("real-replay-{lang}"),
+            name: "sounds".into(),
+            arguments: json!({ "action": "replay" }),
+        });
+
+        assert!(
+            wait_until(DEADLINE, || {
+                session.tool_response_count.load(Ordering::Acquire) >= 2
+            }),
+            "{lang}: genuine adjacent command {command:?} did not execute sounds.replay"
+        );
+        {
+            let responses = session.tool_responses.lock().unwrap();
+            assert_eq!(
+                responses.len(),
+                2,
+                "{lang}: aside tool must never produce a response"
+            );
+            assert_eq!(responses[1].0, format!("real-replay-{lang}"));
+            assert_eq!(responses[1].2["status"], "replaying");
+        }
+        let pres_id_2 = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .expect("replayed duck sound active")
+            .presentation_id;
+        assert_ne!(pres_id_2, pres_id_1);
+
+        session.push_ok(VoiceEvent::OutputTranscript(reply.into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![37u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        drain_leadin_to_sound_boundary(&controller, &player, 2, pres_id_2, lang);
+        play_and_drain_sound_pack(&controller, &player, pres_id_2, lang);
+
+        let traces = controller.runtime().ctx.traces.recent(8);
+        assert_eq!(
+            traces.len(),
+            2,
+            "{lang}: expected Turn 1 + Turn 2 replay traces"
+        );
+        let turn2 = &traces[0];
+        assert_eq!(
+            turn2.trigger.as_deref(),
+            Some("followup"),
+            "{lang}: {turn2:?}"
+        );
+        assert_eq!(turn2.status, "ok", "{lang}: {turn2:?}");
+        assert!(turn2.first_audio_ms.is_some(), "{lang}: {turn2:?}");
+        assert!(turn2.saw_input_transcript, "{lang}: {turn2:?}");
+        assert!(!turn2.unrecognized_reply_blocked, "{lang}: {turn2:?}");
+        assert_eq!(
+            turn2.input_transcript_class,
+            Some(expected_class),
+            "{lang}: {turn2:?}"
+        );
+        assert!(
+            turn2.suppressed_audio_chunks >= 2,
+            "{lang}: discarded aside audio chunks must be accounted in suppressed_audio_chunks: {turn2:?}"
+        );
+        assert_eq!(
+            turn2.tools.len(),
+            1,
+            "{lang}: only real sounds.replay may appear in trace"
+        );
+        assert_eq!(turn2.tools[0].tool, "sounds.replay");
+        assert!(turn2.tools[0].ok);
+        assert_eq!(turn2.wake_feedback, Some(WakeFeedbackKind::Confirmed));
+        assert!(turn2.error_kind.is_none());
+
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn held_turn_completion_never_authorizes_a_second_buffered_response() {
+    let mut trace = ActiveTurnTimer::start(1, 1).trace;
+    let mut pending = PendingRecognition::default();
+    for event in [
+        VoiceEvent::AudioPcm24k(vec![1; 480]),
+        VoiceEvent::TurnComplete,
+        VoiceEvent::AudioPcm24k(vec![2; 480]),
+        VoiceEvent::ToolCall {
+            call_id: "later".into(),
+            name: "sounds".into(),
+            arguments: json!({"action":"play","subject":"duck"}),
+        },
+        VoiceEvent::TurnComplete,
+    ] {
+        assert!(pending.hold(event));
+    }
+    assert!(matches!(
+        pending.pop(&mut trace),
+        Some(VoiceEvent::AudioPcm24k(_))
+    ));
+    assert!(matches!(
+        pending.pop(&mut trace),
+        Some(VoiceEvent::TurnComplete)
+    ));
+    assert!(
+        pending.pop(&mut trace).is_none(),
+        "late grant applied beyond the first response"
+    );
+    assert_eq!(trace.suppressed_audio_chunks, 1);
+    assert!(pending.deadline().is_none());
+}
+
+#[test]
+fn post_sound_leadin_survives_stray_audio_and_tools_during_slow_mixer_drain() {
+    let (_dir, controller) = duck_sound_controller();
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+        .unwrap();
+    let id = request_duck(&controller, &session, "slow handoff");
+    send_duck_intro(&session);
+    assert!(wait_until(DEADLINE, || !controller.runtime().ctx.traces.recent(1).is_empty()
+        && core_rx.try_iter().any(|e| matches!(e, CoreEvent::QuackVoicePauseMic))));
+    // The legitimate lead-in caption may settle while its audio drains.
+    // Use distinct captions so any late output is unambiguously attributable.
+    push_four_repeated_phantom_turns(&session, "tail", "A stray intro.");
+    // Deliberately stall the mixer beyond the normal ASR deadline.
+    assert!(
+        !wait_until(Duration::from_millis(1050), || session.is_closed()),
+        "unrequested output aborted the confirmed presentation"
+    );
+    assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+    let captions = drain_non_empty_captions(&ui_rx);
+    assert!(captions.iter().all(|s| s.trim() == "Here's a duck."), "{captions:?}");
+    drain_leadin_to_sound_boundary(&controller, &player, 1, id, "slow handoff");
+    play_and_drain_sound_pack(&controller, &player, id, "slow handoff");
+    handle.cancel(&controller);
+}
+
+#[test]
+fn post_sound_trailing_coos_do_not_cancel_a_confirmed_sound_waiting_for_its_intro() {
+    let (_dir, controller) = duck_sound_controller();
+    let player = Player::headless(48_000);
+    let (core_tx, _core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+        .unwrap();
+    let id = request_duck(&controller, &session, "coos");
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("ba ba ba".into())));
+    send_duck_intro(&session);
+    drain_leadin_to_sound_boundary(&controller, &player, 1, id, "coos");
+    assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+    play_and_drain_sound_pack(&controller, &player, id, "coos");
+    handle.cancel(&controller);
+}
+
+fn request_duck(
+    controller: &QuackApplianceController,
+    session: &ScriptedResultVoiceSession,
+    context: &str,
+) -> u64 {
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputSpeechEnded);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "What does a duck sound like?".into(),
+    )));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "hh-duck-1".into(),
+        name: "sounds".into(),
+        arguments: json!({ "action": "play", "subject": "duck", "lang": "en" }),
+    });
+
+    assert!(
+        wait_until(DEADLINE, || {
+            session.tool_response_count.load(Ordering::Acquire) >= 1
+                && controller.runtime().ctx.sounds.active().is_some()
+        }),
+        "{context}: Turn 1 sounds.play did not complete"
+    );
+    {
+        let responses = session.tool_responses.lock().unwrap();
+        assert_eq!(
+            responses.len(),
+            1,
+            "{context}: expected exactly 1 Turn 1 tool response"
+        );
+        assert_eq!(responses[0].2["status"], "playing");
+        assert_eq!(responses[0].2["lead_in"], "Here's a duck.");
+    }
+    let pres_id = controller
+        .runtime()
+        .ctx
+        .sounds
+        .active()
+        .expect("duck sound presentation active after ToolDone")
+        .presentation_id;
+
+    pres_id
+}
+
+fn send_duck_intro(session: &ScriptedResultVoiceSession) {
+    session.push_ok(VoiceEvent::OutputTranscript("Here's a duck.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+}
