@@ -341,8 +341,9 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         None => query.as_slice(),
     };
     let wanted_artist = artist_request(&query);
+    let is_broad = broad(&query, raw);
     let mut open_ended = matches!(source, Source::Catalog | Source::Prefetch)
-        && broad(&query, raw)
+        && is_broad
         && !requested.iter().any(|v| matches!(*v, "karaoke" | "cover"));
     let count = tracks.len();
     let kind = tracks
@@ -414,7 +415,10 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
                 }
             }
         }
-        if !anchored
+        // A partial phrase may describe a genre playlist. It cannot stand
+        // in for a missing song title, even in a previously verified pin.
+        if is_broad
+            && !anchored
             && separated.is_none()
             && !query.iter().any(|word| artist_link(word))
             && !SEPARATORS.iter().any(|s| clean_title.contains(s))
@@ -497,6 +501,30 @@ mod tests {
 
     fn pick(query: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
         ranked(query, Source::Catalog, tracks).into_iter().next()
+    }
+
+    #[test]
+    fn a_single_word_inside_a_different_title_cannot_win_an_explicit_lookup() {
+        for (wanted, other) in [
+            ("Lantern", "Paper Lantern"),
+            ("Маяк", "Зелёный маяк"),
+            ("ים", "ים כחול"),
+            ("Paper Lantern", "Paper Lantern Festival"),
+        ] {
+            for source in [
+                Source::Catalog,
+                Source::Memory,
+                Source::Pinned,
+                Source::Prefetch,
+            ] {
+                let decoy = song(other, "Mira Vale");
+                assert!(ranked(wanted, source, vec![decoy]).is_empty(), "{wanted}");
+                assert_eq!(
+                    ranked(wanted, source, vec![song(wanted, "Mira Vale")]).len(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]

@@ -11,15 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quack_agent::music::MusicService;
-use quack_agent::music_cache::{TrackMemoryCache, extract_speculative_play_intent};
+use quack_agent::music_cache::{SpeculativePlayIntent, TrackMemoryCache, extract_speculative_play_intent};
 
 pub const PREFETCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 struct PrefetchDebounceState {
-    pending_query: Option<String>,
-    pending_provider: Option<String>,
-    last_delta_at: Option<Instant>,
+    pending: Option<(SpeculativePlayIntent, Instant)>,
     last_dispatched_norm: String,
     dispatched_count: u64,
 }
@@ -42,75 +40,46 @@ impl SpeculativeMusicPrefetcher {
 
     pub fn reset(&self) {
         let mut st = self.state.lock().unwrap();
-        st.pending_query = None;
-        st.pending_provider = None;
-        st.last_delta_at = None;
+        st.pending = None;
         st.last_dispatched_norm.clear();
     }
 
     pub fn on_partial_transcript(&self, partial: &str, now: Instant) {
-        let Some(intent) = extract_speculative_play_intent(partial) else {
-            return;
-        };
-        let mut st = self.state.lock().unwrap();
-        st.pending_query = Some(intent.query);
-        st.pending_provider = intent.provider_hint;
-        st.last_delta_at = Some(now);
+        self.state.lock().unwrap().pending =
+            extract_speculative_play_intent(partial).map(|intent| (intent, now));
     }
 
-    /// Fire read-only `prefetch_search` once the partial query stabilizes for `>= 150 ms`.
+    /// Fire once after the partial query stabilizes for at least 150 ms.
     pub fn poll(&self, now: Instant) -> bool {
-        let dispatch = {
-            let mut st = self.state.lock().unwrap();
-            let Some(q) = st.pending_query.clone() else {
-                return false;
-            };
-            let Some(at) = st.last_delta_at else {
-                return false;
-            };
-            if now.saturating_duration_since(at) < PREFETCH_DEBOUNCE {
-                return false;
-            }
-            let norm = format!(
-                "{}::{}",
-                TrackMemoryCache::normalize_query(&q),
-                st.pending_provider.as_deref().unwrap_or("")
-            );
-            if norm == st.last_dispatched_norm {
-                return false;
-            }
-            st.last_dispatched_norm = norm;
-            st.dispatched_count += 1;
-            Some((q, st.pending_provider.clone()))
-        };
-        if let Some((q, prov)) = dispatch {
-            let music = Arc::clone(&self.music);
-            self.handle.spawn(async move {
-                music.prefetch_search(&q, prov.as_deref()).await;
-            });
-            return true;
-        }
-        false
-    }
-
-    /// Trigger immediate read-only `prefetch_search` on transcript completion (zero debounce wait).
-    pub fn on_transcript_complete(&self, full_transcript: &str) -> bool {
-        let Some(intent) = extract_speculative_play_intent(full_transcript) else {
+        let mut st = self.state.lock().unwrap();
+        let Some((intent, _)) = st.pending.take_if(|(_, at)| {
+            now.saturating_duration_since(*at) >= PREFETCH_DEBOUNCE
+        }) else {
             return false;
         };
+        self.dispatch(&mut st, intent)
+    }
+
+    /// A final transcript always supersedes the pending partial, even if it
+    /// withdraws the request. Dispatch an eligible final immediately.
+    pub fn on_transcript_complete(&self, full_transcript: &str) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.pending = None;
+        extract_speculative_play_intent(full_transcript)
+            .is_some_and(|intent| self.dispatch(&mut st, intent))
+    }
+
+    fn dispatch(&self, st: &mut PrefetchDebounceState, intent: SpeculativePlayIntent) -> bool {
         let norm = format!(
             "{}::{}",
             TrackMemoryCache::normalize_query(&intent.query),
             intent.provider_hint.as_deref().unwrap_or("")
         );
-        {
-            let mut st = self.state.lock().unwrap();
-            if norm == st.last_dispatched_norm {
-                return false;
-            }
-            st.last_dispatched_norm = norm;
-            st.dispatched_count += 1;
+        if norm == st.last_dispatched_norm {
+            return false;
         }
+        st.last_dispatched_norm = norm;
+        st.dispatched_count += 1;
         let music = Arc::clone(&self.music);
         self.handle.spawn(async move {
             music
@@ -191,6 +160,17 @@ mod tests {
         // Incomplete 1-word query does not schedule prefetch.
         pre.on_partial_transcript("play jazz", t0);
         assert!(!pre.poll(t0 + Duration::from_millis(200)));
+
+        // A replacement, withdrawal, or correction must retire the speculative tail.
+        for final_event in [true, false] {
+            pre.on_partial_transcript("play Paper Lantern", t0);
+            if final_event {
+                assert!(!pre.on_transcript_complete("never mind"));
+            } else {
+                pre.on_partial_transcript("never mind", t0);
+            }
+            assert!(!pre.poll(t0 + Duration::from_millis(200)));
+        }
 
         // >= 2 content words wait cleanly 150 ms, then populate read-only cache without starting audio.
         pre.on_partial_transcript("play midnight kitchen jazz on spotify", t0);

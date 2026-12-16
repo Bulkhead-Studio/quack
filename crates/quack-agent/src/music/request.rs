@@ -28,7 +28,7 @@ fn trim_prefix<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {
         .trim()
 }
 
-fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
     if raw.chars().count() > 160 || raw.contains([';', '?', '!']) {
         return None;
     }
@@ -130,8 +130,7 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
     let Some(query) = args["query"].as_str() else {
         return;
     };
-    let Some(intent) = extract_play_intent(trim_prefix(heard, &["no, ", "לא, ", "нет, "]))
-    else {
+    let Some(intent) = extract_play_intent(heard) else {
         return;
     };
     let Some((title, separator, artist)) = requested_pair(&intent.query) else {

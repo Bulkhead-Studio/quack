@@ -47,7 +47,7 @@ use crate::youtube::{
 mod selection;
 mod request;
 pub use request::ground_song_query;
-pub(crate) use request::matches_requested_song;
+pub(crate) use request::{matches_requested_song, requested_pair};
 
 /// Final explicit selection after catalog and playback policy filtering.
 pub(crate) fn select_catalog_recording(query: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
@@ -5212,7 +5212,7 @@ impl MusicService {
         Ok((provider, account))
     }
 
-    /// Strictly read-only speculative catalog + cover prefetch during streaming partial ASR.
+    /// Strictly read-only speculative catalog prefetch during streaming partial ASR.
     /// Never calls `play()`, mutates playback state, or hits write endpoints.
     pub async fn prefetch_search(&self, query: &str, explicit_provider: Option<&str>) {
         let trimmed = query.trim();
@@ -5254,16 +5254,13 @@ impl MusicService {
         if tracks.is_empty() {
             return;
         }
-        let cover_bytes = match tracks.first().and_then(|t| t.cover_url.as_deref()) {
-            Some(url) => fetch_cover_art_bytes(url).await,
-            None => None,
-        };
+        // Publish the moment we know the recording. The media presenter
+        // fetches artwork asynchronously for the actual winning track.
         self.prefetch_cache.insert(
             trimmed,
             provider.id(),
             account_id.as_deref(),
             tracks,
-            cover_bytes,
             Instant::now(),
         );
     }
@@ -5601,6 +5598,13 @@ impl MusicService {
         {
             pinned_ogg_path = Some(local_path);
             pinned_track
+        } else if recent.is_none()
+            && let Some(hit) = self.prefetch_cache
+                .join_search(query, provider.id(), account_id).await
+            && let Some(t) =
+                self.cached_music_match(query, provider.as_ref(), Source::Prefetch, hit.tracks)
+        {
+            t
         } else {
             let limit = if recent.is_some() {
                 5
@@ -7726,6 +7730,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn play_joins_an_already_started_prefetch_before_querying_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = catalog_track("qkRight0001", "Lantern", "Mira Vale");
+        let fallback = catalog_track("qkOther0001", "Other", "Mira Vale");
+        let service = offline_catalog(dir.path(), vec![fallback]);
+        let query = "Lantern by Mira Vale";
+        let flight = service.prefetch_cache().flight_lock(query, "youtube_music", None);
+        let guard = flight.lock().await;
+        let publish = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            service.prefetch_cache().insert(
+                query, "youtube_music", None, vec![song.clone()], Instant::now(),
+            );
+            drop(guard);
+        };
+        let (result, _) = tokio::join!(service.play(query, None, None), publish);
+        let (chosen, dispatch, _) = result.expect("reuse the concurrent exact hit");
+        assert!(dispatch.started);
+        assert_eq!(chosen, song);
+    }
+
+    #[tokio::test]
+    async fn stalled_prefetch_never_blocks_a_fresh_lookup_indefinitely() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = catalog_track("qkRight0001", "Lantern", "Mira Vale");
+        let service = offline_catalog(dir.path(), vec![song.clone()]);
+        let query = "Lantern by Mira Vale";
+        let flight = service.prefetch_cache().flight_lock(query, "youtube_music", None);
+        let _guard = flight.lock().await;
+        let (chosen, dispatch, _) =
+            tokio::time::timeout(Duration::from_secs(1), service.play(query, None, None))
+                .await.expect("bounded wait").expect("fall back to the catalog");
+        assert!(dispatch.started);
+        assert_eq!(chosen, song);
+    }
+
+    #[tokio::test]
     async fn explicit_music_rechecks_prefetch_and_replaces_a_repeated_wrong_play() {
         let dir = tempfile::tempdir().unwrap();
         let query = "Lantern Mira Vale";
@@ -7751,7 +7792,6 @@ mod tests {
             "youtube_music",
             None,
             vec![karaoke.clone(), wrong.clone()],
-            None,
             Instant::now(),
         );
         let (track, dispatch, _) = service.play(query, None, None).await.unwrap();
@@ -7771,7 +7811,6 @@ mod tests {
             "youtube_music",
             None,
             vec![wrong, karaoke, alternate.clone()],
-            None,
             Instant::now(),
         );
         assert_eq!(service.play(query, None, None).await.unwrap().0, alternate);
@@ -8771,7 +8810,8 @@ mod tests {
                 track_id: format!("track-{query}"),
                 provider_id: self.id().into(),
                 provider_kind: self.kind(),
-                title: format!("Title {query}"),
+                // The race fixtures need a real exact match to reach the playback barrier.
+                title: query.into(),
                 artist: "Mock Artist".into(),
                 channel_id: None,
                 album: None,
@@ -8919,7 +8959,7 @@ mod tests {
         // Stale epoch from track 1 must NOT stop track 2.
         assert!(!svc.stop_local_if_epoch(ep1));
         assert!(svc.now_playing().playing);
-        assert_eq!(svc.now_playing().title, "Title second");
+        assert_eq!(svc.now_playing().title, "second");
         assert_eq!(stop_hook_calls.load(Ordering::SeqCst), 0);
 
         // Matching current epoch stops playback cleanly.
@@ -9045,7 +9085,7 @@ mod tests {
         );
         let current = svc.now_playing();
         assert!(current.playing && np_a.playing);
-        assert_eq!(current.title, "Title B");
+        assert_eq!(current.title, "B");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9114,7 +9154,7 @@ mod tests {
         );
         let current = svc.now_playing();
         assert!(current.playing);
-        assert_eq!(current.title, "Title B");
+        assert_eq!(current.title, "B");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9188,7 +9228,7 @@ mod tests {
             "play A paused before local_hook_mu must not stop replacement B"
         );
         assert!(np_a.playing);
-        assert_eq!(svc.now_playing().title, "Title B");
+        assert_eq!(svc.now_playing().title, "B");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9321,7 +9361,7 @@ mod tests {
             "stale Pause control for A must not pause replacement B decoder"
         );
         let cur = svc.now_playing();
-        assert_eq!(cur.title, "Title B");
+        assert_eq!(cur.title, "B");
         assert!(cur.playing);
     }
 
@@ -9764,7 +9804,7 @@ mod tests {
         assert_eq!(url_b.as_deref(), Some("http://192.0.2.20/track-B.ogg"));
         assert!(!paused_b);
         assert_eq!(play_calls_b, 2);
-        assert_eq!(svc.now_playing().title, "Title B");
+        assert_eq!(svc.now_playing().title, "B");
         assert!(svc.now_playing().playing);
 
         // Part B: C pauses between state commit and decoder install; old decoder stays untouched
@@ -9794,7 +9834,7 @@ mod tests {
         assert!(paused_c, "decoder installed after Pause must reconcile to paused");
         assert_eq!(play_calls_c, 3);
         assert!(svc.now_playing().paused && !svc.now_playing().playing);
-        assert_eq!(svc.now_playing().title, "Title C");
+        assert_eq!(svc.now_playing().title, "C");
 
         // Part C: D stops between state commit and decoder install; old decoder stops immediately
         // and Track D never installs a replacement decoder.
@@ -10531,7 +10571,7 @@ mod tests {
         ] {
             let np = svc.control(action, Some("spotify")).await.unwrap();
             assert_eq!(np.active_provider_id.as_deref(), Some("mock_music"));
-            assert_eq!(np.title, "Title A");
+            assert_eq!(np.title, "A");
             assert!(np.playing && !np.paused);
         }
         assert_eq!(
@@ -11135,7 +11175,7 @@ mod tests {
         // 1. Start valid Track A.
         let (_, disp_a, np_a) = svc.play("A", Some("mock_music"), None).await.unwrap();
         assert!(disp_a.started && np_a.playing);
-        assert_eq!(np_a.title, "Title A");
+        assert_eq!(np_a.title, "A");
 
         // 2. Replacement Track B fails in play_hook; Track A continues & remains controllable.
         let err_b = svc
@@ -11150,7 +11190,7 @@ mod tests {
         assert_eq!(play_calls, 1);
         let np_after = svc.now_playing();
         assert!(np_after.playing && !np_after.paused);
-        assert_eq!(np_after.title, "Title A");
+        assert_eq!(np_after.title, "A");
 
         let np_paused = svc.control(MusicTransportAction::Pause, None).await.unwrap();
         assert!(np_paused.paused && !np_paused.playing);
@@ -11267,7 +11307,7 @@ mod tests {
         assert_eq!(play_calls, 1);
         let np = svc.now_playing();
         assert!(np.playing && !np.paused);
-        assert_eq!(np.title, "Title A");
+        assert_eq!(np.title, "A");
 
         let np_pause = svc.control(MusicTransportAction::Pause, None).await.unwrap();
         assert!(np_pause.paused && decoder.snapshot().2);
@@ -11361,7 +11401,7 @@ mod tests {
         assert!(!paused3);
         let np3 = svc.now_playing();
         assert!(np3.playing && !np3.paused);
-        assert_eq!(np3.title, "Title A");
+        assert_eq!(np3.title, "A");
     }
 
     #[test]
@@ -11416,7 +11456,7 @@ mod tests {
             track_id: "track-B".into(),
             provider_id: "mock_music".into(),
             provider_kind: MusicProviderKind::YouTubeMusic,
-            title: "Title B".into(),
+            title: "B".into(),
             artist: "Mock Artist".into(),
             channel_id: None,
             album: None,
@@ -11435,7 +11475,7 @@ mod tests {
         );
         let np_b = svc.now_playing();
         assert!(np_b.playing && !np_b.paused);
-        assert_eq!(np_b.title, "Title B");
+        assert_eq!(np_b.title, "B");
         assert_eq!(
             svc.playback_session_epoch(),
             sess_ep,
@@ -11490,7 +11530,7 @@ mod tests {
             track_id: "track-C".into(),
             provider_id: "mock_music".into(),
             provider_kind: MusicProviderKind::YouTubeMusic,
-            title: "Title C".into(),
+            title: "C".into(),
             artist: "Mock Artist".into(),
             channel_id: None,
             album: None,
@@ -11507,7 +11547,7 @@ mod tests {
             .await
         );
         assert!(svc.now_playing().playing);
-        assert_eq!(svc.now_playing().title, "Title B");
+        assert_eq!(svc.now_playing().title, "B");
         assert_eq!(svc.up_next_snapshot().len(), 1);
 
         // After explicit Stop, EOF from Track B must also be ignored and must not autoplay C.
@@ -11799,7 +11839,7 @@ mod tests {
             track_id: "track-B".into(),
             provider_id: "mock_music".into(),
             provider_kind: MusicProviderKind::Spotify,
-            title: "Title B".into(),
+            title: "B".into(),
             artist: "Mock Artist".into(),
             channel_id: None,
             album: None,
@@ -11851,7 +11891,7 @@ mod tests {
         );
         let np_b = svc.now_playing();
         assert!(np_b.playing && !np_b.paused);
-        assert_eq!(np_b.title, "Title B");
+        assert_eq!(np_b.title, "B");
         assert_eq!(
             seen_reqs.lock().unwrap().last().unwrap().local_playback_epoch,
             ep1 + 1

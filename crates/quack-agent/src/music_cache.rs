@@ -190,14 +190,12 @@ struct PrefetchKey {
 #[derive(Clone, Debug)]
 struct PrefetchEntry {
     tracks: Vec<MusicTrack>,
-    cover_bytes: Option<Vec<u8>>,
     fetched_at: Instant,
 }
 
 #[derive(Clone, Debug)]
 pub struct PrefetchHit {
     pub tracks: Vec<MusicTrack>,
-    pub cover_bytes: Option<Vec<u8>>,
 }
 
 /// Bounded 10 s TTL LRU cache holding speculative read-only search results triggered during ASR.
@@ -250,6 +248,29 @@ impl SpeculativePrefetchCache {
         )
     }
 
+    /// Only on a cold play. Wait briefly for the exact same speculative lookup,
+    /// never queue behind unrelated accounts, and fall back if it stalls or fails.
+    pub(crate) async fn join_search(
+        &self,
+        query: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+    ) -> Option<PrefetchHit> {
+        let key = Self::key(query, provider_id, account_id);
+        let flight = self.flight_locks.lock().unwrap().get(&key).cloned()?;
+        let start = Instant::now();
+        let joined = tokio::time::timeout(Duration::from_millis(300), flight.lock()).await;
+        let hit = self.get(query, provider_id, account_id, Instant::now());
+        log::info!(
+            event = "music_prefetch_join",
+            waited_ms = start.elapsed().as_millis() as u64,
+            timed_out = joined.is_err(),
+            ready = hit.is_some();
+            "Checked outstanding catalog lookup"
+        );
+        hit
+    }
+
     fn key(query: &str, provider_id: &str, account_id: Option<&str>) -> PrefetchKey {
         PrefetchKey {
             norm_query: TrackMemoryCache::normalize_query(query),
@@ -278,7 +299,6 @@ impl SpeculativePrefetchCache {
         }
         inner.entries.get(&key).map(|e| PrefetchHit {
             tracks: e.tracks.clone(),
-            cover_bytes: e.cover_bytes.clone(),
         })
     }
 
@@ -288,7 +308,6 @@ impl SpeculativePrefetchCache {
         provider_id: &str,
         account_id: Option<&str>,
         tracks: Vec<MusicTrack>,
-        cover_bytes: Option<Vec<u8>>,
         now: Instant,
     ) {
         if tracks.is_empty() {
@@ -308,7 +327,6 @@ impl SpeculativePrefetchCache {
             key.clone(),
             PrefetchEntry {
                 tracks,
-                cover_bytes,
                 fetched_at: now,
             },
         );
@@ -340,10 +358,14 @@ pub struct SpeculativePlayIntent {
 /// least 2 non-filler content words follow the play verb (`"play bohemian rhapsody"` ->
 /// `Some("bohemian rhapsody")`). Returns `None` for single-word tails or ambient sleep sounds.
 pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<SpeculativePlayIntent> {
-    let intent = extract_play_intent(partial_transcript)?;
-    // Speculation must never search for local ambient soundscapes. A final
-    // tool request with an explicit title and artist is different evidence.
-    if intent.query.split_whitespace().count() <= 3 && match_ambient_preset(&intent.query).is_some() {
+    let mut intent = extract_play_intent(partial_transcript)?;
+    // Match the key used for confirmed playback. An explicit song credit
+    // disambiguates an ambient preset such as "Rain".
+    if let Some((title, link, artist)) = crate::music::requested_pair(&intent.query) {
+        intent.query = format!("{title}{link}{artist}");
+    } else if intent.query.contains([',', ';', '?'])
+        || (intent.query.split_whitespace().count() <= 3 && match_ambient_preset(&intent.query).is_some())
+    {
         return None;
     }
     Some(intent)
@@ -376,6 +398,13 @@ pub(crate) fn extract_play_intent(transcript: &str) -> Option<SpeculativePlayInt
         }
     }
 
+    let correction = s.to_lowercase();
+    for prefix in ["no, ", "לא, ", "нет, "] {
+        if correction.starts_with(prefix) {
+            s = s.get(prefix.len()..)?.trim_start();
+            break;
+        }
+    }
     let lower_cmd = s.to_lowercase();
     const PLAY_PREFIXES: &[&str] = &[
         "put on ",
@@ -581,11 +610,23 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_uses_the_same_credits_as_confirmed_play_instead_of_the_command() {
+        for (heard, expected) in [
+            ("Play the song Lantern by Mira Vale", "Lantern by Mira Vale"),
+            ("תנגן את השיר ים של שמש", "ים של שמש"),
+            ("Включи песню Маяк группы Тихая Вода", "Маяк группы Тихая Вода"),
+            ("No, play the original Lantern by Mira Vale, without karaoke.", "Lantern by Mira Vale"),
+        ] {
+            assert_eq!(extract_speculative_play_query(heard).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn speculative_prefetch_cache_respects_10s_ttl_and_account_isolation() {
         let cache = SpeculativePrefetchCache::default();
         let t0 = Instant::now();
         let t = sample_track("sp1", "spotify:track:sp1");
-        cache.insert("Clair de Lune", "spotify", Some("acc-a"), vec![t], None, t0);
+        cache.insert("Clair de Lune", "spotify", Some("acc-a"), vec![t], t0);
 
         assert!(cache.get("clair  de lune", "spotify", Some("acc-a"), t0 + Duration::from_secs(2)).is_some());
         assert!(cache.get("clair de lune", "spotify", Some("acc-b"), t0 + Duration::from_secs(2)).is_none());
