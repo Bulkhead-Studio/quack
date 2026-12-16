@@ -730,6 +730,14 @@ struct InstalledPack {
     reused_visual: bool,
 }
 
+struct ReusableVisual {
+    pack: SoundPackEntry,
+    prior: SoundPackTomlManifest,
+    doc: toml::Table,
+    thumb: Vec<u8>,
+    digest: String,
+}
+
 struct PendingCreate {
     job_id: String,
     ready_preference: ReadyPreference,
@@ -2115,26 +2123,14 @@ impl SoundsPipeline {
         self.job_registry.is_cancelled(job_id)
     }
 
-    /// Append just the verified recording to an identical installed pack, under the
-    /// usual publication locks. Preserve all photo IDs, licensing and take metadata.
-    fn stage_take_with_installed_visual(
+    /// Validate before spending credits, then re-open and validate again
+    /// under the publication locks. A pack can change during generation.
+    fn reusable_visual(
         &self,
-        stage_path: &Path,
         subject: &str,
         qualifier: Option<&str>,
-        pinned: bool,
-        audio: &AudioAsset,
-        info: &AudioInfo,
-    ) -> Result<(PackManifest, SoundPackTomlManifest), SoundCreateFailure> {
+    ) -> Result<ReusableVisual, SoundCreateFailure> {
         use SoundCreateFailure::*;
-        if audio
-            .provenance
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("fixture")
-        {
-            return Err(AudioUnavailable);
-        }
         // Playback can broaden qualifiers. A related pack is never a valid source.
         let pack = self
             .catalog
@@ -2209,6 +2205,33 @@ impl SoundsPipeline {
         let (_, _, _, _, _, thumb) =
             validate_and_compact_visual_with_thumb(&visual).map_err(|_| VisualRejected)?;
 
+        Ok(ReusableVisual { pack, prior, doc, thumb, digest })
+    }
+
+    /// Append just the verified recording to an identical installed pack, under the
+    /// usual publication locks. Preserve all photo IDs, licensing and take metadata.
+    fn stage_take_with_installed_visual(
+        &self,
+        stage_path: &Path,
+        subject: &str,
+        qualifier: Option<&str>,
+        pinned: bool,
+        audio: &AudioAsset,
+        info: &AudioInfo,
+    ) -> Result<(PackManifest, SoundPackTomlManifest), SoundCreateFailure> {
+        use SoundCreateFailure::*;
+        if audio
+            .provenance
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("fixture")
+        {
+            return Err(AudioUnavailable);
+        }
+        let ReusableVisual { pack, prior, mut doc, thumb, digest } =
+            self.reusable_visual(subject, qualifier)?;
+        let root = self.installed_dir().join(&pack.id);
+        let image = pack.images.first().ok_or(VisualRejected)?;
         let takes = doc
             .get_mut("takes")
             .and_then(toml::Value::as_array_mut)
@@ -2285,14 +2308,8 @@ impl SoundsPipeline {
         // After a confirmed billing error, avoid paying for planning or a new
         // recording that cannot be installed. Recheck exact artwork, rights,
         // integrity and safety under the publication locks before any reuse.
-        if self.visual_provider.credits_paused()
-            && !self.catalog.find_pack(subject, qualifier).is_some_and(|pack| {
-                !pack.images.is_empty()
-                    && normalize_subject(&pack.subject) == normalize_subject(subject)
-                    && pack.qualifier.as_deref().map(normalize_subject) == qualifier.map(normalize_subject)
-            })
-        {
-            return Err(SoundCreateFailure::VisualCreditsDepleted);
+        if self.visual_provider.credits_paused() {
+            self.reusable_visual(subject, qualifier)?;
         }
         // 0. Optional System 2 SoundAuthor planning (real vs fictional, multilingual metadata,
         //    clean English search queries, generative prompts, portrait framing hint).

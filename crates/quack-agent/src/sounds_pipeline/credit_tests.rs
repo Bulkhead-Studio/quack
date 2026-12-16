@@ -234,6 +234,25 @@ async fn visual_credits_refuse_wrong_untrusted_or_damaged_artwork() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn visual_credits_rejected_artwork_never_restarts_a_paid_recording_during_cooldown() {
+    let tmp = tempdir().unwrap();
+    let paid = Arc::new(Recording::default());
+    let p = pipeline(tmp.path(), Arc::default(), paid.clone());
+    let pack = seed_pack(&p, "curated");
+    let path = pack.join("pack.toml");
+    let mut source = std::fs::read_to_string(&path).unwrap();
+    source = source.replace("source = \"curated\"", "");
+    std::fs::write(&path, source).unwrap();
+    for _ in 0..4 {
+        let done = p.create_and_wait("owl", None, false).await.unwrap();
+        assert_eq!(done.failure_code, Some(SoundCreateFailure::VisualRejected));
+        assert!(p.creation_stats().visual_credits_paused);
+    }
+    assert_eq!(paid.calls.load(Ordering::SeqCst), 1);
+    assert!(p.pop_ready_event().is_none());
+}
+
+#[tokio::test]
 async fn visual_credits_refuse_a_swapped_photo_even_if_bytes_match() {
     let tmp = tempdir().unwrap();
     let p = pipeline(tmp.path(), Arc::default(), Arc::default());
