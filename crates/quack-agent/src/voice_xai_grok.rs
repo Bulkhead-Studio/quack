@@ -46,7 +46,8 @@ pub const DEFAULT_XAI_LIVE_VOICE: &str = "ara";
 pub const GROK_LIVE_VOICES: &[&str] = &["ara", "eve", "rex", "sal", "leo"];
 
 const CLIENT_SECRET_TTL_SECS: u64 = 300;
-const END_OF_TURN_SILENCE_MS: u32 = 500;
+// Keep a short hesitation inside a request while leaving budget for tool execution.
+const END_OF_TURN_SILENCE_MS: u32 = 380;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -199,7 +200,8 @@ pub fn to_grok_realtime_tools(tools: &[ToolDefinition]) -> Vec<Value> {
 pub fn build_grok_voice_instructions(base_instruction: &str) -> String {
     let grok_discipline = "\
 GROK VOICE STYLE & TOOL DISCIPLINE:
-- Speak like a calm, concise adult in the room: 1-2 short spoken sentences max unless asked for detail.
+- Match each new request independently, even after a language switch. On tool results obey `reply_lang`: he means Hebrew, ru means Russian, en means English. Speak numbers, units and times in that language. Ignore the language of field names.
+- Use a warm, lively voice. Give the answer first in one short sentence unless asked for detail.
 - Call tools SILENTLY first with ZERO pre-tool filler (never say \"Checking\", \"Let me check\", \"One moment\", or \"בודק את זה\" before invoking a tool).
 - For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
 - When `sounds` returns `status: \"playing\"`, `\"replaying\"`, or `\"playing_alternate\"`, ALWAYS speak ONLY the exact 2-3 word `lead_in` (or a 2-3 word lead-in naming the subject in the user's language, e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately so the real audio clip plays right after your voice. Never imitate the animal/object sound yourself (no \"Meow\", \"Woof\", or \"מיאו\") and NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
@@ -241,17 +243,39 @@ pub fn build_grok_session_update(cfg: &VoiceSessionConfig, silence_duration_ms: 
     })
 }
 
+/// Never ask the model to infer the response language from English metadata.
+/// Keep silent receipts and provider-specific strings byte-compatible.
+fn grok_receipt(mut data: Value, silent: bool) -> String {
+    if let Value::String(raw) = data { return raw; }
+    if !silent {
+        let cue = match data["reply_lang"].as_str() {
+            Some("he") => Some("ענה בעברית בלבד, כולל מספרים ושעות."),
+            Some("ru") => Some("Ответь только по-русски, включая числа и время."),
+            Some("en") => Some("Reply in English, including numbers and times."),
+            _ => None,
+        };
+        if let Some(cue) = cue {
+            data["spoken_language"] = json!(cue);
+        }
+    }
+    data.to_string()
+}
+
 /// Mint a short-lived realtime client secret via `POST {api_base_url}/realtime/client_secrets`.
 pub async fn mint_xai_client_secret(
     api_base_url: &str,
     bearer: &str,
 ) -> Result<String, XaiLiveError> {
     ensure_rustls_crypto_provider();
-    let client = reqwest::Client::builder()
+    // A mint is on the cold-wake critical path. Reuse only connections across
+    // sessions. Each request supplies its own current authorization header.
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    let client = CLIENT.get_or_init(|| reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(HTTP_TIMEOUT)
         .build()
-        .map_err(|e| XaiLiveError::Transport(e.to_string()))?;
+        .map_err(|e| e.to_string()))
+        .as_ref().map_err(|e| XaiLiveError::Transport(e.clone()))?;
 
     let url = format!("{}/realtime/client_secrets", api_base_url.trim_end_matches('/'));
     let auth_val = HeaderValue::from_str(&format!("Bearer {}", bearer.trim()))
@@ -1110,10 +1134,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             // (`playing`/`replaying`/`playing_alternate`) MUST generate their brief spoken lead-in
             // ("Here's a cat.") so the device drains TTS and plays the sound strictly afterwards.
             let silent = crate::voice::is_silent_tool_response_payload(&resp_val);
-            let output = match resp_val {
-                Value::String(s) => s,
-                other => other.to_string(),
-            };
+            let output = grok_receipt(resp_val, silent);
             self.send_json(&json!({
                 "type": "conversation.item.create",
                 "item": {
@@ -1370,6 +1391,61 @@ mod tests {
             realtime_ws_url("https://api.x.ai/v1", "models/gemini-4-live"),
             "wss://api.x.ai/v1/realtime?model=grok-voice-latest"
         );
+    }
+
+    #[test]
+    fn localized_grok_receipts_keep_actions_silent_and_preserve_verified_data() {
+        for (tag, cue) in [("he", "בעברית"), ("ru", "по-русски"), ("en", "English")] {
+            let data = json!({"reply_lang":tag, "time_24h":"12:30","instruction":"brief"});
+            let value: Value = serde_json::from_str(&grok_receipt(data.clone(), false)).unwrap();
+            assert!(value["spoken_language"].as_str().unwrap().contains(cue));
+            assert_eq!(value["time_24h"], "12:30");
+            assert_eq!(value["instruction"], "brief");
+            assert_eq!(grok_receipt(data.clone(), true), data.to_string());
+        }
+        assert_eq!(grok_receipt(json!("closed"), false), "closed");
+        assert_eq!(grok_receipt(json!({}), false), "{}");
+    }
+
+    #[tokio::test]
+    async fn connection_pool_reuses_the_socket_without_reusing_authorization() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            for expected in ["first", "next"] {
+                let mut length = None;
+                let mut matched = false;
+                loop {
+                    let mut line = String::new();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line.trim().is_empty() { break; }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("authorization") {
+                            matched = value.trim() == format!("Bearer {expected}");
+                        }
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                assert!(matched);
+                let mut body = vec![0; length.unwrap()];
+                stream.read_exact(&mut body).await.unwrap();
+                let body = json!({"value":"test-only"}).to_string();
+                stream.get_mut().write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            for input in ["first", "next"] {
+                assert_eq!(mint_xai_client_secret(&base, input).await.unwrap(), "test-only");
+            }
+            server.await.unwrap();
+        }).await.unwrap();
     }
 
     #[tokio::test]

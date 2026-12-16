@@ -219,6 +219,39 @@ fn fixture_tool_call(
     Ok(record)
 }
 
+// Use the same per-turn script inference as the bridge. The fixture rubric and
+// the language code in the file name are never visible to this function.
+fn localize_fixture_receipt(
+    mock: &mut Value,
+    name: &str,
+    arguments: &Value,
+    heard: &str,
+    subject: &str,
+) {
+    let langs = ["en".to_owned(), "he".to_owned(), "ru".to_owned()];
+    let Some(lang) = crate::asr_filter::transcript_reply_language(heard, &langs).or_else(|| {
+        arguments["lang"]
+            .as_str()
+            .filter(|tag| langs.iter().any(|s| s == tag))
+    }) else {
+        return;
+    };
+    if !mock.is_object() {
+        return;
+    }
+    mock["reply_lang"] = json!(lang);
+    if name == "sounds" && mock["presentation"]["playing"] == true {
+        let title = match (subject.to_lowercase().as_str(), lang) {
+            ("cat", "he") => "חתול",
+            ("cat", "ru") => "кошка",
+            ("duck", "he") => "ברווז",
+            ("duck", "ru") => "утка",
+            _ => subject,
+        };
+        mock["lead_in"] = json!(crate::voice::format_sound_lead_in(title, Some(lang)));
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SpikeInput<'a> {
     Text(&'a str),
@@ -485,27 +518,14 @@ impl SpikeCapture {
                             &arguments,
                             last_played_subject,
                         );
-                        if wav && name == "sounds" && mock["presentation"]["playing"] == true {
-                            let langs = ["en".into(), "he".into(), "ru".into()];
-                            let language = crate::asr_filter::transcript_reply_language(
+                        if wav {
+                            localize_fixture_receipt(
+                                &mut mock,
+                                &name,
+                                &arguments,
                                 &self.input_transcript,
-                                &langs,
-                            )
-                            .or_else(|| arguments["lang"].as_str())
-                            .unwrap_or("en");
-                            // Match the appliance's localized pack receipt. The requested
-                            // subject comes only from the actual tool call, never the rubric.
-                            let title =
-                                match (last_played_subject.to_lowercase().as_str(), language) {
-                                    ("cat", "he") => "חתול",
-                                    ("cat", "ru") => "кошка",
-                                    ("duck", "he") => "ברווז",
-                                    ("duck", "ru") => "утка",
-                                    _ => last_played_subject.as_str(),
-                                };
-                            mock["reply_lang"] = json!(language);
-                            mock["lead_in"] =
-                                json!(crate::voice::format_sound_lead_in(title, Some(language)));
+                                last_played_subject,
+                            );
                         }
                         only_silent &= crate::voice::is_silent_tool_response_payload(&mock);
                         session
@@ -975,6 +995,32 @@ mod spike_tests {
         fresh.input_transcript = "ba ba ba".into();
         fresh.observe_admission(false, 520);
         assert!(fresh.response_released);
+    }
+
+    #[test]
+    fn fixture_receipts_prefer_the_current_utterance_over_a_tool_default() {
+        for (text, lang) in [
+            ("Который час?", "ru"),
+            ("מה השעה?", "he"),
+            ("What time is it?", "en"),
+        ] {
+            let mut data = json!({"time_24h":"11:30"});
+            localize_fixture_receipt(&mut data, "clock_now", &json!({"lang":"en"}), text, "");
+            assert_eq!(data["reply_lang"], lang);
+            assert_eq!(data["time_24h"], "11:30");
+        }
+        let mut sound = json!({"presentation":{"playing":true}});
+        localize_fixture_receipt(&mut sound, "sounds", &json!({}), "Ещё раз", "cat");
+        assert_eq!(sound["lead_in"], "Вот кошка.");
+        let mut unknown = json!({});
+        localize_fixture_receipt(
+            &mut unknown,
+            "clock_now",
+            &json!({"lang":"unknown"}),
+            "",
+            "",
+        );
+        assert_eq!(unknown, json!({}));
     }
 
     #[test]
