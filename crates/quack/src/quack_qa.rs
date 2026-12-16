@@ -2456,8 +2456,9 @@ pub fn apply_qa_room_and_noise(
 
 /// A deterministic transport for the real live voice loop.
 pub struct ScriptedVoice {
-    input: mpsc::UnboundedSender<VoiceEvent>,
-    events: Mutex<mpsc::UnboundedReceiver<VoiceEvent>>,
+    input: mpsc::UnboundedSender<Option<VoiceEvent>>,
+    events: Mutex<mpsc::UnboundedReceiver<Option<VoiceEvent>>>,
+    interrupted: AtomicBool,
     responses: std::sync::Mutex<Vec<(String, Value)>>,
     prompt_count: AtomicUsize,
     closed: AtomicBool,
@@ -2469,6 +2470,7 @@ impl Default for ScriptedVoice {
         Self {
             input,
             events: Mutex::new(events),
+            interrupted: AtomicBool::new(false),
             responses: std::sync::Mutex::default(),
             prompt_count: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
@@ -2478,7 +2480,17 @@ impl Default for ScriptedVoice {
 
 impl ScriptedVoice {
     pub fn push(&self, event: VoiceEvent) {
-        let _ = self.input.send(event);
+        let _ = self.input.send(Some(event));
+    }
+
+    /// A retired reply may no longer send tools, including conversation_end.
+    /// End the scripted transport itself after all queued events instead.
+    pub fn finish_if_interrupted(&self) -> bool {
+        if !self.interrupted.load(Ordering::Acquire) {
+            return false;
+        }
+        let _ = self.input.send(None);
+        true
     }
 
     pub fn closed(&self) -> bool {
@@ -2528,6 +2540,7 @@ impl VoiceSession for ScriptedVoice {
         Ok(())
     }
     async fn interrupt(&self) -> Result<(), String> {
+        self.interrupted.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -2544,6 +2557,7 @@ impl VoiceSession for ScriptedVoice {
         Ok(tokio::time::timeout(timeout, events.recv())
             .await
             .ok()
+            .flatten()
             .flatten())
     }
 
@@ -2551,6 +2565,28 @@ impl VoiceSession for ScriptedVoice {
         self.closed.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn interrupted_script_drains_then_ends_without_another_tool() {
+    let session = ScriptedVoice::default();
+    assert!(!session.finish_if_interrupted());
+    session.push(VoiceEvent::TurnComplete);
+    session.interrupt().await.unwrap();
+    assert!(session.finish_if_interrupted());
+    let timeout = Duration::from_secs(2);
+    assert!(matches!(
+        session.next_event(timeout).await,
+        Ok(Some(VoiceEvent::TurnComplete))
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), session.next_event(timeout))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert!(session.responses().is_empty());
 }
 
 // ---- Standalone Simulator Demo Fixtures (`HOME_COMPANION_QA_FIXTURES=1`) --------------------

@@ -1865,11 +1865,13 @@ impl QuackUiDriver {
                 session.push(VoiceEvent::TurnComplete);
                 if end_conversation {
                     tokio::time::sleep(Duration::from_millis(80)).await;
-                    session.push(VoiceEvent::ToolCall {
-                        call_id: "qa-voice-end".into(),
-                        name: "conversation_end".into(),
-                        arguments: json!({ "reason": "done" }),
-                    });
+                    if !session.finish_if_interrupted() {
+                        session.push(VoiceEvent::ToolCall {
+                            call_id: "qa-voice-end".into(),
+                            name: "conversation_end".into(),
+                            arguments: json!({ "reason": "done" }),
+                        });
+                    }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }

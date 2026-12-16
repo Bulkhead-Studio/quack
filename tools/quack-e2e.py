@@ -411,7 +411,9 @@ def game_command(client, frame, command):
 
 def spoken_game_move(client, phrase, frame):
     # A mismatched model reply must never count as a local selection.
-    client.call("qa.voice_turn", utterance=phrase, reply="Waiting.", speech_ms=180, end_conversation=True)
+    trial = client.call("qa.voice_turn", utterance=phrase, reply="Waiting.", speech_ms=180, end_conversation=True)
+    if not trial.get("closed") or trial.get("tool_responses"):
+        raise RuntimeError("spoken game move did not retire speculative voice output")
     return game_frame(client, lambda s: s["canvas_session_id"] == frame["canvas_session_id"]
                       and s["canvas_round_id"] > frame["canvas_round_id"])
 
