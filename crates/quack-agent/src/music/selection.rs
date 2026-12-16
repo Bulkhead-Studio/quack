@@ -131,15 +131,24 @@ fn titles_for<'a>(query: &'a [String], artist: &[String]) -> impl Iterator<Item 
         .filter(|title| !title.is_empty() && title.len() < query.len())
 }
 
-fn complete_pair(query: &[String], title: &[String], artist: &[String]) -> Option<Match> {
+fn complete_pair(
+    query: &[String],
+    title: &[String],
+    artist: &[String],
+    require_link: bool,
+) -> Option<Match> {
     // INVARIANT: never use the same occurrence for both title and artist. Only
     // collapse a doubled single-word title after a complete artist match.
     if title.is_empty() || artist.is_empty() {
         return None;
     }
     for requested in titles_for(query, artist) {
+        let separated = requested.len() + artist.len() < query.len();
+        if require_link && !separated {
+            continue;
+        }
         if requested == title {
-            return Some(if query.len() > title.len() + artist.len() {
+            return Some(if separated {
                 Match::SeparatedPair
             } else {
                 Match::ExactPair
@@ -152,20 +161,21 @@ fn complete_pair(query: &[String], title: &[String], artist: &[String]) -> Optio
     None
 }
 
-fn fields(query: &[String], title: &[String], artist: &[String]) -> Match {
+fn fields(query: &[String], title: &[String], artist: &[String], require_link: bool) -> Match {
     if query.is_empty() || title.is_empty() {
         return Match::Broad;
     }
-    if let Some(quality) = complete_pair(query, title, artist) {
+    if let Some(quality) = complete_pair(query, title, artist, require_link) {
         return quality;
     }
     // The artist field may contain multiple credits or a bilingual channel name.
-    if query
-        .strip_prefix(title)
-        .is_some_and(|rest| artist_matches(artist, after_link(rest)))
-        || query
+    if query.strip_prefix(title).is_some_and(|rest| {
+        let credit = after_link(rest);
+        (!require_link || credit.len() < rest.len()) && artist_matches(artist, credit)
+    }) || (!require_link
+        && query
             .strip_suffix(title)
-            .is_some_and(|rest| artist_matches(artist, rest))
+            .is_some_and(|rest| artist_matches(artist, rest)))
     {
         Match::TitleAndArtist
     } else if query == title {
@@ -380,48 +390,25 @@ pub(crate) fn unqualified_artist_name(credit: &str) -> Option<Vec<String>> {
     (!tokens.is_empty() && tokens.iter().all(|word| version(word).is_none())).then_some(tokens)
 }
 
-fn performer_constraint(raw: &str) -> bool {
-    super::requested_pair(raw).is_some_and(|(title, link, artist)| {
-        // "Stand by Me" and "Down by the River" use a literal preposition.
-        if link == " by " {
-            let lower = artist.to_lowercase();
-            let spatial = title
-                .split_whitespace()
-                .next_back()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if matches!(lower.as_str(), "me" | "you" | "us" | "him" | "her" | "them")
-                || (matches!(
-                    spatial.as_str(),
-                    "down" | "up" | "over" | "out" | "here" | "there"
-                ) && lower.starts_with("the "))
-            {
-                return false;
-            }
-        }
-        true
-    })
-}
-
 /// A label can upload "Artist — Title" under its own channel. Match the two
 /// explicit credits instead of treating the channel as the performer.
-fn embedded(query: &[String], raw: &str, requested: Option<&str>) -> bool {
+fn embedded(query: &[String], raw: &str, requested: Option<&str>, require_link: bool) -> bool {
     // Karaoke uploads can name the performer in parentheses instead.
     if let Some(label) = requested
         && let Some((main, credit)) = raw.split_once(['(', '['])
     {
         let credit = words(&credit.to_lowercase().replace("originally performed by", ""));
         if let Some(artist) = strip_version(&credit, label)
-            && complete_pair(query, &words(main), artist).is_some()
+            && complete_pair(query, &words(main), artist, require_link).is_some()
         {
             return true;
         }
     }
     let pair = |title: &[String], artist: &[String]| {
-        complete_pair(query, title, artist).is_some()
+        complete_pair(query, title, artist, require_link).is_some()
             || requested
                 .and_then(|v| strip_version(title, v))
-                .is_some_and(|song| complete_pair(query, song, artist).is_some())
+                .is_some_and(|song| complete_pair(query, song, artist, require_link).is_some())
     };
     SEPARATORS.iter().any(|sep| {
         raw.split_once(sep).is_some_and(|(a, b)| {
@@ -438,15 +425,19 @@ fn credit_match(
     title: &[String],
     artist: &[String],
     credits: &[Vec<String>],
+    require_link: bool,
 ) -> Match {
-    let mut evidence = fields(query, title, artist);
+    let mut evidence = fields(query, title, artist, require_link);
     // An explicit co-credit counts as a performer. A substring of an
     // unrelated longer band name is never an alternate performer.
     for component in credits.iter().filter(|name| *name != artist) {
-        evidence = evidence.max(fields(query, title, component).min(Match::TitleAndArtist));
+        evidence =
+            evidence.max(fields(query, title, component, require_link).min(Match::TitleAndArtist));
     }
     // Video titles sometimes repeat the channel credit without a dash.
-    if titles_for(title, artist).any(|song| complete_pair(query, song, artist).is_some()) {
+    if titles_for(title, artist)
+        .any(|song| complete_pair(query, song, artist, require_link).is_some())
+    {
         evidence = evidence.max(Match::EmbeddedCredits);
     }
     evidence
@@ -502,7 +493,8 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     let require_pair = separated.is_some()
         || (wanted_artist.is_none()
             && has_artist_link(&query)
-            && (!labels.is_empty() || performer_constraint(raw)));
+            && (super::requested_pair(raw).is_some()
+                || (!labels.is_empty() && !super::request::is_literal_by_query(raw))));
     let is_broad = broad(&query, raw);
     let mut open_ended = matches!(source, Source::Catalog | Source::Prefetch)
         && is_broad
@@ -577,8 +569,9 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             false
         });
 
-        let score = |q: &[String], song: &[String]| credit_match(q, song, &credit, &credits);
-        let mut evidence = fields(&query, &title, &artist).max(score(&query, &clean));
+        let score =
+            |q: &[String], song: &[String]| credit_match(q, song, &credit, &credits, require_pair);
+        let mut evidence = fields(&query, &title, &artist, require_pair).max(score(&query, &clean));
         if wanted_artist.is_some_and(|q| artist_matches(&credit, q)) {
             evidence = evidence.max(Match::Artist);
         }
@@ -593,7 +586,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         {
             evidence = evidence.max(Match::TitlePhrase);
         }
-        if embedded(&query, &track.title, None) {
+        if embedded(&query, &track.title, None, require_pair) {
             evidence = evidence.max(Match::EmbeddedCredits);
         }
         let mut matched_query = &query;
@@ -601,7 +594,8 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             && !missing
             && offered.is_empty()
             && let Some(base) = &studio
-            && complete_pair(base, &clean, &credit).is_some_and(|hit| hit >= Match::ExactPair)
+            && complete_pair(base, &clean, &credit, require_pair)
+                .is_some_and(|hit| hit >= Match::ExactPair)
         {
             matched_query = base;
             evidence = Match::StudioPair;
@@ -613,7 +607,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             if let Some(song) = strip_version(&clean, label) {
                 quality = quality.max(score(base, song));
             }
-            if embedded(base, &track.title, Some(label)) {
+            if embedded(base, &track.title, Some(label), require_pair) {
                 quality = quality.max(Match::EmbeddedCredits);
             }
             if quality >= evidence {
@@ -776,6 +770,114 @@ mod tests {
         ] {
             assert_only_recording(q, &song(title, artist), &song(q, "Another Band"));
         }
+    }
+
+    #[test]
+    fn literal_connector_titles_match_while_ambiguous_connector_queries_do_not_guess() {
+        for (query, title, artist) in [
+            ("Stand by Me", "Stand by Me", "Ben E. King"),
+            ("Stand by Me Ben E. King", "Stand by Me", "Ben E. King"),
+            ("Down by the River", "Down by the River", "Neil Young"),
+            (
+                "Down by the River Neil Young",
+                "Down by the River",
+                "Neil Young",
+            ),
+            ("Step by Step", "Step by Step", "New Kids"),
+            ("Step by Step New Kids", "Step by Step", "New Kids"),
+        ] {
+            let right = song(title, artist);
+            for source in [
+                Source::Songs,
+                Source::Catalog,
+                Source::Prefetch,
+                Source::Memory,
+                Source::Pinned,
+            ] {
+                assert_eq!(
+                    ranked(query, source, vec![song("Other", artist), right.clone()]),
+                    vec![right.clone()],
+                    "{query}"
+                );
+            }
+        }
+        assert_only_recording(
+            "Stand by Me Ben E. King",
+            &song("Stand by Me", "Ben E. King"),
+            &song("Stand by Me", "Another Band"),
+        );
+        assert_only_recording(
+            "Stand by Me Ben E. King live",
+            &song("Stand by Me (Live)", "Ben E. King"),
+            &song("Stand by Me", "Ben E. King"),
+        );
+        for (query, title, artist) in [
+            ("Stand by Me by Ben E. King", "Stand by Me", "Ben E. King"),
+            ("Step by Step by New Kids", "Step by Step", "New Kids"),
+            ("לילה של כוכבים של נטע רקיע", "לילה של כוכבים", "נטע רקיע"),
+            ("נטע רקיע — לילה של כוכבים", "לילה של כוכבים", "נטע רקיע"),
+            ("Письмо от мамы от Тася Заря", "Письмо от мамы", "Тася Заря"),
+            ("Письмо от мамы группы Север", "Письмо от мамы", "Север"),
+            ("Тася Заря — Письмо от мамы", "Письмо от мамы", "Тася Заря"),
+        ] {
+            assert_only_recording(query, &song(title, artist), &song(title, "Another Band"));
+        }
+        for (ambiguous, pair_title, pair_artist, other_artist) in [
+            ("לילה של כוכבים", "לילה", "כוכבים", "נטע רקיע"),
+            ("Письмо от мамы", "Письмо", "мамы", "Тася Заря"),
+        ] {
+            assert_only_recording(
+                ambiguous,
+                &song(pair_title, pair_artist),
+                &song(ambiguous, other_artist),
+            );
+        }
+    }
+
+    #[test]
+    fn connector_absorption_via_co_credit_compact_or_embedded_artist_is_rejected() {
+        let right = song("Harbor", "Silver Valley");
+        for wrong in [
+            song("Harbor by Silver", "Valley & Guest"),
+            song("Harbor by Silver", "Valley, Guest"),
+            song("by Silver Valley", "Harbor & Guest"),
+            song("Harbor by", "SilverValley"),
+            song("Harbor by", "SilverValleyVEVO"),
+            song("Harbor by", "SilverValley & Guest"),
+            song("Harbor by Silver", "Valley"),
+            song("Valley - Harbor by Silver", "Silver Label"),
+            song("Valley Harbor by Silver", "Valley"),
+        ] {
+            assert_only_recording("Harbor by Silver Valley", &right, &wrong);
+        }
+        assert_only_recording(
+            "Harbor by Silver Valley original version",
+            &right,
+            &song("Harbor by Silver", "Valley"),
+        );
+        for valid_alt in [
+            song("Harbor", "Silver Valley & Guest"),
+            song("Harbor", "SilverValleyVEVO"),
+        ] {
+            assert_eq!(
+                pick("Harbor by Silver Valley", vec![valid_alt.clone()]),
+                Some(valid_alt.clone())
+            );
+            assert_eq!(
+                pick("Harbor by Silver Valley", vec![valid_alt, right.clone()]),
+                Some(right.clone())
+            );
+        }
+        assert_only_recording(
+            "אור ירוק של קו החוף",
+            &song("אור ירוק", "קו החוף"),
+            &song("אור ירוק של קו", "החוף & Guest"),
+        );
+        assert_only_recording(
+            "Маяк группы Тихая Вода",
+            &song("Маяк", "Тихая Вода"),
+            &song("Маяк группы Тихая", "Вода & Guest"),
+        );
     }
 
     #[test]

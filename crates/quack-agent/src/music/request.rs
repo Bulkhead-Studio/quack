@@ -279,7 +279,23 @@ fn is_non_artist_by_target(artist: &str) -> bool {
     )
 }
 
-pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
+fn is_literal_by_phrase(title: &str, artist: &str) -> bool {
+    let title_words = words(title);
+    let artist_words = words(artist);
+    let (Some(last_title), Some(first_artist)) = (title_words.last(), artist_words.first()) else {
+        return false;
+    };
+    matches!(
+        first_artist.as_str(),
+        "me" | "you" | "us" | "him" | "her" | "them"
+    ) || (matches!(
+        last_title.as_str(),
+        "down" | "up" | "over" | "out" | "here" | "there"
+    ) && first_artist == "the")
+        || (last_title == first_artist && version(last_title).is_none())
+}
+
+fn split_credit_link(raw: &str) -> Option<(&str, &str, &str, &str)> {
     if raw.chars().count() > 160 || raw.contains([';', '?', '!']) {
         return None;
     }
@@ -388,10 +404,23 @@ pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
         .max_by_key(|(i, raw_link, _)| (i + raw_link.len(), raw_link.len()))?;
     let title = head.get(..i)?.trim();
     let artist = head.get(i + raw_connector.len()..)?.trim();
-    if title.is_empty()
-        || artist.is_empty()
-        || is_generic_or_non_music_title(title)
+    if title.is_empty() || artist.is_empty() {
+        return None;
+    }
+    Some((title, raw_connector, connector, artist))
+}
+
+pub(super) fn is_literal_by_query(raw: &str) -> bool {
+    split_credit_link(raw).is_some_and(|(title, raw_connector, _, artist)| {
+        raw_connector == " by " && is_literal_by_phrase(title, artist)
+    })
+}
+
+pub(crate) fn requested_pair(raw: &str) -> Option<(&str, &str, &str)> {
+    let (title, raw_connector, connector, artist) = split_credit_link(raw)?;
+    if is_generic_or_non_music_title(title)
         || (connector == " by " && is_non_artist_by_target(artist))
+        || (raw_connector == " by " && is_literal_by_phrase(title, artist))
     {
         return None;
     }
@@ -859,5 +888,63 @@ mod tests {
             retry.block(&serde_json::json!({"query":"music — North Sea"})).unwrap()["retryable"],
             false
         );
+    }
+
+    #[test]
+    fn literal_by_phrases_are_excluded_from_requested_pair_without_guessing_ambiguous_titles() {
+        for literal in [
+            "Stand by Me",
+            "Stand by Me Ben E. King",
+            "Stand by Me, without karaoke",
+            "Down by the River",
+            "Down by the Cove",
+            "Down by the River Neil Young",
+            "Step by Step",
+            "Step by Step New Kids",
+            "Side by Side",
+        ] {
+            assert!(requested_pair(literal).is_none(), "{literal}");
+            assert!(is_literal_by_query(literal), "{literal}");
+        }
+        for (query, expected) in [
+            (
+                "Stand by Me by Ben E. King",
+                ("Stand by Me", " by ", "Ben E. King"),
+            ),
+            (
+                "Stand by Me performed by Ben E King",
+                ("Stand by Me", " by ", "Ben E King"),
+            ),
+            (
+                "Down by the River by Neil Young",
+                ("Down by the River", " by ", "Neil Young"),
+            ),
+            (
+                "Step by Step by New Kids",
+                ("Step by Step", " by ", "New Kids"),
+            ),
+            (
+                "Yesterday by The Beatles",
+                ("Yesterday", " by ", "The Beatles"),
+            ),
+            ("Live by Live", ("Live", " by ", "Live")),
+            (
+                "Harbor by Silver Valley",
+                ("Harbor", " by ", "Silver Valley"),
+            ),
+            ("לילה של כוכבים", ("לילה", " של ", "כוכבים")),
+            (
+                "לילה של כוכבים של נטע רקיע",
+                ("לילה של כוכבים", " של ", "נטע רקיע"),
+            ),
+            ("Письмо от мамы", ("Письмо", " от ", "мамы")),
+            (
+                "Письмо от мамы от Тася Заря",
+                ("Письмо от мамы", " от ", "Тася Заря"),
+            ),
+        ] {
+            assert_eq!(requested_pair(query), Some(expected), "{query}");
+            assert!(!is_literal_by_query(query), "{query}");
+        }
     }
 }
