@@ -419,7 +419,85 @@ impl TimerHandoff {
     }
 }
 
+/// Only the immediately preceding successful presentation can authorize a
+/// short repeat. A new topic, interruption, timeout or attempted handoff
+/// consumes this evidence. Never infer a subject from conversation history.
+#[derive(Default)]
+pub(super) struct SoundFocus(Option<std::time::Instant>);
+
+fn followup(text: &str) -> Option<(&'static str, &'static str)> {
+    if text.len() > 128 || text.contains(['?', '"', '“', '”', '«', '»']) {
+        return None;
+    }
+    let key = normalize_utterance_key(text);
+    Some(match key.as_str() {
+        "again" | "again please" | "play it again" | "one more time" | "replay that sound" => {
+            ("replay", "en")
+        }
+        "עוד פעם" | "עוד פעם בבקשה" | "שוב" | "תשמיע שוב" => {
+            ("replay", "he")
+        }
+        "ещё раз" | "еще раз" | "ещё раз пожалуйста" | "еще раз пожалуйста" | "повтори" => {
+            ("replay", "ru")
+        }
+        "a different one" | "a different version" | "try a different one" => ("different", "en"),
+        "אחד אחר" | "גרסה אחרת" => ("different", "he"),
+        "другой вариант" | "другую версию" => ("different", "ru"),
+        _ => return None,
+    })
+}
+
+impl SoundFocus {
+    pub fn confirmed(&mut self) {
+        self.0 = Some(std::time::Instant::now());
+    }
+
+    pub fn observe(&mut self, request: &str) {
+        if self.0.is_some() && !request.is_empty() && followup(request).is_none() {
+            self.0 = None;
+        }
+    }
+
+    fn take(&mut self, request: Option<&str>, tools: &[Value]) -> Option<BrainStepOutput> {
+        if self.0.take()?.elapsed() >= super::SOUND_FOLLOWUP_WINDOW {
+            return None;
+        }
+        let (action, lang) = followup(request?)?;
+        let schema = &tools
+            .iter()
+            .find(|t| t["name"] == "sounds" && t["type"] == "function")?["parameters"];
+        let permits = |name: &str, value: &str| {
+            schema["properties"][name]["enum"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|x| x == value))
+        };
+        if !permits("action", action)
+            || !permits("lang", lang)
+            || !schema["required"]
+                .as_array()?
+                .iter()
+                .all(|k| k == "action" || k == "lang")
+        {
+            return None;
+        }
+        Some(single_call("sounds", json!({"action":action, "lang":lang})))
+    }
+}
+
 impl FirstStep {
+    pub fn with_sound(
+        mut self,
+        focus: &mut SoundFocus,
+        admitted: Option<&str>,
+        tools: &[Value],
+    ) -> Self {
+        let candidate = focus.take(admitted, tools);
+        if self.native_or_final.is_none() && self.revision.is_none() {
+            self.native_or_final = candidate;
+        }
+        self
+    }
+
     pub async fn run(
         self,
         client: &super::CodexResponsesClient,
@@ -433,8 +511,14 @@ impl FirstStep {
             }
         }
         if let Some(step) = local {
-            log::info!(event = "codex_countdown_delegated", clarification = step.function_calls.is_empty();
-                "Resolved a timer request inside the current delegation");
+            let sound = step.function_calls.iter().any(|call| call.name == "sounds");
+            let event = if sound {
+                "codex_sound_followup_delegated"
+            } else {
+                "codex_countdown_delegated"
+            };
+            log::info!(event = event, clarification = step.function_calls.is_empty();
+                "Resolved a verified request inside the current delegation");
             return Ok(step);
         }
         client.run_step(input).await
@@ -446,6 +530,50 @@ mod tests {
     use super::super::*;
     fn message(text: &str) -> Value {
         json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
+    }
+
+    #[test]
+    fn fast_sound_followups_need_recent_success_and_a_complete_supported_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, defs) = build_prod_facade_spike_config(dir.path()).unwrap();
+        let tools = to_responses_tools(&defs);
+        let mut focus = super::SoundFocus::default();
+        for (request, lang, action) in [
+            ("Again, please.", "en", "replay"),
+            ("עוד פעם", "he", "replay"),
+            ("Ещё раз.", "ru", "replay"),
+            ("A different one", "en", "different"),
+            ("אחד אחר", "he", "different"),
+            ("Другой вариант", "ru", "different"),
+        ] {
+            assert!(focus.take(Some(request), &tools).is_none());
+            focus.confirmed();
+            focus.observe(request);
+            let step = focus.take(Some(request), &tools).unwrap();
+            assert_eq!(step.function_calls.len(), 1);
+            let call = &step.function_calls[0];
+            assert_eq!(call.name, "sounds");
+            assert_eq!(call.arguments, json!({"action":action,"lang":lang}));
+            assert!(focus.take(Some(request), &tools).is_none());
+        }
+        for request in [
+            "again?",
+            "not again",
+            "play it again but quieter",
+            "what time is it",
+            "עוד פעם לא",
+            "повтори вопрос",
+        ] {
+            focus.confirmed();
+            focus.observe(request);
+            assert!(focus.take(Some("again"), &tools).is_none());
+        }
+        focus.confirmed();
+        assert!(focus.take(None, &tools).is_none());
+        focus.confirmed();
+        assert!(focus.take(Some("again"), &[]).is_none());
+        focus.0 = Some(std::time::Instant::now() - SOUND_FOLLOWUP_WINDOW);
+        assert!(focus.take(Some("again"), &tools).is_none());
     }
 
     #[test]

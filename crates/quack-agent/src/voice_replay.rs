@@ -317,6 +317,7 @@ struct SpikeCapture {
     sounds: Option<std::sync::Arc<catalog::Sounds>>,
     word_game: crate::voice::spoken::WordGame,
     redirect: crate::voice::spoken::Redirect,
+    recording_retry: crate::music::RecordingRetry,
     timers: Option<std::sync::Arc<crate::state::TimerStore>>,
     timer_failed: bool,
     interrupt_after_ms: Option<u64>,
@@ -687,9 +688,26 @@ impl SpikeCapture {
                                             );
                                             rec["input_shape"] =
                                                 target.shape(&self.input_transcript);
-                                            rec["selection"] = json!(target.outcome(
-                                                applied["query"].as_str().unwrap_or_default()
-                                            ));
+                                            if let Some(receipt) =
+                                                self.recording_retry.block(&applied)
+                                            {
+                                                rec["blocked_retry"] = json!(true);
+                                                rec["selection"] = json!("no_match");
+                                                only_silent &=
+                                                    crate::voice::is_silent_tool_response_payload(
+                                                        &receipt,
+                                                    );
+                                                self.tool_calls.push(rec);
+                                                session
+                                                    .send_tool_response(&call_id, &name, receipt)
+                                                    .await
+                                                    .map_err(|_| "tool_reply_failed")?;
+                                                continue;
+                                            } else {
+                                                rec["selection"] = json!(target.outcome(
+                                                    applied["query"].as_str().unwrap_or_default()
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -700,10 +718,20 @@ impl SpikeCapture {
                         let mut arguments = arguments;
                         if dialogue
                             && self.admission.allows_reply()
-                            && self.word_game.protects(&self.input_transcript)
+                            && (self.word_game.protects(&self.input_transcript)
+                                || crate::voice::spoken::story_effect(
+                                    &name,
+                                    &arguments,
+                                    &self.input_transcript,
+                                ))
                         {
-                            record["blocked_game"] = json!(true);
-                            let reply = self.redirect.game();
+                            let reply = if self.word_game.protects(&self.input_transcript) {
+                                record["blocked_game"] = json!(true);
+                                self.redirect.game()
+                            } else {
+                                record["blocked_story"] = json!(true);
+                                self.redirect.story()
+                            };
                             only_silent &= crate::voice::is_silent_tool_response_payload(&reply);
                             self.tool_calls.push(record);
                             session
@@ -786,6 +814,7 @@ impl SpikeCapture {
                                 mock = json!(refusal);
                                 mock["error"] = json!(refusal.remediation);
                                 mock["category"] = json!("invalid_input");
+                                self.recording_retry.observe(&mock);
                             }
                         }
                         // A failed lookup requires clarification until a later play

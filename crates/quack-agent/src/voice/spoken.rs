@@ -79,6 +79,54 @@ impl WordGame {
     }
 }
 
+/// The subject of a spoken story may itself be a sound, game or song.
+/// Require both a story request and explicit audio-only direction so
+/// ordinary screen controls and illustrated stories stay available.
+pub fn spoken_story(text: &str) -> bool {
+    if text.len() > 1024 {
+        return false;
+    }
+    let s = format!(" {} ", key(text));
+    [" story ", " tale ", " סיפור ", " историю ", " сказку "]
+        .iter()
+        .any(|w| s.contains(w))
+        && [
+            " voice only ",
+            " just with your voice ",
+            " only your voice ",
+            " no screen ",
+            " without the screen ",
+            " leave the screen alone ",
+            " out loud ",
+            " בקול בלבד ",
+            " רק בקול ",
+            " בלי מסך ",
+            " בלי לשנות את המסך ",
+            " בלי להראות ",
+            " только голосом ",
+            " вслух ",
+            " без экрана ",
+            " не показывай ",
+            " ничего на экране ",
+        ]
+        .iter()
+        .any(|w| s.contains(w))
+}
+
+pub fn story_effect(name: &str, args: &Value, heard: &str) -> bool {
+    let presentation = match name {
+        "sounds" | "music" | "youtube" => matches!(
+            args["action"].as_str(),
+            Some("play" | "replay" | "different" | "create" | "remix" | "ambient" | "discover")
+        ),
+        "canvas_show" | "canvas_interact" | "canvas_close" | "canvas.show" | "canvas.interact"
+        | "canvas.close" | "sounds.play" | "sounds.create" | "sounds.replay" | "music.play"
+        | "youtube.play" | "app_open" | "app.open" => true,
+        _ => false,
+    };
+    presentation && spoken_story(heard)
+}
+
 /// Only complete sound questions about known local subjects qualify. New sounds,
 /// remixes, comparisons and imaginary animals stay on the creative path.
 pub(crate) fn sound(key: &str) -> Option<Value> {
@@ -252,6 +300,10 @@ impl Redirect {
     pub fn timer(&mut self) -> Value {
         self.once("timer_intent_conflict", "No timer changed. Follow the last spoken timer action. If unclear, ask what to change. Never infer a duration from a bare number.")
     }
+
+    pub fn story(&mut self) -> Value {
+        self.once("spoken_story", "Tell the story aloud, starting with the action. Do not call tools or change the screen.")
+    }
 }
 
 /// This is a veto on contradictory mutations, never a source of action
@@ -371,6 +423,32 @@ pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoken_stories_do_not_launch_the_subject_of_the_story() {
+        for request in [
+            "Tell me a story about a song, voice only.",
+            "ספר לי סיפור רק בקול",
+            "Расскажи вслух сказку про кошку.",
+        ] {
+            assert!(spoken_story(request));
+            assert!(story_effect("canvas_show", &json!({}), request));
+            assert!(story_effect("sounds", &json!({"action":"play"}), request));
+            assert!(!story_effect("media_stop", &json!({}), request));
+            assert!(!story_effect("music", &json!({"action":"pause"}), request));
+        }
+        for request in [
+            "Read the time out loud.",
+            "Show me an illustrated story.",
+            "תציג סיפור",
+            "Покажи сказку",
+        ] {
+            assert!(!spoken_story(request));
+        }
+        let mut redirect = Redirect::default();
+        assert!(redirect.story()["instruction"].is_string());
+        assert_eq!(redirect.story()["silent_ack"], true);
+    }
 
     #[test]
     fn a_word_game_guards_only_its_own_cue_until_a_real_request_or_timeout() {

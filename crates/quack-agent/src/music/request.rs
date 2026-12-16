@@ -9,6 +9,52 @@ use super::selection::{version, words};
 use crate::music_cache::extract_play_intent;
 use serde_json::Value;
 
+/// One re-spelling after a catalog miss, with the full title and performer
+/// still present. An artist-only fallback can launch an unrelated recording.
+/// This state lives for one spoken turn and never stores the query.
+#[derive(Default)]
+pub enum RecordingRetry {
+    #[default]
+    Ready,
+    Missing,
+    RetryIssued,
+    Asked,
+}
+
+impl RecordingRetry {
+    pub fn observe(&mut self, result: &Value) {
+        if result["code"] == "no_confident_match" && matches!(self, Self::Ready) {
+            *self = Self::Missing;
+        }
+    }
+
+    pub fn block(&mut self, args: &Value) -> Option<Value> {
+        if matches!(self, Self::Ready) {
+            return None;
+        }
+        if matches!(self, Self::Asked) {
+            return Some(serde_json::json!({"ok":false,"deduplicated":true,"silent_ack":true}));
+        }
+        let query = args["query"].as_str().unwrap_or_default().trim();
+        let complete = requested_pair(query).is_some()
+            || super::selection::SEPARATORS.iter().any(|sep| {
+                query
+                    .split_once(sep)
+                    .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty())
+            });
+        if matches!(self, Self::Missing) && complete && args["discover"] != true {
+            // Claim before dispatch. Parallel calls cannot share this retry.
+            *self = Self::RetryIssued;
+            return None;
+        }
+        *self = Self::Asked;
+        Some(
+            serde_json::json!({"ok":false,"code":"incomplete_recording_credits","retryable":false,
+            "error":"Playback did not start. Ask which recording the speaker means. Do not guess or call another tool."}),
+        )
+    }
+}
+
 const CREDIT_LINKS: [&str; 7] = [
     " by ",
     " של ",
@@ -246,6 +292,48 @@ pub(crate) fn matches_requested_song(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_miss_preserves_credit_boundaries_and_asks_only_once() {
+        use serde_json::json;
+        let miss = json!({"code":"no_confident_match"});
+        for incomplete in [
+            "North",
+            "North Sea",
+            "music by North Sea",
+            "by North Sea",
+            "Song by",
+        ] {
+            let mut state = RecordingRetry::default();
+            let args = json!({"query":incomplete});
+            assert!(state.block(&args).is_none());
+            state.observe(&miss);
+            assert_eq!(state.block(&args).unwrap()["retryable"], false);
+            assert_eq!(state.block(&args).unwrap()["silent_ack"], true);
+        }
+        for corrected in [
+            "Meadow by North Sea",
+            "שביל של צפון",
+            "Маяк группы Север",
+            "North Sea — Meadow",
+        ] {
+            let mut state = RecordingRetry::default();
+            let args = json!({"query":corrected});
+            state.observe(&miss);
+            state.observe(&miss); // a duplicate failure cannot spend the retry
+            assert!(state.block(&args).is_none());
+            assert_eq!(state.block(&args).unwrap()["retryable"], false);
+            state.observe(&miss);
+            assert_eq!(state.block(&args).unwrap()["silent_ack"], true);
+        }
+        let mut state = RecordingRetry::default();
+        state.observe(&miss);
+        assert!(
+            state
+                .block(&json!({"query":"Meadow by North Sea","discover":true}))
+                .is_some()
+        );
+    }
 
     #[test]
     fn full_russian_credit_link_is_syntax_only_at_the_boundary() {

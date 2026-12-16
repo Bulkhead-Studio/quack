@@ -46,7 +46,7 @@ use crate::youtube::{
 
 mod selection;
 mod request;
-pub use request::ground_song_query;
+pub use request::{RecordingRetry, ground_song_query};
 pub(crate) use request::{matches_requested_song, requested_pair};
 
 /// Final explicit selection after catalog and playback policy filtering.

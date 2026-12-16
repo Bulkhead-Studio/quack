@@ -46,7 +46,7 @@ def summarize_call(call):
              "web_search", "youtube", "canvas_show", "canvas_interact", "canvas_close", "device_control")
     row = dict(name=call["name"] if call["name"] in known else "other")
     for key, options in (("action", ("play", "resume", "stop", "pause", "replay", "different", "set",
-                                    "cancel", "list", "get", "show", "create", "discover", "search", "ambient")),
+                                    "cancel", "add_secs", "list", "get", "show", "create", "discover", "search", "ambient")),
                          ("lang", ("en", "he", "ru")), ("reason", ("done", "not_addressed"))):
         if args.get(key) in options:
             row[key] = args[key]
@@ -54,7 +54,8 @@ def summarize_call(call):
         row["duration_secs"] = args["duration_secs"]
     if row["name"] == "timer" and type(call.get("applied_duration_secs")) is int and 1 <= call["applied_duration_secs"] <= 86400:
         row["applied_duration_secs"] = call["applied_duration_secs"]
-    for key in ("query_match", "effective_query_match", "sound_match", "withdrawn", "blocked_game", "timer_conflict"):
+    for key in ("query_match", "effective_query_match", "sound_match", "withdrawn", "blocked_game",
+                "timer_conflict", "blocked_retry", "blocked_story"):
         if type(call.get(key)) is bool:
             row[key] = call[key]
     for key in ("query_shape", "input_shape"):

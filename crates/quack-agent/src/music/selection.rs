@@ -38,6 +38,7 @@ enum Match {
     RepeatedTitle,
     EmbeddedCredits,
     TitleAndArtist,
+    StudioPair,
     ExactPair,
     SeparatedPair,
     Identifier,
@@ -254,7 +255,33 @@ fn artist_request(query: &[String]) -> Option<&[String]> {
     }
 }
 
-const SEPARATORS: [&str; 4] = [" - ", "—", "–", "|"];
+pub(super) const SEPARATORS: [&str; 4] = [" - ", "—", "–", "|"];
+
+/// A provider can append a studio-edition description to a complete pair.
+/// Keep it in the literal match. The fallback requires both entire credits
+/// and never strips a single word like “Original” or a recording type.
+fn studio_base(terms: &[String]) -> Option<&[String]> {
+    let studio = |s: &str| matches!(s, "original" | "studio" | "album" | "official");
+    let noun = |s: &str| matches!(s, "recording" | "version" | "audio" | "track");
+    let base = match terms {
+        [rest @ .., a, b, c] if studio(a) && studio(b) && noun(c) => rest,
+        [rest @ .., a, b] if studio(a) && noun(b) => rest,
+        [a, b, of, rest @ ..] if studio(a) && noun(b) && of == "of" => rest,
+        [rest @ .., a, b]
+            if matches!(
+                (a.as_str(), b.as_str()),
+                ("גרסה", "מקורית")
+                    | ("הגרסה", "המקורית")
+                    | ("גרסת", "אולפן")
+                    | ("студийная" | "оригинальная", "версия" | "запись")
+            ) =>
+        {
+            rest
+        }
+        _ => return None,
+    };
+    (!base.is_empty()).then_some(base)
+}
 
 fn broad(query: &[String], raw: &str) -> bool {
     if is_valid_youtube_video_id(raw)
@@ -403,6 +430,12 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         (query, requested)
     };
     let labels: Vec<_> = query.iter().filter_map(|w| version(w)).collect();
+    let studio = match &separated {
+        Some((artist, title)) => {
+            studio_base(title).map(|song| [song, &["by".to_owned()], artist.as_slice()].concat())
+        }
+        None => studio_base(&query).map(<[_]>::to_vec),
+    };
     let single_literal = labels.len() == 1 && requested.is_none();
     let wanted_artist = artist_request(&query);
     let require_pair = separated.is_some()
@@ -417,6 +450,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         .map_or("unknown", |t| t.provider_kind.as_str());
     let mut variants = 0;
     let mut matches = Vec::new();
+    let mut first_studio = None;
     let mut first_pair = None;
     let mut first_separated = None;
     let mut conflict = None;
@@ -500,6 +534,15 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             evidence = evidence.max(Match::EmbeddedCredits);
         }
         let mut matched_query = &query;
+        if evidence == Match::Broad
+            && !missing
+            && offered.is_empty()
+            && let Some(base) = &studio
+            && complete_pair(base, &clean, &credit).is_some_and(|hit| hit >= Match::ExactPair)
+        {
+            matched_query = base;
+            evidence = Match::StudioPair;
+        }
         if let Some((ref base, label)) = requested
             && !missing
         {
@@ -540,11 +583,11 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             }
             quality => quality,
         };
-        if quality >= Match::ExactPair {
-            let first = if quality == Match::ExactPair {
-                &mut first_pair
-            } else {
-                &mut first_separated
+        if quality >= Match::StudioPair {
+            let first = match quality {
+                Match::StudioPair => &mut first_studio,
+                Match::ExactPair => &mut first_pair,
+                _ => &mut first_separated,
             };
             // The same performer can match two different titles depending
             // on whether a word was heard as a recording qualifier.
@@ -625,6 +668,47 @@ mod tests {
                 ranked(query, source, vec![wrong.clone()]).is_empty(),
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn studio_descriptions_require_full_recording_credits_and_never_override_literal_titles() {
+        let studio = song("Live Again", "North Sea");
+        let stage = song("Live Again (Live)", "North Sea");
+        for query in [
+            "Live Again by North Sea original studio version",
+            "North Sea — Live Again (Original Recording)",
+            "Live Again North Sea official audio",
+            "Live Again של North Sea הגרסה המקורית",
+            "Live Again от North Sea студийная версия",
+        ] {
+            assert_only_recording(query, &studio, &stage);
+            assert!(
+                pick(
+                    query,
+                    vec![
+                        song("Again", "North Sea"),
+                        song("Live Again", "North Sea Orchestra")
+                    ]
+                )
+                .is_none()
+            );
+        }
+        let literal = song("Live Again Original Recording", "North Sea");
+        assert_eq!(
+            pick(
+                "North Sea — Live Again Original Recording",
+                vec![studio.clone(), literal.clone()]
+            ),
+            Some(literal)
+        );
+        for query in [
+            "North Sea original version",
+            "Live Again North original version",
+            "Live Again by North Sea karaoke version",
+            "Live Again by North Sea original live version",
+        ] {
+            assert!(pick(query, vec![studio.clone()]).is_none());
         }
     }
 

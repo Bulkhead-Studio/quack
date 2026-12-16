@@ -695,6 +695,7 @@ fn is_clean_action_launch(tool: &str, ok: bool, output: &Value) -> bool {
 #[derive(Default)]
 struct TurnToolLoopGuard {
     redirect: quack_agent::voice::spoken::Redirect,
+    recording_retry: quack_agent::music::RecordingRetry,
     committed_ok: HashMap<(String, String), bool>,
     /// Launch family -> (canonical args of the admitted call, applied) for this provider turn.
     launches: HashMap<&'static str, (String, bool)>,
@@ -727,6 +728,7 @@ impl TurnToolLoopGuard {
         self.launches.clear();
         self.media_control_count = 0;
         self.redirect = Default::default();
+        self.recording_retry = Default::default();
     }
 
     fn record_success(&mut self, tool: &str, args: &Value, receipt: &Value) {
@@ -801,6 +803,13 @@ impl TurnToolLoopGuard {
                     "instruction": "Already handled in this turn; stay silent.",
                 })),
                 _ => {
+                    if canonical_tool == "music.play"
+                        && let Some(receipt) = self.recording_retry.block(canonical_args)
+                    {
+                        log::info!(event="quack_voice_recording_retry_blocked";
+                            "Refused to broaden a failed recording search");
+                        return Some(receipt);
+                    }
                     self.launches.insert(family, (args, false));
                     None
                 }
@@ -4636,6 +4645,9 @@ impl QuackApplianceController {
                             continue;
                         }
                         if !late {
+                            if completed.res.tool == "music.play" {
+                                tool_loop_guard.recording_retry.observe(&completed.res.output);
+                            }
                             tool_loop_guard.record_launch_outcome(
                                 &completed.res.tool,
                                 &completed.canonical_args,
@@ -5925,6 +5937,14 @@ impl QuackApplianceController {
                                 log::info!(event = "quack_voice_game_action_blocked";
                                     "Kept a quoted cue inside the spoken game");
                                 let receipt = tool_loop_guard.redirect.game();
+                                send_response!(&call_id, &name, receipt);
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
+                            if quack_agent::voice::spoken::story_effect(&name, &arguments, &heard) {
+                                log::info!(event="quack_voice_spoken_story_action_blocked";
+                                    "Kept a spoken story on the voice channel");
+                                let receipt = tool_loop_guard.redirect.story();
                                 send_response!(&call_id, &name, receipt);
                                 settle_pending_not_addressed_if_ready!();
                                 continue;

@@ -24,6 +24,9 @@ pub fn timer_reply(store: &crate::state::TimerStore, args: &Value) -> Option<Val
             .ok()?,
         "timer.pause" => store.pause(target()?).ok()?,
         "timer.resume" => store.resume(target()?).ok()?,
+        "timer.add_secs" => store
+            .add_seconds(target()?, args["delta_secs"].as_u64()?)
+            .ok()?,
         "timer.cancel" => {
             return Some(json!({"ok":true, "cancelled":store.cancel(target()?).ok()?}));
         }
@@ -50,6 +53,12 @@ fn timer_contract_requires_the_real_id_and_retains_state_within_the_session() {
     assert!(id.is_string());
     assert_eq!(timer_state(&store), "running");
     assert!(timer_reply(&store, &json!({"action":"cancel","id":"absent"})).is_none());
+    let updated = timer_reply(
+        &store,
+        &json!({"action":"add_secs","id":id,"duration_secs":15}),
+    )
+    .unwrap();
+    assert_eq!(updated["timer"]["duration_secs"], 435);
     assert_eq!(timer_state(&store), "running");
     for (action, status) in [
         ("pause", "paused"),

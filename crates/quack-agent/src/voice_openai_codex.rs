@@ -584,7 +584,8 @@ Delegation policy:
 
 * Delegate actions, sound questions, lookups, and their follow-ups in the speaker's own words. Preserve song title, artist, version and corrections together. For a known title and artist pronounced in another language, pass both in their published spelling. Never translate a title or guess a missing artist. Silently delegate goodbyes to end the conversation.
 * ANY question asking what sound an animal, vehicle, or object makes (e.g. "what sound does a cat make?", "איזה צליל עושה חתול?", "do you have a cat sound?", "play a dog sound", "again", "another one") requires the backend to play the real audio Sound Pack and show the full-bleed photo on the display — ALWAYS delegate it to the backend immediately and NEVER answer "Meow" yourself!
-* ALWAYS delegate smart home lights/switches/climate/scenes, timers, alarms, time/date, weather, music, Spotify, YouTube, stop/pause/resume, volume, brightness, Focus/sleep, cameras, photos, quizzes/stories/canvas, calendar, web search, memory, screen questions, settings, and corrections/follow-ups.
+* ALWAYS delegate smart home lights/switches/climate/scenes, timers, alarms, time/date, weather, music, Spotify, YouTube, stop/pause/resume, volume, brightness, Focus/sleep, cameras, photos, quizzes, illustrated stories, canvas requests, calendar, web search, memory, screen questions, settings, and corrections/follow-ups.
+* Tell spoken stories yourself. If the user wants voice only, start the story straight away and leave the screen alone. A character or song mentioned in a story is not a command to play it.
 * Respond directly to social conversation, greetings and jokes. When invited to play, use a little mischief. Give a riddle one clue at a time and wait for a guess. For spoken word games, remember the rule and say only the matching word on each cue. A cue is a real answer, even a single word. Never delegate a spoken game or an example quoted in it. Ask one short clarification only for a clear request missing a detail.
 * Stay completely silent while delegating (zero stalling filler like "just a second to think about that").
 
@@ -723,10 +724,14 @@ pub fn to_responses_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 ("lang", "Language of the current speaker, including follow-ups. Ignore the English subject."),
             ],
             "music" => &[
-                ("query", "For a named song and artist write TITLE by ARTIST in published spelling, even for a phonetic pronunciation. Never translate a title. Keep only explicitly requested versions. Omit corrections, filler and rejected variants."),
+                ("query", "Use TITLE by ARTIST in published spelling even when the names are pronounced in another language. For the original recording use only these two credits. Omit studio, official and version labels. Keep words that belong to the title. Add a recording type only if requested. Never retry with the artist alone."),
                 ("action", "Pause keeps the track. Resume continues it. Play starts a new track."),
             ],
-            "timer" => &[("duration_secs", "Whole seconds in the final corrected duration. Set only once.")],
+            "timer" => &[
+                ("duration_secs", "Whole seconds, only for set or add_secs with a spoken duration. Never infer minutes from a bare number."),
+                ("action", "Pause suspends the current countdown without changing its duration. Resume continues it. Use add_secs only to extend, and cancel only to remove."),
+                ("id", "Reuse the exact id from the most recent timer receipt. If the target is ambiguous, ask which timer."),
+            ],
             _ => &[],
         };
         for &(key, hint) in hints {
@@ -2014,6 +2019,7 @@ async fn run_webrtc_pump(
     let mut last_delegated_was_recovery = false;
     let mut delegated_turn_saw_user_done = false;
     let mut last_sounds_tool_at: Option<Instant> = None;
+    let mut sound_focus=local_reply::SoundFocus::default();
     let mut pending_user_recovery_at: Option<Instant> = None;
     let mut pending_turn_complete_at: Option<Instant> = None;
     let mut turn_complete_emitted_since_last_user = false;
@@ -2091,6 +2097,7 @@ async fn run_webrtc_pump(
             if latest_epoch != last_seen_interrupt_epoch {
                 last_seen_interrupt_epoch = latest_epoch;
                 timer_focus = Default::default();
+                sound_focus = Default::default();
                 // A peer close outranks trailing RTP while the speaker drains.
                 // An unclosed peer can still stream across repeated interrupts.
                 let was_assistant_active = assistant_turn_open
@@ -2486,6 +2493,7 @@ async fn run_webrtc_pump(
                                             pending_user = PendingUserTranscript::default();
                                         } else if let Some(trimmed) = effective_user {
                                             word_game.observe(trimmed);
+                                            sound_focus.observe(trimmed);
                                             let withdrawn = crate::voice::spoken::veto_countdown(trimmed);
                                             if withdrawn {
                                                 timer_focus = Default::default();
@@ -2949,6 +2957,9 @@ async fn run_webrtc_pump(
                                             let (timer, first) = local_reply::TimerHandoff::native(
                                                 &mut timer_focus, &brain_client.tools_json, &user_request, has_explicit, &current,
                                             );
+                                            let first = first.with_sound(&mut sound_focus,
+                                                (current.explicit_final || (has_explicit && !current.streaming())).then_some(user_request.as_str()),
+                                                &brain_client.tools_json);
                                             // Match a suffix arriving after a mid-word handoff.
                                             // This fragment can never supply a new request.
                                             if current.streaming() && req_norm != asr_norm
@@ -3254,6 +3265,7 @@ async fn run_webrtc_pump(
                 let (timer, first) = local_reply::TimerHandoff::begin(
                     &mut timer_focus, &brain_client.tools_json, explicit_final.then_some(user_req.as_str()),
                 );
+                let first = first.with_sound(&mut sound_focus, explicit_final.then_some(user_req.as_str()), &brain_client.tools_json);
                 active_delegation = Some(ActiveDelegation {
                     delegation_id: String::new(),
                     timer,
@@ -3347,6 +3359,7 @@ async fn run_webrtc_pump(
                     let (timer, first) = local_reply::TimerHandoff::begin(
                         &mut timer_focus, &brain_client.tools_json, explicit_final.then_some(user_req.as_str()),
                     );
+                    let first = first.with_sound(&mut sound_focus, explicit_final.then_some(user_req.as_str()), &brain_client.tools_json);
                     active_delegation = Some(ActiveDelegation {
                         delegation_id: String::new(),
                         timer,
@@ -3571,6 +3584,7 @@ async fn run_webrtc_pump(
                                         )
                                 }) {
                                     last_sounds_tool_at = Some(Instant::now());
+                                    sound_focus.confirmed();
                                 }
                                 match classify_tool_response_batch(&answered) {
                                     ToolReplyPlan::Silent => {
@@ -4234,6 +4248,7 @@ pub fn should_recover_missed_delegation_with_context(
         "בוא נשחק משחק מילים", "בואי נשחק משחק מילים", "давай сыграем в слова",
         "сыграем в слова"].iter().any(|prefix| norm_u.starts_with(prefix))
         || crate::voice::spoken::WordGame::default().protects(&u)
+        || crate::voice::spoken::spoken_story(&u)
         || crate::voice::spoken::veto_countdown(&u)
     {
         return false;
