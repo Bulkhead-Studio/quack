@@ -244,6 +244,10 @@ def issues(t):
             raise ValueError
         if type(tool["ok"]) is not bool:
             raise ValueError
+        if not tool["ok"] and name == "web.search" and tool.get("status") == "credits_depleted":
+            # Grounded search has a separate account from the speaking model.
+            # Surface it below without spending money re-testing healthy voice.
+            continue
         if not tool["ok"]:
             c["tool_errors"] += 1
         elif name in SOUNDS:
@@ -289,6 +293,7 @@ def choose_scene(turn, counters):
 
 def summarize(raw, seconds, now):
     groups = {}
+    exhausted_search = 0
     early_only = Counter()
     evidence = defaultdict(list)
     for t in traces(raw):
@@ -302,6 +307,9 @@ def summarize(raw, seconds, now):
         group = groups.setdefault((model, sha), dict(
             voice_model_id=model, git_sha=sha, turns=0, affected_turns=0, counters=Counter()))
         counts = issues(t)
+        exhausted_search += sum(not tool["ok"] and tool.get("tool") == "web.search"
+                                and tool.get("status") == "credits_depleted"
+                                for tool in t.get("tools", []))
         evidence[model, sha].append((start, t, counts))
         group["turns"] += 1
         group["counters"].update(counts)
@@ -335,6 +343,8 @@ def summarize(raw, seconds, now):
                 unattributed_turns=sum(g["turns"] for g in anonymous),
                 unattributed_affected_turns=sum(g["affected_turns"] for g in anonymous),
                 groups=rows, affected_models=sorted(models),
+                dependencies={"gemini_grounded_search":{"status":"skipped_depleted",
+                               "calls":exhausted_search}} if exhausted_search else {},
                 recommended_scenes={m: v[2] for m, v in sorted(choices.items())}, live={})
 
 
@@ -547,6 +557,11 @@ def self_test():
     check.assertNotIn("PRIVATE", json.dumps(q))
     check.assertEqual(summarize(json.dumps([blocked]), 7200, now)["affected_models"], [])
     check.assertEqual(summarize(json.dumps([late]), 7200, now)["affected_models"], [xai])
+    unpaid_search = dict(clean_turn, tools=[dict(tool="web.search", ok=False, status="credits_depleted")])
+    isolated = summarize(json.dumps([unpaid_search]), 7200, now)
+    check.assertEqual(isolated["affected_models"], [])
+    check.assertEqual(isolated["dependencies"]["gemini_grounded_search"],
+                      {"calls":1, "status":"skipped_depleted"})
     targeted = summarize(json.dumps([dict(empty, output_transcript_class="ru"),
         dict(plays, voice_model_id=codex, input_transcript_class="he", tools=[dict(tool="music.play",ok=False)]),
         dict(clean_turn, voice_model_id=gemini)]), 7200, now)

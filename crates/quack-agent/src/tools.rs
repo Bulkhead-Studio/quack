@@ -2239,8 +2239,14 @@ impl QuackRuntime {
                 (act, st)
             }
             Some("web.search") => {
-                let st = if result.ok { Some("ok".into()) } else { Some("error".into()) };
-                (Some("search".into()), st)
+                let status = if result.ok {
+                    "ok"
+                } else if result.output["code"] == "quack.tool.web_search_depleted" {
+                    "credits_depleted"
+                } else {
+                    "error"
+                };
+                (Some("search".into()), Some(status.into()))
             }
             Some("memory" | "family") | None => (None, None),
             Some(_) => {
@@ -9815,7 +9821,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .map_err(|message| AdkError::new(
                             ErrorComponent::Tool,
                             ErrorCategory::Unavailable,
-                            "quack.tool.web_search_provider",
+                            if message == crate::web_search::SEARCH_DEPLETED {
+                                "quack.tool.web_search_depleted"
+                            } else {
+                                "quack.tool.web_search_provider"
+                            },
                             message,
                         ))?;
                     Ok(json!({

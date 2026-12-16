@@ -17,8 +17,8 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -38,7 +38,9 @@ const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com
 const MAX_ANSWER_BYTES: usize = 1_536;
 const MAX_TITLE_BYTES: usize = 160;
 const MAX_SOURCES: usize = 6;
-const MAX_ERROR_SNIPPET_BYTES: usize = 1024;
+const SEARCH_RECHECK_AFTER: Duration = Duration::from_secs(15 * 60);
+pub(crate) const SEARCH_DEPLETED: &str =
+    "Live search is temporarily unavailable. Do not retry or guess a current fact.";
 
 const fn default_true() -> bool {
     true
@@ -232,6 +234,8 @@ pub struct GeminiGroundedSearchProvider {
     base_url: String,
     client: reqwest::Client,
     api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
+    // In-memory only. A newly configured credential bypasses the old pause.
+    exhausted: Mutex<Option<(String, Instant)>>,
 }
 
 impl fmt::Debug for GeminiGroundedSearchProvider {
@@ -291,6 +295,7 @@ impl GeminiGroundedSearchProvider {
             base_url,
             client,
             api_usage: None,
+            exhausted: Mutex::new(None),
         })
     }
 
@@ -338,6 +343,11 @@ impl GeminiGroundedSearchProvider {
         clean_model_segment(raw)
     }
 
+    fn cooling_down(&self, key: &str) -> bool {
+        self.exhausted.lock().unwrap().as_ref().is_some_and(|(id, until)|
+            Instant::now() < *until && id == &crate::security::sha256_hex(key.as_bytes()))
+    }
+
     fn resolve_model(&self) -> Result<String, String> {
         self.resolve_model_with_env(|name| std::env::var(name).ok())
     }
@@ -346,7 +356,7 @@ impl GeminiGroundedSearchProvider {
 #[async_trait]
 impl WebSearchProvider for GeminiGroundedSearchProvider {
     fn is_configured(&self) -> bool {
-        self.enabled && self.resolve_api_key().is_some()
+        self.enabled && self.resolve_api_key().is_some_and(|key| !self.cooling_down(&key))
     }
 
     async fn search(&self, query: &str, lang: Option<&str>) -> Result<WebSearchResult, String> {
@@ -360,6 +370,9 @@ impl WebSearchProvider for GeminiGroundedSearchProvider {
         let api_key = self
             .resolve_api_key()
             .ok_or_else(|| "web search is not configured (missing Gemini API key)".to_string())?;
+        if self.cooling_down(&api_key) {
+            return Err(SEARCH_DEPLETED.into());
+        }
         let clean_model = self.resolve_model()?;
 
         let endpoint = format!(
@@ -409,26 +422,21 @@ impl WebSearchProvider for GeminiGroundedSearchProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let mut err_bytes = Vec::new();
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                let take = chunk
-                    .len()
-                    .min(MAX_ERROR_SNIPPET_BYTES.saturating_sub(err_bytes.len()));
-                err_bytes.extend_from_slice(&chunk[..take]);
-                if err_bytes.len() >= MAX_ERROR_SNIPPET_BYTES {
-                    break;
-                }
+            // A provider body can echo the query or credentials. Keep only
+            // the status code, and never turn an ordinary 429 into a billing claim.
+            if status.as_u16() == 402 {
+                *self.exhausted.lock().unwrap() = Some((
+                    crate::security::sha256_hex(api_key.as_bytes()), Instant::now() + SEARCH_RECHECK_AFTER
+                ));
+                log::warn!(
+                    event = "web_search_credits_depleted",
+                    provider = "gemini",
+                    retry_after_secs = SEARCH_RECHECK_AFTER.as_secs();
+                    "Paused grounded search after a payment-required response"
+                );
+                return Err(SEARCH_DEPLETED.into());
             }
-            let err_snip = String::from_utf8_lossy(&err_bytes);
-            let msg = if err_snip.trim().is_empty() {
-                format!("web search failed: HTTP {status}")
-            } else {
-                format!(
-                    "web search failed: HTTP {status}: {}",
-                    redact_secret(err_snip.trim(), Some(&api_key))
-                )
-            };
-            return Err(msg);
+            return Err(format!("web search failed: HTTP {status} [REDACTED]"));
         }
 
         if resp
@@ -945,6 +953,32 @@ mod tests {
         assert!(res.sources[0].title.len() <= MAX_TITLE_BYTES);
         assert!(res.sources[0].title.ends_with('…'));
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn depleted_search_stops_retries_until_reconfigured_and_never_forwards_provider_text() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let body = r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"PRIVATE"}}"#;
+            stream.write_all(format!(
+                "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()
+            ).as_bytes()).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(300), listener.accept()).await.is_err());
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let provider = GeminiGroundedSearchProvider::new(WebSearchConfig {
+            base_url:Some(format!("http://{addr}")),allow_loopback:true,..Default::default()
+        },dir.path()).unwrap().with_api_key("fixture");
+        assert!(provider.is_configured());
+        let first=provider.search("example",Some("en")).await.unwrap_err();
+        assert!(!first.contains("PRIVATE"));
+        assert!(!provider.is_configured());
+        assert_eq!(provider.search("another example",Some("he")).await.unwrap_err(), first);
+        assert!(provider.with_api_key("replacement").is_configured());
+        server.await.unwrap();
     }
 
     #[tokio::test]
