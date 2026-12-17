@@ -8255,8 +8255,10 @@ fn build_lounge_volume_form(
 }
 
 fn is_valid_lounge_token(s: &str) -> bool {
+    // WHY: YouTube Lounge screenIdSecret-enabled 64-char screenIds return ~183-char
+    // URL-safe loungeTokens; allow up to 512 ASCII token characters while rejecting control/HTML input.
     !s.is_empty()
-        && s.len() <= 128
+        && s.len() <= 512
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
@@ -12027,5 +12029,92 @@ mod tests {
             started.elapsed()
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn lounge_accepts_modern_64char_screen_id_80char_secret_and_183char_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sid_64 = "a".repeat(64);
+        let b64_80 = format!("{}a+b/c==", "B".repeat(73));
+        assert_eq!(b64_80.len(), 80);
+        let tok_183 = format!("{}-_{}", "T".repeat(90), "U".repeat(91));
+        assert_eq!(tok_183.len(), 183);
+
+        let sid_srv = sid_64.clone();
+        let b64_srv = b64_80.clone();
+        let tok_srv = tok_183.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (ctype, body) = if first.starts_with("GET /api/lounge/pairing/generate_screen_id")
+                {
+                    (
+                        "application/json",
+                        serde_json::json!({
+                            "screenId": sid_srv,
+                            "screenIdSecret": b64_srv,
+                        })
+                        .to_string(),
+                    )
+                } else if first.starts_with("POST /api/lounge/pairing/get_lounge_token_batch") {
+                    (
+                        "application/json",
+                        serde_json::json!({
+                            "screens": [{
+                                "screenId": sid_srv,
+                                "loungeToken": tok_srv,
+                                "expiration": 9_999_999_999_000u64,
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if first.starts_with("POST /api/lounge/pairing/get_pairing_code") {
+                    ("text/plain", "123456789012".to_string())
+                } else {
+                    (
+                        "text/plain",
+                        "58\n[[0,[\"c\",\"0123456789ABCDEF\",\"\",8]],[1,[\"S\",\"gsess-0123456789abcdef0123456789\"]]]\n".to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap();
+        let (sid, sec_opt) = yt.lounge_generate_screen_id_with_secret().await.unwrap();
+        assert_eq!(sid, sid_64);
+        assert_eq!(sec_opt.as_deref(), Some(b64_80.as_str()));
+
+        let (tok, exp) = yt.lounge_get_lounge_token(&sid).await.unwrap();
+        assert_eq!(tok, tok_183);
+        assert_eq!(exp, Some(9_999_999_999_000));
+
+        let code = yt
+            .lounge_get_pairing_code_with_secret(&sid, &tok, "Quack", sec_opt.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(code, "123 456 789 012");
+
+        let (session, _cmds) = yt
+            .lounge_bind_open_with_secret(&sid, &tok, "dev-1", "Quack", sec_opt.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(session.sid, "0123456789ABCDEF");
+        assert_eq!(session.gsessionid, "gsess-0123456789abcdef0123456789");
+        let _ = srv.await;
     }
 }

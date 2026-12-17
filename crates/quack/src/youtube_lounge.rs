@@ -859,6 +859,7 @@ struct LoungeBackoff {
 struct LoungeRetry {
     event: &'static str,
     status: Option<u16>,
+    reason: &'static str,
     streak: u32,
     delay: Duration,
 }
@@ -887,11 +888,32 @@ impl LoungeBackoff {
             .and_then(|(_, status)| status.split_ascii_whitespace().next())
             .and_then(|code| code.parse::<u16>().ok())
             .filter(|code| (100..=599).contains(code));
+        let reason = if error.contains("screen_id_secret_invalid") {
+            "screen_id_secret_invalid"
+        } else if error.contains("missing loungeToken")
+            || error.contains("invalid lounge screen_id")
+            || error.contains("invalid lounge screenIdSecret")
+        {
+            "invalid_token_shape"
+        } else if error.contains("youtube lounge stopped") {
+            "stopped"
+        } else if error.contains("create lounge dir")
+            || error.contains("open ")
+            || error.contains("write ")
+            || error.contains("rename ")
+        {
+            "persist_error"
+        } else if status.is_some() {
+            "http_status"
+        } else {
+            "transport_or_parse"
+        };
         let delay = Duration::from_secs((5u64 << self.streak.min(4)).min(60));
         self.streak = self.streak.saturating_add(1);
         LoungeRetry {
             event,
             status,
+            reason,
             streak: self.streak,
             delay,
         }
@@ -1180,6 +1202,7 @@ async fn run_lounge_loop(
         log::warn!(
             event = retry.event,
             status = retry.status,
+            reason = retry.reason,
             streak = retry.streak,
             retry_secs = retry.delay.as_secs();
             "YouTube Lounge disconnected, retry scheduled"
