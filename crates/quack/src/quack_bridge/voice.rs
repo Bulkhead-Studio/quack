@@ -9453,6 +9453,15 @@ fn build_committed_tool_pill(
                 "pause" => "YouTube · Paused".to_string(),
                 "resume" | "play" => "YouTube · Playing".to_string(),
                 "stop" => "YouTube · Stopped".to_string(),
+                "audio_only" => "YouTube · Audio".to_string(),
+                "captions" => "YouTube · Captions".to_string(),
+                "toggle_autoplay" | "autoplay_on" | "autoplay_off" | "cancel_autoplay" => {
+                    "YouTube · Autoplay".to_string()
+                }
+                "browse" => "YouTube · Browse".to_string(),
+                "continue" => "YouTube · Continue".to_string(),
+                "transfer" => "YouTube · Transfer".to_string(),
+                "find_moment" => "YouTube · Seek".to_string(),
                 "" => "YouTube · Updated".to_string(),
                 other => format!("YouTube · {}", capitalize_word(other)),
             };
@@ -12265,6 +12274,14 @@ mod capture_tests {
         assert_eq!(
             localize_committed_pill("YouTube · Seek", Some("ru")),
             "Ютуб · Перемотка"
+        );
+        assert_eq!(
+            localize_committed_pill("YouTube · Autoplay", Some("he")),
+            "יוטיוב · ניגון אוטומטי"
+        );
+        assert_eq!(
+            localize_committed_pill("YouTube · Audio", Some("ru")),
+            "Ютуб · Аудио"
         );
     }
 

@@ -954,6 +954,7 @@ impl TraceStore {
                     current.barge_in_vad = item.barge_in_vad;
                 }
                 current.aec_erle_db = current.aec_erle_db.or(item.aec_erle_db);
+                current.sound_pack_barge_in |= item.sound_pack_barge_in;
                 if item.aec_active == Some(true) {
                     current.aec_active = Some(true);
                     current.align_playback_echo();
@@ -1201,8 +1202,8 @@ impl TraceStore {
         updated
     }
 
-    /// Tag the most recent Sound Pack playback turn (within 120 s) when local neural VAD stops
-    /// active Sound Pack audio (`sound_stopped by=local_vad_barge_in`), keeping pack stops
+    /// Tag the most recent applied Sound Pack playback turn (within 120 s) when local neural VAD
+    /// stops active Sound Pack audio (`sound_stopped by=local_vad_barge_in`), keeping pack stops
     /// visible in `TurnTrace` and health scorecards independently of `first_audio_ms`.
     pub fn record_sound_pack_local_vad_barge_in(&self) -> bool {
         let now = Utc::now();
@@ -1210,21 +1211,26 @@ impl TraceStore {
         let updated = {
             let mut ring = self.persist.ring.lock().unwrap();
             let mut updated_trace = None;
+            // Inspect only the newest applied Sound Pack playback turn (never cache misses or
+            // walking backwards onto an unrelated older turn once the newest one is tagged).
             if let Some(trace) = ring.iter_mut().rev().find(|t| {
-                !t.sound_pack_barge_in
-                    && now
-                        .signed_duration_since(t.started_at)
-                        .num_seconds()
-                        .abs()
-                        <= 120
+                now.signed_duration_since(t.started_at)
+                    .num_seconds()
+                    .abs()
+                    <= 120
                     && t.tools.iter().any(|tool| {
                         tool.ok
                             && matches!(
                                 tool.tool.as_str(),
                                 "sounds.play" | "sounds.replay" | "sounds.different"
                             )
+                            && !matches!(
+                                tool.status.as_deref(),
+                                Some("creating" | "miss" | "ambiguous" | "superseded" | "not_started")
+                            )
                     })
-            }) {
+            }) && !trace.sound_pack_barge_in
+            {
                 trace.sound_pack_barge_in = true;
                 updated_trace = Some(trace.clone());
             }
@@ -2393,7 +2399,60 @@ mod tests {
         let recent = store.recent(2);
         assert!(recent.iter().find(|t| t.turn_id == 2).unwrap().sound_pack_barge_in);
         assert!(!recent.iter().find(|t| t.turn_id == 1).unwrap().sound_pack_barge_in);
-        // Second call does not double-tag an already-tagged turn.
+        // Second call does not double-tag an already-tagged turn or walk onto an older turn.
         assert!(!store.record_sound_pack_local_vad_barge_in());
+
+        // Cache-miss sound lookup (`status = "creating"`) must not be tagged.
+        let mut miss_turn = ActiveTurnTimer::start(3, 3);
+        miss_turn.trace.tools.push(ToolTraceEntry {
+            tool: "sounds.play".into(),
+            principal: "family_voice".into(),
+            action_summary: Some("play".into()),
+            status: Some("creating".into()),
+            started_ms: 500,
+            duration_ms: 40,
+            ok: true,
+        });
+        store.push(miss_turn.finish("ok"));
+        assert!(!store.record_sound_pack_local_vad_barge_in());
+    }
+
+    #[test]
+    fn sound_pack_barge_in_survives_flush_rotation_dedup_and_ring_eviction() {
+        let dir = tempdir().unwrap();
+        let hist_path = dir.path().join("voice-traces.jsonl");
+        let store = TraceStore::open_jsonl(&hist_path, 1);
+
+        let mut sound_turn = ActiveTurnTimer::start(77, 1);
+        sound_turn.trace.tools.push(ToolTraceEntry {
+            tool: "sounds.play".into(),
+            principal: "family_voice".into(),
+            action_summary: Some("play".into()),
+            status: Some("ok".into()),
+            started_ms: 300,
+            duration_ms: 50,
+            ok: true,
+        });
+        store.push(sound_turn.finish("ok"));
+        // Initial flush writes `sound_pack_barge_in = false` to both active & rotated JSONL.
+        store.flush_sync();
+
+        // Interruption arrives after turn completion and appends the updated snapshot.
+        assert!(store.record_sound_pack_local_vad_barge_in());
+        store.flush_sync();
+
+        // Evict turn 77 from the capacity-1 ring and verify rotated reload keeps `true`.
+        store.push(ActiveTurnTimer::start(78, 2).finish("ok"));
+        store.flush_sync();
+
+        let reloaded = TraceStore::load_jsonl_with_rotated(&hist_path, None, 8).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        let turn77 = reloaded.iter().find(|t| t.turn_id == 77).expect("turn 77");
+        assert!(
+            turn77.sound_pack_barge_in,
+            "deduplicated rotated reload must preserve sound_pack_barge_in=true"
+        );
+        let turn78 = reloaded.iter().find(|t| t.turn_id == 78).expect("turn 78");
+        assert!(!turn78.sound_pack_barge_in);
     }
 }

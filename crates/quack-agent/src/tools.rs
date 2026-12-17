@@ -1821,6 +1821,30 @@ pub struct QuackRuntime {
     tools: BTreeMap<String, Arc<dyn Tool>>,
 }
 
+fn allowlisted_youtube_control_action(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "pause" => Some("pause"),
+        "resume" => Some("resume"),
+        "play" => Some("play"),
+        "seek" => Some("seek"),
+        "seek_delta" => Some("seek_delta"),
+        "stop" => Some("stop"),
+        "next" => Some("next"),
+        "previous" => Some("previous"),
+        "browse" => Some("browse"),
+        "toggle_autoplay" => Some("toggle_autoplay"),
+        "autoplay_on" => Some("autoplay_on"),
+        "autoplay_off" => Some("autoplay_off"),
+        "cancel_autoplay" => Some("cancel_autoplay"),
+        "audio_only" => Some("audio_only"),
+        "captions" => Some("captions"),
+        "find_moment" => Some("find_moment"),
+        "continue" => Some("continue"),
+        "transfer" => Some("transfer"),
+        _ => None,
+    }
+}
+
 impl QuackRuntime {
     pub fn new(cfg: QuackRuntimeConfig) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("create data dir: {e}"))?;
@@ -2311,37 +2335,10 @@ impl QuackRuntime {
                 (None, Some("no_confident_match".into()))
             }
             Some("youtube.control") => {
-                let raw_action = result
-                    .output
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase());
-                let action = raw_action
-                    .as_deref()
-                    .filter(|a| {
-                        matches!(
-                            *a,
-                            "pause"
-                                | "resume"
-                                | "play"
-                                | "seek"
-                                | "seek_delta"
-                                | "stop"
-                                | "next"
-                                | "previous"
-                                | "browse"
-                                | "toggle_autoplay"
-                                | "autoplay_on"
-                                | "autoplay_off"
-                                | "cancel_autoplay"
-                                | "audio_only"
-                                | "captions"
-                                | "find_moment"
-                                | "continue"
-                                | "transfer"
-                        )
-                    })
-                    .map(str::to_owned);
+                let action = allowlisted_youtube_control_action(
+                    result.output.get("action").and_then(Value::as_str),
+                )
+                .map(str::to_owned);
                 let status = if result.ok {
                     result
                         .output
@@ -2555,16 +2552,23 @@ impl QuackRuntime {
                 } else {
                     None
                 };
-                (
-                    false,
-                    structured.unwrap_or_else(|| {
-                        json!({
-                            "error": e.message,
-                            "code": e.code,
-                            "category": e.category.to_string(),
-                        })
-                    }),
-                )
+                let mut err_obj = structured.unwrap_or_else(|| {
+                    json!({
+                        "error": e.message,
+                        "code": e.code,
+                        "category": e.category.to_string(),
+                    })
+                });
+                if canonical_name == "youtube.control"
+                    && let Some(action) = allowlisted_youtube_control_action(
+                        final_args.get("action").and_then(Value::as_str),
+                    )
+                    && let Some(map) = err_obj.as_object_mut()
+                {
+                    map.entry("action".to_string())
+                        .or_insert_with(|| json!(action));
+                }
+                (false, err_obj)
             }
         };
 
@@ -17621,7 +17625,7 @@ duration_ms = 3200
         let dir = tempdir().unwrap();
         let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
 
-        // 1. Failing control with no active video records `no_active_video`, never raw payload.
+        // 1. Failing control with no active video records allowlisted action and `no_active_video`, never raw payload.
         let fail_res = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
@@ -17632,8 +17636,22 @@ duration_ms = 3200
         assert!(!fail_res.ok);
         let fail_entry = rt.voice_tool_trace(&fail_res, 120);
         assert_eq!(fail_entry.tool, "youtube.control");
+        assert_eq!(fail_entry.action_summary.as_deref(), Some("pause"));
         assert_eq!(fail_entry.status.as_deref(), Some("no_active_video"));
         assert!(!fail_entry.ok);
+
+        // 1b. Unlisted/free-text action is never leaked into `action_summary`.
+        let unknown_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "some private phrase" }),
+            )
+            .await;
+        assert!(!unknown_res.ok);
+        let unknown_entry = rt.voice_tool_trace(&unknown_res, 130);
+        assert_eq!(unknown_entry.action_summary, None);
+        assert_eq!(unknown_entry.status.as_deref(), Some("invalid_action"));
 
         // 2. Missing action records `missing_action`.
         let missing_res = rt

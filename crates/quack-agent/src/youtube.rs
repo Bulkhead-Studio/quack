@@ -5641,8 +5641,14 @@ impl YouTubeService {
             .send()
             .await
             .map_err(|e| format!("lounge get_pairing_code error: {}", e.without_url()))?;
-        if !resp.status().is_success() {
-            return Err(format!("lounge get_pairing_code HTTP {}", resp.status()));
+        let status = resp.status();
+        if !status.is_success() {
+            if response_is_invalid_screen_id_secret(resp, "lounge get_pairing_code err").await {
+                return Err(format!(
+                    "lounge get_pairing_code HTTP {status} (screen_id_secret_invalid)"
+                ));
+            }
+            return Err(format!("lounge get_pairing_code HTTP {status}"));
         }
         let text = read_bounded_text(resp, 4096, "lounge get_pairing_code").await?;
         format_lounge_pairing_code(&text)
@@ -5750,10 +5756,7 @@ impl YouTubeService {
             .map_err(|e| format!("lounge bc/bind open error: {}", e.without_url()))?;
         let status = resp.status();
         if !status.is_success() {
-            if status.as_u16() == 403
-                && let Ok(err_body) = read_bounded_text(resp, 4096, "lounge bc/bind open err").await
-                && err_body.to_ascii_lowercase().contains("screen id secret")
-            {
+            if response_is_invalid_screen_id_secret(resp, "lounge bc/bind open err").await {
                 return Err(format!(
                     "lounge bc/bind open HTTP {status} (screen_id_secret_invalid)"
                 ));
@@ -5865,7 +5868,13 @@ impl YouTubeService {
         .map_err(|_| "lounge bc/bind stream connect timeout".to_string())?
         .map_err(|e| format!("lounge bc/bind stream error: {}", e.without_url()))?;
         let status = resp.status();
-        if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 410) {
+        if status.as_u16() == 403 {
+            if response_is_invalid_screen_id_secret(resp, "lounge bc/bind stream err").await {
+                return Ok(LoungeStreamOpen::InvalidScreenIdSecret);
+            }
+            return Ok(LoungeStreamOpen::SessionExpired(403));
+        }
+        if matches!(status.as_u16(), 400 | 401 | 404 | 410) {
             return Ok(LoungeStreamOpen::SessionExpired(status.as_u16()));
         }
         if !status.is_success() {
@@ -5894,6 +5903,11 @@ impl YouTubeService {
             .await?
         {
             LoungeStreamOpen::Connected(s) => s,
+            LoungeStreamOpen::InvalidScreenIdSecret => {
+                return Err(
+                    "lounge bc/bind poll HTTP 403 Forbidden (screen_id_secret_invalid)".to_string(),
+                );
+            }
             LoungeStreamOpen::SessionExpired(code) => {
                 return Err(format!("lounge bc/bind poll HTTP {code}"));
             }
@@ -6037,6 +6051,9 @@ impl YouTubeService {
             .map_err(|e| LoungePostError::Transport(format!("lounge post state error: {}", e.without_url())))?;
         let status = resp.status();
         if !status.is_success() {
+            if response_is_invalid_screen_id_secret(resp, "lounge post state err").await {
+                return Err(LoungePostError::InvalidScreenIdSecret);
+            }
             return Err(LoungePostError::HttpStatus(status.as_u16()));
         }
         session.rid = next_rid.saturating_add(1);
@@ -6128,6 +6145,9 @@ impl YouTubeService {
             .map_err(|e| LoungePostError::Transport(format!("lounge post volume error: {}", e.without_url())))?;
         let status = resp.status();
         if !status.is_success() {
+            if response_is_invalid_screen_id_secret(resp, "lounge post volume err").await {
+                return Err(LoungePostError::InvalidScreenIdSecret);
+            }
             return Err(LoungePostError::HttpStatus(status.as_u16()));
         }
         session.rid = next_rid.saturating_add(1);
@@ -7892,6 +7912,8 @@ pub struct YouTubeLoungeBindSession {
 pub enum LoungeStreamOpen {
     /// Connected to the chunked response stream.
     Connected(YouTubeLoungeStream),
+    /// Server explicitly rejected `screenIdSecret` with HTTP 403; caller should rotate screen identity under cooldown.
+    InvalidScreenIdSecret,
     /// Server rejected the session/token (`400`/`401`/`403`/`404`/`410`); caller must re-open `SID`.
     SessionExpired(u16),
 }
@@ -7982,6 +8004,7 @@ impl YouTubeLoungeStream {
 /// expired BrowserChannel sessions (`400`/`401`/`403`/`410`) from transient transport/5xx errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoungePostError {
+    InvalidScreenIdSecret,
     HttpStatus(u16),
     Transport(String),
 }
@@ -7989,23 +8012,41 @@ pub enum LoungePostError {
 impl LoungePostError {
     pub fn status_code(&self) -> Option<u16> {
         match self {
+            Self::InvalidScreenIdSecret => Some(403),
             Self::HttpStatus(code) => Some(*code),
             Self::Transport(_) => None,
         }
     }
 
     pub fn is_session_expired(&self) -> bool {
-        matches!(self, Self::HttpStatus(400 | 401 | 403 | 410))
+        matches!(
+            self,
+            Self::InvalidScreenIdSecret | Self::HttpStatus(400 | 401 | 403 | 410)
+        )
+    }
+
+    pub fn is_invalid_screen_id_secret(&self) -> bool {
+        matches!(self, Self::InvalidScreenIdSecret)
     }
 }
 
 impl std::fmt::Display for LoungePostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidScreenIdSecret => {
+                f.write_str("lounge post HTTP 403 (screen_id_secret_invalid)")
+            }
             Self::HttpStatus(code) => write!(f, "lounge post HTTP {code}"),
             Self::Transport(msg) => f.write_str(msg),
         }
     }
+}
+
+async fn response_is_invalid_screen_id_secret(resp: reqwest::Response, label: &str) -> bool {
+    resp.status().as_u16() == 403
+        && read_bounded_text(resp, 4096, label)
+            .await
+            .is_ok_and(|b| b.to_ascii_lowercase().contains("screen id secret"))
 }
 
 /// Decoded remote-control command arriving from a paired mobile YouTube app over Lounge.
@@ -11840,6 +11881,80 @@ mod tests {
         assert!(err.contains("HTTP 403"), "err={err}");
         assert!(err.contains("screen_id_secret_invalid"), "err={err}");
         assert!(!err.contains("<HTML>"), "raw HTML must not enter error string: {err}");
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn lounge_stream_pairing_and_post_endpoints_classify_invalid_screen_id_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "<HTML><TITLE>Invalid or missing screen id secret.</TITLE></HTML>";
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap();
+        let mut session = YouTubeLoungeBindSession {
+            sid: "sid-1".into(),
+            gsessionid: "gs-1".into(),
+            next_aid: 1,
+            rid: 2,
+            ofs: 0,
+        };
+        let pair_err = yt
+            .lounge_get_pairing_code_with_secret("scr-1", "tok-1", "Quack", None)
+            .await
+            .unwrap_err();
+        assert!(pair_err.contains("screen_id_secret_invalid"), "{pair_err}");
+
+        let stream_res = yt
+            .lounge_bind_stream_open_with_secret(
+                &session,
+                "tok-1",
+                "dev-1",
+                "Quack",
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(stream_res, LoungeStreamOpen::InvalidScreenIdSecret));
+
+        let state_err = yt
+            .lounge_post_now_playing_state_with_secret(
+                &mut session,
+                "tok-1",
+                "dev-1",
+                "Quack",
+                None,
+                &YouTubePlaybackState::default(),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(state_err, LoungePostError::InvalidScreenIdSecret);
+        assert!(state_err.is_invalid_screen_id_secret());
+
+        let vol_err = yt
+            .lounge_post_volume_with_secret(&mut session, "tok-1", "dev-1", "Quack", None, 40, false)
+            .await
+            .unwrap_err();
+        assert_eq!(vol_err, LoungePostError::InvalidScreenIdSecret);
         let _ = srv.await;
     }
 }

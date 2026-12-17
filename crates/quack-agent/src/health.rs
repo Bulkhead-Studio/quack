@@ -1404,7 +1404,8 @@ fn compute_rollup(
 
     let mut ttfa_samples: Vec<u64> = Vec::new();
     let mut local_ttfa_samples: Vec<u64> = Vec::new();
-    let mut slow_reply_turns = SampleTurns::default();
+    let mut local_slow_reply_count: u64 = 0;
+    let mut local_slow_reply_turns = SampleTurns::default();
     let mut tool_stats: BTreeMap<String, (u64, u64, SampleTurns)> = BTreeMap::new();
 
     for trace in traces {
@@ -1570,6 +1571,10 @@ fn compute_rollup(
                 if let Some(local_ms) = local_ttfa {
                     local_ttfa_samples.push(local_ms);
                     lang_local_ttfa.push(local_ms);
+                    if local_ms > SLOW_REPLY_BUDGET_MS {
+                        local_slow_reply_count += 1;
+                        local_slow_reply_turns.push(trace);
+                    }
                 }
                 let server_ttfa = eos
                     .filter(|&server_eos| first_audio >= server_eos)
@@ -1581,7 +1586,6 @@ fn compute_rollup(
                 {
                     slow_reply_count += 1;
                     lang.slow_reply_count += 1;
-                    slow_reply_turns.push(trace);
                 }
             }
         }
@@ -2036,11 +2040,11 @@ fn compute_rollup(
         warnings.push(make_violation(
             "local_ttfa_p95_slow",
             "warn",
-            slow_reply_count.max(1),
+            local_slow_reply_count.max(1),
             format!(
-                "local-EOS TTFA p95={local_p95}ms exceeds {TTFA_P95_WARN_MS}ms budget ({slow_reply_count} slow reply turn(s) > {SLOW_REPLY_BUDGET_MS}ms)"
+                "local-EOS TTFA p95={local_p95}ms exceeds {TTFA_P95_WARN_MS}ms budget ({local_slow_reply_count} local-EOS slow turn(s) > {SLOW_REPLY_BUDGET_MS}ms)"
             ),
-            slow_reply_turns,
+            local_slow_reply_turns,
         ));
     }
 

@@ -2908,6 +2908,17 @@ fn media_playback_e2e_frame_progression_detects_stalls_and_exempts_pause_startup
     }
     assert_eq!(paused_wd.stall_count(), 0);
 
+    // Two stagnant ticks before pause followed by reset on pause and one stagnant tick after
+    // resume must NOT combine into a false 3-tick consecutive stall.
+    let mut pause_reset_wd = PlaybackFrameWatchdog::default();
+    assert!(!pause_reset_wd.observe(200, 25.0, true, false, false));
+    assert!(!pause_reset_wd.observe(200, 0.0, true, false, false));
+    assert!(!pause_reset_wd.observe(200, 0.0, true, false, false));
+    assert_eq!(pause_reset_wd.stalled_ticks(), 2);
+    pause_reset_wd.reset();
+    assert!(!pause_reset_wd.observe(200, 0.0, true, false, false));
+    assert_eq!(pause_reset_wd.stall_count(), 0);
+
     let mut startup_wd = PlaybackFrameWatchdog::default();
     for _ in 0..5 {
         assert!(!startup_wd.observe(0, 0.0, false, false, false));

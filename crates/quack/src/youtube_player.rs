@@ -1561,6 +1561,7 @@ impl YouTubePlayer {
 
     fn apply_pause_locked(&self, st: &mut InnerState) {
         st.paused = true;
+        st.frame_watchdog.reset();
         st.last_budget_tick = None;
         st.seek_hold = None;
         st.seek_allow_pos_release = false;

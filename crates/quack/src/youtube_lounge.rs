@@ -127,6 +127,18 @@ async fn load_lounge_credentials(
             (c.screen_id.clone(), existing_valid_secret, true)
         } else {
             let (sid, sec) = youtube.lounge_generate_screen_id_with_secret().await?;
+            // Persist the freshly generated identity immediately so a downstream token failure
+            // reuses this exact pair on retry instead of generating another identity.
+            let pending = YouTubeLoungeScreenCredentials {
+                screen_id: sid.clone(),
+                screen_id_secret: sec.clone(),
+                secret_negotiated: true,
+                lounge_token: String::new(),
+                pairing_code: None,
+                expiration_unix_ms: Some(0),
+                pairing_code_fetched_unix_ms: None,
+            };
+            let _ = persist_credentials(&path, &pending);
             (sid, sec, false)
         };
     let (lounge_token, expiration_unix_ms) = youtube.lounge_get_lounge_token(&screen_id).await?;
@@ -820,6 +832,7 @@ enum LoungePostOutcome {
     Acked,
     TransientError,
     SessionExpired(u16),
+    InvalidScreenIdSecret,
 }
 
 impl LoungeBackoff {
@@ -894,6 +907,7 @@ impl LoungeBackoff {
     {
         self.bind_with_retry_mode(
             session_denied,
+            false,
             |mode| load(mode != LoungeRefreshMode::UseCached),
             bind,
             wait,
@@ -904,6 +918,7 @@ impl LoungeBackoff {
     async fn bind_with_retry_mode<C, B, Load, Open, Wait>(
         &mut self,
         session_denied: bool,
+        reset_screen_identity: bool,
         mut load: impl FnMut(LoungeRefreshMode) -> Load,
         mut bind: impl FnMut(C) -> Open,
         mut wait: impl FnMut(LoungeRetry) -> Wait,
@@ -916,19 +931,25 @@ impl LoungeBackoff {
         // INVARIANT: only a connected stream ends the failure streak. Allow one
         // successful forced token refresh per outage, and at most one screen-identity reset per
         // cooldown when YouTube explicitly rejects the screen_id_secret with HTTP 403.
-        let mut mode = if session_denied && !self.forced_refresh_done {
+        let mut mode = if reset_screen_identity && self.can_reset_screen_identity() {
+            LoungeRefreshMode::ResetScreenIdentity
+        } else if session_denied && !self.forced_refresh_done {
             LoungeRefreshMode::RefreshToken
         } else {
             LoungeRefreshMode::UseCached
         };
         loop {
+            // Reserve the reset cooldown BEFORE generating a new screen identity so a downstream
+            // token or persistence error never triggers repeated identity generation inside cooldown.
+            if mode == LoungeRefreshMode::ResetScreenIdentity {
+                self.last_screen_reset_at = Some(tokio::time::Instant::now());
+            }
             let retry = match load(mode).await {
                 Ok(creds) => {
                     match mode {
-                        LoungeRefreshMode::RefreshToken => self.forced_refresh_done = true,
-                        LoungeRefreshMode::ResetScreenIdentity => {
+                        LoungeRefreshMode::RefreshToken
+                        | LoungeRefreshMode::ResetScreenIdentity => {
                             self.forced_refresh_done = true;
-                            self.last_screen_reset_at = Some(tokio::time::Instant::now());
                         }
                         LoungeRefreshMode::UseCached => {}
                     }
@@ -952,7 +973,12 @@ impl LoungeBackoff {
                         }
                     }
                 }
-                Err(err) => self.failed("yt_lounge_register_retry", &err),
+                Err(err) => {
+                    if mode == LoungeRefreshMode::ResetScreenIdentity {
+                        mode = LoungeRefreshMode::UseCached;
+                    }
+                    self.failed("yt_lounge_register_retry", &err)
+                }
             };
             wait(retry).await;
         }
@@ -1061,6 +1087,7 @@ async fn run_lounge_loop(
 ) {
     let mut backoff = LoungeBackoff::default();
     let mut force_token_refresh = false;
+    let mut reset_screen_identity = false;
     let open = |creds: YouTubeLoungeScreenCredentials| async {
         {
             let mut st = runtime_state.lock().unwrap();
@@ -1112,6 +1139,7 @@ async fn run_lounge_loop(
     loop {
         let attempt = backoff.bind_with_retry_mode(
             std::mem::take(&mut force_token_refresh),
+            std::mem::take(&mut reset_screen_identity),
             |mode| load_lounge_credentials(&state_dir, &youtube, &screen_name, mode),
             open,
             wait,
@@ -1164,6 +1192,23 @@ async fn run_lounge_loop(
                 return;
             }
             continue;
+        } else if init_outcome == LoungePostOutcome::InvalidScreenIdSecret {
+            let expiry = backoff.session_expired(403, true);
+            reset_screen_identity = true;
+            if !wait_after_session_expired(
+                expiry,
+                403,
+                "YouTube Lounge initial POST ack rejected screenIdSecret; rotating identity under cooldown",
+                &runtime_state,
+                &youtube,
+                ui_wake.as_ref(),
+                &stop,
+            )
+            .await
+            {
+                return;
+            }
+            continue;
         }
 
         let mut sync_interval = tokio::time::interval(Duration::from_secs(1));
@@ -1196,19 +1241,40 @@ async fn run_lounge_loop(
                 else {
                     return;
                 };
-                if let Ok(code) = pairing_res {
-                    creds.pairing_code = Some(code.clone());
-                    creds.pairing_code_fetched_unix_ms = Some(now_ms);
-                    let _ = persist_credentials(&state_dir.join(LOUNGE_CREDS_FILE), &creds);
-                    {
-                        let mut st = runtime_state.lock().unwrap();
-                        if st.stopped {
+                match pairing_res {
+                    Ok(code) => {
+                        creds.pairing_code = Some(code.clone());
+                        creds.pairing_code_fetched_unix_ms = Some(now_ms);
+                        let _ = persist_credentials(&state_dir.join(LOUNGE_CREDS_FILE), &creds);
+                        {
+                            let mut st = runtime_state.lock().unwrap();
+                            if st.stopped {
+                                return;
+                            }
+                            st.pairing_code = Some(code);
+                            youtube.set_lounge_public_status(st.public_status());
+                        }
+                        ui_wake();
+                    }
+                    Err(err) if err.contains("screen_id_secret_invalid") => {
+                        let expiry = backoff.session_expired(403, false);
+                        reset_screen_identity = true;
+                        if !wait_after_session_expired(
+                            expiry,
+                            403,
+                            "YouTube Lounge pairing code rejected screenIdSecret; rotating identity under cooldown",
+                            &runtime_state,
+                            &youtube,
+                            ui_wake.as_ref(),
+                            &stop,
+                        )
+                        .await
+                        {
                             return;
                         }
-                        st.pairing_code = Some(code);
-                        youtube.set_lounge_public_status(st.public_status());
+                        break 'session_loop;
                     }
-                    ui_wake();
+                    Err(_) => {}
                 }
             }
 
@@ -1241,6 +1307,24 @@ async fn run_lounge_loop(
                         );
                     }
                     s
+                }
+                Ok(LoungeStreamOpen::InvalidScreenIdSecret) => {
+                    let expiry = backoff.session_expired(403, false);
+                    reset_screen_identity = true;
+                    if !wait_after_session_expired(
+                        expiry,
+                        403,
+                        "YouTube Lounge GET stream rejected screenIdSecret; rotating identity under cooldown",
+                        &runtime_state,
+                        &youtube,
+                        ui_wake.as_ref(),
+                        &stop,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    break 'session_loop;
                 }
                 Ok(LoungeStreamOpen::SessionExpired(status)) => {
                     let expiry = backoff.session_expired(status, false);
@@ -1304,6 +1388,24 @@ async fn run_lounge_loop(
                             return;
                         };
                         match sync_outcome {
+                            LoungePostOutcome::InvalidScreenIdSecret => {
+                                let expiry = backoff.session_expired(403, true);
+                                reset_screen_identity = true;
+                                if !wait_after_session_expired(
+                                    expiry,
+                                    403,
+                                    "YouTube Lounge playback sync POST rejected screenIdSecret; rotating identity under cooldown",
+                                    &runtime_state,
+                                    &youtube,
+                                    ui_wake.as_ref(),
+                                    &stop,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                                break 'session_loop;
+                            }
                             LoungePostOutcome::SessionExpired(status) => {
                                 let expiry = backoff.session_expired(status, true);
                                 force_token_refresh |= expiry.force_token_refresh;
@@ -1370,6 +1472,24 @@ async fn run_lounge_loop(
                             return;
                         };
                         match cmd_outcome {
+                            LoungePostOutcome::InvalidScreenIdSecret => {
+                                let expiry = backoff.session_expired(403, true);
+                                reset_screen_identity = true;
+                                if !wait_after_session_expired(
+                                    expiry,
+                                    403,
+                                    "YouTube Lounge command POST ack rejected screenIdSecret; rotating identity under cooldown",
+                                    &runtime_state,
+                                    &youtube,
+                                    ui_wake.as_ref(),
+                                    &stop,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                                break 'session_loop;
+                            }
                             LoungePostOutcome::SessionExpired(status) => {
                                 let expiry = backoff.session_expired(status, true);
                                 force_token_refresh |= expiry.force_token_refresh;
@@ -1507,6 +1627,9 @@ async fn post_lounge_playback_state(
             event = "yt_lounge_post_state_failed";
             "YouTube Lounge nowPlaying ack failed: {err}"
         );
+        if err.is_invalid_screen_id_secret() {
+            return LoungePostOutcome::InvalidScreenIdSecret;
+        }
         return match err.is_session_expired().then(|| err.status_code()).flatten() {
             Some(status) => LoungePostOutcome::SessionExpired(status),
             None => LoungePostOutcome::TransientError,
@@ -1662,8 +1785,10 @@ async fn process_lounge_cmds(
         )
         .await;
     }
-    if !matches!(outcome, LoungePostOutcome::SessionExpired(_))
-        && let Some((vol, muted)) = pending_volume_ack
+    if !matches!(
+        outcome,
+        LoungePostOutcome::SessionExpired(_) | LoungePostOutcome::InvalidScreenIdSecret
+    ) && let Some((vol, muted)) = pending_volume_ack
     {
         match youtube
             .lounge_post_volume_with_secret(
@@ -1687,9 +1812,13 @@ async fn process_lounge_cmds(
                     event = "yt_lounge_post_volume_failed";
                     "YouTube Lounge onVolumeChanged ack failed: {err}"
                 );
-                outcome = match err.is_session_expired().then(|| err.status_code()).flatten() {
-                    Some(status) => LoungePostOutcome::SessionExpired(status),
-                    None => LoungePostOutcome::TransientError,
+                outcome = if err.is_invalid_screen_id_secret() {
+                    LoungePostOutcome::InvalidScreenIdSecret
+                } else {
+                    match err.is_session_expired().then(|| err.status_code()).flatten() {
+                        Some(status) => LoungePostOutcome::SessionExpired(status),
+                        None => LoungePostOutcome::TransientError,
+                    }
                 };
             }
         }
@@ -3896,6 +4025,7 @@ mod tests {
         let ok = backoff
             .bind_with_retry_mode(
                 false,
+                false,
                 |mode| {
                     modes.push(mode);
                     ready(Ok(modes.len()))
@@ -3944,5 +4074,125 @@ mod tests {
         assert_eq!(recovered.last_error_status, None);
         assert_eq!(recovered.failure_streak, 0);
         drop(dial);
+    }
+
+    #[tokio::test]
+    async fn failed_identity_reset_still_consumes_cooldown_and_retains_generated_identity() {
+        let mut backoff = LoungeBackoff::default();
+        let mut modes = Vec::new();
+        let mut load_attempt = 0usize;
+        let ok = backoff
+            .bind_with_retry_mode(
+                false,
+                true,
+                |mode| {
+                    modes.push(mode);
+                    load_attempt += 1;
+                    ready(if load_attempt == 1 {
+                        // Simulate generate_screen_id succeeding followed by get_lounge_token error.
+                        Err("lounge get_lounge_token HTTP 503".into())
+                    } else {
+                        Ok(load_attempt)
+                    })
+                },
+                |n| ready(Ok(n)),
+                |_| ready(()),
+            )
+            .await;
+        assert_eq!(ok, 2);
+        // Attempt 1 consumed ResetScreenIdentity cooldown; attempt 2 must fall back to UseCached
+        // rather than re-running ResetScreenIdentity within cooldown!
+        assert_eq!(
+            modes,
+            [
+                LoungeRefreshMode::ResetScreenIdentity,
+                LoungeRefreshMode::UseCached,
+            ]
+        );
+
+        // Also verify load_lounge_credentials persists the newly generated identity BEFORE
+        // get_lounge_token so a retry reuses the same generated screen_id/secret!
+        let gen_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tok_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gen_srv = Arc::clone(&gen_calls);
+        let tok_srv = Arc::clone(&tok_calls);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let gen_srv = Arc::clone(&gen_srv);
+                let tok_srv = Arc::clone(&tok_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, ctype, body) =
+                        if first.starts_with("GET /api/lounge/pairing/generate_screen_id") {
+                            let c = gen_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            (
+                                "200 OK",
+                                "application/json",
+                                serde_json::json!({
+                                    "screenId": format!("scr-gen-{c}"),
+                                    "screenIdSecret": "Fresh+Sec/Ret=="
+                                })
+                                .to_string(),
+                            )
+                        } else if first.starts_with("POST /api/lounge/pairing/get_lounge_token_batch")
+                        {
+                            let c = tok_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            if c == 1 {
+                                ("503 Service Unavailable", "text/plain", "temp".to_string())
+                            } else {
+                                (
+                                    "200 OK",
+                                    "application/json",
+                                    serde_json::json!({
+                                        "screens": [{
+                                            "screenId": "scr-gen-1",
+                                            "loungeToken": "tok-gen-1",
+                                            "expiration": 9_999_999_999_000u64,
+                                        }]
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        } else {
+                            ("200 OK", "text/plain", "123456789012".to_string())
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let dir = TempDir::new().unwrap();
+        let yt = YouTubeService::with_backend(
+            Arc::new(FixtureYouTubeProvider::default()),
+            YouTubeViewerBackend::NativeGStreamer,
+            None,
+        )
+        .unwrap()
+        .with_innertube_base_url(format!("http://{addr}"))
+        .unwrap();
+        assert!(
+            load_lounge_credentials(dir.path(), &yt, "Quack", LoungeRefreshMode::ResetScreenIdentity)
+                .await
+                .is_err()
+        );
+        let recovered =
+            load_lounge_credentials(dir.path(), &yt, "Quack", LoungeRefreshMode::UseCached)
+                .await
+                .unwrap();
+        assert_eq!(recovered.screen_id, "scr-gen-1");
+        assert_eq!(recovered.lounge_token, "tok-gen-1");
+        assert_eq!(gen_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        srv.abort();
     }
 }
