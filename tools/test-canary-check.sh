@@ -555,4 +555,51 @@ inject_health_and_expect_fail "aec_active counter true with 0 ERLE samples" \
   '{"aec_active_turns": null, "counters": {"aec_active": true}, "aec_erle_sample_count": 0, "aec_erle_p50_db": null}' "aec_erle_sample_count=0"
 
 echo "PASS: negctrl (e) all 8 health/AEC/CPU violations rejected"
+
+# A pooled percentile can hide a sustained wake burst on one release.
+reset_clean_state
+python3 - "$STATE_DIR/health.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text())
+d["wake_eval_duty_p95_pct"] = 8.64
+d["by_git_sha"] = {
+    "abcd11112222": dict(d, git_sha="abcd11112222", wake_eval_duty_p95_pct=2.83),
+    "abcd11113333": dict(d, git_sha="abcd11113333", wake_eval_duty_p95_pct=53.23,
+                         wake_total_cpu_p95_pct=46.20, status="fail",
+                         hard_violations=[dict(code="wake_eval_duty_high", count=3)]),
+    "cdef00001111": dict(d, git_sha="cdef00001111", wake_total_cpu_p95_pct=26.0),
+}
+p.write_text(json.dumps(d))
+PY
+out="$(run_canary --soak 2>&1)" || fail "unexpected aggregate failure"
+assert_contains "$out" "wake_eval_duty_p95_pct=8.6%" "pooled wake duty"
+assert_contains "$out" "--sha" "pooled health must flag a failed build"
+out="$(run_canary --soak --sha abcd11112222 2>&1)" || fail "retired build blocked healthy build"
+assert_contains "$out" "wake_eval_duty_p95_pct=2.8%" "installed wake duty"
+for sha in abcd11113333 ABCD111133330000000000000000000000000000; do
+  if out="$(run_canary --soak --sha "$sha" 2>&1)"; then fail "missed installed wake failure"; fi
+  assert_contains "$out" "wake_eval_duty_high" "installed hard violation"
+done
+if out="$(run_canary --soak --sha cdef00001111 2>&1)"; then fail "missed installed CPU limit"; fi
+assert_contains "$out" "wake_total_cpu_p95_pct=26.0" "installed CPU limit"
+out="$(run_canary --soak --sha 9999eeee7777 2>&1)" || fail "fresh boot failed"
+assert_contains "$out" "9999eeee7777: unobserved" "fresh build without telemetry"
+python3 - "$STATE_DIR/health.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text())
+d["self_echo_count"] = 1
+p.write_text(json.dumps(d))
+PY
+if out="$(run_canary --soak --sha abcd11112222 2>&1)"; then fail "installed build hid aggregate failure"; fi
+assert_contains "$out" "self_echo=1" "aggregate check preserved"
+for sha in '' abcd1111 "abcd1111222'" 'abcd1111222;' 'abcd1111222 ' abcd111122223; do
+  rc=0
+  run_canary --soak --sha "$sha" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "invalid revision accepted"
+done
+echo "PASS: mixed-build soak, full and short revisions, fresh boot and aggregate failures"
 echo "ALL CANARY CHECK TESTS PASSED"

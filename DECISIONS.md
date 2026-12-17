@@ -108,6 +108,8 @@
 
 ## Security, Release, QA & Docs
 
+- **2026-12-17 · Keep field checks tied to the installed build.** A quiet interval on an older release can mask high wake duty in a pooled percentile. Keep the full [canary](tools/quack-canary-check.sh) window and check the installed revision separately. The [offline evaluator](tools/quack-eval.py) passes the host revision to the builder because a linked worktree's Git metadata can sit outside the container. Test binaries with unknown provenance cannot prove a field fix.
+
 - **Validate voice-health counts at the JSON boundary.** Decoded floats rounded `1e-400` to zero, and duplicate JSON keys let a later zero hide a violation. Preserve exact count values through decoding and use the same unsigned count invariant for release trials, soak totals, and per-build comparisons. [Evaluator](tools/quack-eval.py) · [Canary](tools/quack-canary-check.sh) *(2026-12-11)*
 
 - **Two-layer `0 dB` silent visual agitation (`quack-sim.sh` + `evdev` `quack-e2e.py`) over `trycua/cua-linux` X11 / strict pixel hashing:** Rejected multi-GB Xvfb/XFCE desktops (incompatible with DRM/KMS, no `AudioTap`/`evdev`), standalone `slint/mcp`, and brittle pixel-hash assertions (breaks on clock/font hinting). *(2026-11-25)*

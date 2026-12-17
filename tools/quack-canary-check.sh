@@ -13,12 +13,14 @@ RUN_SOAK=0
 LOCAL_MODE=0
 SELF_TEST=0
 SINCE="24h"
+SOAK_SHA=""
 SSH_KEY="${HOME}/.ssh/id_ed25519"
 UI_SAMPLE_SECS="${QUACK_CANARY_UI_SAMPLE_SECS:-5}"
 
 usage() {
-  echo "Usage: $0 <user@host> [--expect-web] [--soak] [--since 24h] [--ssh-key path]"
-  echo "       $0 --local [--expect-web] [--soak] [--since 24h]"
+  echo "Usage: $0 <user@host> [--expect-web] [--soak [--sha REV]] [--since 24h] [--ssh-key path]"
+  echo "       $0 --local [--expect-web] [--soak [--sha REV]] [--since 24h]"
+  echo "       --sha checks the installed build (12 or 40 hex digits) alongside the full window"
   echo "       $0 --self-test"
 }
 
@@ -45,6 +47,14 @@ while [ "$#" -gt 0 ]; do
       SINCE="$2"
       shift 2
       ;;
+    --sha)
+      if [[ -n "$SOAK_SHA" || ! "${2:-}" =~ ^([0-9a-fA-F]{12}|[0-9a-fA-F]{40})$ ]]; then
+        usage >&2
+        exit 2
+      fi
+      SOAK_SHA="$2"
+      shift 2
+      ;;
     --ssh-key)
       [ "$#" -ge 2 ] || { usage >&2; exit 2; }
       SSH_KEY="$2"
@@ -65,6 +75,11 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [[ -n "$SOAK_SHA" && "$RUN_SOAK" != 1 ]]; then
+  usage >&2
+  exit 2
+fi
 
 if [ "$SELF_TEST" = "1" ]; then
   exec bash "$SCRIPT_DIR/test-canary-check.sh"
@@ -365,10 +380,14 @@ if [ "$RUN_SOAK" = "1" ]; then
   soak_json="$("$QUACKCTL" health --since "$SINCE" --strict --json)" || soak_rc=$?
   if [ "$soak_rc" -ne 0 ]; then
     echo "FAIL: quackctl health --since $SINCE --strict --json exited $soak_rc" >&2
-    printf '%s\n' "$soak_json" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$soak_json" | python3 -c '
+  # Evaluate the same snapshot twice so turns cannot cross the window boundary.
+  scopes=("")
+  if [[ -n "$SOAK_SHA" ]]; then scopes+=("$SOAK_SHA"); fi
+  failed=0
+  for revision in "${scopes[@]}"; do
+    if ! printf '%s\n' "$soak_json" | python3 -c '
 import json, math, sys
 from decimal import Decimal, DecimalException
 
@@ -391,6 +410,26 @@ except (ValueError, DecimalException, RecursionError):
 if not isinstance(data, dict):
     print("FAIL: soak health JSON is not an object", file=sys.stderr)
     sys.exit(1)
+sha = sys.argv[1].lower()
+builds = data.get("by_git_sha")
+if not sha and not sys.argv[2] and isinstance(builds, dict):
+    if any(isinstance(b, dict) and b.get("status") == "fail" for b in builds.values()):
+        print("WARN: a build failed within this window. Check the installed revision with --sha.")
+if sha:
+    if not isinstance(builds, dict):
+        sys.exit("FAIL: missing by_git_sha health rollups")
+    # Quack records the 12-character build ID even when the caller has a full SHA.
+    matches = [key for key in builds if key.lower().startswith(sha)
+               or (len(key) == 12 and sha.startswith(key.lower()))]
+    if not matches:
+        print(f"  build {sha}: unobserved")
+        sys.exit(0)
+    if len(matches) != 1:
+        sys.exit("FAIL: ambiguous build ID")
+    data = builds[matches[0]]
+    if not isinstance(data, dict) or data.get("git_sha") != matches[0]:
+        sys.exit("FAIL: inconsistent build ID in health rollup")
+    print(f"  build {sha}", flush=True)
 counters = data.get("counters") if isinstance(data.get("counters"), dict) else {}
 metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
 def opt_num(*keys):
@@ -528,9 +567,11 @@ print(
     f"sub2s_barge={sb:.0f}, query_pre_post={qp:.0f}, "
     f"aec_erle_p50_db={erle_str}, aec_erle_sample_count={erle_count})"
 )
-'; then
-    exit 1
-  fi
+' "$revision" "$SOAK_SHA"; then
+      failed=1
+    fi
+  done
+  exit "$failed"
 fi
 REMOTE
 }
@@ -545,10 +586,11 @@ if [ "$LOCAL_MODE" = "1" ]; then
     EXPECTED_SHA="$EXPECTED_SHA" \
     EXPECT_WEB="$EXPECT_WEB" \
     RUN_SOAK="$RUN_SOAK" \
+    SOAK_SHA="$SOAK_SHA" \
     SINCE="$SINCE" \
     UI_SAMPLE_SECS="$UI_SAMPLE_SECS" \
     bash -s
 else
   emit_check_script | ssh -o BatchMode=yes -o ConnectTimeout=10 -i "$SSH_KEY" "$TARGET" \
-    "ROOT='' EXPECTED_SHA='$EXPECTED_SHA' EXPECT_WEB='$EXPECT_WEB' RUN_SOAK='$RUN_SOAK' SINCE='$SINCE' UI_SAMPLE_SECS='$UI_SAMPLE_SECS' bash -s"
+    "ROOT='' EXPECTED_SHA='$EXPECTED_SHA' EXPECT_WEB='$EXPECT_WEB' RUN_SOAK='$RUN_SOAK' SOAK_SHA='$SOAK_SHA' SINCE='$SINCE' UI_SAMPLE_SECS='$UI_SAMPLE_SECS' bash -s"
 fi
