@@ -1049,6 +1049,10 @@ def _run_quack_cargo_test(
         if not rt or not _container_image_present(builder_image, rt):
             return None, f"neither Linux host cargo nor container image {builder_image} is available"
 
+        # Linked worktrees point outside /work. Match the SHA stamped by quack-cargo.sh.
+        if (sha := _current_git_sha()) != "unknown":
+            env_vars["QUACK_GIT_SHA"] = sha
+
         if api_key:
             fd, env_file = tempfile.mkstemp(prefix="quack-eval-", suffix=".env")
             tmp_env_path = Path(env_file)
@@ -4908,6 +4912,21 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             if actual != expected:
                 print(f"{system} runtime self-test expected {expected}, got {actual}", file=sys.stderr)
                 return 1
+
+        # A worktree's .git file points outside /work in the ARM builder.
+        # Capture the compiler environment without running a container.
+        with (
+            patch.dict(os.environ, {"HOME": bindir, "QUACK_USE_CONTAINER": "1"}, clear=True),
+            patch(__name__ + "._container_runtime", return_value="docker"),
+            patch(__name__ + "._container_image_present", return_value=True),
+            patch(__name__ + "._current_git_sha", return_value="abcdef123456"),
+            patch(__name__ + "._locate_wakeword_third_party", return_value=None),
+            patch.object(subprocess, "run") as run,
+        ):
+            _run_quack_cargo_test(["cargo", "test", "--locked", "-p", "quack-agent"])
+            args = run.call_args.args[0]
+            if "QUACK_GIT_SHA=abcdef123456" not in [v for k, v in zip(args, args[1:]) if k == "-e"]:
+                raise AssertionError("offline regression binary must carry the checkout revision")
 
     os_pass = {"passed": 1, "skipped": 0, "failed": 0, "checks": [{"status": "pass"}]}
     voice_pass = {"total": 1, "passed": 1, "failed": 0}
