@@ -775,6 +775,12 @@ pub trait VoiceSession: Send + Sync {
         None
     }
 
+    /// Drain elapsed milliseconds spent holding a provider tool call between wire argument
+    /// completion and batch flush (`response.done`) during the finished turn.
+    fn take_tool_buffer_wait_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Number of verified local voice receipts emitted by this session.
     fn device_prompt_count(&self) -> u64 {
         0

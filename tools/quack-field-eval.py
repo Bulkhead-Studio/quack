@@ -214,6 +214,7 @@ def quality(rows):
                 "local_end_to_audio_ms": distribution(latency(t, "local_vad_eos_ms") for t in turns),
                 "endpoint_to_tool_ms": distribution(latency(t, "server_vad_eos_ms", "tool_call_ms") for t in turns),
                 "local_end_to_tool_ms": distribution(latency(t, "local_vad_eos_ms", "tool_call_ms") for t in turns),
+                "tool_buffer_wait_ms": distribution(t.get("tool_buffer_wait_ms") for t in turns),
                 "endpoint_delay_ms": distribution(t.get("eos_drag_ms") for t in turns),
                 "local_end_to_music_receipt_ms": distribution(
                     latency(dict(t, receipt_ms=music_receipt_ms(t)), "local_vad_eos_ms", "receipt_ms")
@@ -251,13 +252,14 @@ def issues(t):
         raise ValueError
     for key in ("dropped_pcm_frames", "premature_turn_complete_count", "audio_chunks_pre_tool",
                 "audio_chunks_post_tool", "voice_sound_overlap_ms", "mic_open_during_sound_ms",
-                "first_audio_ms", "tool_call_ms", "barge_in_ms", "end_of_speech_ms", "local_vad_eos_ms",
-                "server_vad_eos_ms", "eos_drag_ms", "ws_ready_ms", "recognition_wait_ms"):
+                "first_audio_ms", "tool_call_ms", "tool_buffer_wait_ms", "barge_in_ms", "end_of_speech_ms",
+                "local_vad_eos_ms", "server_vad_eos_ms", "eos_drag_ms", "ws_ready_ms", "recognition_wait_ms"):
         value = t.get(key)
         if value is not None and (type(value) is not int or not 0 <= value < 2**64):
             raise ValueError
     for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "wedged_resume_triggered",
-                "saw_input_transcript", "unrecognized_reply_blocked", "device_prompt", "tool_speech_blocked"):
+                "saw_input_transcript", "unrecognized_reply_blocked", "device_prompt", "tool_speech_blocked",
+                "sound_pack_barge_in"):
         if type(t.get(key, False)) is not bool:
             raise ValueError
     c["pcm_dropped_total"] = t.get("dropped_pcm_frames", 0)
@@ -289,6 +291,8 @@ def issues(t):
     audio, barge = t.get("first_audio_ms"), t.get("barge_in_ms")
     if t.get("barge_in_source") == "local_vad" and None not in (audio, barge) and barge - audio < 2000:
         c["sub2s_local_vad_barge_in"] = 1
+    if t.get("sound_pack_barge_in"):
+        c["sound_pack_local_vad_barge_in"] = 1
     pre, post = t.get("audio_chunks_pre_tool"), t.get("audio_chunks_post_tool")
     audible = audio is not None or pre or post
     empty = heard == "empty" or (heard is None and not t.get("saw_input_transcript") and reply is not None)

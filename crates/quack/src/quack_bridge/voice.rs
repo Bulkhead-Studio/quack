@@ -2696,6 +2696,14 @@ impl QuackApplianceController {
                                     provider_name: &str,
                                     model_id: &str| {
                 timer.trace.reasoning = session.take_reasoning_activity();
+                if let Some(wait_ms) = session.take_tool_buffer_wait_ms() {
+                    timer.trace.tool_buffer_wait_ms = Some(
+                        timer
+                            .trace
+                            .tool_buffer_wait_ms
+                            .map_or(wait_ms, |prev| prev.max(wait_ms)),
+                    );
+                }
                 usage.add(&std::mem::take(step));
                 if !usage.is_empty() {
                     let taken = std::mem::take(usage);

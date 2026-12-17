@@ -52,6 +52,10 @@ pub const TOOL_ERROR_RATE_HARD: f64 = 0.5;
 /// TTFA p95 warning threshold (ms).
 pub const TTFA_P95_WARN_MS: u64 = 2_500;
 
+/// Per-turn slow spoken reply budget (ms), matching `tools/quack-field-eval.py` (`SLOW_REPLY_MS`)
+/// and evaluated independently from both `local_vad_eos_ms` and `server_vad_eos_ms`.
+pub const SLOW_REPLY_BUDGET_MS: u64 = 2_200;
+
 const MAX_SAMPLE_TURN_IDS: usize = 20;
 
 /// Local-VAD barge-ins landing this soon after TTS onset are counted as likely self-barge-ins
@@ -106,6 +110,10 @@ pub struct LanguageHealthRollup {
     #[serde(default)]
     pub ttfa_p50_ms: Option<u64>,
     #[serde(default)]
+    pub local_ttfa_p50_ms: Option<u64>,
+    #[serde(default)]
+    pub slow_reply_count: u64,
+    #[serde(default)]
     pub end_of_speech_p50_ms: Option<u64>,
     #[serde(default)]
     pub end_of_speech_p95_ms: Option<u64>,
@@ -125,6 +133,8 @@ pub struct LanguageHealthRollup {
     pub duplicate_same_turn_tool_count: u64,
     #[serde(default)]
     pub sub2s_local_vad_barge_in_count: u64,
+    #[serde(default)]
+    pub sound_pack_local_vad_barge_in_count: u64,
 }
 
 /// Per-tool call and failure counters inside [`HealthScorecard`].
@@ -204,9 +214,17 @@ pub struct HealthShaRollup {
     #[serde(default)]
     pub sub2s_local_vad_barge_in_count: u64,
     #[serde(default)]
+    pub sound_pack_local_vad_barge_in_count: u64,
+    #[serde(default)]
     pub by_input_language: BTreeMap<String, LanguageHealthRollup>,
     pub ttfa_p50_ms: Option<u64>,
     pub ttfa_p95_ms: Option<u64>,
+    #[serde(default)]
+    pub local_ttfa_p50_ms: Option<u64>,
+    #[serde(default)]
+    pub local_ttfa_p95_ms: Option<u64>,
+    #[serde(default)]
+    pub slow_reply_count: u64,
     pub tool_error_rates: BTreeMap<String, ToolHealthRate>,
     pub hard_violations: Vec<HealthViolation>,
     pub warnings: Vec<HealthViolation>,
@@ -270,9 +288,17 @@ pub struct HealthScorecard {
     #[serde(default)]
     pub sub2s_local_vad_barge_in_count: u64,
     #[serde(default)]
+    pub sound_pack_local_vad_barge_in_count: u64,
+    #[serde(default)]
     pub by_input_language: BTreeMap<String, LanguageHealthRollup>,
     pub ttfa_p50_ms: Option<u64>,
     pub ttfa_p95_ms: Option<u64>,
+    #[serde(default)]
+    pub local_ttfa_p50_ms: Option<u64>,
+    #[serde(default)]
+    pub local_ttfa_p95_ms: Option<u64>,
+    #[serde(default)]
+    pub slow_reply_count: u64,
     pub tool_error_rates: BTreeMap<String, ToolHealthRate>,
     pub hard_violations: Vec<HealthViolation>,
     pub warnings: Vec<HealthViolation>,
@@ -1347,8 +1373,13 @@ fn compute_rollup(
     let mut audible_empty_said_reply_count: u64 = 0;
     let mut duplicate_same_turn_tool_count: u64 = 0;
     let mut sub2s_local_vad_barge_in_count: u64 = 0;
-    let mut by_language: BTreeMap<&'static str, (LanguageHealthRollup, Vec<u64>, Vec<u64>, Vec<u64>)> =
-        BTreeMap::new();
+    let mut sound_pack_local_vad_barge_in_count: u64 = 0;
+    let mut slow_reply_count: u64 = 0;
+    #[allow(clippy::type_complexity)]
+    let mut by_language: BTreeMap<
+        &'static str,
+        (LanguageHealthRollup, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>),
+    > = BTreeMap::new();
 
     let mut connection_error_turns = SampleTurns::default();
     let mut billing_error_turns = SampleTurns::default();
@@ -1372,6 +1403,8 @@ fn compute_rollup(
     let mut sub2s_barge_turns = SampleTurns::default();
 
     let mut ttfa_samples: Vec<u64> = Vec::new();
+    let mut local_ttfa_samples: Vec<u64> = Vec::new();
+    let mut slow_reply_turns = SampleTurns::default();
     let mut tool_stats: BTreeMap<String, (u64, u64, SampleTurns)> = BTreeMap::new();
 
     for trace in traces {
@@ -1462,7 +1495,7 @@ fn compute_rollup(
             local_retract_turns.push(trace);
         }
 
-        let (lang, lang_ttfa, lang_eos, lang_eos_drag) =
+        let (lang, lang_ttfa, lang_local_ttfa, lang_eos, lang_eos_drag) =
             by_language.entry(input_language_bucket(trace)).or_default();
         lang.turns += 1;
         if is_pre_post_duplicate_audio(trace) {
@@ -1489,13 +1522,19 @@ fn compute_rollup(
             lang.sub2s_local_vad_barge_in_count += 1;
             sub2s_barge_turns.push(trace);
         }
+        if trace.sound_pack_barge_in {
+            sound_pack_local_vad_barge_in_count += 1;
+            lang.sound_pack_local_vad_barge_in_count += 1;
+        }
 
         if trace.status != "cancelled"
             && !is_non_speech_trigger(trace.trigger.as_deref())
             && trace.voice_model_id.is_some()
         {
             // Keep `end_of_speech_p50/p95` tracking server/finalized EOS (compared against
-            // `local_vad_eos_ms` via `eos_drag_ms`), while TTFA prefers server -> local -> fallback.
+            // `local_vad_eos_ms` via `eos_drag_ms`), while evaluating TTFA independently from
+            // BOTH server/finalized EOS and `local_vad_eos_ms` so late server endpoints cannot
+            // mask slow user-perceived replies.
             let eos = trace.server_vad_eos_ms.or(trace.end_of_speech_ms);
             if let Some(eos) = eos {
                 lang_eos.push(eos);
@@ -1524,6 +1563,26 @@ fn compute_rollup(
                     ttfa_samples.push(ttfa);
                     lang_ttfa.push(ttfa);
                 }
+                let local_ttfa = trace
+                    .local_vad_eos_ms
+                    .filter(|&local_eos| first_audio >= local_eos)
+                    .map(|local_eos| first_audio - local_eos);
+                if let Some(local_ms) = local_ttfa {
+                    local_ttfa_samples.push(local_ms);
+                    lang_local_ttfa.push(local_ms);
+                }
+                let server_ttfa = eos
+                    .filter(|&server_eos| first_audio >= server_eos)
+                    .map(|server_eos| first_audio - server_eos);
+                if trace.status == "ok"
+                    && trace.saw_input_transcript
+                    && (local_ttfa.is_some_and(|ms| ms > SLOW_REPLY_BUDGET_MS)
+                        || server_ttfa.is_some_and(|ms| ms > SLOW_REPLY_BUDGET_MS))
+                {
+                    slow_reply_count += 1;
+                    lang.slow_reply_count += 1;
+                    slow_reply_turns.push(trace);
+                }
             }
         }
 
@@ -1540,22 +1599,29 @@ fn compute_rollup(
     }
 
     ttfa_samples.sort_unstable();
+    local_ttfa_samples.sort_unstable();
     let ttfa_p50_ms = percentile_u64(&ttfa_samples, 0.50);
     let ttfa_p95_ms = percentile_u64(&ttfa_samples, 0.95);
+    let local_ttfa_p50_ms = percentile_u64(&local_ttfa_samples, 0.50);
+    let local_ttfa_p95_ms = percentile_u64(&local_ttfa_samples, 0.95);
     let by_input_language: BTreeMap<String, LanguageHealthRollup> = by_language
         .into_iter()
-        .map(|(bucket, (mut rollup, mut samples, mut eos_samples, mut eos_drag_samples))| {
-            samples.sort_unstable();
-            eos_samples.sort_unstable();
-            eos_drag_samples.sort_unstable();
-            rollup.ttfa_p50_ms = percentile_u64(&samples, 0.50);
-            rollup.end_of_speech_p50_ms = percentile_u64(&eos_samples, 0.50);
-            rollup.end_of_speech_p95_ms = percentile_u64(&eos_samples, 0.95);
-            rollup.eos_drag_p50_ms = percentile_u64(&eos_drag_samples, 0.50);
-            rollup.eos_drag_p95_ms = percentile_u64(&eos_drag_samples, 0.95);
-            rollup.eos_drag_sample_count = eos_drag_samples.len();
-            (bucket.to_string(), rollup)
-        })
+        .map(
+            |(bucket, (mut rollup, mut samples, mut local_samples, mut eos_samples, mut eos_drag_samples))| {
+                samples.sort_unstable();
+                local_samples.sort_unstable();
+                eos_samples.sort_unstable();
+                eos_drag_samples.sort_unstable();
+                rollup.ttfa_p50_ms = percentile_u64(&samples, 0.50);
+                rollup.local_ttfa_p50_ms = percentile_u64(&local_samples, 0.50);
+                rollup.end_of_speech_p50_ms = percentile_u64(&eos_samples, 0.50);
+                rollup.end_of_speech_p95_ms = percentile_u64(&eos_samples, 0.95);
+                rollup.eos_drag_p50_ms = percentile_u64(&eos_drag_samples, 0.50);
+                rollup.eos_drag_p95_ms = percentile_u64(&eos_drag_samples, 0.95);
+                rollup.eos_drag_sample_count = eos_drag_samples.len();
+                (bucket.to_string(), rollup)
+            },
+        )
         .collect();
 
     let mut tool_error_rates = BTreeMap::new();
@@ -1964,6 +2030,19 @@ fn compute_rollup(
             SampleTurns::default(),
         ));
     }
+    if let Some(local_p95) = local_ttfa_p95_ms
+        && local_p95 > TTFA_P95_WARN_MS
+    {
+        warnings.push(make_violation(
+            "local_ttfa_p95_slow",
+            "warn",
+            slow_reply_count.max(1),
+            format!(
+                "local-EOS TTFA p95={local_p95}ms exceeds {TTFA_P95_WARN_MS}ms budget ({slow_reply_count} slow reply turn(s) > {SLOW_REPLY_BUDGET_MS}ms)"
+            ),
+            slow_reply_turns,
+        ));
+    }
 
     let status = if !hard_violations.is_empty() {
         "fail"
@@ -2017,9 +2096,13 @@ fn compute_rollup(
         audible_empty_said_reply_count,
         duplicate_same_turn_tool_count,
         sub2s_local_vad_barge_in_count,
+        sound_pack_local_vad_barge_in_count,
         by_input_language,
         ttfa_p50_ms,
         ttfa_p95_ms,
+        local_ttfa_p50_ms,
+        local_ttfa_p95_ms,
+        slow_reply_count,
         tool_error_rates,
         hard_violations,
         warnings,
@@ -2132,9 +2215,13 @@ pub fn evaluate_health_window(
         audible_empty_said_reply_count: overall.audible_empty_said_reply_count,
         duplicate_same_turn_tool_count: overall.duplicate_same_turn_tool_count,
         sub2s_local_vad_barge_in_count: overall.sub2s_local_vad_barge_in_count,
+        sound_pack_local_vad_barge_in_count: overall.sound_pack_local_vad_barge_in_count,
         by_input_language: overall.by_input_language,
         ttfa_p50_ms: overall.ttfa_p50_ms,
         ttfa_p95_ms: overall.ttfa_p95_ms,
+        local_ttfa_p50_ms: overall.local_ttfa_p50_ms,
+        local_ttfa_p95_ms: overall.local_ttfa_p95_ms,
+        slow_reply_count: overall.slow_reply_count,
         tool_error_rates: overall.tool_error_rates,
         hard_violations: overall.hard_violations,
         warnings: overall.warnings,
@@ -3482,5 +3569,46 @@ mod tests {
             .await;
         assert!(res.ok, "agent.turn failed: {:?}", res.output);
         assert_eq!(res.output["trace"]["trigger"], json!("agent_turn"));
+    }
+
+    #[test]
+    fn health_measures_both_local_and_server_endpoints_and_surfaces_sound_pack_barge_ins() {
+        // Reproduce a turn whose server EOS is dragged late (making server TTFA look fast at
+        // 1,620 ms) while local-VAD EOS -> first_audio exceeds the 2,200 ms budget (2,650 ms).
+        let mut t1 = classed_turn(1, TranscriptClass::He);
+        t1.trace.voice_model_id = Some("grok-voice-latest".into());
+        t1.trace.saw_input_transcript = true;
+        t1.trace.local_vad_eos_ms = Some(8_577);
+        t1.trace.server_vad_eos_ms = Some(9_607);
+        t1.trace.eos_drag_ms = Some(1_030);
+        t1.trace.first_audio_ms = Some(11_227);
+        t1.trace.sound_pack_barge_in = true;
+
+        // Negative control: fast turn with no Sound Pack barge-in.
+        let mut t2 = classed_turn(2, TranscriptClass::En);
+        t2.trace.voice_model_id = Some("grok-voice-latest".into());
+        t2.trace.saw_input_transcript = true;
+        t2.trace.local_vad_eos_ms = Some(2_000);
+        t2.trace.server_vad_eos_ms = Some(2_200);
+        t2.trace.eos_drag_ms = Some(200);
+        t2.trace.first_audio_ms = Some(3_100);
+
+        let card = evaluate_health_window(&[t1.finish("ok"), t2.finish("ok")], &[], None, 1.0);
+        // Server-preferred TTFA p95 (1,620 ms) stays under 2,500 ms, yet local TTFA p95 (2,650 ms)
+        // catches the hidden slow reply!
+        assert_eq!(card.ttfa_p95_ms, Some(1_620));
+        assert_eq!(card.local_ttfa_p95_ms, Some(2_650));
+        assert_eq!(card.slow_reply_count, 1);
+        assert_eq!(card.by_input_language["he"].slow_reply_count, 1);
+        assert_eq!(card.by_input_language["en"].slow_reply_count, 0);
+        assert!(
+            card.warnings.iter().any(|w| w.code == "local_ttfa_p95_slow"),
+            "expected local_ttfa_p95_slow warning: {:?}",
+            card.warnings
+        );
+        // Sound Pack local-VAD barge-in is counted independently of `first_audio_ms` / `barge_in_ms`.
+        assert_eq!(card.sound_pack_local_vad_barge_in_count, 1);
+        assert_eq!(card.by_input_language["he"].sound_pack_local_vad_barge_in_count, 1);
+        assert_eq!(card.by_input_language["en"].sound_pack_local_vad_barge_in_count, 0);
     }
 }

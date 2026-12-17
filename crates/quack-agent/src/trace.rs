@@ -289,6 +289,10 @@ pub struct TurnTrace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eos_drag_ms: Option<u64>,
     pub tool_call_ms: Option<u64>,
+    /// Elapsed ms between provider tool-call arguments completion on the wire and `response.done`
+    /// batch flush (separates upstream generation latency from local batch buffering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_buffer_wait_ms: Option<u64>,
     pub tool_done_ms: Option<u64>,
     pub first_frame_ms: Option<u64>,
     pub first_audio_ms: Option<u64>,
@@ -399,6 +403,10 @@ pub struct TurnTrace {
     pub wedged_resume_triggered: bool,
     #[serde(default)]
     pub barge_in_source: BargeInSource,
+    /// True when local neural VAD interrupted an active Sound Pack (`sound_stopped by=local_vad_barge_in`).
+    /// Tracked independently of `first_audio_ms` so active-pack stops stay visible in scorecards.
+    #[serde(default)]
+    pub sound_pack_barge_in: bool,
     #[serde(default)]
     pub local_barge_in_retracted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -566,6 +574,7 @@ impl ActiveTurnTimer {
                 end_of_speech_ms: None,
                 eos_drag_ms: None,
                 tool_call_ms: None,
+                tool_buffer_wait_ms: None,
                 tool_done_ms: None,
                 first_frame_ms: None,
                 first_audio_ms: None,
@@ -614,6 +623,7 @@ impl ActiveTurnTimer {
                 turn_complete_seen: false,
                 wedged_resume_triggered: false,
                 barge_in_source: BargeInSource::None,
+                sound_pack_barge_in: false,
                 local_barge_in_retracted: false,
                 barge_in_vad: None,
                 aec_erle_db: None,
@@ -1173,6 +1183,59 @@ impl TraceStore {
                         // Already flushed to the daily rotated archive before playback-tail drain
                         // completed; append the merged snapshot so ring eviction never loses it.
                         pending.push(merged_snapshot);
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if updated && persist_daily {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let persist = std::sync::Arc::clone(&self.persist);
+                handle.spawn_blocking(move || persist.flush_latest());
+            } else {
+                self.persist.flush_latest();
+            }
+        }
+        updated
+    }
+
+    /// Tag the most recent Sound Pack playback turn (within 120 s) when local neural VAD stops
+    /// active Sound Pack audio (`sound_stopped by=local_vad_barge_in`), keeping pack stops
+    /// visible in `TurnTrace` and health scorecards independently of `first_audio_ms`.
+    pub fn record_sound_pack_local_vad_barge_in(&self) -> bool {
+        let now = Utc::now();
+        let persist_daily = self.persist.jsonl_path.is_some();
+        let updated = {
+            let mut ring = self.persist.ring.lock().unwrap();
+            let mut updated_trace = None;
+            if let Some(trace) = ring.iter_mut().rev().find(|t| {
+                !t.sound_pack_barge_in
+                    && now
+                        .signed_duration_since(t.started_at)
+                        .num_seconds()
+                        .abs()
+                        <= 120
+                    && t.tools.iter().any(|tool| {
+                        tool.ok
+                            && matches!(
+                                tool.tool.as_str(),
+                                "sounds.play" | "sounds.replay" | "sounds.different"
+                            )
+                    })
+            }) {
+                trace.sound_pack_barge_in = true;
+                updated_trace = Some(trace.clone());
+            }
+            if let Some(snapshot) = updated_trace {
+                if persist_daily {
+                    let key = snapshot.key();
+                    let mut pending = self.persist.pending_daily.lock().unwrap();
+                    if let Some(trace) = pending.iter_mut().rev().find(|t| t.key() == key) {
+                        *trace = snapshot;
+                    } else {
+                        pending.push(snapshot);
                     }
                 }
                 true
@@ -2294,5 +2357,43 @@ mod tests {
             Some(tail),
             "archived playback-tail telemetry must survive ring eviction"
         );
+    }
+
+    #[test]
+    fn sound_pack_local_vad_barge_in_tags_only_recent_sound_play_turn() {
+        let store = TraceStore::new(8);
+        let mut non_sound = ActiveTurnTimer::start(1, 1);
+        non_sound.trace.tools.push(ToolTraceEntry {
+            tool: "clock.now".into(),
+            principal: "family_voice".into(),
+            action_summary: None,
+            status: Some("ok".into()),
+            started_ms: 100,
+            duration_ms: 5,
+            ok: true,
+        });
+        store.push(non_sound.finish("ok"));
+        assert!(
+            !store.record_sound_pack_local_vad_barge_in(),
+            "negative control: non-sound turns must not be tagged"
+        );
+
+        let mut sound_turn = ActiveTurnTimer::start(2, 2);
+        sound_turn.trace.tools.push(ToolTraceEntry {
+            tool: "sounds.play".into(),
+            principal: "family_voice".into(),
+            action_summary: Some("play".into()),
+            status: Some("ok".into()),
+            started_ms: 500,
+            duration_ms: 40,
+            ok: true,
+        });
+        store.push(sound_turn.finish("ok"));
+        assert!(store.record_sound_pack_local_vad_barge_in());
+        let recent = store.recent(2);
+        assert!(recent.iter().find(|t| t.turn_id == 2).unwrap().sound_pack_barge_in);
+        assert!(!recent.iter().find(|t| t.turn_id == 1).unwrap().sound_pack_barge_in);
+        // Second call does not double-tag an already-tagged turn.
+        assert!(!store.record_sound_pack_local_vad_barge_in());
     }
 }

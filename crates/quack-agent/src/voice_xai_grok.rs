@@ -368,6 +368,8 @@ struct GrokToolBatchState {
     pending_retired_anon_dones: u8,
     unanswered_call_ids: Vec<String>,
     buffered_tool_calls: Vec<VoiceEvent>,
+    first_buffered_tool_at: Option<Instant>,
+    last_tool_buffer_wait_ms: Option<u64>,
     continuation: Option<ToolReplyPlan>,
 }
 
@@ -397,6 +399,7 @@ impl GrokToolBatchState {
     fn clear_batch_buffers(&mut self) {
         self.unanswered_call_ids.clear();
         self.buffered_tool_calls.clear();
+        self.first_buffered_tool_at = None;
         self.continuation = None;
     }
 
@@ -610,6 +613,7 @@ impl GrokToolBatchState {
                 self.unanswered_call_ids.push(call_id.clone());
             }
             if self.live_response_in_progress() {
+                self.first_buffered_tool_at.get_or_insert_with(Instant::now);
                 self.buffered_tool_calls.push(ev);
                 return None;
             }
@@ -660,6 +664,15 @@ impl GrokToolBatchState {
         self.lifecycle = ResponseLifecycle::Idle;
         self.pending_retired_anon_dones = 0;
         let flushed = std::mem::take(&mut self.buffered_tool_calls);
+        if let Some(first_at) = self.first_buffered_tool_at.take()
+            && !flushed.is_empty()
+        {
+            let wait_ms = first_at.elapsed().as_millis() as u64;
+            self.last_tool_buffer_wait_ms = Some(
+                self.last_tool_buffer_wait_ms
+                    .map_or(wait_ms, |prev| prev.max(wait_ms)),
+            );
+        }
         let ready = self.take_ready_continuation();
         (flushed, ready, false)
     }
@@ -1261,6 +1274,14 @@ fn parse_grok_frame_with_state(
 
 #[async_trait]
 impl VoiceSession for GrokRealtimeVoiceSession {
+    fn take_tool_buffer_wait_ms(&self) -> Option<u64> {
+        self.tool_batch
+            .lock()
+            .unwrap()
+            .last_tool_buffer_wait_ms
+            .take()
+    }
+
     fn backend_name(&self) -> &'static str {
         "xai-grok-realtime-ws"
     }
@@ -4198,6 +4219,69 @@ mod tests {
                 < Duration::from_millis(crate::voice::room::MAX_RECOGNITION_WAIT_MS),
             "held words must reach the bridge before it closes the silent reply as unrecognized"
         );
+
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grok_measures_tool_buffer_wait_between_arguments_done_and_response_done() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            send_grok_frames(
+                &mut ws,
+                &[json!({"type": "input_audio_buffer.speech_started", "item_id": "s_buf"})],
+            )
+            .await;
+            let _ = ready_rx.await;
+            send_grok_frames(
+                &mut ws,
+                &[
+                    json!({"type": "response.created", "response": {"id": "r_buf"}}),
+                    json!({
+                        "type": "response.function_call_arguments.done",
+                        "response_id": "r_buf",
+                        "call_id": "fc_buf_1",
+                        "name": "sounds",
+                        "arguments": "{\"subject\":\"cow\"}"
+                    }),
+                ],
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            send_grok_frames(
+                &mut ws,
+                &[json!({
+                    "type": "response.done",
+                    "response": {"id": "r_buf", "status": "completed", "output": [{"type": "function_call", "call_id": "fc_buf_1"}]}
+                })],
+            )
+            .await;
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::InputSpeechStarted
+        ));
+        let _ = ready_tx.send(());
+        let ev = next_ev(&session).await;
+        assert!(matches!(ev, VoiceEvent::ToolCall { ref call_id, .. } if call_id == "fc_buf_1"));
+        let wait_ms = session
+            .take_tool_buffer_wait_ms()
+            .expect("buffered tool call must report wire-to-flush buffer wait");
+        assert!(
+            wait_ms >= 50 && wait_ms < 2_000,
+            "expected ~80ms buffer wait, got {wait_ms}ms"
+        );
+        // Draining clears the measurement for the next turn.
+        assert_eq!(session.take_tool_buffer_wait_ms(), None);
 
         session.close().await.unwrap();
         server.await.unwrap();

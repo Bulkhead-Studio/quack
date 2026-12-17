@@ -3113,6 +3113,12 @@ impl Core {
         );
         self.d.player.stop(sid);
         self.quack.runtime().ctx.sounds.stop_audio();
+        let _ = self
+            .quack
+            .runtime()
+            .ctx
+            .traces
+            .record_sound_pack_local_vad_barge_in();
         self.quack.mark_ui_dirty();
         self.mic_pause_started_at = None;
         self.vad.reset();
