@@ -4413,6 +4413,15 @@ fn handle_youtube_lounge_get(state: &Arc<CompanionState>) -> HttpResponse {
     let dial_name = status
         .dial_name
         .unwrap_or_else(|| state.config.friendly_name.clone());
+    let health = status.health.unwrap_or_else(|| {
+        if status.connected {
+            "connected".to_string()
+        } else if status.failure_streak >= 2 {
+            "unavailable".to_string()
+        } else {
+            "connecting".to_string()
+        }
+    });
     HttpResponse::json(
         "200 OK",
         json!({
@@ -4421,6 +4430,9 @@ fn handle_youtube_lounge_get(state: &Arc<CompanionState>) -> HttpResponse {
             "screen_id": status.screen_id,
             "pairing_code": status.pairing_code,
             "connected": status.connected,
+            "health": health,
+            "last_error_status": status.last_error_status,
+            "failure_streak": status.failure_streak,
         }),
     )
 }
@@ -14777,8 +14789,11 @@ mod tests {
         let rt = QuackRuntime::new(QuackRuntimeConfig::new(&state_dir)).unwrap();
 
         let fixture_lt = "lounge-tok-99";
+        let fixture_b64 = "demo+with/slash==";
         let creds = crate::youtube::YouTubeLoungeScreenCredentials {
             screen_id: "screen-kitchen-01".into(),
+            screen_id_secret: Some(fixture_b64.into()),
+            secret_negotiated: true,
             lounge_token: fixture_lt.into(),
             pairing_code: Some("123456789012".into()),
             expiration_unix_ms: Some(9_999_999_999_000),
@@ -14867,8 +14882,11 @@ mod tests {
         assert_eq!(member_resp.status().as_u16(), 200);
         let raw_member = member_resp.text().await.unwrap();
         assert!(
-            !raw_member.contains("lounge_token") && !raw_member.contains(fixture_lt),
-            "GET /api/youtube/lounge must NEVER leak lounge_token: {raw_member}"
+            !raw_member.contains("lounge_token")
+                && !raw_member.contains(fixture_lt)
+                && !raw_member.contains("screen_id_secret")
+                && !raw_member.contains(fixture_b64),
+            "GET /api/youtube/lounge must NEVER leak lounge_token or screen_id_secret: {raw_member}"
         );
         let member_json: Value = serde_json::from_str(&raw_member).unwrap();
         assert_eq!(member_json["ok"], true);
@@ -14876,8 +14894,34 @@ mod tests {
         assert_eq!(member_json["screen_id"], "screen-kitchen-01");
         assert_eq!(member_json["pairing_code"], "123 456 789 012");
         assert_eq!(member_json["connected"], false);
+        assert_eq!(member_json["health"], "connecting");
 
-        // 3. Live Lounge status update reflects dial_name, formatted code, and connected=true.
+        // 3. Sustained denial surfaces unavailable health while keeping secrets private.
+        rt.ctx
+            .youtube
+            .set_lounge_public_status(crate::youtube::YouTubeLoungePublicStatus {
+                dial_name: Some("QuackKitchen".into()),
+                screen_id: Some("screen-kitchen-01".into()),
+                pairing_code: Some("987654321012".into()),
+                connected: false,
+                health: Some("unavailable".into()),
+                last_error_status: Some(403),
+                failure_streak: 4,
+            });
+        let denied_resp = client
+            .get(format!("{base}/api/youtube/lounge"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_resp.status().as_u16(), 200);
+        let denied_json: Value = serde_json::from_str(&denied_resp.text().await.unwrap()).unwrap();
+        assert_eq!(denied_json["connected"], false);
+        assert_eq!(denied_json["health"], "unavailable");
+        assert_eq!(denied_json["last_error_status"], 403);
+        assert_eq!(denied_json["failure_streak"], 4);
+
+        // 4. Live Lounge status update reflects dial_name, formatted code, and connected=true.
         rt.ctx
             .youtube
             .set_lounge_public_status(crate::youtube::YouTubeLoungePublicStatus {
@@ -14885,6 +14929,9 @@ mod tests {
                 screen_id: Some("screen-kitchen-01".into()),
                 pairing_code: Some("987654321012".into()),
                 connected: true,
+                health: None,
+                last_error_status: Some(403),
+                failure_streak: 4,
             });
         let owner_resp = client
             .get(format!("{base}/api/youtube/lounge"))
@@ -14894,13 +14941,20 @@ mod tests {
             .unwrap();
         assert_eq!(owner_resp.status().as_u16(), 200);
         let raw_owner = owner_resp.text().await.unwrap();
-        assert!(!raw_owner.contains("lounge_token"));
+        assert!(
+            !raw_owner.contains("lounge_token")
+                && !raw_owner.contains("screen_id_secret")
+                && !raw_owner.contains(fixture_b64)
+        );
         let owner_json: Value = serde_json::from_str(&raw_owner).unwrap();
         assert_eq!(owner_json["ok"], true);
         assert_eq!(owner_json["dial_name"], "QuackKitchen");
         assert_eq!(owner_json["screen_id"], "screen-kitchen-01");
         assert_eq!(owner_json["pairing_code"], "987 654 321 012");
         assert_eq!(owner_json["connected"], true);
+        assert_eq!(owner_json["health"], "connected");
+        assert_eq!(owner_json["last_error_status"], Value::Null);
+        assert_eq!(owner_json["failure_streak"], 0);
 
         handle.shutdown();
     }

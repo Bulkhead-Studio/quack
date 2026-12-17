@@ -5436,10 +5436,16 @@ impl YouTubeService {
         )
     }
 
-    /// Generate a fresh YouTube Lounge `screenId`.
-    pub async fn lounge_generate_screen_id(&self) -> Result<String, String> {
+    /// Generate a fresh YouTube Lounge `screenId` together with its `screenIdSecret`
+    /// (`GET /api/lounge/pairing/generate_screen_id?enable_screen_id_secret_generation=true`).
+    /// Accepts both the current JSON `{screenId, screenIdSecret}` response and legacy plain-text IDs.
+    pub async fn lounge_generate_screen_id_with_secret(
+        &self,
+    ) -> Result<(String, Option<String>), String> {
         let clean_base = self.innertube_base_url.trim_end_matches('/');
-        let url = format!("{clean_base}/api/lounge/pairing/generate_screen_id");
+        let url = format!(
+            "{clean_base}/api/lounge/pairing/generate_screen_id?enable_screen_id_secret_generation=true"
+        );
         let resp = self
             .http
             .get(&url)
@@ -5451,11 +5457,41 @@ impl YouTubeService {
             return Err(format!("lounge generate_screen_id HTTP {}", resp.status()));
         }
         let body = read_bounded_text(resp, 4096, "lounge generate_screen_id").await?;
-        let screen_id = body.trim().to_string();
-        if !is_valid_lounge_token(&screen_id) {
+        let trimmed = body.trim();
+        if trimmed.starts_with('{') {
+            let val: Value = serde_json::from_str(trimmed)
+                .map_err(|_| "invalid lounge generate_screen_id JSON".to_string())?;
+            let screen_id = val
+                .get("screenId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| is_valid_lounge_token(s))
+                .ok_or_else(|| "invalid lounge screenId returned".to_string())?
+                .to_string();
+            let secret = match val.get("screenIdSecret") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| is_valid_lounge_screen_id_secret(s))
+                        .ok_or_else(|| "invalid lounge screenIdSecret returned".to_string())?;
+                    Some(s.to_string())
+                }
+            };
+            return Ok((screen_id, secret));
+        }
+        if !is_valid_lounge_token(trimmed) {
             return Err("invalid lounge screen_id returned".into());
         }
-        Ok(screen_id)
+        Ok((trimmed.to_string(), None))
+    }
+
+    /// Generate a fresh YouTube Lounge `screenId`.
+    pub async fn lounge_generate_screen_id(&self) -> Result<String, String> {
+        self.lounge_generate_screen_id_with_secret()
+            .await
+            .map(|(screen_id, _)| screen_id)
     }
 
     /// Fetch or refresh a `loungeToken` for `screen_id`.
@@ -5525,6 +5561,17 @@ impl YouTubeService {
             .pairing_code
             .as_deref()
             .and_then(format_lounge_pairing_code);
+        status.health = Some(if status.connected {
+            status.last_error_status = None;
+            status.failure_streak = 0;
+            "connected".to_string()
+        } else {
+            match status.health.as_deref() {
+                Some("unavailable") => "unavailable".to_string(),
+                _ if status.failure_streak >= 2 => "unavailable".to_string(),
+                _ => "connecting".to_string(),
+            }
+        });
         *self.lounge_status.lock().unwrap() = status;
     }
 
@@ -5536,10 +5583,29 @@ impl YouTubeService {
         lounge_token: &str,
         screen_name: &str,
     ) -> Result<String, String> {
+        self.lounge_get_pairing_code_with_secret(screen_id, lounge_token, screen_name, None)
+            .await
+    }
+
+    /// Request a 12-digit `"Link with TV code"` including the URL-encoded `screenIdSecret`
+    /// required by YouTube Lounge since mid-December 2026.
+    pub async fn lounge_get_pairing_code_with_secret(
+        &self,
+        screen_id: &str,
+        lounge_token: &str,
+        screen_name: &str,
+        screen_id_secret: Option<&str>,
+    ) -> Result<String, String> {
         let sid = screen_id.trim();
         let tok = lounge_token.trim();
         if !is_valid_lounge_token(sid) || !is_valid_lounge_token(tok) {
             return Err("invalid lounge screen_id or lounge_token".into());
+        }
+        let secret = screen_id_secret.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sec) = secret
+            && !is_valid_lounge_screen_id_secret(sec)
+        {
+            return Err("invalid lounge screen_id_secret".into());
         }
         let clean_name = {
             let s = sanitize_text(screen_name.trim(), 64);
@@ -5551,13 +5617,18 @@ impl YouTubeService {
         };
         let clean_base = self.innertube_base_url.trim_end_matches('/');
         let url = format!("{clean_base}/api/lounge/pairing/get_pairing_code?ctx=pair");
-        let body = form_encode(&[
+        let mut pairs = vec![
             ("access_type", "permanent"),
             ("app", "lb-v4"),
             ("lounge_token", tok),
             ("screen_id", sid),
             ("screen_name", &clean_name),
-        ]);
+        ];
+        if let Some(sec) = secret {
+            pairs.push(("screenIdSecret", sec));
+            pairs.push(("enforce_screen_id_secret_validation", "true"));
+        }
+        let body = form_encode(&pairs);
         let resp = self
             .http
             .post(&url)
@@ -5625,8 +5696,28 @@ impl YouTubeService {
         device_id: &str,
         screen_name: &str,
     ) -> Result<(YouTubeLoungeBindSession, Vec<YouTubeLoungeCommand>), String> {
+        self.lounge_bind_open_with_secret(screen_id, lounge_token, device_id, screen_name, None)
+            .await
+    }
+
+    /// Open a YouTube Lounge BrowserChannel bind session (`POST /api/lounge/bc/bind`), attaching
+    /// URL-encoded `screenIdSecret` when available.
+    pub async fn lounge_bind_open_with_secret(
+        &self,
+        screen_id: &str,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        screen_id_secret: Option<&str>,
+    ) -> Result<(YouTubeLoungeBindSession, Vec<YouTubeLoungeCommand>), String> {
+        let secret = screen_id_secret.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sec) = secret
+            && !is_valid_lounge_screen_id_secret(sec)
+        {
+            return Err("invalid lounge screen_id_secret".into());
+        }
         let clean_base = self.innertube_base_url.trim_end_matches('/');
-        let query = form_encode(&[
+        let mut pairs = vec![
             ("device", "LOUNGE_SCREEN"),
             ("id", device_id),
             ("name", screen_name),
@@ -5638,7 +5729,12 @@ impl YouTubeService {
             ("CVER", "1"),
             ("capabilities", "que,mus,dsp"),
             ("t", "1"),
-        ]);
+        ];
+        if let Some(sec) = secret {
+            pairs.push(("screenIdSecret", sec));
+            pairs.push(("enforce_screen_id_secret_validation", "true"));
+        }
+        let query = form_encode(&pairs);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
         let resp = self
             .http
@@ -5652,8 +5748,17 @@ impl YouTubeService {
             .send()
             .await
             .map_err(|e| format!("lounge bc/bind open error: {}", e.without_url()))?;
-        if !resp.status().is_success() {
-            return Err(format!("lounge bc/bind open HTTP {}", resp.status()));
+        let status = resp.status();
+        if !status.is_success() {
+            if status.as_u16() == 403
+                && let Ok(err_body) = read_bounded_text(resp, 4096, "lounge bc/bind open err").await
+                && err_body.to_ascii_lowercase().contains("screen id secret")
+            {
+                return Err(format!(
+                    "lounge bc/bind open HTTP {status} (screen_id_secret_invalid)"
+                ));
+            }
+            return Err(format!("lounge bc/bind open HTTP {status}"));
         }
         let _ = screen_id;
         let text = read_bounded_text(resp, MAX_YOUTUBE_JSON_BYTES, "lounge bc/bind open").await?;
@@ -5697,9 +5802,37 @@ impl YouTubeService {
         screen_name: &str,
         connect_timeout: Duration,
     ) -> Result<LoungeStreamOpen, String> {
+        self.lounge_bind_stream_open_with_secret(
+            session,
+            lounge_token,
+            device_id,
+            screen_name,
+            None,
+            connect_timeout,
+        )
+        .await
+    }
+
+    /// Open a persistent chunked `GET /api/lounge/bc/bind` BrowserChannel stream with URL-encoded
+    /// `screenIdSecret` when available.
+    pub async fn lounge_bind_stream_open_with_secret(
+        &self,
+        session: &YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        screen_id_secret: Option<&str>,
+        connect_timeout: Duration,
+    ) -> Result<LoungeStreamOpen, String> {
+        let secret = screen_id_secret.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sec) = secret
+            && !is_valid_lounge_screen_id_secret(sec)
+        {
+            return Err("invalid lounge screen_id_secret".into());
+        }
         let clean_base = self.innertube_base_url.trim_end_matches('/');
         let aid_str = session.next_aid.to_string();
-        let query = form_encode(&[
+        let mut pairs = vec![
             ("device", "LOUNGE_SCREEN"),
             ("id", device_id),
             ("name", screen_name),
@@ -5714,7 +5847,12 @@ impl YouTubeService {
             ("gsessionid", &session.gsessionid),
             ("TYPE", "xmlhttp"),
             ("t", "1"),
-        ]);
+        ];
+        if let Some(sec) = secret {
+            pairs.push(("screenIdSecret", sec));
+            pairs.push(("enforce_screen_id_secret_validation", "true"));
+        }
+        let query = form_encode(&pairs);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
         let resp = tokio::time::timeout(
             connect_timeout,
@@ -5825,10 +5963,45 @@ impl YouTubeService {
         list_id: Option<&str>,
         buffering: bool,
     ) -> Result<(), LoungePostError> {
+        self.lounge_post_now_playing_state_with_secret(
+            session,
+            lounge_token,
+            device_id,
+            screen_name,
+            None,
+            state,
+            list_id,
+            buffering,
+        )
+        .await
+    }
+
+    /// Post `nowPlaying` + `onStateChange` back to the mobile YouTube Lounge session with
+    /// URL-encoded `screenIdSecret` when available.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lounge_post_now_playing_state_with_secret(
+        &self,
+        session: &mut YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        screen_id_secret: Option<&str>,
+        state: &YouTubePlaybackState,
+        list_id: Option<&str>,
+        buffering: bool,
+    ) -> Result<(), LoungePostError> {
+        let secret = screen_id_secret.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sec) = secret
+            && !is_valid_lounge_screen_id_secret(sec)
+        {
+            return Err(LoungePostError::Transport(
+                "invalid lounge screen_id_secret".into(),
+            ));
+        }
         let clean_base = self.innertube_base_url.trim_end_matches('/');
         let next_rid = session.rid;
         let rid_str = next_rid.to_string();
-        let query = form_encode(&[
+        let mut pairs = vec![
             ("device", "LOUNGE_SCREEN"),
             ("id", device_id),
             ("name", screen_name),
@@ -5841,7 +6014,12 @@ impl YouTubeService {
             ("gsessionid", &session.gsessionid),
             ("CVER", "1"),
             ("t", "1"),
-        ]);
+        ];
+        if let Some(sec) = secret {
+            pairs.push(("screenIdSecret", sec));
+            pairs.push(("enforce_screen_id_secret_validation", "true"));
+        }
+        let query = form_encode(&pairs);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
         let mut draft = session.clone();
         let body = build_lounge_now_playing_form(&mut draft, state, list_id, buffering);
@@ -5878,10 +6056,43 @@ impl YouTubeService {
         volume: u8,
         muted: bool,
     ) -> Result<(), LoungePostError> {
+        self.lounge_post_volume_with_secret(
+            session,
+            lounge_token,
+            device_id,
+            screen_name,
+            None,
+            volume,
+            muted,
+        )
+        .await
+    }
+
+    /// Post `onVolumeChanged` back to the mobile YouTube Lounge session with URL-encoded
+    /// `screenIdSecret` when available.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn lounge_post_volume_with_secret(
+        &self,
+        session: &mut YouTubeLoungeBindSession,
+        lounge_token: &str,
+        device_id: &str,
+        screen_name: &str,
+        screen_id_secret: Option<&str>,
+        volume: u8,
+        muted: bool,
+    ) -> Result<(), LoungePostError> {
+        let secret = screen_id_secret.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sec) = secret
+            && !is_valid_lounge_screen_id_secret(sec)
+        {
+            return Err(LoungePostError::Transport(
+                "invalid lounge screen_id_secret".into(),
+            ));
+        }
         let clean_base = self.innertube_base_url.trim_end_matches('/');
         let next_rid = session.rid;
         let rid_str = next_rid.to_string();
-        let query = form_encode(&[
+        let mut pairs = vec![
             ("device", "LOUNGE_SCREEN"),
             ("id", device_id),
             ("name", screen_name),
@@ -5894,7 +6105,12 @@ impl YouTubeService {
             ("gsessionid", &session.gsessionid),
             ("CVER", "1"),
             ("t", "1"),
-        ]);
+        ];
+        if let Some(sec) = secret {
+            pairs.push(("screenIdSecret", sec));
+            pairs.push(("enforce_screen_id_secret_validation", "true"));
+        }
+        let query = form_encode(&pairs);
         let url = format!("{clean_base}/api/lounge/bc/bind?{query}");
         let mut draft = session.clone();
         let body = build_lounge_volume_form(&mut draft, volume, muted);
@@ -7598,6 +7814,12 @@ async fn resolve_opus_with_yt_dlp_cmd(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct YouTubeLoungeScreenCredentials {
     pub screen_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_id_secret: Option<String>,
+    /// True once registered through `enable_screen_id_secret_generation=true` so legacy
+    /// secretless files migrate once without causing refresh loops against secretless servers.
+    #[serde(default)]
+    pub secret_negotiated: bool,
     pub lounge_token: String,
     pub pairing_code: Option<String>,
     pub expiration_unix_ms: Option<u64>,
@@ -7605,14 +7827,25 @@ pub struct YouTubeLoungeScreenCredentials {
     pub pairing_code_fetched_unix_ms: Option<u64>,
 }
 
-/// Public, non-secret YouTube Lounge screen status exposed to UI & Companion API.
-/// By design, this struct never contains `lounge_token`.
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Public, non-secret YouTube Lounge screen status exposed to UI, Companion API, and diagnostics.
+/// By design, this struct never contains `lounge_token` or `screen_id_secret`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct YouTubeLoungePublicStatus {
     pub dial_name: Option<String>,
     pub screen_id: Option<String>,
     pub pairing_code: Option<String>,
     pub connected: bool,
+    /// `"connected"` | `"connecting"` | `"unavailable"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failure_streak: u32,
 }
 
 /// Normalize a raw 12-digit (or 9-digit) YouTube Lounge TV pairing code into `XXX XXX XXX XXX`.
@@ -7964,6 +8197,13 @@ fn is_valid_lounge_token(s: &str) -> bool {
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+pub fn is_valid_lounge_screen_id_secret(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
 }
 
 /// Incrementally drain all complete YouTube BrowserChannel frames (`<len>\n<json>` or standalone
@@ -11452,6 +11692,154 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(code, "987 654 321 012");
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn lounge_secret_generation_and_percent_encoding_cover_base64_specials() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fixture_b64 = "Ab+Cd/Ef==Gh+Ij/Kl==";
+        let encoded_val = pct_encode(fixture_b64);
+        assert!(
+            encoded_val.contains("%2B")
+                && encoded_val.contains("%2F")
+                && encoded_val.contains("%3D")
+        );
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first = req.lines().next().unwrap_or("").to_string();
+                captured_srv.lock().unwrap().push(req.clone());
+                let (status, ctype, body) =
+                    if first.starts_with("GET /api/lounge/pairing/generate_screen_id") {
+                        assert!(first.contains("enable_screen_id_secret_generation=true"));
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({
+                                "screenId": "scr-v2-64chars",
+                                "screenIdSecret": fixture_b64,
+                            })
+                            .to_string(),
+                        )
+                    } else if first.starts_with("POST /api/lounge/pairing/get_pairing_code") {
+                        ("200 OK", "text/plain", "111222333444".to_string())
+                    } else if first.starts_with("POST /api/lounge/bc/bind") && req.contains("count=0")
+                    {
+                        let frame = "[[0,[\"c\",\"sid-sec\",\"\",8]],[1,[\"S\",\"gs-sec\"]]]";
+                        ("200 OK", "text/plain", format!("{}\n{}", frame.len(), frame))
+                    } else {
+                        ("200 OK", "text/plain", String::new())
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap();
+        let (sid, sec) = yt.lounge_generate_screen_id_with_secret().await.unwrap();
+        assert_eq!(sid, "scr-v2-64chars");
+        assert_eq!(sec.as_deref(), Some(fixture_b64));
+
+        let code = yt
+            .lounge_get_pairing_code_with_secret(&sid, "tok-99", "QuackKitchen", sec.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(code, "111 222 333 444");
+
+        let (mut session, _) = yt
+            .lounge_bind_open_with_secret(&sid, "tok-99", "dev-1", "QuackKitchen", sec.as_deref())
+            .await
+            .unwrap();
+        let stream = yt
+            .lounge_bind_stream_open_with_secret(
+                &session,
+                "tok-99",
+                "dev-1",
+                "QuackKitchen",
+                sec.as_deref(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(stream, LoungeStreamOpen::Connected(_)));
+        yt.lounge_post_volume_with_secret(
+            &mut session,
+            "tok-99",
+            "dev-1",
+            "QuackKitchen",
+            sec.as_deref(),
+            40,
+            false,
+        )
+        .await
+        .unwrap();
+        let _ = srv.await;
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 5);
+        for req in &reqs[1..] {
+            assert!(
+                req.contains(&format!("screenIdSecret={encoded_val}")),
+                "request missing percent-encoded screenIdSecret: {req}"
+            );
+            assert!(
+                req.contains("enforce_screen_id_secret_validation=true"),
+                "request missing enforce_screen_id_secret_validation=true: {req}"
+            );
+            assert!(
+                !req.contains(fixture_b64),
+                "raw unencoded base64 '+'/'/'/'=' must never appear in wire request: {req}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lounge_bind_open_tags_screen_id_secret_403_without_leaking_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "<HTML><HEAD><TITLE>Invalid or missing screen id secret.</TITLE></HEAD></HTML>";
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap();
+        let err = yt
+            .lounge_bind_open_with_secret("scr-old", "tok-99", "dev-1", "Quack", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 403"), "err={err}");
+        assert!(err.contains("screen_id_secret_invalid"), "err={err}");
+        assert!(!err.contains("<HTML>"), "raw HTML must not enter error string: {err}");
         let _ = srv.await;
     }
 }

@@ -3536,6 +3536,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "picture_creation": c.canvas.picture_stats(),
                         "session": c.sessions.status(),
                         "api_usage": c.api_usage.summary(),
+                        "youtube_lounge": c.youtube.lounge_public_status(),
                     }))
                 }
             },
