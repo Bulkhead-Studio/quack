@@ -13,7 +13,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -28,8 +28,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::voice::{
-    DEFAULT_UPLINK_BATCH_MS, PcmUplinkBatcher, ToolDefinition, VoiceEvent, VoiceSession,
-    VoiceSessionConfig, ensure_rustls_crypto_provider,
+    DEFAULT_UPLINK_BATCH_MS, PcmUplinkBatcher, ToolDefinition, ToolReplyPlan, VoiceEvent,
+    VoiceSession, VoiceSessionConfig, ensure_rustls_crypto_provider, prompts,
 };
 use crate::xai_auth::{
     XAI_API_BASE_URL, XaiAuthError, XaiFlockRefreshHook,
@@ -197,8 +197,9 @@ GROK VOICE STYLE & TOOL DISCIPLINE:
 - Use a warm, lively voice. Give the answer first in one short sentence unless asked for detail.
 - Call tools SILENTLY first with ZERO pre-tool filler (never say \"Checking\", \"Let me check\", \"One moment\", or \"בודק את זה\" before invoking a tool).
 - For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
-- When `sounds` returns `status: \"playing\"`, `\"replaying\"`, or `\"playing_alternate\"`, ALWAYS speak ONLY the exact 2-3 word `lead_in` (or a 2-3 word lead-in naming the subject in the user's language, e.g. \"Here's a cat.\" or \"הנה חתול.\") and stop immediately so the real audio clip plays right after your voice. Never imitate the animal/object sound yourself (no \"Meow\", \"Woof\", or \"מיאו\") and NEVER add cheerleader sign-offs or extra filler such as \"Enjoy!\", \"Listen!\", \"Here you go!\", \"תהנו!\", or \"שימו לב!\".";
-    let trimmed = base_instruction.trim();
+- Avoid sign-offs and filler such as \"Enjoy!\", \"תהנו!\" or \"שימו לב!\".
+- The device introduces and plays successful sounds locally. Do not repeat the introduction or imitate the sound. When a second question needs an answer, speak only that answer.";
+    let trimmed = crate::prompt::with_device_sounds(base_instruction.trim());
     format!("{}\n\n{grok_discipline}\n\n{trimmed}", crate::prompt::LIVE_TURN_RULES)
 }
 
@@ -354,7 +355,7 @@ enum ResponseLifecycle {
 ///    `response.done`, guaranteeing every sibling ID is already registered before the voice bridge
 ///    calls `has_pending_batch_siblings(...)` (no solo `conversation_end(not_addressed)` deadlock
 ///    and no premature `QuackVoicePauseMic`).
-/// 2. Continuation (`response.create` or silent `TurnComplete`) waits until BOTH `response.done`
+/// 2. Continuation (remote, local or silent) waits until BOTH `response.done`
 ///    has arrived AND every parallel `function_call` in that response is answered or settled.
 /// 3. Server barge-in (`input_audio_buffer.speech_started`), local `interrupt()` (including during
 ///    the `response.create -> response.created` RTT), or aborted `response.done` retires stale
@@ -367,9 +368,7 @@ struct GrokToolBatchState {
     pending_retired_anon_dones: u8,
     unanswered_call_ids: Vec<String>,
     buffered_tool_calls: Vec<VoiceEvent>,
-    continuation_pending: bool,
-    all_outputs_silent: bool,
-    submitted_count: usize,
+    continuation: Option<ToolReplyPlan>,
 }
 
 impl GrokToolBatchState {
@@ -398,9 +397,7 @@ impl GrokToolBatchState {
     fn clear_batch_buffers(&mut self) {
         self.unanswered_call_ids.clear();
         self.buffered_tool_calls.clear();
-        self.continuation_pending = false;
-        self.all_outputs_silent = true;
-        self.submitted_count = 0;
+        self.continuation = None;
     }
 
     fn live_response_in_progress(&self) -> bool {
@@ -602,6 +599,7 @@ impl GrokToolBatchState {
             ev,
             VoiceEvent::AudioPcm24k(_)
                 | VoiceEvent::OutputTranscript(_)
+                | VoiceEvent::ToolSpeechBlocked
                 | VoiceEvent::ToolCall { .. }
         ) && self.should_drop_response_event(response_id)
         {
@@ -611,9 +609,6 @@ impl GrokToolBatchState {
             if !self.unanswered_call_ids.iter().any(|id| id == call_id) {
                 self.unanswered_call_ids.push(call_id.clone());
             }
-            if self.submitted_count == 0 && !self.continuation_pending {
-                self.all_outputs_silent = true;
-            }
             if self.live_response_in_progress() {
                 self.buffered_tool_calls.push(ev);
                 return None;
@@ -622,24 +617,29 @@ impl GrokToolBatchState {
         Some(ev)
     }
 
-    /// Record one submitted tool response batch; returns `Some((all_silent, interrupt_epoch))`
-    /// when BOTH `response.done` has arrived AND every sibling call in the batch is answered.
-    fn record_responses(&mut self, entries: &[(String, bool)]) -> Option<(bool, u64)> {
-        for (call_id, silent) in entries {
-            self.unanswered_call_ids.retain(|id| id != call_id);
-            if self.submitted_count == 0 {
-                self.all_outputs_silent = *silent;
-            } else {
-                self.all_outputs_silent &= *silent;
-            }
-            self.submitted_count = self.submitted_count.saturating_add(1);
+    /// Fold sibling results in order. A substantive question always needs
+    /// the provider. A silent acknowledgement never displaces a sound.
+    fn record_responses(
+        &mut self,
+        call_ids: &[String],
+        plan: ToolReplyPlan,
+    ) -> Option<(ToolReplyPlan, u64)> {
+        if !self
+            .unanswered_call_ids
+            .iter()
+            .any(|id| call_ids.contains(id))
+        {
+            return None; // Interrupted, already settled, or superseded while sending.
         }
-        self.continuation_pending = true;
-        self.take_ready_continuation()
+        self.continuation = Some(match (self.continuation.take(), plan) {
+            (Some(ToolReplyPlan::Continue), _) => ToolReplyPlan::Continue,
+            (Some(previous), ToolReplyPlan::Silent) => previous,
+            (_, plan) => plan,
+        });
+        self.settle_cancelled(call_ids)
     }
 
-    /// Mark cancelled tool IDs settled; returns `Some((all_silent, interrupt_epoch))` if ready.
-    fn settle_cancelled(&mut self, call_ids: &[String]) -> Option<(bool, u64)> {
+    fn settle_cancelled(&mut self, call_ids: &[String]) -> Option<(ToolReplyPlan, u64)> {
         self.unanswered_call_ids
             .retain(|id| !call_ids.contains(id));
         self.take_ready_continuation()
@@ -648,7 +648,10 @@ impl GrokToolBatchState {
     /// Mark live `response.done` received; returns `(flushed_tool_calls, ready_continuation, was_aborted)`.
     /// On an aborted (`cancelled` / `failed` / `incomplete` or barged-in) response, drops all
     /// buffered calls and resets the batch so no stale tool call, `TurnComplete`, or `response.create` fires.
-    fn on_response_done(&mut self, aborted: bool) -> (Vec<VoiceEvent>, Option<(bool, u64)>, bool) {
+    fn on_response_done(
+        &mut self,
+        aborted: bool,
+    ) -> (Vec<VoiceEvent>, Option<(ToolReplyPlan, u64)>, bool) {
         if aborted || self.is_aborted() {
             self.lifecycle = ResponseLifecycle::Idle;
             self.clear_batch_buffers();
@@ -661,20 +664,16 @@ impl GrokToolBatchState {
         (flushed, ready, false)
     }
 
-    fn take_ready_continuation(&mut self) -> Option<(bool, u64)> {
-        if self.continuation_pending
-            && !self.live_response_in_progress()
-            && !self.is_aborted()
-            && self.unanswered_call_ids.is_empty()
+    fn take_ready_continuation(&mut self) -> Option<(ToolReplyPlan, u64)> {
+        if self.live_response_in_progress()
+            || self.is_aborted()
+            || !self.unanswered_call_ids.is_empty()
         {
-            let all_silent = self.all_outputs_silent;
-            self.continuation_pending = false;
-            self.all_outputs_silent = true;
-            self.submitted_count = 0;
-            Some((all_silent, self.interrupt_epoch))
-        } else {
-            None
+            return None;
         }
+        self.continuation
+            .take()
+            .map(|plan| (plan, self.interrupt_epoch))
     }
 
     fn has_pending_siblings(&self, call_ids: &[&str]) -> bool {
@@ -720,6 +719,7 @@ pub struct GrokRealtimeVoiceSession {
     batcher: Mutex<PcmUplinkBatcher>,
     pending_events: Mutex<VecDeque<VoiceEvent>>,
     pending_notify: Notify,
+    device_prompts: AtomicU64,
     seen_tool_calls: Mutex<HashSet<String>>,
     tool_batch: std::sync::Mutex<GrokToolBatchState>,
     input_asr: std::sync::Mutex<GrokInputAsrState>,
@@ -871,6 +871,7 @@ impl GrokRealtimeVoiceSession {
                     batcher: Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
                     pending_events: Mutex::new(queued),
                     pending_notify: Notify::new(),
+                    device_prompts: AtomicU64::new(0),
                     seen_tool_calls: Mutex::new(seen_tools),
                     tool_batch: std::sync::Mutex::new(GrokToolBatchState::default()),
                     input_asr: std::sync::Mutex::new(GrokInputAsrState::default()),
@@ -898,6 +899,33 @@ impl GrokRealtimeVoiceSession {
         sink.send(Message::Text(text.into()))
             .await
             .map_err(|e| format!("Grok WebSocket send error: {e}"))
+    }
+
+    async fn continue_reply(&self, ready: Option<(ToolReplyPlan, u64)>) -> Result<(), String> {
+        let Some((plan, epoch)) = ready else {
+            return Ok(());
+        };
+        let intro = match plan {
+            ToolReplyPlan::Continue => return self.send_response_create(Some(epoch)).await,
+            ToolReplyPlan::Silent => None,
+            ToolReplyPlan::SoundLeadIn { text } => {
+                prompts::receipt(prompts::Kind::Sound, &text).map(|pcm| (text, pcm))
+            }
+        };
+        let mut queue = self.pending_events.lock().await;
+        let batch = self.tool_batch.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) || epoch != batch.interrupt_epoch {
+            return Ok(());
+        }
+        if let Some((text, pcm)) = intro {
+            queue.push_back(VoiceEvent::OutputTranscript(text));
+            queue.push_back(VoiceEvent::AudioPcm24k(pcm));
+            self.device_prompts.fetch_add(1, Ordering::Release);
+            log::info!(event = "xai_grok_device_prompt"; "Emitted verified sound introduction");
+        }
+        queue.push_back(VoiceEvent::TurnComplete);
+        self.pending_notify.notify_one();
+        Ok(())
     }
 
     async fn send_response_create(&self, expected_epoch: Option<u64>) -> Result<(), String> {
@@ -1028,6 +1056,16 @@ fn parse_grok_frame_with_state(
                     flag.store(true, Ordering::Release);
                 }
                 out.push(VoiceEvent::AudioPcm24k(pcm));
+            }
+        }
+        "response.audio_transcript.done" | "response.output_audio_transcript.done" => {
+            // A final may reveal syntax missing from the streaming fragments.
+            // Never repeat a cumulative caption or parse it as a real action.
+            if parsed["transcript"]
+                .as_str()
+                .is_some_and(crate::voice::tool_speech::ToolSpeech::rejects_complete)
+            {
+                out.push(VoiceEvent::ToolSpeechBlocked);
             }
         }
         "response.audio_transcript.delta" | "response.output_audio_transcript.delta" => {
@@ -1386,29 +1424,20 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         if responses.is_empty() {
             return Ok(());
         }
+        let plan = prompts::device_reply_plan(&responses);
         let mut recorded = Vec::with_capacity(responses.len());
         for (call_id, name, resp_val) in responses {
-            // Only explicit silent acknowledgements skip `response.create`. Sound Packs
-            // (`playing`/`replaying`/`playing_alternate`) MUST generate their brief spoken lead-in
-            // ("Here's a cat.") so the device drains TTS and plays the sound strictly afterwards.
             let silent = crate::voice::is_silent_tool_response_payload(&resp_val);
             self.send_json(&receipt::function_call_output_frame(&call_id, &name, resp_val, silent))
                 .await?;
-            recorded.push((call_id, silent));
+            recorded.push(call_id);
         }
-        let ready = self.tool_batch.lock().unwrap().record_responses(&recorded);
-        match ready {
-            Some((true, _)) => {
-                self.pending_events
-                    .lock()
-                    .await
-                    .push_back(VoiceEvent::TurnComplete);
-                self.pending_notify.notify_one();
-                Ok(())
-            }
-            Some((false, epoch)) => self.send_response_create(Some(epoch)).await,
-            None => Ok(()),
-        }
+        let ready = self
+            .tool_batch
+            .lock()
+            .unwrap()
+            .record_responses(&recorded, plan);
+        self.continue_reply(ready).await
     }
 
     async fn settle_tool_call_batch(&self, call_ids: &[String]) -> Result<(), String> {
@@ -1416,18 +1445,11 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             return Ok(());
         }
         let ready = self.tool_batch.lock().unwrap().settle_cancelled(call_ids);
-        match ready {
-            Some((true, _)) => {
-                self.pending_events
-                    .lock()
-                    .await
-                    .push_back(VoiceEvent::TurnComplete);
-                self.pending_notify.notify_one();
-                Ok(())
-            }
-            Some((false, epoch)) => self.send_response_create(Some(epoch)).await,
-            None => Ok(()),
-        }
+        self.continue_reply(ready).await
+    }
+
+    fn device_prompt_count(&self) -> u64 {
+        self.device_prompts.load(Ordering::Acquire)
     }
 
     fn has_pending_batch_siblings(&self, call_ids: &[&str]) -> bool {
@@ -1611,6 +1633,8 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             | "response.output_audio.delta"
                             | "response.audio_transcript.delta"
                             | "response.output_audio_transcript.delta"
+                            | "response.audio_transcript.done"
+                            | "response.output_audio_transcript.done"
                             | "response.function_call_arguments.done"
                             | "response.output_item.done",
                         ) if self
@@ -1733,16 +1757,9 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             combined.extend(events);
                             events = combined;
                         }
-                        match ready {
-                            Some((true, _)) => {
-                                if !events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete)) {
-                                    events.push(VoiceEvent::TurnComplete);
-                                }
-                            }
-                            Some((false, epoch)) => {
-                                self.send_response_create(Some(epoch)).await?;
-                            }
-                            None => {}
+                        if ready.is_some() {
+                            events.retain(|e| !matches!(e, VoiceEvent::TurnComplete));
+                            self.continue_reply(ready).await?;
                         }
                     }
                     // If a provider starts its response with no later final,
@@ -2141,6 +2158,40 @@ mod tests {
     }
 
     #[test]
+    fn final_grok_transcript_can_stop_speech_but_never_dispatch_or_repeat_it() {
+        let mut seen = HashSet::new();
+        for kind in [
+            "response.output_audio_transcript.done",
+            "response.audio_transcript.done",
+        ] {
+            for transcript in [
+                r#"{"name":"sounds","arguments":{"subject":"owl"}}"#,
+                "clock_now()",
+                "sounds(action=play)",
+                "functions.timer",
+                "web_search",
+                "music dot play",
+                "sounds action play subject duck",
+                "Вот звук. tool_call: sounds",
+                "הנה צליל. canvas_show({})",
+            ] {
+                let frame = json!({"type":kind, "transcript":transcript});
+                let result = parse_grok_frame(&frame.to_string(), &mut seen, None);
+                assert!(
+                    matches!(result.as_slice(), [VoiceEvent::ToolSpeechBlocked]),
+                    "{transcript}"
+                );
+            }
+            for transcript in ["Music.", "A timer is a useful tool.", "תודה", "Вот утка."]
+            {
+                let frame = json!({"type":kind, "transcript":transcript});
+                assert!(parse_grok_frame(&frame.to_string(), &mut seen, None).is_empty());
+            }
+        }
+        assert!(seen.is_empty());
+    }
+
+    #[test]
     fn suppresses_premature_turn_complete_on_tool_call_response_done() {
         let mut seen = HashSet::new();
         let speaking = AtomicBool::new(false);
@@ -2305,6 +2356,9 @@ mod tests {
         assert!(instr.contains("תהנו!"));
         assert!(instr.contains("שימו לב!"));
         assert!(instr.contains("Base prompt."));
+        let deployed = build_grok_voice_instructions(crate::prompt::DEFAULT_VOICE_RULES_MD);
+        assert!(!deployed.contains("give one 2–4 word lead-in"));
+        assert!(deployed.contains("answer that question only"));
     }
 
     #[tokio::test]
@@ -2464,7 +2518,7 @@ mod tests {
             .send_tool_response(
                 "fc_comp_sound",
                 "sounds",
-                json!({"status": "playing", "presentation": {"pack_id": "cat", "playing": true}}),
+                json!({"status": "playing", "presentation": {"pack_id":"cat", "playing":true, "presentation_id":1}}),
             )
             .await
             .unwrap();
@@ -3633,6 +3687,104 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn verified_local_sound_waits_for_all_siblings_and_is_retired_once() {
+        let sound = || ToolReplyPlan::SoundLeadIn {
+            text: "Вот утка.".into(),
+        };
+        for other in [
+            None,
+            Some(ToolReplyPlan::Silent),
+            Some(ToolReplyPlan::Continue),
+        ] {
+            for sound_first in [false, true] {
+                let mut state = GrokToolBatchState::default();
+                state.unanswered_call_ids = vec!["a".into(), "b".into()];
+                let settle_other = |s: &mut GrokToolBatchState| match other.clone() {
+                    Some(plan) => s.record_responses(&["b".into()], plan),
+                    None => s.settle_cancelled(&["b".into()]),
+                };
+                let ready = if sound_first {
+                    assert_eq!(state.record_responses(&["a".into()], sound()), None);
+                    settle_other(&mut state)
+                } else {
+                    assert_eq!(settle_other(&mut state), None);
+                    state.record_responses(&["a".into()], sound())
+                };
+                let expected = if other == Some(ToolReplyPlan::Continue) {
+                    ToolReplyPlan::Continue
+                } else {
+                    sound()
+                };
+                assert_eq!(ready, Some((expected, 0)));
+                assert_eq!(state.record_responses(&["a".into()], sound()), None);
+                state.unanswered_call_ids.push("c".into());
+                state.on_barge_in();
+                assert_eq!(state.record_responses(&["c".into()], sound()), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grok_playing_sound_acknowledges_the_call_without_asking_for_more_speech() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut ws, session) =
+            tokio::join!(accept_grok_loopback(listener), connect_grok_loopback(addr));
+        let mut count = 0;
+        for (lang, lead, expected) in [
+            ("en", "Here's a duck.", "Here's a duck."),
+            ("he", "הנה ברווז.", "הנה ברווז."),
+            ("ru", "Вот утка.", "Вот утка."),
+            ("en", "sounds.play({})", "Here's that sound."),
+            ("he", "Here's a duck.", "הנה הצליל."),
+            ("ru", "reply_lang: ru", "Вот этот звук."),
+        ] {
+            let id = format!("sound-{count}");
+            send_grok_frames(&mut ws, &[
+                json!({"type": "response.created"}),
+                json!({"type":"response.function_call_arguments.done","call_id":id,"name":"sounds","arguments":"{}"}),
+                json!({"type":"response.done","response":{"status":"completed","output":[{"type":"function_call"}]}}),
+            ]).await;
+            assert!(
+                matches!(next_ev(&session).await, VoiceEvent::ToolCall {call_id, ..} if call_id == id)
+            );
+            session
+                .send_tool_response(
+                    &id,
+                    "sounds",
+                    json!({
+                        "ok":true,"status":"playing","reply_lang":lang,"lead_in":lead,
+                        "presentation":{"playing":true, "presentation_id":9, "subject":"internal"}
+                    }),
+                )
+                .await
+                .unwrap();
+            let message = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let frame: Value = serde_json::from_str(&message).unwrap();
+            assert_eq!(frame["item"]["call_id"], id);
+            let body: Value =
+                serde_json::from_str(frame["item"]["output"].as_str().unwrap()).unwrap();
+            assert_eq!(body, json!({"ok":true,"status":"playing"}));
+            assert!(
+                matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(text) if text == expected)
+            );
+            let pcm = crate::voice::prompts::receipt(crate::voice::prompts::Kind::Sound, expected)
+                .unwrap();
+            assert!(
+                matches!(next_ev(&session).await, VoiceEvent::AudioPcm24k(bytes) if bytes == pcm)
+            );
+            assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+            count += 1;
+            assert_eq!(session.device_prompt_count(), count);
+        }
+        // No response.create outstanding, even on the last turn.
+        session.interrupt().await.unwrap();
+        expect_client_types(&mut ws, &["response.cancel"]).await;
     }
 
     #[tokio::test]

@@ -257,7 +257,7 @@ fn installed_clue_decoder(index: Arc<PackIndex>, packs_root: PathBuf) -> ClueDec
             cue_audio::installed_take_paths(entry.takes.iter().map(|t| t.path.as_str()));
         takes.retain(|path| path.canonicalize().is_ok_and(|path| path.starts_with(&dir)));
         cue_audio::decode_first_take(&takes, |path| {
-            Clip::from_file(path)
+            super::recording::load(path)
                 .map(|clip| clip.with_max_duration(CLUE_MAX_DURATION))
                 .map_err(|_| "decode_failed".to_owned())
         })

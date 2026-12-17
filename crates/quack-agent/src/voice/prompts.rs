@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Small, immutable speech clips for built-in games and exact tool receipts.
-//! Game scripts cannot select receipt audio. Arbitrary text, a missing asset
-//! or any integrity failure falls back to the ordinary speech path.
+//! Match settled sounds to a verified local script before any provider can
+//! narrate the receipt. Game audio and timer confirmations stay separate.
 
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -47,6 +47,39 @@ pub fn game(lang: &str, name: &str) -> Option<(&'static str, &'static [u8])> {
         .iter()
         .find(|p| p.kind == Kind::Game && p.lang == lang && p.name == name)?;
     Some((&p.text, p.clip()?))
+}
+
+/// An unfamiliar title (including a generated one) is data, never a script.
+/// Preserve normal continuations for compound answers and unsupported languages.
+pub(crate) fn device_reply_plan(
+    answered: &[(String, String, serde_json::Value)],
+) -> super::ToolReplyPlan {
+    use super::ToolReplyPlan;
+    let plan = super::classify_tool_response_batch(answered);
+    let ToolReplyPlan::SoundLeadIn { ref text } = plan else {
+        return plan;
+    };
+    // The classifier uses the last non-silent sound in presentation order.
+    let lang = answered
+        .iter()
+        .rev()
+        .find(|(_, _, val)| !super::is_silent_tool_response_payload(val))
+        .and_then(|(_, _, val)| val["reply_lang"].as_str())
+        .map(crate::state::normalize_lang_tag);
+    if INDEX.iter().any(|p| {
+        p.kind == Kind::Sound
+            && lang.as_ref().is_none_or(|l| l == &p.lang)
+            && p.receipt.as_deref().unwrap_or(&p.text) == text
+    }) {
+        return plan;
+    }
+    let language = lang.as_deref().unwrap_or("en");
+    match language {
+        "en" | "he" | "ru" => ToolReplyPlan::SoundLeadIn {
+            text: super::format_sound_lead_in("", Some(language)),
+        },
+        _ => ToolReplyPlan::Continue,
+    }
 }
 
 /// Only trusted, settled actions may call this. Match the entire reply, including
@@ -97,6 +130,24 @@ mod tests {
             ] {
                 assert!(game(lang, name).is_some(), "missing {lang}/{name}");
             }
+        }
+    }
+
+    #[test]
+    fn fallback_for_unknown_sounds_uses_only_recorded_localized_words() {
+        use super::super::ToolReplyPlan;
+        use serde_json::json;
+        for lang in ["en", "he", "ru"] {
+            let synthetic = json!({"status":"replaying","reply_lang":lang,
+                "presentation":{"playing":true,"presentation_id":1,"title":"sounds.play({})"}});
+            let result = ("c".into(), "sounds.replay".into(), synthetic);
+            let ToolReplyPlan::SoundLeadIn { text } = device_reply_plan(&[result.clone()]) else {
+                panic!("expected verified introduction");
+            };
+            assert_eq!(text, super::super::format_sound_lead_in("", Some(lang)));
+            assert!(receipt(Kind::Sound, &text).is_some());
+            let query = ("q".into(), "clock".into(), json!({"time":"12:00"}));
+            assert_eq!(device_reply_plan(&[result, query]), ToolReplyPlan::Continue);
         }
     }
 

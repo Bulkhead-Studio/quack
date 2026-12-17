@@ -33,6 +33,11 @@ fn output(name: &str, mut data: Value, silent: bool) -> String {
     if silent {
         return data.to_string();
     }
+    // A confirmed presentation is introduced locally. Never send names of
+    // internal fields, translated scripts or language instructions to narrate.
+    if crate::voice::extract_sound_lead_in_response(name, &data).is_some() {
+        return json!({"ok":true,"status":data["status"]}).to_string();
+    }
     if name == "timer" || name.starts_with("timer.") {
         for key in ["timer", "cancelled"] {
             if let Some(timer) = data.get_mut(key) {

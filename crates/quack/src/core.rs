@@ -1390,8 +1390,6 @@ pub struct Core {
     last_wake_rollup_at: Option<Instant>,
     /// Last wake telemetry snapshot observed at `last_wake_rollup_at` (for per-interval deltas).
     last_wake_rollup_snap: crate::wake_thread::WakeTelemetrySnapshot,
-    /// Last capture ERLE publication sequence forwarded to the active voice turn handle.
-    last_forwarded_aec_erle_seq: u64,
     /// Single-owner duplex turn & media state machine (replaces split follow-up / mic / sound flags).
     duplex: DuplexTurnController,
     /// Streaming pure-Rust neural VAD (`earshot`) for post-AEC3 Speaking barge-in, wake dead-air
@@ -1658,7 +1656,6 @@ impl Core {
             last_wake_mode: None,
             last_wake_rollup_at: None,
             last_wake_rollup_snap: crate::wake_thread::WakeTelemetrySnapshot::default(),
-            last_forwarded_aec_erle_seq: 0,
             duplex: DuplexTurnController::default(),
             vad: crate::room_vad::RoomVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(50),
@@ -3387,33 +3384,7 @@ impl Core {
             .filter(|v| v.is_finite())
     }
 
-    fn latest_aec_erle_db_with_seq(&self) -> (u64, Option<f32>) {
-        self.d
-            .audio
-            .as_ref()
-            .and_then(|audio| {
-                audio.try_lock().ok().and_then(|guard| {
-                    guard
-                        .as_ref()
-                        .map(audio::Audio::latest_aec_erle_db_with_seq)
-                })
-            })
-            .map(|(seq, v)| (seq, v.filter(|x| x.is_finite())))
-            .unwrap_or((0, None))
-    }
-
-    fn sync_voice_aec_erle_db(&mut self) {
-        let (seq, erle_opt) = self.latest_aec_erle_db_with_seq();
-        if let (Some(handle), Some(erle_db)) = (self.quack_voice.as_ref(), erle_opt)
-            && seq != self.last_forwarded_aec_erle_seq
-        {
-            self.last_forwarded_aec_erle_seq = seq;
-            handle.record_aec_erle_db(erle_db);
-        }
-    }
-
     fn on_mic(&mut self, f: CaptureFrame, wake_preroll: bool) {
-        self.sync_voice_aec_erle_db();
         let now = Instant::now();
         if self.quack_voice.is_none()
             || !self.duplex.can_stream_mic_at(now, self.cfg.aec_enabled)
@@ -4844,7 +4815,6 @@ impl Core {
     }
 
     fn tick_at(&mut self, now: Instant) {
-        self.sync_voice_aec_erle_db();
         self.ring_due();
         self.refresh_rows(false);
         self.refresh_external_media_grace();
@@ -11196,7 +11166,6 @@ mod tests {
         voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
         quack.inject_qa_voice(voice.clone());
         core.handle(wake_event());
-        core.sync_voice_aec_erle_db();
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && quack.runtime().ctx.traces.recent(1).is_empty() {
             while let Ok(ev) = core_rx.try_recv() {
@@ -11217,14 +11186,22 @@ mod tests {
             .quack_voice
             .as_ref()
             .expect("live voice handle must remain active for follow-up turn");
-        handle.record_aec_erle_db(16.25);
-        handle.record_aec_erle_db(f32::NAN);
+        // Simulate a stale publication in the gap before the next owner.
+        core.d.player.qa_observe_echo(true, Some(3.0));
         voice.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
             "Stop music".into(),
         )));
         voice.push(quack_agent::voice::VoiceEvent::OutputTranscript(
             "Stopped".into(),
         ));
+        let until = Instant::now() + Duration::from_secs(2);
+        while handle.current_barge_in_vad_epoch() == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(handle.current_barge_in_vad_epoch(), 0);
+        core.d.player.qa_observe_echo(true, Some(16.25));
+        core.d.player.qa_observe_echo(true, Some(f32::NAN));
+        core.d.player.qa_observe_echo(false, None);
         voice.push(quack_agent::voice::VoiceEvent::TurnComplete);
         let deadline2 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline2 && quack.runtime().ctx.traces.recent(5).len() < 2 {

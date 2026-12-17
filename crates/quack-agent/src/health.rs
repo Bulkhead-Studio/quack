@@ -184,6 +184,8 @@ pub struct HealthShaRollup {
     pub duplicate_tts_count: u64,
     #[serde(default)]
     pub repeated_unprompted_reply_count: u64,
+    #[serde(default)]
+    pub tool_speech_blocked_count: u64,
     pub out_of_household_asr_count: u64,
     pub empty_said_reply_count: u64,
     pub voice_sound_overlap_count: u64,
@@ -248,6 +250,8 @@ pub struct HealthScorecard {
     pub duplicate_tts_count: u64,
     #[serde(default)]
     pub repeated_unprompted_reply_count: u64,
+    #[serde(default)]
+    pub tool_speech_blocked_count: u64,
     pub out_of_household_asr_count: u64,
     pub empty_said_reply_count: u64,
     pub voice_sound_overlap_count: u64,
@@ -1305,22 +1309,10 @@ fn compute_rollup(
         .filter(|v| v.is_finite())
         .collect();
     let aec_erle_sample_count = aec_erle_samples.len() as u64;
-    let aec_active_turns = traces
-        .iter()
-        .filter(|t| {
-            t.spatial
-                .as_ref()
-                .is_some_and(|s| s.aec_active || s.aec_active_any)
-        })
-        .count() as u64;
+    let aec_active_turns = traces.iter().filter(|t| t.had_active_aec()).count() as u64;
     let aec_active_missing_erle_turns = traces
         .iter()
-        .filter(|t| {
-            t.spatial
-                .as_ref()
-                .is_some_and(|s| s.aec_active || s.aec_active_any)
-                && !t.aec_erle_db.is_some_and(f32::is_finite)
-        })
+        .filter(|t| t.had_active_aec() && !t.aec_erle_db.is_some_and(f32::is_finite))
         .count() as u64;
     aec_erle_samples.sort_by(|a, b| a.total_cmp(b));
     let aec_erle_p50_db = percentile_f32(&aec_erle_samples, 0.50);
@@ -1342,6 +1334,7 @@ fn compute_rollup(
     let mut self_echo_count: u64 = 0;
     let mut duplicate_tts_count: u64 = 0;
     let mut repeated_unprompted_reply_count = 0;
+    let mut tool_speech_blocked_count = 0;
     let mut out_of_household_asr_count: u64 = 0;
     let mut empty_said_reply_count: u64 = 0;
     let mut voice_sound_overlap_count: u64 = 0;
@@ -1366,6 +1359,7 @@ fn compute_rollup(
     let mut self_echo_turns = SampleTurns::default();
     let mut duplicate_tts_turns = SampleTurns::default();
     let mut repeated_reply_turns = SampleTurns::default();
+    let mut blocked_speech_turns = SampleTurns::default();
     let mut ooh_asr_turns = SampleTurns::default();
     let mut empty_said_turns = SampleTurns::default();
     let mut overlap_turns = SampleTurns::default();
@@ -1418,6 +1412,10 @@ fn compute_rollup(
             self_echo_turns.push(trace);
         }
 
+        if trace.tool_speech_blocked {
+            tool_speech_blocked_count += 1;
+            blocked_speech_turns.push(trace);
+        }
         if trace.repeated_unprompted_reply {
             repeated_unprompted_reply_count += 1;
             repeated_reply_turns.push(trace);
@@ -1669,6 +1667,15 @@ fn compute_rollup(
         ));
     }
 
+    if tool_speech_blocked_count > 0 {
+        warnings.push(make_violation(
+            "tool_speech_blocked",
+            "warn",
+            tool_speech_blocked_count,
+            format!("{tool_speech_blocked_count} turn(s) contained tool syntax in provider speech"),
+            blocked_speech_turns,
+        ));
+    }
     if repeated_unprompted_reply_count > 0 {
         hard_violations.push(make_violation(
             "repeated_unprompted_reply",
@@ -1997,6 +2004,7 @@ fn compute_rollup(
         self_echo_count,
         duplicate_tts_count,
         repeated_unprompted_reply_count,
+        tool_speech_blocked_count,
         out_of_household_asr_count,
         empty_said_reply_count,
         voice_sound_overlap_count,
@@ -2111,6 +2119,7 @@ pub fn evaluate_health_window(
         self_echo_count: overall.self_echo_count,
         duplicate_tts_count: overall.duplicate_tts_count,
         repeated_unprompted_reply_count: overall.repeated_unprompted_reply_count,
+        tool_speech_blocked_count: overall.tool_speech_blocked_count,
         out_of_household_asr_count: overall.out_of_household_asr_count,
         empty_said_reply_count: overall.empty_said_reply_count,
         voice_sound_overlap_count: overall.voice_sound_overlap_count,
@@ -2199,6 +2208,10 @@ fn invariant_spec_for_code(code: &str) -> Value {
             "metric": "self_echo_count",
             "assertion": format!("self_echo_count == 0 (all turns self_echo_ratio < {SELF_ECHO_THRESHOLD})"),
             "max_allowed": 0,
+        }),
+        "tool_speech_blocked" => json!({
+            "metric": "tool_speech_blocked_count",
+            "assertion": "tool_speech_blocked_count == 0",
         }),
         "repeated_unprompted_reply" => json!({
             "metric": "repeated_unprompted_reply_count",
@@ -2955,6 +2968,19 @@ mod tests {
             assert_eq!(he.ttfa_p50_ms, Some(expected_ttfa), "{server:?} {legacy:?}");
             assert_eq!(he.end_of_speech_p50_ms, server.or(legacy));
         }
+    }
+
+    #[test]
+    fn suppressed_tool_syntax_is_visible_even_on_a_successful_turn() {
+        let mut t = ActiveTurnTimer::start(12, 1);
+        t.trace.tool_speech_blocked = true;
+        let card = evaluate_health_window(&[t.finish("ok")], &[], None, 1.0);
+        assert_eq!(card.tool_speech_blocked_count, 1);
+        assert!(
+            card.warnings
+                .iter()
+                .any(|v| v.code == "tool_speech_blocked")
+        );
     }
 
     #[test]

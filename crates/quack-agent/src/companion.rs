@@ -8871,7 +8871,7 @@ fn percent_decode(input: &str) -> String {
     percent_decode_inner(input, true)
 }
 
-fn percent_decode_component(input: &str) -> String {
+pub(crate) fn percent_decode_component(input: &str) -> String {
     percent_decode_inner(input, false)
 }
 

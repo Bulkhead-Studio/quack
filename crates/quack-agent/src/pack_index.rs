@@ -1014,7 +1014,14 @@ impl PackIndex {
         packs_dir: &Path,
         sounds: &crate::state::SoundsCatalog,
     ) -> Result<usize, String> {
-        let _ = self.reconcile_disk(packs_dir)?;
+        for root in [packs_dir.to_path_buf(), packs_dir.join("installed")] {
+            if crate::sound_source::repair_installed(&root).is_err() {
+                log::warn!(event="sounds_recording_repair_failed"; "Keeping unverified audio out of playback");
+            }
+        }
+        for id in self.reconcile_disk(packs_dir)? {
+            sounds.remove_pack(&id);
+        }
         let mut dirs_to_scan = Vec::new();
         for base in [packs_dir.to_path_buf(), packs_dir.join("installed")] {
             if let Ok(read) = std::fs::read_dir(&base) {
@@ -1023,7 +1030,8 @@ impl PackIndex {
                     if path.is_dir() {
                         let name = entry.file_name();
                         let name_s = name.to_string_lossy();
-                        if matches!(name_s.as_ref(), "installed" | "staging" | ".staging" | ".cache")
+                        if name_s.starts_with('.')
+                            || matches!(name_s.as_ref(), "installed" | "staging")
                         {
                             continue;
                         }
@@ -1037,6 +1045,19 @@ impl PackIndex {
         let mut loaded = 0usize;
         for dir in dirs_to_scan {
             let Ok(entry) = crate::state::SoundPackEntry::from_pack_dir(&dir) else {
+                // The file names can still exist after a manifest disqualifies
+                // every take. Retire only the row bound to this actual directory.
+                if let Some(id) = dir.file_name().and_then(|name| name.to_str())
+                    && let Some(row) = self.get(id)?
+                    && row.local_path.as_deref().map(Path::new) == Some(dir.as_path())
+                {
+                    if row.archive_uri.is_some() {
+                        self.mark_evicted(id)?;
+                    } else {
+                        self.delete(id)?;
+                    }
+                    sounds.remove_pack(id);
+                }
                 continue;
             };
             let raw_toml = std::fs::read_to_string(dir.join("pack.toml")).ok();
@@ -1157,8 +1178,14 @@ impl PackIndex {
                 last_played_at: existing_row.as_ref().map(|r| r.last_played_at).unwrap_or(0),
                 local_path: Some(dir.display().to_string()),
                 thumb_path,
+                // A repaired live copy can differ from the archived bytes.
+                // Preserve the archive's original digest through later scans.
+                sha256: existing_row
+                    .as_ref()
+                    .filter(|r| r.archive_uri.is_some())
+                    .map(|r| r.sha256.clone())
+                    .unwrap_or_default(),
                 archive_uri: existing_row.and_then(|r| r.archive_uri),
-                sha256: String::new(),
                 visual_format,
                 audio_format,
             };

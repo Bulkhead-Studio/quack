@@ -3052,6 +3052,9 @@ impl FamilyLinkService {
         if !file_canon.starts_with(&pack_canon) {
             return Err("sound pack file escapes pack directory".into());
         }
+        if !crate::sound_source::file_allowed(&file_canon) {
+            return Err("rejected Sound Pack recording".into());
+        }
         Ok(file_canon)
     }
 
@@ -3221,6 +3224,8 @@ impl FamilyLinkService {
                 if session_bytes_downloaded > MAX_SYNC_SESSION_BYTES
                     || bytes.len() as u64 != file.size_bytes
                     || sha256_hex(&bytes) != file.sha256
+                    || crate::sound_source::known_spoken(&bytes)
+                    || crate::sound_source::blocked_file_name(Path::new(&file.rel_path))
                 {
                     download_ok = false;
                     break;
@@ -3454,6 +3459,7 @@ fn read_generated_pack_title(pack_canon: &Path) -> Result<Option<String>, String
         if !parsed.generated {
             return Ok(None);
         }
+        crate::sound_source::verify_takes(pack_canon, &parsed.takes)?;
         let title = if !parsed.title.trim().is_empty() {
             parsed.title
         } else if let Some(en) = parsed.titles.get("en").filter(|s| !s.trim().is_empty()) {
@@ -3482,6 +3488,19 @@ fn read_generated_pack_title(pack_canon: &Path) -> Result<Option<String>, String
             fs::read_to_string(&json_path).map_err(|e| format!("read manifest.json: {e}"))?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|e| format!("parse manifest.json: {e}"))?;
+        crate::sound_source::verify_takes(pack_canon, &[])?;
+        if let Some(name) = parsed["audio_file"].as_str() {
+            let path = crate::sounds_pipeline::resolve_safe_stage_path(pack_canon, name)?;
+            if !crate::sound_source::file_allowed(&path) {
+                return Err("rejected Sound Pack recording".into());
+            }
+        }
+        if parsed["provenance_audio"]
+            .as_str()
+            .is_some_and(crate::sound_source::pronunciation)
+        {
+            return Err("rejected Sound Pack recording".into());
+        }
         if parsed.get("generated").and_then(Value::as_bool) != Some(true) {
             return Ok(None);
         }
@@ -3554,6 +3573,11 @@ fn collect_sound_pack_files(
                 }
                 let bytes = fs::read(&file_canon)
                     .map_err(|e| format!("read sound pack file {clean_rel}: {e}"))?;
+                if crate::sound_source::blocked_file_name(&file_canon)
+                    || crate::sound_source::known_spoken(&bytes)
+                {
+                    return Err("rejected Sound Pack recording".into());
+                }
                 let size_bytes = bytes.len() as u64;
                 if size_bytes > MAX_SYNC_PACK_FILE_BYTES as u64 {
                     return Err("sound pack file exceeds maximum sync size".into());
@@ -4790,6 +4814,33 @@ mod tests {
             "schema_version = 2\nid = \"{id}\"\nsubject = \"{id}\"\ntitle = \"Test {id}\"\ngenerated = {generated}\n\n[[images]]\nid = \"{id}-img-1\"\npath = \"visual.jpg\"\ngenerated = {generated}\n\n[[takes]]\nid = \"{id}-take-1\"\npath = \"takes/take1.wav\"\ngenerated = {generated}\n"
         );
         fs::write(dir.join("pack.toml"), manifest).unwrap();
+    }
+
+    #[test]
+    fn audio_source_no_spoken_takes_in_peer_transfer() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_test_sound_pack(tmp.path(), "marmot", true);
+        let dir = tmp.path().join("marmot");
+        assert!(read_generated_pack_title(&dir).unwrap().is_some());
+        assert!(collect_sound_pack_files(&dir).is_ok());
+        let bad = dir.join("Nl-grijze_marmot.wav");
+        fs::copy(dir.join("takes/take1.wav"), &bad).unwrap();
+        assert!(collect_sound_pack_files(&dir).is_err());
+        assert!(read_generated_pack_title(&dir).is_err());
+        fs::remove_file(&bad).unwrap();
+        let file = dir.join("pack.toml");
+        let mut text = fs::read_to_string(&file).unwrap();
+        text.push_str("\n[[takes]]\npath=\"takes/take1.wav\"\nsource_url=\"https://example.org/File:Nl-grijze_marmot.ogg\"\n");
+        fs::write(&file, text).unwrap();
+        assert!(read_generated_pack_title(&dir).is_err());
+        fs::remove_file(file).unwrap();
+        fs::copy(dir.join("takes/take1.wav"), &bad).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{"generated":true,"audio_file":"Nl-grijze_marmot.wav"}"#,
+        )
+        .unwrap();
+        assert!(read_generated_pack_title(&dir).is_err());
     }
 
     fn percent_decode_query_val(raw: &str) -> String {

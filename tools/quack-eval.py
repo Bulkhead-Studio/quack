@@ -69,6 +69,7 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "tools::tests::diagnostics_keep_timing_and_exclude_household_content",
     "voice::room::",
     "voice::prompts::",
+    "voice::tool_speech::",
     "voice::activity::",
     "canvas::",
     "canvas_templates::",
@@ -77,6 +78,10 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "cloud_media::xai::",
     "cloud_media::visual_chain::explicit_openai_",
     "cloud_media::tests::gemini_",
+    "cloud_media::tests::audio_source_",
+    "state::tests::audio_source_",
+    "family_link::tests::audio_source_",
+    "sound_source::tests::",
     "cloud_media::tests::visual_critic",
     "cloud_media::tests::openai_images_",
     "voice::countdown::",
@@ -93,10 +98,12 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "voice_modular::",
     "youtube::",
 )
-CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::",)
+CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::", "capture::tests::echo_windows_")
 ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitchen_replay_",
                        "quack_bridge::voice::capture_tests::household_replay::",
+                       "quack_bridge::voice::capture_tests::playback_tail_barge_in_vad_",
                        "quack_bridge::canvas_ui::",
+                       "quack_bridge::recording::",
                        "youtube_lounge::tests::",
                        "quack_bridge::prefetch::tests::")
 ROOM_VOICE_ARGS = ["cargo", "test", "--locked", "-p", "quack", "--lib", "--no-default-features",
@@ -106,7 +113,7 @@ CORE_LIB_TESTS_REPRO = (
     + " ".join(CORE_LIB_AGENT_MODULES)
     + " && ./tools/quack-cargo.sh cargo test --locked -p quack-agent "
     + "--test ai_flock_security_eval --test device_logs_eval"
-    + " && ./tools/quack-cargo.sh cargo test --locked -p audio --lib -- mixer::tests"
+    + " && ./tools/quack-cargo.sh cargo test --locked -p audio --lib -- " + " ".join(CORE_LIB_AUDIO_FILTERS)
     + " && ./tools/quack-cargo.sh " + shlex.join(ROOM_VOICE_ARGS)
 )
 FAST_VOICE_REPRO = (
@@ -3151,7 +3158,7 @@ def run_core_lib_tests_gate(require_runnable: bool = True) -> GateResult:
         ),
         (
             "audio-mixer-lib",
-            ["cargo", "test", "--locked", "-p", "audio", "--lib", "--", "mixer::tests"],
+            ["cargo", "test", "--locked", "-p", "audio", "--lib", "--", *CORE_LIB_AUDIO_FILTERS],
             CORE_LIB_AUDIO_FILTERS,
         ),
         ("room-voice-replays", ROOM_VOICE_ARGS, ROOM_VOICE_PREFIXES),

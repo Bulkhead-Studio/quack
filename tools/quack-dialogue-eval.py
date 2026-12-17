@@ -215,8 +215,13 @@ def self_test():
                 last_audio_ms=4010, speech_start_ms=330,
                 admission="heard", grant_ms=2680, held_back=False,
                 peak=1900, completions=1, premature=0, complete=True, quiet=False,
-                output_words=4, error=None, calls=[dict(name="timer", arguments={"action":"set","duration_secs":180})])
+                device_prompt=False, tool_speech=False, output_words=4, error=None, calls=[dict(name="timer", arguments={"action":"set","duration_secs":180})])
     check.assertEqual(grade(case, good, "en")["issues"], [])
+    for metric in ("tool_speech", "device_prompt"):
+        check.assertFalse(valid_turn(dict(good, **{metric:"PRIVATE"})))
+        check.assertFalse(valid_turn({k:v for k,v in good.items() if k != metric}))
+    for layer in ("issues", "projected_issues"):
+        check.assertIn("tool_speech", grade(case, dict(good, tool_speech=True), "en")[layer])
     check.assertEqual(grade(case, good, "en")["actions"][0]["duration_secs"], 180)
     second = dict(good["calls"][0], deduplicated=True)
     duplicate = grade(case, dict(good, calls=[*good["calls"], second], timer_state="running"), "en")
@@ -267,6 +272,9 @@ def self_test():
     for metric in ("issues", "projected_issues"):
         check.assertIn("wrong_sound", grade(sound, conflict, "en")[metric])
     conflict["calls"][0].update(sound_match=True, effective_query_match=True, take="initial")
+    for layer in ("issues", "projected_issues"):
+        check.assertIn("missing_device_prompt", grade(sound, conflict, "en")[layer])
+    conflict["device_prompt"] = True
     check.assertEqual(grade(sound, conflict, "en")["issues"], [])
     for missing in ("unknown", None):
         absent = dict(conflict, calls=[dict(conflict["calls"][0], take=missing)])
@@ -281,7 +289,7 @@ def self_test():
                                         effective_query_match=True)])
     # A conflicting subject is visible in the raw score. The device uses
     # its active sound for replay/different, even with a stray subject.
-    previous = dict(good, calls=[dict(name="sounds", arguments={"action":"different"}, take="changed",
+    previous = dict(good, device_prompt=True, calls=[dict(name="sounds", arguments={"action":"different"}, take="changed",
                                      query_match=False, effective_query_match=True)])
     repeat = grade(dict(call="sounds", action=["different"], query="frog", reply="speech"), previous, "en")
     check.assertEqual(repeat["issues"], ["wrong_target"])
@@ -289,7 +297,7 @@ def self_test():
     for tag in ("en", "he", "ru"):
         again = dict(sound, action=["replay","play"])
         for action, take in (("play","changed"),("play","unknown"),("replay",None),("replay","same")):
-            recorded = dict(good, output_class=tag, calls=[dict(name="sounds", arguments={"action":action},
+            recorded = dict(good, output_class=tag, device_prompt=True, calls=[dict(name="sounds", arguments={"action":action},
                 query_match=True, effective_query_match=True, sound_match=True, take=take)])
             scored = grade(again, recorded, tag)
             check.assertEqual("wrong_take" in scored["issues"], take!="same")
@@ -444,7 +452,7 @@ def valid_turn(turn):
         return False
     if turn.get("admission") not in ("pending", "heard", "delegated", "noise", "aside"):
         return False
-    if any(type(turn.get(key)) is not bool for key in ("complete", "quiet", "held_back")):
+    if any(type(turn.get(key)) is not bool for key in ("complete", "quiet", "held_back", "tool_speech", "device_prompt")):
         return False
     for name in ("input_words", "input_finals", "last_input_text_ms"):
         if turn.get(name) is not None and (type(turn[name]) is not int or not 0 <= turn[name] <= 65536):
@@ -503,6 +511,8 @@ def grade_choice(case, result):
     start = result["input_ms"] + result["preroll_ms"]
     end = result["final_input_text_ms"]
     ms = None if end is None else end - start
+    if result.get("tool_speech"):
+        errors.append("tool_speech")
     if result.get("error"):
         errors.append("transport_error")
     if not result.get("input_finals") or not result.get("input_words") or end is None:
@@ -537,6 +547,8 @@ def grade(case, result, lang):
     calls = result["calls"]
     ignore = case["reply"] == "ignore"
     spoken = result["voiced_ms"] >= 60 and result["peak"] > 0
+    if result.get("tool_speech"):
+        issues.append("tool_speech")
     if result.get("error"):
         issues.append("transport_error")
     interrupt = case["reply"] == "interrupted"
@@ -583,6 +595,9 @@ def grade(case, result, lang):
             if calls[0].get("sound_match") is not True:
                 issues.append("wrong_sound")
         if expected == "sounds":
+            if (calls[0].get("take") in ("initial", "changed", "same")
+                    and not result.get("device_prompt")):
+                issues.append("missing_device_prompt")
             actions = case.get("action", [])
             wanted = "same" if "replay" in actions else "changed" if "different" in actions else None
             if wanted and calls[0].get("take") != wanted:
@@ -668,7 +683,7 @@ def grade(case, result, lang):
     if result["held_back"]:
         ready = None
         if ignore:
-            projected = [i for i in issues if i in ("transport_error", "incomplete")]
+            projected = [i for i in issues if i in ("transport_error", "incomplete", "tool_speech")]
         else:
             projected.append("false_rejection")
     elif latency is not None and result["grant_ms"] is not None:

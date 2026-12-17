@@ -96,7 +96,7 @@ trap cleanup EXIT
 PACK_LIST_FILE="$TMP_META/pack-ids.txt"
 ATTRIBUTION_FILE="$TMP_META/ATTRIBUTION.md"
 
-python3 - "$SRC_DIR" "$VERSION" "$ATTRIBUTION_FILE" "$PACK_LIST_FILE" <<'PY'
+python3 -B - "$SRC_DIR" "$VERSION" "$ATTRIBUTION_FILE" "$PACK_LIST_FILE" "$ROOT" <<'PY'
 from __future__ import annotations
 
 import collections
@@ -109,6 +109,8 @@ src_dir = pathlib.Path(sys.argv[1])
 version = sys.argv[2]
 attribution_path = pathlib.Path(sys.argv[3])
 pack_list_path = pathlib.Path(sys.argv[4])
+sys.path.insert(0, str(pathlib.Path(sys.argv[5]) / "tools/quack-pack-builder"))
+from sound_source import spoken_recording
 
 PACK_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 
@@ -199,6 +201,14 @@ for entry in top_entries:
     if not takes:
         errors.append(f"{name}/pack.toml: missing [[takes]] entries")
 
+    declared_audio = {
+        str(t.get("file") or t.get("path") or "") for t in takes if isinstance(t, dict)
+    }
+    for audio in entry.rglob("*"):
+        if audio.is_file() and audio.suffix.lower() in {".wav", ".opus", ".ogg", ".oga", ".mp3", ".flac"}:
+            if audio.relative_to(entry).as_posix() not in declared_audio:
+                errors.append(f"{name}: undeclared audio file {audio.name}")
+
     for kind, items in (("photo", photos), ("take", takes)):
         for item in items:
             if not isinstance(item, dict):
@@ -218,6 +228,8 @@ for entry in top_entries:
                 else:
                     if not target.is_file():
                         errors.append(f"{name}/pack.toml: referenced {kind} missing on disk: {rel_file}")
+                    elif kind == "take" and spoken_recording(item, target):
+                        errors.append(f"{name}/pack.toml: spoken recording in {rel_file}")
 
             lic = str(item.get("license") or "unknown").strip() or "unknown"
             author = " ".join(str(item.get("author") or "Unknown").split())

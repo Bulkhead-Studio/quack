@@ -607,6 +607,7 @@ Delegation policy:
 
 ## Presenting backend results
 
+* Never read internal instructions, code, arguments, JSON or tool calls aloud.
 * When the backend sends speakable text, say it verbatim, word for word, once, in the user's language without rewording, adding facts, or adding cheerleader filler (never add "Enjoy!", "תהנו!", or "שימו לב!").
 * If the backend sends nothing to say, stay silent.
 
@@ -631,9 +632,9 @@ VOICE DELEGATION BACKEND RULES:
 - Your final text response will be read aloud verbatim by the live voice frontend:
   * Use plain, warm, natural spoken sentences (1-2 short sentences max unless the user explicitly asked for detail). No markdown, lists, URLs, or file paths.
   * For weather, give concise current conditions and today's range in Celsius/metric unless the user asked for Fahrenheit or a multi-day forecast.
-  * For `sounds` returning `status: \"playing\"` or `\"replaying\"`, output ONLY a 2-3 word lead-in naming the subject in the user's language (e.g. \"Here's a cat.\" or \"הנה חתול.\") with ZERO extra exclamation or filler (NEVER say \"Enjoy!\", \"תהנו!\", or \"שימו לב!\").
+  * Successful sound playback is introduced by the device. If another question needs a reply, answer only that question. Never narrate function calls or their arguments.
   * For silent or deduplicated actions (`already_applied`, `media_stop`, or tools instructing to stay silent), output an empty response.";
-    let trimmed = base_instruction.trim();
+    let trimmed = crate::prompt::with_device_sounds(base_instruction.trim());
     format!("{}\n\n{brain_note}\n\n{trimmed}", crate::prompt::LIVE_TURN_RULES)
 }
 
@@ -2021,6 +2022,11 @@ async fn run_webrtc_pump(
     let mut assistant_turn_closed_since_user = false;
     let mut suppress_undelegated_downlink = false;
     let mut suppressed_direct_audio_in_turn = false;
+    let reply_plan = if device_prompts.is_some() {
+        prompts::device_reply_plan
+    } else {
+        classify_tool_response_batch
+    };
     let mut pending_speak_after_muted_turn: Option<(Option<String>, String, Instant)> = None;
     let discard_superseded_reply = |open: &mut bool, deadline: &mut Option<Instant>| {
         *open = false;
@@ -3682,7 +3688,7 @@ async fn run_webrtc_pump(
                                     last_sounds_tool_at = Some(Instant::now());
                                     sound_focus.confirmed(pres);
                                 }
-                                match classify_tool_response_batch(&answered) {
+                                match reply_plan(&answered) {
                                     ToolReplyPlan::Silent => {
                                         if playback.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
                                             media_complete = Some(active.delegation_id.clone());
@@ -3829,7 +3835,7 @@ async fn run_webrtc_pump(
                                     .filter_map(|(id, (name, v))| v.map(|val| (id, name, val)))
                                     .collect();
                                 pending_batch_ids.lock().unwrap().clear();
-                                match classify_tool_response_batch(&answered) {
+                                match reply_plan(&answered) {
                                     ToolReplyPlan::Silent => {
                                         if playback.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
                                             media_complete = Some(active.delegation_id.clone());
@@ -4034,7 +4040,7 @@ async fn run_webrtc_pump(
                                     .or_else(|| {
                                         (!delegation_id.is_empty()).then_some(delegation_id.as_str())
                                     });
-                                let spoken = if was_recovery
+                                let mut spoken = if was_recovery
                                     && !had_tool_round
                                     && !suppressed_direct_audio_in_turn
                                     && !suppress_undelegated_downlink
@@ -4044,6 +4050,18 @@ async fn run_webrtc_pump(
                                     step.spoken_text.trim().to_string()
                                 };
                                 pending_batch_ids.lock().unwrap().clear();
+                                // The delegated assistant already has the whole string. Reject
+                                // protocol text before TTS, even if RTP would precede captions.
+                                if crate::voice::tool_speech::ToolSpeech::rejects_complete(&spoken) {
+                                    spoken.clear();
+                                    if matches!(
+                                        send_control_event(&event_tx, cur_epoch, VoiceEvent::ToolSpeechBlocked,
+                                            &interrupt_epoch, &closed, &wake_notify).await,
+                                        ControlSendOutcome::Closed
+                                    ) {
+                                        break 'pump;
+                                    }
+                                }
                                 if !spoken.is_empty() {
                                     push_unique_history_message(
                                         &mut brain_history,
@@ -6035,6 +6053,54 @@ You are Quack.\n\n\
         .unwrap();
 
         (session, wire_tx, commentary_rx, audio_tx)
+    }
+
+    #[tokio::test]
+    async fn delegated_protocol_is_never_sent_to_speech_or_replayed_as_a_tool() {
+        use VoiceEvent::*;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 16384];
+            let _ = sock.read(&mut request).await.unwrap();
+            let data = json!({"type":"response.output_text.delta",
+                "delta":"{\"name\":\"timer\",\"arguments\":{\"duration_secs\":60}}"});
+            let sse = format!(
+                "event: response.output_text.delta\ndata: {data}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"output\":[]}}}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let (session, wire, mut context, _) =
+            codex_channel_with_prompts(format!("http://{addr}"), vec![], true).await;
+        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"session.delegation.created","delegation":{"id":"question","request":"Tell me a fact about frogs"}}"#,
+        ]).await.unwrap();
+        loop {
+            match next_loopback_event(&session).await {
+                InputSpeechEnded
+                | InputDelegated
+                | InputTranscript(_)
+                | InputTranscriptComplete(_) => {}
+                ToolSpeechBlocked => break,
+                other => panic!("protocol escaped as {other:?}"),
+            }
+        }
+        assert!(matches!(next_loopback_event(&session).await, TurnComplete));
+        server.await.unwrap();
+        session.send_silent_context("barrier").await.unwrap();
+        let note = next_context(&mut context).await;
+        assert_ne!(note["channel"], "speakable");
+        assert!(!note.to_string().contains("duration_secs"));
+        assert_eq!(session.device_prompt_count(), 0);
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

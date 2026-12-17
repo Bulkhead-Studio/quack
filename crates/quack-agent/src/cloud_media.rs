@@ -1116,9 +1116,14 @@ impl fmt::Debug for AudioBackend {
     }
 }
 
+/// The appliance supplies its local speech model without linking its audio
+/// stack to the portable agent. Inspect the exact mastered clip before sale or installation.
+pub type RecordingCheck = fn(&[u8]) -> Result<(), SoundCreateFailure>;
+
 /// Bounded cloud HTTP audio provider (15 s timeout, 6 MiB body cap, cancellation check).
 #[derive(Debug)]
 pub struct HttpAudioProvider {
+    check: Option<RecordingCheck>,
     backend: AudioBackend,
     client: reqwest::Client,
     max_bytes: usize,
@@ -1137,6 +1142,7 @@ impl HttpAudioProvider {
         Ok(Self {
             backend,
             client,
+            check: None,
             max_bytes: max_bytes
                 .unwrap_or(MAX_AUDIO_BODY_BYTES)
                 .min(MAX_AUDIO_BODY_BYTES),
@@ -1227,6 +1233,44 @@ impl HttpAudioProvider {
         result
     }
 
+    async fn check_recording(&self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+        if crate::sound_source::known_spoken(&bytes) {
+            return Err(SoundCreateFailure::AudioSpeechDetected.code().into());
+        }
+        let Some(check) = self.check else {
+            return Ok(bytes);
+        };
+        // Inference runs on a worker, never the live transport executor.
+        tokio::task::spawn_blocking(move || {
+            check(&bytes).map_err(|reason| {
+                log::warn!(event="sounds_recording_rejected",reason=reason.code();
+                    "Skipped unsuitable sound effect");
+                reason.code().to_string()
+            })?;
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| {
+            SoundCreateFailure::AudioReviewUnavailable
+                .code()
+                .to_string()
+        })?
+    }
+
+    async fn master(
+        &self,
+        raw: Vec<u8>,
+        seconds: Option<f32>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<u8>, String> {
+        if crate::sound_source::known_spoken(&raw) {
+            return Err(SoundCreateFailure::AudioSpeechDetected.code().into());
+        }
+        let bytes = normalize_audio_cancellable(raw, seconds, cancelled)?;
+        check_media_cancelled(cancelled)?;
+        self.check_recording(bytes).await
+    }
+
     async fn fetch_audio_backend(
         &self,
         subject: &str,
@@ -1290,14 +1334,14 @@ impl HttpAudioProvider {
                     )
                     .await?;
                     return Ok(AudioAsset {
-                        bytes,
+                        bytes: self.check_recording(bytes).await?,
                         generated: *generated,
                         provenance: sanitize_media_provenance(&format!("http-direct:{endpoint}")),
                     });
                 }
 
                 Ok(AudioAsset {
-                    bytes: body,
+                    bytes: self.check_recording(body).await?,
                     generated: *generated,
                     provenance: sanitize_media_provenance(&format!("http-direct:{endpoint}")),
                 })
@@ -1309,6 +1353,7 @@ impl HttpAudioProvider {
                     hint.search_query.as_deref(),
                 );
                 let mut last_err = String::new();
+                let mut heard_speech = false;
                 for query in &queries {
                     check_media_cancelled(cancelled)?;
                     let resp = match self
@@ -1389,7 +1434,7 @@ impl HttpAudioProvider {
                                 continue;
                             }
                         };
-                        match normalize_audio_cancellable(raw, hint.target_duration_secs, cancelled) {
+                        match self.master(raw, hint.target_duration_secs, cancelled).await {
                             Ok(bytes) => {
                                 return Ok(AudioAsset {
                                     bytes,
@@ -1399,12 +1444,18 @@ impl HttpAudioProvider {
                             }
                             Err(e) if e == "cancelled" => return Err(e),
                             Err(e) => {
+                                if e == SoundCreateFailure::AudioReviewUnavailable.code() {
+                                    return Err(e);
+                                }
+                                heard_speech |= e == SoundCreateFailure::AudioSpeechDetected.code();
                                 last_err = format!("Openverse audio master failed: {e}");
                             }
                         }
                     }
                 }
-                Err(if last_err.is_empty() {
+                Err(if heard_speech {
+                    SoundCreateFailure::AudioSpeechDetected.code().into()
+                } else if last_err.is_empty() {
                     format!(
                         "Openverse found no matching OGG/WAV/MP3/FLAC audio for '{subject}' (tried queries: {})",
                         queries.join(", ")
@@ -1428,7 +1479,7 @@ impl HttpAudioProvider {
                     .header(reqwest::header::AUTHORIZATION, format!("Token {api_key}"))
                     .query(&[
                         ("query", query.as_str()),
-                        ("fields", "id,name,duration,previews"),
+                        ("fields", "id,name,duration,previews,tags,description"),
                         ("filter", "duration:[0.8 TO 8.0]"),
                         ("page_size", "8"),
                     ])
@@ -1455,10 +1506,10 @@ impl HttpAudioProvider {
                 if !audio_resp.status().is_success() {
                     return Err(format!("Freesound preview HTTP {}", audio_resp.status()));
                 }
-                let raw =
-                    read_bounded_body_until(audio_resp, self.max_bytes, cancelled)
-                        .await?;
-                let bytes = normalize_audio_cancellable(raw, hint.target_duration_secs, cancelled)?;
+                let raw = read_bounded_body_until(audio_resp, self.max_bytes, cancelled).await?;
+                let bytes = self
+                    .master(raw, hint.target_duration_secs, cancelled)
+                    .await?;
                 Ok(AudioAsset {
                     bytes,
                     generated: false,
@@ -1472,6 +1523,7 @@ impl HttpAudioProvider {
                     hint.search_query.as_deref(),
                 );
                 let mut last_err = String::new();
+                let mut heard_speech = false;
                 for query in &queries {
                     check_media_cancelled(cancelled)?;
                     let gsr = format!("{query} filetype:audio");
@@ -1558,7 +1610,7 @@ impl HttpAudioProvider {
                                 continue;
                             }
                         };
-                        match normalize_audio_cancellable(raw, hint.target_duration_secs, cancelled) {
+                        match self.master(raw, hint.target_duration_secs, cancelled).await {
                             Ok(bytes) => {
                                 return Ok(AudioAsset {
                                     bytes,
@@ -1568,12 +1620,18 @@ impl HttpAudioProvider {
                             }
                             Err(e) if e == "cancelled" => return Err(e),
                             Err(e) => {
+                                if e == SoundCreateFailure::AudioReviewUnavailable.code() {
+                                    return Err(e);
+                                }
+                                heard_speech |= e == SoundCreateFailure::AudioSpeechDetected.code();
                                 last_err = format!("Wikimedia audio master failed: {e}");
                             }
                         }
                     }
                 }
-                Err(if last_err.is_empty() {
+                Err(if heard_speech {
+                    SoundCreateFailure::AudioSpeechDetected.code().into()
+                } else if last_err.is_empty() {
                     format!(
                         "Wikimedia Commons found no matching OGG/WAV/MP3/FLAC audio for '{subject}' (tried queries: {})",
                         queries.join(", ")
@@ -1616,11 +1674,11 @@ impl HttpAudioProvider {
                 }
                 let raw =
                     read_bounded_body_until(resp, self.max_bytes, cancelled).await?;
-                let bytes = normalize_audio_cancellable(
+                let bytes = self.master(
                     wrap_pcm16_as_wav_if_needed(raw, sample_rate)?,
                     Some(target_secs),
                     cancelled,
-                )?;
+                ).await?;
                 Ok(AudioAsset {
                     bytes,
                     generated: true,
@@ -1682,7 +1740,7 @@ impl HttpAudioProvider {
                 } else {
                     raw_audio
                 };
-                let bytes = normalize_audio_cancellable(wav_bytes, Some(target_secs), cancelled)?;
+                let bytes = self.master(wav_bytes, Some(target_secs), cancelled).await?;
                 Ok(AudioAsset {
                     bytes,
                     generated: true,
@@ -1903,6 +1961,17 @@ async fn extract_audio_bytes_from_json(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Vec<u8>, String> {
     check_media_cancelled(cancelled)?;
+    if spoken_recording(v)
+        || ["audio_url", "audio/url", "audio_file/url"]
+            .into_iter()
+            .any(|key| {
+                v.pointer(&format!("/{key}"))
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::sound_source::pronunciation)
+            })
+    {
+        return Err(SoundCreateFailure::AudioSpeechDetected.code().into());
+    }
     if let Some(b64) = v
         .get("audio_base64")
         .or_else(|| v.pointer("/audio/base64"))
@@ -2893,6 +2962,49 @@ fn pick_wikimedia_landscape_image_url(v: &Value) -> Option<String> {
     pick_wikimedia_landscape_image_urls(v, 1).into_iter().next()
 }
 
+// A preview URL may conceal a dictionary source. Check the recording as
+// a whole before ranking it, including encodings we would never download.
+fn spoken_recording(item: &Value) -> bool {
+    use crate::sound_source::pronunciation;
+    let suspect = |value: &Value| value.as_str().is_some_and(pronunciation);
+    [
+        "title",
+        "name",
+        "url",
+        "source_url",
+        "foreign_landing_url",
+        "descriptionurl",
+        "description",
+    ]
+    .iter()
+    .any(|key| suspect(&item[key]))
+        || item["alt_files"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|alt| suspect(&alt["url"])))
+        || item["previews"]
+            .as_object()
+            .is_some_and(|p| p.values().any(suspect))
+        || item["tags"].as_array().is_some_and(|a| {
+            a.iter().any(|tag| {
+                tag.as_str()
+                    .or_else(|| tag["name"].as_str())
+                    .is_some_and(|s| {
+                        pronunciation(s)
+                            || matches!(
+                                s.trim().to_ascii_lowercase().as_str(),
+                                "spoken"
+                                    | "voice"
+                                    | "speech"
+                                    | "narration"
+                                    | "dictionary"
+                                    | "interview"
+                                    | "podcast"
+                            )
+                    })
+            })
+        })
+}
+
 fn pick_openverse_audio_urls(
     v: &Value,
     subject_query: &str,
@@ -2907,7 +3019,7 @@ fn pick_openverse_audio_urls(
     for item in results {
         check_media_cancelled(cancelled)?;
         let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-        if contains_bad_term(title, BAD_AUDIO_TERMS) {
+        if spoken_recording(item) || contains_bad_term(title, BAD_AUDIO_TERMS) {
             continue;
         }
         let tags_joined = item
@@ -3010,7 +3122,7 @@ fn pick_freesound_ogg_url(
     for item in results {
         check_media_cancelled(cancelled)?;
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-        if contains_bad_term(name, BAD_AUDIO_TERMS) {
+        if spoken_recording(item) || contains_bad_term(name, BAD_AUDIO_TERMS) {
             continue;
         }
         if !name.is_empty() && !audio_metadata_matches_subject(name, subject_query) {
@@ -3046,7 +3158,7 @@ fn pick_wikimedia_audio_urls(
     for page in pages.values() {
         check_media_cancelled(cancelled)?;
         let title = page.get("title").and_then(Value::as_str).unwrap_or("");
-        if contains_bad_term(title, BAD_AUDIO_TERMS) {
+        if spoken_recording(page) || contains_bad_term(title, BAD_AUDIO_TERMS) {
             continue;
         }
         if !audio_metadata_matches_subject(title, subject_query) {
@@ -3059,6 +3171,9 @@ fn pick_wikimedia_audio_urls(
         else {
             continue;
         };
+        if spoken_recording(info) {
+            continue;
+        }
         let mime = info
             .get("mime")
             .and_then(Value::as_str)
@@ -3519,6 +3634,10 @@ impl ChainedAudioProvider {
     /// Build the default production audio chain from `<state_dir>/ai-auth.json` with
     /// environment variable fallback (`FREESOUND_API_KEY`, `ELEVENLABS_API_KEY`, `FAL_KEY`).
     pub fn from_state_dir(state_dir: &Path) -> Result<Self, String> {
+        Self::from_state_dir_with_check(state_dir, None)
+    }
+
+    pub fn from_state_dir_with_check(state_dir: &Path, check: Option<RecordingCheck>) -> Result<Self, String> {
         let freesound_key = crate::companion::resolve_provider_api_key(
             state_dir,
             "freesound",
@@ -3540,7 +3659,7 @@ impl ChainedAudioProvider {
         let fal_key = crate::companion::resolve_provider_api_key(state_dir, "fal", "")
             .or_else(|| crate::companion::resolve_provider_api_key(state_dir, "fal_ai", ""))
             .or_else(|| crate::companion::resolve_provider_api_key(state_dir, "fal-ai", "FAL_KEY"));
-        Self::from_resolved_keys(freesound_key, elevenlabs_key, fal_key)
+        Self::from_resolved_keys(freesound_key, elevenlabs_key, fal_key, check)
     }
 
     /// Build the default production audio chain from environment credentials:
@@ -3554,6 +3673,7 @@ impl ChainedAudioProvider {
             env_non_empty("FREESOUND_API_KEY"),
             env_non_empty("ELEVENLABS_API_KEY"),
             env_non_empty("FAL_KEY"),
+            None,
         )
     }
 
@@ -3561,26 +3681,31 @@ impl ChainedAudioProvider {
         freesound_key: Option<String>,
         elevenlabs_key: Option<String>,
         fal_key: Option<String>,
+        check: Option<RecordingCheck>,
     ) -> Result<Self, String> {
+        let provider = |mut p: HttpAudioProvider| {
+            p.check = check;
+            Arc::new(p) as Arc<dyn AudioProvider>
+        };
         let mut chain: Vec<(String, Arc<dyn AudioProvider>)> = Vec::new();
         if let Some(key) = freesound_key {
             chain.push((
                 "freesound".to_string(),
-                Arc::new(HttpAudioProvider::freesound(key)?),
+                provider(HttpAudioProvider::freesound(key)?),
             ));
         }
         chain.push((
             "openverse-audio".to_string(),
-            Arc::new(HttpAudioProvider::openverse_audio_default()?),
+            provider(HttpAudioProvider::openverse_audio_default()?),
         ));
         chain.push((
             "wikimedia-audio".to_string(),
-            Arc::new(HttpAudioProvider::wikimedia_audio_default()?),
+            provider(HttpAudioProvider::wikimedia_audio_default()?),
         ));
         if let Some(key) = elevenlabs_key {
             chain.push((
                 "elevenlabs-sfx".to_string(),
-                Arc::new(HttpAudioProvider::elevenlabs_sfx(
+                provider(HttpAudioProvider::elevenlabs_sfx(
                     key,
                     NEST_SFX_DEFAULT_TARGET_SECS,
                 )?),
@@ -3591,7 +3716,7 @@ impl ChainedAudioProvider {
                 .unwrap_or_else(|| DEFAULT_FAL_SFX_ENDPOINT.to_string());
             chain.push((
                 "fal-ai-sfx".to_string(),
-                Arc::new(HttpAudioProvider::new(
+                provider(HttpAudioProvider::new(
                     AudioBackend::FalAiSfx {
                         endpoint,
                         api_key: key,
@@ -3606,7 +3731,7 @@ impl ChainedAudioProvider {
         if let Some(url) = env_non_empty("QUACK_AUDIO_ENDPOINT") {
             chain.push((
                 "direct-url".to_string(),
-                Arc::new(HttpAudioProvider::direct_url(url)?),
+                provider(HttpAudioProvider::direct_url(url)?),
             ));
         }
         let chained = Self::new(chain);
@@ -3678,6 +3803,7 @@ impl AudioProvider for ChainedAudioProvider {
         hint: &MediaFetchHint,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<AudioAsset, String> {
+        check_media_cancelled(cancelled)?;
         let mut reason = SoundCreateFailure::AudioUnavailable;
         let mut order: Vec<_> = (0..self.providers.len()).collect();
         if hint.prefer_generated {
@@ -3699,6 +3825,13 @@ impl AudioProvider for ChainedAudioProvider {
                 .fetch_audio_planned(subject, qualifier, hint, cancelled)
                 .await
             {
+                Ok(asset)
+                    if crate::sound_source::known_spoken(&asset.bytes)
+                        || crate::sound_source::pronunciation(&asset.provenance) =>
+                {
+                    reason = SoundCreateFailure::AudioSpeechDetected;
+                    "speech_detected"
+                }
                 Ok(asset) => match validate_audio_bytes(&asset.bytes) {
                     Ok(_) => return Ok(asset),
                     Err(_) => {
@@ -3708,7 +3841,12 @@ impl AudioProvider for ChainedAudioProvider {
                 },
                 Err(err) if err == "cancelled" => return Err(err),
                 Err(err) => {
-                    if reason == SoundCreateFailure::AudioUnavailable {
+                    if err == SoundCreateFailure::AudioReviewUnavailable.code() {
+                        return Err(err);
+                    }
+                    if reason == SoundCreateFailure::AudioUnavailable
+                        || err == SoundCreateFailure::AudioSpeechDetected.code()
+                    {
                         reason = SoundCreateFailure::audio(&err);
                     }
                     "fetch_failed"
@@ -4228,6 +4366,90 @@ mod tests {
             "http-direct:https://cdn.example.com:8443/duck.wav"
         );
         assert_eq!(sanitize_media_provenance("gemini-image:model"), "gemini-image:model");
+    }
+
+    #[tokio::test]
+    async fn audio_source_screens_decoded_candidates_and_surfaces_terminal_reasons() {
+        use crate::sound_source::MARMOT;
+        let bytes = base64::engine::general_purpose::STANDARD.encode(MARMOT);
+        let reply = json!({"audio_base64":bytes}).to_string();
+        let direct = |url: String, check: RecordingCheck| {
+            let mut provider = HttpAudioProvider::direct_url(url).unwrap();
+            provider.check = Some(check);
+            Arc::new(provider) as Arc<dyn AudioProvider>
+        };
+        for reason in [
+            SoundCreateFailure::AudioSpeechDetected,
+            SoundCreateFailure::AudioReviewUnavailable,
+        ] {
+            let (url, _) = spawn_mock_json_server(vec![(200, reply.clone())]).await;
+            let reject: RecordingCheck = if reason == SoundCreateFailure::AudioSpeechDetected {
+                |data| {
+                    assert_eq!(data, MARMOT);
+                    Err(SoundCreateFailure::AudioSpeechDetected)
+                }
+            } else {
+                |_| Err(SoundCreateFailure::AudioReviewUnavailable)
+            };
+            let chain = ChainedAudioProvider::new(vec![("direct-url".into(), direct(url, reject))]);
+            let result = chain.fetch_audio("animal", None).await.unwrap_err();
+            assert_eq!(result, reason.code());
+            assert_eq!(SoundCreateFailure::audio(&result), reason);
+        }
+        let (url, _) = spawn_mock_json_server(vec![(200, reply.clone()), (200, reply)]).await;
+        let chain = ChainedAudioProvider::new(vec![
+            (
+                "first".into(),
+                direct(url.clone(), |_| {
+                    Err(SoundCreateFailure::AudioSpeechDetected)
+                }),
+            ),
+            ("second".into(), direct(url, |_| Ok(()))),
+        ]);
+        assert_eq!(
+            chain.fetch_audio("animal", None).await.unwrap().bytes,
+            MARMOT
+        );
+    }
+
+    #[test]
+    fn audio_source_excludes_pronunciation_even_behind_previews() {
+        let field = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Marmot_whistles.ogg";
+        let spoken = "https://upload.wikimedia.org/wikipedia/commons/d/db/Nl-grijze_marmot.ogg";
+        let masked = "https://cdn.example/preview.ogg";
+        for bad in [
+            json!({"title":"Marmot", "url": spoken}),
+            json!({"title":"Marmot", "url": spoken, "alt_files":[{"url":masked}]}),
+            json!({"title":"Marmot", "url": masked, "alt_files":[{"url":masked},{"url":spoken}]}),
+            json!({"title":"Marmot", "url": masked, "foreign_landing_url":"https://commons.wikimedia.org/wiki/File%3ANl%2Dgrijze_marmot.ogg"}),
+            json!({"title":"Marmot", "url": masked, "tags":[{"name":"pronunciation"}]}),
+            json!({"title":"Marmot", "url": masked, "description":"Spoken by a native speaker"}),
+            json!({"title":"File:Ru-сурок.ogg", "url": masked, "tags":["marmot"]}),
+        ] {
+            let result = json!({"results":[bad, {"title":"Marmot whistle", "url":field}]});
+            assert_eq!(
+                pick_openverse_audio_urls(&result, "marmot", 5, &|| false).unwrap(),
+                [field]
+            );
+        }
+        let pages = json!({"query":{"pages":{
+            "1":{"title":"Marmot", "imageinfo":[{"url":spoken,"mime":"audio/ogg"}]},
+            "2":{"title":"Marmot", "imageinfo":[{"url":field,"mime":"audio/ogg"}]}
+        }}});
+        assert_eq!(
+            pick_wikimedia_audio_urls(&pages, 12345, "marmot", 5, &|| false).unwrap(),
+            [field]
+        );
+        let freesound = json!({"results":[
+            {"name":"Marmot", "previews":{"preview-hq-ogg":masked}, "tags":["spoken"]},
+            {"name":"Marmot", "previews":{"preview-hq-ogg":field}}
+        ]});
+        assert_eq!(
+            pick_freesound_ogg_url(&freesound, "marmot", &|| false)
+                .unwrap()
+                .as_deref(),
+            Some(field)
+        );
     }
 
     #[tokio::test]
@@ -5242,7 +5464,7 @@ mod tests {
 
     #[tokio::test]
     async fn audio_chain_readiness_diagnostics_flags_gemini_only_kitchen_units() {
-        let free_only = ChainedAudioProvider::from_resolved_keys(None, None, None).unwrap();
+        let free_only = ChainedAudioProvider::from_resolved_keys(None, None, None, None).unwrap();
         let readiness = free_only.readiness();
         assert!(!readiness.has_generative_sfx);
         assert!(!readiness.has_freesound);
@@ -5262,6 +5484,7 @@ mod tests {
             None,
             None,
             Some("test-fal-key".into()),
+            None,
         )
         .unwrap();
         assert!(with_fal.readiness().has_generative_sfx);

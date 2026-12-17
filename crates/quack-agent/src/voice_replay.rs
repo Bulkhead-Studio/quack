@@ -337,6 +337,7 @@ fn fixture_connection_error(mut error: XaiLiveError) -> XaiLiveError {
 
 #[derive(Default)]
 struct SpikeCapture {
+    tool_speech: crate::voice::tool_speech::ToolSpeech,
     sounds: Option<std::sync::Arc<catalog::Sounds>>,
     word_game: crate::voice::spoken::WordGame,
     redirect: crate::voice::spoken::Redirect,
@@ -642,6 +643,9 @@ impl SpikeCapture {
                     Err(e) => return Err(if wav { "receive_failed".into() } else { e }),
                 };
                 let ms = started.elapsed().as_millis() as u64;
+                if let VoiceEvent::OutputTranscript(t) = &event {
+                    self.tool_speech.observe(t);
+                }
                 if matches!(
                     event,
                     VoiceEvent::AudioPcm24k(_)
@@ -663,6 +667,7 @@ impl SpikeCapture {
                     }
                 }
                 match event {
+                    VoiceEvent::ToolSpeechBlocked => self.tool_speech.block(),
                     VoiceEvent::InputSpeechStarted => self.observe_onset(false, ms),
                     VoiceEvent::Interrupted => self.observe_onset(true, ms),
                     VoiceEvent::InputSpeechEnded => {
@@ -1184,6 +1189,10 @@ async fn collect_spike(
     ) {
         errors.push("close_failed".into());
     }
+    capture.tool_speech.finish();
+    if capture.tool_speech.blocked() {
+        errors.push("tool_speech".into());
+    }
     let wav_path = out_dir.join("xai-voice-spike.wav");
     let stats = write_and_analyze_pcm16_wav(&wav_path, &capture.pcm24k, 24_000)
         .map_err(XaiLiveError::Transport)?;
@@ -1211,7 +1220,7 @@ async fn collect_spike(
         turn_complete: capture.turn_complete_at.is_some(),
         silent_observation: capture.silent_observation && errors.is_empty(),
         query_match,
-        output_transcript: if input_audio_ms.is_some() {
+        output_transcript: if input_audio_ms.is_some() || capture.tool_speech.blocked() {
             String::new()
         } else {
             capture.output_transcript.trim().to_string()
@@ -1572,7 +1581,7 @@ pub async fn replay(
         if write_replies {
             render_fixture(out_dir, turns.len(), &capture.pcm24k)?;
         }
-        turns.push(json!({
+        let mut report = json!({
             "native_ms":capture.native_ms,
             "streamed_replay":game.as_ref().is_some_and(|frame|
                 frame.resolve_spoken_choice(&capture.input_transcript)
@@ -1604,7 +1613,10 @@ pub async fn replay(
             "calls": capture.tool_calls, "completions":capture.completions,
             "premature": capture.premature_turn_completes, "quiet":capture.silent_observation,
             "complete":capture.turn_complete_at.is_some(), "error":error,
-        }));
+        });
+        capture.tool_speech.finish();
+        report["tool_speech"] = Value::Bool(capture.tool_speech.blocked());
+        turns.push(report);
         if error.is_some() {
             break;
         }
@@ -2392,6 +2404,12 @@ mod spike_tests {
 
     #[tokio::test]
     async fn spike_wire_paces_pcm_drains_during_tail_and_times_server_vad() {
+        for action in ["search", "play"] {
+            check_paced_sound(action).await;
+        }
+    }
+
+    async fn check_paced_sound(action: &'static str) {
         let out = tempfile::tempdir().unwrap();
         let (system_instruction, tools) =
             crate::voice_openai_codex::build_prod_facade_spike_config(out.path()).unwrap();
@@ -2421,11 +2439,17 @@ mod spike_tests {
                                 .await
                                 .unwrap();
                         } else if frames == 37 {
+                            // A played sound settles locally. A search needs a spoken
+                            // continuation and can receive its final ASR after that reply.
+                            if action == "play" {
+                                ws.send(send(json!({"type":"conversation.item.input_audio_transcription.completed",
+                                    "transcript":"חתול שחור"}))).await.unwrap();
+                            }
                             for event in [
                                 json!({"type":"input_audio_buffer.speech_stopped"}),
                                 json!({"type":"response.created"}),
                                 json!({"type":"response.function_call_arguments.done", "call_id":"PRIVATE", "name":"sounds",
-                                    "arguments":{"subject":"PRIVATE black cat","action":"play","lang":"en"}}),
+                                    "arguments":{"subject":"PRIVATE black cat","action":action,"lang":"en"}}),
                                 json!({"type":"response.done","response":{"status":"completed"}}),
                             ] {
                                 ws.send(send(event)).await.unwrap();
@@ -2438,7 +2462,7 @@ mod spike_tests {
                         assert!(frames < 61, "tool response blocked until end of upload");
                         answered = true;
                     }
-                    "response.create" if answered => {
+                    "response.create" if answered && action == "search" => {
                         for event in [
                             json!({"type":"response.created"}),
                             json!({"type":"response.audio.delta","delta":"AQACAA=="}),
@@ -2477,8 +2501,16 @@ mod spike_tests {
         assert!(report.saw_input_speech && report.saw_input_transcript);
         assert_eq!(report.input_audio_ms, Some(20));
         assert_eq!(report.input_transcript_class, crate::TranscriptClass::He);
-        assert_eq!(report.output_transcript_class, crate::TranscriptClass::En);
-        assert_eq!(report.audio_stats.sample_count, 2);
+        if action == "play" {
+            assert_eq!(report.output_transcript_class, crate::TranscriptClass::He);
+            let expected =
+                crate::voice::prompts::receipt(crate::voice::prompts::Kind::Sound, "הנה הצליל.")
+                    .unwrap();
+            assert_eq!(report.audio_stats.sample_count as usize, expected.len() / 2);
+        } else {
+            assert_eq!(report.output_transcript_class, crate::TranscriptClass::En);
+            assert_eq!(report.audio_stats.sample_count, 2);
+        }
         assert_eq!(report.query_match, Some(true));
         assert_eq!(report.tool_calls[0]["arguments"]["lang"], "en");
         let json = serde_json::to_string(&report).unwrap();

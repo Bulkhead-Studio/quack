@@ -77,6 +77,7 @@ mod media;
 pub mod prefetch;
 mod presence_ui;
 mod qa;
+mod recording;
 mod startup;
 #[cfg(test)]
 mod tests;

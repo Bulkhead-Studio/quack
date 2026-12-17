@@ -124,6 +124,20 @@ impl Clip {
         })
     }
 
+    /// Decode for offline speech screening. Avoid sending PCM through the
+    /// 48 kHz playback rate and attack envelope before a 16 kHz detector.
+    pub fn decode_for_speech(bytes: &[u8]) -> Result<Vec<i16>, Error> {
+        if bytes.starts_with(b"RIFF") {
+            let (mono, rate) = crate::wav::read_mono_bytes(bytes, crate::ChannelPick::Average)?;
+            if rate == 0 {
+                return Err(Error::Unsupported("PCM sample rate is zero".into()));
+            }
+            return Ok(resample_clip(&mono, rate, 16_000));
+        }
+        let clip = Self::from_opus_or_ogg(bytes)?;
+        Ok(resample_clip(&clip.samples, OUTPUT_RATE, 16_000))
+    }
+
     pub fn duration(&self) -> Duration {
         Duration::from_secs_f64(self.samples.len() as f64 / OUTPUT_RATE as f64)
     }
@@ -169,6 +183,24 @@ pub struct Player(Arc<MixBus>);
 impl Player {
     pub(crate) fn new(m: Arc<MixBus>) -> Self {
         Self(m)
+    }
+
+    /// Observe capture activity for this mixer without polling the live stats gauge.
+    pub fn echo_window(&self) -> crate::EchoWindow {
+        self.0.echo.window()
+    }
+
+    #[cfg(feature = "qa")]
+    pub fn qa_observe_echo(&self, active: bool, db: Option<f32>) {
+        if active {
+            self.0.echo.render();
+        }
+        self.0.echo.observe(active, db);
+    }
+
+    #[cfg(feature = "qa")]
+    pub fn qa_observe_reverb(&self, db: f32) {
+        self.0.echo.observe(true, Some(db));
     }
 
     /// Creates a mixer with no playback thread or audio device. The caller owns its clock.
@@ -787,6 +819,9 @@ fn playback_loop(
         periods += 1;
         let delay = be.delay_frames();
         if let (Some(bus), Some(dec)) = (aec_bus, aec_decimator.as_mut()) {
+            if r.active_audio {
+                mixer.echo.render();
+            }
             bus.push_playback(&buf, ch, r.active_audio, delay, dec);
         }
         let played = written.saturating_sub(delay.unwrap_or(0).max(0) as u64);

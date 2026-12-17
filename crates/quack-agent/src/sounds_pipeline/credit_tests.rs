@@ -75,6 +75,83 @@ fn image_pipeline(
     )
 }
 
+#[tokio::test]
+async fn audio_source_first_marmot_take_is_the_field_recording_even_with_a_generator() {
+    let tmp = tempdir().unwrap();
+    let audio = Arc::new(Recording::default());
+    let p = image_pipeline(
+        tmp.path(),
+        Arc::new(FixtureVisualProvider::default()),
+        audio.clone(),
+    );
+    let done = p.create_and_wait("marmot", None, false).await.unwrap();
+    assert!(
+        matches!(done.state, CreateJobState::Installed),
+        "{:?}",
+        done.failure_code
+    );
+    assert_eq!(audio.calls.load(Ordering::SeqCst), 0);
+    let dir = p.installed_dir().join(done.pack_id.unwrap());
+    let entry = SoundPackEntry::from_pack_dir(&dir).unwrap();
+    let take = &entry.takes[0];
+    assert_eq!(
+        std::fs::read(&take.path).unwrap(),
+        crate::sound_source::MARMOT
+    );
+    assert!(!take.generated);
+    assert!(
+        take.provenance
+            .as_deref()
+            .unwrap()
+            .contains("Adult_marmot_whistling")
+    );
+    // A specific variation must not just loop the curated recording.
+    let another = p
+        .create_and_wait_with_metadata(
+            "marmot",
+            None,
+            false,
+            CreatePackMetadata {
+                add_take: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(another.state, CreateJobState::Installed),
+        "{:?}",
+        another.failure_code
+    );
+    assert_eq!(audio.calls.load(Ordering::SeqCst), 1);
+    let pack = SoundPackEntry::from_pack_dir(&dir).unwrap();
+    assert_eq!(pack.takes.len(), 2);
+    assert_ne!(
+        std::fs::read(&pack.takes[1].path).unwrap(),
+        crate::sound_source::MARMOT
+    );
+
+    let loose = dir.join("Nl-grijze_marmot.wav");
+    std::fs::copy(&take.path, &loose).unwrap();
+    assert!(verify_staged_pack(&dir).unwrap_err().contains("rejected"));
+    std::fs::remove_file(loose).unwrap();
+    // An archive cannot smuggle a dictionary recording behind a valid first take.
+    let file = dir.join("pack.toml");
+    let mut doc = std::fs::read_to_string(&file)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    doc["takes"].as_array_mut().unwrap()[1]
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "source_url".into(),
+            "https://example.org/File:Nl-grijze_marmot.ogg".into(),
+        );
+    std::fs::write(file, toml::to_string(&doc).unwrap()).unwrap();
+    assert!(verify_staged_pack(&dir).unwrap_err().contains("rejected"));
+}
+
 fn seed_pack(pipeline: &SoundsPipeline, source: &str) -> PathBuf {
     let pack = pipeline.installed_dir().join("owl");
     std::fs::create_dir_all(pack.join("photos")).unwrap();
@@ -299,6 +376,8 @@ fn visual_credits_registry_codes_round_trip_without_provider_prose() {
         AudioUnavailable,
         AudioNotFound,
         AudioDecodeFailed,
+        AudioSpeechDetected,
+        AudioReviewUnavailable,
         AudioAndVisualUnavailable,
         TimedOut,
         RateLimited,

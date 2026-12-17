@@ -314,6 +314,9 @@ pub struct TurnTrace {
     /// No usable input arrived before the response admission limit.
     #[serde(default)]
     pub unrecognized_reply_blocked: bool,
+    /// Detected function-call syntax in the spoken channel. No tools or text retained.
+    #[serde(default)]
+    pub tool_speech_blocked: bool,
     /// Admission result at a held response's deadline. Never includes speech.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_response_filter: Option<crate::voice::room::Admission>,
@@ -402,6 +405,9 @@ pub struct TurnTrace {
     pub barge_in_vad: Option<BargeInVadTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aec_erle_db: Option<f32>,
+    /// Playback-owned AEC activity, including unconverged frames. Absent in legacy traces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aec_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mic_snr_db: Option<f32>,
 
@@ -428,6 +434,23 @@ pub struct TraceTurnKey {
 }
 
 impl TurnTrace {
+    pub fn had_active_aec(&self) -> bool {
+        self.aec_active.unwrap_or_else(|| {
+            self.spatial
+                .as_ref()
+                .is_some_and(|s| s.aec_active || s.aec_active_any)
+        })
+    }
+
+    /// The spatial window rotates on provider completion. Its last frames can
+    /// belong to the preceding speaker. Align only the echo fields with playout.
+    fn align_playback_echo(&mut self) {
+        if let (Some(active), Some(spatial)) = (self.aec_active, &mut self.spatial) {
+            spatial.aec_active &= active;
+            spatial.aec_active_any = active;
+        }
+    }
+
     /// Returns the stable key matching this trace inside [`TraceStore`].
     pub fn key(&self) -> TraceTurnKey {
         TraceTurnKey {
@@ -555,6 +578,7 @@ impl ActiveTurnTimer {
                 suppressed_audio_chunks: 0,
                 recognition_wait_ms: None,
                 unrecognized_reply_blocked: false,
+                tool_speech_blocked: false,
                 room_response_filter: None,
                 duplicate_leadin_suppressed: false,
                 dropped_pcm_frames: 0,
@@ -593,6 +617,7 @@ impl ActiveTurnTimer {
                 local_barge_in_retracted: false,
                 barge_in_vad: None,
                 aec_erle_db: None,
+                aec_active: None,
                 mic_snr_db: None,
                 input_tokens: None,
                 output_tokens: None,
@@ -912,8 +937,16 @@ impl TraceStore {
                 item.status.clone(),
             );
             if let Some(&idx) = seen.get(&key) {
-                if Self::is_richer_barge_in_vad(&item.barge_in_vad, &entries[idx].barge_in_vad) {
-                    entries[idx] = item;
+                // A cold echo estimate can arrive after playback starts, independently
+                // of the VAD window. Keep both observations on the same trace key.
+                let current = &mut entries[idx];
+                if Self::is_richer_barge_in_vad(&item.barge_in_vad, &current.barge_in_vad) {
+                    current.barge_in_vad = item.barge_in_vad;
+                }
+                current.aec_erle_db = current.aec_erle_db.or(item.aec_erle_db);
+                if item.aec_active == Some(true) {
+                    current.aec_active = Some(true);
+                    current.align_playback_echo();
                 }
             } else {
                 let idx = entries.len();
@@ -1071,6 +1104,7 @@ impl TraceStore {
                 }
             }
         }
+        trace.align_playback_echo();
         self.total_turns.fetch_add(1, Ordering::Relaxed);
         let persist_daily = self.persist.jsonl_path.is_some();
         {
@@ -1093,11 +1127,19 @@ impl TraceStore {
         }
     }
 
-    /// Merges playback-tail [`BargeInVadTelemetry`] onto an already-recorded speaking turn
-    /// identified by `key`, updating both the active ring and any unflushed daily-archive entry
-    /// before flushing `turns.jsonl`.
-    pub fn merge_barge_in_vad(&self, key: TraceTurnKey, delta: BargeInVadTelemetry) -> bool {
-        if !delta.has_window_activity() {
+    /// The provider can finish a reply before the mixer drains. Attach late acoustic evidence
+    /// to that exact turn in both the ring and the daily archive, even in the absence of VAD.
+    pub fn merge_playback_tail(
+        &self,
+        key: TraceTurnKey,
+        vad: Option<BargeInVadTelemetry>,
+        aec_active: bool,
+        erle_db: Option<f32>,
+    ) -> bool {
+        let vad = vad.filter(BargeInVadTelemetry::has_window_activity);
+        let erle = erle_db.filter(|db| db.is_finite());
+        let active = aec_active || erle.is_some();
+        if vad.is_none() && !active {
             return false;
         }
         let persist_daily = self.persist.jsonl_path.is_some();
@@ -1105,10 +1147,21 @@ impl TraceStore {
             let mut ring = self.persist.ring.lock().unwrap();
             let mut updated_trace = None;
             if let Some(trace) = ring.iter_mut().rev().find(|t| t.key() == key) {
-                match trace.barge_in_vad.as_mut() {
-                    Some(existing) => existing.merge_from(&delta),
-                    None => trace.barge_in_vad = Some(delta.clone()),
+                if let Some(delta) = vad {
+                    match trace.barge_in_vad.as_mut() {
+                        Some(existing) => existing.merge_from(&delta),
+                        None => trace.barge_in_vad = Some(delta),
+                    }
+                } else if trace.had_active_aec() && (trace.aec_erle_db.is_some() || erle.is_none())
+                {
+                    return false;
                 }
+                if active {
+                    trace.aec_active = Some(true);
+                    trace.align_playback_echo();
+                }
+                // Keep a measurement made during the original reply when available.
+                trace.aec_erle_db = trace.aec_erle_db.or(erle);
                 updated_trace = Some(trace.clone());
             }
             if let Some(merged_snapshot) = updated_trace {
@@ -2205,7 +2258,19 @@ mod tests {
         let mut tail = BargeInVadTelemetry::default();
         tail.record_grace_blocked(100);
         tail.record_armed_frame(20, Some(-24.0), Some(-30.0), 0.91, 240, true);
-        assert!(store.merge_barge_in_vad(key, tail.clone()));
+        assert!(!store.merge_playback_tail(key, None, false, Some(f32::NAN)));
+        assert!(store.merge_playback_tail(key, None, false, Some(11.97)));
+        assert_eq!(store.recent(1)[0].barge_in_vad, None);
+        assert!(!store.merge_playback_tail(key, None, false, Some(7.0)));
+        store.flush_sync();
+        let saved = TraceStore::load_jsonl_with_rotated(&hist_path, None, 8).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[0].aec_erle_db,
+            Some(11.97),
+            "an ERLE-only update must survive rotation"
+        );
+        assert!(store.merge_playback_tail(key, Some(tail.clone()), true, Some(9.0)));
         store.flush_sync();
 
         let recent = store.recent(4);
@@ -2221,6 +2286,9 @@ mod tests {
         let history = TraceStore::load_jsonl_with_rotated(&hist_path, None, 8).unwrap();
         assert_eq!(history.len(), 2, "deduplicated history must keep both turns without duplicates");
         let evicted = history.iter().find(|t| t.turn_id == 99).expect("turn 99 in archive");
+        assert_eq!(evicted.aec_erle_db, Some(11.97));
+        assert!(!store.merge_playback_tail(key, None, false, Some(6.0)));
+        assert_eq!(store.recent(1)[0].aec_erle_db, None);
         assert_eq!(
             evicted.barge_in_vad,
             Some(tail),

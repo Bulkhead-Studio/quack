@@ -14,6 +14,7 @@ pub mod prompts;
 pub mod room;
 pub mod spoken;
 mod timer_effects;
+pub mod tool_speech;
 pub use timer_effects::TimerEffects;
 
 use std::collections::{HashSet, VecDeque};
@@ -286,6 +287,8 @@ pub enum VoiceEvent {
     TextDelta(String),
     /// Actual spoken words (`outputTranscription.text` / `TranscriptDelta`).
     OutputTranscript(String),
+    /// A reply was rejected before synthesis. Never forward its contents.
+    ToolSpeechBlocked,
     InputTranscript(String),
     /// Replaces the entire provisional caption. May be corrected or withdrawn.
     /// Never seals a memory capture or authorizes a tool or spoken response.

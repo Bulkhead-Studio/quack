@@ -49,6 +49,7 @@ pub mod screen_context;
 pub mod screensaver;
 pub mod security;
 pub mod session;
+mod sound_source;
 pub mod sounds_pipeline;
 pub mod speaker_profiles;
 pub mod state;

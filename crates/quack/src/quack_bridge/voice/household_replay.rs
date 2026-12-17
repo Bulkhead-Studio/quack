@@ -573,6 +573,234 @@ fn drain_non_empty_captions(ui_rx: &std::sync::mpsc::Receiver<UiCommand>) -> Vec
     captions
 }
 
+#[test]
+fn tool_protocol_never_enters_the_mixer_or_captions_and_the_next_answer_survives() {
+    for (request, parts) in [
+        (
+            "What is the time?",
+            ["{\"na", "me\":\"clock_now\",\"arguments\":{}}"],
+        ),
+        ("מה השעה?", ["to=func", "tions.clock_now {}"]),
+        ("Который час?", ["sounds", ".play({\"lang\":\"ru\"})"]),
+        (
+            "What is the time?",
+            ["<tool_", "call>clock_now</tool_call>"],
+        ),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        player.set_silent_tap(true, 48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        let speech = || VoiceEvent::AudioPcm24k(vec![18; 4_800]);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(request.into())));
+        session.push_ok(speech());
+        for text in parts {
+            session.push_ok(VoiceEvent::OutputTranscript(text.into()));
+            session.push_ok(speech());
+        }
+        // A later innocent suffix cannot unlock earlier protocol speech.
+        session.push_ok(VoiceEvent::OutputTranscript(" Done.".into()));
+        session.push_ok(speech());
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(wait_until(Duration::from_secs(2), || !controller
+            .runtime()
+            .ctx
+            .traces
+            .recent(1)
+            .is_empty()));
+        let bad = controller.runtime().ctx.traces.recent(1).pop().unwrap();
+        assert!(
+            bad.first_audio_ms.is_none(),
+            "protocol was spoken for {request}"
+        );
+        assert!(bad.tool_speech_blocked);
+        assert!(
+            !core_rx
+                .try_iter()
+                .any(|e| matches!(e, CoreEvent::QuackVoiceSpeaking))
+        );
+        assert!(drain_non_empty_captions(&ui_rx).is_empty());
+        assert!(player.tap_samples(48_000).iter().all(|&s| s == 0));
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 0);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "What time is it now?".into(),
+        )));
+        session.push_ok(VoiceEvent::OutputTranscript("It is noon.".into()));
+        session.push_ok(speech());
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(wait_until(Duration::from_secs(2), || controller
+            .runtime()
+            .ctx
+            .traces
+            .recent(2)
+            .len()
+            == 2));
+        let good = controller.runtime().ctx.traces.recent(1).pop().unwrap();
+        assert!(good.first_audio_ms.is_some());
+        assert!(!good.tool_speech_blocked);
+        assert!(
+            drain_non_empty_captions(&ui_rx)
+                .iter()
+                .any(|s| s == "It is noon.")
+        );
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn late_tool_fragment_never_joins_a_sound_introduction() {
+    for fragment in ["to=func", "вызов функции", "קריאה לכלי"] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Play a duck sound".into(),
+        )));
+        session.push_ok(VoiceEvent::OutputTranscript(fragment.into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![18; 4_800]));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "actual".into(),
+            name: "sounds".into(),
+            arguments: json!({"action":"play","subject":"duck","lang":"en"}),
+        });
+        assert!(wait_until(DEADLINE, || session
+            .tool_response_count
+            .load(Ordering::Acquire)
+            == 1));
+        let id = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .unwrap()
+            .presentation_id;
+        send_duck_intro(&session);
+        drain_leadin_to_sound_boundary(&controller, &player, 1, id, "split call");
+        let t = controller.runtime().ctx.traces.recent(1).pop().unwrap();
+        assert!(t.tool_speech_blocked, "{fragment}");
+        assert_eq!((t.audio_chunks_pre_tool, t.audio_chunks_post_tool), (0, 2));
+        let captions = drain_non_empty_captions(&ui_rx);
+        assert!(
+            !captions.is_empty() && captions.iter().all(|s| s == "Here's a duck."),
+            "{fragment}"
+        );
+        play_and_drain_sound_pack(&controller, &player, id, "split call");
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn short_sound_keeps_early_and_late_echo_without_fabricating_missing_samples() {
+    for (offset_ms, db) in [
+        (-86i32, Some(5.8)),
+        (-58, Some(11.97)),
+        (45, Some(0.18)),
+        (0, None),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        let id = request_duck(&controller, &session, "echo");
+        session.push_ok(VoiceEvent::OutputTranscript("Here's a duck.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![42; 24_000]));
+        assert!(wait_until(DEADLINE, || core_rx
+            .try_iter()
+            .any(|e| matches!(e, CoreEvent::QuackVoiceSpeaking))));
+        player.qa_observe_echo(true, None);
+        if offset_ms < 0 {
+            player.qa_observe_echo(true, db);
+            player.qa_observe_echo(false, None);
+            std::thread::sleep(Duration::from_millis(offset_ms.unsigned_abs() as u64));
+        }
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(wait_until(DEADLINE, || !controller
+            .runtime()
+            .ctx
+            .traces
+            .recent(1)
+            .is_empty()));
+        if offset_ms > 0 {
+            std::thread::sleep(Duration::from_millis(offset_ms as u64));
+            player.qa_observe_echo(true, db);
+            player.qa_observe_echo(false, None);
+        }
+        drain_leadin_to_sound_boundary(&controller, &player, 1, id, "echo");
+        play_and_drain_sound_pack(&controller, &player, id, "echo");
+        let traces = controller.runtime().ctx.traces.recent(1);
+        assert_eq!(traces[0].aec_erle_db, db, "offset {offset_ms}ms");
+        let health = quack_agent::health::evaluate_health_window(&traces, &[], None, 1.0);
+        assert_eq!(health.aec_active_turns, 1);
+        assert_eq!(
+            health.aec_active_missing_erle_turns,
+            u64::from(db.is_none())
+        );
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn reverb_after_player_retirement_can_only_complete_its_actual_speaker() {
+    for moved_on in [false, true] {
+        let (_dir, controller) = duck_sound_controller();
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        let id = request_duck(&controller, &session, "late echo");
+        session.push_ok(VoiceEvent::OutputTranscript("Here's a duck.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![42; 24_000]));
+        assert!(wait_until(DEADLINE, || core_rx
+            .try_iter()
+            .any(|e| matches!(e, CoreEvent::QuackVoiceSpeaking))));
+        player.qa_observe_echo(true, None);
+        session.push_ok(VoiceEvent::TurnComplete);
+        drain_leadin_to_sound_boundary(&controller, &player, 1, id, "late echo");
+        assert_eq!(
+            controller.runtime().ctx.traces.recent(1)[0].aec_erle_db,
+            None
+        );
+        if moved_on {
+            player.qa_observe_echo(true, Some(17.25));
+        } else {
+            player.qa_observe_reverb(12.5);
+        }
+        let deadline = Duration::from_millis(u64::from(audio::AEC_REVERB_TAIL_MS) + 350);
+        let received = wait_until(deadline, || {
+            controller.runtime().ctx.traces.recent(1)[0]
+                .aec_erle_db
+                .is_some()
+        });
+        assert_eq!(received, !moved_on);
+        let first = &controller.runtime().ctx.traces.recent(1)[0];
+        assert_eq!(first.aec_erle_db, (!moved_on).then_some(12.5));
+        handle.cancel(&controller);
+    }
+}
+
 /// Drives the headless mixer at 0 dB until Turn `expected_traces` is recorded and `voice_sound_boundary`
 /// publishes `expected_pres_id`, asserting that the spoken lead-in actually rendered audio.
 fn drain_leadin_to_sound_boundary(

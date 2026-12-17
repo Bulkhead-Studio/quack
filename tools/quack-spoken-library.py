@@ -39,7 +39,9 @@ def verify(index, data):
             raise ValueError("invalid prompt bytes")
         pos += length
         keys.add(tag)
-    if pos != len(data) or any(("game", lang, role) not in keys for role in SCENES for lang in LANGS):
+    required = {("game", lang, role) for role in SCENES for lang in LANGS}
+    required.update(("sound", lang, "generic") for lang in LANGS)
+    if pos != len(data) or not required.issubset(keys):
         raise ValueError("incomplete library")
 
 

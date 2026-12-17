@@ -2633,8 +2633,33 @@ pub struct SoundPackTomlManifest {
     pub pinned: bool,
     #[serde(default, alias = "photos")]
     pub images: Vec<SoundImage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_disk_takes")]
     pub takes: Vec<SoundTake>,
+}
+
+// Stock manifests split attribution into source and source_url. Preserve
+// both in the same provenance format used by newly installed recordings.
+fn read_disk_takes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<SoundTake>, D::Error> {
+    #[derive(Deserialize)]
+    struct DiskTake {
+        #[serde(flatten)]
+        take: SoundTake,
+        source_url: Option<String>,
+    }
+    Ok(Vec::<DiskTake>::deserialize(deserializer)?
+        .into_iter()
+        .map(|mut row| {
+            if let Some(url) = row.source_url.filter(|url| !url.trim().is_empty()) {
+                row.take.provenance = Some(match row.take.provenance {
+                    Some(source) => format!("{source}:{url}"),
+                    None => url,
+                });
+            }
+            row.take
+        })
+        .collect())
 }
 
 fn default_pack_schema_v2() -> u32 {
@@ -2802,13 +2827,13 @@ impl SoundPackEntry {
         if !visual_ok {
             return false;
         }
-        if self.takes.iter().any(|t| !t.path.is_empty() && Path::new(&t.path).is_file()) {
-            return true;
+        if !self.takes.is_empty() {
+            return self.takes.iter().any(crate::sound_source::allowed);
         }
         let Some(dir) = Path::new(&self.visual_path).parent() else {
             return false;
         };
-        has_any_audio_file_in_dir(dir)
+        !discover_disk_takes(dir, &self.id, self.generated).is_empty()
     }
 
     /// Parse a Sound Pack directory from disk (`pack.toml` v2 preferred, with fallback to
@@ -2882,6 +2907,7 @@ impl SoundPackEntry {
                 .map(|img| img.path.clone())
                 .ok_or_else(|| format!("pack '{}' missing visual asset on disk", id))?;
 
+            let declared = !parsed.takes.is_empty();
             let mut takes: Vec<SoundTake> = parsed
                 .takes
                 .into_iter()
@@ -2894,8 +2920,22 @@ impl SoundPackEntry {
                     Some(take)
                 })
                 .collect();
-            if takes.is_empty() {
+            if !declared {
                 takes = discover_disk_takes(dir, &id, parsed.generated);
+            } else {
+                // A duplicate row without attribution must not re-enable
+                // the same file that another row identifies as speech.
+                let rejected: std::collections::HashSet<_> = takes
+                    .iter()
+                    .filter(|take| !crate::sound_source::allowed(take))
+                    .filter_map(|take| std::fs::canonicalize(&take.path).ok())
+                    .collect();
+                if !rejected.is_empty() {
+                    takes.retain(|take| {
+                        std::fs::canonicalize(&take.path)
+                            .is_ok_and(|path| !rejected.contains(&path))
+                    });
+                }
             }
             if takes.is_empty() {
                 return Err(format!("pack '{}' missing audio asset on disk", id));
@@ -2937,8 +2977,11 @@ impl SoundPackEntry {
         let meta: Option<Value> = [dir.join("manifest.json"), dir.join("pack.json")]
             .into_iter()
             .find(|p| p.is_file())
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok());
+            .map(|p| {
+                let raw = std::fs::read_to_string(p).map_err(|_| "unreadable pack manifest")?;
+                serde_json::from_str(&raw).map_err(|_| "invalid pack manifest")
+            })
+            .transpose()?;
 
         let id = meta
             .as_ref()
@@ -3008,21 +3051,22 @@ impl SoundPackEntry {
             .map(|i| i.path.clone())
             .ok_or_else(|| format!("pack '{}' missing visual asset on disk", id))?;
 
-        let mut takes = Vec::new();
-        if let Some(af) = meta
-            .as_ref()
-            .and_then(|m| m.get("audio_file").and_then(Value::as_str))
-            && let Some(ap) = resolve_rel(af)
-        {
-            let mut t = SoundTake::new(format!("{id}-take-1"), ap);
-            t.generated = generated;
-            takes.push(t);
+        let legacy_source = meta.as_ref().and_then(|m| m["provenance_audio"].as_str());
+        if legacy_source.is_some_and(crate::sound_source::pronunciation) {
+            return Err("pack audio is a spoken recording".into());
         }
-        for disk_take in discover_disk_takes(dir, &id, generated) {
-            if !takes.iter().any(|t| t.path == disk_take.path) {
-                takes.push(disk_take);
-            }
-        }
+        let takes = if let Some(af) = meta.as_ref().and_then(|m| m["audio_file"].as_str()) {
+            let path = resolve_rel(af).ok_or("missing declared audio file")?;
+            let mut take = SoundTake::new(format!("{id}-take-1"), path);
+            take.generated = generated;
+            take.provenance = legacy_source.map(String::from);
+            vec![take]
+                .into_iter()
+                .filter(crate::sound_source::allowed)
+                .collect()
+        } else {
+            discover_disk_takes(dir, &id, generated)
+        };
         if takes.is_empty() {
             return Err(format!("pack '{}' missing audio asset on disk", id));
         }
@@ -3107,29 +3151,6 @@ fn resolve_contained_pack_file(dir: &Path, raw: &str) -> Option<String> {
         return None;
     }
     Some(candidate.display().to_string())
-}
-
-fn has_any_audio_file_in_dir(dir: &Path) -> bool {
-    let Ok(canonical_dir) = std::fs::canonicalize(dir) else {
-        return false;
-    };
-    let check_dir = |d: &Path| -> bool {
-        let Ok(rd) = std::fs::read_dir(d) else {
-            return false;
-        };
-        rd.flatten().any(|e| {
-            let p = e.path();
-            is_contained_pack_file(&canonical_dir, &p)
-                && p.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("wav")
-                            || ext.eq_ignore_ascii_case("ogg")
-                            || ext.eq_ignore_ascii_case("opus")
-                    })
-        })
-    };
-    check_dir(dir) || check_dir(&dir.join("takes"))
 }
 
 fn discover_disk_images(dir: &Path, id: &str, generated: bool) -> Vec<SoundImage> {
@@ -3226,6 +3247,7 @@ fn discover_disk_takes(dir: &Path, id: &str, generated: bool) -> Vec<SoundTake> 
             t.generated = generated;
             t
         })
+        .filter(crate::sound_source::allowed)
         .collect()
 }
 
@@ -3836,30 +3858,26 @@ impl SoundsCatalog {
         let visual_path_obj = Path::new(&visual_path_str);
         let visual_disk = std::fs::read(visual_path_obj).ok();
 
-        let take_audio_disk = pack
-            .take_audio_path(take_idx)
-            .and_then(|p| std::fs::read(p).ok().map(|b| (p.to_string(), b)))
-            .or_else(|| {
-                visual_path_obj.parent().and_then(|dir| {
-                    ["audio.ogg", "audio.opus", "audio.wav", "sound.wav"]
-                        .iter()
-                        .find_map(|f| {
-                            let p = dir.join(f);
-                            std::fs::read(&p)
-                                .ok()
-                                .map(|b| (p.display().to_string(), b))
-                        })
-                        .or_else(|| {
-                            discover_disk_takes(dir, &pack.id, pack.generated)
-                                .into_iter()
-                                .find_map(|t| {
-                                    std::fs::read(&t.path)
-                                        .ok()
-                                        .map(|b| (t.path, b))
-                                })
-                        })
-                })
-            });
+        // Never substitute a sibling (possibly a rejected pronunciation)
+        // when a declared take disappears between selection and playback.
+        let take_audio_disk = if pack.takes.is_empty() {
+            visual_path_obj.parent().and_then(|dir| {
+                discover_disk_takes(dir, &pack.id, pack.generated)
+                    .into_iter()
+                    .next()
+            })
+        } else {
+            pack.takes.get(take_idx).cloned()
+        }
+        .filter(|t| {
+            !t.provenance
+                .as_deref()
+                .is_some_and(crate::sound_source::pronunciation)
+        })
+        .and_then(|take| {
+            let bytes = crate::sounds_pipeline::read_sound_effect(Path::new(&take.path)).ok()?;
+            Some((take.path, bytes))
+        });
 
         // Never fabricate phantom bytes when strict disk verification is enabled OR when
         // the pack points to an absolute filesystem path whose files are missing!
@@ -4005,6 +4023,20 @@ impl SoundsCatalog {
         let Some(pres) = active.as_mut() else {
             return Err("no active sound presentation to replay".into());
         };
+        if Path::new(&pres.audio_path).is_absolute()
+            && !self
+                .packs
+                .lock()
+                .unwrap()
+                .get(&pres.pack_id)
+                .is_some_and(|p| {
+                    p.takes
+                        .iter()
+                        .any(|t| t.path == pres.audio_path && crate::sound_source::allowed(t))
+                })
+        {
+            return Err("previous recording no longer available".into());
+        }
         pres.presentation_id = next_presentation_id(pres.presentation_id, presentation_id);
         pres.first_frame_ready = true;
         pres.audio_started_after_frame = true;
@@ -4036,8 +4068,11 @@ impl SoundsCatalog {
             let (next_image, next_take) =
                 self.select_indices_for_different(pack, prev_image, prev_take);
             debug_assert_ne!(next_take, prev_take);
+            let take = &pack.takes[next_take];
+            if Path::new(&take.path).is_absolute() && !crate::sound_source::allowed(take) {
+                return Err("alternate recording no longer available".into());
+            }
             pres.take_index = next_take;
-            let take = &pack.takes[pres.take_index];
             pres.take_id = take.id.clone();
             pres.audio_path = take.path.clone();
             pres.subtitle = pack.subtitle_for_take(pres.take_index, lang);
@@ -5150,6 +5185,44 @@ mod tests {
         let (applied, _) = store.apply_layout(Some(&pid), None, Some(1)).unwrap();
         assert_eq!(applied.launcher, LauncherMode::Watch);
         assert!(applied.character_visible);
+    }
+
+    #[test]
+    fn audio_source_never_rediscovers_rejected_takes() {
+        let root = tempdir().unwrap();
+        let dir = root.path();
+        for path in ["visual.jpg", "audio.wav", "other.wav"] {
+            std::fs::write(dir.join(path), b"fixture").unwrap();
+        }
+        let bad =
+            "openverse:https://upload.wikimedia.org/wikipedia/commons/d/db/Nl-grijze_marmot.ogg";
+        let manifest = format!(
+            r#"
+id = "marmot"
+[[images]]
+path = "visual.jpg"
+[[takes]]
+path = "audio.wav"
+source = "openverse"
+source_url = "{bad}"
+"#
+        );
+        let load = || SoundPackEntry::from_pack_dir(dir);
+        std::fs::write(dir.join("pack.toml"), &manifest).unwrap();
+        assert!(load().is_err());
+        let mixed = format!(
+            "{manifest}[[takes]]\npath = \"./audio.wav\"\n[[takes]]\npath = \"other.wav\"\n"
+        );
+        std::fs::write(dir.join("pack.toml"), mixed).unwrap();
+        let pack = load().unwrap();
+        assert_eq!(pack.takes.len(), 1);
+        assert!(pack.takes[0].path.ends_with("other.wav"));
+        std::fs::remove_file(dir.join("other.wav")).unwrap();
+        assert!(load().is_err());
+        std::fs::remove_file(dir.join("pack.toml")).unwrap();
+        let old = serde_json::json!({"id":"marmot","visual_file":"visual.jpg","audio_file":"audio.wav","provenance_audio":bad});
+        std::fs::write(dir.join("manifest.json"), old.to_string()).unwrap();
+        assert!(load().is_err());
     }
 
     #[test]

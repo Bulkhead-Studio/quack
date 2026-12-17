@@ -257,7 +257,7 @@ def issues(t):
         if value is not None and (type(value) is not int or not 0 <= value < 2**64):
             raise ValueError
     for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "wedged_resume_triggered",
-                "saw_input_transcript", "unrecognized_reply_blocked", "device_prompt"):
+                "saw_input_transcript", "unrecognized_reply_blocked", "device_prompt", "tool_speech_blocked"):
         if type(t.get(key, False)) is not bool:
             raise ValueError
     c["pcm_dropped_total"] = t.get("dropped_pcm_frames", 0)
@@ -265,7 +265,7 @@ def issues(t):
     for key in ("voice_sound_overlap", "mic_open_during_sound"):
         if t.get(key + "_ms"):
             c[key] = 1
-    for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase"):
+    for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "tool_speech_blocked"):
         if t.get(key):
             c[key] = 1
     if t.get("wedged_resume_triggered") or "wedged" in (t.get("resume_fallback_reason") or "").lower():
@@ -615,6 +615,13 @@ def self_test():
                       output_transcript_class="he", trigger="live", saw_input_transcript=True,
                       ws_ready_ms=1711, local_vad_eos_ms=970, end_of_speech_ms=1500,
                       first_audio_ms=1850)
+    for model in (xai, codex):
+        tool_leak = dict(clean_turn, voice_model_id=model, tool_speech_blocked=True,
+                         tools=[dict(tool="sounds.play", ok=True, duration_ms=140)])
+        leak = summarize(json.dumps([tool_leak]), 7200, now)
+        check.assertEqual(leak["affected_models"], [model])
+        check.assertEqual(leak["recommended_scenes"], {model:"sounds-he"})
+        check.assertEqual(leak["groups"][0]["counters"]["tool_speech_blocked"], 1)
     late = dict(clean_turn, input_transcript_class="ru", output_transcript_class="en",
                 first_audio_ms=5100, trigger="followup", ws_ready_ms=0)
     empty = dict(base, voice_model_id=xai, trigger="followup", input_transcript_class="empty",

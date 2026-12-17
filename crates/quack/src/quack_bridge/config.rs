@@ -250,7 +250,8 @@ pub(super) fn build_runtime_config(cfg: &Config, characters_dir: &Path) -> Resul
         &system2_key_env,
     )?)?;
     rt_cfg.audio_provider = Some(Arc::new(
-        ChainedAudioProvider::from_state_dir(&data_dir)?.with_decisions(decisions.clone()),
+        ChainedAudioProvider::from_state_dir_with_check(&data_dir, Some(super::recording::check))?
+            .with_decisions(decisions.clone()),
     ));
     rt_cfg.decisions = decisions;
     rt_cfg.system2_config = cfg.quack.system2.clone();

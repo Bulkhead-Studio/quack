@@ -887,6 +887,7 @@ fn validate_pack_dir(dir: &Path, pack_id: &str, expected_generated: bool) -> Res
     {
         return Err(format!("invalid manifest for '{pack_id}'"));
     }
+    crate::sound_source::verify_takes(dir, &manifest.takes)?;
     let files = manifest.thumb.as_deref().into_iter()
         .chain(manifest.images.iter().flat_map(|img| {
             std::iter::once(img.path.as_str()).chain(img.thumb_path.as_deref())

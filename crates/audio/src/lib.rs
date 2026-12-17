@@ -46,6 +46,7 @@ pub use beamform::{
     DualMicBeamformer, DualMicSpatialProcessor, MicArrayHealth, SPATIAL_LATENCY_SAMPLES,
     SpatialConfig, SpatialTelemetry, SpatialTurnWindow,
 };
+pub use capture::{EchoTail, EchoWindow};
 pub use mixer::{AudioRail, TapStats};
 pub use player::{Clip, Player, Stream, StreamFormat, VOICE_STREAM_MAX_QUEUED};
 pub use recorder::Recorder;
@@ -403,7 +404,10 @@ impl Audio {
             ultrasonic_shared.clone(),
         ));
         let recorder = cfg.recorder.clone().map(Recorder::new);
-        let capture = Arc::new(capture::CaptureShared::new(!opened.realtime));
+        let capture = Arc::new(capture::CaptureShared::with_echo(
+            !opened.realtime,
+            mixer.echo.clone(),
+        ));
 
         let mut threads = Vec::new();
         {

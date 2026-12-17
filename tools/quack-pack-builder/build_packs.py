@@ -41,6 +41,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
 
+from sound_source import known_spoken, spoken_recording
+
 USER_AGENT = (
     "QuackPackBuilder/2.0 (https://github.com/quack-project; open-source sound pack builder)"
 )
@@ -970,6 +972,8 @@ def fetch_openverse_audio_candidates(
             continue
         for item in data.get("results", []):
             url = str(item.get("url") or "")
+            if spoken_recording(item):
+                continue
             # Prefer open-format OGG/WAV/FLAC from alt_files or Freesound's -hq.ogg mirror.
             alt_urls = [
                 str(af.get("url") or "")
@@ -996,8 +1000,6 @@ def fetch_openverse_audio_candidates(
             if not is_open_license(lic):
                 continue
             title = str(item.get("title") or "")
-            if _PRONUNCIATION_TITLE_RE.match(title.strip()):
-                continue
             genres = " ".join(str(g) for g in (item.get("genres") or []))
             tags = " ".join(str(t.get("name", "")) for t in (item.get("tags") or []) if isinstance(t, dict))
             combined = f"{title} {genres} {tags}"
@@ -1059,12 +1061,12 @@ def fetch_wikimedia_audio_candidates(
         pages = (data.get("query") or {}).get("pages") or {}
         for page in pages.values():
             title = str(page.get("title") or "")
-            if _PRONUNCIATION_TITLE_RE.match(title.strip()):
-                continue
             infos = page.get("imageinfo") or []
             if not infos:
                 continue
             ii = infos[0]
+            if spoken_recording(page) or spoken_recording(ii):
+                continue
             url = str(ii.get("url") or "")
             if not url or url in seen:
                 continue
@@ -1112,7 +1114,7 @@ def fetch_freesound_audio_candidates(
             {
                 "query": query,
                 "filter": 'license:("Creative Commons 0" OR "Attribution") duration:[1.0 TO 30.0]',
-                "fields": "id,name,username,license,duration,url,previews",
+                "fields": "id,name,username,license,duration,url,previews,tags,description",
                 "page_size": "15",
             }
         )
@@ -1125,6 +1127,8 @@ def fetch_freesound_audio_candidates(
         except Exception:
             continue
         for item in data.get("results", []):
+            if spoken_recording(item):
+                continue
             previews = item.get("previews") or {}
             url = previews.get("preview-hq-ogg") or previews.get("preview-hq-mp3") or ""
             if not url or url in seen:
@@ -1294,6 +1298,8 @@ def master_audio_take(
     """Nest-grade deterministic DSP mastering: P75 silence trim, 0.65 s active floor, <=4.5 s cap,
     -16 LUFS active loudness norm, -1.5 dBFS soft-knee limiter, 20 ms attack / 80 ms Hann fade-out,
     active_ratio >= 0.70, and <300 counts in first 2 ms."""
+    if known_spoken(raw_bytes):
+        return False, {}, "spoken recording"
     raw_path = tmpdir / "raw_input.audio"
     raw_path.write_bytes(raw_bytes)
     try:
@@ -1957,6 +1963,7 @@ def build_single_pack(
                     not rel
                     or not tp.is_file()
                     or tp.stat().st_size == 0
+                    or spoken_recording(tk, tp)
                     or "first_2ms_peak_counts" not in tk
                     or "peak_counts" not in tk
                     or "duration_ms" not in tk
@@ -2088,7 +2095,7 @@ def build_single_pack(
                 src_file = src_pack_dir / rel
                 if not src_file.is_file():
                     continue
-                if at.get("verdict") == "pass" and at.get("dsp_ok", True):
+                if not spoken_recording(tk, src_file) and at.get("verdict") == "pass" and at.get("dsp_ok", True):
                     ext = src_file.suffix or ".ogg"
                     tmp_name = f"takes/kept_{len(kept_takes) + 1}{ext}"
                     shutil.copy2(src_file, stage_dir / tmp_name)
@@ -2864,6 +2871,9 @@ def run_qa_audit(out_root: Path) -> dict[str, Any]:
             tp = pdir / tk["file"]
             if not tp.is_file():
                 failures.append(f"{cid}: missing {tk['file']}")
+                continue
+            if spoken_recording(tk, tp):
+                failures.append(f"{cid}: spoken recording in audio take")
                 continue
             pcm = decode_to_pcm16_48k(tp)
             st = analyze_pcm16(pcm, sr=48000)

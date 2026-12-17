@@ -578,6 +578,8 @@ pub enum SoundCreateFailure {
     AudioUnavailable,
     AudioNotFound,
     AudioDecodeFailed,
+    AudioSpeechDetected,
+    AudioReviewUnavailable,
     AudioAndVisualUnavailable,
     TimedOut,
     RateLimited,
@@ -608,6 +610,8 @@ impl SoundCreateFailure {
             Self::AudioUnavailable => "audio_unavailable",
             Self::AudioNotFound => "audio_not_found",
             Self::AudioDecodeFailed => "audio_decode_failed",
+            Self::AudioSpeechDetected => "audio_speech_detected",
+            Self::AudioReviewUnavailable => "audio_review_unavailable",
             Self::AudioAndVisualUnavailable => "audio_and_visual_unavailable",
             Self::TimedOut => "timed_out",
             Self::RateLimited => "rate_limited",
@@ -651,6 +655,8 @@ impl SoundCreateFailure {
         if let Some(
             reason @ (Self::AudioNotFound
             | Self::AudioDecodeFailed
+            | Self::AudioSpeechDetected
+            | Self::AudioReviewUnavailable
             | Self::TimedOut
             | Self::RateLimited
             | Self::PolicyBlocked
@@ -1441,9 +1447,20 @@ impl SoundsPipeline {
         dir_lock: &crate::stock_packs::StockPacksDirLock,
     ) -> Result<PackManifest, String> {
         copy_dir_files(archive_path, stage_path)?;
+        let original_audio = if canonical_id == "marmot" {
+            crate::sound_source::repair_copy(stage_path, None)?
+        } else {
+            None
+        };
         let mut manifest = verify_staged_pack(stage_path)?;
+        if manifest.id != canonical_id {
+            return Err("archive pack ID mismatch".into());
+        }
         if !expected_bundle_sha.is_empty() && !expected_bundle_sha.starts_with("builtin-") {
-            let actual_bundle_sha = bundle_sha256(&manifest.visual_sha256, &manifest.audio_sha256);
+            let actual_bundle_sha = bundle_sha256(
+                &manifest.visual_sha256,
+                original_audio.as_deref().unwrap_or(&manifest.audio_sha256),
+            );
             if actual_bundle_sha != expected_bundle_sha {
                 return Err(format!(
                     "archive SHA-256 mismatch for '{canonical_id}': expected {expected_bundle_sha}, got {actual_bundle_sha}"
@@ -1477,25 +1494,7 @@ impl SoundsPipeline {
             manifest.total_bytes,
             manifest.last_used_unix,
         )?;
-        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
-            let vp = dest.join(&manifest.visual_file).display().to_string();
-            let ap = dest.join(&manifest.audio_file).display().to_string();
-            let mut titles = BTreeMap::new();
-            titles.insert("en".into(), manifest.title.clone());
-            SoundPackEntry {
-                id: manifest.id.clone(),
-                subject: manifest.subject.clone(),
-                title: manifest.title.clone(),
-                titles,
-                qualifier: manifest.qualifier.clone(),
-                generated: manifest.generated,
-                pinned: manifest.pinned,
-                visual_path: vp.clone(),
-                images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
-                takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
-                ..Default::default()
-            }
-        });
+        let entry = SoundPackEntry::from_pack_dir(&dest)?;
         self.catalog.register_pack(entry);
 
         Ok(manifest)
@@ -2467,7 +2466,7 @@ impl SoundsPipeline {
             return Err(SoundCreateFailure::Cancelled);
         }
 
-        // For live on-demand creation, ALWAYS prefer photorealistic dual-orientation generated
+        // For live creation without a curated take, prefer dual-orientation generated
         // visuals (gemini-image) and click-free Nest-grade generated SFX (fal-ai-sfx / elevenlabs)
         // when credentials are configured — even if System 2 planning timed out or was skipped!
         let target_duration_secs = plan
@@ -2547,14 +2546,28 @@ impl SoundsPipeline {
         // 2. Report recording failures even when the artwork was reused.
         self.job_registry
             .update_stage(job_id, JobStatus::Running, "Creating sound…", 0.65);
-        let audio_res = self
-            .audio_provider
-            .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled)
-            .await;
+        // A known field recording wins over speculative synthesis on the
+        // first take. A request for a different take must still be different.
+        let audio_res = if !metadata.add_take && crate::sound_source::marmot(subject, qualifier) {
+            Ok(AudioAsset {
+                bytes: crate::sound_source::MARMOT.to_vec(),
+                generated: false,
+                provenance: crate::sound_source::MARMOT_SOURCE.into(),
+            })
+        } else {
+            self.audio_provider
+                .fetch_audio_planned(subject, qualifier, &audio_hint, &cancelled)
+                .await
+        };
         if cancelled() || audio_res.as_ref().is_err_and(|err| err == "cancelled") {
             return Err(SoundCreateFailure::Cancelled);
         }
         let mut audio = audio_res.map_err(|err| SoundCreateFailure::audio(&err))?;
+        if crate::sound_source::known_spoken(&audio.bytes)
+            || crate::sound_source::pronunciation(&audio.provenance)
+        {
+            return Err(SoundCreateFailure::AudioSpeechDetected);
+        }
         let audio_info = validate_audio_bytes(&audio.bytes)
             .map_err(|_| SoundCreateFailure::AudioDecodeFailed)?;
 
@@ -3028,25 +3041,7 @@ impl SoundsPipeline {
             .map(crate::state::normalize_pack_category)
             .unwrap_or("everyday")
             .to_string();
-        let entry = SoundPackEntry::from_pack_dir(&dest).unwrap_or_else(|_| {
-            let vp = dest.join(&manifest.visual_file).display().to_string();
-            let ap = dest.join(&manifest.audio_file).display().to_string();
-            SoundPackEntry {
-                focal: None,
-                id: manifest.id.clone(),
-                subject: manifest.subject.clone(),
-                title: manifest.title.clone(),
-                titles: titles.clone(),
-                category: Some(category_str.clone()),
-                tags: pack_tags.clone(),
-                qualifier: manifest.qualifier.clone(),
-                generated: manifest.generated,
-                pinned: manifest.pinned,
-                visual_path: vp.clone(),
-                images: vec![SoundImage::new(format!("{}-img-1", manifest.id), vp)],
-                takes: vec![SoundTake::new(format!("{}-take-1", manifest.id), ap)],
-            }
-        });
+        let entry = SoundPackEntry::from_pack_dir(&dest)?;
         let variant_labels = entry
             .images
             .iter()
@@ -3292,7 +3287,7 @@ pub fn check_image_header_bounds(bytes: &[u8], label: &str) -> Result<(u32, u32)
     Ok((width, height))
 }
 
-fn resolve_safe_stage_path(stage_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_safe_stage_path(stage_dir: &Path, rel: &str) -> Result<PathBuf, String> {
     let trimmed = rel.trim();
     if trimmed.is_empty() {
         return Err("staged asset path must not be empty".into());
@@ -3509,6 +3504,16 @@ pub fn validate_and_compact_visual(
 ) -> Result<(u32, u32, Vec<u8>, String, String), String> {
     let (w, h, compact, ext, fmt, _) = validate_and_compact_visual_with_thumb(bytes)?;
     Ok((w, h, compact, ext, fmt))
+}
+
+/// Read the exact bytes that will be decoded for playback. Repeat the
+/// fingerprint check here because replay and games can outlive a disk scan.
+pub fn read_sound_effect(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|_| "missing sound recording")?;
+    if crate::sound_source::known_spoken(&bytes) || crate::sound_source::blocked_file_name(path) {
+        return Err(SoundCreateFailure::AudioSpeechDetected.code().into());
+    }
+    Ok(bytes)
 }
 
 /// Validate audio bytes supporting both compact `OggS` (Opus/Ogg) and `RIFF`/`WAVE` PCM16.
@@ -3736,6 +3741,12 @@ pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
         if w != manifest.width || h != manifest.height {
             return Err("manifest dimensions do not match decoded visual".into());
         }
+        crate::sound_source::verify_takes(stage_dir, &[])?;
+        if crate::sound_source::pronunciation(&manifest.provenance_audio)
+            || crate::sound_source::known_spoken(&audio_bytes)
+        {
+            return Err("rejected Sound Pack recording".into());
+        }
         let _ = validate_audio_bytes(&audio_bytes)?;
         return Ok(manifest);
     }
@@ -3769,6 +3780,7 @@ pub fn verify_staged_pack(stage_dir: &Path) -> Result<PackManifest, String> {
     let audio_bytes =
         std::fs::read(&audio_path).map_err(|e| format!("read staged audio: {e}"))?;
     let (width, height) = validate_visual_bytes(&visual_bytes)?;
+    crate::sound_source::verify_takes(stage_dir, &parsed.takes)?;
     let audio_info = validate_audio_bytes(&audio_bytes)?;
 
     let mut thumb_bytes = 0u64;

@@ -1484,28 +1484,35 @@ pub(super) enum BargeInVadOwner {
     DrainingTurn(quack_agent::trace::TraceTurnKey),
 }
 
-/// Tracks which turn owns post-AEC barge-in VAD frames so playback-tail frames land on the
-/// speaking turn and stale queued frames after interruption or drain are dropped cleanly.
+struct PlaybackTail {
+    key: quack_agent::trace::TraceTurnKey,
+    vad: Option<BargeInVadTelemetry>,
+    aec_active: bool,
+    erle_db: Option<f32>,
+    pending_echo: Option<audio::EchoTail>,
+}
+
+/// Keep the echo measurement and barge-in frames with the turn that owns the speaker.
 #[derive(Debug)]
 pub(super) struct BargeInVadWindowState {
     next_epoch: u64,
     active_epoch: u64,
     owner: Option<BargeInVadOwner>,
     telemetry: Option<BargeInVadTelemetry>,
+    echo: audio::EchoWindow,
 }
 
-impl Default for BargeInVadWindowState {
-    fn default() -> Self {
+impl BargeInVadWindowState {
+    fn new(player: &audio::Player) -> Self {
         Self {
             next_epoch: 2,
             active_epoch: 1,
             owner: Some(BargeInVadOwner::CurrentTurn),
             telemetry: None,
+            echo: player.echo_window(),
         }
     }
-}
 
-impl BargeInVadWindowState {
     fn accepts_epoch(&self, epoch: Option<u64>) -> bool {
         if self.owner.is_none() {
             return false;
@@ -1552,28 +1559,37 @@ impl BargeInVadWindowState {
         );
     }
 
-    fn take_draining_and_close(
-        &mut self,
-    ) -> Option<(quack_agent::trace::TraceTurnKey, BargeInVadTelemetry)> {
+    fn take_draining_and_close(&mut self) -> Option<PlaybackTail> {
         if let Some(BargeInVadOwner::DrainingTurn(key)) = self.owner {
             self.owner = None;
             self.active_epoch = 0;
-            return self
+            let vad = self
                 .telemetry
                 .take()
-                .filter(BargeInVadTelemetry::has_window_activity)
-                .map(|t| (key, t));
+                .filter(BargeInVadTelemetry::has_window_activity);
+            let (aec_active, erle_db) = self.echo.read();
+            let pending_echo = if aec_active && erle_db.is_none() {
+                self.echo.tail()
+            } else {
+                None
+            };
+            return (vad.is_some() || aec_active).then_some(PlaybackTail {
+                key,
+                vad,
+                aec_active,
+                erle_db,
+                pending_echo,
+            });
         }
         None
     }
 
-    fn begin_current_turn(
-        &mut self,
-    ) -> (u64, Option<(quack_agent::trace::TraceTurnKey, BargeInVadTelemetry)>) {
+    fn begin_current_turn(&mut self) -> (u64, Option<PlaybackTail>) {
         if self.owner == Some(BargeInVadOwner::CurrentTurn) {
             return (self.active_epoch, None);
         }
         let flushed = self.take_draining_and_close();
+        self.echo.reset();
         let epoch = self.next_epoch;
         self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
         self.active_epoch = epoch;
@@ -1628,6 +1644,7 @@ impl BargeInVadWindowState {
     fn clear_current_only(&mut self) {
         if self.owner == Some(BargeInVadOwner::CurrentTurn) {
             self.telemetry = None;
+            self.echo.reset();
         }
     }
 }
@@ -1682,8 +1699,6 @@ pub struct LiveVoiceTurnHandle {
     pub(super) stop_phrase_barge_in: Arc<AtomicBool>,
     /// Peak observed speech-over-noise SNR in dB (`f32::NAN.to_bits()` when unset).
     pub(super) mic_snr_db_bits: Arc<std::sync::atomic::AtomicU32>,
-    /// Latest observed AEC ERLE in dB (`f32::NAN.to_bits()` when unset).
-    pub(super) aec_erle_db_bits: Arc<std::sync::atomic::AtomicU32>,
     /// Zero-PII post-AEC local barge-in VAD telemetry accumulated during `Speaking`/`Thinking`
     /// render playback, owned by either the active turn or its post-`TurnComplete` audio drain.
     pub(super) barge_in_vad: Arc<Mutex<BargeInVadWindowState>>,
@@ -1780,15 +1795,7 @@ impl LiveVoiceTurnHandle {
         }
     }
 
-    /// Records observed AEC ERLE in dB for `TurnTrace` telemetry.
-    pub fn record_aec_erle_db(&self, erle_db: f32) {
-        if erle_db.is_finite() {
-            self.aec_erle_db_bits
-                .store(erle_db.to_bits(), Ordering::Release);
-        }
-    }
-
-    /// Returns the currently active barge-in VAD window epoch (`0` when closed).
+    /// Current speaker window for epoch-stamped microphone events.
     pub fn current_barge_in_vad_epoch(&self) -> u64 {
         self.barge_in_vad.lock().unwrap().active_epoch
     }
@@ -2019,6 +2026,7 @@ impl LiveVoiceTurnHandle {
         self.preserve_resume.store(false, Ordering::Release);
         {
             let _fence = self.outbound_fence.lock().unwrap();
+            self.barge_in_vad.lock().unwrap().echo.seal();
             self.cancel.store(true, Ordering::Release);
             controller.runtime().ctx.sessions.barge_in();
         }
@@ -2058,6 +2066,7 @@ impl LiveVoiceTurnHandle {
         self.preserve_resume.store(true, Ordering::Release);
         {
             let _fence = self.outbound_fence.lock().unwrap();
+            self.barge_in_vad.lock().unwrap().echo.seal();
             self.cancel.store(true, Ordering::Release);
         }
         self.cancel_memory_capture();
@@ -2511,9 +2520,7 @@ impl QuackApplianceController {
         let stop_phrase_barge_in_bg = Arc::clone(&stop_phrase_barge_in);
         let mic_snr_db_bits = Arc::new(std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()));
         let mic_snr_db_bits_bg = Arc::clone(&mic_snr_db_bits);
-        let aec_erle_db_bits = Arc::new(std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()));
-        let aec_erle_db_bits_bg = Arc::clone(&aec_erle_db_bits);
-        let barge_in_vad = Arc::new(Mutex::new(BargeInVadWindowState::default()));
+        let barge_in_vad = Arc::new(Mutex::new(BargeInVadWindowState::new(&player)));
         let barge_in_vad_bg = Arc::clone(&barge_in_vad);
         let session_origin = Instant::now();
         let local_vad_eos_ms_since_session = Arc::new(AtomicU64::new(0));
@@ -2726,18 +2733,40 @@ impl QuackApplianceController {
                     vad.triggered
                 );
             };
+            let merge_tail = |tail: PlaybackTail| {
+                if let Some(vad) = &tail.vad {
+                    log_barge_in_vad_window(tail.key.turn_id, vad);
+                }
+                let key = tail.key;
+                runtime.ctx.traces.merge_playback_tail(
+                    key, tail.vad, tail.aec_active, tail.erle_db,
+                );
+                if let Some(pending) = tail.pending_echo {
+                    // AEC can converge after a short sound drains. Take one
+                    // last reading without delaying speech or mic resumption.
+                    let store = Arc::downgrade(&runtime.ctx.traces);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(
+                            u64::from(audio::AEC_REVERB_TAIL_MS),
+                        )).await;
+                        if let Some(db) = pending.measurement()
+                            && let Some(store) = store.upgrade()
+                        {
+                            store.merge_playback_tail(key, None, true, Some(db));
+                        }
+                    });
+                }
+            };
             let flush_draining_barge_in_vad = || {
                 let flushed = barge_in_vad_bg.lock().unwrap().take_draining_and_close();
-                if let Some((draining_key, vad)) = flushed {
-                    log_barge_in_vad_window(draining_key.turn_id, &vad);
-                    let _ = runtime.ctx.traces.merge_barge_in_vad(draining_key, vad);
+                if let Some(tail) = flushed {
+                    merge_tail(tail);
                 }
             };
             let begin_current_turn_barge_in_window = || {
                 let (epoch, flushed) = barge_in_vad_bg.lock().unwrap().begin_current_turn();
-                if let Some((draining_key, vad)) = flushed {
-                    log_barge_in_vad_window(draining_key.turn_id, &vad);
-                    let _ = runtime.ctx.traces.merge_barge_in_vad(draining_key, vad);
+                if let Some(tail) = flushed {
+                    merge_tail(tail);
                 }
                 let _ = core_tx.send(CoreEvent::QuackVoiceBargeInEpoch(epoch));
             };
@@ -2754,14 +2783,17 @@ impl QuackApplianceController {
                     if snr.is_finite() {
                         trace.mic_snr_db.set_trace_f32(snr);
                     }
-                    let erle = f32::from_bits(
-                        aec_erle_db_bits_bg.swap(f32::NAN.to_bits(), Ordering::AcqRel),
-                    );
-                    if erle.is_finite() {
-                        trace.aec_erle_db.set_trace_f32(erle);
-                    }
                     let barge_in_vad = {
                         let mut state = barge_in_vad_bg.lock().unwrap();
+                        let (active, erle) = if state.owner == Some(BargeInVadOwner::CurrentTurn) {
+                            state.echo.read()
+                        } else {
+                            // A quiet follow-up can close during its predecessor's drain.
+                            // Leave the observation window entirely with the speaker.
+                            (false, None)
+                        };
+                        trace.aec_active = Some(active);
+                        trace.aec_erle_db = erle;
                         if let Some(drain_key) = drain_owner {
                             state.take_current_and_drain(drain_key)
                         } else if preserve_existing_drain {
@@ -3873,8 +3905,30 @@ impl QuackApplianceController {
                         }
                     }
                 }
-                // Every tool response uses the same transport failure path, including replies
-                // emitted from nested cancellation and deferred-call loops.
+                // Retract queued audio and captions together on every rejected reply.
+                macro_rules! discard_tool_speech {
+                    () => {{
+                        if !timer.trace.tool_speech_blocked {
+                            timer.trace.tool_speech_blocked = true;
+                            log::warn!(
+                                event = "quack_voice_tool_speech_blocked",
+                                audio_started = speaking_notified;
+                                "Suppressed tool syntax in provider speech"
+                            );
+                        }
+                        // A second attempt in the same turn still needs a fresh cutoff.
+                        if audio_feeder.is_some() || audio_drain_rx.is_some() {
+                            abort_active_voice_playback(
+                                &mut audio_drain_task, &mut audio_drain_rx, &mut audio_feeder, &stream_bg,
+                            );
+                        }
+                        if !answer.is_empty() {
+                            answer.clear();
+                            dialogue(DialogueUpdate::Answer(String::new()));
+                        }
+                    }};
+                }
+                // Every tool response uses the same transport failure path.
                 macro_rules! send_response {
                     ($id:expr, $name:expr, $output:expr $(,)?) => {
                         if let Err(err) = session.send_tool_response($id, $name, $output).await {
@@ -3895,6 +3949,12 @@ impl QuackApplianceController {
                             // screen/Screen-Eye sync until the post-tool turn and fence settle.
                             pending_screen_sync = true;
                             let batch = std::mem::take(&mut pending_tool_responses);
+                            // An incomplete name or argument must never join the
+                            // answer that follows a real tool result.
+                            if opening_guard.tool_speech.blocked() || opening_guard.tool_speech.partial() {
+                                discard_tool_speech!();
+                                opening_guard.reset();
+                            }
                             if let Err(err) = session.send_tool_response_batch(batch).await {
                                 record_voice_error(&mut timer.trace, "quack_voice_tool_response_error", &err);
                                 outcome_ok = false;
@@ -3951,9 +4011,15 @@ impl QuackApplianceController {
                                 pcm.extend(opening_guard.on_output_transcript(
                                     &delta, session.take_suppressed_meta_asr_output(), langs,
                                 ));
+                                if opening_guard.tool_speech.blocked() {
+                                    discard_tool_speech!();
+                                    pcm.clear();
+                                    break;
+                                }
                                 if !opening_guard.suppressed {
                                     append_live_caption(&mut answer, &delta);
-                                    if let Some(safe) = quack_agent::asr_filter::sanitize_output_caption_for_locale(&answer, langs) {
+                                    if !opening_guard.tool_speech.partial()
+                                        && let Some(safe) = quack_agent::asr_filter::sanitize_output_caption_for_locale(&answer, langs) {
                                         dialogue(DialogueUpdate::Answer(safe));
                                     }
                                 }
@@ -5719,6 +5785,10 @@ impl QuackApplianceController {
                                 session.take_suppressed_meta_asr_output(),
                                 caption_languages,
                             );
+                            if opening_guard.tool_speech.blocked() {
+                                discard_tool_speech!();
+                                continue;
+                            }
                             if opening_guard.suppressed {
                                 if quack_agent::voice::sanitize_transcript_text(&answer).is_empty() {
                                     answer.clear();
@@ -5727,6 +5797,9 @@ impl QuackApplianceController {
                                 continue;
                             }
                             append_live_caption(&mut answer, delta);
+                            if opening_guard.tool_speech.partial() {
+                                continue;
+                            }
                             let safe_live = quack_agent::asr_filter::sanitize_output_caption_for_locale(
                                 &answer,
                                 caption_languages,
@@ -5880,6 +5953,11 @@ impl QuackApplianceController {
                             {
                                 local_barge_in_generation = None;
                             }
+                            if opening_guard.tool_speech.blocked() {
+                                timer.trace.suppressed_audio_chunks =
+                                    timer.trace.suppressed_audio_chunks.saturating_add(1);
+                                continue;
+                            }
                             if !bytes.is_empty()
                                 && count_consecutive_zero_pcm_bytes(
                                     &mut consecutive_zero_pcm_bytes,
@@ -5909,6 +5987,9 @@ impl QuackApplianceController {
                             let Some(ready_bytes) = opening_guard
                                 .on_pcm(bytes, session.take_suppressed_meta_asr_output())
                             else {
+                                if opening_guard.tool_speech.blocked() {
+                                    discard_tool_speech!();
+                                }
                                 continue;
                             };
                             if deferred_unprompted {
@@ -6561,6 +6642,11 @@ impl QuackApplianceController {
                                 "Gemini Live GoAway received (time_left_ms={time_left_ms:?}); will rotate cleanly at next idle boundary"
                             );
                         }
+                        Ok(Some(VoiceEvent::ToolSpeechBlocked)) => {
+                            opening_guard.tool_speech.block();
+                            opening_guard.suppress_as_meta_asr();
+                            discard_tool_speech!();
+                        }
                         Ok(Some(VoiceEvent::UsageMetadata(usage))) => {
                             step_usage.absorb_cumulative(&usage);
                         }
@@ -6881,6 +6967,11 @@ impl QuackApplianceController {
                                 continue;
                             }
                             silent_ack_close_deadline = None;
+                            opening_guard.tool_speech.finish();
+                            if opening_guard.tool_speech.blocked() {
+                                opening_guard.suppress_as_meta_asr();
+                                discard_tool_speech!();
+                            }
                             let transport_meta_suppressed = session.take_suppressed_meta_asr_output();
                             if transport_meta_suppressed && !opening_guard.released {
                                 opening_guard.suppress_as_meta_asr();
@@ -7687,7 +7778,6 @@ impl QuackApplianceController {
             local_barge_in_retracted,
             stop_phrase_barge_in,
             mic_snr_db_bits,
-            aec_erle_db_bits,
             barge_in_vad,
             session_origin,
             local_vad_eos_ms_since_session,
@@ -7784,6 +7874,7 @@ impl QuackApplianceController {
                         }
                         output_transcript.push_str(&s);
                     }
+                    VoiceEvent::ToolSpeechBlocked => {}
                     VoiceEvent::TextDelta(s) => {
                         if !sessions.is_turn_current(turn_id) {
                             stale_events_dropped += 1;
@@ -8047,6 +8138,7 @@ const PCM24K_ZERO_DROPOUT_BYTES: usize = 24_000 * 2 * 1_500 / 1_000;
 
 #[derive(Debug, Default)]
 struct OpeningResponseAudioGuard {
+    tool_speech: quack_agent::voice::tool_speech::ToolSpeech,
     buf: Vec<u8>,
     buffered_chunks: u32,
     last_released_chunks: u32,
@@ -8063,6 +8155,7 @@ impl OpeningResponseAudioGuard {
         self.last_released_chunks = 0;
         self.started_at = None;
         self.raw_transcript.clear();
+        self.tool_speech = Default::default();
         self.released = false;
         self.suppressed = false;
     }
@@ -8083,6 +8176,16 @@ impl OpeningResponseAudioGuard {
     ) -> Option<Vec<u8>> {
         if transport_meta_asr_only && !self.released && self.raw_transcript.trim().is_empty() {
             self.suppress_as_meta_asr();
+            return None;
+        }
+        self.tool_speech.observe(delta);
+        if self.tool_speech.blocked() {
+            self.suppress_as_meta_asr();
+            return None;
+        }
+        if self.tool_speech.partial() {
+            self.released = false;
+            append_live_caption(&mut self.raw_transcript, delta);
             return None;
         }
         if delta.is_empty() || self.released {
@@ -8125,10 +8228,18 @@ impl OpeningResponseAudioGuard {
             self.last_released_chunks = 1;
             return Some(bytes);
         }
+        // Suspected tool syntax needs a discriminating word. The normal
+        // caption-less 280 ms timeout cannot prove it is safe. Bound the hold
+        // at 1.5 seconds of 24 kHz PCM and discard on overflow.
+        if self.tool_speech.partial() && self.buf.len().saturating_add(bytes.len()) > 72_000 {
+            self.tool_speech.block();
+            self.suppress_as_meta_asr();
+            return None;
+        }
         self.started_at.get_or_insert_with(tokio::time::Instant::now);
         self.buf.extend_from_slice(&bytes);
         self.buffered_chunks = self.buffered_chunks.saturating_add(1);
-        if self.buf.len() > OPENING_AUDIO_GUARD_BYTES {
+        if self.buf.len() > OPENING_AUDIO_GUARD_BYTES && !self.tool_speech.partial() {
             self.released = true;
             self.started_at = None;
             self.last_released_chunks = std::mem::take(&mut self.buffered_chunks);
@@ -8138,7 +8249,8 @@ impl OpeningResponseAudioGuard {
     }
 
     fn flush_deadline(&self) -> Option<tokio::time::Instant> {
-        if !self.released && !self.suppressed && !self.buf.is_empty() {
+        if !self.released && !self.suppressed && !self.tool_speech.partial() && !self.buf.is_empty()
+        {
             self.started_at.map(|t| t + OPENING_AUDIO_GUARD_HOLD)
         } else {
             None
@@ -8150,7 +8262,7 @@ impl OpeningResponseAudioGuard {
             self.suppress_as_meta_asr();
             return None;
         }
-        if self.suppressed || self.buf.is_empty() {
+        if self.suppressed || self.tool_speech.partial() || self.buf.is_empty() {
             return None;
         }
         self.released = true;
@@ -8216,6 +8328,8 @@ fn classify_silent_sound_create_failure_reason(raw: Option<&str>) -> &'static st
             SoundCreateFailure::AudioUnavailable => "audio unavailable",
             SoundCreateFailure::AudioNotFound => "no matching audio found",
             SoundCreateFailure::AudioDecodeFailed => "audio decode failed",
+            SoundCreateFailure::AudioSpeechDetected => "recording contained speech",
+            SoundCreateFailure::AudioReviewUnavailable => "sound review unavailable",
             SoundCreateFailure::AudioAndVisualUnavailable => "audio and image unavailable",
             SoundCreateFailure::TimedOut => "timed out",
             SoundCreateFailure::RateLimited => "rate limited",
@@ -11403,6 +11517,42 @@ mod capture_tests {
         assert!(
             controller.runtime().ctx.sessions.resume_token().is_none(),
             "ResumeUnavailable must clear ResumeToken so next turn starts fresh"
+        );
+    }
+
+    #[test]
+    fn kitchen_replay_incomplete_tool_speech_never_expires_into_audio() {
+        for (first, last) in [
+            ("to=func", "tions.sounds"),
+            ("One second. <tool_", "call>"),
+            ("sounds", " (action=play)"),
+            ("קריאה לכלי", ": sounds"),
+            ("вызов функции", ": sounds"),
+            ("clock_", "now"),
+            ("function_", "call: sounds"),
+            ("Music.", "play({})"),
+        ] {
+            let mut guard = OpeningResponseAudioGuard::default();
+            let locales = ["en".into(), "he".into(), "ru".into()];
+            assert!(guard.on_pcm(vec![16; 4800], false).is_none());
+            assert!(
+                guard.on_output_transcript(first, false, &locales).is_none(),
+                "{first}"
+            );
+            assert!(guard.flush_deadline().is_none(), "{first}");
+            assert!(guard.flush_if_ready(false).is_none(), "{first}");
+            assert!(guard.on_pcm(vec![17; 14_400], false).is_none(), "{first}");
+            assert!(guard.on_output_transcript(last, false, &locales).is_none());
+            assert!(guard.tool_speech.blocked(), "{last}");
+            assert!(guard.buf.is_empty());
+        }
+        let mut guard = OpeningResponseAudioGuard::default();
+        let locales = ["en".into()];
+        guard.on_output_transcript("Sounds", false, &locales);
+        assert!(guard.on_pcm(vec![42; 14_400], false).is_none());
+        assert_eq!(
+            guard.on_output_transcript(" like fun!", false, &locales),
+            Some(vec![42; 14_400])
         );
     }
 
@@ -14879,11 +15029,12 @@ mod capture_tests {
         controller.inject_qa_voice(session.clone());
 
         let handle = controller
-            .start_live_voice_turn(player, core_tx, ui_tx, Some("en".into()))
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
             .unwrap();
 
-        // Turn 1: active playback records finite ERLE.
-        handle.record_aec_erle_db(17.5);
+        // Turn 1: active playback records finite ERLE before an idle frame.
+        player.qa_observe_echo(true, Some(17.5));
+        player.qa_observe_echo(false, None);
         session.push_ok(VoiceEvent::InputTranscriptComplete(Some("hello".into())));
         session.push_ok(VoiceEvent::OutputTranscript("Hi!".into()));
         session.push_ok(VoiceEvent::AudioPcm24k(vec![19u8; 4_800]));
@@ -15029,6 +15180,9 @@ mod capture_tests {
         // Five 20 ms grace-blocked frames arrive while Turn 1's audio is still draining on speaker.
         // Also send a quiet follow-up TurnComplete BEFORE Turn 1 finishes draining to prove the
         // quiet follow-up cannot steal Turn 1's playback-tail ownership!
+        // The first finite echo measurement can lag TurnComplete on a short spoken lead-in.
+        player.qa_observe_echo(true, Some(11.97));
+        player.qa_observe_echo(false, None);
         session.push_ok(VoiceEvent::InputTranscriptComplete(Some("okay".into())));
         session.push_ok(VoiceEvent::TurnComplete);
         let q_deadline = Instant::now() + Duration::from_secs(3);
@@ -15065,6 +15219,20 @@ mod capture_tests {
         assert_eq!(traces.len(), 2, "expected speaking turn + quiet followup");
         let turn1 = &traces[1];
         let turn2 = &traces[0];
+        assert_eq!(turn1.aec_active, Some(true));
+        assert_eq!(turn2.aec_active, Some(false));
+        let card = quack_agent::health::evaluate_health_window(&traces, &[], None, 1.0);
+        assert_eq!(card.aec_active_turns, 1);
+        assert_eq!(card.aec_active_missing_erle_turns, 0);
+        assert_eq!(
+            turn1.aec_erle_db,
+            Some(11.97),
+            "late echo sample belongs to the draining reply"
+        );
+        assert_eq!(
+            turn2.aec_erle_db, None,
+            "quiet follow-up cannot claim the echo sample"
+        );
         assert!(turn1.first_audio_ms.is_some());
         assert!(turn2.first_audio_ms.is_none());
         let vad1 = turn1

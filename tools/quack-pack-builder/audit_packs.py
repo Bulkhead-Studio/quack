@@ -43,6 +43,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from sound_source import spoken_recording
+
 try:
     from PIL import Image, ImageDraw, ImageOps
 except ImportError:  # pragma: no cover - optional for audio-only & --self-test runs
@@ -1205,7 +1207,8 @@ def audit_pack_dir(
     for tk in raw_takes:
         rel = str(tk.get("file") or tk.get("path") or "")
         p = pack_dir / rel
-        if not rel or not p.is_file():
+        blocked = spoken_recording(tk, p)
+        if not rel or not p.is_file() or blocked:
             missing_takes.append(
                 {
                     "file": rel or "<missing>",
@@ -1215,7 +1218,7 @@ def audit_pack_dir(
                     "rms_dbfs": -120.0,
                     "active_ratio": 0.0,
                     "dsp_ok": False,
-                    "dsp_issues": [f"missing audio take file on disk: {rel or '<empty>'}"],
+                    "dsp_issues": ["spoken recording" if blocked else f"missing audio take file on disk: {rel or '<empty>'}"],
                     "bytes": 0,
                 }
             )
@@ -1574,6 +1577,18 @@ def _merge_local_judge_report(reports: list[dict[str, Any]], local_judge_path: P
 def run_self_test() -> int:
     """Offline negative-control self-test proving blind QA, DSP physics, and cross-pack dedup catch violations."""
     checks: list[tuple[str, bool, str]] = []
+
+    bad = "https://example.org/wiki/File%3ANl%2Dgrijze_marmot.ogg"
+    checks.append(("spoken_source_rejected", all(spoken_recording(item) for item in [
+        {"title": "Marmot", "url": bad, "alt_files": [{"url": "preview.ogg"}]},
+        {"url": "preview.ogg", "alt_files": [{"url": bad}]},
+        {"title": "Marmot", "source_url": bad}, {"tags": [{"name": "speech"}]},
+        {"url": bad.replace(".ogg", ".wav/preview.mp3")},
+    ]), "pronunciation file, aliases, hidden preview, or speech tag"))
+    checks.append(("natural_source_allowed", not spoken_recording({
+        "url": "https://upload.wikimedia.org/wikipedia/commons/f/fc/Adult_marmot_whistling.ogv",
+        "source_url": "https://example.org/CC-BY-SA/hi-hat.ogg?region=us-east-1",
+    }), "animal field recording"))
 
     # 1. Blind prompt MUST leak zero subject/category/filename strings
     blind_prompt = _build_blind_audio_prompt(4)

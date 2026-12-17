@@ -17,7 +17,7 @@ use crate::{
     AudioEvent, CaptureFrame, ChannelPick, EventSink, FRAME_SAMPLES, Level, Recorder,
     WakeCaptureFrame, lock,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -305,6 +305,100 @@ impl Default for SpatialCaptureState {
     }
 }
 
+/// Incremented only on a non-silent render sent to AEC. Capture keeps the
+/// same reference through reverb. A new listener cannot inherit that tail.
+#[derive(Debug, Default)]
+pub(crate) struct EchoMeter {
+    rendered: AtomicU32,
+    active: AtomicU32,
+    // Render sequence and its last finite reading travel together.
+    measured: AtomicU64,
+}
+
+impl EchoMeter {
+    pub(crate) fn render(&self) {
+        self.rendered.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn observe(&self, active: bool, db: Option<f32>) {
+        if active {
+            let rendered = self.rendered.load(Ordering::Acquire);
+            self.active.store(rendered, Ordering::Release);
+            if let Some(db) = db.filter(|x| x.is_finite()) {
+                let packed = (u64::from(rendered) << 32) | u64::from(db.to_bits());
+                self.measured.store(packed, Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn window(self: &Arc<Self>) -> EchoWindow {
+        EchoWindow {
+            source: self.clone(),
+            start: self.rendered.load(Ordering::Acquire),
+            frozen: None,
+        }
+    }
+}
+
+/// Only the final render period can contribute a delayed first estimate.
+/// A new render changes the tag even when it has exactly the same amplitude.
+pub struct EchoTail {
+    source: Arc<EchoMeter>,
+    reference: u32,
+}
+
+impl EchoTail {
+    pub fn measurement(&self) -> Option<f32> {
+        let sample = self.source.measured.load(Ordering::Acquire);
+        ((sample >> 32) as u32 == self.reference).then(|| f32::from_bits(sample as u32))
+    }
+}
+
+/// An independent observation of one playout interval. No capture or mixer
+/// lock, audio samples, timestamps, or process-global "latest" fallback.
+#[derive(Debug)]
+pub struct EchoWindow {
+    source: Arc<EchoMeter>,
+    start: u32,
+    frozen: Option<(bool, Option<f32>)>,
+}
+
+impl EchoWindow {
+    /// Start a fresh owner after a drain or interruption. A sealed handle
+    /// can never reopen while its provider is shutting down.
+    pub fn reset(&mut self) {
+        self.start = self.source.rendered.load(Ordering::Acquire);
+        if self.frozen.is_some() {
+            self.frozen = Some((false, None));
+        }
+    }
+
+    pub fn tail(&self) -> Option<EchoTail> {
+        let reference = self.source.rendered.load(Ordering::Acquire);
+        (self.frozen.is_none() && reference != 0 && reference != self.start).then(|| EchoTail {
+            source: self.source.clone(),
+            reference,
+        })
+    }
+
+    pub fn seal(&mut self) {
+        self.frozen = Some(self.read());
+    }
+
+    /// Only render periods after the boundary belong to this window. A
+    /// finite value can arrive in a later capture of the same reference.
+    pub fn read(&self) -> (bool, Option<f32>) {
+        if let Some(frozen) = self.frozen {
+            return frozen;
+        }
+        let newer = |id: u32| id.wrapping_sub(self.start) as i32 > 0;
+        let sample = self.source.measured.load(Ordering::Acquire);
+        let db = newer((sample >> 32) as u32).then(|| f32::from_bits(sample as u32));
+        let active = db.is_some() || newer(self.source.active.load(Ordering::Acquire));
+        (active, db)
+    }
+}
+
 pub(crate) struct CaptureShared {
     subscribers: Mutex<Vec<SyncSender<CaptureFrame>>>,
     wake_subscribers: Mutex<Vec<SyncSender<WakeCaptureFrame>>>,
@@ -316,46 +410,41 @@ pub(crate) struct CaptureShared {
     /// Lock-free packed `(seq: u32 << 32) | (erle_f32_bits: u32)` for WebRTC AEC3 ERLE in dB
     /// (`NaN` bits when AEC3 is idle or unconverged). Packing sequence + value into one `AtomicU64`
     /// guarantees readers never observe a torn `(old_seq, new_val)` pair across turn boundaries.
-    latest_aec_erle_packed: std::sync::atomic::AtomicU64,
+    latest_aec_erle_packed: AtomicU64,
+    pub(crate) echo: Arc<EchoMeter>,
     /// File backend in non-real-time mode: wait (up to 1 s) for room instead of dropping.
     patient: bool,
 }
 
 impl CaptureShared {
+    #[cfg(test)]
     pub fn new(patient: bool) -> Self {
+        Self::with_echo(patient, Arc::default())
+    }
+
+    pub(crate) fn with_echo(patient: bool, echo: Arc<EchoMeter>) -> Self {
         Self {
             subscribers: Mutex::new(Vec::new()),
             wake_subscribers: Mutex::new(Vec::new()),
             wake_speech_active: Arc::new(AtomicBool::new(false)),
             spatial_state: Mutex::new(SpatialCaptureState::default()),
-            latest_aec_erle_packed: std::sync::atomic::AtomicU64::new(u64::from(f32::NAN.to_bits())),
+            latest_aec_erle_packed: AtomicU64::new(u64::from(f32::NAN.to_bits())),
+            echo,
             patient,
         }
     }
 
-    pub fn set_latest_aec_erle_db(&self, erle_db: Option<f32>) {
-        let finite = erle_db.filter(|v| v.is_finite());
-        let bits = finite.map_or(f32::NAN.to_bits(), f32::to_bits);
-        let mut cur = self.latest_aec_erle_packed.load(Ordering::Acquire);
-        loop {
-            let cur_seq = (cur >> 32) as u32;
-            let next_seq = if finite.is_some() {
-                let s = cur_seq.wrapping_add(1);
-                if s == 0 { 1 } else { s }
-            } else {
-                cur_seq
-            };
-            let next = (u64::from(next_seq) << 32) | u64::from(bits);
-            match self.latest_aec_erle_packed.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+    fn observe_echo(&self, active: bool, erle_db: Option<f32>) {
+        let finite = erle_db.filter(|db| db.is_finite());
+        self.echo.observe(active, finite);
+        // Single capture writer. Preserve the instantaneous stats API,
+        // which must clear on idle even while a turn retains its estimate.
+        let mut seq = (self.latest_aec_erle_packed.load(Ordering::Relaxed) >> 32) as u32;
+        if finite.is_some() {
+            seq = seq.wrapping_add(1).max(1);
         }
+        let live = (u64::from(seq) << 32) | u64::from(finite.unwrap_or(f32::NAN).to_bits());
+        self.latest_aec_erle_packed.store(live, Ordering::Release);
     }
 
     pub fn latest_aec_erle_db(&self) -> Option<f32> {
@@ -971,7 +1060,7 @@ fn capture_loop(
                 } else {
                     (false, None)
                 };
-                shared.set_latest_aec_erle_db(aec_erle_db);
+                shared.observe_echo(aec_active, aec_erle_db);
 
                 // 3. Unified 16 kHz STFT spatial front-end (GCC-PHAT + VAD-frozen MVDR + CDR).
                 if let Some((c0, c1, take)) = raw_note {
@@ -1036,16 +1125,13 @@ fn capture_loop(
                 if let Some(i) = inject.as_mut() {
                     i.replace(&mut samples);
                 }
-                let aec_erle_db = if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
-                    if aec_l.process_if_active(&mut samples, bus)? {
-                        aec_l.erle_db()
-                    } else {
-                        None
-                    }
+                let (aec_active, aec_erle_db) = if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
+                    let active = aec_l.process_if_active(&mut samples, bus)?;
+                    (active, if active { aec_l.erle_db() } else { None })
                 } else {
-                    None
+                    (false, None)
                 };
-                shared.set_latest_aec_erle_db(aec_erle_db);
+                shared.observe_echo(aec_active, aec_erle_db);
                 if let Some(dc) = mono_dc.as_mut() {
                     for s in &mut samples {
                         let y = dc.step(*s as f32 / 32768.0);
@@ -1446,29 +1532,104 @@ mod tests {
     }
 
     #[test]
+    fn echo_windows_keep_short_bursts_distinct_from_idle_and_unconverged_frames() {
+        let capture = CaptureShared::new(false);
+        capture.echo.render();
+        capture.observe_echo(true, Some(10.0));
+        let mut first = capture.echo.window();
+        assert_eq!(first.read(), (false, None));
+        capture.echo.render();
+        capture.observe_echo(true, Some(11.97));
+        let mut second = capture.echo.window();
+        capture.observe_echo(false, None);
+        assert_eq!(capture.latest_aec_erle_db(), None);
+        assert_eq!(first.read(), (true, Some(11.97)));
+        assert_eq!(second.read(), (false, None));
+        // AEC is active for 450 ms after the final real render.
+        capture.observe_echo(true, Some(12.5));
+        assert_eq!(first.read(), (true, Some(12.5)));
+        assert_eq!(second.read(), (false, None));
+        first.seal();
+        capture.echo.render();
+        capture.observe_echo(true, Some(f32::NAN));
+        assert_eq!(second.read(), (true, None));
+        capture.observe_echo(true, Some(11.97));
+        capture.observe_echo(true, None);
+        assert_eq!(second.read(), (true, Some(11.97)));
+        assert_eq!(first.read(), (true, Some(12.5)));
+        first.reset();
+        second.reset();
+        capture.echo.render();
+        capture.observe_echo(true, Some(11.97));
+        assert_eq!(second.read(), (true, Some(11.97)));
+        assert_eq!(first.read(), (false, None));
+    }
+
+    // The null backend paces both real threads but discards the physical output.
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn echo_windows_share_the_actual_mixer_and_ignore_reverb_without_new_playback() {
+        for (channels, pick) in [(1, ChannelPick::Left), (2, ChannelPick::Beamform)] {
+            let cfg = crate::AudioConfig {
+                backend: crate::Backend::Null,
+                capture_channels: channels,
+                capture_channel: pick,
+                aec: true,
+                volume: 1.0,
+                realtime: false,
+                ..Default::default()
+            };
+            let audio = crate::Audio::start(&cfg, Box::new(|_| {})).unwrap();
+            let player = audio.player();
+            let frames = audio.subscribe(16);
+            let first = player.echo_window();
+            assert_eq!(first.read(), (false, None));
+            let samples = (0..16_000)
+                .map(|i| (i % 32 * 200 - 3100) as i16)
+                .collect::<Vec<_>>();
+            let id = player.play(&crate::Clip::from_pcm(&samples, 48_000).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while player.is_active(id) && Instant::now() < deadline {
+                let _ = frames.recv_timeout(Duration::from_millis(30));
+            }
+            assert!(!player.is_active(id));
+            assert!(
+                first.read().0,
+                "missing echo activity on {channels} channels"
+            );
+            let later = audio.player().echo_window();
+            for _ in 0..6 {
+                frames.recv_timeout(Duration::from_secs(1)).unwrap();
+            }
+            assert_eq!(later.read(), (false, None), "reverb moved to a quiet turn");
+            audio.stop();
+        }
+    }
+
+    #[test]
     fn capture_shared_latest_aec_erle_filters_non_finite_and_clears_on_idle() {
         let shared = CaptureShared::new(false);
         assert_eq!(shared.latest_aec_erle_db(), None);
 
-        shared.set_latest_aec_erle_db(Some(f32::NAN));
+        shared.observe_echo(true, Some(f32::NAN));
         assert_eq!(shared.latest_aec_erle_db(), None);
 
-        shared.set_latest_aec_erle_db(Some(f32::INFINITY));
+        shared.observe_echo(true, Some(f32::INFINITY));
         assert_eq!(shared.latest_aec_erle_db(), None);
 
-        shared.set_latest_aec_erle_db(Some(15.25));
+        shared.observe_echo(true, Some(15.25));
         assert_eq!(shared.latest_aec_erle_db(), Some(15.25));
         let (seq1, val1) = shared.latest_aec_erle_db_with_seq();
         assert_eq!(val1, Some(15.25));
         assert!(seq1 >= 1);
 
-        shared.set_latest_aec_erle_db(None);
+        shared.observe_echo(false, None);
         assert_eq!(shared.latest_aec_erle_db(), None);
         let (seq2, val2) = shared.latest_aec_erle_db_with_seq();
         assert_eq!(seq2, seq1);
         assert_eq!(val2, None);
 
-        shared.set_latest_aec_erle_db(Some(16.0));
+        shared.observe_echo(true, Some(16.0));
         let (seq3, val3) = shared.latest_aec_erle_db_with_seq();
         assert_eq!(val3, Some(16.0));
         assert_eq!(seq3, seq1 + 1);

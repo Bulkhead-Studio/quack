@@ -223,5 +223,8 @@
   {"kind":"sound","lang":"he","name":"horse","text":"הִנֵּה סוס.","seed":23,"receipt":"הנה סוס.","start":1747822,"size":4816,"sha256":"811f864964342e9d25225a220173b320ad8ecb1cac94d137803eca1024c57490"},
   {"kind":"sound","lang":"he","name":"drums","text":"הִנֵּה תופים.","seed":23,"receipt":"הנה תופים.","start":1752638,"size":4146,"sha256":"31501a4d185e628c162a911585e934605296661db40ff13d0ddb556932f48c2e"},
   {"kind":"sound","lang":"he","name":"dolphin","text":"הנה, דולפין.","seed":71,"receipt":"הנה דולפין.","start":1756784,"size":6505,"sha256":"36af5c5053bb475641281392718a22358b539667891e195ccabca3342e79d707"},
-  {"kind":"sound","lang":"he","name":"airplane","text":"הנה, מטוס.","seed":108,"receipt":"הנה מטוס.","start":1763289,"size":6294,"sha256":"86fc31da3e0622afaf61d5d867e1521afeacdecf243f6c0219ea0ae11086af5a"}
+  {"kind":"sound","lang":"he","name":"airplane","text":"הנה, מטוס.","seed":108,"receipt":"הנה מטוס.","start":1763289,"size":6294,"sha256":"86fc31da3e0622afaf61d5d867e1521afeacdecf243f6c0219ea0ae11086af5a"},
+  {"kind":"sound","lang":"en","name":"generic","text":"Here's that sound.","seed":11,"start":1769583,"size":5374,"sha256":"a63d2061ac7a6a5043d1ae79fbbb86e4b320e876567d8f7e8cd2d5125d88d779"},
+  {"kind":"sound","lang":"he","name":"generic","text":"הנה הצליל.","seed":13,"start":1774957,"size":4698,"sha256":"5bb189249aa0bd50b6fcb6b4bb6ea62aec95ba0bc09b8fe252e3fbc76d9fa732"},
+  {"kind":"sound","lang":"ru","name":"generic","text":"Вот этот звук.","seed":11,"start":1779655,"size":6762,"sha256":"a3a954179b79eec29232de967904287496f3ffc0f8d574171529cf05a1f79983"}
 ]

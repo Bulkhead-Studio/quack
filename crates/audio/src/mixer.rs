@@ -261,6 +261,7 @@ pub(crate) struct Rendered {
 }
 
 pub(crate) struct MixBus {
+    pub(crate) echo: Arc<crate::capture::EchoMeter>,
     rate: u32,
     state: Mutex<State>,
     tap: Mutex<TapState>,
@@ -298,6 +299,7 @@ impl MixBus {
     ) -> Self {
         Self {
             rate,
+            echo: Arc::default(),
             state: Mutex::new(State::default()),
             tap: Mutex::new(TapState::default()),
             silent_output: AtomicBool::new(false),
