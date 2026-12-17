@@ -1226,12 +1226,7 @@ impl TraceStore {
                             )
                             && matches!(
                                 tool.status.as_deref(),
-                                Some(
-                                    "playing"
-                                        | "replaying"
-                                        | "playing-alternate"
-                                        | "playing_alternate"
-                                )
+                                Some("playing" | "replaying" | "playing-alternate")
                             )
                     })
             }) && !trace.sound_pack_barge_in

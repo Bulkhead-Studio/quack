@@ -1019,14 +1019,14 @@ impl LoungeBackoff {
                 }
                 Err(err) => {
                     let retry = self.failed("yt_lounge_register_retry", &err);
-                    mode = if retry.status == Some(403)
+                    if retry.status == Some(403)
                         && err.contains("screen_id_secret_invalid")
                         && self.can_reset_screen_identity()
                     {
-                        LoungeRefreshMode::ResetScreenIdentity
-                    } else {
-                        LoungeRefreshMode::UseCached
-                    };
+                        mode = LoungeRefreshMode::ResetScreenIdentity;
+                    } else if mode == LoungeRefreshMode::ResetScreenIdentity {
+                        mode = LoungeRefreshMode::UseCached;
+                    }
                     retry
                 }
             };
@@ -4445,6 +4445,37 @@ mod tests {
             [
                 LoungeRefreshMode::UseCached,
                 LoungeRefreshMode::ResetScreenIdentity,
+            ]
+        );
+
+        // 4. Transient load error (HTTP 503) during RefreshToken preserves RefreshToken on retry
+        //    rather than downgrading back to the rejected cached token.
+        let mut refresh_backoff = LoungeBackoff::default();
+        let mut refresh_modes = Vec::new();
+        let mut refresh_attempt = 0usize;
+        let ok_refresh = refresh_backoff
+            .bind_with_retry_mode(
+                true,
+                false,
+                |mode| {
+                    refresh_modes.push(mode);
+                    refresh_attempt += 1;
+                    ready(if refresh_attempt == 1 {
+                        Err("lounge get_lounge_token HTTP 503".into())
+                    } else {
+                        Ok(refresh_attempt)
+                    })
+                },
+                |n| ready(Ok(n)),
+                |_| ready(()),
+            )
+            .await;
+        assert_eq!(ok_refresh, 2);
+        assert_eq!(
+            refresh_modes,
+            [
+                LoungeRefreshMode::RefreshToken,
+                LoungeRefreshMode::RefreshToken,
             ]
         );
         srv.abort();
