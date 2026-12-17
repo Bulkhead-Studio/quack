@@ -64,12 +64,41 @@ async fn load_lounge_credentials(
     screen_name: &str,
     refresh_mode: LoungeRefreshMode,
 ) -> Result<YouTubeLoungeScreenCredentials, String> {
+    load_lounge_credentials_with_memory(state_dir, youtube, screen_name, refresh_mode, None).await
+}
+
+async fn load_lounge_credentials_with_memory(
+    state_dir: &Path,
+    youtube: &YouTubeService,
+    screen_name: &str,
+    refresh_mode: LoungeRefreshMode,
+    in_memory_identity: Option<&Mutex<Option<YouTubeLoungeScreenCredentials>>>,
+) -> Result<YouTubeLoungeScreenCredentials, String> {
     let path = state_dir.join(LOUNGE_CREDS_FILE);
     let now_ms = now_unix_ms();
 
-    let existing = fs::read_to_string(&path)
+    let disk_existing = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<YouTubeLoungeScreenCredentials>(&raw).ok());
+    let mem_pending = in_memory_identity.and_then(|m| m.lock().unwrap().clone());
+    let mut pending_needs_persist = false;
+    let existing = if refresh_mode != LoungeRefreshMode::ResetScreenIdentity {
+        if let Some(mem) = mem_pending {
+            let disk_matches = disk_existing
+                .as_ref()
+                .is_some_and(|d| d.screen_id == mem.screen_id && d.secret_negotiated);
+            if !disk_matches {
+                pending_needs_persist = true;
+                Some(mem)
+            } else {
+                disk_existing
+            }
+        } else {
+            disk_existing
+        }
+    } else {
+        disk_existing
+    };
 
     let existing_valid_secret = existing
         .as_ref()
@@ -99,8 +128,8 @@ async fn load_lounge_credentials(
                 && creds
                     .pairing_code_fetched_unix_ms
                     .is_some_and(|fetched| now_ms.saturating_sub(fetched) < PAIRING_CODE_TTL_MS);
-            if !pairing_fresh
-                && let Ok(code) = youtube
+            if !pairing_fresh {
+                match youtube
                     .lounge_get_pairing_code_with_secret(
                         &creds.screen_id,
                         &creds.lounge_token,
@@ -108,10 +137,15 @@ async fn load_lounge_credentials(
                         creds.screen_id_secret.as_deref(),
                     )
                     .await
-            {
-                creds.pairing_code = Some(code);
-                creds.pairing_code_fetched_unix_ms = Some(now_ms);
-                let _ = persist_credentials(&path, &creds);
+                {
+                    Ok(code) => {
+                        creds.pairing_code = Some(code);
+                        creds.pairing_code_fetched_unix_ms = Some(now_ms);
+                        let _ = persist_credentials(&path, &creds);
+                    }
+                    Err(err) if err.contains("screen_id_secret_invalid") => return Err(err),
+                    Err(_) => {}
+                }
             }
             return Ok(creds);
         }
@@ -124,11 +158,14 @@ async fn load_lounge_credentials(
             && !needs_secret_migration
             && let Some(c) = existing.as_ref().filter(|c| !c.screen_id.is_empty())
         {
+            if pending_needs_persist {
+                persist_credentials(&path, c)?;
+            }
             (c.screen_id.clone(), existing_valid_secret, true)
         } else {
             let (sid, sec) = youtube.lounge_generate_screen_id_with_secret().await?;
-            // Persist the freshly generated identity immediately so a downstream token failure
-            // reuses this exact pair on retry instead of generating another identity.
+            // Retain and persist the freshly generated identity BEFORE requesting a token so
+            // both token errors and unwritable-state persistence failures reuse this exact pair.
             let pending = YouTubeLoungeScreenCredentials {
                 screen_id: sid.clone(),
                 screen_id_secret: sec.clone(),
@@ -138,7 +175,10 @@ async fn load_lounge_credentials(
                 expiration_unix_ms: Some(0),
                 pairing_code_fetched_unix_ms: None,
             };
-            let _ = persist_credentials(&path, &pending);
+            if let Some(slot) = in_memory_identity {
+                *slot.lock().unwrap() = Some(pending.clone());
+            }
+            persist_credentials(&path, &pending)?;
             (sid, sec, false)
         };
     let (lounge_token, expiration_unix_ms) = youtube.lounge_get_lounge_token(&screen_id).await?;
@@ -152,6 +192,7 @@ async fn load_lounge_credentials(
         .await
     {
         Ok(code) => (Some(code), Some(now_ms)),
+        Err(err) if err.contains("screen_id_secret_invalid") => return Err(err),
         Err(_) if reused_screen => (
             existing
                 .as_ref()
@@ -171,6 +212,9 @@ async fn load_lounge_credentials(
         pairing_code_fetched_unix_ms,
     };
     persist_credentials(&path, &creds)?;
+    if let Some(slot) = in_memory_identity {
+        *slot.lock().unwrap() = None;
+    }
     Ok(creds)
 }
 
@@ -974,10 +1018,16 @@ impl LoungeBackoff {
                     }
                 }
                 Err(err) => {
-                    if mode == LoungeRefreshMode::ResetScreenIdentity {
-                        mode = LoungeRefreshMode::UseCached;
-                    }
-                    self.failed("yt_lounge_register_retry", &err)
+                    let retry = self.failed("yt_lounge_register_retry", &err);
+                    mode = if retry.status == Some(403)
+                        && err.contains("screen_id_secret_invalid")
+                        && self.can_reset_screen_identity()
+                    {
+                        LoungeRefreshMode::ResetScreenIdentity
+                    } else {
+                        LoungeRefreshMode::UseCached
+                    };
+                    retry
                 }
             };
             wait(retry).await;
@@ -1136,11 +1186,20 @@ async fn run_lounge_loop(
         );
         tokio::time::sleep(retry.delay)
     };
+    let pending_identity: Mutex<Option<YouTubeLoungeScreenCredentials>> = Mutex::new(None);
     loop {
         let attempt = backoff.bind_with_retry_mode(
             std::mem::take(&mut force_token_refresh),
             std::mem::take(&mut reset_screen_identity),
-            |mode| load_lounge_credentials(&state_dir, &youtube, &screen_name, mode),
+            |mode| {
+                load_lounge_credentials_with_memory(
+                    &state_dir,
+                    &youtube,
+                    &screen_name,
+                    mode,
+                    Some(&pending_identity),
+                )
+            },
             open,
             wait,
         );
@@ -4193,6 +4252,201 @@ mod tests {
         assert_eq!(recovered.screen_id, "scr-gen-1");
         assert_eq!(recovered.lounge_token, "tok-gen-1");
         assert_eq!(gen_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pairing_403_invalid_secret_propagates_and_unwritable_state_retains_in_memory_identity() {
+        let gen_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tok_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pair_reject = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gen_srv = Arc::clone(&gen_calls);
+        let tok_srv = Arc::clone(&tok_calls);
+        let pair_srv = Arc::clone(&pair_reject);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let gen_srv = Arc::clone(&gen_srv);
+                let tok_srv = Arc::clone(&tok_srv);
+                let pair_srv = Arc::clone(&pair_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, ctype, body) =
+                        if first.starts_with("GET /api/lounge/pairing/generate_screen_id") {
+                            let c = gen_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            (
+                                "200 OK",
+                                "application/json",
+                                serde_json::json!({
+                                    "screenId": format!("scr-mem-{c}"),
+                                    "screenIdSecret": "Mem+Pair/Val=="
+                                })
+                                .to_string(),
+                            )
+                        } else if first.starts_with("POST /api/lounge/pairing/get_lounge_token_batch")
+                        {
+                            tok_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            (
+                                "200 OK",
+                                "application/json",
+                                serde_json::json!({
+                                    "screens": [{
+                                        "screenId": "scr-mem-1",
+                                        "loungeToken": "tok-mem-1",
+                                        "expiration": 9_999_999_999_000u64,
+                                    }]
+                                })
+                                .to_string(),
+                            )
+                        } else if first.starts_with("POST /api/lounge/pairing/get_pairing_code") {
+                            if pair_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                                (
+                                    "403 Forbidden",
+                                    "text/html",
+                                    "<TITLE>Invalid or missing screen id secret.</TITLE>".to_string(),
+                                )
+                            } else {
+                                ("200 OK", "text/plain", "123456789012".to_string())
+                            }
+                        } else {
+                            ("404 Not Found", "text/plain", "nope".to_string())
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let yt = YouTubeService::with_backend(
+            Arc::new(FixtureYouTubeProvider::default()),
+            YouTubeViewerBackend::NativeGStreamer,
+            None,
+        )
+        .unwrap()
+        .with_innertube_base_url(format!("http://{addr}"))
+        .unwrap();
+
+        // 1. Unwritable state path (regular file blocking directory creation) retains the generated
+        //    identity in memory without generating again or calling get_lounge_token until writable.
+        let parent = TempDir::new().unwrap();
+        let blocked_state = parent.path().join("state");
+        fs::write(&blocked_state, b"blocker").unwrap();
+        let pending_identity: Mutex<Option<YouTubeLoungeScreenCredentials>> = Mutex::new(None);
+        pair_reject.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            load_lounge_credentials_with_memory(
+                &blocked_state,
+                &yt,
+                "Quack",
+                LoungeRefreshMode::UseCached,
+                Some(&pending_identity),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(gen_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(tok_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Second retry while still unwritable must NOT regenerate or fetch a token.
+        assert!(
+            load_lounge_credentials_with_memory(
+                &blocked_state,
+                &yt,
+                "Quack",
+                LoungeRefreshMode::UseCached,
+                Some(&pending_identity),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(gen_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(tok_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Once writable, retry persists the retained identity and completes registration.
+        fs::remove_file(&blocked_state).unwrap();
+        fs::create_dir_all(&blocked_state).unwrap();
+        let loaded = load_lounge_credentials_with_memory(
+            &blocked_state,
+            &yt,
+            "Quack",
+            LoungeRefreshMode::UseCached,
+            Some(&pending_identity),
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded.screen_id, "scr-mem-1");
+        assert_eq!(gen_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(tok_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(pending_identity.lock().unwrap().is_none());
+
+        // 2. Both cached (stale pairing) and RefreshToken paths propagate pairing invalid-secret 403.
+        let mut stale_pairing = loaded.clone();
+        stale_pairing.pairing_code_fetched_unix_ms = Some(0);
+        persist_credentials(&blocked_state.join(LOUNGE_CREDS_FILE), &stale_pairing).unwrap();
+        pair_reject.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let cached_err = load_lounge_credentials_with_memory(
+            &blocked_state,
+            &yt,
+            "Quack",
+            LoungeRefreshMode::UseCached,
+            Some(&pending_identity),
+        )
+        .await
+        .unwrap_err();
+        assert!(cached_err.contains("screen_id_secret_invalid"), "{cached_err}");
+
+        let refresh_err = load_lounge_credentials_with_memory(
+            &blocked_state,
+            &yt,
+            "Quack",
+            LoungeRefreshMode::RefreshToken,
+            Some(&pending_identity),
+        )
+        .await
+        .unwrap_err();
+        assert!(refresh_err.contains("screen_id_secret_invalid"), "{refresh_err}");
+
+        // 3. bind_with_retry_mode transitions UseCached -> ResetScreenIdentity on load pairing 403.
+        let mut backoff = LoungeBackoff::default();
+        let mut modes = Vec::new();
+        let mut attempt = 0usize;
+        let ok = backoff
+            .bind_with_retry_mode(
+                false,
+                false,
+                |mode| {
+                    modes.push(mode);
+                    attempt += 1;
+                    ready(if attempt == 1 {
+                        Err("lounge get_pairing_code HTTP 403 (screen_id_secret_invalid)".into())
+                    } else {
+                        Ok(attempt)
+                    })
+                },
+                |n| ready(Ok(n)),
+                |_| ready(()),
+            )
+            .await;
+        assert_eq!(ok, 2);
+        assert_eq!(
+            modes,
+            [
+                LoungeRefreshMode::UseCached,
+                LoungeRefreshMode::ResetScreenIdentity,
+            ]
+        );
         srv.abort();
     }
 }

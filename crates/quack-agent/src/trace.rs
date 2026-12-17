@@ -1224,9 +1224,14 @@ impl TraceStore {
                                 tool.tool.as_str(),
                                 "sounds.play" | "sounds.replay" | "sounds.different"
                             )
-                            && !matches!(
+                            && matches!(
                                 tool.status.as_deref(),
-                                Some("creating" | "miss" | "ambiguous" | "superseded" | "not_started")
+                                Some(
+                                    "playing"
+                                        | "replaying"
+                                        | "playing-alternate"
+                                        | "playing_alternate"
+                                )
                             )
                     })
             }) && !trace.sound_pack_barge_in
@@ -2389,7 +2394,7 @@ mod tests {
             tool: "sounds.play".into(),
             principal: "family_voice".into(),
             action_summary: Some("play".into()),
-            status: Some("ok".into()),
+            status: Some("playing".into()),
             started_ms: 500,
             duration_ms: 40,
             ok: true,
@@ -2402,19 +2407,61 @@ mod tests {
         // Second call does not double-tag an already-tagged turn or walk onto an older turn.
         assert!(!store.record_sound_pack_local_vad_barge_in());
 
-        // Cache-miss sound lookup (`status = "creating"`) must not be tagged.
-        let mut miss_turn = ActiveTurnTimer::start(3, 3);
-        miss_turn.trace.tools.push(ToolTraceEntry {
-            tool: "sounds.play".into(),
-            principal: "family_voice".into(),
-            action_summary: Some("play".into()),
-            status: Some("creating".into()),
-            started_ms: 500,
-            duration_ms: 40,
-            ok: true,
-        });
-        store.push(miss_turn.finish("ok"));
-        assert!(!store.record_sound_pack_local_vad_barge_in());
+        // Normalized production miss/creation/superseded statuses must NEVER be tagged.
+        for (idx, miss_status) in [
+            "cache-miss",
+            "ambiguous-miss",
+            "creating-different",
+            "needs-create",
+            "superseded",
+            "ok",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tid = 3 + idx as u64;
+            let mut miss_turn = ActiveTurnTimer::start(tid, tid);
+            miss_turn.trace.tools.push(ToolTraceEntry {
+                tool: "sounds.play".into(),
+                principal: "family_voice".into(),
+                action_summary: Some("play".into()),
+                status: Some(miss_status.into()),
+                started_ms: 500,
+                duration_ms: 40,
+                ok: true,
+            });
+            store.push(miss_turn.finish("ok"));
+            assert!(
+                !store.record_sound_pack_local_vad_barge_in(),
+                "non-playback status {miss_status} must not be tagged as a Sound Pack barge-in"
+            );
+        }
+
+        // Replay and alternate-take playback statuses ARE allowlisted.
+        for (idx, (tool_name, ok_status)) in [
+            ("sounds.replay", "replaying"),
+            ("sounds.different", "playing-alternate"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tid = 20 + idx as u64;
+            let mut alt_turn = ActiveTurnTimer::start(tid, tid);
+            alt_turn.trace.tools.push(ToolTraceEntry {
+                tool: tool_name.into(),
+                principal: "family_voice".into(),
+                action_summary: Some("play".into()),
+                status: Some(ok_status.into()),
+                started_ms: 500,
+                duration_ms: 40,
+                ok: true,
+            });
+            store.push(alt_turn.finish("ok"));
+            assert!(
+                store.record_sound_pack_local_vad_barge_in(),
+                "allowlisted playback status {ok_status} must be tagged"
+            );
+        }
     }
 
     #[test]
@@ -2428,7 +2475,7 @@ mod tests {
             tool: "sounds.play".into(),
             principal: "family_voice".into(),
             action_summary: Some("play".into()),
-            status: Some("ok".into()),
+            status: Some("playing".into()),
             started_ms: 300,
             duration_ms: 50,
             ok: true,

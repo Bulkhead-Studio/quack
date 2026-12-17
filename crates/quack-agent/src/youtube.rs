@@ -5869,7 +5869,14 @@ impl YouTubeService {
         .map_err(|e| format!("lounge bc/bind stream error: {}", e.without_url()))?;
         let status = resp.status();
         if status.as_u16() == 403 {
-            if response_is_invalid_screen_id_secret(resp, "lounge bc/bind stream err").await {
+            let body_timeout = connect_timeout.min(LOUNGE_ERROR_BODY_TIMEOUT);
+            if response_is_invalid_screen_id_secret_with_timeout(
+                resp,
+                "lounge bc/bind stream err",
+                body_timeout,
+            )
+            .await
+            {
                 return Ok(LoungeStreamOpen::InvalidScreenIdSecret);
             }
             return Ok(LoungeStreamOpen::SessionExpired(403));
@@ -8042,11 +8049,25 @@ impl std::fmt::Display for LoungePostError {
     }
 }
 
+const LOUNGE_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn response_is_invalid_screen_id_secret(resp: reqwest::Response, label: &str) -> bool {
-    resp.status().as_u16() == 403
-        && read_bounded_text(resp, 4096, label)
-            .await
-            .is_ok_and(|b| b.to_ascii_lowercase().contains("screen id secret"))
+    response_is_invalid_screen_id_secret_with_timeout(resp, label, LOUNGE_ERROR_BODY_TIMEOUT).await
+}
+
+async fn response_is_invalid_screen_id_secret_with_timeout(
+    resp: reqwest::Response,
+    label: &str,
+    body_timeout: Duration,
+) -> bool {
+    if resp.status().as_u16() != 403 {
+        return false;
+    }
+    tokio::time::timeout(body_timeout, read_bounded_text(resp, 4096, label))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|b| b.to_ascii_lowercase().contains("screen id secret"))
 }
 
 /// Decoded remote-control command arriving from a paired mobile YouTube app over Lounge.
@@ -11956,5 +11977,55 @@ mod tests {
             .unwrap_err();
         assert_eq!(vol_err, LoungePostError::InvalidScreenIdSecret);
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn lounge_stream_stalled_403_body_times_out_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                // Send 403 headers promising 64 bytes, then hold the socket open without body.
+                let hdr = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 64\r\n\r\n";
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(format!("http://{addr}"))
+            .unwrap();
+        let session = YouTubeLoungeBindSession {
+            sid: "sid-1".into(),
+            gsessionid: "gs-1".into(),
+            next_aid: 1,
+            rid: 2,
+            ofs: 0,
+        };
+        let started = std::time::Instant::now();
+        let res = yt
+            .lounge_bind_stream_open_with_secret(
+                &session,
+                "tok-1",
+                "dev-1",
+                "Quack",
+                None,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res, LoungeStreamOpen::SessionExpired(403)),
+            "stalled 403 body must fall back to generic SessionExpired(403)"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "403 error-body read must remain bounded, took {:?}",
+            started.elapsed()
+        );
+        srv.abort();
     }
 }
