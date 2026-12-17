@@ -390,6 +390,18 @@ EOF
 out="$(run_canary --soak 2>&1)" || fail "fresh-boot 0-turn canary unexpectedly failed:\n$out"
 assert_contains "$out" "mediamtx.service: not installed" "absent mediamtx should skip cleanly"
 assert_contains "$out" "packs.db-wal: absent" "absent WAL should pass cleanly"
+assert_contains "$out" "observations=0 turns (unobserved)" "0-turn soak must explicitly distinguish zero observations"
+# Also check omitted wake_eval_duty_p95_pct reports n/a (unobserved) rather than 0.0%.
+python3 - "$STATE_DIR/health.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text())
+d.pop("wake_eval_duty_p95_pct", None)
+p.write_text(json.dumps(d))
+PY
+out_no_wd="$(run_canary --soak 2>&1)" || fail "fresh-boot absent wake duty canary failed:\n$out_no_wd"
+assert_contains "$out_no_wd" "wake_eval_duty_p95_pct=n/a (unobserved)" "absent wake duty must not report 0.0%"
 echo "PASS: fresh-boot 0-turn soak, absent mediamtx, absent packs.db-wal"
 
 # ---- 2. Negative control (a): quackctl sha256 parity mismatch ----

@@ -427,7 +427,7 @@ for hv in data.get("hard_violations") or []:
         violations.append(f"hard_violation={hv_code}:{hv_count}")
 se = count("self_echo_count", "self_echo")
 pd = count("pcm24k_zero_dropout_count", "pcm24k_zero_dropout")
-wd = num("wake_eval_duty_p95_pct")
+wd = opt_num("wake_eval_duty_p95_pct")
 wtc = opt_num("wake_total_cpu_p95_pct", "eval_total_cpu_pct")
 wr = count("wedged_resume_without_transcript_count", "wedged_resume_without_transcript")
 ae = count("audible_empty_said_reply_count", "audible_empty_said_reply", required=True)
@@ -439,7 +439,7 @@ if se > 0:
     violations.append(f"self_echo={se}")
 if pd > 0:
     violations.append(f"pcm24k_zero_dropout={pd}")
-if wd > 25.0:
+if wd is not None and wd > 25.0:
     violations.append(f"wake_eval_duty_p95_pct={wd}>25.0")
 if wtc is not None and (not math.isfinite(wtc) or wtc > 25.0):
     violations.append(f"wake_total_cpu_p95_pct={wtc}>25.0")
@@ -515,12 +515,14 @@ elif has_active_playback_turns and erle_count == 0:
 if violations:
     print("FAIL: soak hard violation(s): " + ", ".join(violations), file=sys.stderr)
     sys.exit(1)
+obs_str = f"{int(total_turns)} turns" if total_turns > 0 else "0 turns (unobserved)"
+wd_str = f"{wd:.1f}%" if wd is not None else "n/a (unobserved)"
 wtc_str = f", wake_total_cpu_p95_pct={wtc:.1f}%" if wtc is not None else ""
 erle_str = f"{aec_erle_p50:.1f}dB" if aec_erle_p50 is not None else "n/a"
 print(
-    f"  soak health: clean (self_echo={se:.0f}, "
+    f"  soak health: clean (observations={obs_str}, self_echo={se:.0f}, "
     f"pcm24k_zero_dropout={pd:.0f}, "
-    f"wake_eval_duty_p95_pct={wd:.1f}%{wtc_str}, "
+    f"wake_eval_duty_p95_pct={wd_str}{wtc_str}, "
     f"wedged_resume_without_transcript={wr:.0f}, "
     f"audible_empty={ae:.0f}, pre_post_dup={pp:.0f}, dup_tool={dt:.0f}, "
     f"sub2s_barge={sb:.0f}, query_pre_post={qp:.0f}, "

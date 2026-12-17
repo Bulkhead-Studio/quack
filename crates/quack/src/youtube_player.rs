@@ -192,6 +192,10 @@ pub enum YouTubePlayerEvent {
     Stats {
         frames: u64,
         fps: f64,
+        seeking: bool,
+    },
+    SeekDone {
+        position_secs: f64,
     },
     Position {
         position_secs: u64,
@@ -231,6 +235,14 @@ pub fn parse_yt_event(line: &str) -> Option<YouTubePlayerEvent> {
         "stats" => Some(YouTubePlayerEvent::Stats {
             frames: val.get("frames").and_then(Value::as_u64).unwrap_or(0),
             fps: val.get("fps").and_then(Value::as_f64).unwrap_or(0.0),
+            seeking: val.get("seeking").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "seek_done" => Some(YouTubePlayerEvent::SeekDone {
+            position_secs: val
+                .get("position")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0),
         }),
         "position" => Some(YouTubePlayerEvent::Position {
             position_secs: val.get("position").and_then(Value::as_u64).unwrap_or(0),
@@ -263,6 +275,78 @@ pub struct YouTubePlayerStats {
     pub height: u32,
     pub first_frame_latency_ms: Option<i64>,
     pub last_error: Option<String>,
+    pub stall_count: u64,
+}
+
+/// Deterministic 1 Hz video frame-progression watchdog for active unpaused playback.
+///
+/// Exempts genuine pause, pre-first-frame startup, and explicitly measured seeking.
+/// Flags a stall once three consecutive active samples fail to advance frames (`delta <= 1`
+/// or `fps < 2.0`), catching sequences like `218 -> 218 -> 218 -> 219 -> 219 -> 226`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlaybackFrameWatchdog {
+    last_frames: Option<u64>,
+    stalled_ticks: u32,
+    stall_reported: bool,
+    stall_count: u64,
+}
+
+impl PlaybackFrameWatchdog {
+    pub const STALL_TICKS_THRESHOLD: u32 = 3;
+    pub const MIN_ACTIVE_FPS: f64 = 2.0;
+
+    pub fn reset(&mut self) {
+        self.last_frames = None;
+        self.stalled_ticks = 0;
+        self.stall_reported = false;
+    }
+
+    pub fn on_seek_done(&mut self) {
+        self.stalled_ticks = 0;
+        self.stall_reported = false;
+    }
+
+    /// Record one periodic stats sample; returns `true` on the tick a new stall is declared.
+    pub fn observe(
+        &mut self,
+        frames: u64,
+        fps: f64,
+        had_first_frame: bool,
+        paused: bool,
+        seeking: bool,
+    ) -> bool {
+        let prev = self.last_frames.replace(frames);
+        if !had_first_frame || paused || seeking {
+            self.stalled_ticks = 0;
+            self.stall_reported = false;
+            return false;
+        }
+        let Some(prev_frames) = prev else {
+            return false;
+        };
+        let delta = frames.saturating_sub(prev_frames);
+        let healthy = delta >= 2 && fps.is_finite() && fps >= Self::MIN_ACTIVE_FPS;
+        if healthy {
+            self.stalled_ticks = 0;
+            self.stall_reported = false;
+            return false;
+        }
+        self.stalled_ticks = self.stalled_ticks.saturating_add(1);
+        if self.stalled_ticks >= Self::STALL_TICKS_THRESHOLD && !self.stall_reported {
+            self.stall_reported = true;
+            self.stall_count = self.stall_count.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn stall_count(&self) -> u64 {
+        self.stall_count
+    }
+
+    pub fn stalled_ticks(&self) -> u32 {
+        self.stalled_ticks
+    }
 }
 
 struct ChildProcess {
@@ -309,6 +393,7 @@ struct InnerState {
     prewarmed_video_id: Option<String>,
     skipped_sponsor_segments: HashSet<(String, u64, u64)>,
     stats: YouTubePlayerStats,
+    frame_watchdog: PlaybackFrameWatchdog,
     last_audio_drop_log: Option<Instant>,
     seek_hold: Option<(u64, Instant)>,
     audio_seek_fence_until: Option<Instant>,
@@ -430,6 +515,7 @@ impl YouTubePlayer {
                 prewarmed_video_id: None,
                 skipped_sponsor_segments: HashSet::new(),
                 stats: YouTubePlayerStats::default(),
+                frame_watchdog: PlaybackFrameWatchdog::default(),
                 last_audio_drop_log: None,
                 seek_hold: None,
                 audio_seek_fence_until: None,
@@ -680,6 +766,7 @@ impl YouTubePlayer {
                 st.prewarmed_video_id = None;
                 st.skipped_sponsor_segments.clear();
                 st.stats = YouTubePlayerStats::default();
+                st.frame_watchdog = PlaybackFrameWatchdog::default();
                 st.seek_hold = None;
                 st.audio_seek_fence_until = None;
                 st.requested_start_pos_secs = pb.position_secs;
@@ -2285,23 +2372,64 @@ impl YouTubePlayer {
                 );
                 (self.0.ui_wake)();
             }
-            YouTubePlayerEvent::Stats { frames, fps } => {
-                {
+            YouTubePlayerEvent::Stats {
+                frames,
+                fps,
+                seeking,
+            } => {
+                let (stalled_now, stalled_ticks, stall_count) = {
                     let mut st = lock(&self.0.state);
                     if !self.child_matches_locked(&st, generation, child_seq) {
                         return;
                     }
+                    let had_first = st.had_first_frame;
                     if frames > 0 {
                         st.had_first_frame = true;
                     }
                     st.stats.frames = frames;
                     st.stats.fps = fps;
-                }
+                    let is_seeking = seeking || st.seek_hold.is_some();
+                    let paused = st.paused;
+                    let triggered =
+                        st.frame_watchdog
+                            .observe(frames, fps, had_first, paused, is_seeking);
+                    st.stats.stall_count = st.frame_watchdog.stall_count();
+                    (
+                        triggered,
+                        st.frame_watchdog.stalled_ticks(),
+                        st.stats.stall_count,
+                    )
+                };
                 log::info!(
                     event = "yt_player_stats",
                     frames = frames,
-                    fps = fps;
+                    fps = fps,
+                    seeking = seeking;
                     "YouTube native player stats"
+                );
+                if stalled_now {
+                    log::warn!(
+                        event = "yt_player_frame_stall",
+                        frames = frames,
+                        fps = fps,
+                        stalled_ticks = stalled_ticks as u64,
+                        stall_count = stall_count;
+                        "YouTube native player frame progression stalled during active playback"
+                    );
+                }
+            }
+            YouTubePlayerEvent::SeekDone { position_secs } => {
+                {
+                    let mut st = lock(&self.0.state);
+                    if !self.child_matches_locked(&st, generation, child_seq) {
+                        return;
+                    }
+                    st.frame_watchdog.on_seek_done();
+                }
+                log::info!(
+                    event = "yt_player_seek_done",
+                    position_secs = position_secs;
+                    "YouTube native player seek completed"
                 );
             }
             YouTubePlayerEvent::Position {
@@ -3781,7 +3909,22 @@ mod tests {
             parse_yt_event("@yt {\"event\":\"stats\",\"frames\":900,\"fps\":29.9}"),
             Some(YouTubePlayerEvent::Stats {
                 frames: 900,
-                fps: 29.9
+                fps: 29.9,
+                seeking: false,
+            })
+        );
+        assert_eq!(
+            parse_yt_event("@yt {\"event\":\"stats\",\"frames\":218,\"fps\":0.0,\"seeking\":true}"),
+            Some(YouTubePlayerEvent::Stats {
+                frames: 218,
+                fps: 0.0,
+                seeking: true,
+            })
+        );
+        assert_eq!(
+            parse_yt_event("@yt {\"event\":\"seek_done\",\"position\":42.5}"),
+            Some(YouTubePlayerEvent::SeekDone {
+                position_secs: 42.5,
             })
         );
         assert_eq!(

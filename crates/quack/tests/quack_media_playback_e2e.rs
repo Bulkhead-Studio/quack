@@ -2868,3 +2868,76 @@ async fn media_playback_e2e_kids_mode_security_boundaries_and_pinned_budget() {
     assert!(!pinned.root_dir().join("pinTrk00001.ogg").exists());
     assert!(pinned.resolve_local_ogg("pinTrk00004").is_some());
 }
+
+#[test]
+fn media_playback_e2e_frame_progression_detects_stalls_and_exempts_pause_startup_seek() {
+    use quack::youtube_player::{PlaybackFrameWatchdog, YouTubePlayerEvent, parse_yt_event};
+
+    // 1. Reproduce Kitchen's 218 -> 218 -> 218 -> 219 -> 219 -> 226 -> 252 active playback stall.
+    let mut wd = PlaybackFrameWatchdog::default();
+    let stall_samples = [
+        (200u64, 25.0f64),
+        (218, 17.0),
+        (218, 0.0),
+        (218, 0.0),
+        (218, 0.0),
+        (219, 1.0),
+        (219, 0.0),
+        (226, 6.7),
+        (252, 25.8),
+    ];
+    let mut triggered_at = Vec::new();
+    for (idx, (frames, fps)) in stall_samples.into_iter().enumerate() {
+        if wd.observe(frames, fps, true, false, false) {
+            triggered_at.push(idx);
+        }
+    }
+    assert_eq!(
+        wd.stall_count(),
+        1,
+        "sustained stagnant active playback must register exactly one stall event"
+    );
+    assert_eq!(triggered_at, vec![4], "3rd stagnant tick must declare stall");
+    assert_eq!(wd.stalled_ticks(), 0, "25.8 fps recovery must clear stall streak");
+
+    // 2. Negative controls: genuine pause, pre-first-frame startup, and measured seeking never
+    //    falsely trigger a playback stall.
+    let mut paused_wd = PlaybackFrameWatchdog::default();
+    for (frames, fps) in [(200, 25.0), (218, 0.0), (218, 0.0), (218, 0.0), (218, 0.0)] {
+        assert!(!paused_wd.observe(frames, fps, true, true, false));
+    }
+    assert_eq!(paused_wd.stall_count(), 0);
+
+    let mut startup_wd = PlaybackFrameWatchdog::default();
+    for _ in 0..5 {
+        assert!(!startup_wd.observe(0, 0.0, false, false, false));
+    }
+    assert_eq!(startup_wd.stall_count(), 0);
+
+    let mut seek_wd = PlaybackFrameWatchdog::default();
+    assert!(!seek_wd.observe(200, 25.0, true, false, false));
+    for (frames, fps) in [(218, 0.0), (218, 0.0), (218, 0.0), (219, 1.0)] {
+        assert!(!seek_wd.observe(frames, fps, true, false, true));
+    }
+    seek_wd.on_seek_done();
+    for (frames, fps) in [(226, 6.7), (252, 25.8), (277, 25.0)] {
+        assert!(!seek_wd.observe(frames, fps, true, false, false));
+    }
+    assert_eq!(seek_wd.stall_count(), 0);
+
+    // 3. Verify wire parsing of `seeking` stats and `seek_done`.
+    assert_eq!(
+        parse_yt_event("@yt {\"event\":\"stats\",\"frames\":218,\"fps\":0.0,\"seeking\":true}"),
+        Some(YouTubePlayerEvent::Stats {
+            frames: 218,
+            fps: 0.0,
+            seeking: true,
+        })
+    );
+    assert_eq!(
+        parse_yt_event("@yt {\"event\":\"seek_done\",\"position\":125.0}"),
+        Some(YouTubePlayerEvent::SeekDone {
+            position_secs: 125.0,
+        })
+    );
+}

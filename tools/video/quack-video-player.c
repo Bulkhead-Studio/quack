@@ -2141,11 +2141,12 @@ static void emit_periodic_telemetry(PlayerApp *app) {
         app->last_stats_frames = frames;
         app->last_stats_ms = now;
         bool emit = frames > 0 && is_playing && !is_paused;
+        bool seeking = app->seek_in_flight;
         pthread_mutex_unlock(&app->stats_lock);
         if (emit) {
             pthread_mutex_lock(&app->stdout_lock);
-            printf("@yt {\"event\":\"stats\",\"frames\":%llu,\"fps\":%.1f}\n",
-                (unsigned long long)frames, fps);
+            printf("@yt {\"event\":\"stats\",\"frames\":%llu,\"fps\":%.1f,\"seeking\":%s}\n",
+                (unsigned long long)frames, fps, seeking ? "true" : "false");
             fflush(stdout);
             pthread_mutex_unlock(&app->stdout_lock);
         }

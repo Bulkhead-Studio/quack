@@ -2310,6 +2310,81 @@ impl QuackRuntime {
             Some("music.play") if !result.ok && result.output["code"] == "no_confident_match" => {
                 (None, Some("no_confident_match".into()))
             }
+            Some("youtube.control") => {
+                let raw_action = result
+                    .output
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let action = raw_action
+                    .as_deref()
+                    .filter(|a| {
+                        matches!(
+                            *a,
+                            "pause"
+                                | "resume"
+                                | "play"
+                                | "seek"
+                                | "seek_delta"
+                                | "stop"
+                                | "next"
+                                | "previous"
+                                | "browse"
+                                | "toggle_autoplay"
+                                | "autoplay_on"
+                                | "autoplay_off"
+                                | "cancel_autoplay"
+                                | "audio_only"
+                                | "captions"
+                                | "find_moment"
+                                | "continue"
+                                | "transfer"
+                        )
+                    })
+                    .map(str::to_owned);
+                let status = if result.ok {
+                    result
+                        .output
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(crate::state::normalize_subject)
+                        .filter(|s| !s.is_empty() && s.len() <= 32)
+                        .or_else(|| Some("ok".into()))
+                } else {
+                    let err_low = result
+                        .output
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let tag = if err_low.contains("no active youtube video") {
+                        "no_active_video"
+                    } else if err_low.contains("position_secs") {
+                        "missing_position"
+                    } else if err_low.contains("requires action") {
+                        "missing_action"
+                    } else if err_low.contains("requires query") {
+                        "missing_query"
+                    } else if err_low.contains("requires target_room") {
+                        "missing_target"
+                    } else if err_low.contains("watch history") {
+                        "no_history"
+                    } else if err_low.contains("policy")
+                        || err_low.contains("blocked")
+                        || err_low.contains("cap")
+                    {
+                        "policy_blocked"
+                    } else if err_low.contains("unknown") || err_low.contains("unsupported") {
+                        "invalid_action"
+                    } else if result.output["code"] == "quack.tool.invalid_input" {
+                        "invalid_input"
+                    } else {
+                        "error"
+                    };
+                    Some(tag.into())
+                };
+                (action, status)
+            }
             Some("web.search") => {
                 let status = if result.ok {
                     "ok"
@@ -17539,5 +17614,48 @@ duration_ms = 3200
         assert_eq!(rebooted.ctx.settings.get().monthly_budget_usd, None);
         assert_eq!(rebooted.ctx.settings.get().budget_reset_day, 1);
         assert_eq!(rebooted.ctx.api_usage.budget_config(), (None, 1));
+    }
+
+    #[tokio::test]
+    async fn youtube_control_traces_preserve_sanitized_action_and_error_category() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        // 1. Failing control with no active video records `no_active_video`, never raw payload.
+        let fail_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "pause" }),
+            )
+            .await;
+        assert!(!fail_res.ok);
+        let fail_entry = rt.voice_tool_trace(&fail_res, 120);
+        assert_eq!(fail_entry.tool, "youtube.control");
+        assert_eq!(fail_entry.status.as_deref(), Some("no_active_video"));
+        assert!(!fail_entry.ok);
+
+        // 2. Missing action records `missing_action`.
+        let missing_res = rt
+            .invoke(CallerPrincipal::FamilyVoice, "youtube.control", json!({}))
+            .await;
+        assert!(!missing_res.ok);
+        let missing_entry = rt.voice_tool_trace(&missing_res, 140);
+        assert_eq!(missing_entry.status.as_deref(), Some("missing_action"));
+
+        // 3. Successful control records whitelisted `action_summary` and `status = "ok"`.
+        let ok_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "youtube.control",
+                json!({ "action": "autoplay_off" }),
+            )
+            .await;
+        assert!(ok_res.ok, "{}", ok_res.output);
+        let ok_entry = rt.voice_tool_trace(&ok_res, 160);
+        assert_eq!(ok_entry.tool, "youtube.control");
+        assert_eq!(ok_entry.action_summary.as_deref(), Some("autoplay_off"));
+        assert_eq!(ok_entry.status.as_deref(), Some("ok"));
+        assert!(ok_entry.ok);
     }
 }

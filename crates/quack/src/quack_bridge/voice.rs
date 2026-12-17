@@ -1073,9 +1073,16 @@ fn localize_committed_pill(pill: &str, lang: Option<&str>) -> String {
             "Brightness" => ("בהירות", "Яркость"),
             "Media" => ("מדיה", "Медиа"),
             "Music" => ("מוזיקה", "Музыка"),
+            "YouTube" => ("יוטיוב", "Ютуб"),
             "Next" => ("הבא", "Далее"),
             "Previous" => ("הקודם", "Назад"),
             "Seek" => ("דילוג", "Перемотка"),
+            "Captions" => ("כתוביות", "Субтитры"),
+            "Audio" => ("אודיו", "Аудио"),
+            "Autoplay" => ("ניגון אוטומטי", "Автоплей"),
+            "Browse" => ("עיון", "Обзор"),
+            "Continue" => ("המשך", "Продолжить"),
+            "Transfer" => ("העברה", "Перенос"),
             "Updated" => ("עודכן", "Обновлено"),
             "Done" => ("בוצע", "Готово"),
             "Failed" => ("נכשל", "Ошибка"),
@@ -12246,6 +12253,18 @@ mod capture_tests {
         assert_eq!(
             localize_committed_pill("Media · Stopped", None),
             "Media · Stopped"
+        );
+        assert_eq!(
+            localize_committed_pill("YouTube · Paused", Some("he")),
+            "יוטיוב · מושהה"
+        );
+        assert_eq!(
+            localize_committed_pill("YouTube · +30s", Some("he")),
+            "יוטיוב · +30s"
+        );
+        assert_eq!(
+            localize_committed_pill("YouTube · Seek", Some("ru")),
+            "Ютуб · Перемотка"
         );
     }
 
