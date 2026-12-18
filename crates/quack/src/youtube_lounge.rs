@@ -329,7 +329,7 @@ pub async fn apply_lounge_command_with_blocker(
         YouTubeLoungeCommand::SetPlaylist {
             video_id,
             current_time_secs,
-            ..
+            playlist,
         } => {
             if kids_blocked() {
                 log::info!(
@@ -341,9 +341,10 @@ pub async fn apply_lounge_command_with_blocker(
             }
             let start_revs = (youtube.launch_revision(), youtube.stop_revision());
             match youtube
-                .play_cast_video_if_unmodified_with_revisions(
+                .play_cast_playlist_if_unmodified_with_revisions(
                     &video_id,
                     current_time_secs,
+                    Some(playlist),
                     start_revs.0,
                     start_revs.1,
                     |commit| {
@@ -1657,7 +1658,6 @@ async fn run_lounge_loop(
 #[derive(Default)]
 struct LoungePlaybackSyncState {
     active: bool,
-    active_list_id: Option<String>,
     last_video_id: Option<String>,
     last_state_code: u8,
     last_pos_secs: u64,
@@ -1700,7 +1700,7 @@ async fn post_lounge_playback_state(
             screen_name,
             screen_id_secret,
             &st,
-            sync_state.active_list_id.as_deref(),
+            None,
             buffering,
         )
         .await
@@ -1723,7 +1723,6 @@ async fn post_lounge_playback_state(
     sync_state.last_sent_at = Some(tokio::time::Instant::now());
     if code == 0 {
         sync_state.active = false;
-        sync_state.active_list_id = None;
     }
     LoungePostOutcome::Acked
 }
@@ -1805,19 +1804,13 @@ async fn process_lounge_cmds(
             );
         }
         match &cmd {
-            YouTubeLoungeCommand::SetPlaylist { list_id, .. } => {
-                sync_state.active_list_id = list_id.clone();
-                sync_state.active = true;
-            }
-            YouTubeLoungeCommand::Play
+            YouTubeLoungeCommand::SetPlaylist { .. }
+            | YouTubeLoungeCommand::Play
             | YouTubeLoungeCommand::Pause
             | YouTubeLoungeCommand::SeekTo { .. }
             | YouTubeLoungeCommand::Next
             | YouTubeLoungeCommand::Previous => {
                 sync_state.active = true;
-            }
-            YouTubeLoungeCommand::StopVideo => {
-                sync_state.active_list_id = None;
             }
             YouTubeLoungeCommand::GetNowPlaying | YouTubeLoungeCommand::GetVolume => {
                 if let Some(handler) = volume_handler {
@@ -1922,6 +1915,29 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn native_next_cast_queue_beats_related_videos_until_exhausted() {
+        let yt = YouTubeService::with_fixture();
+        let (_, commands) = quack_agent::youtube::parse_lounge_payload(
+            r#"[[1,["setPlaylist",{"videoIds":"qkHeKids004,qkDuckSng01,qkPasta0003,qkLullaby02","currentIndex":1}]]]"#,
+        );
+        let cmd = commands.into_iter().next().unwrap();
+        assert_eq!(apply_lounge_command(cmd, &yt, None, None, &|| {}, &|| {}).await, Some(true));
+        let (state, launch, stop) = yt.playback_with_revisions();
+        assert_eq!(state.video_id.as_deref(), Some("qkDuckSng01"));
+        let unrelated = FixtureYouTubeProvider::default_videos().remove(0);
+        yt.set_up_next_if_revisions(state.video_id.as_deref(), launch, stop, vec![unrelated]);
+        for expected in ["qkPasta0003", "qkLullaby02"] {
+            assert_eq!(yt.peek_next_video().unwrap().video_id, expected);
+            let applied = apply_lounge_command(
+                YouTubeLoungeCommand::Next, &yt, None, None, &|| {}, &|| {}
+            ).await;
+            assert_eq!(applied, Some(true));
+            assert_eq!(yt.playback_state().video_id.as_deref(), Some(expected));
+        }
+        assert!(yt.peek_next_video().is_none());
+    }
 
     #[tokio::test]
     async fn lounge_bind_denials_back_off_across_successful_credentials() {
@@ -2743,7 +2759,7 @@ mod tests {
                 YouTubeLoungeCommand::SetPlaylist {
                     video_id: "qkDuckSng01".into(),
                     current_time_secs: 12,
-                    list_id: None,
+                    playlist: Default::default(),
                 },
                 &yt_arc,
                 Some(&player),
@@ -2966,7 +2982,7 @@ mod tests {
                 YouTubeLoungeCommand::SetPlaylist {
                     video_id: "dQw4w9WgXcQ".into(),
                     current_time_secs: 9,
-                    list_id: None,
+                    playlist: Default::default(),
                 },
                 &yt_lounge,
                 Some(&player_lounge),
@@ -3054,7 +3070,7 @@ mod tests {
                 YouTubeLoungeCommand::SetPlaylist {
                     video_id: "dQw4w9WgXcQ".into(),
                     current_time_secs: 3,
-                    list_id: None,
+                    playlist: Default::default(),
                 },
                 &yt_l2,
                 Some(&player_l2),
@@ -3445,7 +3461,7 @@ mod tests {
             YouTubeLoungeCommand::SetPlaylist {
                 video_id: "dQw4w9WgXcQ".into(),
                 current_time_secs: 10,
-                list_id: None,
+                playlist: Default::default(),
             },
             &yt,
             Some(&player),
@@ -3517,7 +3533,7 @@ mod tests {
             YouTubeLoungeCommand::SetPlaylist {
                 video_id: "dQw4w9WgXcQ".into(),
                 current_time_secs: 10,
-                list_id: None,
+                playlist: Default::default(),
             },
             &yt,
             Some(&player),

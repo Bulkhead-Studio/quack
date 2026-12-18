@@ -132,7 +132,12 @@ mod tests {
             ground_song_query("music", &mut args, heard);
             assert_eq!(args, json!({"action":"play","query":want,"provider":"spotify"}), "{heard}");
         }
-        for (name, action) in [("sounds","play"), ("music","discover"), ("music","seek"), ("youtube","play")] {
+        let mut args = json!({"action":"discover","query":"Meadow"});
+        ground_song_query("music", &mut args, "Play Meadow by Silver Valley on Spotify");
+        let (tool, args) = quack_agent::voice_facade::resolve_voice_facade_call("music", args).unwrap();
+        assert_eq!(tool, "music.play");
+        assert_eq!(args, json!({"query":"Meadow by Silver Valley","provider":"spotify"}));
+        for (name, action) in [("sounds","play"), ("music","seek"), ("youtube","play")] {
             let mut args = json!({"action":action,"query":"Meadow"});
             ground_song_query(name, &mut args, "Play Meadow by Silver Valley");
             assert_eq!(args["query"], "Meadow");

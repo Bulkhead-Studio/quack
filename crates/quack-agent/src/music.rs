@@ -3066,6 +3066,7 @@ struct PersonalAccountLease {
 
 #[derive(Clone, Debug)]
 struct InstalledNativeBackup {
+    displaced_radio: Option<VecDeque<MusicTrack>>,
     state: NowPlayingState,
     clock: PlaybackClock,
     was_touch_fifo: bool,
@@ -3084,9 +3085,15 @@ const STALE_LOCAL_CLOCK_OVERRUN_MS: u64 = 8_000;
 type LocalPlayRequestHook = Arc<dyn Fn(&LocalPlayRequest) -> Result<(), String> + Send + Sync>;
 type LocalSeekHook = Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>;
 
+#[derive(Clone, Copy)]
+enum LaunchFence {
+    Autoplay { local: u64, stop: u64 },
+    Control { session: u64, stop: u64 },
+}
+
 struct DirectLaunchOptions {
     start_pos_secs: u64,
-    autoplay_fence: Option<(u64, u64)>,
+    fence: LaunchFence,
     preserve_session_epoch: bool,
     push_previous_to_history: bool,
     allow_backup_restore: bool,
@@ -3097,6 +3104,34 @@ enum DirectLaunchResult {
     Superseded,
     FailedBeforeCommit(MusicError),
     FailedAfterCommit(MusicError),
+}
+
+/// Explicit choices outlive a change of station. Generated suggestions belong
+/// to one seed. Check the generation under the same lock that publishes tracks.
+#[derive(Default)]
+struct MusicQueue {
+    requested: VecDeque<MusicTrack>,
+    radio: VecDeque<MusicTrack>,
+    generation: u64,
+}
+
+impl MusicQueue {
+    fn len(&self) -> usize {
+        self.requested.len() + self.radio.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &MusicTrack> {
+        self.requested.iter().chain(&self.radio)
+    }
+
+    fn pop_front(&mut self) -> Option<MusicTrack> {
+        self.requested.pop_front().or_else(|| self.radio.pop_front())
+    }
+
+    fn invalidate_radio(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.radio.clear();
+    }
 }
 
 /// Unified multi-provider music service shared by voice, touch, CLI, MCP, and LAN receivers.
@@ -3191,12 +3226,9 @@ pub struct MusicService {
     /// preventing UI projection from preempting active YouTube/Sounds/Ambient/AirPlay before
     /// the decoder installs.
     pending_handoff_session_epoch: AtomicU64,
-    queue: Arc<Mutex<VecDeque<MusicTrack>>>,
+    queue: Arc<Mutex<MusicQueue>>,
     history: Arc<Mutex<Vec<MusicTrack>>>,
     youtube_audio_resolver: std::sync::RwLock<Option<Arc<dyn YouTubeAudioStreamResolver>>>,
-    /// Monotonic generation invalidated on stop or new track start so stale background `RDAMVM`
-    /// radio prefills never pollute a newer playback session's queue.
-    radio_seed_epoch: Arc<AtomicU64>,
     /// Most recently started track and whether it played via `native_audio` (preserved across EOF
     /// so post-EOF Seek/Previous/Play can re-launch it).
     last_played_track: Mutex<Option<(MusicTrack, bool)>>,
@@ -3315,10 +3347,9 @@ impl MusicService {
             stop_fence_epoch: AtomicU64::new(0),
             touch_fifo_session_epoch: AtomicU64::new(0),
             pending_handoff_session_epoch: AtomicU64::new(0),
-            queue: Arc::new(Mutex::new(VecDeque::new())),
+            queue: Arc::default(),
             history: Arc::new(Mutex::new(Vec::new())),
             youtube_audio_resolver: std::sync::RwLock::new(None),
-            radio_seed_epoch: Arc::new(AtomicU64::new(0)),
             last_played_track: Mutex::new(None),
             last_policy_tick: Mutex::new(None),
             autoplay_radio: AtomicBool::new(true),
@@ -3393,10 +3424,9 @@ impl MusicService {
             stop_fence_epoch: AtomicU64::new(0),
             touch_fifo_session_epoch: AtomicU64::new(0),
             pending_handoff_session_epoch: AtomicU64::new(0),
-            queue: Arc::new(Mutex::new(VecDeque::new())),
+            queue: Arc::default(),
             history: Arc::new(Mutex::new(Vec::new())),
             youtube_audio_resolver: std::sync::RwLock::new(None),
-            radio_seed_epoch: Arc::new(AtomicU64::new(0)),
             last_played_track: Mutex::new(None),
             last_policy_tick: Mutex::new(None),
             autoplay_radio: AtomicBool::new(true),
@@ -3708,7 +3738,8 @@ impl MusicService {
     }
 
     fn enqueue_radio_tracks_deduped_into(
-        queue: &Mutex<VecDeque<MusicTrack>>,
+        queue: &Mutex<MusicQueue>,
+        generation: u64,
         history: &Mutex<Vec<MusicTrack>>,
         provider_id: &str,
         current_track_id: Option<&str>,
@@ -3727,6 +3758,9 @@ impl MusicService {
             }
         }
         let mut q = queue.lock().unwrap();
+        if q.generation != generation {
+            return 0;
+        }
         for t in q.iter() {
             excluded.insert(t.track_id.clone());
         }
@@ -3746,17 +3780,35 @@ impl MusicService {
                 continue;
             }
             track.provider_id = provider_id.to_string();
-            q.push_back(track);
+            q.radio.push_back(track);
             added += 1;
         }
         added
     }
 
-    fn spawn_background_youtube_radio_prefill(
+    fn start_radio(
         &self,
         track: &MusicTrack,
-        expected_radio_epoch: u64,
+        session: u64,
+        local_epoch: u64,
+        stop_fence: u64,
+        explicit: bool,
     ) {
+        let generation = {
+            let mut queue = self.queue.lock().unwrap();
+            if self.playback_session_epoch.load(Ordering::Acquire) != session
+                || self.local_playback_epoch.load(Ordering::Acquire) != local_epoch
+                || self.stop_fence_epoch.load(Ordering::Acquire) != stop_fence
+            {
+                return;
+            }
+            // Transport changes retain the queue, but supersede pending fetches.
+            queue.generation = queue.generation.wrapping_add(1);
+            if !explicit && queue.len() > 2 {
+                return;
+            }
+            queue.generation
+        };
         if !self.autoplay_radio.load(Ordering::Acquire)
             || track.provider_kind != MusicProviderKind::YouTubeMusic
         {
@@ -3764,9 +3816,6 @@ impl MusicService {
         }
         let seed_vid = track.track_id.trim();
         if !is_valid_youtube_video_id(seed_vid) {
-            return;
-        }
-        if self.queue.lock().unwrap().len() > 2 {
             return;
         }
         let Some(resolver) = self.resolve_youtube_audio_resolver(Some(&track.provider_id)) else {
@@ -3777,7 +3826,6 @@ impl MusicService {
         }
         let queue = Arc::clone(&self.queue);
         let history = Arc::clone(&self.history);
-        let radio_seed_epoch = Arc::clone(&self.radio_seed_epoch);
         let policy = self.policy_store();
         let provider_id = track.provider_id.clone();
         let seed_vid = seed_vid.to_string();
@@ -3790,13 +3838,12 @@ impl MusicService {
             else {
                 return;
             };
-            if tracks.is_empty()
-                || radio_seed_epoch.load(Ordering::Acquire) != expected_radio_epoch
-            {
+            if tracks.is_empty() {
                 return;
             }
             let _ = Self::enqueue_radio_tracks_deduped_into(
                 &queue,
+                generation,
                 &history,
                 &provider_id,
                 Some(&seed_vid),
@@ -3813,7 +3860,10 @@ impl MusicService {
         event_epoch: u64,
         stop_fence: u64,
     ) -> usize {
-        let queue_len = self.queue.lock().unwrap().len();
+        let (queue_len, generation) = {
+            let q = self.queue.lock().unwrap();
+            (q.len(), q.generation)
+        };
         if !self.autoplay_radio.load(Ordering::Acquire)
             || !is_valid_youtube_video_id(seed_video_id)
             || queue_len > 2
@@ -3843,6 +3893,7 @@ impl MusicService {
         let policy = self.policy_store();
         Self::enqueue_radio_tracks_deduped_into(
             &self.queue,
+            generation,
             &self.history,
             provider_id,
             Some(seed_video_id),
@@ -3886,14 +3937,16 @@ impl MusicService {
     }
 
     pub fn enqueue_up_next(&self, tracks: Vec<MusicTrack>) {
-        let mut q = self.queue.lock().unwrap();
-        for track in tracks {
-            q.push_back(track);
-        }
+        self.queue.lock().unwrap().requested.extend(tracks);
     }
 
     pub fn up_next_snapshot(&self) -> Vec<MusicTrack> {
         self.queue.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub(crate) fn queue_counts(&self) -> (usize, usize) {
+        let queue = self.queue.lock().unwrap();
+        (queue.requested.len(), queue.radio.len())
     }
 
     pub fn history_snapshot(&self) -> Vec<MusicTrack> {
@@ -3969,8 +4022,8 @@ impl MusicService {
             Ok(a) => a,
             Err(e) => return DirectLaunchResult::FailedBeforeCommit(e),
         };
-        let (start_stop_epoch, start_session_epoch) =
-            if let Some((exp_local, exp_stop)) = opts.autoplay_fence {
+        let (start_stop_epoch, start_session_epoch) = match opts.fence {
+            LaunchFence::Autoplay { local: exp_local, stop: exp_stop } => {
                 if self.stop_fence_epoch.load(Ordering::Acquire) != exp_stop
                     || self.local_playback_epoch.load(Ordering::Acquire) != exp_local
                     || self.local_desired_state.load(Ordering::Acquire) != LOCAL_DESIRED_PLAYING
@@ -3978,12 +4031,16 @@ impl MusicService {
                     return DirectLaunchResult::Superseded;
                 }
                 (exp_stop, self.playback_session_epoch.load(Ordering::Acquire))
-            } else {
-                (
-                    self.stop_fence_epoch.load(Ordering::Acquire),
-                    self.playback_session_epoch.load(Ordering::Acquire),
-                )
-            };
+            }
+            LaunchFence::Control { session, stop } => {
+                if self.stop_fence_epoch.load(Ordering::Acquire) != stop
+                    || self.playback_session_epoch.load(Ordering::Acquire) != session
+                {
+                    return DirectLaunchResult::Superseded;
+                }
+                (stop, session)
+            }
+        };
         let pinned_ogg_path = self.resolve_pinned_ogg_for_track(&track);
         let (dispatch, stream_meta) = if let Some(ref local_path) = pinned_ogg_path {
             (
@@ -4008,7 +4065,7 @@ impl MusicService {
         }
         let (my_epoch, my_local_epoch) = {
             let mut state = self.now_playing.lock().unwrap();
-            let fence_ok = if let Some((exp_local, exp_stop)) = opts.autoplay_fence {
+            let fence_ok = if let LaunchFence::Autoplay { local: exp_local, stop: exp_stop } = opts.fence {
                 self.stop_fence_epoch.load(Ordering::Acquire) == exp_stop
                     && self.local_playback_epoch.load(Ordering::Acquire) == exp_local
                     && self.local_desired_state.load(Ordering::Acquire) == LOCAL_DESIRED_PLAYING
@@ -4035,6 +4092,7 @@ impl MusicService {
                     && prev_local_desired != LOCAL_DESIRED_STOPPED
                 {
                     self.save_installed_native_backup_locked(InstalledNativeBackup {
+                        displaced_radio: None,
                         state: state.clone(),
                         clock: self.clock.lock().unwrap().clone(),
                         was_touch_fifo: self.touch_fifo_session_epoch.load(Ordering::Acquire)
@@ -4264,8 +4322,7 @@ impl MusicService {
             dispatch.mode == "native_audio",
         );
         if dispatch.mode == "native_audio" {
-            let radio_ep = self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            self.spawn_background_youtube_radio_prefill(&track, radio_ep);
+            self.start_radio(&track, my_epoch, my_local_epoch, start_stop_epoch, false);
         }
         self.record_playback_activity(now_epoch());
         DirectLaunchResult::Started(self.now_playing())
@@ -4389,14 +4446,22 @@ impl MusicService {
                     return false;
                 }
             }
-            let next_track = self.queue.lock().unwrap().pop_front();
+            let next_track = {
+                let mut queue = self.queue.lock().unwrap();
+                if self.local_playback_epoch.load(Ordering::Acquire) != event_epoch
+                    || self.stop_fence_epoch.load(Ordering::Acquire) != stop_fence
+                {
+                    return false;
+                }
+                queue.pop_front()
+            };
             if let Some(next) = next_track {
                 match self
                     .launch_track_direct(
                         next,
                         DirectLaunchOptions {
                             start_pos_secs: 0,
-                            autoplay_fence: Some((event_epoch, stop_fence)),
+                            fence: LaunchFence::Autoplay { local: event_epoch, stop: stop_fence },
                             preserve_session_epoch: true,
                             push_previous_to_history: true,
                             allow_backup_restore: false,
@@ -4894,7 +4959,7 @@ impl MusicService {
         if new_session {
             self.playback_session_epoch.fetch_add(1, Ordering::AcqRel);
             self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
-            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
+            self.queue.lock().unwrap().invalidate_radio();
             self.touch_fifo_session_epoch.store(0, Ordering::Release);
             self.pending_handoff_session_epoch.store(0, Ordering::Release);
             self.clear_installed_native_backup_locked();
@@ -5822,6 +5887,16 @@ impl MusicService {
                 dispatch.started = false;
             }
             if effective_started {
+                // Retire the previous recommendations before publishing the new
+                // session. A decoder rollback restores them with the prior track.
+                let displaced_radio = {
+                    let mut q = self.queue.lock().unwrap();
+                    q.generation = q.generation.wrapping_add(1);
+                    let old = std::mem::take(&mut q.radio);
+                    log::info!(event = "music_radio_reseed", discarded = old.len(), requested = q.requested.len();
+                        "New playback request replaced automatic recommendations");
+                    old
+                };
                 let prev = self.playback_session_epoch.load(Ordering::Acquire);
                 let prev_local_epoch = self.local_playback_epoch.load(Ordering::Acquire);
                 let prev_local_desired = self.local_desired_state.load(Ordering::Acquire);
@@ -5837,6 +5912,7 @@ impl MusicService {
                         && prev_local_desired != LOCAL_DESIRED_STOPPED
                     {
                         self.save_installed_native_backup_locked(InstalledNativeBackup {
+                            displaced_radio: Some(displaced_radio),
                             state: state.clone(),
                             clock: self.clock.lock().unwrap().clone(),
                             was_touch_fifo: self.touch_fifo_session_epoch.load(Ordering::Acquire)
@@ -6049,6 +6125,9 @@ impl MusicService {
                                     None
                                 };
                                 if let Some(prior) = restored {
+                                    if let Some(radio) = prior.displaced_radio {
+                                        self.queue.lock().unwrap().radio = radio;
+                                    }
                                     *state = prior.state;
                                     *self.clock.lock().unwrap() = prior.clock;
                                     self.native_session_epoch.store(my_epoch, Ordering::Release);
@@ -6154,8 +6233,7 @@ impl MusicService {
             if dispatch.started {
                 self.record_played_track(&track, true, dispatch.mode == "native_audio");
                 if dispatch.mode == "native_audio" {
-                    let radio_ep = self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                    self.spawn_background_youtube_radio_prefill(&track, radio_ep);
+                    self.start_radio(&track, my_epoch, my_local_epoch, start_stop_epoch, true);
                 }
                 self.record_playback_activity(now_epoch());
                 if recent.is_none()
@@ -6196,6 +6274,7 @@ impl MusicService {
             observed_session_epoch,
             observed_local_epoch,
             observed_transport_seq,
+            observed_stop_epoch,
             observed_is_native_owner,
         ) = {
             let state = self.now_playing.lock().unwrap();
@@ -6209,6 +6288,7 @@ impl MusicService {
                 sess_ep,
                 self.local_playback_epoch.load(Ordering::Acquire),
                 self.local_transport_seq.load(Ordering::Acquire),
+                self.stop_fence_epoch.load(Ordering::Acquire),
                 sess_ep != 0 && self.native_session_epoch.load(Ordering::Acquire) == sess_ep,
             )
         };
@@ -6276,6 +6356,20 @@ impl MusicService {
             }
         }
 
+        let control_fence = LaunchFence::Control {
+            session: observed_session_epoch,
+            stop: observed_stop_epoch,
+        };
+        let take_next = |eligible: &dyn Fn(&MusicTrack) -> bool| {
+            let mut q = self.queue.lock().unwrap();
+            if self.playback_session_epoch.load(Ordering::Acquire) != observed_session_epoch
+                || self.stop_fence_epoch.load(Ordering::Acquire) != observed_stop_epoch
+                || !q.iter().next().is_some_and(eligible)
+            {
+                return None;
+            }
+            q.pop_front()
+        };
         let explicit_target = explicit_provider.map(str::trim).filter(|s| !s.is_empty());
         let resolved_explicit = explicit_target.and_then(|target| self.find_provider(target).ok());
         let targets_local_session = local_active
@@ -6327,7 +6421,7 @@ impl MusicService {
                             track,
                             DirectLaunchOptions {
                                 start_pos_secs: target_ms / 1000,
-                                autoplay_fence: None,
+                                fence: control_fence,
                                 preserve_session_epoch: false,
                                 push_previous_to_history: false,
                                 allow_backup_restore: false,
@@ -6358,7 +6452,7 @@ impl MusicService {
                             track,
                             DirectLaunchOptions {
                                 start_pos_secs: 0,
-                                autoplay_fence: None,
+                                fence: control_fence,
                                 preserve_session_epoch: false,
                                 push_previous_to_history: false,
                                 allow_backup_restore: false,
@@ -6381,7 +6475,7 @@ impl MusicService {
                             track,
                             DirectLaunchOptions {
                                 start_pos_secs: 0,
-                                autoplay_fence: None,
+                                fence: control_fence,
                                 preserve_session_epoch: false,
                                 push_previous_to_history: false,
                                 allow_backup_restore: false,
@@ -6396,21 +6490,14 @@ impl MusicService {
                     };
                 }
                 MusicTransportAction::Next if !has_external => {
-                    let next_opt = {
-                        let mut q = self.queue.lock().unwrap();
-                        if q.front().is_some_and(&matches_track) {
-                            q.pop_front()
-                        } else {
-                            None
-                        }
-                    };
+                    let next_opt = take_next(&matches_track);
                     if let Some(next_track) = next_opt {
                         return match self
                             .launch_track_direct(
                                 next_track,
                                 DirectLaunchOptions {
                                     start_pos_secs: 0,
-                                    autoplay_fence: None,
+                                    fence: control_fence,
                                     preserve_session_epoch: false,
                                     push_previous_to_history: true,
                                     allow_backup_restore: false,
@@ -6525,7 +6612,7 @@ impl MusicService {
                                     track,
                                     DirectLaunchOptions {
                                         start_pos_secs: target_ms / 1000,
-                                        autoplay_fence: None,
+                                        fence: control_fence,
                                         preserve_session_epoch: true,
                                         push_previous_to_history: false,
                                         allow_backup_restore: false,
@@ -6563,7 +6650,7 @@ impl MusicService {
                                     track,
                                     DirectLaunchOptions {
                                         start_pos_secs: target_ms / 1000,
-                                        autoplay_fence: None,
+                                        fence: control_fence,
                                         preserve_session_epoch: true,
                                         push_previous_to_history: false,
                                         allow_backup_restore: false,
@@ -6599,7 +6686,7 @@ impl MusicService {
                                 prev_track.clone(),
                                 DirectLaunchOptions {
                                     start_pos_secs: 0,
-                                    autoplay_fence: None,
+                                    fence: control_fence,
                                     preserve_session_epoch: false,
                                     push_previous_to_history: false,
                                     allow_backup_restore: true,
@@ -6668,7 +6755,7 @@ impl MusicService {
                                 track,
                                 DirectLaunchOptions {
                                     start_pos_secs: 0,
-                                    autoplay_fence: None,
+                                    fence: control_fence,
                                     preserve_session_epoch: true,
                                     push_previous_to_history: false,
                                     allow_backup_restore: false,
@@ -6685,7 +6772,7 @@ impl MusicService {
                     return Err(MusicError::Unavailable("No track to restart".into()));
                 }
                 MusicTransportAction::Next => {
-                    let next_opt = self.queue.lock().unwrap().pop_front();
+                    let next_opt = take_next(&|_| true);
                     let Some(next_track) = next_opt else {
                         return Err(MusicError::Unavailable("No next track in queue".into()));
                     };
@@ -6694,7 +6781,7 @@ impl MusicService {
                             next_track,
                             DirectLaunchOptions {
                                 start_pos_secs: 0,
-                                autoplay_fence: None,
+                                fence: control_fence,
                                 preserve_session_epoch: false,
                                 push_previous_to_history: true,
                                 allow_backup_restore: true,
@@ -6776,7 +6863,7 @@ impl MusicService {
                 self.pending_handoff_session_epoch.store(0, Ordering::Release);
                 self.clear_installed_native_backup_locked();
                 self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
-            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
+                self.queue.lock().unwrap().invalidate_radio();
                 #[cfg(test)]
                 self.notify_epoch_mutation();
             }
@@ -7020,7 +7107,7 @@ impl MusicService {
             return false;
         }
         self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
-        self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
+        self.queue.lock().unwrap().invalidate_radio();
         self.pending_handoff_session_epoch.store(0, Ordering::Release);
         #[cfg(test)]
         self.notify_epoch_mutation();
@@ -7092,7 +7179,7 @@ impl MusicService {
         }
         if provider.is_none() {
             self.stop_fence_epoch.fetch_add(1, Ordering::AcqRel);
-            self.radio_seed_epoch.fetch_add(1, Ordering::AcqRel);
+            self.queue.lock().unwrap().invalidate_radio();
             self.pending_handoff_session_epoch.store(0, Ordering::Release);
             #[cfg(test)]
             self.notify_epoch_mutation();
@@ -11553,6 +11640,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn music_radio_new_request_hides_previous_mix_before_decoder_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Arc::new(offline_catalog(dir.path(), vec![
+            catalog_track("qkFirst0001", "First", "Meadow"),
+            catalog_track("qkOther0002", "Other", "Forest"),
+        ]));
+        let _ = svc.play("First by Meadow", None, None).await.unwrap();
+        svc.queue.lock().unwrap().radio.push_back(catalog_track("qkStale0001", "Old", "Meadow"));
+        let pending = Arc::clone(&svc);
+        *svc.play_before_hook.lock().unwrap() = Some(Box::new(move || {
+            assert!(pending.up_next_snapshot().is_empty(), "Previous mix exposed during handoff");
+        }));
+        let (_, dispatch, _) = svc.play("Other by Forest", None, None).await.unwrap();
+        assert!(dispatch.started);
+    }
+
+    #[tokio::test]
+    async fn music_radio_new_request_replaces_generated_tracks_and_rejects_late_refill() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = offline_catalog(dir.path(), vec![
+            catalog_track("qkFirst0001", "First", "Meadow"),
+            catalog_track("qkOther0002", "Other", "Forest"),
+        ]);
+        let (_, dispatch, _) = svc.play("First by Meadow", None, None).await.unwrap();
+        assert!(dispatch.started);
+        let seed = svc.queue.lock().unwrap().generation;
+        let publish = |generation, tracks| MusicService::enqueue_radio_tracks_deduped_into(
+            &svc.queue, generation, &svc.history, "youtube_music", None, tracks, None,
+        );
+        let old = (0..10).map(|i| catalog_track(&format!("qkRadio000{i}"), "Radio", "Meadow"));
+        assert_eq!(publish(seed, old.collect()), 10);
+        let manual = catalog_track("qkQueue0001", "Requested", "Valley");
+        svc.enqueue_up_next(vec![manual.clone()]);
+        assert_eq!(svc.queue_counts(), (1, 10));
+        assert!(svc.play("Unknown by Missing", None, None).await.is_err());
+        assert_eq!(svc.queue_counts(), (1, 10), "failed request lost the current queue");
+        let (_, dispatch, _) = svc.play("Other by Forest", None, None).await.unwrap();
+        assert!(dispatch.started);
+        assert_eq!(publish(seed, vec![catalog_track("qkStale0001", "Late", "Meadow")]), 0);
+        assert_eq!(svc.up_next_snapshot(), vec![manual.clone()]);
+        let new_seed = svc.queue.lock().unwrap().generation;
+        let fresh = catalog_track("qkFresh0001", "Fresh", "Forest");
+        assert_eq!(publish(new_seed, vec![fresh.clone()]), 1);
+        assert_eq!(svc.up_next_snapshot(), vec![manual, fresh]);
+        svc.stop_local();
+        assert_eq!(svc.queue_counts(), (1, 0));
+        assert_eq!(publish(new_seed, vec![catalog_track("qkStale0002", "Late", "Forest")]), 0);
+    }
+
+    #[tokio::test]
     async fn handle_local_playback_event_eof_advances_queue_and_idles_when_empty() {
         let dir = tempfile::tempdir().unwrap();
         let accounts = Arc::new(MusicAccountStore::open(dir.path()).unwrap());
@@ -12416,6 +12553,9 @@ mod tests {
                 video_id: &str,
                 _limit: usize,
             ) -> Result<Vec<MusicTrack>, String> {
+                if video_id == "qkRight0001" {
+                    return Ok(vec![catalog_track("qkFresh0001", "New station", "Forest")]);
+                }
                 if video_id != "stUdIoTrK01" {
                     return Ok(Vec::new());
                 }
@@ -12538,7 +12678,20 @@ mod tests {
         let (chosen, dispatch, _) = svc.play(query, Some("ytm"), None).await.unwrap();
         assert!(dispatch.started);
         assert_eq!(chosen.track_id, "qkRight0001");
+        assert!(svc.up_next_snapshot().is_empty(), "new request kept the previous radio mix");
         assert_eq!(*song_requests.lock().unwrap(), [true]);
+        // Even a long manual queue must not suppress seeding the new station.
+        svc.enqueue_up_next((0..3).map(|i| {
+            catalog_track(&format!("qkManual00{i}"), "Manual", "Forest")
+        }).collect());
+        svc.set_autoplay_radio(true);
+        assert!(svc.play(query, Some("ytm"), None).await.unwrap().1.started);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while svc.queue_counts() != (3, 1) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("missing radio recommendations behind the requested tracks");
+        assert_eq!(svc.up_next_snapshot()[3].track_id, "qkFresh0001");
 
         // Six of seven words occur in a remix title. Its source is not
         // the performer, even when the same result is in play history.

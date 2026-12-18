@@ -2439,8 +2439,8 @@ mod spike_tests {
                                 .await
                                 .unwrap();
                         } else if frames == 37 {
-                            // A played sound settles locally. A search needs a spoken
-                            // continuation and can receive its final ASR after that reply.
+                            // Both paths continue in the live voice. Search may
+                            // receive its final ASR after the spoken reply.
                             if action == "play" {
                                 ws.send(send(json!({"type":"conversation.item.input_audio_transcription.completed",
                                     "transcript":"חתול שחור"}))).await.unwrap();
@@ -2460,17 +2460,24 @@ mod spike_tests {
                         assert_eq!(v["item"]["type"], "function_call_output");
                         assert_eq!(v["item"]["call_id"], "PRIVATE");
                         assert!(frames < 61, "tool response blocked until end of upload");
+                        if action == "play" {
+                            assert_eq!(v["item"]["output"], "הנה הצליל.");
+                        }
                         answered = true;
                     }
-                    "response.create" if answered && action == "search" => {
+                    "response.create" if answered => {
+                        let caption = if action == "play" { "הנה הצליל." } else { "PRIVATE cat" };
                         for event in [
                             json!({"type":"response.created"}),
                             json!({"type":"response.audio.delta","delta":"AQACAA=="}),
-                            json!({"type":"response.audio_transcript.delta","delta":"PRIVATE cat"}),
+                            json!({"type":"response.audio_transcript.delta","delta":caption}),
                             json!({"type":"response.done","response":{"status":"completed"}}),
-                            json!({"type":"conversation.item.input_audio_transcription.completed","transcript":"חתול שחור"}),
                         ] {
                             ws.send(send(event)).await.unwrap();
+                        }
+                        if action == "search" {
+                            ws.send(send(json!({"type":"conversation.item.input_audio_transcription.completed",
+                                "transcript":"חתול שחור"}))).await.unwrap();
                         }
                     }
                     _ => panic!("unexpected text, commit or response frame"),
@@ -2503,14 +2510,10 @@ mod spike_tests {
         assert_eq!(report.input_transcript_class, crate::TranscriptClass::He);
         if action == "play" {
             assert_eq!(report.output_transcript_class, crate::TranscriptClass::He);
-            let expected =
-                crate::voice::prompts::receipt(crate::voice::prompts::Kind::Sound, "הנה הצליל.")
-                    .unwrap();
-            assert_eq!(report.audio_stats.sample_count as usize, expected.len() / 2);
         } else {
             assert_eq!(report.output_transcript_class, crate::TranscriptClass::En);
-            assert_eq!(report.audio_stats.sample_count, 2);
         }
+        assert_eq!(report.audio_stats.sample_count, 2);
         assert_eq!(report.query_match, Some(true));
         assert_eq!(report.tool_calls[0]["arguments"]["lang"], "en");
         let json = serde_json::to_string(&report).unwrap();

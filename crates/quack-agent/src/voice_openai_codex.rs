@@ -741,8 +741,8 @@ pub fn to_responses_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 ("lang", "Language of the current speaker, including follow-ups. Ignore the English subject."),
             ],
             "music" => &[
-                ("query", "Use TITLE by ARTIST in published spelling even when the names are pronounced in another language. For the original recording use only these two credits. Omit studio, official and version labels. Keep words that belong to the title. Add a recording type only if requested. Never retry with the artist alone."),
-                ("action", "Pause keeps the track. Resume continues it. Play starts a new track."),
+                ("query", "A title or artist alone is enough. When both are named use TITLE by ARTIST in published spelling across languages. Keep only requested versions. Never drop a requested credit after a miss. For discovery pass the requested genre or mood, or omit for any music."),
+                ("action", "Call immediately. Use discover for any music, a genre or mood. Use play for a named song or artist. Pause keeps the track. Resume continues it."),
             ],
             "timer" => &[
                 ("duration_secs", "Whole seconds, only for set or add_secs with a spoken duration. Never infer minutes from a bare number."),

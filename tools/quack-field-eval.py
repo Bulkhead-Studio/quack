@@ -90,10 +90,11 @@ SLOW_REPLY_MS = 2200  # Same response budget as the spoken dialogue fixtures.
 
 
 def latency(t, start, stop="first_audio_ms"):
-    # Match ActiveTurnTimer::refresh_eos_drag. A provisional endpoint
-    # can be stamped before or after the provider reports the actual one.
+    # health.rs omits an endpoint inferred from the first PCM packet.
+    # An independent server or local VAD at that same instant is valid.
     if start == "server_vad_eos_ms" and t.get(start) is None:
-        start = "end_of_speech_ms"
+        start = ("local_vad_eos_ms" if t.get("first_audio_ms") is not None
+                 and t.get("end_of_speech_ms") == t["first_audio_ms"] else "end_of_speech_ms")
     a, b = t.get(start), t.get(stop)
     if (t["status"] == "ok" and t.get("trigger") not in NON_SPEECH
             and t.get("saw_input_transcript") and None not in (a, b) and b >= a):
@@ -343,6 +344,8 @@ def issues(t):
     if failed_play_ends and video_starts and min(failed_play_ends) <= max(video_starts):
         c["music_error_then_video"] = 1
     c["duplicate_same_turn_tool"] = len(applied) - len(set(applied))
+    if t.get("voice_model_id") == "grok-voice-latest" and t.get("device_prompt") and "sounds.play" in applied:
+        c["grok_sound_voice_switch"] = 1
     # A search can precede the requested music action. Only a singleton
     # legacy record can safely use the first dispatch for this measurement.
     if not audible:
@@ -675,6 +678,22 @@ def self_test():
     check.assertEqual(q["cold_connect_ms"]["n"], 1)
     check.assertEqual(q["by_language"]["he"]["endpoint_to_audio_ms"]["p50"], 350)
     check.assertEqual(q["by_language"]["ru"]["local_end_to_audio_ms"]["p95"], 4130)
+    for action, status in (("play", "playing"), ("replay", "replaying"), ("different", "playing-alternate")):
+        local_sound = dict(clean_turn, device_prompt=True, tools=[
+            dict(tool=f"sounds.{action}", ok=True, status=status)])
+        check.assertEqual(issues(local_sound), {"grok_sound_voice_switch": 1})
+        check.assertFalse(issues(dict(local_sound, device_prompt=False)))
+        check.assertFalse(issues(dict(local_sound, voice_model_id=codex)))
+    # A completion fallback can stamp EOS from the first PCM packet itself.
+    def endpoints(t):
+        return quality([(now, t, issues(t))])["by_language"]["he"]["endpoint_to_audio_ms"]
+
+    for ms in (123, 125):
+        inferred = dict(clean_turn, local_vad_eos_ms=None, end_of_speech_ms=ms, first_audio_ms=ms)
+        check.assertEqual(endpoints(inferred)["n"], 0)
+        check.assertEqual(endpoints(dict(inferred, server_vad_eos_ms=ms))["p50"], 0)
+        check.assertEqual(endpoints(dict(inferred, local_vad_eos_ms=ms-20))["p50"], 20)
+        check.assertEqual(endpoints(dict(inferred, end_of_speech_ms=ms-1))["p50"], 1)
     # A late provider endpoint can hide most of the wait the speaker heard.
     drag = dict(clean_turn, voice_model_id=codex, local_vad_eos_ms=1100,
                 end_of_speech_ms=2980, first_audio_ms=4130)

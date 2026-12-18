@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Small, immutable speech clips for built-in games and exact tool receipts.
-//! Match settled sounds to a verified local script before any provider can
-//! narrate the receipt. Game audio and timer confirmations stay separate.
+//! Grok uses only the verified sound scripts, preserving the live session voice.
+//! Game audio and timer confirmations stay separate.
 
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -64,22 +64,28 @@ pub(crate) fn device_reply_plan(
         .iter()
         .rev()
         .find(|(_, _, val)| !super::is_silent_tool_response_payload(val))
-        .and_then(|(_, _, val)| val["reply_lang"].as_str())
-        .map(crate::state::normalize_lang_tag);
-    if INDEX.iter().any(|p| {
-        p.kind == Kind::Sound
-            && lang.as_ref().is_none_or(|l| l == &p.lang)
-            && p.receipt.as_deref().unwrap_or(&p.text) == text
-    }) {
-        return plan;
+        .and_then(|(_, _, val)| val["reply_lang"].as_str());
+    match verified_sound_lead_in(text, lang) {
+        Some(text) => ToolReplyPlan::SoundLeadIn { text: text.into() },
+        None => ToolReplyPlan::Continue,
     }
-    let language = lang.as_deref().unwrap_or("en");
-    match language {
-        "en" | "he" | "ru" => ToolReplyPlan::SoundLeadIn {
-            text: super::format_sound_lead_in("", Some(language)),
-        },
-        _ => ToolReplyPlan::Continue,
+}
+
+/// Return only a shipped script, including the neutral fallback for unknown titles.
+/// No recording is loaded or decoded when verifying text for a live voice.
+pub(crate) fn verified_sound_lead_in(text: &str, lang: Option<&str>) -> Option<&'static str> {
+    let lang = lang.map(crate::state::normalize_lang_tag);
+    let mut generic = None;
+    for p in INDEX.iter().filter(|p| p.kind == Kind::Sound) {
+        let script = p.receipt.as_deref().unwrap_or(&p.text);
+        if lang.as_ref().is_none_or(|l| l == &p.lang) && script == text {
+            return Some(script);
+        }
+        if p.lang == lang.as_deref().unwrap_or("en") && p.name == "generic" {
+            generic = Some(script);
+        }
     }
+    generic
 }
 
 /// Only trusted, settled actions may call this. Match the entire reply, including

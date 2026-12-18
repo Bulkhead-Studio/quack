@@ -3609,8 +3609,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .unwrap_or(16)
                         .clamp(1, 64) as usize;
                     let diag = c.traces.snapshot(limit);
+                    let (requested, radio) = c.music.queue_counts();
                     Ok(json!({
                         "diagnostics": diag,
+                        "music_queue": {"requested": requested, "radio": radio},
                         "sound_creation": c.sounds_pipeline.creation_stats(),
                         "picture_creation": c.canvas.picture_stats(),
                         "session": c.sessions.status(),
@@ -7034,6 +7036,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let provider = args.get("provider").and_then(Value::as_str);
                     let account = args.get("account").and_then(Value::as_str);
                     let discover = args.get("discover").and_then(Value::as_bool) == Some(true);
+                    if args.get("query").is_some_and(|q| !q.is_string()) || (!discover && query.is_empty()) {
+                        return Err(tool_err("music.play requires a text query unless discovery was requested"));
+                    }
                     let recent = if discover {
                         Some(c.voice_memory.recent_room_play_keys().await)
                     } else {
@@ -11570,6 +11575,7 @@ mod tests {
             )
             .await;
         let d = &diagnostics.output["diagnostics"];
+        assert_eq!(diagnostics.output["music_queue"], json!({"requested":0, "radio":0}));
         assert_eq!(d["canvas"]["render"], "native");
         assert_eq!(d["recent_turns"][0]["canvas"]["board"], true);
         for value in ["Wholemeal", "flour", "pancake", "private morning"] {
@@ -12284,6 +12290,29 @@ mod tests {
             assert_eq!(r.output["tool_calls"], json!([]));
             assert_eq!(rt.ctx.timers.list().len(), 2);
             assert!(rt.ctx.settings.get().night_mode);
+        }
+    }
+
+    #[tokio::test]
+    async fn music_voice_open_request_dispatches_once_and_invalid_targets_leave_playback_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.allow_media_fixtures = true;
+        let rt = QuackRuntime::new(cfg).unwrap();
+        let mut args = json!({"action":"play"});
+        crate::music::ground_song_query("music", &mut args, "Play music on Spotify");
+        let started = rt.invoke(CallerPrincipal::FamilyVoice, "music", args).await;
+        assert!(started.ok, "{}", started.output);
+        assert_eq!(started.output["dispatch"]["started"], true);
+        assert_eq!(started.output["track"]["provider_id"], "spotify");
+        let epoch = rt.ctx.music.playback_session_epoch();
+        for (tool, args) in [
+            ("music", json!({"action":"play"})),
+            ("music.play", json!({"query":" "})),
+            ("music.play", json!({"discover":true,"query":42})),
+        ] {
+            assert!(!rt.invoke(CallerPrincipal::FamilyVoice, tool, args).await.ok);
+            assert_eq!(rt.ctx.music.playback_session_epoch(), epoch);
         }
     }
 

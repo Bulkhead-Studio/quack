@@ -255,6 +255,18 @@ fn version_tag(raw: &str) -> Option<&'static str> {
 }
 
 fn artist_request(query: &[String]) -> Option<&[String]> {
+    // A generic subject followed by a credit asks for the performer's music.
+    // A specific subject (even one beginning with "Music") is a recording.
+    if let Some(at) = query.iter().position(|w| artist_link(w)) {
+        let prefix = query[..at].join(" ");
+        if super::request::generic_music(&prefix)
+            || matches!(prefix.as_str(), "something" | "anything" | "משהו" | "что нибудь")
+        {
+            let credit = after_link(&query[at..]);
+            return (!credit.is_empty()).then_some(credit);
+        }
+        return None;
+    }
     match query {
         [noun, rest @ ..]
             if matches!(
@@ -299,6 +311,57 @@ fn studio_base(terms: &[String]) -> Option<&[String]> {
     (!base.is_empty()).then_some(base)
 }
 
+fn common_genre(word: &str) -> bool {
+    matches!(
+        word,
+        "jazz" | "rock" | "pop" | "lofi" | "classical" | "folk" | "blues" | "ambient"
+            | "גאז" | "רוק" | "פופ" | "джаз" | "рок" | "поп"
+    )
+}
+
+fn genre_pair(a: &str, b: &str) -> bool {
+    matches!((a, b), ("hip", "hop") | ("lo", "fi") | ("хип", "хоп") | ("היפ", "הופ"))
+}
+
+pub(super) fn style_request(query: &[String]) -> bool {
+    let genre = |word: &str| common_genre(word) || matches!(
+        word,
+        "reggae" | "techno" | "country" | "dance" | "metal" | "soul" | "funk"
+            | "electronic" | "rap" | "disco" | "edm" | "house" | "lullabies"
+            | "ראפ" | "רגאיי" | "טכנו" | "מזרחית" | "קלאסית" | "אלקטרונית" | "рэп" | "регги" | "техно"
+            | "классика" | "электроника" | "колыбельные"
+    );
+    let mood = |word: &str| matches!(
+        word,
+        "relaxing" | "upbeat" | "calm" | "chill" | "happy" | "quiet" | "soothing"
+            | "רגוע" | "רגועה" | "שמח" | "שמחה" | "שקט" | "שקטה" | "קצבי" | "קצבית"
+            | "спокойное" | "веселое" | "танцевальное" | "расслабляющее"
+            | "спокойную" | "спокойная" | "веселую" | "веселая"
+    );
+    let purpose = |word: &str| matches!(
+        word, "sleep" | "study" | "work" | "kids" | "workout" | "meditation"
+            | "сна" | "работы" | "учебы" | "детей" | "тренировки"
+            | "לעבודה" | "לשינה" | "לילדים" | "ללימודים"
+    );
+    match query {
+        [word] => genre(word),
+        [a, b] if genre_pair(a, b) => true,
+        [a, b] if matches!(a.as_str(), "some" | "something" | "משהו") => genre(b) || mood(b),
+        [a, b] if a == "שירי" => matches!(b.as_str(), "ילדים" | "ערש"),
+        [a, b] if matches!(a.as_str(), "מוזיקה" | "מוסיקה") => mood(b) || genre(b) || purpose(b),
+        [a, b] if b == "music" => mood(a) || genre(a) || purpose(a),
+        [a, b] => (mood(a) || genre(a)) && (genre(b) || matches!(b.as_str(), "музыка" | "музыку")),
+        [a, b, c] if a == "что" && b == "нибудь" => mood(c) || genre(c),
+        [a, b, c] if matches!(a.as_str(), "music" | "музыка" | "музыку") => {
+            matches!(b.as_str(), "for" | "для") && purpose(c)
+        }
+        [a, b, c] if matches!(a.as_str(), "מוזיקה" | "מוסיקה") => {
+            mood(b) && purpose(c)
+        }
+        _ => false,
+    }
+}
+
 fn broad(query: &[String], raw: &str) -> bool {
     if is_valid_youtube_video_id(raw)
         || SEPARATORS.iter().any(|sep| raw.contains(sep))
@@ -314,41 +377,28 @@ fn broad(query: &[String], raw: &str) -> bool {
         "radio",
         "mix",
         "beats",
-        "jazz",
-        "rock",
-        "pop",
-        "lofi",
-        "classical",
         "chill",
         "relaxing",
         "workout",
         "piano",
         "listening",
-        "ambient",
-        "folk",
-        "blues",
         "מוזיקה",
         "מוסיקה",
         "מוזיקת",
         "שירים",
         "פלייליסט",
-        "גאז",
-        "רוק",
-        "פופ",
         "музыка",
         "музыку",
         "песни",
         "плейлист",
-        "джаз",
-        "рок",
-        "поп",
     ];
-    let broad_word = |w: &String| OPEN_ENDED.contains(&w.as_str());
+    let broad_word = |w: &String| common_genre(w) || OPEN_ENDED.contains(&w.as_str());
     // A genre followed by two unknown words could be the title of a
     // specific song. Require a genre ending or an explicit purpose.
-    query.last().is_some_and(broad_word)
+    style_request(query)
+        || query.last().is_some_and(broad_word)
         || matches!(query, [a, b] if broad_word(a) || matches!(b.as_str(), "song" | "track" | "video"))
-        || matches!(query, [.., a, b] if matches!((a.as_str(), b.as_str()), ("hip", "hop") | ("lo", "fi")))
+        || matches!(query, [.., a, b] if genre_pair(a, b))
         || query.windows(2).any(|p| {
             broad_word(&p[0])
                 && matches!(
@@ -356,6 +406,10 @@ fn broad(query: &[String], raw: &str) -> bool {
                     "for" | "to" | "для" | "לעבודה" | "לשינה" | "לילדים" | "ללימודים"
                 )
         })
+}
+
+pub(super) fn linked_artist_request(terms: &[String]) -> bool {
+    has_artist_link(terms) && artist_request(terms).is_some()
 }
 
 /// Search syntax can change between indexes. Playback is always judged
@@ -490,13 +544,14 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     };
     let single_literal = labels.len() == 1 && requested.is_none();
     let wanted_artist = artist_request(&query);
+    let linked_artist = has_artist_link(&query);
     // "by the" can introduce either a band or a phrase within a title.
     // Only intact catalog fields can establish the latter reading.
     let by_article =
         separated.is_none() && labels.is_empty() && query.windows(2).any(|w| w == ["by", "the"]);
     let require_pair = separated.is_some()
         || (wanted_artist.is_none()
-            && has_artist_link(&query)
+            && linked_artist
             && (super::requested_pair(raw).is_some()
                 || (!labels.is_empty() && !super::request::is_literal_by_query(raw))));
     let is_broad = broad(&query, raw);
@@ -576,8 +631,12 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         let score =
             |q: &[String], song: &[String]| credit_match(q, song, &credit, &credits, require_pair);
         let mut evidence = fields(&query, &title, &artist, require_pair).max(score(&query, &clean));
-        if wanted_artist.is_some_and(|q| artist_matches(&credit, q)) {
-            evidence = evidence.max(Match::Artist);
+        if let Some(wanted) = wanted_artist {
+            if artist_matches(&credit, wanted) || credits.iter().any(|c| artist_matches(c, wanted)) {
+                evidence = evidence.max(Match::Artist);
+            } else if linked_artist {
+                continue;
+            }
         }
         // A partial phrase may describe a genre playlist. It cannot stand
         // in for a missing song title, even in a previously verified pin.
@@ -1610,6 +1669,43 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn music_voice_open_genres_do_not_relax_explicit_recordings() {
+        let first = song("River", "Silver Valley");
+        for request in [
+            "reggae", "techno", "country", "hip hop", "sleep music", "something relaxing",
+            "מזרחית", "מוזיקה רגועה לילדים", "שירי ילדים", "משהו רגוע",
+            "рэп", "классика", "что-нибудь спокойное", "музыка для сна",
+        ] {
+            for source in [Source::Catalog, Source::Prefetch] {
+                assert_eq!(ranked(request, source, vec![first.clone()]), [first.clone()], "{request}");
+            }
+            for source in [Source::Pinned, Source::Memory] {
+                assert!(ranked(request, source, vec![first.clone()]).is_empty(), "{request}");
+            }
+        }
+        for request in [
+            "Reggae by Silver Valley", "Silver Valley — Techno", "Reggae Silver Valley",
+            "מזרחית של צפון", "Классика группы Север", "North Country by Silver Valley",
+        ] {
+            assert!(pick(request, vec![first.clone()]).is_none(), "{request}");
+        }
+    }
+
+    #[test]
+    fn music_voice_artist_requests_require_the_actual_performer() {
+        let first = song("Other Song", "Silver Valley Orchestra");
+        let wanted = song("River", "Silver Valley");
+        for query in [
+            "a song by Silver Valley", "anything by Silver Valley", "something by Silver Valley",
+            "hits by Silver Valley", "שיר של Silver Valley", "משהו של Silver Valley",
+            "песню группы Silver Valley", "что-нибудь от Silver Valley",
+        ] {
+            assert_eq!(pick(query, vec![first.clone(), wanted.clone()]), Some(wanted.clone()), "{query}");
+            assert!(pick(query, vec![first.clone()]).is_none(), "{query}");
+        }
     }
 
     #[test]

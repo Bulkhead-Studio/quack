@@ -2607,15 +2607,7 @@ impl YouTubePlayer {
                                 && post_pos >= duration_secs.saturating_sub(PREWARM_LEAD_SECS)
                                 && self.0.youtube.prewarm_up_next_allowed()
                             {
-                                let next_vid = self.0.youtube.with_playback_locked(|pb, _, _| {
-                                    if !pb.autoplay_next {
-                                        return None;
-                                    }
-                                    pb.up_next
-                                        .first()
-                                        .map(|v| v.video_id.clone())
-                                        .filter(|id| !id.is_empty() && id != &vid)
-                                });
+                                let next_vid = self.0.youtube.prewarm_next_video_id(&vid, revs);
                                 if let Some(next_id) = next_vid
                                     && st.prewarmed_video_id.as_deref() != Some(next_id.as_str())
                                 {

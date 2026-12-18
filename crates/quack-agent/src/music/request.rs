@@ -145,11 +145,10 @@ fn is_version_word(w: &str) -> bool {
         )
 }
 
-fn is_generic_or_non_music_title(title: &str) -> bool {
+pub(super) fn generic_music(title: &str) -> bool {
     matches!(
         title.trim().to_lowercase().as_str(),
         "a song"
-            | "the song"
             | "song"
             | "songs"
             | "some songs"
@@ -157,14 +156,36 @@ fn is_generic_or_non_music_title(title: &str) -> bool {
             | "top songs"
             | "best songs"
             | "music"
-            | "the music"
             | "some music"
+            | "any music"
             | "track"
             | "tracks"
             | "a track"
-            | "the track"
             | "some tracks"
             | "hits"
+            | "שיר"
+            | "שירים"
+            | "מוזיקה"
+            | "מוסיקה"
+            | "קצת מוזיקה"
+            | "קצת מוסיקה"
+            | "песня"
+            | "песню"
+            | "песни"
+            | "трек"
+            | "треки"
+            | "музыка"
+            | "музыку"
+            | "хиты"
+    )
+}
+
+fn is_generic_or_non_music_title(title: &str) -> bool {
+    generic_music(title) || matches!(
+        title.trim().to_lowercase().as_str(),
+        "the song"
+            | "the music"
+            | "the track"
             | "playlist"
             | "a playlist"
             | "the playlist"
@@ -201,17 +222,11 @@ fn is_generic_or_non_music_title(title: &str) -> bool {
             | "sounds"
             | "joke"
             | "a joke"
-            | "שיר"
             | "השיר"
-            | "שירים"
             | "השירים"
             | "משהו"
-            | "מוזיקה"
-            | "מוסיקה"
             | "המוזיקה"
             | "המוסיקה"
-            | "קצת מוזיקה"
-            | "קצת מוסיקה"
             | "פלייליסט"
             | "אלבום"
             | "משחק"
@@ -224,16 +239,8 @@ fn is_generic_or_non_music_title(title: &str) -> bool {
             | "צליל"
             | "צלילים"
             | "בדיחה"
-            | "песня"
-            | "песню"
-            | "песни"
-            | "трек"
-            | "треки"
             | "что-нибудь"
             | "что нибудь"
-            | "музыка"
-            | "музыку"
-            | "хиты"
             | "альбом"
             | "плейлист"
             | "игра"
@@ -459,20 +466,68 @@ fn strip_boundary_phrase(tokens: &mut Vec<String>, joined: &[String], phrase: [&
 }
 
 pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
-    if !((name == "music" && args["action"] == "play")
-        || (name == "music.play" && args["discover"] != true))
-    {
-        return;
-    }
-    let Some(query) = args["query"].as_str() else {
-        return;
+    let discovery = match (name, args["action"].as_str()) {
+        ("music", Some("play")) => false,
+        ("music", Some("discover")) => true,
+        ("music.play", _) => args["discover"] == true,
+        _ => return,
+    };
+    let missing = match args.get("query") {
+        None => true,
+        Some(Value::String(q)) => q.trim().is_empty(),
+        _ => return,
     };
     let Some(intent) =
         extract_play_intent(heard).or_else(|| extract_play_intent(strip_polite_prefix(heard)))
     else {
         return;
     };
-    let Some((title, separator, artist)) = requested_pair(&intent.query) else {
+    let Value::Object(fields) = args else {
+        return;
+    };
+    if let Some(provider) = intent.provider_hint {
+        fields.entry("provider").or_insert(Value::String(provider));
+    }
+    let target = &intent.query;
+    let pair = requested_pair(target);
+    // Discovery may choose any candidate, so a named recording or performer
+    // must enter ordinary verified playback even if the proposed action was discover.
+    if missing || discovery {
+        if target.chars().count() > 160 {
+            return;
+        }
+        let terms = words(target);
+        let (route, discover, query) = if generic_music(target) {
+            ("discover", true, None)
+        } else if let Some((title, link, artist)) = pair {
+            ("recording", false, Some(format!("{title}{link}{artist}")))
+        } else if super::selection::linked_artist_request(&terms) {
+            ("artist", false, Some(intent.query))
+        } else if super::selection::style_request(&terms) {
+            ("style", discovery, Some(intent.query))
+        } else {
+            return;
+        };
+        if let Some(query) = query {
+            fields.insert("query".into(), Value::String(query));
+        } else {
+            fields.remove("query");
+        }
+        if name == "music" {
+            fields.insert("action".into(), Value::from(if discover { "discover" } else { "play" }));
+        } else if discover {
+            fields.insert("discover".into(), Value::Bool(true));
+        } else {
+            fields.remove("discover");
+        }
+        log::info!(event = "music_voice_target_recovered", route, missing, discovery;
+            "Grounded music playback in the final spoken request");
+        return;
+    }
+    let Some(query) = args["query"].as_str() else {
+        return;
+    };
+    let Some((title, separator, artist)) = pair else {
         return;
     };
     let title_words = words(title);
@@ -605,6 +660,85 @@ pub(crate) fn matches_requested_song(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_voice_recovers_omitted_queries_only_from_clear_requests() {
+        use crate::voice_facade::resolve_voice_facade_call;
+        use serde_json::json;
+
+        for heard in [
+            "Play some music.",
+            "Please play music",
+            "תנגן לי מוזיקה",
+            "Включи музыку",
+        ] {
+            let mut args = json!({"action":"play","provider":"spotify"});
+            ground_song_query("music", &mut args, heard);
+            let (tool, applied) = resolve_voice_facade_call("music", args).unwrap();
+            assert_eq!(tool, "music.play");
+            assert_eq!(applied, json!({"discover":true,"provider":"spotify"}), "{heard}");
+        }
+        for (heard, target) in [
+            ("Play Meadow by Silver Valley", "Meadow by Silver Valley"),
+            ("תנגן לי את השיר שביל של צפון", "שביל של צפון"),
+            ("Включи спокойную музыку", "спокойную музыку"),
+            ("Play songs by Silver Valley", "songs by Silver Valley"),
+            ("Play hip hop", "hip hop"),
+            ("Play sleep music", "sleep music"),
+            ("Включи музыку для сна", "музыку для сна"),
+            ("תנגן מוזיקה לשינה", "מוזיקה לשינה"),
+        ] {
+            let mut args = json!({"action":"play","query":" "});
+            ground_song_query("music", &mut args, heard);
+            let (_, applied) = resolve_voice_facade_call("music", args).unwrap();
+            assert_eq!(applied, json!({"query":target}), "{heard}");
+        }
+        for heard in [
+            "", "Play", "I like music", "Play a game", "Play a sound", "Don't play music",
+            "תנגן צליל", "Включи видео", "Play music trivia", "Play a music video",
+        ] {
+            let mut args = json!({"action":"play"});
+            ground_song_query("music", &mut args, heard);
+            assert_eq!(args, json!({"action":"play"}), "{heard}");
+        }
+        let mut args = json!({"action":"play","query":42});
+        ground_song_query("music", &mut args, "Play music");
+        assert_eq!(args["query"], 42);
+        let mut args = json!({});
+        ground_song_query("music.play", &mut args, "Play music");
+        assert_eq!(args, json!({"discover":true}));
+    }
+
+    #[test]
+    fn music_voice_discovery_preserves_the_spoken_target_and_provider() {
+        use crate::voice_facade::resolve_voice_facade_call;
+        use serde_json::json;
+
+        for (heard, expected) in [
+            ("Play reggae on Spotify", json!({"discover":true,"query":"reggae","provider":"spotify"})),
+            ("Play music on Spotify", json!({"discover":true,"provider":"spotify"})),
+            ("Play songs by Silver Valley", json!({"query":"songs by Silver Valley"})),
+            ("Play Meadow by Silver Valley on Spotify", json!({"query":"Meadow by Silver Valley","provider":"spotify"})),
+        ] {
+            for (name, mut args) in [
+                ("music", json!({"action":"discover"})),
+                ("music.play", json!({"discover":true})),
+            ] {
+                ground_song_query(name, &mut args, heard);
+                let (tool, applied) = resolve_voice_facade_call(name, args).unwrap();
+                assert_eq!(tool, "music.play");
+                assert_eq!(applied, expected, "{name}: {heard}");
+            }
+        }
+        let mut args = json!({"action":"discover","query":"Meadow"});
+        ground_song_query("music", &mut args, "Play Meadow by Silver Valley on Spotify");
+        assert_eq!(args, json!({"action":"play","query":"Meadow by Silver Valley","provider":"spotify"}));
+        for action in ["discover", "play"] {
+            let mut args = json!({"action":action,"query":"reggae"});
+            ground_song_query("music", &mut args, "Play reggae on Spotify");
+            assert_eq!(args, json!({"action":action,"query":"reggae","provider":"spotify"}));
+        }
+    }
 
     #[test]
     fn retry_after_miss_preserves_credit_boundaries_and_asks_only_once() {

@@ -64,6 +64,9 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "music_cache::",
     "music::tests::play_joins_an_already_started_prefetch",
     "music::tests::stalled_prefetch",
+    "music::tests::music_radio_new_request_",
+    "tools::tests::music_voice_open_request_",
+    "voice_facade::tests::music_discovery_",
     "music::tests::ytm_plumbs_user_agent_loudness_web_remix_search_and_rdamvm_eof_autoplay",
     "youtube::tests::song_",
     "tools::tests::diagnostics_keep_timing_and_exclude_household_content",
@@ -105,6 +108,8 @@ ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitche
                        "quack_bridge::canvas_ui::",
                        "quack_bridge::recording::",
                        "youtube_lounge::tests::",
+                       "youtube_player::tests::eos_advance_handoff_",
+                       "youtube_player::tests::late_first_frame_and_playing_",
                        "quack_bridge::prefetch::tests::")
 ROOM_VOICE_ARGS = ["cargo", "test", "--locked", "-p", "quack", "--lib", "--no-default-features",
                    "--features", "fbdev,gpu,qa,webrtc-system", "--", *ROOM_VOICE_PREFIXES]
