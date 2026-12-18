@@ -9,6 +9,8 @@
 
 ## Voice, AI & Agentic Decisions
 
+- **2026-12-18 · Drive interruption warm-up from the audio clock.** The accelerated event waiter fed 48 microphone frames in a 350 ms warm-up on one run, changing the acoustic history with host load. [The quiet interruption scenario](crates/quack/tests/quack_voice_closed_loop_eval.rs) now checks elapsed capture samples, exercises the missed 28-frame boundary by default and preserves the speech, silence and cutoff limits.
+
 - **2026-12-18 · Keep the control tray within its frame budget.** The hardware swipe opened the tray but exceeded the UI time limit. [Reuse the wake catalog](crates/quack/src/quack_bridge/wake.rs) until its inputs or reload generation change. [Defer photo inventory](crates/quack/src/screensaver_ui.rs) until dismissal while preserving live QR processing and slideshow suppression. Keep the 16.6 ms hardware threshold unchanged.
 
 - **2026-12-18 · Keep the selected Grok voice for Sound Packs.** The local recording introduced a second speaker. [Verify the localized sentence](crates/quack-agent/src/voice/prompts.rs) and [admit one live introduction](crates/quack-agent/src/voice_xai_grok/sound.rs) only when its final caption matches. The effect can play without a late or unsafe introduction. [Dialogue grading](tools/quack-dialogue-eval.py) distinguishes the two transports and [field grading](tools/quack-field-eval.py) excludes self-stamped endpoints.
