@@ -40,6 +40,28 @@ require_cmd() {
     fi
 }
 
+use_satellites() {
+    [[ "${SATELLITES_DISABLE:-0}" != "1" ]] && command -v satellites >/dev/null 2>&1
+}
+
+resolve_derived_data_dir() {
+    local fallback="$1"
+    if use_satellites; then
+        (cd "$IOS_DIR" && satellites build-folder)
+    else
+        echo "$fallback"
+    fi
+}
+
+run_heavy() {
+    local timeout="${QUACK_BUILD_TIMEOUT:-3600}"
+    if use_satellites; then
+        satellites heavy-slot -- satellites capped-run --time "$timeout" -- "$@"
+    else
+        "$@"
+    fi
+}
+
 ASC_TMP_DIR=""
 ASC_AUTH_ARGS=()
 cleanup_asc_tmp() {
@@ -152,6 +174,10 @@ effective_project_build_floor() {
 }
 
 resolve_sim_udid() {
+    if [[ -n "${SIM_UDID:-}" ]]; then
+        echo "$SIM_UDID"
+        return 0
+    fi
     local udid
     udid="$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
@@ -342,15 +368,15 @@ ensure_rust_ffi() {
     local mode="${1:-sim}"
     if [[ "$mode" == "full" ]]; then
         if [[ ! -d "$FFI_XCFRAMEWORK/ios-arm64" || ! -d "$FFI_XCFRAMEWORK/ios-arm64-simulator" ]]; then
-            "$ROOT_DIR/tools/build-ios-ffi.sh"
+            run_heavy "$ROOT_DIR/tools/build-ios-ffi.sh"
         fi
     elif [[ "$mode" == "device" ]]; then
         if [[ ! -d "$FFI_XCFRAMEWORK/ios-arm64" ]]; then
-            "$ROOT_DIR/tools/build-ios-ffi.sh" --device-only
+            run_heavy "$ROOT_DIR/tools/build-ios-ffi.sh" --device-only
         fi
     else
         if [[ ! -d "$FFI_XCFRAMEWORK/ios-arm64-simulator" ]]; then
-            "$ROOT_DIR/tools/build-ios-ffi.sh" --debug --sim-only
+            run_heavy "$ROOT_DIR/tools/build-ios-ffi.sh" --debug --sim-only
         fi
     fi
 }
@@ -364,22 +390,47 @@ cmd_gen() {
 cmd_test() {
     require_cmd swift
     echo "==> Running QuackKit SwiftPM tests (macOS host)"
-    (cd "$IOS_DIR" && swift test)
+    (cd "$IOS_DIR" && run_heavy swift test)
 
     cmd_gen
     mkdir -p "$BUILD_DIR"
-    local sim_udid
-    sim_udid="$(resolve_sim_udid)"
+    local derived_data
+    derived_data="$(resolve_derived_data_dir "$BUILD_DIR/DerivedData")"
     local log_file="$BUILD_DIR/xcodebuild-test.log"
-    echo "==> Running QuackCompanionTests on Simulator ($SIM_NAME / $sim_udid)"
     local status=0
-    xcodebuild test \
-        -project "$PROJECT_FILE" \
-        -scheme "$SCHEME" \
-        -destination "platform=iOS Simulator,id=$sim_udid" \
-        -derivedDataPath "$BUILD_DIR/DerivedData" \
-        CODE_SIGNING_ALLOWED=NO \
-        >"$log_file" 2>&1 || status=$?
+    if use_satellites && [[ -z "${SIM_UDID:-}" && -z "${QUACK_IOS_SIMULATOR:-}" ]]; then
+        local workers="${TEST_WORKERS_MAX:-1}"
+        local test_timeout="${QUACK_TEST_TIMEOUT:-1800}"
+        local job_sim_args=()
+        if [[ "${QUACK_SIM_SLIM:-0}" == "1" ]]; then
+            job_sim_args+=(--slim)
+        fi
+        echo "==> Running QuackCompanionTests on disposable Simulator (satellites job-sim)"
+        JOB_SIM_SLIM_EXCEPT="${JOB_SIM_SLIM_EXCEPT:-widgets,siri,photos}" \
+            satellites heavy-slot -- satellites job-sim run quack-test ${job_sim_args[@]+"${job_sim_args[@]}"} -- \
+            satellites capped-run --time "$test_timeout" -- \
+            sh -c 'exec xcodebuild test -project "$1" -scheme "$2" -destination "platform=iOS Simulator,id=$SIM_UDID" -derivedDataPath "$3" -maximum-parallel-testing-workers "$4" -maximum-concurrent-test-simulator-destinations 1 CODE_SIGNING_ALLOWED=NO >"$5" 2>&1' \
+            _ "$PROJECT_FILE" "$SCHEME" "$derived_data" "$workers" "$log_file" || status=$?
+    else
+        local sim_udid
+        sim_udid="$(resolve_sim_udid)"
+        local extra_test_args=()
+        if use_satellites; then
+            extra_test_args+=(
+                -maximum-parallel-testing-workers "${TEST_WORKERS_MAX:-1}"
+                -maximum-concurrent-test-simulator-destinations 1
+            )
+        fi
+        echo "==> Running QuackCompanionTests on Simulator ($SIM_NAME / $sim_udid)"
+        run_heavy xcodebuild test \
+            -project "$PROJECT_FILE" \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,id=$sim_udid" \
+            -derivedDataPath "$derived_data" \
+            ${extra_test_args[@]+"${extra_test_args[@]}"} \
+            CODE_SIGNING_ALLOWED=NO \
+            >"$log_file" 2>&1 || status=$?
+    fi
     grep -E '(error:|warning:|TEST SUCCEEDED|TEST FAILED|Test run with|passed after|failed after|Testing failed)' "$log_file" || true
     if [[ "$status" -ne 0 ]]; then
         echo "error: xcodebuild test failed (exit $status); tail of $log_file:" >&2
@@ -391,17 +442,19 @@ cmd_test() {
 cmd_build() {
     cmd_gen
     mkdir -p "$BUILD_DIR"
+    local derived_data
+    derived_data="$(resolve_derived_data_dir "$BUILD_DIR/DerivedData")"
     local sim_udid
     sim_udid="$(resolve_sim_udid)"
     local log_file="$BUILD_DIR/xcodebuild-build.log"
     echo "==> Building $SCHEME for iOS Simulator ($SIM_NAME / $sim_udid)"
     local status=0
-    xcodebuild build \
+    run_heavy xcodebuild build \
         -project "$PROJECT_FILE" \
         -scheme "$SCHEME" \
         -configuration Debug \
         -destination "platform=iOS Simulator,id=$sim_udid" \
-        -derivedDataPath "$BUILD_DIR/DerivedData" \
+        -derivedDataPath "$derived_data" \
         CODE_SIGNING_ALLOWED=NO \
         >"$log_file" 2>&1 || status=$?
     grep -E '(error:|warning:|BUILD SUCCEEDED|BUILD FAILED)' "$log_file" || true
@@ -425,7 +478,9 @@ cmd_run() {
     cmd_build
     local sim_udid
     sim_udid="$(resolve_sim_udid)"
-    local app_path="$BUILD_DIR/DerivedData/Build/Products/Debug-iphonesimulator/QuackCompanion.app"
+    local derived_data
+    derived_data="$(resolve_derived_data_dir "$BUILD_DIR/DerivedData")"
+    local app_path="$derived_data/Build/Products/Debug-iphonesimulator/QuackCompanion.app"
     local bundle_id
     bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app_path/Info.plist")"
     xcrun simctl boot "$sim_udid" >/dev/null 2>&1 || true
@@ -481,15 +536,17 @@ cmd_device() {
     cmd_gen device
     prepare_asc_auth_args
     mkdir -p "$BUILD_DIR"
+    local derived_data
+    derived_data="$(resolve_derived_data_dir "$BUILD_DIR/DerivedData-Device")"
     local log_file="$BUILD_DIR/xcodebuild-device.log"
     echo "==> Building $SCHEME for $dev_name"
     local status=0
-    xcodebuild build \
+    run_heavy xcodebuild build \
         -project "$PROJECT_FILE" \
         -scheme "$SCHEME" \
         -configuration Debug \
         -destination "platform=iOS,id=$udid" \
-        -derivedDataPath "$BUILD_DIR/DerivedData-Device" \
+        -derivedDataPath "$derived_data" \
         -xcconfig "$LOCAL_SIGNING" \
         -allowProvisioningUpdates \
         -allowProvisioningDeviceRegistration \
@@ -502,7 +559,7 @@ cmd_device() {
         return "$status"
     fi
 
-    local app_path="$BUILD_DIR/DerivedData-Device/Build/Products/Debug-iphoneos/QuackCompanion.app"
+    local app_path="$derived_data/Build/Products/Debug-iphoneos/QuackCompanion.app"
     local bundle_id display_name
     bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app_path/Info.plist")"
     display_name="$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app_path/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Print :CFBundleName" "$app_path/Info.plist")"
@@ -555,12 +612,17 @@ PY
 
 cmd_sim_screenshots() {
     local out_dir="${1:-$ROOT_DIR/out/ios-screenshots}"
+    if use_satellites && [[ -z "${SIM_UDID:-}" && -z "${QUACK_IOS_SIMULATOR:-}" ]]; then
+        exec satellites heavy-slot -- satellites job-sim run quack-screenshots -- "$ROOT_DIR/tools/ios-companion.sh" sim-screenshots "$out_dir"
+    fi
     mkdir -p "$out_dir"
     cmd_build
 
     local sim_udid
     sim_udid="$(resolve_sim_udid)"
-    local app_path="$BUILD_DIR/DerivedData/Build/Products/Debug-iphonesimulator/QuackCompanion.app"
+    local derived_data
+    derived_data="$(resolve_derived_data_dir "$BUILD_DIR/DerivedData")"
+    local app_path="$derived_data/Build/Products/Debug-iphonesimulator/QuackCompanion.app"
     if [[ ! -d "$app_path" ]]; then
         echo "error: built app not found at $app_path" >&2
         exit 1
@@ -624,12 +686,15 @@ cmd_archive() {
     fi
     cmd_gen full
     mkdir -p "$BUILD_DIR"
+    local derived_data
+    derived_data="$(resolve_derived_data_dir "$BUILD_DIR/DerivedData-Archive")"
     local archive_args=("$@")
-    xcodebuild archive \
+    run_heavy xcodebuild archive \
         -project "$PROJECT_FILE" \
         -scheme "$SCHEME" \
         -configuration Release \
         -destination "generic/platform=iOS" \
+        -derivedDataPath "$derived_data" \
         -archivePath "$BUILD_DIR/QuackCompanion.xcarchive" \
         -xcconfig "$LOCAL_SIGNING" \
         -allowProvisioningUpdates \
