@@ -5,17 +5,68 @@
 //! Wake-word model management, WhisperWake enrollment wiring, and `WakeToolBackend` adapter.
 
 use super::*;
+use crate::wake_models::WakeWordModelInfo;
+
+// Background discovery can change the base list without a reload. Re-enrollment
+// can change probe contents without changing the paths. Both invalidate the view.
+#[derive(PartialEq)]
+struct CatalogInputs {
+    generation: u64,
+    base: Vec<WakeWordModelInfo>,
+    pack: Option<wakeword::WhisperWakePack>,
+    phrases: Vec<String>,
+}
+
+pub(super) struct WakeCatalog {
+    inputs: CatalogInputs,
+    models: Vec<WakeWordModelInfo>,
+}
+
+impl WakeCatalog {
+    fn resolve(
+        cache: &Mutex<Option<Self>>,
+        generation: &AtomicU64,
+        inputs: CatalogInputs,
+    ) -> Vec<WakeWordModelInfo> {
+        if let Some(catalog) = cache.lock().unwrap().as_ref()
+            && catalog.inputs == inputs
+        {
+            return catalog.models.clone();
+        }
+        // No locks during probe I/O. Never publish an older generation over a reload.
+        let models = crate::wake_models::apply_whisper_wake_overlay(
+            &inputs.base,
+            inputs.pack.as_ref(),
+            &inputs.phrases,
+        );
+        let mut catalog = cache.lock().unwrap();
+        if generation.load(Ordering::Acquire) == inputs.generation {
+            log::debug!(
+                event = "wake_catalog_refreshed",
+                model_count = models.len(),
+                generation = inputs.generation;
+                "wake catalog updated"
+            );
+            *catalog = Some(Self {
+                inputs,
+                models: models.clone(),
+            });
+        }
+        models
+    }
+}
 
 impl QuackApplianceController {
-    /// Cached list of installed primary wake-word models (`WhisperWake` `.qwake` probes).
-    pub fn available_wake_models(&self) -> Vec<crate::wake_models::WakeWordModelInfo> {
+    /// Cached list of installed primary wake-word models (WhisperWake probes).
+    pub fn available_wake_models(&self) -> Vec<WakeWordModelInfo> {
+        let generation = self.wake_reload_generation();
         let base = self.wake_models.lock().unwrap().clone();
-        let whisper = self.whisper_wake_pack.lock().unwrap().clone();
-        let settings = self.runtime.ctx.settings.get();
-        crate::wake_models::apply_whisper_wake_overlay(
-            &base,
-            whisper.as_ref(),
-            &settings.custom_wake_phrases,
+        let pack = self.whisper_wake_pack.lock().unwrap().clone();
+        let phrases = self.runtime.ctx.settings.get().custom_wake_phrases;
+        WakeCatalog::resolve(
+            &self.wake_catalog,
+            &self.wake_reload_generation,
+            CatalogInputs { generation, base, pack, phrases },
         )
     }
 
@@ -462,16 +513,10 @@ impl quack_agent::state::WakeToolBackend for QuackWakeBackend {
 mod tests {
     use super::*;
 
-    #[test]
-    fn enrollment_keeps_selected_whisper_custom_and_recorded_phrases() {
-        let dir = tempfile::tempdir().unwrap();
-        let presets_dir = dir.path().join("presets");
-        std::fs::create_dir(&presets_dir).unwrap();
-        let whispered = "Hello Computer";
-        let whisper_id = wakeword::custom_phrase_id(whispered);
-        let probe = wakeword::WhisperPhraseProbe {
-            id: whisper_id.clone(),
-            phrase: whispered.into(),
+    fn test_probe(id: &str, phrase: &str) -> wakeword::WhisperPhraseProbe {
+        wakeword::WhisperPhraseProbe {
+            id: id.into(),
+            phrase: phrase.into(),
             language_hint: Some("en".into()),
             dims: 16,
             n_bins: 5,
@@ -481,7 +526,57 @@ mod tests {
             sens_delta: 0.25,
             bias: -0.25,
             weights: vec![0.1; 16],
+        }
+    }
+
+    #[test]
+    fn wake_catalog_stays_stable_between_refreshes_and_tracks_new_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pack = wakeword::WhisperWakePack {
+            dir: dir.path().to_owned(),
+            encoder_path: dir.path().join("test.onnx"),
+            neg_bank_path: None,
+            presets_dir: dir.path().to_owned(),
+            adapted_dir: None,
         };
+        let cache = Mutex::new(None);
+        let generation = AtomicU64::new(0);
+        let resolve = |base, pack, phrases| {
+            WakeCatalog::resolve(&cache, &generation, CatalogInputs {
+                generation: generation.load(Ordering::Acquire),
+                base,
+                pack: Some(pack),
+                phrases,
+            })
+        };
+        let probe = dir.path().join("test_catalog.qwake");
+        test_probe("test_catalog", "Test Catalog").save_atomic(&probe).unwrap();
+        let first = resolve(vec![], pack.clone(), vec![]);
+        assert_eq!(first.len(), 1);
+        // A repaint during a pack replacement must not read a half-written preset.
+        std::fs::remove_file(&probe).unwrap();
+        assert_eq!(resolve(vec![], pack.clone(), vec![]), first);
+        generation.fetch_add(1, Ordering::AcqRel);
+        assert!(resolve(vec![], pack.clone(), vec![]).is_empty());
+        assert_eq!(resolve(first.clone(), pack.clone(), vec![]), first);
+        assert!(resolve(vec![], pack.clone(), vec![]).is_empty());
+        pack.presets_dir = dir.path().join("second");
+        std::fs::create_dir(&pack.presets_dir).unwrap();
+        for id in ["alpha", "beta"] {
+            test_probe(id, id).save_atomic(&pack.presets_dir.join(format!("{id}.qwake"))).unwrap();
+        }
+        assert_eq!(resolve(vec![], pack.clone(), vec![])[0].id, "alpha");
+        assert_eq!(resolve(vec![], pack, vec!["beta".into()])[0].id, "beta");
+    }
+
+    #[test]
+    fn enrollment_keeps_selected_whisper_custom_and_recorded_phrases() {
+        let dir = tempfile::tempdir().unwrap();
+        let presets_dir = dir.path().join("presets");
+        std::fs::create_dir(&presets_dir).unwrap();
+        let whispered = "Hello Computer";
+        let whisper_id = wakeword::custom_phrase_id(whispered);
+        let probe = test_probe(&whisper_id, whispered);
         probe
             .save_atomic(&presets_dir.join(format!("{whisper_id}.qwake")))
             .unwrap();
