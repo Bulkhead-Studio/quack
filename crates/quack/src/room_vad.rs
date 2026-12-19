@@ -169,6 +169,7 @@ impl Stream {
         mut samples: &[i16],
         floor: f32,
         playback: bool,
+        tts_harmonic: bool,
         noisy_room: bool,
         min_speech_ms: u32,
         mut update: VadFrameUpdate,
@@ -198,7 +199,7 @@ impl Stream {
                     floor
                 };
                 update.barge_in_threshold_dbfs = Some(gate);
-                if playback {
+                if tts_harmonic {
                     let voiced = rms >= gate && periodic(&self.pending);
                     self.evidence.periodic =
                         (self.evidence.periodic << 1 | u8::from(voiced)) & 0b1_1111;
@@ -361,12 +362,14 @@ impl RoomVad {
             mode,
             RefineMode::Armed { tts: true } | RefineMode::MediaBargeIn
         );
+        let tts_harmonic = matches!(mode, RefineMode::Armed { tts: true });
         let followup = matches!(mode, RefineMode::Followup { .. });
         if let Some(stream) = self.stream.as_mut() {
             if let Some(mut verified) = stream.feed(
                 samples,
                 floor,
                 playback_guards,
+                tts_harmonic,
                 noisy_room,
                 MIN_SPEECH_MS,
                 update,

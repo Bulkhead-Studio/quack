@@ -214,6 +214,7 @@ fn slide_native_revision_deadline(
 
 fn local_realtime_config_fingerprint(
     ai_cfg: &quack_agent::RuntimeAiConfig,
+    api_key_env: &str,
     resolved_api_key: Option<&str>,
 ) -> String {
     let (lan, loopback, tailscale) = ai_cfg.effective_realtime_lan_policy();
@@ -228,7 +229,7 @@ fn local_realtime_config_fingerprint(
         ai_cfg.local_realtime.use_shared_server,
         ai_cfg.effective_realtime_base_url(),
         ai_cfg.local_realtime.model.trim(),
-        ai_cfg.local_realtime.api_key_env.trim(),
+        api_key_env.trim(),
         key_hash,
         lan,
         loopback,
@@ -2431,11 +2432,7 @@ impl QuackApplianceController {
         let pref = self.effective_voice_provider_preference();
         let ai_cfg = self.effective_runtime_ai_config();
         let local_realtime_url = ai_cfg.effective_realtime_base_url();
-        let api_key_env = if !self.voice_cfg.local_realtime.api_key_env.trim().is_empty() {
-            self.voice_cfg.local_realtime.api_key_env.as_str()
-        } else {
-            ai_cfg.local_realtime.api_key_env.as_str()
-        };
+        let api_key_env = self.voice_cfg.local_realtime.api_key_env.as_str();
         let local_realtime_key = Self::resolve_local_voice_api_key(
             &self.state_dir,
             &ai_cfg.local_server.base_url,
@@ -2443,8 +2440,11 @@ impl QuackApplianceController {
             &[local_realtime_url.as_str()],
             api_key_env,
         );
-        let local_fp =
-            local_realtime_config_fingerprint(&ai_cfg, local_realtime_key.as_deref());
+        let local_fp = local_realtime_config_fingerprint(
+            &ai_cfg,
+            api_key_env,
+            local_realtime_key.as_deref(),
+        );
         let local_cfg_changed = if let Ok(mut prev) = self.local_ai_config_fingerprint.lock() {
             let changed = prev.as_deref().is_some_and(|old| old != local_fp);
             *prev = Some(local_fp);
@@ -4491,6 +4491,9 @@ impl QuackApplianceController {
                         // onset can retire an ungrounded response from older noise.
                         pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                         admission = Admission::Pending;
+                        native_revision_until = None;
+                        native_revision_cap = None;
+                        last_input_transcript_at = None;
                         action
                     }
                     action => action,
@@ -4527,6 +4530,9 @@ impl QuackApplianceController {
                             // Expire speculative actions on schedule without cutting off
                             // approved playback or disabling a real interruption.
                             admission = Admission::Noise;
+                            native_revision_until = None;
+                            native_revision_cap = None;
+                            last_input_transcript_at = None;
                             pending_recognition.close_after_playback = Some(reason);
                             post_eos_response_deadline = None;
                             continue;
@@ -5477,6 +5483,8 @@ impl QuackApplianceController {
                                     }
                                     self_echo_suppressed_in_turn = true;
                                     post_eos_response_deadline = None;
+                                    native_revision_until = None;
+                                    native_revision_cap = None;
                                     last_input_transcript_at = None;
                                     saw_user_input_transcript = false;
                                     saw_input_transcript_bg.store(false, Ordering::Release);
@@ -5645,7 +5653,8 @@ impl QuackApplianceController {
                                 // A native handoff can land mid-correction. Keep proposed
                                 // effects behind the final ASR for one bounded revision
                                 // window. Explicit handoffs without ASR stay immediate.
-                                if quack_agent::voice::spoken::may_be_revised(&heard)
+                                if admission == Admission::NativeRequest
+                                    && quack_agent::voice::spoken::may_be_revised(&heard)
                                     && native_revision_until.is_none()
                                 {
                                     let now = tokio::time::Instant::now();
@@ -5747,6 +5756,8 @@ impl QuackApplianceController {
                                     }
                                     self_echo_suppressed_in_turn = true;
                                     post_eos_response_deadline = None;
+                                    native_revision_until = None;
+                                    native_revision_cap = None;
                                     last_input_transcript_at = None;
                                     saw_user_input_transcript = false;
                                     saw_input_transcript_bg.store(false, Ordering::Release);
@@ -17376,6 +17387,22 @@ mod capture_tests {
         // >= REVISION_WAIT_MS already elapsed since last word -> zero extra wait (None).
         let t_late = t0 + wait + Duration::from_millis(25);
         assert_eq!(compute_native_revision_deadline(t_late, Some(t0)), None);
+
+        // Non-NativeRequest delegated prefix (e.g. follow-up aside containing a revisable keyword)
+        // resolves to Pending so `InputDelegated` must NOT arm revision state.
+        let aside = "She put the timer on the table";
+        assert!(quack_agent::voice::spoken::may_be_revised(aside));
+        let aside_adm = quack_agent::voice::room::Admission::delegated_prefix(
+            aside,
+            &["en".to_string()],
+            true,
+            false,
+        );
+        assert_eq!(
+            aside_adm,
+            quack_agent::voice::room::Admission::Pending,
+            "third-person follow-up aside must resolve to Pending, not NativeRequest"
+        );
     }
 
     #[cfg(feature = "qa")]

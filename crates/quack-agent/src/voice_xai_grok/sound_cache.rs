@@ -141,7 +141,15 @@ impl GrokSoundIntroCache {
         if let Some(pcm) = self.memory.lock().unwrap().get(&key) {
             return Some(pcm);
         }
-        let path = self.clip_path(norm_voice, &key.1)?;
+        let root = self.root_dir()?;
+        if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_dir()) {
+            return None;
+        }
+        let voice_dir = root.join(norm_voice);
+        if !std::fs::symlink_metadata(&voice_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return None;
+        }
+        let path = voice_dir.join(format!("{}.pcm24", sha256_hex(&key.1)));
         let meta = std::fs::symlink_metadata(&path).ok()?;
         if !meta.file_type().is_file() {
             return None;

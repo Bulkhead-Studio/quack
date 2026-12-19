@@ -10,7 +10,7 @@ Target hardware: a Linux ARM64 touchscreen appliance running Debian 13 with `mes
 
 ```sh
 ./packaging/wake-pack/build-whisper-wake-pack.sh out/whisper-wake
-WHISPER_WAKE_PACK=out/whisper-wake ./tools/release/build-bundle.sh <version>
+WHISPER_WAKE_PACK=out/whisper-wake ./tools/release/build-bundle.sh [version]
 scp out/release/quack-<version>-arm64.tar.gz root@<device>:/var/tmp/
 ssh root@<device>
 cd /var/tmp && tar xzf quack-<version>-arm64.tar.gz && cd quack-<version>-arm64

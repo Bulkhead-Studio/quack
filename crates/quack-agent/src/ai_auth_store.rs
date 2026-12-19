@@ -347,13 +347,17 @@ pub fn disconnect_provider_credential(
     unit_id: Option<&str>,
 ) -> Result<AiAuthFlockRevision, String> {
     let uid = normalize_unit_id(state_dir, unit_id);
-    with_ai_auth_transaction(state_dir, |store| {
+    let rev = with_ai_auth_transaction(state_dir, |store| {
         let rev = next_monotonic_revision(store, &uid);
         store.providers.remove(provider_id);
         store.tombstones.insert(provider_id.to_string(), rev.clone());
         store.provider_revisions.insert(provider_id.to_string(), rev.clone());
         Ok((true, rev))
-    })
+    })?;
+    if provider_id == "xai_oauth" {
+        crate::voice_xai_grok::clear_cached_xai_client_secret();
+    }
+    Ok(rev)
 }
 
 /// Atomically compare-and-swap a completed OAuth refresh against the grant observed before the

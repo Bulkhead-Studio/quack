@@ -733,6 +733,10 @@ const SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES: usize = 8;
 /// Rolling pre-speech raw PCM pre-roll (`16 × 20 ms = 320 ms`) buffered while
 /// [`ListeningAudioGate`] sends digital silence (`0i16`) during pre-speech ambient noise.
 const PRE_SPEECH_PREROLL_FRAMES: usize = 16;
+/// Extended pre-roll ceiling (`32 × 20 ms = 640 ms`) when `push_wake_preroll` supplies up to
+/// 28 frames (`560 ms`) of WhisperWake chatter-backoff pre-roll plus `PRE_SPEECH_WARMUP_FRAMES`
+/// (`3` frames = `60 ms`), so opening post-wake command syllables never get truncated.
+const WAKE_PREROLL_MAX_FRAMES: usize = 32;
 /// Initial frames (`3 × 20 ms = 60 ms`) after `reset()` kept in the pre-roll ring before
 /// pre-speech onset unlocking, matching `WakeVadGate` so `earshot` GRU cold-start never leaks
 /// noise while real speech at `t=0` is preserved in the `320 ms` ring and flushed intact.
@@ -802,6 +806,7 @@ enum ListeningAudioGate {
     PreSpeechBuffering {
         warmup_remaining: usize,
         preroll: VecDeque<CaptureFrame>,
+        preroll_cap: usize,
     },
     UnconfirmedTransient {
         trailing_nonspeech: usize,
@@ -831,6 +836,7 @@ impl ListeningAudioGate {
         Self::PreSpeechBuffering {
             warmup_remaining: PRE_SPEECH_WARMUP_FRAMES,
             preroll: VecDeque::with_capacity(PRE_SPEECH_PREROLL_FRAMES),
+            preroll_cap: PRE_SPEECH_PREROLL_FRAMES,
         }
     }
 
@@ -839,10 +845,18 @@ impl ListeningAudioGate {
     }
 
     /// Hold trailing wake audio inside `PreSpeechBuffering` without emitting raw `"Quack"` PCM
-    /// before post-wake speech opens the gate.
+    /// before post-wake speech opens the gate. Raises the ring ceiling to
+    /// `WAKE_PREROLL_MAX_FRAMES` (`32` frames = `640 ms`) so WhisperWake's `28`-frame (`560 ms`)
+    /// pre-roll plus `3`-frame warmup survives intact.
     fn push_wake_preroll(&mut self, frame: &CaptureFrame) {
-        if let Self::PreSpeechBuffering { preroll, .. } = self {
-            Self::push_ring(preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+        if let Self::PreSpeechBuffering {
+            preroll,
+            preroll_cap,
+            ..
+        } = self
+        {
+            *preroll_cap = WAKE_PREROLL_MAX_FRAMES;
+            Self::push_ring(preroll, frame, *preroll_cap);
         }
     }
 
@@ -1005,10 +1019,11 @@ impl ListeningAudioGate {
             Self::PreSpeechBuffering {
                 warmup_remaining,
                 preroll,
+                preroll_cap,
             } => {
                 if *warmup_remaining > 0 {
                     *warmup_remaining -= 1;
-                    Self::push_ring(preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+                    Self::push_ring(preroll, frame, *preroll_cap);
                     return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
                 }
                 if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
@@ -1029,7 +1044,7 @@ impl ListeningAudioGate {
                     };
                     return Self::flush_or_raw(flushed);
                 }
-                Self::push_ring(preroll, frame, PRE_SPEECH_PREROLL_FRAMES);
+                Self::push_ring(preroll, frame, *preroll_cap);
                 ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
             }
             Self::UnconfirmedTransient {
@@ -1061,6 +1076,7 @@ impl ListeningAudioGate {
                 *self = Self::PreSpeechBuffering {
                     warmup_remaining: 0,
                     preroll,
+                    preroll_cap: PRE_SPEECH_PREROLL_FRAMES,
                 };
                 ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
             }
@@ -11486,7 +11502,8 @@ mod tests {
         let steady_noise = audio::VadFrameUpdate {
             peak_prob: 0.08,
             // Even while NeuralVad's 250 ms hangover keeps `voice_active` true, `chunk_voiced=false`
-            // with `peak_prob < 0.20` and steady ambient RMS must fast-gate at 240 ms.
+            // with `peak_prob < 0.20` and steady ambient RMS in a noisy room (> -42 dBFS) must
+            // fast-gate after 360 ms (18 raw frames).
             voice_active: true,
             sustained_speech_ms: 0,
             ..Default::default()
@@ -11572,6 +11589,28 @@ mod tests {
             ),
             ListeningGateOutput::Zeroed(_)
         ));
+
+        // (a3) Pushing 28 WhisperWake pre-roll frames (560 ms) followed by 3 warmup frames +
+        //      immediate speech onset flushes all 28 wake frames + 3 warmup frames intact (31 total)
+        //      without truncating at PRE_SPEECH_PREROLL_FRAMES (16).
+        let mut wake_gate = ListeningAudioGate::new();
+        for idx in 0..28u64 {
+            wake_gate.push_wake_preroll(&mk_frame(idx, 1200));
+        }
+        for idx in 28..(28 + PRE_SPEECH_WARMUP_FRAMES as u64) {
+            assert!(matches!(
+                wake_gate.process_with_noise_floor(&mk_frame(idx, 3500), voiced, true, kitchen_floor_dbfs),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        match wake_gate.process_with_noise_floor(&mk_frame(31, 4000), voiced, true, kitchen_floor_dbfs) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                assert_eq!(flushed.len(), 28 + PRE_SPEECH_WARMUP_FRAMES);
+                assert_eq!(flushed.first().unwrap().index, 0);
+                assert_eq!(flushed.last().unwrap().index, 30);
+            }
+            other => panic!("expected full 28-frame wake pre-roll + warmup flush, got {other:?}"),
+        }
 
         // (c) Mid-tail resumed speech inside 760 ms correction window flushes
         //     7-frame (140 ms) raw lookback cleanly and does not hit local commit boundary.

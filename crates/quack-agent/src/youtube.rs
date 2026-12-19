@@ -7632,9 +7632,10 @@ pub(crate) async fn query_web_remix_studio_tracks(
     let query_lower = q.to_lowercase();
     let query_tokens = tokenize_music_query(q);
 
-    // Skip the extra `/youtubei/v1/browse` HTTP RTT ONLY when direct search already
-    // returned complete studio (`is_atv`) song candidate(s) that pass catalog selection.
-    let has_complete_direct_atv = {
+    // Skip the extra `/youtubei/v1/browse` HTTP RTT ONLY when an album browse is even
+    // available and direct search already returned complete studio (`is_atv`) song
+    // candidate(s) that pass catalog selection.
+    let has_complete_direct_atv = !album_hints.is_empty() && {
         let mut direct_atv: Vec<WebRemixCandidate> = candidates
             .iter()
             .filter(|cand| {

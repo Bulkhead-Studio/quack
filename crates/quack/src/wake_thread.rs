@@ -124,15 +124,32 @@ impl WakeVadGate {
         self.media_voiced_ms = 0;
     }
 
+    pub fn is_warmed_up(&self) -> bool {
+        self.warmup_frames_left == 0
+    }
+
     pub fn feed(&mut self, samples: &[i16]) -> bool {
-        self.feed_with_media(samples, false)
+        self.feed_with_playback(samples, false, false)
     }
 
     /// Feeds one pre-AGC2 capture frame with awareness of active external media playback.
-    /// When `external_media_playing` is `true`, tracks low-level media bleed and requires fresh
-    /// `onset_energy_ok` to re-arm bounded (`<= 260 ms`) neural hangover so continuous `-45 dBFS`
-    /// dialogue bleed never self-latches while overlaid wake speech still opens cleanly.
+    /// When `external_media_playing` is `true`, freezes downward noise-floor adaptation, tracks
+    /// low-level media bleed, and requires fresh `onset_energy_ok` to re-arm bounded (`<= 260 ms`)
+    /// neural hangover so continuous `-45 dBFS` dialogue bleed never self-latches while overlaid
+    /// wake speech still opens cleanly.
     pub fn feed_with_media(&mut self, samples: &[i16], external_media_playing: bool) -> bool {
+        self.feed_with_playback(samples, external_media_playing, external_media_playing)
+    }
+
+    /// Feeds one capture frame while optionally freezing downward noise-floor adaptation
+    /// (`freeze_floor_down = true` during `MicMode::Stream` / TTS / Sound Packs / external media)
+    /// so WebRTC AEC3 silence squelch (`-55..-60 dBFS`) never collapses a kitchen noise floor.
+    pub fn feed_with_playback(
+        &mut self,
+        samples: &[i16],
+        external_media_playing: bool,
+        freeze_floor_down: bool,
+    ) -> bool {
         if external_media_playing != self.media_mode {
             self.media_mode = external_media_playing;
             let mut cfg = audio::VadConfig::for_wake_gate();
@@ -146,7 +163,11 @@ impl WakeVadGate {
         }
         let frame_ms = ((samples.len() as u64 * 1000) / audio::CAPTURE_RATE as u64) as u32;
         let frame_rms_dbfs = audio::Level::of(samples).rms_dbfs;
-        let update = self.vad.feed(samples);
+        let update = if freeze_floor_down {
+            self.vad.feed_during_playback(samples)
+        } else {
+            self.vad.feed(samples)
+        };
         if self.warmup_frames_left > 0 {
             self.warmup_frames_left -= 1;
             self.speech_streak_frames = 0;
@@ -891,6 +912,7 @@ pub fn spawn(
             let mut stop_was_on = false;
             let mut barge_in = MediaBargeInGuard::new();
             let mut wake_vad = WakeVadGate::new();
+            let mut idle_ambient_floor_dbfs: Option<f32> = None;
             let mut utterance_rms = UtterancePeakRms::new();
             let mut last_sensitivity: Option<crate::settings::WakeSensitivity> = None;
             let mut stream_audio_ms: Option<u64> = None;
@@ -986,12 +1008,9 @@ pub fn spawn(
                     utterance_rms.clear();
                 } else if mode == MicMode::Wake && mic.local_barge_in_enabled() {
                     let barge_epoch = mic.local_barge_in_epoch();
-                    let ambient_floor = if detector.is_some() {
-                        wake_vad.noise_floor_dbfs()
-                    } else {
-                        mic.ambient_noise_floor_dbfs()
-                            .unwrap_or_else(|| wake_vad.noise_floor_dbfs())
-                    };
+                    let ambient_floor = idle_ambient_floor_dbfs
+                        .or_else(|| mic.ambient_noise_floor_dbfs())
+                        .unwrap_or_else(|| wake_vad.noise_floor_dbfs());
                     if let Some((peak_prob, sustained_ms, preroll)) =
                         barge_in.feed(barge_epoch, &frame, ambient_floor)
                     {
@@ -1041,8 +1060,20 @@ pub fn spawn(
                         let frame_rms_dbfs = frame.level.rms_dbfs;
                         utterance_rms.push(frame_rms_dbfs);
                         let utterance_rms_dbfs = utterance_rms.peak_dbfs();
-                        let wake_vad_open = wake_vad.feed(&frame.samples);
+                        let ext_media = mic.external_media_playing();
+                        let local_barge = mic.local_barge_in_enabled();
+                        let wake_vad_open = wake_vad.feed_with_playback(
+                            &frame.samples,
+                            ext_media,
+                            local_barge || ext_media,
+                        );
                         let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
+                        if !local_barge && !ext_media && wake_vad.is_warmed_up() {
+                            idle_ambient_floor_dbfs = Some(noise_floor_dbfs);
+                            if frame.index % 10 == 0 {
+                                mic.set_ambient_noise_floor_dbfs(noise_floor_dbfs);
+                            }
+                        }
                         let result = d.feed(&frame.samples);
                         recent.push_back(frame);
                         if recent.len() > PRE_ROLL_FRAMES {
@@ -1119,7 +1150,9 @@ pub fn spawn(
                         let frame_rms_dbfs = frame.level.rms_dbfs;
                         utterance_rms.push(frame_rms_dbfs);
                         let utterance_rms_dbfs = utterance_rms.peak_dbfs();
-                        let wake_vad_open = wake_vad.feed(&frame.samples);
+                        let ext_media = mic.external_media_playing();
+                        let wake_vad_open =
+                            wake_vad.feed_with_playback(&frame.samples, ext_media, true);
                         let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
                         let mut rewake = None;
                         if let Some(d) = &mut detector {
@@ -1344,6 +1377,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
             let mut snooze_was_on = false;
             let mut barge_in = MediaBargeInGuard::new();
             let mut wake_vad = WakeVadGate::new();
+            let mut idle_ambient_floor_dbfs: Option<f32> = None;
             let mut utterance_rms = UtterancePeakRms::new();
             let mut stream_audio_ms: Option<u64> = None;
             let mut pre_roll_limit = manager
@@ -1550,14 +1584,30 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         || stop_on
                         || speech_gate.is_some()
                         || telemetry.is_some());
+                let local_barge_active = mic.local_barge_in_enabled();
+                let freeze_floor_down =
+                    mode == MicMode::Stream || local_barge_active || external_media_playing;
                 let wake_vad_open = if run_wake_vad {
                     // Feed clean post-AEC3 pre-AGC2 audio to WakeVadGate so AGC2's +24 dB quiet-room
                     // gain never lifts fridge/fan ambience above the VAD noise floor ceiling, while
-                    // relaxing SNR margins when active media playback elevates the ambient floor.
-                    let open = wake_vad.feed_with_media(&wake_samples, external_media_playing);
+                    // freezing downward floor adaptation during Stream/TTS/Sound Pack playback so
+                    // AEC3 squelch never collapses the idle ambient floor before MediaBargeInGuard arms.
+                    let open = wake_vad.feed_with_playback(
+                        &wake_samples,
+                        external_media_playing,
+                        freeze_floor_down,
+                    );
                     utterance_rms.push(frame.level.rms_dbfs);
-                    if mode == MicMode::Wake && frame.index % 10 == 0 {
-                        mic.set_ambient_noise_floor_dbfs(wake_vad.noise_floor_dbfs());
+                    if mode == MicMode::Wake
+                        && !local_barge_active
+                        && !external_media_playing
+                        && wake_vad.is_warmed_up()
+                    {
+                        let floor = wake_vad.noise_floor_dbfs();
+                        idle_ambient_floor_dbfs = Some(floor);
+                        if frame.index % 10 == 0 {
+                            mic.set_ambient_noise_floor_dbfs(floor);
+                        }
                     }
                     open
                 } else {
@@ -1741,12 +1791,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 } else {
                     if mode == MicMode::Wake && mic.local_barge_in_enabled() {
                         let barge_epoch = mic.local_barge_in_epoch();
-                        let ambient_floor = if run_wake_vad {
-                            wake_vad.noise_floor_dbfs()
-                        } else {
-                            mic.ambient_noise_floor_dbfs()
-                                .unwrap_or_else(|| wake_vad.noise_floor_dbfs())
-                        };
+                        let ambient_floor = idle_ambient_floor_dbfs
+                            .or_else(|| mic.ambient_noise_floor_dbfs())
+                            .unwrap_or_else(|| wake_vad.noise_floor_dbfs());
                         if let Some((peak_prob, sustained_ms, preroll)) =
                             barge_in.feed(barge_epoch, &frame, ambient_floor)
                         {
@@ -4301,6 +4348,67 @@ mod tests {
             (guard.vad.noise_floor_dbfs() - -48.0).abs() < 0.01,
             "bumped epoch must re-seed fresh ambient floor (-48 dBFS), got {}",
             guard.vad.noise_floor_dbfs()
+        );
+
+        // End-to-end WakeVadGate playback-freeze lifecycle:
+        // noisy -34 dBFS idle -> Stream/TTS AEC3 squelch (freeze_floor_down=true) -> Sound Pack #1
+        // epoch 1 -> Sound Pack #1 squelch -> Sound Pack #2 epoch 2 preserves >= -36 dBFS,
+        // and returning to quiet idle Wake (freeze_floor_down=false) drops back to <= -52 dBFS.
+        let mut wake_vad = WakeVadGate::new();
+        let mut s: u64 = 0x2026_1219_aabb_ccdd;
+        let mut next_kitchen_pcm = || -> Vec<i16> {
+            (0..audio::FRAME_SAMPLES)
+                .map(|_| {
+                    s ^= s >> 12;
+                    s ^= s << 25;
+                    s ^= s >> 27;
+                    let u = ((s.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32
+                        / (1u64 << 24) as f32)
+                        * 2.0
+                        - 1.0;
+                    (u * 1135.0).round() as i16
+                })
+                .collect()
+        };
+        for _ in 0..80 {
+            let pcm = next_kitchen_pcm();
+            let _ = wake_vad.feed_with_playback(&pcm, false, false);
+        }
+        assert!(wake_vad.is_warmed_up());
+        let idle_kitchen_floor = wake_vad.noise_floor_dbfs();
+        assert!(
+            idle_kitchen_floor >= -36.0 && idle_kitchen_floor <= -31.0,
+            "expected idle kitchen floor near -34 dBFS, got {idle_kitchen_floor:.2}"
+        );
+        // Simulate MicMode::Stream TTS intro AEC3 squelch (40 frames = 800 ms of digital silence).
+        for _ in 0..40 {
+            let _ = wake_vad.feed_with_playback(&silence.samples, false, true);
+        }
+        assert!(
+            (wake_vad.noise_floor_dbfs() - idle_kitchen_floor).abs() < 0.05,
+            "freeze_floor_down=true during Stream/TTS must hold kitchen floor ({idle_kitchen_floor:.2}), got {:.2}",
+            wake_vad.noise_floor_dbfs()
+        );
+        // Arm Sound Pack #1 (epoch 3) and Sound Pack #2 (epoch 4) across AEC3 squelch.
+        assert!(guard.feed(3, &silence, wake_vad.noise_floor_dbfs()).is_none());
+        assert!((guard.vad.noise_floor_dbfs() - idle_kitchen_floor).abs() < 0.05);
+        for _ in 0..40 {
+            let _ = wake_vad.feed_with_playback(&silence.samples, false, true);
+        }
+        assert!(guard.feed(4, &silence, wake_vad.noise_floor_dbfs()).is_none());
+        assert!(
+            (guard.vad.noise_floor_dbfs() - idle_kitchen_floor).abs() < 0.05,
+            "back-to-back Sound Pack epoch 4 must keep frozen kitchen floor, got {:.2}",
+            guard.vad.noise_floor_dbfs()
+        );
+        // Returning to quiet idle MicMode::Wake (freeze_floor_down=false) adapts back down cleanly.
+        for _ in 0..80 {
+            let _ = wake_vad.feed_with_playback(&silence.samples, false, false);
+        }
+        assert!(
+            wake_vad.noise_floor_dbfs() <= -52.0,
+            "returning to quiet idle Wake must adapt floor back down, got {:.2}",
+            wake_vad.noise_floor_dbfs()
         );
     }
 }

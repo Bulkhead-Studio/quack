@@ -2038,7 +2038,7 @@ impl QuackUiDriver {
             let mut frame_idx: u64 = 0;
 
             if let Some(ref mut mgr) = wake_mgr {
-                let pre_roll_cap = mgr.recommended_pre_roll_frames().clamp(1, 24);
+                let pre_roll_cap = mgr.recommended_pre_roll_frames().clamp(1, 28);
                 let mut recent: std::collections::VecDeque<audio::CaptureFrame> =
                     std::collections::VecDeque::with_capacity(pre_roll_cap + 1);
                 for raw_chunk in room_pcm.chunks(audio::FRAME_SAMPLES) {
