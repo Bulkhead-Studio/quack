@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender as ChanSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -417,8 +417,11 @@ pub struct MicControl {
     stop: AtomicBool,
     /// The offline `"Snooze"` quick-phrase detector runs strictly in `Phase::Ringing`.
     snooze: AtomicBool,
-    /// Post-AEC3 local neural-VAD barge-in runs in `MicMode::Wake` during active Sound Packs.
-    local_barge_in: AtomicBool,
+    /// Post-AEC3 local neural-VAD barge-in arming epoch in `MicMode::Wake` during active Sound Packs
+    /// (`0` = disarmed; monotonic nonzero value bumped on every `QuackSoundStarted` so back-to-back
+    /// clips always get a fresh 650 ms grace period and fresh ambient noise floor seed).
+    local_barge_in_epoch: AtomicU64,
+    next_local_barge_in_epoch: AtomicU64,
     /// True while AirPlay / Music / YouTube playback is active (used by wake-thread MWW bypass).
     external_media_playing: AtomicBool,
     /// A wake word sensitivity to apply before the next frame (0: none; 1 + the stepper's -1..=1).
@@ -445,7 +448,10 @@ impl std::fmt::Debug for MicControl {
             .field("mode", &self.mode())
             .field("stop", &self.stop_listening())
             .field("snooze", &self.snooze_listening())
-            .field("local_barge_in", &self.local_barge_in.load(Ordering::Acquire))
+            .field(
+                "local_barge_in_epoch",
+                &self.local_barge_in_epoch.load(Ordering::Acquire),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -499,13 +505,49 @@ impl MicControl {
         self.snooze_manager.lock().ok().and_then(|mut g| g.take())
     }
 
+    fn allocate_barge_in_epoch(&self) -> u64 {
+        loop {
+            let next = self
+                .next_local_barge_in_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            if next != 0 {
+                return next;
+            }
+        }
+    }
+
     /// Arms or disarms local post-AEC3 neural-VAD barge-in during `MediaPlaying` (`MicMode::Wake`).
+    /// Calling `set_local_barge_in(true)` while already armed keeps the active epoch unchanged.
     pub fn set_local_barge_in(&self, on: bool) {
-        self.local_barge_in.store(on, Ordering::Release);
+        if !on {
+            self.local_barge_in_epoch.store(0, Ordering::Release);
+            return;
+        }
+        if self.local_barge_in_epoch.load(Ordering::Acquire) == 0 {
+            let epoch = self.allocate_barge_in_epoch();
+            let _ = self.local_barge_in_epoch.compare_exchange(
+                0,
+                epoch,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// Bumps the active media barge-in epoch so a new Sound Pack clip always starts a fresh
+    /// 650 ms AEC3 settle grace and re-seeds the live ambient noise floor.
+    pub fn rearm_local_barge_in(&self) {
+        let epoch = self.allocate_barge_in_epoch();
+        self.local_barge_in_epoch.store(epoch, Ordering::Release);
     }
 
     pub fn local_barge_in_enabled(&self) -> bool {
-        self.local_barge_in.load(Ordering::Acquire)
+        self.local_barge_in_epoch.load(Ordering::Acquire) != 0
+    }
+
+    pub fn local_barge_in_epoch(&self) -> u64 {
+        self.local_barge_in_epoch.load(Ordering::Acquire)
     }
 
     /// Updates whether external media (AirPlay / Music / YouTube) is actively playing.
@@ -702,11 +744,13 @@ const POST_SPEECH_CONFIRM_MS: u32 = 120;
 /// confirmed speech before [`ListeningAudioGate`] switches room noise to comfort noise when
 /// trailing audio has borderline voice probability or energy (`prob >= 0.20` or `rms > floor + 3 dB`).
 const POST_SPEECH_HOLD_FRAMES: usize = 28;
-/// Shorter post-speech raw hold (`12 × 20 ms = 240 ms`) when consecutive trailing frames are
-/// unambiguous steady ambient noise (`!chunk_voiced && prob < 0.20 && rms <= noise_floor + 3 dB`),
-/// cutting ~320 ms of noisy-kitchen EOS drag while preserving soft trailing consonants up to 560 ms
-/// and keeping the 140 ms lookback / 760 ms spoken-correction window intact.
-const POST_SPEECH_FAST_GATE_NOISE_FRAMES: usize = 12;
+/// Shorter post-speech raw hold (`18 × 20 ms = 360 ms`) in noisy rooms (`noise_floor > -42 dBFS`)
+/// when consecutive trailing frames are unambiguous steady ambient noise
+/// (`!chunk_voiced && prob < 0.20 && rms <= noise_floor + 3 dB`), cutting 200 ms of noisy-kitchen
+/// EOS drag while keeping a 760 ms spoken-correction pause strictly below the 450 ms downstream
+/// server-VAD cutoff (`760 - (64 + 360) = 336 ms`) and leaving quiet rooms at the full 560 ms hold.
+const POST_SPEECH_FAST_GATE_MIN_NOISE_FLOOR_DBFS: f32 = -42.0;
+const POST_SPEECH_FAST_GATE_NOISE_FRAMES: usize = 18;
 const POST_SPEECH_FAST_GATE_MAX_PROB: f32 = 0.20;
 const POST_SPEECH_FAST_GATE_MARGIN_DB: f32 = 3.0;
 /// Shorter trailing raw hold (`10 × 20 ms = 200 ms`) for unconfirmed (`< 120 ms`) transients
@@ -1033,9 +1077,11 @@ impl ListeningAudioGate {
                 }
                 *trailing_nonspeech = trailing_nonspeech.saturating_add(1);
                 let rms_dbfs = frame.level.rms_dbfs;
-                let is_unambiguous_noise = !chunk_voiced
+                let is_noisy_room = noise_floor_dbfs.is_finite()
+                    && noise_floor_dbfs > POST_SPEECH_FAST_GATE_MIN_NOISE_FLOOR_DBFS;
+                let is_unambiguous_noise = is_noisy_room
+                    && !chunk_voiced
                     && update.peak_prob < POST_SPEECH_FAST_GATE_MAX_PROB
-                    && noise_floor_dbfs.is_finite()
                     && !rms_dbfs.is_nan()
                     && rms_dbfs <= noise_floor_dbfs + POST_SPEECH_FAST_GATE_MARGIN_DB;
                 if is_unambiguous_noise {
@@ -1044,7 +1090,7 @@ impl ListeningAudioGate {
                     *unambiguous_noise_frames = 0;
                 }
                 if *trailing_nonspeech <= POST_SPEECH_HOLD_FRAMES
-                    && *unambiguous_noise_frames < POST_SPEECH_FAST_GATE_NOISE_FRAMES
+                    && *unambiguous_noise_frames <= POST_SPEECH_FAST_GATE_NOISE_FRAMES
                 {
                     return ListeningGateOutput::Raw;
                 }
@@ -2120,6 +2166,9 @@ impl Core {
                     }
                 }
                 self.sync_mic_guards();
+                if self.d.mic.local_barge_in_enabled() {
+                    self.d.mic.rearm_local_barge_in();
+                }
             }
             CoreEvent::QuackPackReady { subject, title } => {
                 let norm = quack_agent::state::normalize_subject(&subject);
@@ -8078,7 +8127,12 @@ mod tests {
         for idx in 0..60u64 {
             let f = next_kitchen(idx);
             let upd = kitchen_vad.feed(&f.samples);
-            let out = kitchen_gate.process(&f, upd);
+            let out = kitchen_gate.process_with_noise_floor(
+                &f,
+                upd,
+                kitchen_vad.last_chunk_voiced(),
+                kitchen_vad.noise_floor_dbfs(),
+            );
             if idx >= 40 && matches!(out, ListeningGateOutput::Zeroed(_)) {
                 steady_pre_zeroed += 1;
             }
@@ -8115,7 +8169,14 @@ mod tests {
                 index: frame_idx,
             };
             let upd = kitchen_vad.feed(&f.samples);
-            if let ListeningGateOutput::FlushWithPreRoll(preroll) = kitchen_gate.process(&f, upd) {
+            if let ListeningGateOutput::FlushWithPreRoll(preroll) = kitchen_gate
+                .process_with_noise_floor(
+                    &f,
+                    upd,
+                    kitchen_vad.last_chunk_voiced(),
+                    kitchen_vad.noise_floor_dbfs(),
+                )
+            {
                 flushed_preroll_len.get_or_insert(preroll.len());
             }
             frame_idx += 1;
@@ -8125,20 +8186,28 @@ mod tests {
             Some(PRE_SPEECH_PREROLL_FRAMES),
             "speech onset in -34 dBFS kitchen noise must flush full 320 ms (16-frame) pre-roll"
         );
-        // Trailing -34 dBFS kitchen noise gates back to 0i16 within ~780 ms (220 ms VAD hangover +
-        // 560 ms hold), leaving the remainder of a 60-frame (1.2 s) quiet tail gated to 0i16.
+        // Trailing -34 dBFS kitchen noise gates back to comfort noise via noisy-room fast-gate
+        // (360 ms hold), leaving the remainder of a 60-frame (1.2 s) tail gated.
         let mut post_zeroed = 0usize;
         for _ in 0..60 {
             let bg = next_kitchen(frame_idx);
             let upd = kitchen_vad.feed(&bg.samples);
-            if matches!(kitchen_gate.process(&bg, upd), ListeningGateOutput::Zeroed(_)) {
+            if matches!(
+                kitchen_gate.process_with_noise_floor(
+                    &bg,
+                    upd,
+                    kitchen_vad.last_chunk_voiced(),
+                    kitchen_vad.noise_floor_dbfs(),
+                ),
+                ListeningGateOutput::Zeroed(_)
+            ) {
                 post_zeroed += 1;
             }
             frame_idx += 1;
         }
         assert!(
             post_zeroed >= 20,
-            "trailing -34 dBFS kitchen noise after speech must gate to 0i16 (post_zeroed={post_zeroed})"
+            "trailing -34 dBFS kitchen noise after speech must gate to comfort noise (post_zeroed={post_zeroed})"
         );
 
         // 3. Quick 1-syllable command (140 ms real speech from fixture) immediately flushes the
@@ -11433,12 +11502,13 @@ mod tests {
         let kitchen_noise_amp: i16 = 650;
         let loud_tail_amp: i16 = 1200;
 
-        // (a) Clean noisy-room steady tail crossfades to PostSpeechGated on frame 12 (240 ms).
+        // (a) Clean noisy-room steady tail passes 18 raw frames (360 ms) and crossfades to
+        //     PostSpeechGated on frame 19 (380 ms), keeping a 760 ms correction below 450 ms.
         let mut gate = ListeningAudioGate::new();
         for i in 0..=PRE_SPEECH_WARMUP_FRAMES as u64 {
             let _ = gate.process_with_noise_floor(&mk_frame(i, 4000), voiced, true, kitchen_floor_dbfs);
         }
-        for i in 1..POST_SPEECH_FAST_GATE_NOISE_FRAMES {
+        for i in 1..=POST_SPEECH_FAST_GATE_NOISE_FRAMES {
             assert!(
                 matches!(
                     gate.process_with_noise_floor(
@@ -11449,13 +11519,16 @@ mod tests {
                     ),
                     ListeningGateOutput::Raw
                 ),
-                "frame {i} (< 240 ms) should still pass raw"
+                "frame {i} (<= 360 ms) should still pass raw"
             );
             assert!(!gate.is_post_speech_gated());
         }
         assert!(matches!(
             gate.process_with_noise_floor(
-                &mk_frame(10 + POST_SPEECH_FAST_GATE_NOISE_FRAMES as u64, kitchen_noise_amp),
+                &mk_frame(
+                    11 + POST_SPEECH_FAST_GATE_NOISE_FRAMES as u64,
+                    kitchen_noise_amp
+                ),
                 steady_noise,
                 false,
                 kitchen_floor_dbfs,
@@ -11464,10 +11537,43 @@ mod tests {
         ));
         assert!(
             gate.is_post_speech_gated(),
-            "12 consecutive unambiguous noise-floor frames (240 ms) must crossfade to PostSpeechGated"
+            "frame 19 after 360 ms of noisy-room steady noise must crossfade to PostSpeechGated"
         );
 
-        // (c) Mid-tail resumed speech at ~360 ms (inside 300-760 ms correction window) flushes
+        // (a2) Quiet room (-55 dBFS <= -42 dBFS) NEVER fast-gates early; it preserves the full
+        //      POST_SPEECH_HOLD_FRAMES (28 frames = 560 ms) raw hold even on low-prob frames.
+        let quiet_floor_dbfs = -55.0;
+        let quiet_amp: i16 = 50;
+        let mut quiet_gate = ListeningAudioGate::new();
+        for i in 0..=PRE_SPEECH_WARMUP_FRAMES as u64 {
+            let _ = quiet_gate.process_with_noise_floor(&mk_frame(i, 4000), voiced, true, quiet_floor_dbfs);
+        }
+        for i in 1..=POST_SPEECH_HOLD_FRAMES {
+            assert!(
+                matches!(
+                    quiet_gate.process_with_noise_floor(
+                        &mk_frame(10 + i as u64, quiet_amp),
+                        steady_noise,
+                        false,
+                        quiet_floor_dbfs,
+                    ),
+                    ListeningGateOutput::Raw
+                ),
+                "quiet room frame {i} (<= 560 ms) must keep full 560 ms raw hold"
+            );
+            assert!(!quiet_gate.is_post_speech_gated());
+        }
+        assert!(matches!(
+            quiet_gate.process_with_noise_floor(
+                &mk_frame(11 + POST_SPEECH_HOLD_FRAMES as u64, quiet_amp),
+                steady_noise,
+                false,
+                quiet_floor_dbfs,
+            ),
+            ListeningGateOutput::Zeroed(_)
+        ));
+
+        // (c) Mid-tail resumed speech inside 760 ms correction window flushes
         //     7-frame (140 ms) raw lookback cleanly and does not hit local commit boundary.
         for i in 1..=6u64 {
             assert!(matches!(

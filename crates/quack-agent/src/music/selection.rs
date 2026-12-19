@@ -117,6 +117,62 @@ fn title_words(raw: &str) -> Vec<String> {
     words(&raw.replace('&', " and "))
 }
 
+/// True when `candidate` introduces zero extra `version()` tags beyond `baseline`
+/// (multiset check), preventing variant albums like `"Lantern - Karaoke Version"` or
+/// `"Lantern (Live at Red Rocks)"` from being cleared as title-matching singles.
+fn adds_no_version_tags(candidate: &[String], baseline: &[String]) -> bool {
+    let mut base_tags: Vec<&'static str> = baseline.iter().filter_map(|w| version(w)).collect();
+    for tag in candidate.iter().filter_map(|w| version(w)) {
+        if let Some(pos) = base_tags.iter().position(|b| *b == tag) {
+            base_tags.swap_remove(pos);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strip explicit `(Bonus ...)` / `[Bonus ...]` parentheticals from a compilation album
+/// name only when the bonus parenthetical contains no hard variant (`karaoke`/`instrumental`/`other`).
+fn strip_safe_bonus_parentheticals(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        let close = match ch {
+            '(' => ')',
+            '[' => ']',
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        let mut end = None;
+        for (idx, c) in chars.by_ref() {
+            if c == close {
+                end = Some(idx);
+                break;
+            }
+        }
+        let Some(end_idx) = end else {
+            out.push_str(&raw[start..]);
+            break;
+        };
+        let inner = &raw[start + ch.len_utf8()..end_idx];
+        let inner_words = words(inner);
+        let is_bonus = inner_words.iter().any(|w| w == "bonus");
+        let has_hard_variant = inner_words
+            .iter()
+            .filter_map(|w| version(w))
+            .any(|v| matches!(v, "karaoke" | "instrumental" | "other"));
+        if is_bonus && !has_hard_variant {
+            out.push(' ');
+        } else {
+            out.push_str(&raw[start..=end_idx]);
+        }
+    }
+    out
+}
+
 fn is_compilation_album(album: &[String]) -> bool {
     album.iter().any(|w| {
         matches!(
@@ -764,12 +820,18 @@ fn ranked_pass(
         let aligned = aligned_credit(&query, &credit);
         let anchored = titles_for(&query, aligned).next().is_some();
         open_ended &= !anchored && query != aligned && query != clean;
-        // A single can repeat its title as the album (even with edition tags).
+        // A single can repeat its title or artist as the album (even with edition tags),
+        // provided the album adds zero recording-version tags beyond the title/credit.
         // A video can also repeat the channel name before the song.
         let raw_album = track.album.as_deref().unwrap_or("");
         let mut album = words(raw_album);
         let album_clean = title_words(&normalize_lyrics_text(raw_album));
-        if album == clean || album_clean == clean || (!credit.is_empty() && album_clean == credit) {
+        if album == clean
+            || (album_clean == clean && adds_no_version_tags(&album, &clean))
+            || (!credit.is_empty()
+                && album_clean == credit
+                && adds_no_version_tags(&album, &credit))
+        {
             album.clear();
         }
         let raw_song = title
@@ -786,7 +848,7 @@ fn ranked_pass(
             .filter_map(|w| version(w))
             .any(|v| matches!(v, "karaoke" | "instrumental" | "other"));
         if !track_has_variant && !album_is_hard_variant && is_compilation_album(&album) {
-            album.retain(|w| !matches!(version(w), Some("live" | "remix" | "cover")));
+            album = words(&strip_safe_bonus_parentheticals(raw_album));
         }
         let mut offered: Vec<_> = raw_song
             .iter()
@@ -2183,8 +2245,20 @@ mod tests {
             Some(deluxe)
         );
 
-        // Hard variant / non-compilation variant albums remain rejected.
-        for bad_album in ["Live Sessions", "Late Night Karaoke Collection", "Greatest Hits Karaoke"] {
+        // Hard variant / non-compilation / whole-album variant compilations remain rejected,
+        // including singles whose album adds karaoke/live tags after repeating the title or artist.
+        for bad_album in [
+            "Live Sessions",
+            "Late Night Karaoke Collection",
+            "Greatest Hits Karaoke",
+            "Greatest Hits Live",
+            "Best of Covers",
+            "Top Hits Remix Compilation",
+            "Greatest Hits (Bonus Karaoke Track)",
+            "Glass Atlas - Karaoke Version",
+            "Glass Atlas (Live at Red Rocks)",
+            "Mira Vale - Karaoke Edition",
+        ] {
             let mut bad = song("Glass Atlas", "Mira Vale");
             bad.album = Some(bad_album.into());
             assert!(

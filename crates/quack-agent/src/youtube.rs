@@ -7632,22 +7632,26 @@ pub(crate) async fn query_web_remix_studio_tracks(
     let query_lower = q.to_lowercase();
     let query_tokens = tokenize_music_query(q);
 
-    // Skip the extra `/youtubei/v1/browse` HTTP RTT when direct search already
-    // returned a complete studio (`is_atv`) song candidate with duration & artist.
-    let has_complete_direct_atv = candidates.iter().any(|cand| {
-        cand.is_atv
-            && cand.track.duration_ms.is_some()
-            && !cand.track.artist.is_empty()
-            && cand.track.artist != "YouTube Music"
-            && {
-                let title_l = cand.track.title.to_lowercase();
-                let artist_l = cand.track.artist.to_lowercase();
-                query_tokens.is_empty()
-                    || query_tokens
-                        .iter()
-                        .any(|tok| title_l.contains(tok.as_str()) || artist_l.contains(tok.as_str()))
-            }
-    });
+    // Skip the extra `/youtubei/v1/browse` HTTP RTT ONLY when direct search already
+    // returned complete studio (`is_atv`) song candidate(s) that pass catalog selection.
+    let has_complete_direct_atv = {
+        let mut direct_atv: Vec<WebRemixCandidate> = candidates
+            .iter()
+            .filter(|cand| {
+                cand.is_atv
+                    && cand.track.duration_ms.is_some()
+                    && !cand.track.artist.is_empty()
+                    && cand.track.artist != "YouTube Music"
+            })
+            .cloned()
+            .collect();
+        if let Some((_, _, artist)) = requested {
+            localize_song_credit(&mut direct_atv, artist);
+        }
+        let direct_tracks: Vec<crate::music::MusicTrack> =
+            direct_atv.into_iter().map(|c| c.track).collect();
+        crate::music::select_catalog_recording(original, direct_tracks).is_some()
+    };
 
     // Choose the best matching album browseId only as fallback when direct search
     // did not already yield a complete studio ATV song hit.
@@ -12817,6 +12821,46 @@ mod tests {
                                 }
                             }
                         })
+                    } else if req.contains("Variant Trap") {
+                        // Direct ATV result is a Live variant (matches token "Variant" + artist)
+                        // while the real studio recording lives inside the album browse card.
+                        serde_json::json!({
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": { "videoId": "varAtv00001" },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Variant Trap (Live)" }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                        { "text": "Song" }, { "text": " • " },
+                                                        { "text": "Mira Vale" }, { "text": " • " },
+                                                        { "text": "3:40" }
+                                                    ] } } }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": {
+                                                        "browseId": "MPREb_studioAlbum",
+                                                        "browseEndpointContextSupportedConfigs": {
+                                                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                                        }
+                                                    }
+                                                },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Variant Trap" }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "Mira Vale" }] } } }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        })
                     } else {
                         // Incomplete direct search (OMV + album card): triggers fallback browse,
                         // but direct matching hit must still outrank unrelated album tracks.
@@ -12913,6 +12957,22 @@ mod tests {
         assert_eq!(
             fallback[0].track_id, "dirHit00001",
             "direct matching hit must outrank unrelated album-browse tracks"
+        );
+
+        // A live-variant direct ATV hit fails catalog selection, so album browse MUST still run.
+        let _ = query_web_remix_studio_tracks(
+            &client,
+            &base_url,
+            None,
+            MusicSearch::General("Variant Trap by Mira Vale"),
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            browse_calls.load(StdOrdering::Relaxed),
+            2,
+            "variant or unrelated direct ATV hit must NOT skip album /browse fallback"
         );
         srv.abort();
     }

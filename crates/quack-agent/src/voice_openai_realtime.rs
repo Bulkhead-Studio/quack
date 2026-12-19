@@ -742,21 +742,11 @@ impl OpenAiRealtimeVoiceSession {
         }
 
         let tcp_connect_timeout = effective_tcp_connect_timeout(opts.setup_timeout);
-        let tcp = tokio::time::timeout(
-            tcp_connect_timeout,
-            tokio::net::TcpStream::connect(&pinned_addrs[..]),
-        )
-        .await
-        .map_err(|_| {
-            LocalRealtimeError::Transport(format!(
-                "timed out after {}ms connecting TCP to local realtime server",
-                tcp_connect_timeout.as_millis()
-            ))
-        })?
-        .map_err(|e| {
-            LocalRealtimeError::Transport(format!("local realtime TCP connect failed: {e}"))
-        })?;
-        let _ = tcp.set_nodelay(true);
+        let tcp = crate::voice::connect_addrs_happy_eyeballs(pinned_addrs, tcp_connect_timeout)
+            .await
+            .map_err(|e| {
+                LocalRealtimeError::Transport(format!("local realtime TCP connect failed: {e}"))
+            })?;
         let (ws_stream, _) = tokio::time::timeout(
             opts.setup_timeout,
             tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None),

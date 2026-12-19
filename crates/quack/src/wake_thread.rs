@@ -801,7 +801,7 @@ pub fn stop_word_passes_media_gate(
 
 struct MediaBargeInGuard {
     vad: crate::room_vad::RoomVad,
-    armed: bool,
+    armed_epoch: u64,
     elapsed_ms: u32,
     fired: bool,
     preroll: VecDeque<CaptureFrame>,
@@ -811,7 +811,7 @@ impl MediaBargeInGuard {
     fn new() -> Self {
         Self {
             vad: crate::room_vad::RoomVad::new(audio::VadConfig::for_media_barge_in()),
-            armed: false,
+            armed_epoch: 0,
             elapsed_ms: 0,
             fired: false,
             preroll: VecDeque::with_capacity(MEDIA_BARGE_IN_PREROLL_FRAMES + 1),
@@ -819,31 +819,36 @@ impl MediaBargeInGuard {
     }
 
     fn disarm(&mut self) {
-        if self.armed {
+        if self.armed_epoch != 0 {
             self.vad.reset();
             self.preroll.clear();
         }
-        self.armed = false;
+        self.armed_epoch = 0;
         self.elapsed_ms = 0;
         self.fired = false;
     }
 
-    /// Evaluates one post-AEC3 capture frame while `MicMode::Wake && mic.local_barge_in_enabled()`.
+    /// Evaluates one post-AEC3 capture frame while `MicMode::Wake` with a nonzero `epoch`.
     ///
-    /// Seeds the private `RoomVad` from the wake gate's live ambient room noise floor upon arming
-    /// so noisy kitchens (`-34 dBFS`) never start cold at `-55 dBFS`, and routes audio through
-    /// `RoomVad::feed_media_barge_in` so playback-mode floor freezing, peak-decay, capture-boundary
-    /// below-gate resets, and the `-30 dBFS` / 8-window media gates all stay active.
+    /// Re-arms cleanly whenever `epoch` changes (including back-to-back Sound Packs), seeding
+    /// the private `RoomVad` from the wake gate's fresh live ambient room noise floor so noisy
+    /// kitchens (`-34 dBFS`) never start cold at `-55 dBFS`, and routing audio through
+    /// `RoomVad::feed_media_barge_in`.
     fn feed(
         &mut self,
+        epoch: u64,
         frame: &CaptureFrame,
         ambient_noise_floor_dbfs: f32,
     ) -> Option<(f32, u32, Vec<CaptureFrame>)> {
-        if !self.armed {
+        if epoch == 0 {
+            self.disarm();
+            return None;
+        }
+        if self.armed_epoch != epoch {
             self.vad.reset();
             self.vad.seed_noise_floor_dbfs(ambient_noise_floor_dbfs);
             self.preroll.clear();
-            self.armed = true;
+            self.armed_epoch = epoch;
             self.elapsed_ms = 0;
             self.fired = false;
         }
@@ -979,13 +984,18 @@ pub fn spawn(
                     barge_in.disarm();
                     wake_vad.reset();
                     utterance_rms.clear();
-                } else if mic.local_barge_in_enabled() && mode == MicMode::Wake {
-                    let ambient_floor = mic
-                        .ambient_noise_floor_dbfs()
-                        .map_or(wake_vad.noise_floor_dbfs(), |f| f.max(wake_vad.noise_floor_dbfs()));
+                } else if mode == MicMode::Wake && mic.local_barge_in_enabled() {
+                    let barge_epoch = mic.local_barge_in_epoch();
+                    let ambient_floor = if detector.is_some() {
+                        wake_vad.noise_floor_dbfs()
+                    } else {
+                        mic.ambient_noise_floor_dbfs()
+                            .unwrap_or_else(|| wake_vad.noise_floor_dbfs())
+                    };
                     if let Some((peak_prob, sustained_ms, preroll)) =
-                        barge_in.feed(&frame, ambient_floor)
+                        barge_in.feed(barge_epoch, &frame, ambient_floor)
                     {
+                        barge_in.disarm();
                         mic.set_local_barge_in(false);
                         mic.set(MicMode::Stream);
                         if let Some(d) = &mut detector {
@@ -1729,13 +1739,18 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     }
                     recent.clear();
                 } else {
-                    if mic.local_barge_in_enabled() && mode == MicMode::Wake {
-                        let ambient_floor = mic
-                            .ambient_noise_floor_dbfs()
-                            .map_or(wake_vad.noise_floor_dbfs(), |f| f.max(wake_vad.noise_floor_dbfs()));
+                    if mode == MicMode::Wake && mic.local_barge_in_enabled() {
+                        let barge_epoch = mic.local_barge_in_epoch();
+                        let ambient_floor = if run_wake_vad {
+                            wake_vad.noise_floor_dbfs()
+                        } else {
+                            mic.ambient_noise_floor_dbfs()
+                                .unwrap_or_else(|| wake_vad.noise_floor_dbfs())
+                        };
                         if let Some((peak_prob, sustained_ms, preroll)) =
-                            barge_in.feed(&frame, ambient_floor)
+                            barge_in.feed(barge_epoch, &frame, ambient_floor)
                         {
+                            barge_in.disarm();
                             mic.set_local_barge_in(false);
                             mic.set(MicMode::Stream);
                             spatial_log_ctx.speech_gate = true;
@@ -4236,7 +4251,7 @@ mod tests {
     fn media_barge_in_guard_seeds_kitchen_floor_enforces_650ms_grace_and_freezes_playback_floor() {
         let mut guard = MediaBargeInGuard {
             vad: crate::room_vad::RoomVad::without_runtime(audio::VadConfig::for_media_barge_in()),
-            armed: false,
+            armed_epoch: 0,
             elapsed_ms: 0,
             fired: false,
             preroll: VecDeque::with_capacity(MEDIA_BARGE_IN_PREROLL_FRAMES + 1),
@@ -4251,7 +4266,7 @@ mod tests {
         for i in 0..32u64 {
             let mut f = silence.clone();
             f.index = i;
-            assert!(guard.feed(&f, -34.0).is_none());
+            assert!(guard.feed(1, &f, -34.0).is_none());
             assert!(guard.preroll.is_empty(), "preroll must not accumulate during 650 ms grace");
         }
         assert!(
@@ -4266,11 +4281,25 @@ mod tests {
         for i in 32..60u64 {
             let mut f = silence.clone();
             f.index = i;
-            assert!(guard.feed(&f, -55.0).is_none());
+            assert!(guard.feed(1, &f, -55.0).is_none());
         }
         assert!(
             (guard.vad.noise_floor_dbfs() - -34.0).abs() < 0.01,
             "post-grace AEC3 silence must not drag seeded -34 dBFS kitchen floor downward, got {}",
+            guard.vad.noise_floor_dbfs()
+        );
+
+        // A bumped epoch (back-to-back Sound Pack) immediately re-arms with a fresh 650 ms grace
+        // and seeds the new live ambient floor without requiring an intermediate disarm frame.
+        let mut f = silence.clone();
+        f.index = 60;
+        assert!(guard.feed(2, &f, -48.0).is_none());
+        assert_eq!(guard.armed_epoch, 2);
+        assert_eq!(guard.elapsed_ms, 20);
+        assert!(guard.preroll.is_empty());
+        assert!(
+            (guard.vad.noise_floor_dbfs() - -48.0).abs() < 0.01,
+            "bumped epoch must re-seed fresh ambient floor (-48 dBFS), got {}",
             guard.vad.noise_floor_dbfs()
         );
     }

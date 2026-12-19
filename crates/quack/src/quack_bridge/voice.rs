@@ -203,14 +203,33 @@ fn compute_native_revision_deadline(
     (!remaining.is_zero()).then(|| now + remaining)
 }
 
-fn local_realtime_config_fingerprint(ai_cfg: &quack_agent::RuntimeAiConfig) -> String {
+fn slide_native_revision_deadline(
+    current: tokio::time::Instant,
+    cap: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> tokio::time::Instant {
+    let wait = Duration::from_millis(quack_agent::voice::spoken::REVISION_WAIT_MS);
+    current.max((now + wait).min(cap))
+}
+
+fn local_realtime_config_fingerprint(
+    ai_cfg: &quack_agent::RuntimeAiConfig,
+    resolved_api_key: Option<&str>,
+) -> String {
     let (lan, loopback, tailscale) = ai_cfg.effective_realtime_lan_policy();
+    let key_hash = resolved_api_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| quack_agent::security::sha256_hex(k.as_bytes()))
+        .unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         ai_cfg.local_realtime.enabled,
         ai_cfg.local_realtime.use_shared_server,
         ai_cfg.effective_realtime_base_url(),
         ai_cfg.local_realtime.model.trim(),
+        ai_cfg.local_realtime.api_key_env.trim(),
+        key_hash,
         lan,
         loopback,
         tailscale
@@ -2411,7 +2430,21 @@ impl QuackApplianceController {
     ) -> Result<(Option<String>, Vec<quack_agent::VoiceProviderKind>), String> {
         let pref = self.effective_voice_provider_preference();
         let ai_cfg = self.effective_runtime_ai_config();
-        let local_fp = local_realtime_config_fingerprint(&ai_cfg);
+        let local_realtime_url = ai_cfg.effective_realtime_base_url();
+        let api_key_env = if !self.voice_cfg.local_realtime.api_key_env.trim().is_empty() {
+            self.voice_cfg.local_realtime.api_key_env.as_str()
+        } else {
+            ai_cfg.local_realtime.api_key_env.as_str()
+        };
+        let local_realtime_key = Self::resolve_local_voice_api_key(
+            &self.state_dir,
+            &ai_cfg.local_server.base_url,
+            ai_cfg.local_realtime.use_shared_server,
+            &[local_realtime_url.as_str()],
+            api_key_env,
+        );
+        let local_fp =
+            local_realtime_config_fingerprint(&ai_cfg, local_realtime_key.as_deref());
         let local_cfg_changed = if let Ok(mut prev) = self.local_ai_config_fingerprint.lock() {
             let changed = prev.as_deref().is_some_and(|old| old != local_fp);
             *prev = Some(local_fp);
@@ -3904,6 +3937,7 @@ impl QuackApplianceController {
             let mut pending_recognition = PendingRecognition::default();
             let mut admission = Admission::Pending;
             let mut native_revision_until = None;
+            let mut native_revision_cap: Option<tokio::time::Instant> = None;
             let mut last_input_transcript_at: Option<tokio::time::Instant> = None;
             let mut word_game = quack_agent::voice::spoken::WordGame::default();
             let mut prompt_base = session.device_prompt_count();
@@ -5384,6 +5418,9 @@ impl QuackApplianceController {
                             {
                                 pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                                 admission = Admission::Pending;
+                                native_revision_until = None;
+                                native_revision_cap = None;
+                                last_input_transcript_at = None;
                             }
                             if post_eos_response_deadline.is_some() {
                                 post_eos_response_deadline = Some(
@@ -5440,6 +5477,7 @@ impl QuackApplianceController {
                                     }
                                     self_echo_suppressed_in_turn = true;
                                     post_eos_response_deadline = None;
+                                    last_input_transcript_at = None;
                                     saw_user_input_transcript = false;
                                     saw_input_transcript_bg.store(false, Ordering::Release);
                                     opening_guard.suppress_as_meta_asr();
@@ -5450,7 +5488,15 @@ impl QuackApplianceController {
                                 }
                             }
                             if !delta.trim().is_empty() && !self_echo_suppressed_in_turn {
-                                last_input_transcript_at = Some(tokio::time::Instant::now());
+                                let now = tokio::time::Instant::now();
+                                last_input_transcript_at = Some(now);
+                                if !finalized_input
+                                    && let (Some(until), Some(cap)) =
+                                        (native_revision_until, native_revision_cap)
+                                {
+                                    native_revision_until =
+                                        Some(slide_native_revision_deadline(until, cap, now));
+                                }
                             }
                             prefetcher.on_partial_transcript(&heard, Instant::now());
                             prefetch_deadline =
@@ -5602,10 +5648,16 @@ impl QuackApplianceController {
                                 if quack_agent::voice::spoken::may_be_revised(&heard)
                                     && native_revision_until.is_none()
                                 {
+                                    let now = tokio::time::Instant::now();
                                     native_revision_until = compute_native_revision_deadline(
-                                        tokio::time::Instant::now(),
+                                        now,
                                         last_input_transcript_at,
                                     );
+                                    native_revision_cap = native_revision_until.map(|_| {
+                                        now + Duration::from_millis(
+                                            quack_agent::voice::spoken::REVISION_WAIT_MS * 2,
+                                        )
+                                    });
                                 }
                             }
                         }
@@ -5634,6 +5686,9 @@ impl QuackApplianceController {
                                 }
                                 pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                                 admission = Admission::Pending;
+                                native_revision_until = None;
+                                native_revision_cap = None;
+                                last_input_transcript_at = None;
                             }
                             local_barge_in_suppress_output = false;
                             if memory_socket_used && finalized_input {
@@ -5692,6 +5747,7 @@ impl QuackApplianceController {
                                     }
                                     self_echo_suppressed_in_turn = true;
                                     post_eos_response_deadline = None;
+                                    last_input_transcript_at = None;
                                     saw_user_input_transcript = false;
                                     saw_input_transcript_bg.store(false, Ordering::Release);
                                     opening_guard.suppress_as_meta_asr();
@@ -5773,6 +5829,9 @@ impl QuackApplianceController {
                                         // even if touch advances the game in between.
                                         activity_input = Default::default();
                                         finalized_input = false;
+                                        native_revision_until = None;
+                                        native_revision_cap = None;
+                                        last_input_transcript_at = None;
                                         heard.clear();
                                         saw_user_input_transcript = false;
                                         saw_input_transcript_bg.store(false, Ordering::Release);
@@ -6792,6 +6851,9 @@ impl QuackApplianceController {
                                 if !admission.allows_reply() {
                                     pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
                                     admission = Admission::Pending;
+                                    native_revision_until = None;
+                                    native_revision_cap = None;
+                                    last_input_transcript_at = None;
                                 }
                                 local_barge_in_suppress_output = false;
                                 continue;
@@ -6904,6 +6966,7 @@ impl QuackApplianceController {
                                 is_local_barge_in || preserve_barge_in_fence;
                             tool_loop_guard.reset();
                             native_revision_until = None;
+                            native_revision_cap = None;
                             last_input_transcript_at = None;
                             for (_, tool) in in_flight_tools.drain() {
                                 tool.handle.abort();
@@ -7228,6 +7291,7 @@ impl QuackApplianceController {
                             asked_a_question = answer.trim_end().ends_with('?');
                             tool_loop_guard.reset();
                             native_revision_until = None;
+                            native_revision_cap = None;
                             last_input_transcript_at = None;
                             let playback_pending =
                                 audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
@@ -17245,6 +17309,46 @@ mod capture_tests {
                 .unwrap()
                 .contains_key(&quack_agent::VoiceProviderKind::LocalRealtime)
         );
+
+        // Updating saved local_server API key or api_key_env changes fingerprint and immediately
+        // clears an active cooldown (e.g., recovering from a 401/403 LocalRealtime refusal).
+        rt_ai.local_server.base_url = "http://192.0.2.20:8000".into();
+        rt_ai.local_realtime.use_shared_server = true;
+        quack_agent::save_ai_config(dir.path(), &rt_ai).unwrap();
+        let _ = controller.resolve_voice_candidates();
+        {
+            let mut cds = controller.voice_provider_cooldowns.lock().unwrap();
+            cds.insert(
+                quack_agent::VoiceProviderKind::LocalRealtime,
+                Instant::now() + LOCAL_REALTIME_UNREACHABLE_COOLDOWN,
+            );
+        }
+        quack_agent::ai_auth_store::save_provider_credential(
+            dir.path(),
+            "local_server",
+            quack_agent::ai_auth_store::StoredAuthCredential {
+                credential: "local_fixed_key_test_1234".into(),
+                refresh_token: None,
+                source: "saved".into(),
+                updated_at: 1_797_000_000,
+                expires_at: None,
+                account_id: None,
+                residency: None,
+                token_endpoint: None,
+                owner_unit_id: Some("unit-test".into()),
+            },
+            Some("unit-test"),
+        )
+        .unwrap();
+        let _ = controller.resolve_voice_candidates();
+        assert!(
+            !controller
+                .voice_provider_cooldowns
+                .lock()
+                .unwrap()
+                .contains_key(&quack_agent::VoiceProviderKind::LocalRealtime),
+            "fixing local_server API key must clear LocalRealtime cooldown immediately"
+        );
     }
 
     #[test]
@@ -17257,10 +17361,17 @@ mod capture_tests {
 
         // 150 ms elapsed since last word -> sleeps only the remaining 250 ms.
         let t_delegated = t0 + Duration::from_millis(150);
-        assert_eq!(
-            compute_native_revision_deadline(t_delegated, Some(t0)),
-            Some(t0 + wait)
-        );
+        let initial = compute_native_revision_deadline(t_delegated, Some(t0)).unwrap();
+        assert_eq!(initial, t0 + wait);
+
+        // Fresh InputTranscript delta arriving during the window slides the deadline forward,
+        // bounded by 2 * REVISION_WAIT_MS from initial delegation.
+        let cap = t_delegated + wait * 2;
+        let t_correction = t_delegated + Duration::from_millis(200);
+        let slid = slide_native_revision_deadline(initial, cap, t_correction);
+        assert_eq!(slid, t_correction + wait);
+        let t_late_delta = t_delegated + Duration::from_millis(700);
+        assert_eq!(slide_native_revision_deadline(slid, cap, t_late_delta), cap);
 
         // >= REVISION_WAIT_MS already elapsed since last word -> zero extra wait (None).
         let t_late = t0 + wait + Duration::from_millis(25);

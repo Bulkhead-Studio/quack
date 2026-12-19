@@ -406,9 +406,16 @@ impl LocalHandoff {
         }
         if input.streaming() && (timer::is_command(request) || handoff.sound.is_some()) {
             let full_wait = std::time::Duration::from_millis(crate::voice::spoken::REVISION_WAIT_MS);
-            let remaining = match last_word_at {
-                Some(at) => full_wait.saturating_sub(at.elapsed()),
-                None => full_wait,
+            let remaining = if first.native_or_final.is_some() {
+                match last_word_at {
+                    Some(at) => full_wait.saturating_sub(at.elapsed()),
+                    None => full_wait,
+                }
+            } else {
+                // ID-only delegation waiting for `turn.done(user)` must keep the full
+                // revision hold even when `last_word_at` is stale, so `accept_final` can
+                // supply the proposal or abort on a withdrawn command.
+                full_wait
             };
             if !remaining.is_zero() {
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1286,4 +1293,31 @@ fn native_revision_wait_anchors_to_last_word_at() {
     );
     let (_, remaining) = first.revision.expect("missing last_word_at must arm full wait");
     assert_eq!(remaining, full_wait);
+
+    // ID-only delegation (`explicit_request == false`, `native_or_final == None`) arriving
+    // >= REVISION_WAIT_MS after `last_word_at` must STILL arm the full revision window so
+    // `accept_final` can confirm or abort on a withdrawn timer.
+    let mut timer_focus = timer::Focus::default();
+    let mut sound_focus = SoundFocus::default();
+    let (mut handoff, first) = LocalHandoff::native(
+        &mut timer_focus,
+        &mut sound_focus,
+        &tools,
+        request,
+        false,
+        &input,
+        Some(stale_word_at),
+    );
+    assert!(first.native_or_final.is_none());
+    assert!(handoff.pending.is_some());
+    let (mut rx, remaining) = first
+        .revision
+        .expect("ID-only delegation must keep full revision wait even with stale last_word_at");
+    assert_eq!(remaining, full_wait);
+    handoff.accept_final(
+        &mut timer_focus,
+        &tools,
+        "Поставь таймер на три минуты. Нет, не надо.",
+    );
+    assert!(rx.try_recv().is_err(), "withdrawn timer must not emit a step");
 }

@@ -1437,7 +1437,7 @@ impl QuackApplianceController {
                             ha_refresh_backoff_step
                                 .lock()
                                 .unwrap()
-                                .record_result(!fetched.is_empty(), Instant::now());
+                                .record_result(!worker_ctx.home_refresh_failed(), Instant::now());
                             fetched
                         } else {
                             ha_refresh_backoff_step.lock().unwrap().reset();

@@ -169,6 +169,7 @@ impl Stream {
         mut samples: &[i16],
         floor: f32,
         playback: bool,
+        noisy_room: bool,
         min_speech_ms: u32,
         mut update: VadFrameUpdate,
     ) -> Option<VadFrameUpdate> {
@@ -191,7 +192,7 @@ impl Stream {
                 // floor briefly, decaying by 1 dB per 32 ms. Keep the normal
                 // floor for far-field speech and ordinary follow-ups.
                 self.recent_peak = (self.recent_peak - 1.).max(rms);
-                let gate = if playback && floor > NOISY_ROOM_GATE_DBFS {
+                let gate = if playback && noisy_room {
                     floor.max(self.recent_peak - PEAK_MARGIN_DB)
                 } else {
                     floor
@@ -300,10 +301,12 @@ impl RoomVad {
 
     /// Evaluate post-AEC3 capture audio while a Sound Pack / media clip is playing.
     ///
-    /// Always freezes downward noise-floor adaptation (`feed_during_playback`), applies
-    /// relative peak-decay and capture-boundary below-gate hard resets, enforces the
-    /// configured media floor (`>= cfg.barge_in_min_rms_dbfs`, `-30 dBFS`) and 8-window
-    /// (`256 ms`) speech duration, and omits the TTS harmonic `corroborated()` rescue so
+    /// Always freezes downward noise-floor adaptation (`feed_during_playback`), enforces
+    /// the configured media floor (`>= cfg.barge_in_min_rms_dbfs`, `-30 dBFS`) and requires
+    /// sustained Silero speech (`>= 192 ms` at `>= 0.90` plus `>= 7/8` windows `>= 0.62`
+    /// above the media floor), engages noisy-room peak-decay / below-gate resets only when
+    /// the adaptive ambient floor itself exceeds `-32 dBFS` (leaving quiet rooms free of
+    /// spurious inter-syllable wipes), and omits the TTS harmonic `corroborated()` rescue so
     /// periodic animal/vehicle sound effects cannot self-interrupt.
     pub fn feed_media_barge_in(&mut self, samples: &[i16]) -> VadFrameUpdate {
         let cfg = self.base.config();
@@ -332,11 +335,6 @@ impl RoomVad {
         self.refine(samples, RefineMode::Followup { echo_tail })
     }
 
-    fn media_min_speech_ms(&self) -> u32 {
-        let cfg_ms = self.base.config().barge_in_min_speech_ms;
-        ((cfg_ms / WINDOW_MS).max(1) * WINDOW_MS).max(MIN_SPEECH_MS)
-    }
-
     fn refine(&mut self, samples: &[i16], mode: RefineMode) -> VadFrameUpdate {
         let use_playback_vad = match mode {
             RefineMode::Armed { tts } => tts,
@@ -348,30 +346,32 @@ impl RoomVad {
         } else {
             self.base.feed(samples)
         };
+        let adaptive_floor = self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB;
+        let noisy_room = adaptive_floor > NOISY_ROOM_GATE_DBFS;
         let floor = match mode {
             RefineMode::Followup { .. } => {
                 (self.base.noise_floor_dbfs() + FOLLOWUP_MARGIN_DB).max(FOLLOWUP_FLOOR_DBFS)
             }
-            RefineMode::MediaBargeIn => (self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB)
-                .max(self.base.config().barge_in_min_rms_dbfs),
-            RefineMode::Armed { .. } => {
-                (self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB).max(FLOOR_DBFS)
+            RefineMode::MediaBargeIn => {
+                adaptive_floor.max(self.base.config().barge_in_min_rms_dbfs)
             }
+            RefineMode::Armed { .. } => adaptive_floor.max(FLOOR_DBFS),
         };
         let playback_guards = matches!(
             mode,
             RefineMode::Armed { tts: true } | RefineMode::MediaBargeIn
         );
         let followup = matches!(mode, RefineMode::Followup { .. });
-        let min_speech_ms = match mode {
-            RefineMode::MediaBargeIn => self.media_min_speech_ms(),
-            RefineMode::Armed { .. } | RefineMode::Followup { .. } => MIN_SPEECH_MS,
-        };
         if let Some(stream) = self.stream.as_mut() {
-            if let Some(mut verified) =
-                stream.feed(samples, floor, playback_guards, min_speech_ms, update)
-            {
-                if playback_guards && floor > NOISY_ROOM_GATE_DBFS {
+            if let Some(mut verified) = stream.feed(
+                samples,
+                floor,
+                playback_guards,
+                noisy_room,
+                MIN_SPEECH_MS,
+                update,
+            ) {
+                if playback_guards && noisy_room {
                     // Observe the 20 ms capture boundary as well as the
                     // overlapping 32 ms model windows. Residual room noise
                     // between syllables must not replay earlier votes.
@@ -399,12 +399,10 @@ impl RoomVad {
                     verified.barge_in_streak_ms =
                         verified.barge_in_streak_ms.max(update.sustained_speech_ms);
                 }
-                // A loud room can keep the first stage active across two
-                // separate grunts. Once the adaptive floor exceeds the
-                // media gate, require 224 ms of *above-floor* model votes in
-                // the current 256 ms, including the latest completed window.
+                // Media barge-in and loud-room TTS require >= 7/8 (224 ms) above-floor
+                // model votes in the current 256 ms, including the latest completed window.
                 let votes = stream.evidence.support;
-                if !followup && floor > NOISY_ROOM_GATE_DBFS {
+                if !followup && (noisy_room || matches!(mode, RefineMode::MediaBargeIn)) {
                     verified.barge_in_triggered &= votes & 1 != 0 && votes.count_ones() >= 7;
                 }
                 return verified;
@@ -621,19 +619,21 @@ mod tests {
     }
 
     #[test]
-    fn media_barge_in_requires_eight_windows_and_freezes_seeded_kitchen_noise_floor() {
+    fn media_barge_in_requires_seven_support_windows_and_freezes_seeded_kitchen_noise_floor() {
         let mut vad = RoomVad::without_runtime(VadConfig::for_media_barge_in());
-        assert_eq!(vad.media_min_speech_ms(), 8 * WINDOW_MS);
-        assert_eq!(vad.media_min_speech_ms(), 256);
 
-        // 6-window (192 ms) and 7-window (224 ms) bursts do not satisfy media's 256 ms threshold;
-        // 8 windows (256 ms) above the -30 dBFS floor trigger cleanly.
+        // 6-window (192 ms) high-confidence burst does not reach the 7/8 (224 ms) media support
+        // gate; 7 windows (224 ms, including a single consonant dip >= 0.62) satisfy both
+        // >= 192 ms high-confidence streak and >= 7/8 above-floor support votes.
         let mut e = Evidence::default();
-        for _ in 0..7 {
-            assert!(!e.observe(0.96, -24.0, -30.0, vad.media_min_speech_ms()));
+        for _ in 0..6 {
+            let hit = e.observe(0.96, -24.0, -30.0, MIN_SPEECH_MS);
+            assert!(!(hit && e.support.count_ones() >= 7));
         }
-        assert!(e.observe(0.96, -24.0, -30.0, vad.media_min_speech_ms()));
-        assert_eq!(e.support.count_ones(), 8);
+        assert_eq!(e.support.count_ones(), 6);
+        // 7th window triggers once both >= 192 ms streak AND >= 7/8 support votes are met.
+        assert!(e.observe(0.96, -24.0, -30.0, MIN_SPEECH_MS));
+        assert_eq!(e.support.count_ones(), 7);
 
         // Seeded kitchen floor (-34 dBFS) stays frozen under AEC3 digital silence squelch when
         // feeding `feed_media_barge_in` (whereas `feed_armed(..., false)` would pull it down).

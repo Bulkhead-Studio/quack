@@ -1233,8 +1233,12 @@ impl GrokRealtimeVoiceSession {
         }
     }
 
-    fn can_commit_audio(&self) -> bool {
-        if self.audio_bytes_since_commit.load(Ordering::Acquire) < MIN_COMMIT_PCM16_BYTES {
+    fn can_commit_audio(&self, extra_buffered_bytes: usize) -> bool {
+        let total = self
+            .audio_bytes_since_commit
+            .load(Ordering::Acquire)
+            .saturating_add(extra_buffered_bytes);
+        if total < MIN_COMMIT_PCM16_BYTES {
             return false;
         }
         if self.assistant_speaking.load(Ordering::Acquire)
@@ -1242,8 +1246,16 @@ impl GrokRealtimeVoiceSession {
         {
             return false;
         }
-        let batch = self.tool_batch.lock().unwrap();
-        !batch.has_live_or_pending_response() && batch.unanswered_call_ids.is_empty()
+        let batch_idle = {
+            let batch = self.tool_batch.lock().unwrap();
+            !batch.has_live_or_pending_response() && batch.unanswered_call_ids.is_empty()
+        };
+        if !batch_idle {
+            return false;
+        }
+        // In server-VAD mode, only rescue a segment the server actually opened with
+        // `speech_started` (never synthesize a commit from unconfirmed room noise).
+        self.manual_vad || self.input_asr.lock().unwrap().has_open_speech()
     }
 
     async fn send_json(&self, payload: &Value) -> Result<(), String> {
@@ -1707,53 +1719,103 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             return Err("Grok Voice session is closed".into());
         }
         let mut sink = self.sink.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("Grok Voice session is closed".into());
+        }
         let mut batcher = self.batcher.lock().await;
+        let buffered_len = batcher.buffered_len();
         let already_sent = self.audio_bytes_since_commit.load(Ordering::Acquire);
-        let total_buffered = already_sent.saturating_add(batcher.buffered_len());
-        let server_vad_rescue = !self.manual_vad && self.can_commit_audio();
+        let total_buffered = already_sent.saturating_add(buffered_len);
+        let server_vad_rescue = !self.manual_vad && self.can_commit_audio(buffered_len);
         if (self.manual_vad && total_buffered < MIN_COMMIT_PCM16_BYTES)
-            || (!self.manual_vad && batcher.buffered_len() == 0 && !server_vad_rescue)
+            || (!self.manual_vad && buffered_len == 0 && !server_vad_rescue)
         {
             return Ok(false);
         }
-        let mut allowed = false;
-        let ok = {
+        if buffered_len > 0 {
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
+                .await
+                .map_err(|e| format!("Grok WebSocket ready error: {e}"))?;
+            let mut flushed_len = 0usize;
+            let enqueued = {
+                let sink_ref = &mut *sink;
+                let batcher_ref = &mut *batcher;
+                let mut enqueue = || {
+                    if let Some(chunk) = batcher_ref.flush() {
+                        let len = chunk.len();
+                        let b64 = BASE64_STANDARD.encode(&chunk);
+                        let frame = Message::Text(
+                            json!({
+                                "type": "input_audio_buffer.append",
+                                "audio": b64,
+                            })
+                            .to_string()
+                            .into(),
+                        );
+                        std::pin::Pin::new(&mut *sink_ref)
+                            .start_send(frame)
+                            .map_err(|e| format!("Grok WebSocket send error: {e}"))?;
+                        flushed_len = len;
+                    }
+                    Ok(())
+                };
+                authorize_and_enqueue(&mut enqueue)?
+            };
+            drop(batcher);
+            if !enqueued {
+                return Ok(false);
+            }
+            if flushed_len > 0 {
+                self.audio_bytes_since_commit
+                    .fetch_add(flushed_len, Ordering::AcqRel);
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_flush(cx))
+                    .await
+                    .map_err(|e| format!("Grok WebSocket flush error: {e}"))?;
+            }
+        } else {
+            drop(batcher);
+        }
+
+        if !self.manual_vad && !self.can_commit_audio(0) {
+            return Ok(false);
+        }
+
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
+            .await
+            .map_err(|e| format!("Grok WebSocket ready error: {e}"))?;
+        let mut commit_frame = Some(Message::Text(
+            json!({ "type": "input_audio_buffer.commit" })
+                .to_string()
+                .into(),
+        ));
+        let mut committed_bytes = 0usize;
+        let mut skipped_rescue = false;
+        let enqueued = {
+            let sink_ref = &mut *sink;
             let mut enqueue = || {
-                allowed = true;
+                if !self.manual_vad && !self.can_commit_audio(0) {
+                    skipped_rescue = true;
+                    return Ok(());
+                }
+                let frame = commit_frame
+                    .take()
+                    .ok_or_else(|| "guarded Grok commit frame already taken".to_string())?;
+                std::pin::Pin::new(&mut *sink_ref)
+                    .start_send(frame)
+                    .map_err(|e| format!("Grok WebSocket commit error: {e}"))?;
+                committed_bytes = self.audio_bytes_since_commit.swap(0, Ordering::AcqRel);
                 Ok(())
             };
             authorize_and_enqueue(&mut enqueue)?
         };
-        if !ok || !allowed {
+        if !enqueued || skipped_rescue {
             return Ok(false);
         }
-        let flushed = batcher.flush();
-        drop(batcher);
-        if let Some(chunk) = flushed {
-            let b64 = BASE64_STANDARD.encode(&chunk);
-            sink.send(Message::Text(
-                json!({
-                    "type": "input_audio_buffer.append",
-                    "audio": b64,
-                })
-                .to_string()
-                .into(),
-            ))
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_flush(cx))
             .await
-            .map_err(|e| format!("Grok WebSocket send error: {e}"))?;
-        }
+            .map_err(|e| format!("Grok WebSocket commit flush error: {e}"))?;
+
         if !self.manual_vad {
-            if !server_vad_rescue || !self.can_commit_audio() {
-                return Ok(false);
-            }
-            let committed_bytes = self.audio_bytes_since_commit.swap(0, Ordering::AcqRel);
-            sink.send(Message::Text(
-                json!({ "type": "input_audio_buffer.commit" })
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .map_err(|e| format!("Grok WebSocket commit error: {e}"))?;
             log::info!(
                 event = "xai_grok_local_eos_commit",
                 committed_bytes = committed_bytes;
@@ -1761,14 +1823,6 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             );
             return Ok(true);
         }
-        self.audio_bytes_since_commit.store(0, Ordering::Release);
-        sink.send(Message::Text(
-            json!({ "type": "input_audio_buffer.commit" })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .map_err(|e| format!("Grok WebSocket commit error: {e}"))?;
         let should_create_response = self
             .tool_batch
             .lock()
@@ -1902,7 +1956,8 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                     && batch.unanswered_call_ids.as_slice() == [call_id.as_str()]
                     && !batch.live_response_in_progress()
                     && !batch.is_aborted()
-                    && !matches!(batch.continuation, Some(ToolReplyPlan::Continue))
+                    && (batch.continuation.is_none()
+                        || matches!(batch.continuation, Some(ToolReplyPlan::Silent)))
             };
             let silent = crate::voice::is_silent_tool_response_payload(&resp_val);
             let (mut frame, mut plan) =
@@ -5753,14 +5808,31 @@ mod tests {
         let received: Arc<std::sync::Mutex<Vec<String>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let recv_srv = Arc::clone(&received);
+        let (speech_tx, mut speech_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
 
         let server = tokio::spawn(async move {
             let mut ws = accept_grok_loopback(listener).await;
-            while let Some(Ok(Message::Text(txt))) = ws.next().await {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt)
-                    && let Some(ty) = v.get("type").and_then(Value::as_str)
-                {
-                    recv_srv.lock().unwrap().push(ty.to_string());
+            loop {
+                tokio::select! {
+                    Some(item_id) = speech_rx.recv() => {
+                        let ev = json!({
+                            "type": "input_audio_buffer.speech_started",
+                            "item_id": item_id,
+                        });
+                        if ws.send(Message::Text(ev.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    msg = ws.next() => match msg {
+                        Some(Ok(Message::Text(txt))) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                                && let Some(ty) = v.get("type").and_then(Value::as_str)
+                            {
+                                recv_srv.lock().unwrap().push(ty.to_string());
+                            }
+                        }
+                        _ => break,
+                    }
                 }
             }
         });
@@ -5784,18 +5856,37 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(matches!(next_ev(&session).await, VoiceEvent::SessionReady));
 
-        // Stream >= MIN_COMMIT_PCM16_BYTES (3200 B) to the server plus a small buffered tail.
+        // 1. Local room noise with NO server `speech_started`: never commit!
         session.send_pcm16_16k(&vec![7u8; 3_840]).await.unwrap();
+        assert!(!session
+            .commit_audio_guarded(Arc::new(|enqueue| {
+                enqueue()?;
+                Ok(true)
+            }))
+            .await
+            .unwrap());
+
+        // 2. Open server VAD speech (`speech_started`) + split audio across wire (2560 B)
+        //    and 40 ms batcher (640 B) -> total 3200 B == MIN_COMMIT_PCM16_BYTES.
+        session.audio_bytes_since_commit.store(0, Ordering::Release);
+        speech_tx.send("item_stalled_1").unwrap();
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::InputSpeechStarted
+        ));
+        session.send_pcm16_16k(&vec![7u8; 2_560]).await.unwrap();
         session.send_pcm16_16k(&vec![8u8; 640]).await.unwrap();
 
-        // Unauthorized rescue must send nothing.
+        // Unauthorized rescue must send nothing (including buffered batcher tail).
         assert!(!session
             .commit_audio_guarded(Arc::new(|_enqueue| Ok(false)))
             .await
             .unwrap());
 
-        // Authorized rescue flushes buffered tail + commits stalled server-VAD buffer (NO response.create!).
+        // Authorized rescue flushes buffered 640 B tail, counts it toward MIN_COMMIT_PCM16_BYTES,
+        // and commits the stalled server-VAD buffer once (NO response.create!).
         assert!(session
             .commit_audio_guarded(Arc::new(|enqueue| {
                 enqueue()?;
@@ -5813,7 +5904,7 @@ mod tests {
             .await
             .unwrap());
 
-        // While a response or tool call is active, rescue must NOT commit even with >= 3200 B sent.
+        // While a response or tool call is active, rescue must NOT commit even with open speech.
         session.send_pcm16_16k(&vec![5u8; 3_840]).await.unwrap();
         session.assistant_speaking.store(true, Ordering::Release);
         assert!(!session
@@ -5835,6 +5926,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         session.close().await.unwrap();
+        drop(speech_tx);
         server.await.unwrap();
 
         let frames = received.lock().unwrap().clone();
@@ -5843,10 +5935,11 @@ mod tests {
             [
                 "input_audio_buffer.append",
                 "input_audio_buffer.append",
+                "input_audio_buffer.append",
                 "input_audio_buffer.commit",
                 "input_audio_buffer.append",
             ],
-            "server_vad EOS rescue must commit stalled buffer once without sending response.create"
+            "server_vad EOS rescue must skip unconfirmed noise and commit open stalled speech once without sending response.create"
         );
     }
 

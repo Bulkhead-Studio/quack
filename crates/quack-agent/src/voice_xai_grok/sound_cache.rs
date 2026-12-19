@@ -12,6 +12,8 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -140,7 +142,10 @@ impl GrokSoundIntroCache {
             return Some(pcm);
         }
         let path = self.clip_path(norm_voice, &key.1)?;
-        let meta = std::fs::metadata(&path).ok()?;
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
         let len = meta.len();
         if len == 0 || len % 2 != 0 || len > MAX_PCM_BYTES as u64 {
             let _ = std::fs::remove_file(&path);
@@ -165,13 +170,28 @@ impl GrokSoundIntroCache {
         let key = (norm_voice, canonical_words.to_owned());
         self.memory.lock().unwrap().insert(key, pcm);
 
-        if let (Some(bytes), Some(final_path)) = (disk_bytes, self.clip_path(norm_voice, canonical_words)) {
-            if let Err(err) = self.write_atomic_and_prune(&final_path, &bytes) {
-                log::warn!(
-                    event = "xai_grok_sound_cache_write_failed",
-                    voice = norm_voice;
-                    "Failed to persist verified Grok sound intro clip: {err}"
-                );
+        if let (Some(bytes), Some(final_path), Some(root_dir)) = (
+            disk_bytes,
+            self.clip_path(norm_voice, canonical_words),
+            self.root_dir(),
+        ) {
+            let max_entries = self.max_entries;
+            let persist = move || {
+                if let Err(err) = write_atomic_and_prune(&final_path, &root_dir, max_entries, &bytes)
+                {
+                    log::warn!(
+                        event = "xai_grok_sound_cache_write_failed",
+                        voice = norm_voice;
+                        "Failed to persist verified Grok sound intro clip: {err}"
+                    );
+                }
+            };
+            // Offload filesystem write + directory prune off the async WS event loop when inside
+            // a Tokio runtime; synchronous unit tests persist directly so reads see it immediately.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(persist);
+            } else {
+                persist();
             }
         }
         true
@@ -181,63 +201,82 @@ impl GrokSoundIntroCache {
     pub(super) fn put(&self, voice: &str, script: &str, pcm: Vec<u8>) -> bool {
         self.put_canonical(voice, &super::sound::words(script), pcm)
     }
+}
 
-    fn write_atomic_and_prune(&self, final_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let parent = final_path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("missing sound cache parent directory"))?;
-        std::fs::create_dir_all(parent)?;
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".tmp.{}.{seq}", std::process::id());
-        let tmp_path = parent.join(tmp_name);
-        if let Err(err) = std::fs::write(&tmp_path, bytes) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, final_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Some(root) = self.root_dir() {
-            self.prune_disk_entries(&root);
-        }
-        Ok(())
+fn write_atomic_and_prune(
+    final_path: &Path,
+    root_dir: &Path,
+    max_entries: usize,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = final_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing sound cache parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let tmp_name = format!(".tmp.{}.{seq}.{nanos:x}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
+    if let Err(err) = std::fs::rename(&tmp_path, final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    prune_disk_entries(root_dir, max_entries);
+    Ok(())
+}
 
-    fn prune_disk_entries(&self, root: &Path) {
-        let Ok(voice_dirs) = std::fs::read_dir(root) else {
-            return;
+fn prune_disk_entries(root: &Path, max_entries: usize) {
+    let Ok(voice_dirs) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for voice_entry in voice_dirs.flatten() {
+        let voice_path = voice_entry.path();
+        if std::fs::symlink_metadata(&voice_path)
+            .map_or(true, |m| !m.file_type().is_dir())
+        {
+            continue;
+        }
+        let Ok(clips) = std::fs::read_dir(&voice_path) else {
+            continue;
         };
-        let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-        for voice_entry in voice_dirs.flatten() {
-            let voice_path = voice_entry.path();
-            if !voice_path.is_dir() {
+        for clip in clips.flatten() {
+            let path = clip.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("pcm24") {
                 continue;
             }
-            let Ok(clips) = std::fs::read_dir(&voice_path) else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            for clip in clips.flatten() {
-                let path = clip.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("pcm24") {
-                    continue;
-                }
-                let mtime = clip
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                files.push((mtime, path));
+            if !meta.file_type().is_file() {
+                continue;
             }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((mtime, path));
         }
-        if files.len() <= self.max_entries {
-            return;
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let to_remove = files.len() - self.max_entries;
-        for (_, path) in files.into_iter().take(to_remove) {
-            let _ = std::fs::remove_file(path);
-        }
+    }
+    if files.len() <= max_entries {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let to_remove = files.len() - max_entries;
+    for (_, path) in files.into_iter().take(to_remove) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -309,5 +348,18 @@ mod tests {
         std::fs::write(&corrupt_path, [1u8, 2, 3]).unwrap(); // odd byte count
         assert!(reloaded.get("ara", "Here's a dog.").is_none());
         assert!(!corrupt_path.exists());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.bin");
+            std::fs::write(&target, [9u8; 8]).unwrap();
+            let link_path = voice_dir.join(format!("{}.pcm24", sha256_hex("here's a cat")));
+            std::os::unix::fs::symlink(&target, &link_path).unwrap();
+            assert!(
+                reloaded.get("ara", "Here's a cat.").is_none(),
+                "cache read must refuse symlinks"
+            );
+            assert!(target.exists(), "refused symlink must never delete target");
+        }
     }
 }

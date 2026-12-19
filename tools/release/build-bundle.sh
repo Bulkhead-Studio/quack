@@ -7,7 +7,7 @@
 # stripped, the locales, wake/stop/quick-phrase models, systemd units, firewall and udev files,
 # install.sh and the licences, in one tree that install.sh installs on the device (packaging/INSTALL.md).
 #
-#   tools/release/build-bundle.sh <version> [out-dir]        # out-dir defaults to out/release
+#   tools/release/build-bundle.sh [version] [out-dir]        # defaults to Cargo.toml version & out/release
 #
 # Runs on amd64 Debian 13 with the arm64 multiarch libraries, Rust's aarch64-unknown-linux-gnu target and
 # aarch64-linux-gnu-gcc, like the device builds. Environment:

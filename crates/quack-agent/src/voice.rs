@@ -1262,6 +1262,24 @@ where
     }
 }
 
+/// RFC 8305 Happy Eyeballs TCP connect over pre-resolved (e.g. SSRF-pinned) socket
+/// addresses: races the preferred family with a 250 ms stagger before launching the
+/// fallback family, and enables `TCP_NODELAY` on the winning socket.
+pub(crate) async fn connect_addrs_happy_eyeballs(
+    addrs: Vec<std::net::SocketAddr>,
+    timeout: Duration,
+) -> Result<tokio::net::TcpStream, String> {
+    let stream = connect_happy_eyeballs_with(
+        addrs,
+        timeout,
+        HAPPY_EYEBALLS_DELAY,
+        tokio::net::TcpStream::connect,
+    )
+    .await?;
+    stream.set_nodelay(true).map_err(|err| err.to_string())?;
+    Ok(stream)
+}
+
 /// RFC 8305 Happy Eyeballs TCP connect: resolves DNS, partitions IPv6 and IPv4
 /// addresses, races the preferred family with a 250 ms stagger before launching
 /// the fallback family, and enables `TCP_NODELAY` on the winning socket.
@@ -1282,15 +1300,7 @@ pub(crate) async fn connect_tcp_happy_eyeballs(
             .collect()
     };
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let stream = connect_happy_eyeballs_with(
-        addrs,
-        remaining,
-        HAPPY_EYEBALLS_DELAY,
-        tokio::net::TcpStream::connect,
-    )
-    .await?;
-    stream.set_nodelay(true).map_err(|err| err.to_string())?;
-    Ok(stream)
+    connect_addrs_happy_eyeballs(addrs, remaining).await
 }
 
 async fn connect_voice_websocket(url: &str) -> Result<RawWs, String> {

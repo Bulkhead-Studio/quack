@@ -54,7 +54,7 @@ follow_spoken_language = true
 ```
 
 Validate config: `cargo run -p quack -- check-config --config /etc/quack/quack.toml`.
-Build ARM64 release: `./tools/quack-cargo.sh build-device --release` (or `./tools/release/build-bundle.sh <version>` for full device bundles; see [`packaging/INSTALL.md`](packaging/INSTALL.md)).
+Build ARM64 release: `./tools/quack-cargo.sh build-device --release` (or `./tools/release/build-bundle.sh [version]` for full device bundles; see [`packaging/INSTALL.md`](packaging/INSTALL.md)).
 
 ## Source-First Knowledge Map (No Prose `docs/`)
 

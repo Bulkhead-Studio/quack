@@ -21,7 +21,13 @@ fn phrase() -> Vec<i16> {
         .collect()
 }
 
-fn score(vad: &mut RoomVad, rt60: u32, gain: f32, double_talk: bool) -> Option<usize> {
+fn score_mode(
+    vad: &mut RoomVad,
+    rt60: u32,
+    gain: f32,
+    double_talk: bool,
+    media_mode: bool,
+) -> Option<usize> {
     let audio = phrase();
     let room = VirtualSpatialKitchen::thinksmart_kitchen();
     let total = 4 * CAPTURE_RATE as usize;
@@ -53,9 +59,15 @@ fn score(vad: &mut RoomVad, rt60: u32, gain: f32, double_talk: bool) -> Option<u
     let mut spatial = DualMicSpatialProcessor::with_config(SpatialConfig::default());
     let mut agc = Agc::new(CAPTURE_RATE).unwrap();
     let sample = |x: f32| (x * 32768.).round().clamp(-32768., 32767.) as i16;
-    let grace = quack_agent::duplex::FollowupPolicy::default()
-        .speaking_barge_in_grace
-        .as_millis() as usize;
+    let grace = if media_mode {
+        quack_agent::duplex::FollowupPolicy::default()
+            .media_barge_in_grace
+            .as_millis() as usize
+    } else {
+        quack_agent::duplex::FollowupPolicy::default()
+            .speaking_barge_in_grace
+            .as_millis() as usize
+    };
     vad.reset();
     for start in (0..total).step_by(FRAME_SAMPLES) {
         bus.push_playback(
@@ -75,11 +87,22 @@ fn score(vad: &mut RoomVad, rt60: u32, gain: f32, double_talk: bool) -> Option<u
         let mut out = [0; FRAME_SAMPLES];
         spatial.process_stereo_16k_into(&left, &right, false, active, &mut out);
         agc.process(&mut out).unwrap();
-        if start / 16 >= grace && vad.feed_armed(&out, true).barge_in_triggered {
+        let upd = if start / 16 < grace {
+            continue;
+        } else if media_mode {
+            vad.feed_media_barge_in(&out)
+        } else {
+            vad.feed_armed(&out, true)
+        };
+        if upd.barge_in_triggered {
             return Some((start + FRAME_SAMPLES) / 16);
         }
     }
     None
+}
+
+fn score(vad: &mut RoomVad, rt60: u32, gain: f32, double_talk: bool) -> Option<usize> {
+    score_mode(vad, rt60, gain, double_talk, false)
 }
 
 #[test]
@@ -95,6 +118,24 @@ fn far_end_speech_never_interrupts_but_overlapping_near_speech_does() {
         assert!(
             hit.is_some_and(|ms| (2500..=3450).contains(&ms)),
             "double talk, RT60={rt60}, hit={hit:?}"
+        );
+    }
+}
+
+#[test]
+fn media_barge_in_blocks_far_end_playback_and_triggers_on_quiet_room_near_speech() {
+    let mut vad = RoomVad::new(VadConfig::for_media_barge_in());
+    assert!(vad.is_recurrent(), "media barge-in double-talk test requires Silero");
+    for rt60 in [250, 500] {
+        assert_eq!(
+            score_mode(&mut vad, rt60, 0., false, true),
+            None,
+            "media far-end only must not self-interrupt, RT60={rt60}"
+        );
+        let hit = score_mode(&mut vad, rt60, 0.5, true, true);
+        assert!(
+            hit.is_some_and(|ms| (2500..=3550).contains(&ms)),
+            "quiet-room media barge-in must detect overlapping near speech without noisy-room wipes, RT60={rt60}, hit={hit:?}"
         );
     }
 }

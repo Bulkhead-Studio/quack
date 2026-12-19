@@ -151,6 +151,15 @@ impl GrokInputAsrState {
         true
     }
 
+    /// True when server VAD has opened an active speech segment (`speech_started`)
+    /// that has not yet been closed by `speech_stopped`, `committed`, `delivered`,
+    /// or a started response (`response.created`).
+    pub(super) fn has_open_speech(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.started && !a.stopped && !a.committed && !a.delivered)
+    }
+
     /// While VAD is open the peer can send several completed snapshots.
     /// The last one survives until the speech boundary, unless a newer
     /// update or an interruption replaces it. Updates alone never qualify.

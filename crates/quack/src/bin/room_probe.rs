@@ -62,7 +62,7 @@ fn measure(input: &[i16], mut wake: Option<&mut Wake>, baseline: bool) -> Result
         let end = (i + 1) * FRAME;
         let at = end.saturating_sub(pad) / 16;
         let v = speech.feed_armed(frame, true);
-        let m = media.feed_armed(frame, false);
+        let m = media.feed_media_barge_in(frame);
         let l = listen.feed_followup(frame, false);
         gate.feed(frame);
         if end <= pad {

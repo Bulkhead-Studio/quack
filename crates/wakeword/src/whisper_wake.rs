@@ -2696,6 +2696,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         if let Some(first) = slots.first() {
             self.sensitivity = first.sensitivity;
         }
+        self.hop_controller.reset();
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         while self.result_rx.try_recv().is_ok() {}
         true
@@ -2854,6 +2855,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
     fn set_sensitivity(&mut self, sensitivity: WakeSensitivityLevel) {
         if self.sensitivity != sensitivity {
             self.sensitivity = sensitivity;
+            self.hop_controller.reset();
             self.shared.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -2915,7 +2917,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
     }
 
     fn recommended_pre_roll_frames(&self) -> usize {
-        20 // 400 ms pre-roll covers 200 ms hop + ~63 ms Whisper-tiny encoder + headroom cleanly
+        28 // 560 ms pre-roll covers 400 ms chatter-backoff hop + ~63 ms Whisper-tiny encoder + headroom cleanly
     }
 }
 
