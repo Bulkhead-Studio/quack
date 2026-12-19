@@ -3,7 +3,7 @@
 
 # Quack iOS (Native SwiftUI + Local Rust Harness · MIT)
 
-MIT-licensed native Swift 6 / SwiftUI iOS app for Project Quack: runs the **same pure-Rust `quack-agent` voice harness** locally on iPhone (direct to Google Gemini Live via `QuackAgentFFI.xcframework` + `AVAudioEngine` `.voiceChat` hardware AEC + `AppIntents` for Action Button / Siri), syncs `HouseholdShared` state with home displays via Bonjour (`_quack._tcp`) + Tailscale HTTPS when paired (or works 100% standalone), and keeps a voice turn on the device that accepted it.
+MIT-licensed native Swift 6 / SwiftUI iOS app for Project Quack: runs the **same pure-Rust `quack-agent` voice harness** locally on iPhone (direct to Google Gemini Live, xAI Grok, ChatGPT Live, or Local Realtime/Modular via `QuackAgentFFI.xcframework` + `AVAudioEngine` `.voiceChat` hardware AEC + `AppIntents` for Action Button / Siri), syncs `HouseholdShared` state with home displays via Bonjour (`_quack._tcp`) + Tailscale HTTPS when paired (or works 100% standalone), and keeps a voice turn on the device that accepted it.
 
 ## Structure
 

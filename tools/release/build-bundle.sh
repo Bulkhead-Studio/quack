@@ -26,8 +26,10 @@
 #   JOBS=<n>           cargo's jobs (default 6)
 set -eu
 
-VERSION=${1:?usage: build-bundle.sh <version> [out-dir]}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+DEFAULT_VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' "$ROOT/Cargo.toml" | head -n 1)
+VERSION=${1:-$DEFAULT_VERSION}
+[ -n "$VERSION" ] || { echo "usage: build-bundle.sh [version] [out-dir]" >&2; exit 2; }
 OUT=$(mkdir -p "${2:-$ROOT/out/release}" && cd "${2:-$ROOT/out/release}" && pwd)
 NAME=quack-$VERSION-arm64
 STAGE=$OUT/$NAME

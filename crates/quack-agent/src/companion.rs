@@ -1910,6 +1910,7 @@ async fn dispatch_request(
                 "unit_id": state.runtime.ctx.family_link.unit_id(),
                 "friendly_url": state.friendly_url,
                 "version": env!("CARGO_PKG_VERSION"),
+                "git_sha": crate::build_git_sha(),
                 "paired": authenticated_device.is_some(),
                 "role": authenticated_device.as_ref().map(|d| d.role),
                 "capabilities": {
@@ -2803,6 +2804,7 @@ async fn handle_get_state(
                 "unit_id": fl.unit_id(),
                 "friendly_url": state.friendly_url,
                 "version": env!("CARGO_PKG_VERSION"),
+                "git_sha": crate::build_git_sha(),
                 "endpoints": endpoints,
             },
             "device": device_status.output,

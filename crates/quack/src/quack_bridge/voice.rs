@@ -188,11 +188,7 @@ fn local_realtime_error_allows_fallback(
     has_more
         && (err.is_fallback_eligible()
             || (pref == quack_agent::VoiceProviderPreference::Auto
-                && matches!(
-                    err,
-                    quack_agent::LocalRealtimeError::UrlBlocked(_)
-                        | quack_agent::LocalRealtimeError::InvalidConfig(_)
-                )))
+                && err.is_auto_fallback_eligible()))
 }
 
 fn compute_native_revision_deadline(
