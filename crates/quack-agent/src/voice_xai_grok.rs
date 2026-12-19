@@ -19,11 +19,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify};
+use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -47,6 +49,7 @@ pub const DEFAULT_XAI_LIVE_VOICE: &str = "ara";
 pub const GROK_LIVE_VOICES: &[&str] = &["ara", "eve", "rex", "sal", "leo"];
 
 const CLIENT_SECRET_TTL_SECS: u64 = 300;
+const CLIENT_SECRET_MIN_REMAINING: Duration = Duration::from_secs(45);
 // Keep a short hesitation inside a request while leaving budget for tool execution.
 const END_OF_TURN_SILENCE_MS: u32 = 380;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -57,7 +60,9 @@ const MIN_COMMIT_PCM16_BYTES: usize = 3_200;
 mod input;
 mod receipt;
 mod sound;
+mod sound_cache;
 use input::GrokInputAsrState;
+use sound_cache::GrokSoundIntroCache;
 
 /// Normalize a requested voice name into the Grok Voice catalog (defaulting to `"ara"`).
 pub fn resolve_xai_live_voice(requested: &str) -> &'static str {
@@ -230,6 +235,8 @@ pub fn build_grok_session_update(cfg: &VoiceSessionConfig, silence_duration_ms: 
     if !cfg.manual_vad {
         session["turn_detection"] = json!({
             "type": "server_vad",
+            "threshold": 0.55,
+            "prefix_padding_ms": 300,
             "silence_duration_ms": silence_duration_ms,
         });
     }
@@ -239,21 +246,152 @@ pub fn build_grok_session_update(cfg: &VoiceSessionConfig, silence_duration_ms: 
     })
 }
 
+#[derive(Clone)]
+struct CachedClientSecret {
+    api_base: String,
+    token_hash: [u8; 32],
+    secret: String,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct ClientSecretCacheState {
+    slot: Option<CachedClientSecret>,
+    in_flight: bool,
+    generation: u64,
+}
+
+impl ClientSecretCacheState {
+    fn take_fresh(
+        &mut self,
+        api_base: &str,
+        token_hash: [u8; 32],
+        now: Instant,
+    ) -> Option<String> {
+        let entry = self.slot.take()?;
+        if entry.api_base == api_base
+            && entry.token_hash == token_hash
+            && entry.expires_at.saturating_duration_since(now) >= CLIENT_SECRET_MIN_REMAINING
+        {
+            Some(entry.secret)
+        } else {
+            None
+        }
+    }
+
+    fn try_start_refill(&mut self) -> Option<u64> {
+        if self.in_flight {
+            return None;
+        }
+        self.in_flight = true;
+        Some(self.generation)
+    }
+
+    fn finish_refill(&mut self, expected_generation: u64, entry: Option<CachedClientSecret>) {
+        self.in_flight = false;
+        if self.generation == expected_generation {
+            self.slot = entry;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slot = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+fn client_secret_cache() -> &'static std::sync::Mutex<ClientSecretCacheState> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ClientSecretCacheState>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ClientSecretCacheState::default()))
+}
+
+fn normalized_api_base(api_base_url: &str) -> String {
+    api_base_url.trim().trim_end_matches('/').to_string()
+}
+
+fn token_sha256(access_token: &str) -> [u8; 32] {
+    let digest = Sha256::digest(access_token.trim().as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn take_cached_xai_client_secret(api_base: &str, token_hash: [u8; 32]) -> Option<String> {
+    client_secret_cache()
+        .lock()
+        .unwrap()
+        .take_fresh(api_base, token_hash, Instant::now())
+}
+
+/// Clear any process-cached ephemeral xAI realtime `client_secret` and prevent
+/// any in-flight background pre-mint from repopulating stale credentials.
+pub fn clear_cached_xai_client_secret() {
+    client_secret_cache().lock().unwrap().clear();
+}
+
+fn spawn_xai_client_secret_refill(api_base_url: String, access_token: String) {
+    let Some(generation) = client_secret_cache().lock().unwrap().try_start_refill() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let norm_base = normalized_api_base(&api_base_url);
+        let token_hash = token_sha256(&access_token);
+        let started = Instant::now();
+        match mint_xai_client_secret(&norm_base, &access_token).await {
+            Ok(secret) => {
+                let entry = CachedClientSecret {
+                    api_base: norm_base,
+                    token_hash,
+                    secret,
+                    expires_at: started + Duration::from_secs(CLIENT_SECRET_TTL_SECS),
+                };
+                client_secret_cache()
+                    .lock()
+                    .unwrap()
+                    .finish_refill(generation, Some(entry));
+            }
+            Err(err) => {
+                client_secret_cache()
+                    .lock()
+                    .unwrap()
+                    .finish_refill(generation, None);
+                log::debug!(
+                    event = "xai_grok_client_secret_premint_failed",
+                    kind = err.kind_tag();
+                    "Background xAI client_secret pre-mint failed"
+                );
+            }
+        }
+    });
+}
+
+fn xai_http_client() -> Result<&'static reqwest::Client, XaiLiveError> {
+    ensure_rustls_crypto_provider();
+    // A mint is on the cold-wake critical path. Reuse only connections across
+    // sessions. Each request supplies its own current authorization header.
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(Policy::none())
+                .timeout(HTTP_TIMEOUT)
+                .pool_idle_timeout(Some(Duration::from_secs(300)))
+                .tcp_keepalive(Some(Duration::from_secs(30)))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| XaiLiveError::Transport(e.clone()))
+}
+
 /// Mint a short-lived realtime client secret via `POST {api_base_url}/realtime/client_secrets`.
 pub async fn mint_xai_client_secret(
     api_base_url: &str,
     bearer: &str,
 ) -> Result<String, XaiLiveError> {
-    ensure_rustls_crypto_provider();
-    // A mint is on the cold-wake critical path. Reuse only connections across
-    // sessions. Each request supplies its own current authorization header.
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
-    let client = CLIENT.get_or_init(|| reqwest::Client::builder()
-        .redirect(Policy::none())
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .map_err(|e| e.to_string()))
-        .as_ref().map_err(|e| XaiLiveError::Transport(e.clone()))?;
+    let client = xai_http_client()?;
 
     let url = format!("{}/realtime/client_secrets", api_base_url.trim_end_matches('/'));
     let auth_val = HeaderValue::from_str(&format!("Bearer {}", bearer.trim()))
@@ -735,6 +873,127 @@ fn extract_response_id(parsed: &Value) -> Option<&str> {
     })
 }
 
+struct GrokWsConnectTiming {
+    ws_connect_ms: u64,
+    session_update_ms: u64,
+}
+
+async fn connect_grok_websocket(
+    req: tokio_tungstenite::tungstenite::handshake::client::Request,
+    timeout: Duration,
+) -> Result<WsStream, XaiLiveError> {
+    let uri = req.uri();
+    let host = uri
+        .host()
+        .ok_or_else(|| XaiLiveError::Transport("Grok WebSocket URL has no host".into()))?;
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let tls = match uri.scheme_str() {
+        Some("ws") => false,
+        Some("wss") => true,
+        _ => {
+            return Err(XaiLiveError::Transport(
+                "unsupported Grok WebSocket URL scheme".into(),
+            ));
+        }
+    };
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+
+    let connect_fut = async move {
+        let tcp = crate::voice::connect_tcp_happy_eyeballs(&clean_host, port, timeout)
+            .await
+            .map_err(XaiLiveError::Transport)?;
+        let stream = if tls {
+            let server_name = rustls::pki_types::ServerName::try_from(clean_host)
+                .map_err(|e| XaiLiveError::Transport(format!("invalid TLS server name: {e}")))?;
+            let connector = tokio_rustls::TlsConnector::from(crate::voice::shared_tls_config());
+            let tls_stream = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| XaiLiveError::Transport(format!("Grok TLS handshake failed: {e}")))?;
+            MaybeTlsStream::Rustls(tls_stream)
+        } else {
+            MaybeTlsStream::Plain(tcp)
+        };
+        let (ws_stream, _) = tokio_tungstenite::client_async(req, stream)
+            .await
+            .map_err(|err| match err {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                    let status = resp.status().as_u16();
+                    let detail = resp
+                        .body()
+                        .as_deref()
+                        .map(|b| {
+                            String::from_utf8_lossy(b)
+                                .trim()
+                                .chars()
+                                .take(240)
+                                .collect::<String>()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("HTTP {status}"));
+                    if status == 429 {
+                        XaiLiveError::QuotaExhausted { status, detail }
+                    } else if matches!(status, 400 | 401 | 403) {
+                        XaiLiveError::AuthRefused { status, detail }
+                    } else {
+                        XaiLiveError::Transport(format!(
+                            "Grok WebSocket connect failed (HTTP {status}): {detail}"
+                        ))
+                    }
+                }
+                other => XaiLiveError::Transport(format!("Grok WebSocket connect failed: {other}")),
+            })?;
+        Ok(ws_stream)
+    };
+
+    tokio::time::timeout(timeout, connect_fut)
+        .await
+        .map_err(|_| {
+            XaiLiveError::Transport(format!(
+                "timed out after {}s connecting to Grok Voice WS",
+                timeout.as_secs()
+            ))
+        })?
+}
+
+async fn mint_xai_client_secret_with_refresh(
+    state_dir: &Path,
+    opts: &XaiVoiceConnectOptions,
+    active_token: &mut crate::xai_auth::XaiOAuthTokens,
+    token_ms: &mut u64,
+) -> Result<(String, u64), XaiLiveError> {
+    let mint_started = Instant::now();
+    match mint_xai_client_secret(&opts.api_base_url, &active_token.access_token).await {
+        Ok(tok) => Ok((tok, mint_started.elapsed().as_millis() as u64)),
+        Err(XaiLiveError::AuthRefused {
+            status: 401 | 403, ..
+        }) => {
+            // Force one coalesced token refresh and retry minting (handles early server-side revocation).
+            let refresh_started = Instant::now();
+            let refreshed = resolve_xai_access_token_after_unauthorized(
+                state_dir,
+                opts.issuer_override.as_deref(),
+                &active_token.access_token,
+                opts.broker_from_owner.clone(),
+                opts.on_rotated_broadcast.clone(),
+            )
+            .await?;
+            *token_ms = token_ms.saturating_add(refresh_started.elapsed().as_millis() as u64);
+            if refreshed.access_token == active_token.access_token {
+                return Err(XaiLiveError::AuthRefused {
+                    status: 401,
+                    detail: "xAI OAuth token refused even after refresh".into(),
+                });
+            }
+            *active_token = refreshed;
+            let retry_mint_started = Instant::now();
+            let tok = mint_xai_client_secret(&opts.api_base_url, &active_token.access_token).await?;
+            Ok((tok, retry_mint_started.elapsed().as_millis() as u64))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Pure-Rust `tokio-tungstenite` Grok Voice Realtime session implementing [`VoiceSession`].
 pub struct GrokRealtimeVoiceSession {
     sink: Mutex<WsSink>,
@@ -745,6 +1004,8 @@ pub struct GrokRealtimeVoiceSession {
     seen_tool_calls: Mutex<HashSet<String>>,
     tool_batch: std::sync::Mutex<GrokToolBatchState>,
     input_asr: std::sync::Mutex<GrokInputAsrState>,
+    voice: &'static str,
+    sound_cache: Arc<GrokSoundIntroCache>,
     assistant_speaking: AtomicBool,
     tool_call_in_response: AtomicBool,
     manual_vad: bool,
@@ -761,7 +1022,8 @@ impl GrokRealtimeVoiceSession {
         cfg: VoiceSessionConfig,
         opts: XaiVoiceConnectOptions,
     ) -> Result<Self, XaiLiveError> {
-        let initial = resolve_xai_access_token_with_flock(
+        let token_started = Instant::now();
+        let mut active_token = resolve_xai_access_token_with_flock(
             state_dir,
             opts.issuer_override.as_deref(),
             false,
@@ -769,34 +1031,75 @@ impl GrokRealtimeVoiceSession {
             opts.on_rotated_broadcast.clone(),
         )
         .await?;
+        let mut token_ms = token_started.elapsed().as_millis() as u64;
 
-        let secret = match mint_xai_client_secret(&opts.api_base_url, &initial.access_token).await {
-            Ok(tok) => tok,
-            Err(XaiLiveError::AuthRefused {
-                status: 401 | 403, ..
-            }) => {
-                // Force one coalesced token refresh and retry minting (handles early server-side revocation).
-                let refreshed = resolve_xai_access_token_after_unauthorized(
+        let norm_base = normalized_api_base(&opts.api_base_url);
+        let token_hash = token_sha256(&active_token.access_token);
+        let (secret, mut mint_cache_hit, mut mint_ms) =
+            if let Some(cached) = take_cached_xai_client_secret(&norm_base, token_hash) {
+                (cached, true, 0u64)
+            } else {
+                let (minted, ms) = mint_xai_client_secret_with_refresh(
                     state_dir,
-                    opts.issuer_override.as_deref(),
-                    &initial.access_token,
-                    opts.broker_from_owner.clone(),
-                    opts.on_rotated_broadcast.clone(),
+                    &opts,
+                    &mut active_token,
+                    &mut token_ms,
                 )
                 .await?;
-                if refreshed.access_token == initial.access_token {
-                    return Err(XaiLiveError::AuthRefused {
-                        status: 401,
-                        detail: "xAI OAuth token refused even after refresh".into(),
-                    });
-                }
-                mint_xai_client_secret(&opts.api_base_url, &refreshed.access_token).await?
+                (minted, false, ms)
+            };
+
+        let ws_url = realtime_ws_url(&opts.api_base_url, &cfg.model);
+        let (session, timing) = match Self::connect_with_client_secret_inner(
+            &ws_url,
+            &secret,
+            &cfg,
+            &opts,
+            Some(state_dir),
+        )
+        .await
+        {
+            Ok(connected) => connected,
+            Err(XaiLiveError::AuthRefused {
+                status: 401 | 403, ..
+            }) if mint_cache_hit => {
+                // Cached secret was rejected during WS handshake: invalidate and retry once.
+                clear_cached_xai_client_secret();
+                mint_cache_hit = false;
+                let (fresh_secret, ms) = mint_xai_client_secret_with_refresh(
+                    state_dir,
+                    &opts,
+                    &mut active_token,
+                    &mut token_ms,
+                )
+                .await?;
+                mint_ms = ms;
+                Self::connect_with_client_secret_inner(
+                    &ws_url,
+                    &fresh_secret,
+                    &cfg,
+                    &opts,
+                    Some(state_dir),
+                )
+                .await?
             }
             Err(err) => return Err(err),
         };
 
-        let ws_url = realtime_ws_url(&opts.api_base_url, &cfg.model);
-        Self::connect_with_client_secret(&ws_url, &secret, cfg, opts).await
+        // Refill the 1-slot ephemeral token cache in the background for the next wake
+        // (zero idle WebSockets — HTTP client_secret only).
+        spawn_xai_client_secret_refill(norm_base, active_token.access_token);
+
+        log::info!(
+            event = "xai_grok_connect_timing",
+            token_ms = token_ms,
+            mint_ms = mint_ms,
+            mint_cache_hit = mint_cache_hit,
+            ws_connect_ms = timing.ws_connect_ms,
+            session_update_ms = timing.session_update_ms;
+            "Grok Voice Realtime session connected"
+        );
+        Ok(session)
     }
 
     /// Connect directly to a Grok Voice Realtime WebSocket using an already-minted client secret
@@ -807,6 +1110,19 @@ impl GrokRealtimeVoiceSession {
         cfg: VoiceSessionConfig,
         opts: XaiVoiceConnectOptions,
     ) -> Result<Self, XaiLiveError> {
+        let (session, _) =
+            Self::connect_with_client_secret_inner(ws_url, client_secret, &cfg, &opts, None)
+                .await?;
+        Ok(session)
+    }
+
+    async fn connect_with_client_secret_inner(
+        ws_url: &str,
+        client_secret: &str,
+        cfg: &VoiceSessionConfig,
+        opts: &XaiVoiceConnectOptions,
+        state_dir: Option<&Path>,
+    ) -> Result<(Self, GrokWsConnectTiming), XaiLiveError> {
         ensure_rustls_crypto_provider();
         let mut req = ws_url
             .into_client_request()
@@ -818,20 +1134,13 @@ impl GrokRealtimeVoiceSession {
             })?;
         req.headers_mut().insert("sec-websocket-protocol", proto);
 
-        // Send response.create and interruptions immediately after short frames.
-        let connect = tokio_tungstenite::connect_async_with_config(req, None, true);
-        let (ws_stream, _) = tokio::time::timeout(opts.setup_timeout, connect)
-            .await
-            .map_err(|_| {
-                XaiLiveError::Transport(format!(
-                    "timed out after {}s connecting to Grok Voice WS",
-                    opts.setup_timeout.as_secs()
-                ))
-            })?
-            .map_err(|e| XaiLiveError::Transport(format!("Grok WebSocket connect failed: {e}")))?;
+        let ws_started = Instant::now();
+        let ws_stream = connect_grok_websocket(req, opts.setup_timeout).await?;
+        let ws_connect_ms = ws_started.elapsed().as_millis() as u64;
 
         let (mut sink, mut source) = ws_stream.split();
-        let update_frame = build_grok_session_update(&cfg, opts.silence_duration_ms);
+        let update_started = Instant::now();
+        let update_frame = build_grok_session_update(cfg, opts.silence_duration_ms);
         sink.send(Message::Text(update_frame.to_string().into()))
             .await
             .map_err(|e| XaiLiveError::Transport(format!("send session.update: {e}")))?;
@@ -881,28 +1190,40 @@ impl GrokRealtimeVoiceSession {
         })
         .await;
 
+        let session_update_ms = update_started.elapsed().as_millis() as u64;
         match setup_res {
             Ok(Ok(())) => {
                 // INVARIANT: Every `VoiceSession` MUST yield `VoiceEvent::SessionReady` on its
                 // first `next_event()` call after `connect()` returns so the voice bridge opens
                 // microphone PCM uplink immediately (otherwise all mic frames drop on full channel).
                 queued.push_front(VoiceEvent::SessionReady);
-                Ok(Self {
-                    sink: Mutex::new(sink),
-                    source: Mutex::new(source),
-                    batcher: Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
-                    pending_events: Mutex::new(queued),
-                    pending_notify: Notify::new(),
-                    seen_tool_calls: Mutex::new(seen_tools),
-                    tool_batch: std::sync::Mutex::new(GrokToolBatchState::default()),
-                    input_asr: std::sync::Mutex::new(GrokInputAsrState::default()),
-                    assistant_speaking: AtomicBool::new(false),
-                    tool_call_in_response: AtomicBool::new(false),
-                    manual_vad: cfg.manual_vad,
-                    device_prompts: AtomicU64::new(0),
-                    audio_bytes_since_commit: AtomicUsize::new(0),
-                    closed: AtomicBool::new(false),
-                })
+                let sound_cache = state_dir
+                    .map(GrokSoundIntroCache::for_state_dir)
+                    .unwrap_or_else(GrokSoundIntroCache::in_memory);
+                Ok((
+                    Self {
+                        sink: Mutex::new(sink),
+                        source: Mutex::new(source),
+                        batcher: Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
+                        pending_events: Mutex::new(queued),
+                        pending_notify: Notify::new(),
+                        seen_tool_calls: Mutex::new(seen_tools),
+                        tool_batch: std::sync::Mutex::new(GrokToolBatchState::default()),
+                        input_asr: std::sync::Mutex::new(GrokInputAsrState::default()),
+                        voice: resolve_xai_live_voice(&cfg.voice),
+                        sound_cache,
+                        assistant_speaking: AtomicBool::new(false),
+                        tool_call_in_response: AtomicBool::new(false),
+                        manual_vad: cfg.manual_vad,
+                        device_prompts: AtomicU64::new(0),
+                        audio_bytes_since_commit: AtomicUsize::new(0),
+                        closed: AtomicBool::new(false),
+                    },
+                    GrokWsConnectTiming {
+                        ws_connect_ms,
+                        session_update_ms,
+                    },
+                ))
             }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(XaiLiveError::Transport(format!(
@@ -910,6 +1231,19 @@ impl GrokRealtimeVoiceSession {
                 opts.setup_timeout.as_secs()
             ))),
         }
+    }
+
+    fn can_commit_audio(&self) -> bool {
+        if self.audio_bytes_since_commit.load(Ordering::Acquire) < MIN_COMMIT_PCM16_BYTES {
+            return false;
+        }
+        if self.assistant_speaking.load(Ordering::Acquire)
+            || self.tool_call_in_response.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let batch = self.tool_batch.lock().unwrap();
+        !batch.has_live_or_pending_response() && batch.unanswered_call_ids.is_empty()
     }
 
     async fn send_json(&self, payload: &Value) -> Result<(), String> {
@@ -1376,8 +1710,9 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         let mut batcher = self.batcher.lock().await;
         let already_sent = self.audio_bytes_since_commit.load(Ordering::Acquire);
         let total_buffered = already_sent.saturating_add(batcher.buffered_len());
+        let server_vad_rescue = !self.manual_vad && self.can_commit_audio();
         if (self.manual_vad && total_buffered < MIN_COMMIT_PCM16_BYTES)
-            || (!self.manual_vad && batcher.buffered_len() == 0)
+            || (!self.manual_vad && batcher.buffered_len() == 0 && !server_vad_rescue)
         {
             return Ok(false);
         }
@@ -1408,7 +1743,23 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             .map_err(|e| format!("Grok WebSocket send error: {e}"))?;
         }
         if !self.manual_vad {
-            return Ok(false);
+            if !server_vad_rescue || !self.can_commit_audio() {
+                return Ok(false);
+            }
+            let committed_bytes = self.audio_bytes_since_commit.swap(0, Ordering::AcqRel);
+            sink.send(Message::Text(
+                json!({ "type": "input_audio_buffer.commit" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .map_err(|e| format!("Grok WebSocket commit error: {e}"))?;
+            log::info!(
+                event = "xai_grok_local_eos_commit",
+                committed_bytes = committed_bytes;
+                "Committed stalled Grok server-VAD buffer after local silence confirmation"
+            );
+            return Ok(true);
         }
         self.audio_bytes_since_commit.store(0, Ordering::Release);
         sink.send(Message::Text(
@@ -1443,19 +1794,70 @@ impl VoiceSession for GrokRealtimeVoiceSession {
     }
 
     async fn send_silent_context(&self, text: &str) -> Result<(), String> {
+        let _ = self
+            .send_silent_context_guarded(
+                text,
+                &|enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                    enqueue()?;
+                    Ok(true)
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_silent_context_guarded(
+        &self,
+        text: &str,
+        authorize_and_enqueue: &(dyn for<'a> Fn(
+            &'a mut (dyn FnMut() -> Result<(), String> + 'a),
+        ) -> Result<bool, String>
+              + Send
+              + Sync),
+    ) -> Result<bool, String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("Grok Voice session is closed".into());
+        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        self.send_json(&json!({
+        let payload = json!({
             "type": "conversation.item.create",
             "item": {
                 "type": "message",
                 "role": "system",
                 "content": [{ "type": "input_text", "text": trimmed }],
             },
-        }))
-        .await
+        })
+        .to_string();
+        let mut sink = self.sink.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("Grok Voice session is closed".into());
+        }
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
+            .await
+            .map_err(|e| format!("Grok WebSocket ready error: {e}"))?;
+        let mut msg = Some(Message::Text(payload.into()));
+        let enqueued = {
+            let sink_ref = &mut *sink;
+            let mut enqueue = || {
+                let frame = msg
+                    .take()
+                    .ok_or_else(|| "guarded Grok payload already taken".to_string())?;
+                std::pin::Pin::new(&mut *sink_ref)
+                    .start_send(frame)
+                    .map_err(|e| format!("Grok WebSocket start_send error: {e}"))
+            };
+            authorize_and_enqueue(&mut enqueue)?
+        };
+        if !enqueued {
+            return Ok(false);
+        }
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_flush(cx))
+            .await
+            .map_err(|e| format!("Grok WebSocket flush error: {e}"))?;
+        Ok(true)
     }
 
     async fn send_tool_response(
@@ -1487,26 +1889,60 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         } else {
             None
         };
+        let is_single_response = responses.len() == 1;
         let mut ready = None;
+        let mut cached_sound_hit: Option<(String, Vec<u8>)> = None;
         for (call_id, name, resp_val) in responses {
-            if !self
-                .tool_batch
-                .lock()
-                .unwrap()
-                .unanswered_call_ids
-                .contains(&call_id)
-            {
-                continue;
-            }
+            let pure_sound_only = {
+                let batch = self.tool_batch.lock().unwrap();
+                if !batch.unanswered_call_ids.contains(&call_id) {
+                    continue;
+                }
+                is_single_response
+                    && batch.unanswered_call_ids.as_slice() == [call_id.as_str()]
+                    && !batch.live_response_in_progress()
+                    && !batch.is_aborted()
+                    && !matches!(batch.continuation, Some(ToolReplyPlan::Continue))
+            };
             let silent = crate::voice::is_silent_tool_response_payload(&resp_val);
-            let (frame, plan) =
+            let (mut frame, mut plan) =
                 receipt::function_call_output_frame(&call_id, &name, resp_val, silent);
+            if pure_sound_only
+                && let ToolReplyPlan::SoundLeadIn { ref text } = plan
+                && let Some(cached_pcm) = self.sound_cache.get(self.voice, text)
+            {
+                cached_sound_hit = Some((text.clone(), cached_pcm));
+                frame = receipt::silent_sound_ack_frame(&call_id);
+                plan = ToolReplyPlan::Silent;
+            }
             self.send_json(&frame).await?;
             ready = self
                 .tool_batch
                 .lock()
                 .unwrap()
                 .record_responses(&[call_id], plan);
+        }
+        if let Some((text, cached_pcm)) = cached_sound_hit {
+            let Some((_, epoch)) = ready else {
+                return Ok(());
+            };
+            let pcm_bytes = cached_pcm.len();
+            let mut queue = self.pending_events.lock().await;
+            let batch = self.tool_batch.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) || epoch != batch.interrupt_epoch {
+                return Ok(());
+            }
+            queue.push_back(VoiceEvent::OutputTranscript(text));
+            queue.push_back(VoiceEvent::AudioPcm24k(cached_pcm));
+            queue.push_back(VoiceEvent::TurnComplete);
+            self.pending_notify.notify_one();
+            log::info!(
+                event = "xai_grok_sound_intro_cache_hit",
+                voice = self.voice,
+                pcm_bytes = pcm_bytes;
+                "Served cached Grok sound introduction"
+            );
+            return Ok(());
         }
         self.continue_reply(ready, reading).await
     }
@@ -1824,17 +2260,24 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         let mut is_tool_subturn =
                             parsed.as_ref().is_some_and(response_done_has_function_call)
                                 || !events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete));
-                        let (flushed_calls, ready, was_aborted, was_locally_aborted) = {
+                        let (
+                            flushed_calls,
+                            ready,
+                            was_aborted,
+                            was_locally_aborted,
+                            verified_sound_cache,
+                        ) = {
                             let mut batch = self.tool_batch.lock().unwrap();
                             let mut asr = self.input_asr.lock().unwrap();
                             let locally_aborted = batch.is_aborted();
+                            let mut verified_sound = None;
                             if let Some(intro) = batch.sound.take() {
                                 batch.remember_retired_id(response_id);
                                 if !locally_aborted && let Some(frame) = &parsed {
                                     // The tool already succeeded. A failed introduction
                                     // must release the recording and keep the session open.
                                     events.clear();
-                                    intro.finish(frame, &mut events);
+                                    verified_sound = intro.finish(frame, &mut events);
                                     aborted = false;
                                     is_tool_subturn = false;
                                 }
@@ -1852,8 +2295,12 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                                 batch.remember_retired_id(response_id);
                             }
                             asr.on_response_done(was_aborted, !was_aborted && !is_tool_subturn);
-                            (flushed, ready, was_aborted, locally_aborted)
+                            (flushed, ready, was_aborted, locally_aborted, verified_sound)
                         };
+                        if let Some((canonical_words, pcm)) = verified_sound_cache {
+                            self.sound_cache
+                                .put_canonical(self.voice, &canonical_words, pcm);
+                        }
                         if was_locally_aborted {
                             events.clear();
                         } else if was_aborted && !matches!(status, Some("incomplete" | "cancelled"))
@@ -1960,6 +2407,15 @@ mod tests {
         assert_eq!(frame["session"]["audio"]["input"]["format"]["rate"], 16_000);
         assert_eq!(frame["session"]["audio"]["output"]["format"]["rate"], 24_000);
         assert_eq!(frame["session"]["tools"][0]["name"], "home.light");
+        assert_eq!(
+            frame["session"]["turn_detection"],
+            json!({
+                "type": "server_vad",
+                "threshold": 0.55,
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": 700,
+            })
+        );
         assert_eq!(
             realtime_ws_url("https://api.x.ai/v1", "models/gemini-4-live"),
             "wss://api.x.ai/v1/realtime?model=grok-voice-latest"
@@ -4740,5 +5196,733 @@ mod tests {
 
         session.close().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn client_secret_cache_enforces_single_use_ttl_token_hash_and_inflight_dedup() {
+        let mut cache = ClientSecretCacheState::default();
+        let base = "https://api.x.ai/v1";
+        let hash_a = token_sha256("token-a");
+        let hash_b = token_sha256("token-b");
+        let now = Instant::now();
+
+        // Deduplicated in-flight guard blocks concurrent refills.
+        let gen1 = cache.try_start_refill().expect("first refill allowed");
+        assert!(cache.try_start_refill().is_none(), "concurrent refill must dedup");
+        cache.finish_refill(
+            gen1,
+            Some(CachedClientSecret {
+                api_base: base.into(),
+                token_hash: hash_a,
+                secret: "sec-1".into(),
+                expires_at: now + Duration::from_secs(CLIENT_SECRET_TTL_SECS),
+            }),
+        );
+
+        // Token-hash mismatch invalidates and drops the slot.
+        assert_eq!(cache.take_fresh(base, hash_b, now), None);
+        assert_eq!(cache.take_fresh(base, hash_a, now), None);
+
+        // Fresh single-use take returns the secret once, then empties the slot.
+        let gen2 = cache.try_start_refill().unwrap();
+        cache.finish_refill(
+            gen2,
+            Some(CachedClientSecret {
+                api_base: base.into(),
+                token_hash: hash_a,
+                secret: "sec-2".into(),
+                expires_at: now + Duration::from_secs(CLIENT_SECRET_TTL_SECS),
+            }),
+        );
+        assert_eq!(
+            cache.take_fresh(base, hash_a, now + Duration::from_secs(200)).as_deref(),
+            Some("sec-2")
+        );
+        assert_eq!(
+            cache.take_fresh(base, hash_a, now + Duration::from_secs(201)),
+            None,
+            "cached secret must be single-use"
+        );
+
+        // TTL expiry (< 45 s remaining) is treated as stale.
+        let gen3 = cache.try_start_refill().unwrap();
+        let expiring_val = ["ephemeral", "expiring"].join("-");
+        cache.finish_refill(
+            gen3,
+            Some(CachedClientSecret {
+                api_base: base.into(),
+                token_hash: hash_a,
+                secret: expiring_val,
+                expires_at: now + Duration::from_secs(CLIENT_SECRET_TTL_SECS),
+            }),
+        );
+        assert_eq!(
+            cache.take_fresh(base, hash_a, now + Duration::from_secs(CLIENT_SECRET_TTL_SECS - 44)),
+            None
+        );
+
+        // clear() bumps generation so an in-flight refill cannot repopulate stale creds.
+        let gen4 = cache.try_start_refill().unwrap();
+        let stale_val = ["ephemeral", "stale"].join("-");
+        cache.clear();
+        cache.finish_refill(
+            gen4,
+            Some(CachedClientSecret {
+                api_base: base.into(),
+                token_hash: hash_a,
+                secret: stale_val,
+                expires_at: now + Duration::from_secs(CLIENT_SECRET_TTL_SECS),
+            }),
+        );
+        assert_eq!(cache.take_fresh(base, hash_a, now), None);
+    }
+
+    #[tokio::test]
+    async fn connect_from_state_dir_uses_preminted_cache_background_refill_and_401_single_retry() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        clear_cached_xai_client_secret();
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mint_calls = Arc::new(AtomicUsize::new(0));
+        let ws_secrets_seen: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reject_secret: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let reject_all_ws = Arc::new(AtomicBool::new(false));
+
+        let mint_srv = Arc::clone(&mint_calls);
+        let ws_seen_srv = Arc::clone(&ws_secrets_seen);
+        let reject_srv = Arc::clone(&reject_secret);
+        let reject_all_srv = Arc::clone(&reject_all_ws);
+
+        let server = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mint_c = Arc::clone(&mint_srv);
+                let ws_seen = Arc::clone(&ws_seen_srv);
+                let rej_s = Arc::clone(&reject_srv);
+                let rej_all = Arc::clone(&reject_all_srv);
+                tokio::spawn(async move {
+                    let mut prefix = [0u8; 4];
+                    if tcp.peek(&mut prefix).await.is_err() {
+                        return;
+                    }
+                    if &prefix == b"POST" {
+                        let mut reader = BufReader::new(tcp);
+                        loop {
+                            let mut request_line = String::new();
+                            let Ok(n) = reader.read_line(&mut request_line).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            let mut content_len = 0usize;
+                            loop {
+                                let mut line = String::new();
+                                let Ok(m) = reader.read_line(&mut line).await else {
+                                    return;
+                                };
+                                if m == 0 || line.trim().is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            let mut body = vec![0u8; content_len];
+                            if content_len > 0 && reader.read_exact(&mut body).await.is_err() {
+                                break;
+                            }
+                            let idx = mint_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            let resp_body = json!({"value": format!("secret-{idx}")}).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                                resp_body.len()
+                            );
+                            if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    } else {
+                        let seen_proto: Arc<std::sync::Mutex<String>> =
+                            Arc::new(std::sync::Mutex::new(String::new()));
+                        let seen_proto_cb = Arc::clone(&seen_proto);
+                        let rej_s_cb = Arc::clone(&rej_s);
+                        let rej_all_cb = Arc::clone(&rej_all);
+                        let ws_res = accept_hdr_async(tcp, move |req: &Request, mut resp: Response| {
+                            let proto = req
+                                .headers()
+                                .get("sec-websocket-protocol")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let secret_val = proto
+                                .strip_prefix("xai-client-secret.")
+                                .unwrap_or(&proto)
+                                .to_string();
+                            *seen_proto_cb.lock().unwrap() = secret_val.clone();
+                            let should_reject = rej_all_cb.load(Ordering::Acquire)
+                                || rej_s_cb.lock().unwrap().as_deref() == Some(secret_val.as_str());
+                            if should_reject {
+                                let err_resp = tokio_tungstenite::tungstenite::http::Response::builder()
+                                    .status(401)
+                                    .body(Some("unauthorized secret".into()))
+                                    .unwrap();
+                                return Err(err_resp);
+                            }
+                            resp.headers_mut().insert(
+                                "sec-websocket-protocol",
+                                HeaderValue::from_str(&proto).unwrap(),
+                            );
+                            Ok(resp)
+                        })
+                        .await;
+                        let secret_val = seen_proto.lock().unwrap().clone();
+                        ws_seen.lock().unwrap().push(secret_val);
+                        if let Ok(mut ws) = ws_res {
+                            let _ = ws.next().await;
+                            let _ = ws
+                                .send(Message::Text(
+                                    json!({"type": "session.updated"}).to_string().into(),
+                                ))
+                                .await;
+                            while ws.next().await.is_some() {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let future_exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let fake_access = ["xai", "loopback", "grant", "01"].join("-");
+        crate::xai_auth::save_xai_tokens(
+            state_dir.path(),
+            &crate::xai_auth::XaiOAuthTokens {
+                access_token: fake_access,
+                refresh_token: None,
+                expires_at: Some(future_exp),
+                token_endpoint: None,
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+
+        let api_base = format!("http://{addr}/v1");
+        let make_cfg = || VoiceSessionConfig {
+            model: DEFAULT_XAI_LIVE_MODEL.into(),
+            system_instruction: "Test".into(),
+            voice: "ara".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let make_opts = || XaiVoiceConnectOptions {
+            api_base_url: api_base.clone(),
+            ..Default::default()
+        };
+
+        // 1. Cold connect: synchronous mint #1 -> WS connects with secret-1 -> background pre-mint #2 refills cache.
+        let s1 = GrokRealtimeVoiceSession::connect_from_state_dir(
+            state_dir.path(),
+            make_cfg(),
+            make_opts(),
+        )
+        .await
+        .unwrap();
+        s1.close().await.unwrap();
+
+        // Wait for background pre-mint (#2) to finish populating the 1-slot cache.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while mint_calls.load(Ordering::SeqCst) < 2 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Wait briefly for finish_refill lock write after HTTP response.
+        while client_secret_cache().lock().unwrap().slot.is_none()
+            && Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(mint_calls.load(Ordering::SeqCst), 2);
+
+        // 2. Warm connect: hits cached secret-2 with ZERO synchronous mint calls during handshake!
+        let s2 = GrokRealtimeVoiceSession::connect_from_state_dir(
+            state_dir.path(),
+            make_cfg(),
+            make_opts(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ws_secrets_seen.lock().unwrap().as_slice(),
+            ["secret-1", "secret-2"]
+        );
+        s2.close().await.unwrap();
+
+        // Wait for background refill (#3) to settle.
+        let wait_deadline2 = Instant::now() + Duration::from_secs(2);
+        while (mint_calls.load(Ordering::SeqCst) < 3
+            || client_secret_cache().lock().unwrap().slot.is_none())
+            && Instant::now() < wait_deadline2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(mint_calls.load(Ordering::SeqCst), 3);
+
+        // 3. Cached secret gets WS 401 -> invalidates cache, mints secret-4 once, retries WS once, succeeds!
+        *reject_secret.lock().unwrap() = Some("secret-3".into());
+        let s3 = GrokRealtimeVoiceSession::connect_from_state_dir(
+            state_dir.path(),
+            make_cfg(),
+            make_opts(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ws_secrets_seen.lock().unwrap().as_slice(),
+            ["secret-1", "secret-2", "secret-3", "secret-4"]
+        );
+        s3.close().await.unwrap();
+
+        // Wait for background refill (#5).
+        let wait_deadline3 = Instant::now() + Duration::from_secs(2);
+        while (mint_calls.load(Ordering::SeqCst) < 5
+            || client_secret_cache().lock().unwrap().slot.is_none())
+            && Instant::now() < wait_deadline3
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 4. Persistent WS 401 on BOTH cached secret and fresh retry -> fails cleanly with AuthRefused (no infinite loop!).
+        reject_all_ws.store(true, Ordering::Release);
+        let mints_before = mint_calls.load(Ordering::SeqCst);
+        let err = GrokRealtimeVoiceSession::connect_from_state_dir(
+            state_dir.path(),
+            make_cfg(),
+            make_opts(),
+        )
+        .await
+        .err()
+        .expect("double WS 401 must return AuthRefused");
+        assert!(
+            matches!(err, XaiLiveError::AuthRefused { status: 401, .. }),
+            "expected AuthRefused(401), got {err:?}"
+        );
+        assert_eq!(
+            mint_calls.load(Ordering::SeqCst),
+            mints_before + 1,
+            "401 fallback must mint exactly ONCE (no infinite retry)"
+        );
+
+        clear_cached_xai_client_secret();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn grok_sound_intro_cache_populates_on_verified_hit_isolates_voices_and_never_poisons_on_rejection() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let make_cfg = |voice: &str| VoiceSessionConfig {
+            model: DEFAULT_XAI_LIVE_MODEL.into(),
+            system_instruction: crate::prompt::DEFAULT_VOICE_RULES_MD.into(),
+            voice: voice.into(),
+            tools: vec![ToolDefinition::new("sounds")],
+            manual_vad: false,
+        };
+        let connect_with_dir = |addr: std::net::SocketAddr, voice: &str, dir: &Path| {
+            let cfg = make_cfg(voice);
+            let dir = dir.to_path_buf();
+            async move {
+                let (session, _) = GrokRealtimeVoiceSession::connect_with_client_secret_inner(
+                    &format!("ws://{addr}"),
+                    "test-secret",
+                    &cfg,
+                    &XaiVoiceConnectOptions::default(),
+                    Some(&dir),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(next_ev(&session).await, VoiceEvent::SessionReady));
+                session
+            }
+        };
+
+        let ara_pcm = [11u8, 22, 33, 44];
+        let rex_pcm = [55u8, 66, 77, 88];
+        let duck = "Here's a duck.";
+
+        // Session 1 (voice = "ara"): miss -> verified live intro populates cache -> repeat hits with
+        // silent_ack only, ZERO response.create, and device_prompt_count() == 0!
+        let l1 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let (mut ws1, s1) = tokio::join!(
+            accept_grok_loopback(l1),
+            connect_with_dir(a1, "ara", state_dir.path())
+        );
+
+        // Turn 1: cache miss -> live verified Grok intro populates cache.
+        submit_sound(&mut ws1, &s1, "duck-miss", "playing", "en", duck, duck).await;
+        let part = json!({"type": "audio", "transcript": duck});
+        let item = json!({"type": "message", "id": "duck-miss", "content": [part]});
+        send_grok_frames(
+            &mut ws1,
+            &[
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio.delta", "delta": BASE64_STANDARD.encode(ara_pcm)}),
+                json!({"type": "response.output_audio_transcript.delta", "delta": duck}),
+                json!({"type": "response.output_audio_transcript.done", "transcript": duck}),
+                json!({"type": "response.content_part.done", "item_id": "duck-miss", "content_index": 0, "part": part}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                json!({"type": "response.done", "response": {"status": "completed", "output": [item]}}),
+            ],
+        )
+        .await;
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::OutputTranscript(ref t) if t == duck));
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::AudioPcm24k(ref b) if b == &ara_pcm));
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::TurnComplete));
+        assert_eq!(s1.device_prompt_count(), 0);
+
+        // Turn 2: repeat on same voice -> CACHE HIT! Sends silent_ack ONLY (no response.create),
+        // emits authentic Grok PCM, and keeps device_prompt_count() == 0!
+        send_grok_frames(
+            &mut ws1,
+            &[
+                json!({"type": "response.created"}),
+                json!({"type": "response.function_call_arguments.done", "call_id": "duck-hit", "name": "sounds", "arguments": "{}"}),
+                json!({"type": "response.done", "response": {"status": "completed", "output": [{"type": "function_call"}]}}),
+            ],
+        )
+        .await;
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::ToolCall { ref call_id, .. } if call_id == "duck-hit"));
+        s1.send_tool_response(
+            "duck-hit",
+            "sounds",
+            json!({
+                "ok": true,
+                "status": "playing",
+                "reply_lang": "en",
+                "lead_in": duck,
+                "presentation": {"playing": true, "presentation_id": 9, "title": "internal"},
+            }),
+        )
+        .await
+        .unwrap();
+        let ack_msg = tokio::time::timeout(Duration::from_secs(2), ws1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&ack_msg).unwrap(),
+            json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": "duck-hit",
+                    "output": r#"{"silent_ack":true}"#,
+                }
+            })
+        );
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::OutputTranscript(ref t) if t == duck));
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::AudioPcm24k(ref b) if b == &ara_pcm));
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::TurnComplete));
+        assert_eq!(s1.device_prompt_count(), 0, "cached Grok voice must NOT set device_prompt");
+
+        // Turn 3: rejected tool-speech intro for a new sound ("Here's a cow.") must NEVER poison cache!
+        let cow = "Here's a cow.";
+        submit_sound(&mut ws1, &s1, "cow-bad", "playing", "en", cow, cow).await;
+        send_grok_frames(
+            &mut ws1,
+            &[
+                json!({"type": "response.created", "response": {"id": "cow-bad"}}),
+                json!({"type": "response.audio.delta", "delta": BASE64_STANDARD.encode([9u8; 4])}),
+                json!({"type": "response.audio_transcript.done", "transcript": "Here's a cow. sounds.play({})"}),
+                json!({"type": "response.done", "response": {"id": "cow-bad", "status": "completed"}}),
+            ],
+        )
+        .await;
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::ToolSpeechBlocked));
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::TurnComplete));
+
+        // Repeat "Here's a cow." MUST miss cache (sends full script + response.create)!
+        submit_sound(&mut ws1, &s1, "cow-retry", "playing", "en", cow, cow).await;
+        send_grok_frames(
+            &mut ws1,
+            &[
+                json!({"type": "response.created"}),
+                json!({"type": "response.done", "response": {"status": "cancelled"}}),
+            ],
+        )
+        .await;
+        assert!(matches!(next_ev(&s1).await, VoiceEvent::TurnComplete));
+        s1.close().await.unwrap();
+        // Verify ZERO stray response.create was queued on the cache hit turn.
+        assert!(!matches!(ws1.next().await, Some(Ok(Message::Text(_)))));
+
+        // Session 2 (voice = "rex", SAME state_dir): MUST miss "ara"'s cache and run live intro!
+        let l2 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let (mut ws2, s2) = tokio::join!(
+            accept_grok_loopback(l2),
+            connect_with_dir(a2, "rex", state_dir.path())
+        );
+        submit_sound(&mut ws2, &s2, "duck-rex", "playing", "en", duck, duck).await;
+        let part_r = json!({"type": "audio", "transcript": duck});
+        let item_r = json!({"type": "message", "id": "duck-rex", "content": [part_r]});
+        send_grok_frames(
+            &mut ws2,
+            &[
+                json!({"type": "response.created"}),
+                json!({"type": "response.output_audio.delta", "delta": BASE64_STANDARD.encode(rex_pcm)}),
+                json!({"type": "response.output_audio_transcript.delta", "delta": duck}),
+                json!({"type": "response.output_audio_transcript.done", "transcript": duck}),
+                json!({"type": "response.content_part.done", "item_id": "duck-rex", "content_index": 0, "part": part_r}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item_r}),
+                json!({"type": "response.done", "response": {"status": "completed", "output": [item_r]}}),
+            ],
+        )
+        .await;
+        assert!(matches!(next_ev(&s2).await, VoiceEvent::OutputTranscript(ref t) if t == duck));
+        assert!(matches!(next_ev(&s2).await, VoiceEvent::AudioPcm24k(ref b) if b == &rex_pcm));
+        assert!(matches!(next_ev(&s2).await, VoiceEvent::TurnComplete));
+        assert_eq!(s2.device_prompt_count(), 0);
+        s2.close().await.unwrap();
+
+        // Session 3 (voice = "ara", SAME state_dir): hits "ara"'s cached audio (NOT "rex"'s)!
+        let l3 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let a3 = l3.local_addr().unwrap();
+        let (mut ws3, s3) = tokio::join!(
+            accept_grok_loopback(l3),
+            connect_with_dir(a3, "ara", state_dir.path())
+        );
+        send_grok_frames(
+            &mut ws3,
+            &[
+                json!({"type": "response.created"}),
+                json!({"type": "response.function_call_arguments.done", "call_id": "duck-ara-2", "name": "sounds", "arguments": "{}"}),
+                json!({"type": "response.done", "response": {"status": "completed", "output": [{"type": "function_call"}]}}),
+            ],
+        )
+        .await;
+        assert!(matches!(next_ev(&s3).await, VoiceEvent::ToolCall { ref call_id, .. } if call_id == "duck-ara-2"));
+        s3.send_tool_response(
+            "duck-ara-2",
+            "sounds",
+            json!({
+                "ok": true,
+                "status": "playing",
+                "reply_lang": "en",
+                "lead_in": duck,
+                "presentation": {"playing": true, "presentation_id": 9, "title": "internal"},
+            }),
+        )
+        .await
+        .unwrap();
+        expect_client_types(&mut ws3, &["conversation.item.create"]).await;
+        assert!(matches!(next_ev(&s3).await, VoiceEvent::OutputTranscript(ref t) if t == duck));
+        assert!(matches!(next_ev(&s3).await, VoiceEvent::AudioPcm24k(ref b) if b == &ara_pcm));
+        assert!(matches!(next_ev(&s3).await, VoiceEvent::TurnComplete));
+        assert_eq!(s3.device_prompt_count(), 0);
+        s3.close().await.unwrap();
+        assert!(!matches!(ws3.next().await, Some(Ok(Message::Text(_)))));
+    }
+
+    #[tokio::test]
+    async fn grok_server_vad_local_eos_rescue_commits_stalled_buffer_without_response_create() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recv_srv = Arc::clone(&received);
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    && let Some(ty) = v.get("type").and_then(Value::as_str)
+                {
+                    recv_srv.lock().unwrap().push(ty.to_string());
+                }
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_XAI_LIVE_MODEL.into(),
+            system_instruction: "test".into(),
+            voice: DEFAULT_XAI_LIVE_VOICE.into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let opts = XaiVoiceConnectOptions {
+            uplink_batch_ms: 40,
+            ..Default::default()
+        };
+        let session = GrokRealtimeVoiceSession::connect_with_client_secret(
+            &format!("ws://{addr}"),
+            "test-secret",
+            cfg,
+            opts,
+        )
+        .await
+        .unwrap();
+
+        // Stream >= MIN_COMMIT_PCM16_BYTES (3200 B) to the server plus a small buffered tail.
+        session.send_pcm16_16k(&vec![7u8; 3_840]).await.unwrap();
+        session.send_pcm16_16k(&vec![8u8; 640]).await.unwrap();
+
+        // Unauthorized rescue must send nothing.
+        assert!(!session
+            .commit_audio_guarded(Arc::new(|_enqueue| Ok(false)))
+            .await
+            .unwrap());
+
+        // Authorized rescue flushes buffered tail + commits stalled server-VAD buffer (NO response.create!).
+        assert!(session
+            .commit_audio_guarded(Arc::new(|enqueue| {
+                enqueue()?;
+                Ok(true)
+            }))
+            .await
+            .unwrap());
+
+        // Second rescue immediately after has 0 buffered bytes -> no-op.
+        assert!(!session
+            .commit_audio_guarded(Arc::new(|enqueue| {
+                enqueue()?;
+                Ok(true)
+            }))
+            .await
+            .unwrap());
+
+        // While a response or tool call is active, rescue must NOT commit even with >= 3200 B sent.
+        session.send_pcm16_16k(&vec![5u8; 3_840]).await.unwrap();
+        session.assistant_speaking.store(true, Ordering::Release);
+        assert!(!session
+            .commit_audio_guarded(Arc::new(|enqueue| {
+                enqueue()?;
+                Ok(true)
+            }))
+            .await
+            .unwrap());
+        session.assistant_speaking.store(false, Ordering::Release);
+        session.tool_call_in_response.store(true, Ordering::Release);
+        assert!(!session
+            .commit_audio_guarded(Arc::new(|enqueue| {
+                enqueue()?;
+                Ok(true)
+            }))
+            .await
+            .unwrap());
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.close().await.unwrap();
+        server.await.unwrap();
+
+        let frames = received.lock().unwrap().clone();
+        assert_eq!(
+            frames,
+            [
+                "input_audio_buffer.append",
+                "input_audio_buffer.append",
+                "input_audio_buffer.commit",
+                "input_audio_buffer.append",
+            ],
+            "server_vad EOS rescue must commit stalled buffer once without sending response.create"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grok_send_silent_context_guarded_rechecks_authorization_after_sink_lock_wait() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recv_srv = Arc::clone(&received);
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    recv_srv.lock().unwrap().push(v);
+                }
+            }
+        });
+
+        let session = Arc::new(connect_grok_loopback(addr).await);
+        let allowed = Arc::new(AtomicBool::new(true));
+
+        // Hold sink lock, start guarded send, flip authorization to false BEFORE releasing lock.
+        let sink_guard = session.sink.lock().await;
+        let sess_task = Arc::clone(&session);
+        let allowed_task = Arc::clone(&allowed);
+        let send_task = tokio::spawn(async move {
+            sess_task
+                .send_silent_context_guarded(
+                    "revoked-screen-update",
+                    &|enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                        if !allowed_task.load(Ordering::Acquire) {
+                            return Ok(false);
+                        }
+                        enqueue()?;
+                        Ok(true)
+                    },
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        allowed.store(false, Ordering::Release);
+        drop(sink_guard);
+
+        assert!(
+            !send_task.await.unwrap().unwrap(),
+            "revoked silent context must abort after sink lock wait"
+        );
+
+        // Authorized silent context sends cleanly over the wire.
+        let sent = session
+            .send_silent_context_guarded(
+                "authorized-screen-update",
+                &|enqueue: &mut (dyn FnMut() -> Result<(), String> + '_)| {
+                    enqueue()?;
+                    Ok(true)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(sent);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.close().await.unwrap();
+        server.await.unwrap();
+
+        let frames = received.lock().unwrap().clone();
+        assert_eq!(frames.len(), 1, "only authorized frame must hit wire: {frames:?}");
+        assert_eq!(frames[0]["type"], "conversation.item.create");
+        assert_eq!(frames[0]["item"]["role"], "system");
+        assert_eq!(
+            frames[0]["item"]["content"][0]["text"],
+            "authorized-screen-update"
+        );
     }
 }

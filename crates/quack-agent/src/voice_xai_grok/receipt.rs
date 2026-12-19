@@ -9,6 +9,19 @@
 use crate::voice::{ToolReplyPlan, extract_sound_lead_in_response, prompts};
 use serde_json::{Value, json};
 
+/// Build the silent-ack `conversation.item.create` frame for a sound call whose
+/// verified Grok introduction is served directly from the per-voice cache.
+pub(super) fn silent_sound_ack_frame(call_id: &str) -> Value {
+    json!({
+        "type": "conversation.item.create",
+        "item": {
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": json!({"silent_ack":true}).to_string(),
+        },
+    })
+}
+
 /// Build the `conversation.item.create` frame that `send_json` serializes.
 pub(super) fn function_call_output_frame(
     call_id: &str,

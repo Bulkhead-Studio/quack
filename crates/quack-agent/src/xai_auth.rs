@@ -161,13 +161,21 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn build_http_client() -> Result<reqwest::Client, XaiAuthError> {
-    crate::voice::ensure_rustls_crypto_provider();
-    reqwest::Client::builder()
-        .redirect(Policy::none())
-        .timeout(OAUTH_HTTP_TIMEOUT)
-        .build()
-        .map_err(|e| XaiAuthError::Transport(e.to_string()))
+fn build_http_client() -> Result<&'static reqwest::Client, XaiAuthError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::voice::ensure_rustls_crypto_provider();
+            reqwest::Client::builder()
+                .redirect(Policy::none())
+                .timeout(OAUTH_HTTP_TIMEOUT)
+                .pool_idle_timeout(Some(Duration::from_secs(300)))
+                .tcp_keepalive(Some(Duration::from_secs(30)))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| XaiAuthError::Transport(e.clone()))
 }
 
 fn normalized_issuer(issuer_override: Option<&str>) -> String {
@@ -616,14 +624,18 @@ fn stored_from_xai_tokens(tokens: &XaiOAuthTokens) -> crate::ai_auth_store::Stor
 /// Persist xAI OAuth tokens atomically (`0600`) under `"xai_oauth"` in `<state_dir>/ai-auth.json`,
 /// advancing the provider Lamport revision so Flock sync observes CLI and Companion logins alike.
 pub fn save_xai_tokens(state_dir: &Path, tokens: &XaiOAuthTokens) -> Result<(), XaiAuthError> {
-    crate::ai_auth_store::save_provider_credential(
+    let res = crate::ai_auth_store::save_provider_credential(
         state_dir,
         XAI_AUTH_PROVIDER_ID,
         stored_from_xai_tokens(tokens),
         tokens.owner_unit_id.as_deref(),
     )
     .map(|_| ())
-    .map_err(XaiAuthError::Storage)
+    .map_err(XaiAuthError::Storage);
+    if res.is_ok() {
+        crate::voice_xai_grok::clear_cached_xai_client_secret();
+    }
+    res
 }
 
 /// Read stored xAI OAuth tokens without network I/O (for status/readiness checks).
@@ -849,6 +861,7 @@ async fn resolve_xai_access_token_with_flock_inner(
 ) -> Result<XaiOAuthTokens, XaiAuthError> {
     let now = now_epoch_secs();
     let Some((current, _)) = load_xai_tokens_with_revision(state_dir) else {
+        crate::voice_xai_grok::clear_cached_xai_client_secret();
         return Err(XaiAuthError::Missing);
     };
     let current_is_rejected = failed_access_token
@@ -869,6 +882,7 @@ async fn resolve_xai_access_token_with_flock_inner(
     // a single rotation when another caller already rotated past `failed_access_token`.
     let now_after_lock = now_epoch_secs();
     let Some((reloaded, expected_rev)) = load_xai_tokens_with_revision(state_dir) else {
+        crate::voice_xai_grok::clear_cached_xai_client_secret();
         return Err(XaiAuthError::Missing);
     };
     let still_rejected = failed_access_token
@@ -903,6 +917,7 @@ async fn resolve_xai_access_token_with_flock_inner(
                 {
                     crate::ai_auth_store::RefreshCommitOutcome::Committed(_) => return Ok(brokered),
                     crate::ai_auth_store::RefreshCommitOutcome::Disconnected => {
+                        crate::voice_xai_grok::clear_cached_xai_client_secret();
                         return Err(XaiAuthError::Missing);
                     }
                     crate::ai_auth_store::RefreshCommitOutcome::Superseded(newer) => {
@@ -953,7 +968,10 @@ async fn resolve_xai_access_token_with_flock_inner(
             );
             Ok(refreshed)
         }
-        crate::ai_auth_store::RefreshCommitOutcome::Disconnected => Err(XaiAuthError::Missing),
+        crate::ai_auth_store::RefreshCommitOutcome::Disconnected => {
+            crate::voice_xai_grok::clear_cached_xai_client_secret();
+            Err(XaiAuthError::Missing)
+        }
         crate::ai_auth_store::RefreshCommitOutcome::Superseded(newer) => {
             xai_tokens_from_stored(&newer).ok_or(XaiAuthError::Missing)
         }
@@ -1006,6 +1024,13 @@ mod tests {
             }
         });
         base
+    }
+
+    #[test]
+    fn shared_http_client_is_reused_across_calls() {
+        let a = build_http_client().unwrap();
+        let b = build_http_client().unwrap();
+        assert!(std::ptr::eq(a, b));
     }
 
     #[test]

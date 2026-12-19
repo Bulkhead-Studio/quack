@@ -9,7 +9,7 @@ use crate::voice::{VoiceEvent, tool_speech::ToolSpeech};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-const MAX_PCM_BYTES: usize = 3 * 24_000 * 2;
+pub(super) const MAX_PCM_BYTES: usize = 3 * 24_000 * 2;
 const MAX_CAPTION_BYTES: usize = 512;
 // The bridge releases an unintroduced sound after 2.4 seconds.
 const MAX_WAIT: Duration = Duration::from_millis(2_300);
@@ -27,7 +27,7 @@ pub(super) struct Introduction {
     tool_speech: bool,
 }
 
-fn words(text: &str) -> String {
+pub(super) fn words(text: &str) -> String {
     text.trim()
         .trim_end_matches(['.', '!', '?'])
         .chars()
@@ -154,7 +154,11 @@ impl Introduction {
         self.caption = text.to_owned();
     }
 
-    pub(super) fn finish(mut self, frame: &Value, events: &mut Vec<VoiceEvent>) {
+    pub(super) fn finish(
+        mut self,
+        frame: &Value,
+        events: &mut Vec<VoiceEvent>,
+    ) -> Option<(String, Vec<u8>)> {
         if let Some(items) = frame["response"]["output"].as_array() {
             for (index, item) in items.iter().enumerate() {
                 self.check_item(item, Some(index as u64));
@@ -173,12 +177,17 @@ impl Introduction {
             && !self.pcm.is_empty()
             && self.pcm.len() % 2 == 0
             && words(&self.caption) == self.expected;
-        if release {
+        let verified = if release {
+            let cached_pcm = self.pcm.clone();
             events.push(VoiceEvent::OutputTranscript(self.caption));
             events.push(VoiceEvent::AudioPcm24k(self.pcm));
-        } else if self.tool_speech {
-            events.push(VoiceEvent::ToolSpeechBlocked);
-        }
+            Some((self.expected, cached_pcm))
+        } else {
+            if self.tool_speech {
+                events.push(VoiceEvent::ToolSpeechBlocked);
+            }
+            None
+        };
         events.push(VoiceEvent::TurnComplete);
         log::info!(
             event = "xai_grok_sound_introduction",
@@ -187,6 +196,7 @@ impl Introduction {
             tool_speech = self.tool_speech;
             "Settled live Grok sound introduction"
         );
+        verified
     }
 }
 

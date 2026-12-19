@@ -1141,6 +1141,157 @@ type VoiceTransport = MaybeTlsStream<tokio::net::TcpStream>;
 type RawWs = tokio_tungstenite::WebSocketStream<EndpointIo<VoiceTransport>>;
 
 const VOICE_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+fn interleave_happy_eyeballs_addrs(
+    addrs: Vec<std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
+    let mut v6 = VecDeque::new();
+    let mut v4 = VecDeque::new();
+    for addr in addrs {
+        if addr.is_ipv6() {
+            v6.push_back(addr);
+        } else {
+            v4.push_back(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity(v6.len() + v4.len());
+    // RFC 8305: prefer IPv6 first, interleaving IPv4 fallback entries.
+    while !v6.is_empty() || !v4.is_empty() {
+        if let Some(a) = v6.pop_front() {
+            ordered.push(a);
+        }
+        if let Some(a) = v4.pop_front() {
+            ordered.push(a);
+        }
+    }
+    ordered
+}
+
+async fn connect_happy_eyeballs_with<T, F, Fut>(
+    addrs: Vec<std::net::SocketAddr>,
+    timeout: Duration,
+    stagger: Duration,
+    connect: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: Fn(std::net::SocketAddr) -> Fut + Copy + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::io::Result<T>> + Send + 'static,
+{
+    let ordered = interleave_happy_eyeballs_addrs(addrs);
+    if ordered.is_empty() {
+        return Err("DNS lookup returned no socket addresses".into());
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut iter = ordered.into_iter();
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut last_err: Option<String> = None;
+
+    if let Some(first) = iter.next() {
+        in_flight.spawn(async move { connect(first).await });
+    }
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            in_flight.abort_all();
+            return Err(format!("TCP connect timed out after {}ms", timeout.as_millis()));
+        }
+
+        if iter.len() > 0 {
+            let wait = remaining.min(stagger);
+            tokio::select! {
+                biased;
+                joined = in_flight.join_next(), if !in_flight.is_empty() => {
+                    match joined {
+                        Some(Ok(Ok(stream))) => {
+                            in_flight.abort_all();
+                            return Ok(stream);
+                        }
+                        Some(Ok(Err(err))) => {
+                            last_err = Some(err.to_string());
+                            if let Some(next_addr) = iter.next() {
+                                in_flight.spawn(async move { connect(next_addr).await });
+                            }
+                        }
+                        Some(Err(join_err)) => {
+                            last_err = Some(join_err.to_string());
+                            if let Some(next_addr) = iter.next() {
+                                in_flight.spawn(async move { connect(next_addr).await });
+                            }
+                        }
+                        None => {
+                            if let Some(next_addr) = iter.next() {
+                                in_flight.spawn(async move { connect(next_addr).await });
+                            }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(wait) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        in_flight.abort_all();
+                        return Err(format!("TCP connect timed out after {}ms", timeout.as_millis()));
+                    }
+                    if let Some(next_addr) = iter.next() {
+                        in_flight.spawn(async move { connect(next_addr).await });
+                    }
+                }
+            }
+        } else {
+            match tokio::time::timeout(remaining, in_flight.join_next()).await {
+                Ok(Some(Ok(Ok(stream)))) => {
+                    in_flight.abort_all();
+                    return Ok(stream);
+                }
+                Ok(Some(Ok(Err(err)))) => {
+                    last_err = Some(err.to_string());
+                }
+                Ok(Some(Err(join_err))) => {
+                    last_err = Some(join_err.to_string());
+                }
+                Ok(None) => {
+                    return Err(last_err.unwrap_or_else(|| "TCP connect failed".into()));
+                }
+                Err(_) => {
+                    in_flight.abort_all();
+                    return Err(format!("TCP connect timed out after {}ms", timeout.as_millis()));
+                }
+            }
+        }
+    }
+}
+
+/// RFC 8305 Happy Eyeballs TCP connect: resolves DNS, partitions IPv6 and IPv4
+/// addresses, races the preferred family with a 250 ms stagger before launching
+/// the fallback family, and enables `TCP_NODELAY` on the winning socket.
+pub(crate) async fn connect_tcp_happy_eyeballs(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<tokio::net::TcpStream, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs = if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        vec![std::net::SocketAddr::new(ip, port)]
+    } else {
+        tokio::time::timeout_at(deadline, tokio::net::lookup_host((clean_host, port)))
+            .await
+            .map_err(|_| format!("DNS lookup timed out after {}ms", timeout.as_millis()))?
+            .map_err(|err| err.to_string())?
+            .collect()
+    };
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let stream = connect_happy_eyeballs_with(
+        addrs,
+        remaining,
+        HAPPY_EYEBALLS_DELAY,
+        tokio::net::TcpStream::connect,
+    )
+    .await?;
+    stream.set_nodelay(true).map_err(|err| err.to_string())?;
+    Ok(stream)
+}
 
 async fn connect_voice_websocket(url: &str) -> Result<RawWs, String> {
     tokio::time::timeout(VOICE_WS_CONNECT_TIMEOUT, connect_voice_websocket_inner(url))
@@ -1164,10 +1315,7 @@ async fn connect_voice_websocket_inner(url: &str) -> Result<RawWs, String> {
         _ => return Err("unsupported voice WebSocket URL scheme".into()),
     };
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let tcp = tokio::net::TcpStream::connect((host, port))
-        .await
-        .map_err(|err| err.to_string())?;
-    tcp.set_nodelay(true).map_err(|err| err.to_string())?;
+    let tcp = connect_tcp_happy_eyeballs(host, port, VOICE_WS_CONNECT_TIMEOUT).await?;
     let stream = if tls {
         let name = rustls::pki_types::ServerName::try_from(host.to_owned())
             .map_err(|err| err.to_string())?;
@@ -1492,7 +1640,7 @@ pub fn build_gemini_live_setup(cfg: &VoiceSessionConfig, opts: &VoiceConnectOpti
 ///
 /// Reusing one `ClientConfig` across voice turns avoids rebuilding 140+ trust anchors on
 /// every wake and enables abbreviated TLS 1.3 session resumption on reconnects.
-fn shared_tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn shared_tls_config() -> Arc<rustls::ClientConfig> {
     static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     Arc::clone(TLS_CONFIG.get_or_init(|| {
         ensure_rustls_crypto_provider();
@@ -4287,6 +4435,85 @@ mod tests {
         let a = shared_tls_config();
         let b = shared_tls_config();
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_falls_back_to_ipv4_when_preferred_address_refuses_or_stalls() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        // 1. Live IPv4 listener paired with a refused port: fallback wins immediately and sets TCP_NODELAY.
+        let refused_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let refused_port = refused_listener.local_addr().unwrap().port();
+        drop(refused_listener);
+
+        let live_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (_sock, _) = live_listener.accept().await.unwrap();
+        });
+
+        let v6_dead = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), refused_port);
+        let stream = connect_happy_eyeballs_with(
+            vec![v6_dead, live_addr],
+            Duration::from_secs(3),
+            HAPPY_EYEBALLS_DELAY,
+            tokio::net::TcpStream::connect,
+        )
+        .await
+        .expect("Happy Eyeballs should fall back to live IPv4 address");
+        stream.set_nodelay(true).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), live_addr);
+        assert!(stream.nodelay().unwrap());
+        drop(stream);
+        accept_task.await.unwrap();
+
+        // 2. Preferred IPv6 address stalls indefinitely: IPv4 fallback launches after stagger and wins!
+        let v6_stall = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 9);
+        let v4_win = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 443);
+        let started = Instant::now();
+        let winner = connect_happy_eyeballs_with(
+            vec![v4_win, v6_stall], // intentionally reversed to verify IPv6-first interleaving
+            Duration::from_secs(2),
+            Duration::from_millis(60),
+            |addr| async move {
+                if addr.is_ipv6() {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "simulated v6 blackhole",
+                    ))
+                } else {
+                    Ok(addr)
+                }
+            },
+        )
+        .await
+        .expect("IPv4 fallback should win after stagger delay");
+        assert_eq!(winner, v4_win);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(45) && elapsed < Duration::from_secs(1),
+            "expected stagger-bounded fallback win, got {elapsed:?}"
+        );
+
+        // 3. Direct helper sets TCP_NODELAY on loopback IPv4.
+        let live2 = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port2 = live2.local_addr().unwrap().port();
+        let accept2 = tokio::spawn(async move {
+            let (_s, _) = live2.accept().await.unwrap();
+        });
+        let s2 = connect_tcp_happy_eyeballs("127.0.0.1", port2, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(s2.nodelay().unwrap());
+        drop(s2);
+        accept2.await.unwrap();
     }
 
     #[tokio::test]
