@@ -277,7 +277,7 @@ fn is_bracket_noise_tag(inner: &str) -> bool {
     {
         return true;
     }
-    contains_word(&lower, "hd")
+    if contains_word(&lower, "hd")
         || contains_word(&lower, "4k")
         || contains_word(&lower, "hq")
         || contains_word(&lower, "1080p")
@@ -286,6 +286,90 @@ fn is_bracket_noise_tag(inner: &str) -> bool {
         || contains_word(&lower, "clean")
         || contains_word(&lower, "mono")
         || contains_word(&lower, "stereo")
+    {
+        return true;
+    }
+
+    // Strip safe non-variant metadata parentheticals (soundtrack/movie origin,
+    // OST, theme song, bare release year) while never stripping version words.
+    if contains_recording_variant_word(&lower) {
+        return false;
+    }
+    lower.starts_with("from \"")
+        || lower.starts_with("from '")
+        || lower.starts_with("from \u{201c}")
+        || lower.starts_with("from the ")
+        || lower.starts_with("מתוך ")
+        || lower.starts_with("из ")
+        || matches!(
+            lower.as_str(),
+            "original soundtrack"
+                | "original motion picture soundtrack"
+                | "official soundtrack"
+                | "soundtrack"
+                | "ost"
+                | "theme song"
+                | "original score"
+                | "פסקול"
+                | "שיר נושא"
+                | "саундтрек"
+        )
+        || lower.contains("original soundtrack")
+        || lower.contains("official soundtrack")
+        || lower.contains("motion picture soundtrack")
+        || lower.contains("theme song")
+        || (lower.len() == 4
+            && lower.bytes().all(|b| b.is_ascii_digit())
+            && (lower.starts_with("19") || lower.starts_with("20")))
+}
+
+fn contains_recording_variant_word(lower: &str) -> bool {
+    if lower.contains("בהופעה חיה")
+        || lower.contains("הופעה חיה")
+        || lower.contains("живое исполнение")
+        || lower.contains("живого исполнения")
+        || lower.contains("sped up")
+    {
+        return true;
+    }
+    lower.split(|c: char| !c.is_alphanumeric()).any(|tok| {
+        matches!(
+            tok,
+            "live"
+                | "cover"
+                | "covers"
+                | "remix"
+                | "karaoke"
+                | "acoustic"
+                | "unplugged"
+                | "instrumental"
+                | "sped"
+                | "slowed"
+                | "reverb"
+                | "nightcore"
+                | "tribute"
+                | "8d"
+                | "reaction"
+                | "לייב"
+                | "קאבר"
+                | "קריוקי"
+                | "קראוקי"
+                | "רמיקס"
+                | "אקוסטי"
+                | "אקוסטית"
+                | "פלייבק"
+                | "лайв"
+                | "концерт"
+                | "концертная"
+                | "кавер"
+                | "караоке"
+                | "ремикс"
+                | "акустика"
+                | "акустическая"
+                | "инструментал"
+                | "минусовка"
+        )
+    })
 }
 
 fn is_unambiguous_trailing_dash_noise(tail: &str) -> bool {
@@ -2259,5 +2343,44 @@ mod tests {
             monkeys.plain_text.as_deref(),
             Some("Five little monkeys jumping on the bed\nOne fell off and bumped his head")
         );
+    }
+
+    #[test]
+    fn clean_youtube_track_metadata_strips_non_variant_parentheticals_and_keeps_version_tags() {
+        for (raw_title, expected) in [
+            ("How Far I'll Go (From \"Moana\")", "How Far I'll Go"),
+            (
+                "We Don't Talk About Bruno (From the Motion Picture \"Encanto\")",
+                "We Don't Talk About Bruno",
+            ),
+            ("לעזוב (מתוך \"לשבור את הקרח\")", "לעזוב"),
+            ("Ничего на свете лучше нету (Из м/ф \"Бременские музыканты\")", "Ничего на свете лучше нету"),
+            ("Skyfall (Original Soundtrack)", "Skyfall"),
+            ("Main Theme (OST)", "Main Theme"),
+            ("Dawn (Official Soundtrack)", "Dawn"),
+            ("Adventure (Theme Song)", "Adventure"),
+            ("Lantern (2021)", "Lantern"),
+            ("Lantern (1998)", "Lantern"),
+        ] {
+            let (clean, _) = clean_youtube_track_metadata(raw_title, "Artist");
+            assert_eq!(clean, expected, "{raw_title}");
+        }
+
+        // Version/variant parentheticals must NEVER be stripped.
+        for preserved in [
+            "Lantern (Cover)",
+            "Lantern (Remix)",
+            "Lantern (Karaoke)",
+            "Lantern (Acoustic)",
+            "Lantern (Instrumental)",
+            "Lantern (Sped Up)",
+            "Lantern (Slowed)",
+            "How Far I'll Go (From \"Moana\" Remix)",
+            "Main Theme (OST Karaoke)",
+            "Lantern (2021 Acoustic)",
+        ] {
+            let (clean, _) = clean_youtube_track_metadata(preserved, "Artist");
+            assert_eq!(clean, preserved, "{preserved}");
+        }
     }
 }

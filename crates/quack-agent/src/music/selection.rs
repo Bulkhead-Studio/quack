@@ -111,6 +111,35 @@ fn recording_words(raw: &str) -> Vec<String> {
     result
 }
 
+/// Fold song-title punctuation without injecting collaboration `"&"` markers for
+/// commas; normalize literal `"&"` in titles to `"and"` so spoken titles match.
+fn title_words(raw: &str) -> Vec<String> {
+    words(&raw.replace('&', " and "))
+}
+
+fn is_compilation_album(album: &[String]) -> bool {
+    album.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "anthology" | "essentials" | "compilation" | "המיטב" | "אוסף"
+        )
+    }) || album.windows(2).any(|p| {
+        matches!(
+            (p[0].as_str(), p[1].as_str()),
+            ("greatest", "hits")
+                | ("best", "of")
+                | ("top", "hits")
+                | ("super", "hits")
+                | ("hits", "collection")
+                | ("complete", "collection")
+                | ("definitive", "collection")
+                | ("лучшие", "песни")
+                | ("лучшие", "хиты")
+                | ("золотая", "коллекция")
+        )
+    })
+}
+
 fn joiner(word: &str) -> bool {
     matches!(
         word,
@@ -545,9 +574,11 @@ fn embedded(query: &[String], raw: &str, requested: Option<&str>, require_link: 
     };
     SEPARATORS.iter().any(|sep| {
         raw.split_once(sep).is_some_and(|(a, b)| {
-            let a = recording_words(&normalize_lyrics_text(&a.replace(['&', '×', ','], " and ")));
-            let b = recording_words(&normalize_lyrics_text(&b.replace(['&', '×', ','], " and ")));
-            pair(&a, &b) || pair(&b, &a)
+            let a_title = title_words(&normalize_lyrics_text(a));
+            let b_title = title_words(&normalize_lyrics_text(b));
+            let a_artist = recording_words(a);
+            let b_artist = recording_words(b);
+            pair(&a_title, &b_artist) || pair(&b_title, &a_artist)
         })
     })
 }
@@ -584,6 +615,23 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         return tracks;
     }
     let raw = query.trim();
+    let stripped = super::request::strip_song_wrappers(raw);
+    if stripped != raw && !tracks.is_empty() {
+        let direct = ranked_pass(raw, source, tracks.clone(), false);
+        if !direct.is_empty() {
+            return ranked_pass(raw, source, tracks, true);
+        }
+        return ranked_pass(stripped, source, tracks, true);
+    }
+    ranked_pass(raw, source, tracks, true)
+}
+
+fn ranked_pass(
+    raw: &str,
+    source: Source,
+    tracks: Vec<MusicTrack>,
+    emit_log: bool,
+) -> Vec<MusicTrack> {
     // The cache keys fold case, but provider IDs do not. Some pins also use
     // their ID as a placeholder title, so never fall back to text for an ID.
     let identifier = !raw.is_empty()
@@ -594,8 +642,12 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     let separated = SEPARATORS
         .iter()
         .find_map(|sep| raw.split_once(sep))
-        .map(|(artist, title)| (recording_words(artist), recording_words(title)))
+        .map(|(artist, title)| (recording_words(artist), title_words(title)))
         .filter(|(a, t)| !a.is_empty() && !t.is_empty());
+    let credit_parts = separated
+        .is_none()
+        .then(|| super::request::split_credit_parts(raw))
+        .flatten();
     let (query, requested) = if let Some((artist, title)) = &separated {
         // A qualifier on the title side must never shorten the artist.
         let pair = |song: &[String]| [song, &["by".to_string()], artist.as_slice()].concat();
@@ -604,11 +656,20 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             split_version(title).map(|(song, v)| (pair(song), v)),
         )
     } else {
-        // Without an explicit credit link a comma can simply separate a title and artist.
-        let query = if raw.contains(',') && !has_artist_link(&words(raw)) {
-            words(raw)
+        // Preserve collaboration boundaries (`&`, `×`, `,`) on the artist side
+        // while keeping commas/punctuation out of song titles.
+        let query = if let Some((title_part, raw_conn, canonical, artist_part)) = credit_parts
+            && !(canonical == " by "
+                && super::request::is_literal_by_phrase(title_part, artist_part))
+        {
+            [
+                title_words(title_part),
+                words(raw_conn),
+                recording_words(artist_part),
+            ]
+            .concat()
         } else {
-            recording_words(raw)
+            title_words(raw)
         };
         let requested = split_version(&query)
             .or_else(|| match query.as_slice() {
@@ -634,14 +695,27 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     // Only intact catalog fields can establish the latter reading.
     let by_article =
         separated.is_none() && labels.is_empty() && query.windows(2).any(|w| w == ["by", "the"]);
+    // Ambiguous Hebrew/Russian prepositions ("של"/"от") can appear inside real
+    // song titles when followed by the artist credit; explicit performer prefixes
+    // ("מאת", "בביצוע", "группы", "исполняет", "в исполнении") never relax.
+    let ambiguous_prep = separated.is_none()
+        && labels.is_empty()
+        && credit_parts.is_some_and(|(_, _, canonical, _)| matches!(canonical, " של " | " от "));
+    let has_credit_comma = credit_parts.is_some_and(|(t, raw_conn, canonical, a)| {
+        (t.contains(',') || a.contains(','))
+            && !super::request::is_generic_or_non_music_title(t)
+            && !(canonical == " by "
+                && (super::request::is_non_artist_by_target(a)
+                    || (raw_conn == " by " && super::request::is_literal_by_phrase(t, a))))
+    });
     let require_pair = separated.is_some()
         || (wanted_artist.is_none()
             && linked_artist
-            && (raw.contains(',')
+            && (has_credit_comma
                 || super::requested_pair(raw).is_some()
                 || (!labels.is_empty() && !super::request::is_literal_by_query(raw))));
     let is_broad = broad(&query, raw);
-    let mut open_ended = matches!(source, Source::Catalog | Source::Prefetch)
+    let mut open_ended = matches!(source, Source::Catalog | Source::Prefetch | Source::Memory)
         && is_broad
         && !labels.iter().any(|v| matches!(*v, "karaoke" | "cover"));
     let count = tracks.len();
@@ -663,7 +737,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             }
             continue;
         }
-        let title = recording_words(&track.title);
+        let title = title_words(&track.title);
         let artist = recording_words(&track.artist);
         if index == 0 {
             first_title_hits = query.iter().filter(|w| title.contains(w)).count();
@@ -674,7 +748,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         } else {
             (normalize_lyrics_text(&track.title), track.artist.clone())
         };
-        let clean = recording_words(&clean_title);
+        let clean = title_words(&clean_title);
         let credit = recording_words(&clean_artist);
         // A cross-billed upload can be found by its lead credit. Do not
         // promote the collaborator after × to an independent primary artist.
@@ -690,10 +764,12 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         let aligned = aligned_credit(&query, &credit);
         let anchored = titles_for(&query, aligned).next().is_some();
         open_ended &= !anchored && query != aligned && query != clean;
-        // A single can repeat its title as the album. A video can also repeat
-        // the channel name before the song. Neither is a second recording tag.
-        let mut album = words(track.album.as_deref().unwrap_or(""));
-        if album == clean {
+        // A single can repeat its title as the album (even with edition tags).
+        // A video can also repeat the channel name before the song.
+        let raw_album = track.album.as_deref().unwrap_or("");
+        let mut album = words(raw_album);
+        let album_clean = title_words(&normalize_lyrics_text(raw_album));
+        if album == clean || album_clean == clean || (!credit.is_empty() && album_clean == credit) {
             album.clear();
         }
         let raw_song = title
@@ -704,6 +780,14 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
                     && song.starts_with(&clean)
             })
             .unwrap_or(&title);
+        let track_has_variant = raw_song.iter().chain(&artist).any(|w| version(w).is_some());
+        let album_is_hard_variant = album
+            .iter()
+            .filter_map(|w| version(w))
+            .any(|v| matches!(v, "karaoke" | "instrumental" | "other"));
+        if !track_has_variant && !album_is_hard_variant && is_compilation_album(&album) {
+            album.retain(|w| !matches!(version(w), Some("live" | "remix" | "cover")));
+        }
         let mut offered: Vec<_> = raw_song
             .iter()
             .chain(&artist)
@@ -720,6 +804,17 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             false
         });
 
+        let literal_prep_title_and_artist = ambiguous_prep
+            && offered.is_empty()
+            && !aligned.is_empty()
+            && [&title, &clean].iter().any(|song| {
+                song.len() >= 3
+                    && song[1..song.len() - 1]
+                        .iter()
+                        .any(|w| matches!(w.as_str(), "של" | "от"))
+                    && query.strip_prefix(song.as_slice()) == Some(aligned)
+            });
+
         let score =
             |q: &[String], song: &[String]| credit_match(q, song, &credit, &credits, require_pair);
         let mut evidence = fields(&query, &title, &artist, require_pair).max(score(&query, &clean));
@@ -728,6 +823,8 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
                 || credits.iter().any(|c| artist_matches(c, wanted))
             {
                 evidence = evidence.max(Match::Artist);
+            } else if literal_prep_title_and_artist {
+                evidence = evidence.max(Match::Title);
             } else if linked_artist {
                 continue;
             }
@@ -785,10 +882,10 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         let alternate = !offered.is_empty();
         // An unseparated pair can absorb the connector into the wrong title.
         if require_pair && (evidence < Match::RepeatedTitle || evidence == Match::ExactPair) {
-            if !by_article
-                || !title.windows(3).any(|w| w[0] == "by" && w[1] == "the")
-                || !(title == query || query.strip_prefix(title.as_slice()) == Some(aligned))
-            {
+            let allow_by_article = by_article
+                && title.windows(3).any(|w| w[0] == "by" && w[1] == "the")
+                && (title == query || query.strip_prefix(title.as_slice()) == Some(aligned));
+            if !allow_by_article && !literal_prep_title_and_artist {
                 continue;
             }
             evidence = Match::Title;
@@ -803,6 +900,49 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             }
             quality => quality,
         };
+        if quality == Match::Broad && matches!(source, Source::Memory) {
+            let mut had_content = false;
+            let mut all_content_in_title = true;
+            for w in &query {
+                if matches!(
+                    w.as_str(),
+                    "the"
+                        | "a"
+                        | "an"
+                        | "for"
+                        | "to"
+                        | "of"
+                        | "in"
+                        | "on"
+                        | "and"
+                        | "song"
+                        | "songs"
+                        | "music"
+                        | "track"
+                        | "שיר"
+                        | "שירים"
+                        | "מוזיקה"
+                        | "מוסיקה"
+                        | "песня"
+                        | "песни"
+                        | "музыка"
+                        | "музыку"
+                        | "для"
+                ) {
+                    continue;
+                }
+                had_content = true;
+                if !title.contains(w) && !clean.contains(w) {
+                    all_content_in_title = false;
+                    break;
+                }
+            }
+            let exact_coverage =
+                !query.is_empty() && query.iter().all(|w| title.contains(w) || clean.contains(w));
+            if !exact_coverage && !(had_content && all_content_in_title) {
+                continue;
+            }
+        }
         let matched_credit = aligned_credit(matched_query, &credit);
         if quality >= Match::StudioPair {
             let first = match quality {
@@ -833,28 +973,30 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             && !(linked && *quality == Match::Title)
     });
     matches.sort_by_key(|(quality, (rewritten, _), _)| (Reverse(*quality), *rewritten));
-    let source = match source {
-        Source::Catalog => "catalog",
-        Source::Songs => "songs",
-        Source::Prefetch => "prefetch",
-        Source::Memory => "memory",
-        Source::Pinned => "pinned",
-    };
-    log::info!(
-        event = "music_selection",
-        source = source,
-        provider_kind = kind,
-        query_words = query.len(),
-        candidates = count,
-        first_title_hits = first_title_hits,
-        first_artist_hits = first_artist_hits,
-        rejected_variants = variants,
-        conflicting_credits = conflict.is_some(),
-        matched_spoken_credit = matches.first().is_some_and(|(_, (rewritten, _), _)| *rewritten),
-        accepted = matches.len(),
-        selected_rank = matches.first().map_or(0, |(_, (_, index), _)| index + 1);
-        "Evaluated music candidates"
-    );
+    if emit_log {
+        let source = match source {
+            Source::Catalog => "catalog",
+            Source::Songs => "songs",
+            Source::Prefetch => "prefetch",
+            Source::Memory => "memory",
+            Source::Pinned => "pinned",
+        };
+        log::info!(
+            event = "music_selection",
+            source = source,
+            provider_kind = kind,
+            query_words = query.len(),
+            candidates = count,
+            first_title_hits = first_title_hits,
+            first_artist_hits = first_artist_hits,
+            rejected_variants = variants,
+            conflicting_credits = conflict.is_some(),
+            matched_spoken_credit = matches.first().is_some_and(|(_, (rewritten, _), _)| *rewritten),
+            accepted = matches.len(),
+            selected_rank = matches.first().map_or(0, |(_, (_, index), _)| index + 1);
+            "Evaluated music candidates"
+        );
+    }
     matches.into_iter().map(|(_, _, track)| track).collect()
 }
 
@@ -1899,5 +2041,156 @@ mod tests {
             vec![pin]
         );
         assert!(ranked("quiet jazz", Source::Pinned, vec![first]).is_empty());
+    }
+
+    #[test]
+    fn titles_with_commas_and_ampersands_match_while_artist_boundaries_stay_strict() {
+        for (query, title, artist) in [
+            ("Row Row Row Your Boat", "Row, Row, Row Your Boat", "Raffi"),
+            (
+                "Row, Row, Row Your Boat by Raffi",
+                "Row, Row, Row Your Boat",
+                "Raffi",
+            ),
+            (
+                "Head Shoulders Knees and Toes",
+                "Head, Shoulders, Knees & Toes",
+                "Super Simple Songs",
+            ),
+            (
+                "Head, Shoulders, Knees & Toes",
+                "Head, Shoulders, Knees & Toes",
+                "Super Simple Songs",
+            ),
+            ("Hello Goodbye", "Hello, Goodbye", "The Beatles"),
+            (
+                "Спи моя радость усни",
+                "Спи, моя радость, усни",
+                "Елена Камбурова",
+            ),
+            ("Come, Stand by Me", "Come, Stand by Me", "Mira Vale"),
+            ("Bloom by Artist B and Artist A", "Bloom", "Artist A & Artist B"),
+            ("Bloom by Lee, Amber", "Bloom", "Lee & Amber"),
+        ] {
+            let right = song(title, artist);
+            assert_eq!(pick(query, vec![right.clone()]), Some(right), "{query}");
+        }
+        assert!(
+            pick(
+                "Bloom by Lee, Amber",
+                vec![song("Bloom by Lee, Amber", "Someone Else")]
+            )
+            .is_none()
+        );
+        assert!(pick("Bloom by Lee, Amber", vec![song("Bloom", "Lee Amber")]).is_none());
+    }
+
+    #[test]
+    fn hebrew_and_russian_literal_preposition_titles_with_artist_match_while_competing_pairs_win() {
+        for (query, title, artist) in [
+            ("לילה של כוכבים נטע רקיע", "לילה של כוכבים", "נטע רקיע"),
+            ("שיר של יום חולין אילנית", "שיר של יום חולין", "אילנית"),
+            ("Письмо от мамы Тася Заря", "Письмо от мамы", "Тася Заря"),
+            ("Standing by the River", "Standing by the River", "Mira Vale"),
+            ("Sitting by the Fire", "Sitting by the Fire", "Mira Vale"),
+        ] {
+            let studio = song(title, artist);
+            let karaoke = song(&format!("{title} (Karaoke)"), artist);
+            assert_only_recording(query, &studio, &karaoke);
+        }
+        // A real separated pair still wins over a literal-preposition title+artist match.
+        let pair = song("אור ירוק", "קו החוף");
+        let literal = song("אור ירוק של קו החוף", "Another Band");
+        assert_eq!(
+            ranked("אור ירוק של קו החוף", Source::Catalog, vec![literal, pair.clone()]),
+            vec![pair]
+        );
+        // Explicit performer prefixes never relax to title+artist absorption.
+        assert!(
+            pick(
+                "Маяк группы Тихая Вода",
+                vec![song("Маяк группы Тихая", "Вода")]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn memory_source_replays_broad_hits_with_full_title_coverage_only() {
+        let cached = song("Kids Lullaby Bedtime Sleep Songs", "Gentle Music");
+        for source in [Source::Catalog, Source::Memory] {
+            assert_eq!(
+                ranked("kids lullaby bedtime sleep songs", source, vec![cached.clone()]),
+                vec![cached.clone()]
+            );
+        }
+        // Unrelated stale cache entry must never hijack a broad memory query.
+        assert!(
+            ranked(
+                "kids lullaby bedtime sleep songs",
+                Source::Memory,
+                vec![song("River", "Silver Valley")]
+            )
+            .is_empty()
+        );
+        // Variant tracks remain rejected in Memory broad replay.
+        assert!(
+            ranked(
+                "kids lullaby bedtime sleep songs",
+                Source::Memory,
+                vec![song("Kids Lullaby Bedtime Sleep Songs (Karaoke)", "Gentle Music")]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn wrappers_and_compilation_albums_resolve_without_breaking_literal_titles_or_variant_albums() {
+        for (query, title, artist) in [
+            ("the song Lantern by Mira Vale", "Lantern", "Mira Vale"),
+            ("the track Lantern", "Lantern", "Mira Vale"),
+            ("השיר גחלילית של נטע רקיע", "גחלילית", "נטע רקיע"),
+            ("שיר גחלילית", "גחלילית", "נטע רקיע"),
+            ("את השיר גחלילית", "גחלילית", "נטע רקיע"),
+            ("песню Маяк от Тася Заря", "Маяк", "Тася Заря"),
+            (
+                "the original version of Live Forever by Oasis",
+                "Live Forever",
+                "Oasis",
+            ),
+            (
+                "הגרסה המקורית של גחלילית של נטע רקיע",
+                "גחלילית",
+                "נטע רקיע",
+            ),
+            ("שיר קטן מעל הים של אור אביב", "שיר קטן מעל הים", "אור אביב"),
+        ] {
+            let studio = song(title, artist);
+            let live = song(&format!("{title} (Live)"), artist);
+            assert_only_recording(query, &studio, &live);
+        }
+
+        // Clean studio track on a Greatest Hits / Best Of compilation is accepted.
+        let mut comp = song("Glass Atlas", "Mira Vale");
+        comp.album = Some("Greatest Hits (Bonus Live)".into());
+        assert_eq!(pick("Glass Atlas by Mira Vale", vec![comp.clone()]), Some(comp));
+
+        // Single with edition-tagged album repeating its title is accepted.
+        let mut deluxe = song("Live Forever", "Oasis");
+        deluxe.album = Some("Live Forever (Deluxe Edition)".into());
+        assert_eq!(
+            pick("Live Forever by Oasis", vec![deluxe.clone()]),
+            Some(deluxe)
+        );
+
+        // Hard variant / non-compilation variant albums remain rejected.
+        for bad_album in ["Live Sessions", "Late Night Karaoke Collection", "Greatest Hits Karaoke"] {
+            let mut bad = song("Glass Atlas", "Mira Vale");
+            bad.album = Some(bad_album.into());
+            assert!(
+                pick("Glass Atlas by Mira Vale", vec![bad]).is_none(),
+                "{bad_album}"
+            );
+        }
     }
 }

@@ -386,10 +386,21 @@ pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<Specu
 pub(crate) fn playback_target(s: &str) -> Option<&str> {
     let lower_cmd = s.to_lowercase();
     const PLAY_PREFIXES: &[&str] = &[
+        "can you please play ",
+        "could you please play ",
+        "can you play ",
+        "could you play ",
+        "please play ",
         "put on ",
         "listen to ",
         "play ",
         "stream ",
+        "תשמיע לי את ",
+        "תשמיע לי ",
+        "תשמיע את ",
+        "תשמיע ",
+        "אפשר לשמוע את ",
+        "אפשר לשמוע ",
         "תנגן לי את ",
         "תנגן לי ",
         "תנגן את ",
@@ -406,6 +417,11 @@ pub(crate) fn playback_target(s: &str) -> Option<&str> {
         "שים לי ",
         "שים את ",
         "שים ",
+        "давай послушаем ",
+        "поставь пожалуйста ",
+        "поставь, пожалуйста, ",
+        "включи пожалуйста ",
+        "включи, пожалуйста, ",
         "включи мне ",
         "включи ",
         "поставь мне ",
@@ -645,5 +661,24 @@ mod tests {
         assert!(cache.get("clair  de lune", "spotify", Some("acc-a"), t0 + Duration::from_secs(2)).is_some());
         assert!(cache.get("clair de lune", "spotify", Some("acc-b"), t0 + Duration::from_secs(2)).is_none());
         assert!(cache.get("clair de lune", "spotify", Some("acc-a"), t0 + Duration::from_secs(11)).is_none());
+    }
+
+    #[test]
+    fn play_prefixes_cover_natural_en_he_ru_family_phrasings() {
+        for (heard, expected) in [
+            ("Can you play Yellow by Coldplay?", "Yellow by Coldplay"),
+            ("Could you play Lantern by Mira Vale", "Lantern by Mira Vale"),
+            ("Please play Wheels on the Bus", "Wheels on the Bus"),
+            ("תשמיע לי גחלילית של נטע רקיע", "גחלילית של נטע רקיע"),
+            ("תשמיע גחלילית", "גחלילית"),
+            ("אפשר לשמוע מוזיקה רגועה", "מוזיקה רגועה"),
+            ("שים לי קלאסיקה", "קלאסיקה"),
+            ("Давай послушаем Маяк группы Север", "Маяк группы Север"),
+            ("Поставь пожалуйста спокойную музыку", "спокойную музыку"),
+            ("Включи пожалуйста Кино", "Кино"),
+        ] {
+            let intent = extract_play_intent(heard).unwrap_or_else(|| panic!("missed: {heard}"));
+            assert_eq!(intent.query, expected, "{heard}");
+        }
     }
 }

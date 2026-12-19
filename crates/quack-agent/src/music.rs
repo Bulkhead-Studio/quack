@@ -5356,6 +5356,36 @@ impl MusicService {
         Ok((provider, account))
     }
 
+    /// Kick off a strictly read-only, non-blocking, bounded audio stream pre-warm
+    /// for a confident YouTube Music candidate so `YouTubeService::stream_cache`
+    /// is warm before `music.play` executes.
+    fn spawn_speculative_stream_warm(&self, provider: &dyn MusicProvider, top: &MusicTrack) {
+        if provider.kind() != MusicProviderKind::YouTubeMusic
+            || !self.is_track_allowed_by_policy(top)
+            || self.resolve_pinned_ogg_for_track(top).is_some()
+        {
+            return;
+        }
+        let vid = top.track_id.trim();
+        if !is_valid_youtube_video_id(vid) {
+            return;
+        }
+        let Some(resolver) = provider
+            .audio_resolver()
+            .or_else(|| self.youtube_audio_resolver.read().unwrap().clone())
+        else {
+            return;
+        };
+        let vid = vid.to_string();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(4),
+                resolver.resolve_audio_stream(&vid),
+            )
+            .await;
+        });
+    }
+
     /// Strictly read-only speculative catalog prefetch during streaming partial ASR.
     /// Never calls `play()`, mutates playback state, or hits write endpoints.
     pub async fn prefetch_search(&self, query: &str, explicit_provider: Option<&str>) {
@@ -5386,6 +5416,23 @@ impl MusicService {
         {
             return;
         }
+        // Check durable TrackMemoryCache first: a verified memory hit skips live
+        // search completely and pre-warms the expiring audio stream URL.
+        if let Some(ref cache) = self.track_cache
+            && let Some(hit) = cache.lookup(trimmed, provider.id(), now_epoch() as i64)
+            && let Some(top) =
+                self.cached_music_match(trimmed, provider.as_ref(), Source::Memory, vec![hit])
+        {
+            self.prefetch_cache.insert(
+                trimmed,
+                provider.id(),
+                account_id.as_deref(),
+                vec![top.clone()],
+                Instant::now(),
+            );
+            self.spawn_speculative_stream_warm(provider.as_ref(), &top);
+            return;
+        }
         let Ok(fresh_acc) = self.ensure_fresh_account(provider.as_ref(), account).await else {
             return;
         };
@@ -5409,6 +5456,7 @@ impl MusicService {
         if tracks.is_empty() {
             return;
         }
+        let top = tracks[0].clone();
         // Publish the moment we know the recording. The media presenter
         // fetches artwork asynchronously for the actual winning track.
         self.prefetch_cache.insert(
@@ -5418,6 +5466,7 @@ impl MusicService {
             tracks,
             Instant::now(),
         );
+        self.spawn_speculative_stream_warm(provider.as_ref(), &top);
     }
 
     /// Search one provider (if specified) or fan out concurrently (`2.5 s` timeout/provider) across
@@ -5768,13 +5817,62 @@ impl MusicService {
                 self.cached_music_match(query, provider.as_ref(), Source::Prefetch, hit.tracks)
         {
             t
-        } else if songs_first
-            && !superseded()
-            && let Some(track) = self
-                .song_index_match(query, provider.as_ref(), search_started)
+        } else if songs_first {
+            if superseded() {
+                return Err(MusicError::Unavailable(
+                    "Playback request superseded".into(),
+                ));
+            }
+            let limit = selection::search_limit(provider.kind());
+            let songs_fut = self.song_index_match(query, provider.as_ref(), search_started);
+            let catalog_fut = async {
+                let remaining = RECORDING_LOOKUP_BUDGET.saturating_sub(search_started.elapsed());
+                tokio::time::timeout(
+                    remaining,
+                    provider.search(query, limit, fresh_account.as_ref()),
+                )
                 .await
-        {
-            track
+                .map_err(|_| {
+                    log::info!(event = "music_catalog_timeout", songs_first = true;
+                        "Recording search reached its shared deadline");
+                    MusicError::Unavailable("The music catalog took too long to answer.".into())
+                })?
+            };
+            tokio::pin!(songs_fut);
+            tokio::pin!(catalog_fut);
+
+            let mut catalog_done: Option<Result<Vec<MusicTrack>, MusicError>> = None;
+            let songs_winner = loop {
+                tokio::select! {
+                    hit = &mut songs_fut => break hit,
+                    cat = &mut catalog_fut, if catalog_done.is_none() => {
+                        catalog_done = Some(cat);
+                    }
+                }
+            };
+            if let Some(track) = songs_winner {
+                track
+            } else {
+                if superseded() {
+                    return Err(MusicError::Unavailable(
+                        "Playback request superseded".into(),
+                    ));
+                }
+                let mut tracks = match catalog_done {
+                    Some(res) => res?,
+                    None => catalog_fut.await?,
+                };
+                tracks.retain(|t| self.is_track_allowed_by_policy(t));
+                if tracks.is_empty()
+                    && is_youtube_provider(provider.kind())
+                    && self.policy_store().is_some_and(|p| p.is_kids_mode_active())
+                {
+                    return Err(MusicError::Unavailable(
+                        "No allowlisted tracks found in Kids Mode".into(),
+                    ));
+                }
+                select_catalog_recording(query, tracks).ok_or(MusicError::NoConfidentMatch)?
+            }
         } else {
             if superseded() {
                 return Err(MusicError::Unavailable(
@@ -12375,7 +12473,10 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf);
                     let filtered = req.contains("\"params\":\"EgWKAQIIAWoMEA4QChADEAQQCRAF\"");
                     if filtered || req.contains("The Beacon on the Bay") {
-                        requests.lock().unwrap().push(filtered);
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push((filtered, req.contains("Harbor Players")));
                     }
                     let body = if req.contains("Frozen River") {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -12704,7 +12805,7 @@ mod tests {
         assert!(dispatch.started);
         assert_eq!(chosen.track_id, "qkRight0001");
         assert!(svc.up_next_snapshot().is_empty(), "new request kept the previous radio mix");
-        assert_eq!(*song_requests.lock().unwrap(), [true]);
+        assert!(song_requests.lock().unwrap().iter().any(|&(f, _)| f));
         // Even a long manual queue must not suppress seeding the new station.
         svc.enqueue_up_next((0..3).map(|i| {
             catalog_track(&format!("qkManual00{i}"), "Manual", "Forest")
@@ -12726,7 +12827,7 @@ mod tests {
             "The Beacon on the Bay (From Coastline) Harbor Remix",
             "Harbor Players",
         );
-        for link in ["by", "של", "группы"] {
+        for link in ["של", "by", "группы"] {
             song_requests.lock().unwrap().clear();
             let request = format!("{title} {link} Coastline");
             svc.track_cache
@@ -12737,14 +12838,18 @@ mod tests {
             let before = seen_reqs.lock().unwrap().len();
             if link == "של" {
                 svc.prefetch_search(&request, Some("ytm")).await;
-                assert_eq!(*song_requests.lock().unwrap(), [true]);
+                assert_eq!(*song_requests.lock().unwrap(), [(true, false)]);
                 assert_eq!(seen_reqs.lock().unwrap().len(), before);
             }
             let (track, dispatch, _) = svc.play(&request, Some("ytm"), None).await.unwrap();
             assert!(dispatch.started);
             assert_eq!(track.track_id, "qkStudio001");
             assert_eq!(seen_reqs.lock().unwrap().len(), before + 1);
-            assert_eq!(*song_requests.lock().unwrap(), [true]);
+            if link == "של" {
+                assert_eq!(*song_requests.lock().unwrap(), [(true, false)]);
+            } else {
+                assert!(song_requests.lock().unwrap().iter().any(|&(f, _)| f));
+            }
         }
         song_requests.lock().unwrap().clear();
         let before = seen_reqs.lock().unwrap().len();
@@ -12752,7 +12857,15 @@ mod tests {
             .play("The Beacon on the Bay by Harbor Players", Some("ytm"), None)
             .await;
         assert!(matches!(refused, Err(MusicError::NoConfidentMatch)));
-        assert_eq!(*song_requests.lock().unwrap(), [true, false]);
+        let mut harbor_reqs: Vec<bool> = song_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&(_, is_harbor)| is_harbor)
+            .map(|&(f, _)| f)
+            .collect();
+        harbor_reqs.sort_unstable();
+        assert_eq!(harbor_reqs, [false, true]);
         assert_eq!(seen_reqs.lock().unwrap().len(), before);
 
         // Different scripts across studio and concert rows. Only a shared
@@ -12994,5 +13107,307 @@ mod tests {
             Some("daily_limit")
         );
         assert!(!svc.now_playing().playing && !svc.now_playing().paused);
+    }
+
+    #[tokio::test]
+    async fn parallel_songs_and_catalog_prefers_songs_and_avoids_sequential_fallback_wait() {
+        struct DualIndexProvider {
+            songs_delay: Duration,
+            catalog_delay: Duration,
+            songs_rows: Vec<MusicTrack>,
+            catalog_rows: Vec<MusicTrack>,
+        }
+        #[async_trait]
+        impl MusicProvider for DualIndexProvider {
+            fn id(&self) -> &str {
+                "youtube_music"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::YouTubeMusic
+            }
+            fn display_name(&self) -> &str {
+                "YouTube Music"
+            }
+            fn priority(&self) -> u8 {
+                10
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities::default()
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "test".into(),
+                    service_type: "test".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            fn has_song_index(&self) -> bool {
+                true
+            }
+            async fn search_songs(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                tokio::time::sleep(self.songs_delay).await;
+                Ok(self.songs_rows.clone())
+            }
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                tokio::time::sleep(self.catalog_delay).await;
+                Ok(self.catalog_rows.clone())
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio_fixture".into(),
+                    message: format!("Playing {}", track.title),
+                    handoff_url: Some(track.play_uri.clone()),
+                })
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+        }
+
+        // Case A: Songs wins fast (80ms) while Catalog is slow (450ms) -> Songs wins immediately without waiting for Catalog.
+        let dir_a = tempfile::tempdir().unwrap();
+        let songs_win = catalog_track("qkSongWin01", "Lantern", "Mira Vale");
+        let cat_other = catalog_track("qkCatAlt002", "Lantern", "Mira Vale");
+        let svc_a = MusicService::with_providers(
+            vec![Arc::new(DualIndexProvider {
+                songs_delay: Duration::from_millis(80),
+                catalog_delay: Duration::from_millis(450),
+                songs_rows: vec![songs_win.clone()],
+                catalog_rows: vec![cat_other.clone()],
+            })],
+            Arc::new(MusicAccountStore::open(dir_a.path()).unwrap()),
+            None,
+            None,
+        );
+        let t0 = Instant::now();
+        let (picked_a, dispatch_a, _) = svc_a.play("Lantern by Mira Vale", None, None).await.unwrap();
+        let elapsed_a = t0.elapsed();
+        assert!(dispatch_a.started);
+        assert_eq!(picked_a.track_id, "qkSongWin01");
+        assert!(
+            elapsed_a < Duration::from_millis(320),
+            "Songs hit should not block on slow Catalog: elapsed={elapsed_a:?}"
+        );
+
+        // Case B: Songs misses after 150ms while Catalog finishes at 150ms concurrently -> falls back immediately (~150ms, not ~300ms).
+        let dir_b = tempfile::tempdir().unwrap();
+        let svc_b = MusicService::with_providers(
+            vec![Arc::new(DualIndexProvider {
+                songs_delay: Duration::from_millis(150),
+                catalog_delay: Duration::from_millis(150),
+                songs_rows: vec![],
+                catalog_rows: vec![cat_other],
+            })],
+            Arc::new(MusicAccountStore::open(dir_b.path()).unwrap()),
+            None,
+            None,
+        );
+        let t1 = Instant::now();
+        let (picked_b, dispatch_b, _) = svc_b.play("Lantern by Mira Vale", None, None).await.unwrap();
+        let elapsed_b = t1.elapsed();
+        assert!(dispatch_b.started);
+        assert_eq!(picked_b.track_id, "qkCatAlt002");
+        assert!(
+            elapsed_b < Duration::from_millis(260),
+            "parallel Songs+Catalog fallback should overlap instead of waiting sequentially: elapsed={elapsed_b:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefetch_search_prewarms_audio_stream_for_memory_and_catalog_hits_without_starting_playback()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+
+        struct RecordingResolver {
+            warmed: Arc<Mutex<Vec<String>>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl YouTubeAudioStreamResolver for RecordingResolver {
+            async fn resolve_audio_stream(
+                &self,
+                video_id: &str,
+            ) -> Result<ResolvedAudioStream, String> {
+                self.warmed.lock().unwrap().push(video_id.to_string());
+                self.notify.notify_waiters();
+                Ok(ResolvedAudioStream {
+                    audio_url: format!("https://rr1.googlevideo.com/{video_id}.m4a"),
+                    mime: Some("audio/mp4".into()),
+                    duration_secs: Some(180),
+                    user_agent: None,
+                    loudness_gain_milli: 1000,
+                })
+            }
+            async fn resolve_radio_mix(
+                &self,
+                _video_id: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, String> {
+                Ok(vec![])
+            }
+        }
+
+        struct CountingCatalog {
+            tracks: Vec<MusicTrack>,
+            searches: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl MusicProvider for CountingCatalog {
+            fn id(&self) -> &str {
+                "youtube_music"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::YouTubeMusic
+            }
+            fn display_name(&self) -> &str {
+                "YouTube Music"
+            }
+            fn priority(&self) -> u8 {
+                10
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities::default()
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "test".into(),
+                    service_type: "test".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                self.searches.fetch_add(1, StdOrdering::Relaxed);
+                Ok(self.tracks.clone())
+            }
+            async fn play(
+                &self,
+                _track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                panic!("prefetch_search must never call provider.play()");
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let searches = Arc::new(AtomicUsize::new(0));
+        let cat_track = catalog_track("qkWarmCat01", "Lantern", "Mira Vale");
+        let mem_track = catalog_track("qkWarmMem01", "Warm Memory Track", "Silver Valley");
+        let svc = MusicService::with_providers(
+            vec![Arc::new(CountingCatalog {
+                tracks: vec![cat_track],
+                searches: Arc::clone(&searches),
+            })],
+            Arc::new(MusicAccountStore::open(dir.path()).unwrap()),
+            None,
+            None,
+        );
+        let warmed = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        svc.attach_youtube_audio_resolver(Arc::new(RecordingResolver {
+            warmed: Arc::clone(&warmed),
+            notify: Arc::clone(&notify),
+        }));
+
+        let epoch = svc.playback_session_epoch();
+
+        // 1. Live catalog prefetch warms qkWarmCat01 without starting playback.
+        svc.prefetch_search("Lantern by Mira Vale", Some("youtube_music"))
+            .await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !warmed.lock().unwrap().iter().any(|v| v == "qkWarmCat01") {
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("expected catalog prefetch stream pre-warm");
+        assert_eq!(searches.load(StdOrdering::Relaxed), 1);
+        assert_eq!(svc.playback_session_epoch(), epoch);
+
+        // 2. TrackMemoryCache hit skips catalog search (0 extra calls) and pre-warms qkWarmMem01.
+        svc.track_cache()
+            .unwrap()
+            .record_play("Warm Memory Track", &mem_track, now_epoch() as i64)
+            .unwrap();
+        svc.prefetch_search("Warm Memory Track", Some("youtube_music"))
+            .await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !warmed.lock().unwrap().iter().any(|v| v == "qkWarmMem01") {
+                notify.notified().await;
+            }
+        })
+        .await
+        .expect("expected memory-hit prefetch stream pre-warm");
+        assert_eq!(
+            searches.load(StdOrdering::Relaxed),
+            1,
+            "TrackMemoryCache hit in prefetch_search must not issue a live search"
+        );
+        assert_eq!(svc.playback_session_epoch(), epoch);
     }
 }

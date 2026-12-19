@@ -180,7 +180,7 @@ pub(super) fn generic_music(title: &str) -> bool {
     )
 }
 
-fn is_generic_or_non_music_title(title: &str) -> bool {
+pub(super) fn is_generic_or_non_music_title(title: &str) -> bool {
     generic_music(title) || matches!(
         title.trim().to_lowercase().as_str(),
         "the song"
@@ -258,7 +258,7 @@ fn is_generic_or_non_music_title(title: &str) -> bool {
     )
 }
 
-fn is_non_artist_by_target(artist: &str) -> bool {
+pub(super) fn is_non_artist_by_target(artist: &str) -> bool {
     matches!(
         artist.trim().to_lowercase().as_str(),
         "myself"
@@ -286,7 +286,7 @@ fn is_non_artist_by_target(artist: &str) -> bool {
     )
 }
 
-fn is_literal_by_phrase(title: &str, artist: &str) -> bool {
+pub(super) fn is_literal_by_phrase(title: &str, artist: &str) -> bool {
     let title_words = words(title);
     let artist_words = words(artist);
     let (Some(last_title), Some(first_artist)) = (title_words.last(), artist_words.first()) else {
@@ -309,9 +309,110 @@ fn is_literal_by_phrase(title: &str, artist: &str) -> bool {
             | "night"
     ) || (matches!(
         last_title.as_str(),
-        "down" | "up" | "over" | "out" | "here" | "there"
+        "down"
+            | "up"
+            | "over"
+            | "out"
+            | "here"
+            | "there"
+            | "stand"
+            | "standing"
+            | "sit"
+            | "sitting"
+            | "wait"
+            | "waiting"
+            | "walk"
+            | "walking"
+            | "passing"
+            | "blinded"
+            | "saved"
     ) && first_artist == "the")
         || (last_title == first_artist && version(last_title).is_none())
+}
+
+pub(super) fn strip_song_wrappers(raw: &str) -> &str {
+    let head = trim_prefix(
+        raw.trim(),
+        &[
+            "the original version of ",
+            "original version of ",
+            "the original recording of ",
+            "original recording of ",
+            "the studio version of ",
+            "studio version of ",
+            "the studio recording of ",
+            "studio recording of ",
+            "the original ",
+            "הגרסה המקורית של ",
+            "גרסה מקורית של ",
+            "ההקלטה המקורית של ",
+            "הקלטה מקורית של ",
+            "оригинальную версию песни ",
+            "оригинальную версию трека ",
+            "оригинальную версию ",
+            "оригинал песни ",
+            "оригинал трека ",
+            "оригинал ",
+        ],
+    );
+    let stripped = trim_prefix(
+        head,
+        &[
+            "the song ",
+            "the track ",
+            "את השיר ",
+            "השיר ",
+            "שיר ",
+            "песню ",
+            "трек ",
+            "композицию ",
+        ],
+    );
+    let starts_with_link = {
+        let lower = stripped.to_lowercase();
+        [
+            "by ",
+            "performed by ",
+            "של ",
+            "מאת ",
+            "בביצוע ",
+            "от ",
+            "группы ",
+            "у группы ",
+            "в исполнении ",
+            "исполняет ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    };
+    if stripped.is_empty() || starts_with_link {
+        head
+    } else {
+        stripped
+    }
+}
+
+pub(super) fn split_credit_parts(raw: &str) -> Option<(&str, &str, &str, &str)> {
+    if raw.chars().count() > 160 || raw.contains([';', '?', '!']) {
+        return None;
+    }
+    let head = raw.trim();
+    let lower = head.to_lowercase();
+    if lower.len() != head.len() {
+        return None;
+    }
+    let (i, raw_connector, connector) = CREDIT_LINKS
+        .iter()
+        .filter_map(|&(raw_link, canonical)| {
+            lower.rfind(raw_link).map(|i| (i, raw_link, canonical))
+        })
+        .max_by_key(|(i, raw_link, _)| (i + raw_link.len(), raw_link.len()))?;
+    let title = head.get(..i)?.trim();
+    let artist = head.get(i + raw_connector.len()..)?.trim();
+    if title.is_empty() || artist.is_empty() {
+        return None;
+    }
+    Some((title, raw_connector, connector, artist))
 }
 
 fn split_credit_link(raw: &str) -> Option<(&str, &str, &str, &str)> {
@@ -374,59 +475,8 @@ fn split_credit_link(raw: &str) -> Option<(&str, &str, &str, &str)> {
     if head.contains(',') {
         return None;
     }
-    let head = trim_prefix(
-        head,
-        &[
-            "the original version of ",
-            "original version of ",
-            "the original recording of ",
-            "original recording of ",
-            "the studio version of ",
-            "studio version of ",
-            "the studio recording of ",
-            "studio recording of ",
-            "the original ",
-            "הגרסה המקורית של ",
-            "גרסה מקורית של ",
-            "ההקלטה המקורית של ",
-            "הקלטה מקורית של ",
-            "оригинальную версию песни ",
-            "оригинальную версию трека ",
-            "оригинальную версию ",
-            "оригинал песни ",
-            "оригинал трека ",
-            "оригинал ",
-        ],
-    );
-    let head = trim_prefix(
-        head,
-        &[
-            "the song ",
-            "the track ",
-            "את השיר ",
-            "השיר ",
-            "שיר ",
-            "песню ",
-            "трек ",
-            "композицию ",
-        ],
-    );
-    let lower = head.to_lowercase();
-    if lower.len() != head.len() {
-        return None;
-    }
-    let (i, raw_connector, connector) = CREDIT_LINKS
-        .iter()
-        .filter_map(|&(raw_link, canonical)| {
-            lower.rfind(raw_link).map(|i| (i, raw_link, canonical))
-        })
-        .max_by_key(|(i, raw_link, _)| (i + raw_link.len(), raw_link.len()))?;
-    let title = head.get(..i)?.trim();
-    let artist = head.get(i + raw_connector.len()..)?.trim();
-    if title.is_empty() || artist.is_empty() {
-        return None;
-    }
-    Some((title, raw_connector, connector, artist))
+    let head = strip_song_wrappers(head);
+    split_credit_parts(head)
 }
 
 pub(super) fn is_literal_by_query(raw: &str) -> bool {

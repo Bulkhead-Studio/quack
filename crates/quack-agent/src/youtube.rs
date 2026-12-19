@@ -4904,7 +4904,9 @@ impl YouTubeService {
         }
 
         let kids_active = self.is_kids_mode_active();
-        if let Some(streams) = self.cached_streams_if_fresh(vid) {
+        if let Some(streams) = self.cached_streams_if_fresh(vid)
+            && (is_audio_only || streams.video_url.is_some() || streams.muxed_url.is_some())
+        {
             if let Some(policy) = self.policy_store()
                 && policy.is_kids_mode_active()
             {
@@ -4957,7 +4959,9 @@ impl YouTubeService {
         };
         let _flight_guard = slot.lock.lock().await;
 
-        if let Some(streams) = self.cached_streams_if_fresh(vid) {
+        if let Some(streams) = self.cached_streams_if_fresh(vid)
+            && (is_audio_only || streams.video_url.is_some() || streams.muxed_url.is_some())
+        {
             if let Some(policy) = self.policy_store()
                 && policy.is_kids_mode_active()
             {
@@ -5007,7 +5011,8 @@ impl YouTubeService {
                 .await
             {
                 Ok(streams)
-                    if (streams.video_url.is_some() && streams.audio_url.is_some())
+                    if (is_audio_only && streams.audio_url.is_some())
+                        || (streams.video_url.is_some() && streams.audio_url.is_some())
                         || streams.muxed_url.is_some() =>
                 {
                     if let Some(yt_policy) = self.policy_store()
@@ -5022,6 +5027,46 @@ impl YouTubeService {
                                     .into(),
                             );
                         }
+                    }
+                    if is_audio_only && let Some(a_url) = streams.audio_url.as_deref() {
+                        let ua = streams.user_agent.as_deref();
+                        let a_res = if should_probe_url(a_url) {
+                            probe_stream_url(&self.http, a_url, ua, policy).await
+                        } else {
+                            validate_ssrf_url_with_dns(a_url, policy).await.map(|_| ())
+                        };
+                        if let Err(pe) = a_res {
+                            errors.push(format!("{}: {pe}", profile.client_name));
+                            if fallback_muxed.is_none()
+                                && let Some(mux) = streams.muxed_url.as_deref()
+                            {
+                                let mux_ok = if should_probe_url(mux) {
+                                    probe_stream_url(&self.http, mux, ua, policy).await.is_ok()
+                                } else {
+                                    validate_ssrf_url_with_dns(mux, policy).await.is_ok()
+                                };
+                                if mux_ok {
+                                    fallback_muxed = Some(ResolvedYouTubeStreams {
+                                        video_url: None,
+                                        audio_url: None,
+                                        ..streams
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        let audio_only_streams = ResolvedYouTubeStreams {
+                            video_url: None,
+                            muxed_url: None,
+                            ..streams
+                        };
+                        self.reset_bot_wall();
+                        self.stream_cache
+                            .lock()
+                            .unwrap()
+                            .insert(vid.to_string(), (Instant::now(), audio_only_streams.clone()));
+                        Self::emit_stream_resolve_telemetry(&audio_only_streams, false);
+                        return Ok(audio_only_streams);
                     }
                     let has_split = streams.video_url.is_some() && streams.audio_url.is_some();
                     if has_split {
@@ -6775,12 +6820,14 @@ fn extract_browse_id(obj: &Value) -> Option<&str> {
 }
 
 fn is_music_subtitle_noise(seg: &str) -> bool {
-    let lower = seg.trim().to_ascii_lowercase();
+    let lower = seg.trim().to_lowercase();
     matches!(
         lower.as_str(),
         "" | "•"
             | "·"
             | "|"
+            | "&"
+            | ","
             | "song"
             | "video"
             | "album"
@@ -6790,9 +6837,9 @@ fn is_music_subtitle_noise(seg: &str) -> bool {
             | "שיר"
             | "סרטון"
             | "אלבום"
-            | "Песня"
-            | "Видео"
-            | "Альбом"
+            | "песня"
+            | "видео"
+            | "альбом"
     ) || lower.ends_with(" plays")
         || lower.ends_with(" views")
         || lower.ends_with(" subscribers")
@@ -6811,7 +6858,7 @@ struct ParsedWebRemixSubtitle {
 }
 
 fn is_song_label(text: &str) -> bool {
-    text.eq_ignore_ascii_case("song") || matches!(text, "שיר" | "Песня" | "песня")
+    text.eq_ignore_ascii_case("song") || matches!(text.to_lowercase().as_str(), "שיר" | "песня")
 }
 
 fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
@@ -6827,11 +6874,14 @@ fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
     let Some(val) = val else {
         return out;
     };
+    let mut artists: Vec<String> = Vec::new();
+    let mut artist_run_count: usize = 0;
+    let mut saw_extra_channel_browse = false;
     let mut fallback_segments: Vec<String> = Vec::new();
     if let Some(runs) = val.get("runs").and_then(Value::as_array) {
         for run in runs {
             let text = run.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if text.is_empty() || text == "•" || text == "·" || text == "|" {
+            if text.is_empty() || matches!(text, "•" | "·" | "|" | "&" | ",") {
                 continue;
             }
             if is_song_label(text) && extract_browse_id(run).is_none() {
@@ -6845,17 +6895,23 @@ fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
             match extract_browse_page_type(run) {
                 Some("MUSIC_PAGE_TYPE_ARTIST") | Some("MUSIC_PAGE_TYPE_USER_CHANNEL") => {
                     let clean = sanitize_text(text, 96);
+                    artist_run_count += 1;
                     // A loose channel link, a user upload, or a second billed
                     // artist cannot prove equivalence of two artist spellings.
-                    out.single_artist_page = out.artist.is_none()
+                    out.single_artist_page = artist_run_count == 1
+                        && !saw_extra_channel_browse
                         && out.artist_channel_id.is_none()
                         && !clean.is_empty()
                         && extract_browse_page_type(run) == Some("MUSIC_PAGE_TYPE_ARTIST")
                         && extract_browse_id(run).is_some_and(|id| {
                             id.starts_with("UC") && crate::youtube_policy::is_valid_channel_id(id)
                         });
-                    if !clean.is_empty() && out.artist.is_none() {
-                        out.artist = Some(clean);
+                    if !clean.is_empty()
+                        && !artists
+                            .iter()
+                            .any(|existing| existing.to_lowercase() == clean.to_lowercase())
+                    {
+                        artists.push(clean);
                     }
                     if out.artist_channel_id.is_none()
                         && let Some(bid) = extract_browse_id(run)
@@ -6878,6 +6934,7 @@ fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
                 _ => {
                     if let Some(bid) = extract_browse_id(run) {
                         if bid.starts_with("UC") {
+                            saw_extra_channel_browse = true;
                             out.single_artist_page = false;
                         }
                         if out.album_browse_id.is_none() && bid.starts_with("MPREb_") {
@@ -6893,6 +6950,19 @@ fn parse_web_remix_subtitle(val: Option<&Value>) -> ParsedWebRemixSubtitle {
             }
             if !is_music_subtitle_noise(text) {
                 fallback_segments.push(text.to_string());
+            }
+        }
+        if !artists.is_empty() {
+            if artists.len() > 1 {
+                out.single_artist_page = false;
+            }
+            let joined = if artists.len() == 1 {
+                artists.remove(0)
+            } else {
+                sanitize_text(&artists.join(" & "), 160)
+            };
+            if !joined.is_empty() {
+                out.artist = Some(joined);
             }
         }
     } else {
@@ -7329,8 +7399,8 @@ fn collect_web_remix_album_tracks_depth(
 
 fn tokenize_music_query(raw: &str) -> Vec<String> {
     raw.split(|c: char| !c.is_alphanumeric())
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| s.len() >= 2)
+        .map(str::to_lowercase)
+        .filter(|s| s.chars().count() >= 2)
         .collect()
 }
 
@@ -7361,20 +7431,17 @@ fn score_web_remix_candidate(
     query_lower: &str,
     query_tokens: &[String],
 ) -> i32 {
-    let title_lower = cand.track.title.to_ascii_lowercase();
-    let artist_lower = cand.track.artist.to_ascii_lowercase();
+    let title_lower = cand.track.title.to_lowercase();
+    let artist_lower = cand.track.artist.to_lowercase();
     let album_lower = cand
         .track
         .album
         .as_deref()
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .to_lowercase();
     let hay = format!("{title_lower} {artist_lower} {album_lower}");
 
     let mut score: i32 = 0;
-    if cand.from_album_browse {
-        score += 500;
-    }
     if cand.is_atv {
         score += 400;
     }
@@ -7391,6 +7458,11 @@ fn score_web_remix_candidate(
         .iter()
         .filter(|tok| hay.contains(tok.as_str()))
         .count() as i32;
+    if cand.from_album_browse && overlap > 0 {
+        // Prefer album-enriched metadata on matching tracks without letting
+        // unrelated album tracks displace direct search hits from top-20.
+        score += 25;
+    }
     score += overlap * 120;
     let title_overlap = query_tokens
         .iter()
@@ -7466,8 +7538,10 @@ pub(crate) async fn query_web_remix_studio_tracks(
         MusicSearch::General(text) => (text.trim(), false),
         MusicSearch::Songs(text) => (text.trim(), true),
     };
-    let pair = crate::music::requested_pair(original).filter(|_| songs_only);
-    let terms = pair.map(|(title, _, artist)| format!("{title} {artist}"));
+    let requested = crate::music::requested_pair(original);
+    let terms = requested
+        .filter(|_| songs_only)
+        .map(|(title, _, artist)| format!("{title} {artist}"));
     let q = terms.as_deref().unwrap_or(original);
     if q.is_empty() {
         return Ok((Vec::new(), None));
@@ -7549,36 +7623,51 @@ pub(crate) async fn query_web_remix_studio_tracks(
     collect_web_remix_search_candidates_depth(&val, 0, &mut candidates, &mut album_hints);
     if songs_only {
         candidates.retain(|item| item.is_atv);
-        if let Some((_, _, artist)) = pair {
-            localize_song_credit(&mut candidates, artist);
-        }
         album_hints.clear(); // One search only. No further album fetch.
     }
     if candidates.is_empty() && album_hints.is_empty() {
         return Ok((Vec::new(), extracted_visitor));
     }
 
-    let query_lower = q.to_ascii_lowercase();
+    let query_lower = q.to_lowercase();
     let query_tokens = tokenize_music_query(q);
 
-    // Choose the best matching album browseId for bounded canonical studio track enrichment.
-    let best_album_id = album_hints
-        .iter()
-        .filter_map(|hint| {
-            let hay = format!(
-                "{} {}",
-                hint.title.to_ascii_lowercase(),
-                hint.artist.to_ascii_lowercase()
-            );
-            let overlap = query_tokens
+    // Skip the extra `/youtubei/v1/browse` HTTP RTT when direct search already
+    // returned a complete studio (`is_atv`) song candidate with duration & artist.
+    let has_complete_direct_atv = candidates.iter().any(|cand| {
+        cand.is_atv
+            && cand.track.duration_ms.is_some()
+            && !cand.track.artist.is_empty()
+            && cand.track.artist != "YouTube Music"
+            && {
+                let title_l = cand.track.title.to_lowercase();
+                let artist_l = cand.track.artist.to_lowercase();
+                query_tokens.is_empty()
+                    || query_tokens
+                        .iter()
+                        .any(|tok| title_l.contains(tok.as_str()) || artist_l.contains(tok.as_str()))
+            }
+    });
+
+    // Choose the best matching album browseId only as fallback when direct search
+    // did not already yield a complete studio ATV song hit.
+    let best_album_id = (!has_complete_direct_atv)
+        .then(|| {
+            album_hints
                 .iter()
-                .filter(|tok| hay.contains(tok.as_str()))
-                .count() as i32;
-            let score = overlap * 100 + if hint.from_song_link { 60 } else { 30 };
-            (overlap > 0 || hint.from_song_link).then_some((score, hint.browse_id.as_str()))
+                .filter_map(|hint| {
+                    let hay = format!("{} {}", hint.title.to_lowercase(), hint.artist.to_lowercase());
+                    let overlap = query_tokens
+                        .iter()
+                        .filter(|tok| hay.contains(tok.as_str()))
+                        .count() as i32;
+                    let score = overlap * 100 + if hint.from_song_link { 60 } else { 30 };
+                    (overlap > 0 || hint.from_song_link).then_some((score, hint.browse_id.as_str()))
+                })
+                .max_by_key(|(score, _)| *score)
+                .map(|(_, bid)| bid.to_string())
         })
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, bid)| bid.to_string());
+        .flatten();
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     if let Some(browse_id) = best_album_id
@@ -7633,6 +7722,10 @@ pub(crate) async fn query_web_remix_studio_tracks(
                 candidates.push(tr);
             }
         }
+    }
+
+    if let Some((_, _, artist)) = requested {
+        localize_song_credit(&mut candidates, artist);
     }
 
     // Deduplicate by video_id, keeping the highest-scored / album-enriched representation.
@@ -7805,7 +7898,7 @@ async fn probe_stream_url(
             .get(current_url.clone())
             .timeout(YOUTUBE_STREAM_PROBE_TIMEOUT)
             .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::RANGE, "bytes=0-")
+            .header(reqwest::header::RANGE, "bytes=0-0")
             .send()
             .await
             .map_err(|e| format!("probe error: {}", e.without_url()))?;
@@ -12477,5 +12570,471 @@ mod tests {
         assert_eq!(session.sid, "0123456789ABCDEF");
         assert_eq!(session.gsessionid, "gsess-0123456789abcdef0123456789");
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn web_remix_subtitle_preserves_multi_artist_filters_cyrillic_noise_and_localizes_general()
+    {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let artist_run = |name: &str, id: &str| {
+            serde_json::json!({
+                "text": name,
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": id,
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let album_run = |name: &str, id: &str| {
+            serde_json::json!({
+                "text": name,
+                "navigationEndpoint": {
+                    "browseEndpoint": {
+                        "browseId": id,
+                        "browseEndpointContextSupportedConfigs": {
+                            "browseEndpointContextMusicConfig": {
+                                "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let duet_sub = serde_json::json!({
+            "runs": [
+                { "text": "Song" },
+                { "text": " • " },
+                artist_run("Artist A", "UC0000000000000000000001"),
+                { "text": " & " },
+                artist_run("Artist B", "UC0000000000000000000002"),
+                { "text": " • " },
+                album_run("Shared Album", "MPREb_sharedAlbum"),
+                { "text": " • " },
+                { "text": "3:20" }
+            ]
+        });
+        let parsed = parse_web_remix_subtitle(Some(&duet_sub));
+        assert_eq!(parsed.artist.as_deref(), Some("Artist A & Artist B"));
+        assert!(!parsed.single_artist_page);
+        assert_eq!(parsed.album.as_deref(), Some("Shared Album"));
+        assert_eq!(parsed.duration_secs, Some(200));
+
+        // Separators (", " and " & ") between 3 artist runs must never leak into fallback album.
+        let trio_sub = serde_json::json!({
+            "runs": [
+                { "text": "песня" },
+                { "text": " • " },
+                artist_run("Artist A", "UC0000000000000000000001"),
+                { "text": ", " },
+                artist_run("Artist B", "UC0000000000000000000002"),
+                { "text": " & " },
+                artist_run("Artist C", "UC0000000000000000000003"),
+                { "text": " • " },
+                { "text": "2:45" }
+            ]
+        });
+        let trio = parse_web_remix_subtitle(Some(&trio_sub));
+        assert_eq!(trio.artist.as_deref(), Some("Artist A & Artist B & Artist C"));
+        assert!(!trio.single_artist_page);
+        assert_eq!(trio.album, None);
+        assert!(trio.is_song_label);
+
+        // Cyrillic noise filter matches both capitalized and lowercase Russian labels.
+        for noise in ["Песня", "песня", "Видео", "видео", "Альбом", "альбом"] {
+            assert!(is_music_subtitle_noise(noise), "{noise}");
+        }
+        assert!(!is_music_subtitle_noise("Кино"));
+
+        // MusicSearch::General also localizes single-artist-page credits while keeping multi-artist untouched.
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = server.accept().await {
+                let _req = read_full_http_request(&mut sock).await;
+                let page = "UC0000000000000000000001";
+                let other = "UC0000000000000000000002";
+                let body = serde_json::json!({
+                    "contents": {
+                        "musicShelfRenderer": {
+                            "contents": [
+                                {
+                                    "musicResponsiveListItemRenderer": {
+                                        "playlistItemData": { "videoId": "qkGenLoc001" },
+                                        "flexColumns": [
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "אור ירוק" }] } } },
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                { "text": "שיר" }, { "text": " • " },
+                                                artist_run("Coastline", page),
+                                                { "text": " • " }, { "text": "3:00" }
+                                            ] } } }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "musicResponsiveListItemRenderer": {
+                                        "playlistItemData": { "videoId": "qkGenLoc002" },
+                                        "flexColumns": [
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "אור ירוק (Live)" }] } } },
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                { "text": "שיר" }, { "text": " • " },
+                                                artist_run("קו החוף", page),
+                                                { "text": " • " }, { "text": "3:10" }
+                                            ] } } }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "musicResponsiveListItemRenderer": {
+                                        "playlistItemData": { "videoId": "qkGenDuet03" },
+                                        "flexColumns": [
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "אור ירוק" }] } } },
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                { "text": "שיר" }, { "text": " • " },
+                                                artist_run("Coastline", page),
+                                                { "text": " & " },
+                                                artist_run("Guest", other),
+                                                { "text": " • " }, { "text": "3:05" }
+                                            ] } } }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                });
+                let bytes = serde_json::to_vec(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&bytes).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let (tracks, _) = query_web_remix_studio_tracks(
+            &client,
+            &base_url,
+            None,
+            MusicSearch::General("אור ירוק של קו החוף"),
+            10,
+        )
+        .await
+        .unwrap();
+        let single = tracks.iter().find(|t| t.track_id == "qkGenLoc001").unwrap();
+        assert_eq!(single.artist, "קו החוף");
+        let duet = tracks.iter().find(|t| t.track_id == "qkGenDuet03").unwrap();
+        assert_eq!(duet.artist, "Coastline & Guest");
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn web_remix_skips_album_browse_when_direct_atv_complete_and_never_displaces_direct_hits()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let browse_calls = Arc::new(AtomicUsize::new(0));
+        let browse_c = Arc::clone(&browse_calls);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                let browse_c = Arc::clone(&browse_c);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut sock).await;
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.starts_with("POST /youtubei/v1/browse") {
+                        browse_c.fetch_add(1, StdOrdering::Relaxed);
+                        let tracks: Vec<_> = (1..=15)
+                            .map(|i| {
+                                serde_json::json!({
+                                    "musicResponsiveListItemRenderer": {
+                                        "playlistItemData": { "videoId": format!("albTrk000{i:02}") },
+                                        "flexColumns": [{
+                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                "text": { "runs": [{ "text": format!("Unrelated Track {i}") }] }
+                                            }
+                                        }],
+                                        "fixedColumns": [{
+                                            "musicResponsiveListItemFixedColumnRenderer": {
+                                                "text": { "runs": [{ "text": "3:15" }] }
+                                            }
+                                        }]
+                                    }
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "header": {
+                                "musicResponsiveHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Big Album" }] },
+                                    "straplineTextOne": { "runs": [{ "text": "Other Artist" }] }
+                                }
+                            },
+                            "contents": { "musicShelfRenderer": { "contents": tracks } }
+                        })
+                    } else if req.contains("Complete Direct") {
+                        serde_json::json!({
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [{
+                                        "musicResponsiveListItemRenderer": {
+                                            "playlistItemData": { "videoId": "dirAtv00001" },
+                                            "flexColumns": [
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Complete Direct" }] } } },
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                    { "text": "Song" }, { "text": " • " },
+                                                    { "text": "Mira Vale" }, { "text": " • " },
+                                                    {
+                                                        "text": "Glass Atlas",
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "MPREb_skipMe",
+                                                                "browseEndpointContextSupportedConfigs": {
+                                                                    "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    { "text": " • " }, { "text": "3:42" }
+                                                ] } } }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                    } else {
+                        // Incomplete direct search (OMV + album card): triggers fallback browse,
+                        // but direct matching hit must still outrank unrelated album tracks.
+                        serde_json::json!({
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "flexColumns": [
+                                                    {
+                                                        "musicResponsiveListItemFlexColumnRenderer": {
+                                                            "text": {
+                                                                "runs": [{
+                                                                    "text": "Fallback Song",
+                                                                    "navigationEndpoint": {
+                                                                        "watchEndpoint": {
+                                                                            "videoId": "dirHit00001",
+                                                                            "watchEndpointMusicSupportedConfigs": {
+                                                                                "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        }
+                                                    },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                        { "text": "Video" }, { "text": " • " }, { "text": "Mira Vale" }, { "text": " • " }, { "text": "3:10" }
+                                                    ] } } }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": {
+                                                        "browseId": "MPREb_bigAlbum",
+                                                        "browseEndpointContextSupportedConfigs": {
+                                                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                                        }
+                                                    }
+                                                },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Fallback Album" }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "Other Artist" }] } } }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        })
+                    };
+                    let bytes = serde_json::to_vec(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let (direct, _) = query_web_remix_studio_tracks(
+            &client,
+            &base_url,
+            None,
+            MusicSearch::General("Complete Direct Mira Vale"),
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].track_id, "dirAtv00001");
+        assert_eq!(
+            browse_calls.load(StdOrdering::Relaxed),
+            0,
+            "complete direct ATV hit must skip extra /browse RTT"
+        );
+
+        let (fallback, _) = query_web_remix_studio_tracks(
+            &client,
+            &base_url,
+            None,
+            MusicSearch::General("Fallback Song Mira Vale"),
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(browse_calls.load(StdOrdering::Relaxed), 1);
+        assert_eq!(
+            fallback[0].track_id, "dirHit00001",
+            "direct matching hit must outrank unrelated album-browse tracks"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_only_stream_resolve_skips_video_probe_uses_single_byte_range_and_isolates_video_cache()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let video_probes = Arc::new(AtomicUsize::new(0));
+        let audio_probes = Arc::new(AtomicUsize::new(0));
+        let player_calls = Arc::new(AtomicUsize::new(0));
+        let range_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let vp = Arc::clone(&video_probes);
+        let ap = Arc::clone(&audio_probes);
+        let pc = Arc::clone(&player_calls);
+        let rh = Arc::clone(&range_headers);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                let vp = Arc::clone(&vp);
+                let ap = Arc::clone(&ap);
+                let pc = Arc::clone(&pc);
+                let rh = Arc::clone(&rh);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut sock).await;
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("POST /youtubei/v1/player") {
+                        pc.fetch_add(1, StdOrdering::Relaxed);
+                        let body = serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": {
+                                "videoId": "aUdIoOnLy01",
+                                "title": "Quiet Tune",
+                                "lengthSeconds": "180",
+                                "channelId": "UC0000000000000000000001"
+                            },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "itag": 136,
+                                        "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                                        "bitrate": 1_200_000,
+                                        "width": 1280,
+                                        "height": 720,
+                                        "url": format!("http://{addr}/video-403")
+                                    },
+                                    {
+                                        "itag": 140,
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 128_000,
+                                        "url": format!("http://{addr}/audio-ok")
+                                    }
+                                ]
+                            }
+                        });
+                        let bytes = serde_json::to_vec(&body).unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&bytes).await;
+                    } else if first.starts_with("GET /video-403") {
+                        vp.fetch_add(1, StdOrdering::Relaxed);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first.starts_with("GET /audio-ok") {
+                        ap.fetch_add(1, StdOrdering::Relaxed);
+                        if let Some(line) = req
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        {
+                            rh.lock()
+                                .unwrap()
+                                .push(line.split_once(':').unwrap().1.trim().to_string());
+                        }
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let yt = YouTubeService::with_fixture()
+            .with_innertube_base_url(&base_url)
+            .unwrap();
+        let resolved =
+            crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "aUdIoOnLy01")
+                .await
+                .unwrap();
+        assert_eq!(resolved.audio_url, format!("http://{addr}/audio-ok"));
+        assert_eq!(
+            video_probes.load(StdOrdering::Relaxed),
+            0,
+            "audio-only resolve must never probe video_url"
+        );
+        assert_eq!(audio_probes.load(StdOrdering::Relaxed), 1);
+        assert_eq!(*range_headers.lock().unwrap(), vec!["bytes=0-0".to_string()]);
+
+        // Second audio-only call hits stream_cache with zero additional network probes.
+        let cached =
+            crate::music::YouTubeAudioStreamResolver::resolve_audio_stream(&yt, "aUdIoOnLy01")
+                .await
+                .unwrap();
+        assert_eq!(cached.audio_url, format!("http://{addr}/audio-ok"));
+        assert_eq!(audio_probes.load(StdOrdering::Relaxed), 1);
+        assert_eq!(player_calls.load(StdOrdering::Relaxed), 1);
+
+        // Full video resolve must NOT reuse the audio-only cached entry and must probe video_url.
+        assert!(yt.resolve_media_streams("aUdIoOnLy01").await.is_err());
+        assert!(
+            video_probes.load(StdOrdering::Relaxed) >= 1,
+            "video resolve must probe video_url instead of trusting audio-only cache"
+        );
+        srv.abort();
     }
 }
