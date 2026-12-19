@@ -114,6 +114,26 @@ fn extension_retry_by_label_and_id_changes_only_one_timer_once() {
 }
 
 #[test]
+fn timer_set_retries_ignore_label_case_and_whitespace_but_keep_word_boundaries() {
+    let store = crate::state::TimerStore::default();
+    let mut effects = crate::voice::TimerEffects::default();
+    let mut set = |label: &str| {
+        let args = json!({"action":"set","duration_secs":420,"label":label});
+        timer_reply(&store, &mut effects, &args, &mut json!({})).unwrap()
+    };
+    let first = set("Green Tea");
+    for label in ["green  tea", " GREEN\t\u{a0}Tea "] {
+        let retry = set(label);
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(retry["status"], "already_applied");
+        assert!(crate::voice::is_silent_tool_response_payload(&retry));
+    }
+    assert_eq!(store.list()[0].label, "Green Tea");
+    assert_ne!(set("Greentea")["timer"]["id"], first["timer"]["id"]);
+    assert_eq!(store.list().len(), 2);
+}
+
+#[test]
 fn repeated_timer_proposals_are_visible_but_only_apply_once_per_turn() {
     let store = crate::state::TimerStore::default();
     let mut effects = crate::voice::TimerEffects::default();

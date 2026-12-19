@@ -8,7 +8,7 @@
 use super::countdown::{Countdown, explicit_countdown, mentions_timer};
 use serde_json::{Value, json};
 
-/// Applies only to a provisional native handoff. A final releases it immediately.
+/// Allow a streamed question or provisional native action to be corrected.
 pub const REVISION_WAIT_MS: u64 = 400;
 
 pub fn key(text: &str) -> String {
@@ -349,6 +349,73 @@ pub(crate) fn final_sound(text: &str) -> Option<Value> {
     }
 }
 
+/// Resolve an unambiguous EN / HE / RU repeat-same-take (`"replay"`) or
+/// alternate-take (`"different"`) sound follow-up against an active subject.
+/// Quoted, questioned, negated, or different-animal requests stay untouched.
+pub(crate) fn sound_followup(
+    text: &str,
+    active_subject: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    if text.len() > 128 || text.contains(['?', '"', '“', '”', '«', '»']) {
+        return None;
+    }
+    let normal = key(text);
+    Some(match normal.as_str() {
+        "again" | "again please" | "play it again" | "one more time" | "replay that sound" => {
+            ("replay", "en")
+        }
+        "עוד פעם" | "עוד פעם בבקשה" | "שוב" | "תשמיע שוב" => ("replay", "he"),
+        "еще раз" | "еще раз пожалуйста" | "повтори" => ("replay", "ru"),
+        "a different one" | "a different version" | "try a different one" => ("different", "en"),
+        "אחד אחר" | "גרסה אחרת" => ("different", "he"),
+        "другой вариант" | "другую версию" => ("different", "ru"),
+        _ => {
+            // "Same animal" constrains a new recording to the confirmed
+            // subject. A changed noun needs ordinary resolution.
+            let parts: Vec<_> = normal.split_whitespace().collect();
+            let (noun, lang) = match parts.as_slice() {
+                ["the", "same", noun, rest @ ..] | ["same", noun, rest @ ..]
+                    if matches!(
+                        rest,
+                        ["but", "a", "different", "recording" | "take" | "version"]
+                            | ["a", "different", "recording" | "take" | "version"]
+                            | ["different", "recording" | "take" | "version"]
+                    ) =>
+                {
+                    (*noun, "en")
+                }
+                ["אותו" | "אותה", noun, rest @ ..]
+                    if matches!(
+                        rest,
+                        ["אבל", "הקלטה" | "גרסה", "אחרת"]
+                            | ["הקלטה" | "גרסה", "אחרת"]
+                            | ["אבל", "צליל", "אחר"]
+                    ) =>
+                {
+                    (*noun, "he")
+                }
+                ["та" | "тот" | "то", "же", noun, rest @ ..]
+                    if matches!(
+                        rest,
+                        ["но", "другая", "запись" | "версия"]
+                            | ["другая", "запись" | "версия"]
+                            | ["но", "другой", "звук"]
+                    ) =>
+                {
+                    (*noun, "ru")
+                }
+                _ => return None,
+            };
+            if crate::sounds_pipeline::builtin_sound_subject(noun)?
+                != crate::sounds_pipeline::builtin_sound_subject(active_subject?)?
+            {
+                return None;
+            }
+            ("different", lang)
+        }
+    })
+}
+
 pub fn may_be_revised(text: &str) -> bool {
     text.len() <= 384
         && (mentions_timer(&text.to_lowercase())
@@ -554,7 +621,7 @@ fn timer_conflict(normal: &str, action: &str) -> bool {
 
 /// Check an already authorized, proposed action against the *final* words.
 /// The caller must still apply schema, policy, principal and ownership checks.
-pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
+pub fn reconcile(name: &str, args: &mut Value, heard: &str, active_sound: Option<&str>) -> Decision {
     if !args.is_object() || heard.is_empty() || heard.len() > 512 {
         return Decision::Unchanged;
     }
@@ -592,6 +659,19 @@ pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
                 .or_else(|| name.strip_prefix("sounds_")),
         };
         if let Some(op @ ("play" | "replay" | "different")) = action {
+            // Only the facade can change an action without changing the tool.
+            // A follow-up refers to the take already presented, never a fresh lookup.
+            if name == "sounds"
+                && let Some(active) = active_sound.filter(|s| !s.trim().is_empty())
+                && let Some((action, lang)) = sound_followup(heard, Some(active))
+                && (op != action
+                    || args.get("subject").is_some()
+                    || args.get("qualifier").is_some()
+                    || args.get("ambient_bed").is_some())
+            {
+                *args = json!({"action":action, "lang":lang});
+                return Decision::Corrected;
+            }
             let mut request = match sound_intent(heard) {
                 SoundIntent::Other => return Decision::Unchanged,
                 SoundIntent::Play(play) if op == "play" => play,
@@ -634,6 +714,55 @@ pub fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
+        super::reconcile(name, args, heard, None)
+    }
+
+    #[test]
+    fn followup_requires_a_current_sound_and_a_matching_spoken_request() {
+        for (heard, action, lang) in [
+            ("Again, please.", "replay", "en"),
+            ("עוד פעם בבקשה.", "replay", "he"),
+            ("Ещё раз, пожалуйста.", "replay", "ru"),
+            ("The same duck, a different recording.", "different", "en"),
+            ("אותו ברווז, אבל הקלטה אחרת.", "different", "he"),
+            ("Та же утка, но другая запись.", "different", "ru"),
+        ] {
+            let mut args = json!({"action":"play", "subject":"duck", "qualifier":"loud"});
+            assert_eq!(
+                super::reconcile("sounds", &mut args, heard, Some("duck")),
+                Decision::Corrected
+            );
+            assert_eq!(args, json!({"action":action, "lang":lang}));
+            assert_eq!(
+                super::reconcile("sounds", &mut args, heard, Some("duck")),
+                Decision::Unchanged
+            );
+        }
+        for (name, action, heard, subject) in [
+            ("sounds", "play", "Again.", None),
+            ("sounds", "play", "Again.", Some("")),
+            (
+                "sounds",
+                "play",
+                "The same cat, a different recording.",
+                Some("duck"),
+            ),
+            ("sounds", "play", "Again?", Some("duck")),
+            ("sounds", "play", "Not again", Some("duck")),
+            ("sounds", "close", "Again.", Some("duck")),
+            ("music", "play", "Again.", Some("duck")),
+        ] {
+            let proposal = json!({"action":action,"subject":"cat"});
+            let mut args = proposal.clone();
+            assert_eq!(
+                super::reconcile(name, &mut args, heard, subject),
+                Decision::Unchanged
+            );
+            assert_eq!(args, proposal);
+        }
+    }
 
     #[test]
     fn narration_does_not_steal_a_recording_title_or_a_separate_playback_request() {

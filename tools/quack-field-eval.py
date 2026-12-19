@@ -108,6 +108,32 @@ def slow_response(t, stop):
                for start in ("local_vad_eos_ms", "server_vad_eos_ms"))
 
 
+def music_receipts(turns):
+    """One observation per music request. Dispatch does not prove audible playback."""
+    counts = Counter()
+    for t in turns:
+        calls = [c for c in t.get("tools", []) if c["tool"] == "music.play"]
+        if not calls:
+            continue
+        accepted = [c for c in calls if c["ok"] and c.get("status") not in UNAPPLIED]
+        if not accepted:
+            cancelled = all(c.get("status") in ("superseded", "cancelled") for c in calls)
+            counts["cancelled" if cancelled else "no_start"] += 1
+        elif len(accepted) > 1:
+            counts["multiple"] += 1
+        else:
+            timed = dict(t, receipt_ms=music_receipt_ms(t))
+            if accepted[0].get("status") not in ("ok", "started", "playing"):
+                counts["unmeasured"] += 1
+            elif slow_response(timed, "receipt_ms"):
+                counts["late"] += 1
+            elif latency(timed, "local_vad_eos_ms", "receipt_ms") is None:
+                counts["unmeasured"] += 1
+            else:
+                counts["on_time"] += 1
+    return counts
+
+
 def music_receipt_ms(t):
     """Completion of a playback command, distinct from dispatch or audible audio."""
     times = [c["started_ms"] + c["duration_ms"] for c in t.get("tools", [])
@@ -164,6 +190,29 @@ def room_quality(rows):
     )
 
 
+# Activity tags describe evidence, never intent or satisfaction. One request may
+# involve several features. Missing observations do not count as successes.
+ACTIVITIES = {
+    "sounds": "sounds", "home": "home", "timer": "timers-alarms", "alarm": "timers-alarms",
+    "music": "music-media", "media": "music-media", "youtube": "music-media",
+    "clock": "everyday-requests", "weather": "everyday-requests", "calendar": "everyday-requests",
+    "web": "everyday-requests", "speaker": "everyday-requests", "memory": "privacy",
+}
+
+
+def activity_tags(turn):
+    if turn.get("trigger") in NON_SPEECH:
+        return ()
+    tools = turn.get("tools", [])
+    tags = {ACTIVITIES[domain] for call in tools
+            if (domain := call["tool"].partition(".")[0]) in ACTIVITIES}
+    if (turn.get("canvas") or {}).get("game") is True:
+        tags.add("games")
+    if not tags:
+        tags.add("other" if tools else "speech-without-tool" if turn.get("saw_input_transcript") else "listening")
+    return tuple(sorted(tags))
+
+
 def quality(rows):
     # Never expose timestamps, transcript contents, session IDs or free-form class labels.
     by_lang = defaultdict(list)
@@ -185,7 +234,10 @@ def quality(rows):
             longest = max(longest, streaks[key])
     return {
         "acoustics": room_quality(rows),
+        "activity_turns": Counter(tag for _, t, _ in rows for tag in activity_tags(t)),
         "device_prompt_turns": sum(t.get("device_prompt", False) for _, t, _ in rows),
+        "home_retries_blocked": sum(t.get("home_retry_blocked", False) for _, t, _ in rows),
+        "sound_followups_corrected": sum(t.get("sound_followup_corrected", False) for _, t, _ in rows),
         "game_turns": sum((t.get("canvas") or {}).get("game") is True for _, t, _ in rows),
         "picture_turns": sum((t.get("canvas") or {}).get("picture") is True for _, t, _ in rows),
         # A failed drawing can remain on screen across several turns. Count
@@ -198,7 +250,7 @@ def quality(rows):
                 "timed_out", "rate_limited", "network_error")),
         "block_reasons": Counter(t.get("room_response_filter") for _, t, _ in rows
                                  if t.get("unrecognized_reply_blocked") and
-                                 t.get("room_response_filter") in ("aside", "noise", "pending")),
+                                 t.get("room_response_filter") in ("aside", "noise", "pending", "local_lookup")),
         "cold_connect_ms": distribution(t.get("ws_ready_ms") for _, t, _ in rows
                                         if t.get("trigger") == "live" and t.get("ws_ready_ms")),
         "recognition_wait_ms": distribution(t.get("recognition_wait_ms") for _, t, _ in rows),
@@ -207,6 +259,7 @@ def quality(rows):
         "by_language": {
             name: {
                 "turns": len(turns),
+                "local_lookup_turns": sum(t.get("local_lookup_ms") is not None for t in turns),
                 "reasoning_measured_turns": sum(t.get("reasoning") is not None for t in turns),
                 "reasoning_active_ms": distribution(t["reasoning"]["active_ms"] for t in turns
                                                     if t.get("reasoning") and t["reasoning"]["requests"]),
@@ -214,8 +267,17 @@ def quality(rows):
                 "local_end_to_audio_ms": distribution(latency(t, "local_vad_eos_ms") for t in turns),
                 "endpoint_to_tool_ms": distribution(latency(t, "server_vad_eos_ms", "tool_call_ms") for t in turns),
                 "local_end_to_tool_ms": distribution(latency(t, "local_vad_eos_ms", "tool_call_ms") for t in turns),
+                # Only attribute a reply to one successful call. Older builds
+                # without a recording marker cannot establish its source.
+                "tool_done_to_audio_ms": {
+                    path: distribution(latency(t, "tool_done_ms") for t in turns
+                                       if t.get("device_prompt") is device and len(t.get("tools", [])) == 1
+                                       and t["tools"][0]["ok"] and t["tools"][0].get("status") not in UNAPPLIED)
+                    for path, device in (("device", True), ("provider", False))
+                },
                 "tool_buffer_wait_ms": distribution(t.get("tool_buffer_wait_ms") for t in turns),
                 "endpoint_delay_ms": distribution(t.get("eos_drag_ms") for t in turns),
+                "music_receipts": music_receipts(turns),
                 "local_end_to_music_receipt_ms": distribution(
                     latency(dict(t, receipt_ms=music_receipt_ms(t)), "local_vad_eos_ms", "receipt_ms")
                     for t in turns),
@@ -235,6 +297,15 @@ def quality(rows):
 def issues(t):
     """Mirror the structural detectors in quack-agent/src/health.rs, excluding fenced PCM."""
     c = Counter()
+    pair = t.get("timer_set_pair")
+    if pair is not None:
+        if (not isinstance(pair, dict)
+                or pair.keys() != {"same_duration", "same_literal_label", "same_normalized_label",
+                                   "distinct_receipt_targets"}
+                or any(type(v) is not bool for v in pair.values())):
+            raise ValueError
+        if pair["same_duration"] and pair["same_normalized_label"] and pair["distinct_receipt_targets"]:
+            c["duplicate_timer_set"] = 1
     status, kind = t["status"], t.get("error_kind")
     if not isinstance(status, str) or not status or (kind is not None and not isinstance(kind, str)):
         raise ValueError
@@ -252,14 +323,15 @@ def issues(t):
         raise ValueError
     for key in ("dropped_pcm_frames", "premature_turn_complete_count", "audio_chunks_pre_tool",
                 "audio_chunks_post_tool", "voice_sound_overlap_ms", "mic_open_during_sound_ms",
-                "first_audio_ms", "tool_call_ms", "tool_buffer_wait_ms", "barge_in_ms", "end_of_speech_ms",
-                "local_vad_eos_ms", "server_vad_eos_ms", "eos_drag_ms", "ws_ready_ms", "recognition_wait_ms"):
+                "first_audio_ms", "tool_call_ms", "tool_done_ms", "tool_buffer_wait_ms", "barge_in_ms", "end_of_speech_ms",
+                "local_vad_eos_ms", "server_vad_eos_ms", "eos_drag_ms", "ws_ready_ms", "recognition_wait_ms",
+                "local_lookup_ms"):
         value = t.get(key)
         if value is not None and (type(value) is not int or not 0 <= value < 2**64):
             raise ValueError
     for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "wedged_resume_triggered",
                 "saw_input_transcript", "unrecognized_reply_blocked", "device_prompt", "tool_speech_blocked",
-                "sound_pack_barge_in"):
+                "sound_pack_barge_in", "home_retry_blocked", "sound_followup_corrected"):
         if type(t.get(key, False)) is not bool:
             raise ValueError
     c["pcm_dropped_total"] = t.get("dropped_pcm_frames", 0)
@@ -308,12 +380,16 @@ def issues(t):
     failed_play_ends, video_starts = [], []
     for tool in t.get("tools", []):
         name = tool.get("tool")
+        if not isinstance(name, str):
+            raise ValueError
         names.add(name)
         for ms in (tool.get("duration_ms"), tool.get("started_ms")):
             if ms is not None and (type(ms) is not int or not 0 <= ms < 2**64):
                 raise ValueError
         if type(tool["ok"]) is not bool:
             raise ValueError
+        if name == "music.play" and tool.get("status") in ("superseded", "cancelled"):
+            continue
         if not tool["ok"] and name == "web.search" and tool.get("status") == "credits_depleted":
             # Grounded search has a separate account from the speaking model.
             # Surface it below without spending money re-testing healthy voice.
@@ -356,8 +432,8 @@ def issues(t):
             dispatches = [t.get("tool_call_ms")]
         if dispatches and None not in dispatches and slow_response(dict(t, dispatch_ms=min(dispatches)), "dispatch_ms"):
             c["slow_music_command"] = 1
-        if slow_response(dict(t, receipt_ms=music_receipt_ms(t)), "receipt_ms"):
-            c["slow_music_receipt"] = 1
+    if slow_response(dict(t, receipt_ms=music_receipt_ms(t)), "receipt_ms"):
+        c["slow_music_receipt"] = 1
     if pre and post:
         if applied and names <= LAUNCH:
             c["pre_post_duplicate_audio"] = 1
@@ -376,6 +452,8 @@ def choose_scene(turn, counters):
     tools = {t.get("tool") for t in turn.get("tools", [])}
     if "false_wake" in counters:
         return 6, "quiet-none"
+    if "duplicate_timer_set" in counters:
+        return 5, f"corrections-{lang}"
     if counters.keys() & {"audible_empty_said_reply", "empty_said_reply", "repeated_unprompted_reply",
                            "wedged_resume_without_transcript", "self_echo"}:
         return 5, f"kitchen-{lang}"
@@ -393,12 +471,62 @@ def choose_scene(turn, counters):
     return 1, f"essentials-{lang}"
 
 
+def unique_turns(rows):
+    """Active and rotated files can overlap. Anonymous samples remain separate."""
+    def window(vad):
+        return (vad.get("armed_ms", 0) + vad.get("grace_blocked_ms", 0),
+                vad.get("triggered", False), vad.get("silero_ms") is not None)
+
+    seen = {}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError
+        if row.get("turn_id") is None:
+            seen[i] = row
+            continue
+        key = (row.get("source_index", 0), row["turn_id"], row["started_at"],
+               row.get("presentation_id"), row["status"], row.get("git_sha"), row.get("voice_model_id"))
+        if key not in seen:
+            seen[key] = row
+            continue
+        # Playback-tail telemetry may arrive separately. Never add overlapping windows.
+        saved = seen[key]
+        for flag in ("sound_pack_barge_in", "home_retry_blocked", "sound_followup_corrected"):
+            if row.get(flag) is True:
+                saved[flag] = True
+        if window(row.get("barge_in_vad") or {}) > window(saved.get("barge_in_vad") or {}):
+            saved["barge_in_vad"] = row["barge_in_vad"]
+        if row.get("timer_set_pair") is not None:
+            if saved.get("timer_set_pair") not in (None, row["timer_set_pair"]):
+                raise ValueError
+            saved["timer_set_pair"] = row["timer_set_pair"]
+    return seen.values()
+
+
+def incidents(events):
+    """Separate identical symptoms on different activities. Only emit typed evidence."""
+    cases = {}
+    for _, turn, flags in events:
+        lang = turn.get("input_transcript_class")
+        if lang not in HOUSEHOLD_SCRIPTS | {"mixed", "empty"}:
+            lang = "unknown"
+        signals = tuple(sorted(flags))
+        pair = turn["timer_set_pair"] if "duplicate_timer_set" in flags else None
+        activities = activity_tags(turn)
+        key = (activities, signals, lang, pair and pair["same_literal_label"])
+        case = cases.setdefault(key, dict(activities=activities, signals=signals, language=lang, count=0))
+        case["count"] += 1
+        if pair:
+            case["evidence"] = dict(same_request=True, **pair)
+    return sorted(cases.values(), key=lambda c: (-c["count"], c["language"], c["activities"], c["signals"],
+                                                c.get("evidence", {}).get("same_literal_label")))
+
+
 def summarize(raw, seconds, now):
     groups = {}
     exhausted_search = 0
-    early_only = Counter()
     evidence = defaultdict(list)
-    for t in traces(raw):
+    for t in unique_turns(traces(raw)):
         start = datetime.fromisoformat(t["started_at"].replace("Z", "+00:00"))
         if not 0 <= (now - start).total_seconds() <= seconds:
             continue
@@ -415,32 +543,27 @@ def summarize(raw, seconds, now):
         evidence[model, sha].append((start, t, counts))
         group["turns"] += 1
         group["counters"].update(counts)
-        if counts.keys() == {"sub2s_local_vad_barge_in"}:
-            early_only[model, sha] += 1
-        elif counts:
-            group["affected_turns"] += 1
 
-    # A quick interruption can be deliberate. health.rs warns at three per window.
-    for key, n in early_only.items():
-        if groups[key]["counters"]["sub2s_local_vad_barge_in"] >= 3:
-            groups[key]["affected_turns"] += n
-    for key, group in groups.items():
-        group["quality"] = quality(evidence[key])
-    rows = list(groups.values())
-    anonymous = [g for g in rows if g["voice_model_id"] is None]
-    models = {g["voice_model_id"] for g in rows if g["voice_model_id"] and g["affected_turns"]}
     choices = {}
     for (model, sha), events in evidence.items():
-        if model not in DIALOGUE_MODELS or not groups[model, sha]["affected_turns"]:
+        group = groups[model, sha]
+        group["quality"] = quality(events)
+        # A quick interruption can be deliberate. health.rs warns at three per window.
+        repeated = group["counters"]["sub2s_local_vad_barge_in"] >= 3
+        affected = [(start, turn, flags) for start, turn, flags in events
+                    if flags and (repeated or flags.keys() != {"sub2s_local_vad_barge_in"})]
+        group["affected_turns"] = len(affected)
+        group["incidents"] = incidents(affected)
+        if model not in DIALOGUE_MODELS:
             continue
-        for started, turn, flags in events:
-            if not flags or (flags.keys() == {"sub2s_local_vad_barge_in"}
-                             and groups[model, sha]["counters"]["sub2s_local_vad_barge_in"] < 3):
-                continue
+        for started, turn, flags in affected:
             priority, scene = choose_scene(turn, flags)
             options = priority, started, scene
             if model not in choices or options > choices[model]:
                 choices[model] = options
+    rows = list(groups.values())
+    anonymous = [g for g in rows if g["voice_model_id"] is None]
+    models = {g["voice_model_id"] for g in rows if g["voice_model_id"] and g["affected_turns"]}
     return dict(turns=sum(g["turns"] for g in rows), affected_turns=sum(g["affected_turns"] for g in rows),
                 unattributed_turns=sum(g["turns"] for g in anonymous),
                 unattributed_affected_turns=sum(g["affected_turns"] for g in anonymous),
@@ -589,6 +712,50 @@ def self_test():
 
     check = TestCase()
     now = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    pair = dict(same_duration=True, same_literal_label=False, same_normalized_label=True,
+                distinct_receipt_targets=True)
+    repeat = dict(started_at="2026-01-01T23:59:00Z", status="ok", turn_id=1,
+                  input_transcript_class="he", timer_set_pair=pair, scrubbed_summary="PRIVATE",
+                  tools=[dict(tool="timer.set", ok=True, action_summary="PRIVATE")] * 2)
+    batch = [repeat, repeat, dict(repeat, turn_id=2), dict(repeat, source_index=1)]
+    observed = summarize(json.dumps(batch), 600, now)
+    check.assertEqual(observed["affected_turns"], 3)
+    check.assertEqual(observed["groups"][0]["incidents"], [
+        dict(activities=("timers-alarms",), signals=("duplicate_timer_set",), language="he", count=3,
+             evidence=dict(same_request=True, **pair))])
+    check.assertNotIn("PRIVATE", json.dumps(observed))
+    partial = dict(repeat, timer_set_pair=None, barge_in_vad=dict(armed_ms=100))
+    rich = dict(repeat, barge_in_vad=dict(armed_ms=300, silero_ms=200))
+    check.assertEqual(summarize(json.dumps([rich, partial]), 600, now),
+                      summarize(json.dumps([partial, rich]), 600, now))
+    for change in (dict(same_duration=False), dict(same_normalized_label=False),
+                   dict(distinct_receipt_targets=False)):
+        check.assertFalse(issues(dict(repeat, timer_set_pair=dict(pair, **change))))
+    for bad in (dict(pair, same_duration=1), dict(pair, label="PRIVATE"), {}):
+        with check.assertRaises(ValueError):
+            issues(dict(repeat, timer_set_pair=bad))
+    check.assertFalse(issues(dict(repeat, timer_set_pair=None)))
+    home = dict(repeat, timer_set_pair=None, home_retry_blocked=True, tools=[
+        dict(tool="home.set", status="pending_confirmation", ok=True, entity_id="PRIVATE")])
+    report = summarize(json.dumps([home]), 600, now)
+    check.assertEqual(report["groups"][0]["quality"]["home_retries_blocked"], 1)
+    check.assertEqual(report["affected_turns"], 0)
+    check.assertNotIn("PRIVATE", json.dumps(report))
+    for key in ("sound_followup_corrected", "home_retry_blocked"):
+        with check.assertRaises(ValueError):
+            issues(dict(home, **{key:"PRIVATE"}))
+    # One symptom, five different activities. Retries count as one observed turn.
+    marked = dict(home, status="error", turn_id=None)
+    sound = dict(marked, tools=[dict(tool="sounds.replay", ok=True)] * 2, sound_followup_corrected=True)
+    game = dict(marked, canvas=dict(game=True), tools=[])
+    speech = dict(marked, saw_input_transcript=True, tools=[])
+    unknown = dict(marked, tools=[dict(tool="PRIVATE", ok=True)])
+    family = summarize(json.dumps([marked, sound, game, speech, unknown]), 600, now)["groups"][0]
+    check.assertEqual(family["quality"]["activity_turns"],
+                      {"home":1, "sounds":1, "games":1, "speech-without-tool":1, "other":1})
+    check.assertEqual(family["quality"]["sound_followups_corrected"], 1)
+    check.assertEqual(len(family["incidents"]), 5)
+    check.assertNotIn("PRIVATE", json.dumps(family))
     xai, codex, gemini = "grok-voice-latest", "gpt-live-1.1-codex", "models/gemini-4-live"
     clean = "models/gemini-3.8-live"
     base = dict(started_at="2026-01-02T01:00:00+02:00", status="ok", git_sha="ccc7dac",
@@ -619,6 +786,22 @@ def self_test():
                       output_transcript_class="he", trigger="live", saw_input_transcript=True,
                       ws_ready_ms=1711, local_vad_eos_ms=970, end_of_speech_ms=1500,
                       first_audio_ms=1850)
+    call = dict(tool="clock.now", ok=True)
+    local = dict(clean_turn, tool_call_ms=1700, tool_done_ms=1825, device_prompt=True, tools=[call])
+    remote = dict(local, device_prompt=False, first_audio_ms=2625)
+    legacy = {k: v for k, v in local.items() if k != "device_prompt"}
+    samples = [local, remote, legacy, dict(local, tools=[call, call]),
+               dict(local, tools=[dict(call, ok=False)]), dict(local, first_audio_ms=1500),
+               dict(local, tool_done_ms=None), dict(local, trigger="touch")]
+    result = summarize(json.dumps(samples), 7200, now)["groups"][0]["quality"]
+    check.assertEqual(result["by_language"]["he"]["tool_done_to_audio_ms"],
+                      {"device": distribution([25]), "provider": distribution([800])})
+    grouped = summarize(json.dumps([dict(local, local_lookup_ms=1660), local, remote]), 7200, now)
+    check.assertEqual(grouped["groups"][0]["quality"]["by_language"]["he"]["local_lookup_turns"], 1)
+    with check.assertRaises(ValueError):
+        issues(dict(local, local_lookup_ms=True))
+    with check.assertRaises(ValueError):
+        issues(dict(local, tool_done_ms=True))
     for model in (xai, codex):
         tool_leak = dict(clean_turn, voice_model_id=model, tool_speech_blocked=True,
                          tools=[dict(tool="sounds.play", ok=True, duration_ms=140)])
@@ -650,10 +833,11 @@ def self_test():
     acoustic = dict(capture_clip_samples=[18, 3], processed_clip_samples=7, peak_imbalance_db=15.0)
     grouped = [dict(empty, source_index=n) for n in [1, 2]]
     grouped.append(dict(blocked, room_response_filter="aside", spatial=dict(acoustics=acoustic)))
+    grouped.append(dict(blocked, room_response_filter="local_lookup", local_lookup_ms=1600))
     grouped.append(dict(blocked, room_response_filter="PRIVATE"))
     observed = summarize(json.dumps(grouped), 7200, now)["groups"][0]["quality"]
     check.assertEqual(observed["max_empty_reply_streak"], 1)
-    check.assertEqual(observed["block_reasons"], {"aside": 1})
+    check.assertEqual(observed["block_reasons"], {"aside": 1, "local_lookup": 1})
     check.assertEqual(observed["acoustics"]["input_clip_samples"], [18, 3])
     check.assertEqual(observed["acoustics"]["measured_turns"], 1)
     check.assertEqual(observed["acoustics"]["both_inputs_clip_turns"], 1)
@@ -739,6 +923,30 @@ def self_test():
     arriving = dict(early, started_ms=1914, duration_ms=2887)
     waited = dict(silent, tools=[arriving])
     check.assertEqual(issues(waited), {"slow_music_receipt": 1})
+    # A quick spoken introduction cannot turn a late music receipt into a timely one.
+    introduced = dict(waited, first_audio_ms=1500, audio_chunks_pre_tool=1)
+    check.assertEqual(issues(introduced), {"slow_music_receipt": 1})
+    check.assertFalse(issues(dict(introduced, tools=[dict(arriving, status="superseded")])))
+    check.assertFalse(issues(dict(introduced, tools=[dict(arriving, duration_ms=100)])))
+    # Count attempts by voice turn. A failed retry cannot disappear, and a
+    # second receipt for the same request is never a second successful turn.
+    quick = dict(arriving, duration_ms=100, status="ok")
+    attempts = [dict(silent, tools=calls) for calls in (
+        [quick], [miss], [dict(quick, status="not_started")], [miss, dict(arriving, status="ok")],
+        [dict(quick, status="superseded")], [dict(quick, duration_ms=None)], [quick, quick],
+        [dict(quick, status="unknown")], [search])]
+    by_language = summarize(json.dumps(attempts), 7200, now)["groups"][0]["quality"]["by_language"]
+    check.assertEqual(by_language["he"]["music_receipts"], {
+        "on_time": 1, "late": 1, "no_start": 2, "unmeasured": 2, "multiple": 1, "cancelled": 1})
+    for local in (2500, None):
+        delayed = dict(silent, local_vad_eos_ms=local, server_vad_eos_ms=1000,
+                       tools=[dict(quick, started_ms=2000, duration_ms=1500)])
+        check.assertTrue(issues(delayed)["slow_music_receipt"])
+        check.assertEqual(music_receipts([delayed]), {"late": 1})
+    for status in ("superseded", "cancelled"):
+        cancelled = dict(silent, tools=[dict(quick, status=status, ok=False)])
+        check.assertEqual(music_receipts([cancelled]), {"cancelled": 1})
+        check.assertFalse(issues(cancelled))
     spans = quality([(now, waited, issues(waited))])["by_language"]["he"]
     check.assertEqual(spans["local_end_to_music_receipt_ms"]["p50"], 3701)
     check.assertEqual(issues(dict(waited, tools=[dict(arriving, status="not_started")])),

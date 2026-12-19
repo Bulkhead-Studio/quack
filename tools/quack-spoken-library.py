@@ -12,12 +12,15 @@ and --out-dir to regenerate candidates in a new directory.
 import argparse
 from collections import Counter
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import tempfile
+import wave
 
 LIBRARY = Path(__file__).resolve().parents[1] / "crates/quack-agent/assets/spoken"
 LANGS = ("en", "he", "ru")
@@ -30,7 +33,7 @@ def verify(index, data):
     for entry in index:
         length = entry["size"]
         tag = (entry["kind"], entry["lang"], entry["name"])
-        if (tag in keys or tag[1] not in LANGS or tag[0] not in ("game", "timer", "sound")
+        if (tag in keys or tag[1] not in LANGS or tag[0] not in ("game", "timer", "sound", "reading")
                 or not entry["text"].strip() or entry["start"] != pos or not 0 < length <= 64 * 1024):
             raise ValueError("invalid prompt index")
         clip = data[pos:pos + length]
@@ -41,28 +44,110 @@ def verify(index, data):
         keys.add(tag)
     required = {("game", lang, role) for role in SCENES for lang in LANGS}
     required.update(("sound", lang, "generic") for lang in LANGS)
+    for lang in LANGS:
+        for parts in clock_phrases(lang):
+            required.update(("reading", lang, key) for key in parts)
+        required.update(("reading", lang, f"celsius{t}") for t in range(-15, 46))
     if pos != len(data) or not required.issubset(keys):
         raise ValueError("incomplete library")
 
 
-def grade(recognizer, index, data):
-    voice = runpy.run_path(str(Path(__file__).with_name("quack-dialogue-eval.py")))
+def clock_phrases(lang):
+    """Exercise every recorded part in a complete, intelligible time."""
+    for hour in range(24):
+        yield (f"exact{hour}",)
+    for minute in range(1, 60):
+        for suffix in (("am", "pm") if lang == "en" else ("",)):
+            hour = minute % (12 if lang == "en" else 24)
+            yield f"hour{hour}", f"minute{minute}{suffix}"
+    if lang == "ru":
+        # The recognizer lost the final four only after this longer hour.
+        yield "hour18", "minute34"
+
+
+def phrases(index):
+    readings = {}
+    for entry in index:
+        if entry["kind"] == "reading" and not entry["name"].startswith("celsius"):
+            readings[entry["lang"], entry["name"]] = entry
+        else:
+            yield (entry,)
+    for lang in LANGS:
+        for keys in clock_phrases(lang):
+            yield tuple(readings[lang, key] for key in keys)
+
+
+def matches(voice, parts, observed):
+    def tokens(s):
+        if parts[0]["kind"] == "reading":
+            # Tokenization normally drops signs. Keep the distinction between
+            # minus four and four, and between morning and afternoon.
+            minus = {"he": "מינוס ", "ru": "минус ", "en": "minus "}[parts[0]["lang"]]
+            s = re.sub(r"(?<!\w)[−–-]\s*(?=\d)", minus, s)
+            s = re.sub(r"\b([ap])\.\s*m\.?", r"\1m", s.lower().replace("ay em", "am"))
+            s = re.sub(r"ו(?=\d)", "ו ", s)
+        return voice["words"](s)
+
+    def variants(entry):
+        receipt = entry.get("receipt", entry["text"])
+        yield entry["text"]
+        yield receipt
+        if entry["kind"] == "reading" and entry["lang"] == "en" and entry["name"].startswith("exact"):
+            yield re.sub(r"(\d+) ", r"\1:00 ", receipt)
+        if entry["kind"] == "reading" and entry["lang"] == "ru" and entry["name"].startswith("minute"):
+            # A two-word minute can be transcribed as two numbers. Require
+            # both the exact tens and units, including the spoken zero.
+            tens, units = divmod(int(entry["name"][6:]), 10)
+            if tens != 1 and units:
+                yield f"{10 * tens} {units}"
+        yield receipt.replace("־", "")
+        yield receipt.replace("cancelled", "canceled")
+
+    actual = tokens(observed)
+    if len(parts) == 2 and parts[0]["lang"] == "he":
+        # The recognizer may write a joined clock value instead of the
+        # spoken conjunction. Both components must still match exactly.
+        hour = int(parts[0]["name"].removeprefix("hour"))
+        minute = int(parts[1]["name"].removeprefix("minute"))
+        if actual == tokens(f"השעה {hour}:{minute:02}"):
+            return True
+    return any(tokens(" ".join(group)) == actual for group in itertools.product(*map(variants, parts)))
+
+
+def check_grader(voice, index):
+    """A lost minus sign, digit or half-day must fail even when ASR writes numerals."""
+    lookup = {(e["lang"], e["name"]): e for e in index if e["kind"] == "reading"}
+    for lang, labels, good, bad in (
+        ("en", ("hour0", "minute5am"), "It's 12:05 AM", "It's 12:05 PM"),
+        ("he", ("hour20", "minute44"), "השעה 20:44", "השעה 20:04"),
+        ("ru", ("hour10", "minute3"), "Сейчас 10:03", "Сейчас 10:30"),
+        ("ru", ("hour10", "minute34"), "Сейчас 10, 30, 4", "Сейчас 10, 30, 5"),
+        ("en", ("celsius-2",), "It's - 2 degrees Celsius", "It's 2 degrees Celsius"),
+        ("he", ("celsius3",), "בחוץ 3 מעלות", "בחוץ − 3 מעלות"),
+        ("ru", ("celsius-3",), "На улице –3 градуса", "На улице 3 градуса"),
+    ):
+        parts = [lookup[lang, name] for name in labels]
+        if not matches(voice, parts, good) or matches(voice, parts, bad):
+            raise ValueError(f"invalid reading grade for {lang} {labels}")
+
+
+def grade(voice, recognizer, index, data):
     root = voice["check_asr"](recognizer)
     missed = Counter()
     with tempfile.TemporaryDirectory() as d:
         target = Path(d) / "prompt.wav"
-        for entry in index:
-            start = entry["start"]
-            audio = data[start:start + entry["size"]]
-            subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", "pipe:0",
-                            "-ar", "24000", "-ac", "1", "-y", str(target)], input=audio,
-                           check=True, timeout=12)
-            lang = entry["lang"]
-            observed = voice["decode"](root, target, lang)
-            receipt = entry.get("receipt", entry["text"])
-            variants = (entry["text"], receipt, receipt.replace("־", ""),
-                        receipt.replace("cancelled", "canceled"))
-            if not any(voice["words"](version) == observed for version in variants):
+        for parts in phrases(index):
+            with wave.open(str(target), "wb") as wav:
+                wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                for entry in parts:
+                    start = entry["start"]
+                    audio = data[start:start + entry["size"]]
+                    pcm = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", "pipe:0",
+                                          "-ar", "24000", "-ac", "1", "-f", "s16le", "pipe:1"],
+                                         input=audio, stdout=subprocess.PIPE, check=True, timeout=12)
+                    wav.writeframes(pcm.stdout)
+            lang = parts[0]["lang"]
+            if not matches(voice, parts, voice["transcribe"](root, target, lang)):
                 missed[lang] += 1
     return dict(missed)
 
@@ -130,7 +215,9 @@ def main():
     verify(index, data)
     if args.rebuild:
         data = render(args.rebuild.resolve(), index, args.out_dir)
-    missed = grade(args.asr_dir, index, data) if args.asr_dir else None
+    voice = runpy.run_path(str(Path(__file__).with_name("quack-dialogue-eval.py")))
+    check_grader(voice, index)
+    missed = grade(voice, args.asr_dir, index, data) if args.asr_dir else None
     print(json.dumps(dict(clips=len(index), bytes=len(data), sha256=hashlib.sha256(data).hexdigest(),
                           recognition_misses=missed)))
     return int(bool(missed))

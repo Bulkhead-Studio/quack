@@ -99,6 +99,84 @@ fn artist_matches(artist: &[String], wanted: &[String]) -> bool {
             && name.chars().eq(wanted.iter().flat_map(|w| w.chars())))
 }
 
+/// Retain written collaboration boundaries during ranking. Flattening “A & B”
+/// to “A B” turns a duet into a different solo artist with a two-word name.
+fn recording_words(raw: &str) -> Vec<String> {
+    let mut parts = raw.split(['&', '×', ',']).map(words).filter(|p| !p.is_empty());
+    let mut result = parts.next().unwrap_or_default();
+    for part in parts {
+        result.push("&".into());
+        result.extend(part);
+    }
+    result
+}
+
+fn joiner(word: &str) -> bool {
+    matches!(
+        word,
+        "&" | "and" | "with" | "feat" | "ft" | "featuring" | "ו" | "עם" | "и" | "с" | "со"
+    )
+}
+
+/// Resolve equivalent credit spellings at a query edge. Return the actual
+/// request span so the ordinary title, version and conflicting-pair rules apply.
+fn aligned_credit<'a>(query: &'a [String], credit: &'a [String]) -> &'a [String] {
+    if credit.len() < 2
+        || query.ends_with(credit)
+        || !credit.iter().any(|word| joiner(word) || word.starts_with('ו'))
+    {
+        return credit;
+    }
+    let mut names = vec![Vec::new()];
+    for token in credit {
+        if joiner(token) {
+            names.push(Vec::new());
+        } else if let Some(root) = token.strip_prefix('ו')
+            && !names.last().unwrap().is_empty()
+            && !root.is_empty()
+        {
+            names.push(vec![root.to_string()]);
+        } else {
+            names.last_mut().unwrap().push(token.clone());
+        }
+    }
+    let [first, rest @ ..] = names.as_slice() else {
+        return credit;
+    };
+    if rest.is_empty() || names.iter().any(Vec::is_empty) {
+        return credit;
+    }
+    let find = |first: &[String], others: &[Vec<String>]| {
+        (0..query.len()).rev().find_map(|start| {
+            let mut tail = query[start..].strip_prefix(first)?;
+            let mut joined = false;
+            for name in others {
+                if let Some(after) = tail.strip_prefix(name.as_slice()) {
+                    tail = after;
+                    continue;
+                }
+                let (link, after) = tail.split_first()?;
+                tail = if joiner(link) {
+                    after.strip_prefix(name.as_slice())?
+                } else if link.strip_prefix('ו') == Some(name[0].as_str()) {
+                    after.strip_prefix(&name[1..])?
+                } else {
+                    return None;
+                };
+                joined = true;
+            }
+            (joined && (tail.is_empty() || (start == 0 && !has_artist_link(query))))
+                .then(|| &query[start..query.len() - tail.len()])
+        })
+    };
+    find(first, rest)
+        .or_else(|| match rest {
+            [second] => find(second, std::slice::from_ref(first)),
+            _ => None,
+        })
+        .unwrap_or(credit)
+}
+
 fn artist_link(word: &str) -> bool {
     matches!(
         word,
@@ -397,14 +475,15 @@ fn embedded(query: &[String], raw: &str, requested: Option<&str>, require_link: 
     if let Some(label) = requested
         && let Some((main, credit)) = raw.split_once(['(', '['])
     {
-        let credit = words(&credit.to_lowercase().replace("originally performed by", ""));
+        let credit = recording_words(&credit.to_lowercase().replace("originally performed by", ""));
         if let Some(artist) = strip_version(&credit, label)
-            && complete_pair(query, &words(main), artist, require_link).is_some()
+            && complete_pair(query, &words(main), aligned_credit(query, artist), require_link).is_some()
         {
             return true;
         }
     }
     let pair = |title: &[String], artist: &[String]| {
+        let artist = aligned_credit(query, artist);
         complete_pair(query, title, artist, require_link).is_some()
             || requested
                 .and_then(|v| strip_version(title, v))
@@ -412,8 +491,8 @@ fn embedded(query: &[String], raw: &str, requested: Option<&str>, require_link: 
     };
     SEPARATORS.iter().any(|sep| {
         raw.split_once(sep).is_some_and(|(a, b)| {
-            let a = words(&normalize_lyrics_text(a));
-            let b = words(&normalize_lyrics_text(b));
+            let a = recording_words(&normalize_lyrics_text(&a.replace(['&', '×', ','], " and ")));
+            let b = recording_words(&normalize_lyrics_text(&b.replace(['&', '×', ','], " and ")));
             pair(&a, &b) || pair(&b, &a)
         })
     })
@@ -427,17 +506,18 @@ fn credit_match(
     credits: &[Vec<String>],
     require_link: bool,
 ) -> Match {
-    let mut evidence = fields(query, title, artist, require_link);
+    let aligned = aligned_credit(query, artist);
+    let mut evidence = fields(query, title, aligned, require_link);
     // An explicit co-credit counts as a performer. A substring of an
     // unrelated longer band name is never an alternate performer.
-    for component in credits.iter().filter(|name| *name != artist) {
-        evidence =
-            evidence.max(fields(query, title, component, require_link).min(Match::TitleAndArtist));
+    for component in credits
+        .iter()
+        .filter(|name| *name != artist && !name.iter().any(|w| joiner(w)))
+    {
+        evidence = evidence.max(fields(query, title, component, require_link).min(Match::TitleAndArtist));
     }
     // Video titles sometimes repeat the channel credit without a dash.
-    if titles_for(title, artist)
-        .any(|song| complete_pair(query, song, artist, require_link).is_some())
-    {
+    if titles_for(title, artist).any(|song| complete_pair(query, song, aligned, require_link).is_some()) {
         evidence = evidence.max(Match::EmbeddedCredits);
     }
     evidence
@@ -460,7 +540,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     let separated = SEPARATORS
         .iter()
         .find_map(|sep| raw.split_once(sep))
-        .map(|(artist, title)| (words(artist), words(title)))
+        .map(|(artist, title)| (recording_words(artist), recording_words(title)))
         .filter(|(a, t)| !a.is_empty() && !t.is_empty());
     let (query, requested) = if let Some((artist, title)) = &separated {
         // A qualifier on the title side must never shorten the artist.
@@ -470,7 +550,12 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             split_version(title).map(|(song, v)| (pair(song), v)),
         )
     } else {
-        let query = words(raw);
+        // Without an explicit credit link a comma can simply separate a title and artist.
+        let query = if raw.contains(',') && !has_artist_link(&words(raw)) {
+            words(raw)
+        } else {
+            recording_words(raw)
+        };
         let requested = split_version(&query)
             .or_else(|| match query.as_slice() {
                 [v, rest @ ..] if version(v) == Some("karaoke") && !has_artist_link(rest) => {
@@ -497,7 +582,8 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     let require_pair = separated.is_some()
         || (wanted_artist.is_none()
             && has_artist_link(&query)
-            && (super::requested_pair(raw).is_some()
+            && (raw.contains(',')
+                || super::requested_pair(raw).is_some()
                 || (!labels.is_empty() && !super::request::is_literal_by_query(raw))));
     let is_broad = broad(&query, raw);
     let mut open_ended = matches!(source, Source::Catalog | Source::Prefetch)
@@ -518,12 +604,12 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
     for (index, track) in tracks.into_iter().enumerate() {
         if identifier {
             if raw == track.track_id || raw == track.play_uri {
-                matches.push((Match::Identifier, index, track));
+                matches.push((Match::Identifier, (false, index), track));
             }
             continue;
         }
-        let title = words(&track.title);
-        let artist = words(&track.artist);
+        let title = recording_words(&track.title);
+        let artist = recording_words(&track.artist);
         if index == 0 {
             first_title_hits = query.iter().filter(|w| title.contains(w)).count();
             first_artist_hits = query.iter().filter(|w| artist.contains(w)).count();
@@ -533,16 +619,22 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         } else {
             (normalize_lyrics_text(&track.title), track.artist.clone())
         };
-        let clean = words(&clean_title);
-        let credit = words(&clean_artist);
-        let credits = crate::lyrics::split_raw_artists(&clean_artist)
+        let clean = recording_words(&clean_title);
+        let credit = recording_words(&clean_artist);
+        // A cross-billed upload can be found by its lead credit. Do not
+        // promote the collaborator after × to an independent primary artist.
+        let lead = clean_artist
+            .split_once(" × ")
+            .map_or(clean_artist.as_str(), |(a, _)| a);
+        let credits = crate::lyrics::split_raw_artists(lead)
             .iter()
             .map(|name| words(name))
             .collect::<Vec<_>>();
         // A genre can itself be a song name. A known artist at the other end
         // rules out falling back to an arbitrary result for the entire batch.
-        let anchored = titles_for(&query, &credit).next().is_some();
-        open_ended &= !anchored && query != credit && query != clean;
+        let aligned = aligned_credit(&query, &credit);
+        let anchored = titles_for(&query, aligned).next().is_some();
+        open_ended &= !anchored && query != aligned && query != clean;
         // A single can repeat its title as the album. A video can also repeat
         // the channel name before the song. Neither is a second recording tag.
         let mut album = words(track.album.as_deref().unwrap_or(""));
@@ -576,7 +668,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         let score =
             |q: &[String], song: &[String]| credit_match(q, song, &credit, &credits, require_pair);
         let mut evidence = fields(&query, &title, &artist, require_pair).max(score(&query, &clean));
-        if wanted_artist.is_some_and(|q| artist_matches(&credit, q)) {
+        if wanted_artist.is_some_and(|q| artist_matches(aligned_credit(q, &credit), q)) {
             evidence = evidence.max(Match::Artist);
         }
         // A partial phrase may describe a genre playlist. It cannot stand
@@ -598,7 +690,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             && !missing
             && offered.is_empty()
             && let Some(base) = &studio
-            && complete_pair(base, &clean, &credit, require_pair)
+            && complete_pair(base, &clean, aligned_credit(base, &credit), require_pair)
                 .is_some_and(|hit| hit >= Match::ExactPair)
         {
             matched_query = base;
@@ -634,8 +726,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         if require_pair && (evidence < Match::RepeatedTitle || evidence == Match::ExactPair) {
             if !by_article
                 || !title.windows(3).any(|w| w[0] == "by" && w[1] == "the")
-                || !(title == query
-                    || query.strip_prefix(title.as_slice()) == Some(artist.as_slice()))
+                || !(title == query || query.strip_prefix(title.as_slice()) == Some(aligned))
             {
                 continue;
             }
@@ -651,6 +742,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             }
             quality => quality,
         };
+        let matched_credit = aligned_credit(matched_query, &credit);
         if quality >= Match::StudioPair {
             let first = match quality {
                 Match::StudioPair => &mut first_studio,
@@ -659,13 +751,14 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             };
             // The same performer can match two different titles depending
             // on whether a word was heard as a recording qualifier.
-            let pair = (matched_query, credit);
+            let pair = (matched_query, matched_credit.to_vec());
             if first.as_ref().is_some_and(|other| other != &pair) {
                 conflict = conflict.max(Some(quality));
             }
             *first = Some(pair);
         }
-        matches.push((quality, index, track));
+        let rewritten = matched_credit != credit && quality != Match::StudioPair;
+        matches.push((quality, (rewritten, index), track));
     }
     // Only a stronger, explicitly separated match may resolve conflicting
     // assignments of the same words to different songs and performers.
@@ -678,7 +771,7 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
             && conflict.is_none_or(|level| *quality > level)
             && !(linked && *quality == Match::Title)
     });
-    matches.sort_by_key(|(quality, _, _)| Reverse(*quality));
+    matches.sort_by_key(|(quality, (rewritten, _), _)| (Reverse(*quality), *rewritten));
     let source = match source {
         Source::Catalog => "catalog",
         Source::Songs => "songs",
@@ -696,8 +789,9 @@ pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Ve
         first_artist_hits = first_artist_hits,
         rejected_variants = variants,
         conflicting_credits = conflict.is_some(),
+        matched_spoken_credit = matches.first().is_some_and(|(_, (rewritten, _), _)| *rewritten),
         accepted = matches.len(),
-        selected_rank = matches.first().map_or(0, |(_, index, _)| index + 1);
+        selected_rank = matches.first().map_or(0, |(_, (_, index), _)| index + 1);
         "Evaluated music candidates"
     );
     matches.into_iter().map(|(_, _, track)| track).collect()
@@ -744,6 +838,47 @@ mod tests {
                 ranked(query, source, vec![wrong.clone()]).is_empty(),
                 "{query}"
             );
+        }
+    }
+
+    #[test]
+    fn only_catalog_credit_boundaries_can_join_performers() {
+        let duet = song("Bloom", "Lee & Amber");
+        let live = song("Bloom (Live)", "Lee & Amber");
+        assert_only_recording("Bloom by Amber and Lee live", &live, &duet);
+        assert_only_recording("Bloom by Amber and Lee", &duet, &live);
+        assert!(
+            pick(
+                "Bloom by Lee and Amber live",
+                vec![live, song("Bloom", "Lee & Amber Live")]
+            )
+            .is_none()
+        );
+        let repeated = song("Lee and Amber", "Lee & Amber");
+        assert_eq!(
+            pick("Lee and Amber by Amber and Lee", vec![repeated.clone()]),
+            Some(repeated)
+        );
+        let calm = song("Soft Guitar", "Calm Trio");
+        assert_eq!(
+            pick(
+                "relaxing rock and roll music",
+                vec![calm.clone(), song("Other", "Rock & Roll")]
+            ),
+            Some(calm)
+        );
+        for (query, candidate) in [
+            ("Bloom by Amber Lee", duet),
+            ("Bloom by Amber & Lee", song("Bloom", "Amber Lee")),
+            ("Bloom by Lee, Amber", song("Bloom by Lee, Amber", "Someone Else")),
+            ("Bloom by Amber and Lee", song("Bloom", "Amber Lee")),
+            ("Bloom by Amber and Lee", song("Bloom", "Amber, Lee, Jo")),
+            ("Bloom by Amber or Lee", song("Bloom", "Amber & Lee")),
+            ("Fire and Rain by Jo", song("Fire Rain", "Jo")),
+            ("פרח של גל וטל", song("פרח", "גל טל")),
+            ("Свет от Лера и Ян", song("Свет", "Лера Ян")),
+        ] {
+            assert!(pick(query, vec![candidate]).is_none(), "{query}");
         }
     }
 

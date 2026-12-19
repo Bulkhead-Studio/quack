@@ -8,6 +8,8 @@
 use crate::asr_filter::{AsrFilterOutcome, asr_match_text, classify_input_transcript};
 
 pub const MAX_RECOGNITION_WAIT_MS: u64 = 800;
+/// Silence after confirmed speech before the appliance can offer a local endpoint.
+pub const LOCAL_COMMIT_SILENCE_MS: u32 = 1_000;
 
 /// A provider can stream words, begin a reply and only then close the
 /// transcript. The second window is for sealing those words only.
@@ -27,11 +29,65 @@ pub enum Admission {
     Pending,
     Heard,
     NativeRequest,
+    /// Only the exact read is authorized. Nothing can be spoken yet.
+    LocalLookup,
+    LocalReading,
     Noise,
     Aside,
 }
 
 impl Admission {
+    /// Local silence can close a recognized question, never stand in for words.
+    pub fn local_lookup(
+        text: &str,
+        spoken: &[String],
+        followup: bool,
+        awaiting_answer: bool,
+    ) -> Self {
+        if super::lookup::Question::parse(&super::spoken::key(text)).is_some()
+            && admit(text, spoken, followup, awaiting_answer, false) == Self::Heard
+        {
+            Self::LocalLookup
+        } else {
+            Self::Pending
+        }
+    }
+
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::LocalLookup | Self::LocalReading)
+    }
+
+    /// This constraint only narrows a local grant. Normal turns keep their own checks.
+    pub fn conflicts_with_lookup(self, text: &str, name: &str, args: &serde_json::Value) -> bool {
+        self == Self::LocalReading
+            || (self == Self::LocalLookup
+                && !super::lookup::Question::parse(&super::spoken::key(text))
+                    .is_some_and(|q| q.matches(name, args)))
+    }
+
+    /// A result can arrive after the speaker has continued the question.
+    pub fn confirm_reading(
+        &mut self,
+        text: &str,
+        name: &str,
+        args: &serde_json::Value,
+        data: &serde_json::Value,
+    ) {
+        if *self == Self::LocalLookup
+            && let Some(q) = super::lookup::Question::parse(&super::spoken::key(text))
+            && q.matches(name, args)
+            && q.read(data).is_some()
+        {
+            *self = Self::LocalReading;
+        }
+    }
+
+    pub fn observe_words(&mut self, delta: &str) {
+        if *self == Self::LocalReading && delta.chars().any(char::is_alphanumeric) {
+            *self = Self::LocalLookup;
+        }
+    }
+
     /// A native handoff can precede the rest of a streamed user sentence.
     /// A rejected prefix keeps the bounded hold alive until the final arrives.
     /// Treating it as a rejected *utterance* would discard its own tool call.
@@ -48,7 +104,7 @@ impl Admission {
     }
 
     pub fn allows_reply(self) -> bool {
-        matches!(self, Self::Heard | Self::NativeRequest)
+        matches!(self, Self::Heard | Self::NativeRequest | Self::LocalReading)
     }
 
     pub fn label(self) -> &'static str {
@@ -56,6 +112,7 @@ impl Admission {
             Self::Pending => "pending",
             Self::Heard => "heard",
             Self::NativeRequest => "delegated",
+            Self::LocalLookup | Self::LocalReading => "local_lookup",
             Self::Noise => "noise",
             Self::Aside => "aside",
         }
@@ -282,6 +339,31 @@ fn likely_room_statement(clean: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_weather_needs_a_home_reading_for_the_unrevised_question() {
+        use serde_json::json;
+        let question = "How warm is it outside?";
+        let mut grant = Admission::local_lookup(question, &["en".into()], false, false);
+        let get = json!({"action":"get"});
+        assert!(!grant.conflicts_with_lookup(question, "weather", &get));
+        assert!(grant.conflicts_with_lookup(
+            question,
+            "weather",
+            &json!({"action":"get","city":"London"})
+        ));
+        assert!(!grant.allows_reply());
+        let mut data = json!({"available":true,"is_home":false,"temperature":24,"unit":"°C"});
+        grant.confirm_reading(question, "weather", &get, &data);
+        assert!(!grant.allows_reply());
+        data["is_home"] = json!(true);
+        grant.confirm_reading(question, "weather", &get, &data);
+        grant.observe_words("?");
+        assert!(grant.allows_reply());
+        assert!(grant.conflicts_with_lookup(question, "weather", &get));
+        grant.observe_words(" in London");
+        assert!(!grant.allows_reply());
+    }
 
     #[test]
     fn named_song_requests_allow_foreign_spellings_within_household_commands() {

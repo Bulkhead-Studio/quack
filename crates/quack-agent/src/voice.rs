@@ -10,6 +10,7 @@
 
 pub mod activity;
 pub(crate) mod countdown;
+pub(crate) mod lookup;
 pub mod prompts;
 pub mod room;
 pub mod spoken;
@@ -297,6 +298,9 @@ pub enum VoiceEvent {
     /// The transport accepted a current explicit or streamed backend request before
     /// a final transcript. An empty handoff or bare VAD boundary cannot emit this.
     InputDelegated,
+    /// A guarded local endpoint and stable words agreed on a read-only question.
+    /// This is neither a provider endpoint nor a final transcript.
+    InputLocalLookup,
     /// The provider's VAD detected active user speech onset while listening or in provisional thinking.
     InputSpeechStarted,
     /// The provider's VAD marked the end of user speech.

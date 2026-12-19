@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
+from collections import Counter
 import hashlib
 import io
 import json
@@ -51,7 +52,8 @@ def summarize_call(call):
                          ("lang", ("en", "he", "ru")), ("reason", ("done", "not_addressed"))):
         if args.get(key) in options:
             row[key] = args[key]
-    if row["name"] == "music" and call.get("applied_action") in ("pause", "resume", "stop"):
+    if ((row["name"] == "music" and call.get("applied_action") in ("pause", "resume", "stop"))
+            or (row["name"] == "sounds" and call.get("applied_action") in ("play", "replay", "different"))):
         row["applied_action"] = call["applied_action"]
     if row["name"] == "timer" and type(args.get("duration_secs")) is int and 1 <= args["duration_secs"] <= 86400:
         row["duration_secs"] = args["duration_secs"]
@@ -105,6 +107,10 @@ def distance(a, b):
 
 
 def decode(root, path, lang):
+    return words(transcribe(root, path, lang))
+
+
+def transcribe(root, path, lang):
     if lang not in ("en", "he", "ru") or path.is_symlink():
         raise ValueError("unknown fixture language or file")
     with wave.open(str(path), "rb") as w:
@@ -128,7 +134,15 @@ def decode(root, path, lang):
     r = subprocess.run([root / "whisper-cli", "-m", root / ASR_MODEL, "-nt", "-np", "-otxt",
                         "-of", "-", "-nf", "-l", lang, "-t", "8", "-f", "-"],
                        input=wav.getvalue(), capture_output=True, timeout=120, check=True)
-    return words(r.stdout.decode(errors="replace"))
+    return r.stdout.decode(errors="replace")
+
+
+def catalog_words_preserved(case, reference, heard):
+    """A localized pronunciation may contain none of the catalog's written words."""
+    if not case.get("track"):
+        return None
+    target = Counter(words(case["query"]))
+    return target <= Counter(heard) if target <= Counter(reference) else None
 
 
 def assess_input(root, bundle, spec, manifest):
@@ -142,12 +156,12 @@ def assess_input(root, bundle, spec, manifest):
             if audio.is_symlink() or digest(audio) != manifest["files"][name]:
                 raise ValueError("stale audio")
             expected, heard = words(reference), decode(root, audio, lang)
-            matched = all(w in heard for w in words(case["query"])) if case.get("track") else None
             group = ("coos" if case["id"] == "coo" else case.get("effect")
                      or ("noise" if case.get("noise") else "clean"))
             rows.append(dict(scene=scene, id=case["id"], lang=lang, group=group,
                              reference_words=len(expected), heard_words=len(heard),
-                             edits=distance(expected, heard), matched_credits=matched))
+                             edits=distance(expected, heard),
+                             catalog_words_preserved=catalog_words_preserved(case, expected, heard)))
     return rows
 
 
@@ -196,6 +210,7 @@ def audit_reply(root, directory, index, case, lang):
 
 def self_test():
     from unittest import TestCase
+    from unittest.mock import Mock, patch
     check = TestCase()
     check.assertEqual(distance(words("Hello world!"), words("world")), 1)
     for cue in ("Tree", "עץ", "Дерево"):
@@ -213,13 +228,51 @@ def self_test():
                 first_voiced_ms=3220, voiced_ms=600, clipped_samples=0,
                 first_input_text_ms=1850, final_input_text_ms=2680, turn_done_ms=4230,
                 last_audio_ms=4010, speech_start_ms=330,
-                admission="heard", grant_ms=2680, held_back=False,
+                admission="heard", grant_ms=2680, held_back=False, timer_state="running", timer_ok=True,
                 peak=1900, completions=1, premature=0, complete=True, quiet=False,
                 device_prompt=False, tool_speech=False, output_words=4, error=None, calls=[dict(name="timer", arguments={"action":"set","duration_secs":180})])
     check.assertEqual(grade(case, good, "en")["issues"], [])
-    for metric in ("tool_speech", "device_prompt"):
-        check.assertFalse(valid_turn(dict(good, **{metric:"PRIVATE"})))
-        check.assertFalse(valid_turn({k:v for k,v in good.items() if k != metric}))
+    # A correct weather call cannot excuse an earlier timer firing a second
+    # time. Check the observed store even if the tool sequence looks clean.
+    followup = dict(call="weather", reply="speech")
+    for changed in (False, True):
+        weather = dict(good, calls=[dict(name="weather", arguments={"action":"get"})],
+                       timer_state="running", timer_changed=changed)
+        result = grade(followup, weather, "en")
+        for layer in ("issues", "projected_issues"):
+            check.assertEqual(result[layer], ["unexpected_timer_change"] if changed else [])
+    wire = dict(good, timer_changed=True)
+    # A stopped recognizer must leave the other timings ungraded and private.
+    with tempfile.TemporaryDirectory() as tmp:
+        turns = [(dict(case, id="timer"), "en", "PRIVATE")] * 2
+        reported = [dict(wire, first_voiced_ms=3220 + i, private="PRIVATE") for i in range(2)]
+        with patch.dict(globals(), audit_reply=Mock(side_effect=["target_heard", InterruptedError()])):
+            with check.assertRaises(InterruptedError):
+                audit_replies(None, Path(tmp), reported, turns)
+        pending = (Path(tmp) / "pending-audio.jsonl").read_text()
+        check.assertNotIn("PRIVATE", pending)
+        check.assertNotIn("passed", pending)
+        initial, first = map(json.loads, pending.splitlines())
+        check.assertEqual(initial["status"], "pending_audio")
+        check.assertEqual([t["response_ms"] for t in initial["turns"]], [1020, 1021])
+        check.assertEqual(first, dict(index=0, audio_check="target_heard"))
+    check.assertEqual(grade(case, dict(wire, native_ms=2600), "en")["native_ms"], 400)
+    check.assertIsNone(grade(case, wire, "en")["native_ms"])
+    local = grade(case, dict(wire, local_lookup_ms=2900), "en")
+    check.assertEqual(local["local_lookup_ms"], 700)
+    check.assertIsNone(local["native_ms"])
+    check.assertTrue(valid_turn(dict(wire, admission="local_lookup", local_lookup_ms=2900)))
+    for malformed in (True, "private", -1, 55001):
+        check.assertFalse(valid_turn(dict(wire, native_ms=malformed)))
+        check.assertFalse(valid_turn(dict(wire, local_lookup_ms=malformed)))
+    check.assertFalse(valid_turn(good))
+    check.assertIn("wrong_timer_state", grade(case, dict(good, timer_changed=False), "en")["issues"])
+    for speech, expected in (("Timer for three minutes", "passed"), ("Timer for four minutes", "failed")):
+        audio = spoken_target(case, "en", words(speech))
+        check.assertEqual(turn_status(grade(case, dict(good, checked_audio=audio), "en")), expected)
+    for metric in ("tool_speech", "device_prompt", "timer_changed"):
+        check.assertFalse(valid_turn(dict(wire, **{metric:"PRIVATE"})))
+        check.assertFalse(valid_turn({k:v for k,v in wire.items() if k != metric}))
     for layer in ("issues", "projected_issues"):
         check.assertIn("tool_speech", grade(case, dict(good, tool_speech=True), "en")[layer])
     check.assertEqual(grade(case, good, "en")["actions"][0]["duration_secs"], 180)
@@ -294,6 +347,12 @@ def self_test():
     repeat = grade(dict(call="sounds", action=["different"], query="frog", reply="speech"), previous, "en")
     check.assertEqual(repeat["issues"], ["wrong_target"])
     check.assertEqual(repeat["projected_issues"], [])
+    for take in ("same", "changed"):
+        fixed = dict(good, device_prompt=True, calls=[dict(name="sounds", arguments={"action":"replay"},
+                     applied_action="different", take=take, query_match=True, effective_query_match=True)])
+        result = grade(dict(sound, action=["different"]), fixed, "en")
+        check.assertIn("wrong_action", result["issues"])
+        check.assertEqual(result["projected_issues"], ["wrong_take"] if take == "same" else [])
     for tag in ("en", "he", "ru"):
         again = dict(sound, action=["replay","play"])
         for action, take in (("play","changed"),("play","unknown"),("replay",None),("replay","same")):
@@ -308,13 +367,13 @@ def self_test():
     check.assertIsNone(grade(case, good, "en").get("reasoning"))
     for requests, ms in [(0, 0), (2, 1790)]:
         activity = dict(requests=requests, active_ms=ms)
-        measured = dict(good, reasoning=activity)
+        measured = dict(wire, reasoning=activity)
         check.assertTrue(valid_turn(measured))
         check.assertEqual(grade(case, measured, "en")["reasoning"], activity)
     for invalid in [False, "PRIVATE", dict(requests=True, active_ms=3),
                     dict(requests=1, active_ms=-1), dict(requests=1, active_ms=50000),
                     dict(requests=1, active_ms=3, prompt="PRIVATE")]:
-        check.assertFalse(valid_turn(dict(good, reasoning=invalid)))
+        check.assertFalse(valid_turn(dict(wire, reasoning=invalid)))
     for duplicate in ['{"reasoning":null,"reasoning":{}}',
                       '{"reasoning":{"requests":1,"requests":0,"active_ms":0}}']:
         with check.assertRaises(ValueError):
@@ -327,12 +386,12 @@ def self_test():
     check.assertEqual(judged["recognition"], {"edits":1})
     check.assertNotIn("PRIVATE",json.dumps(judged))
     check.assertEqual(grade(case, good, "en")["first_text_ms"], -350)
-    for bad in [dict(good, output_class="PRIVATE"), dict(good, output_ms=-1),
-                dict(good, error="PRIVATE"), dict(good, completions=True),
-                dict(good, first_voiced_ms=float("nan")), dict(good, calls=[])]:
+    for bad in [dict(wire, output_class="PRIVATE"), dict(wire, output_ms=-1),
+                dict(wire, error="PRIVATE"), dict(wire, completions=True),
+                dict(wire, first_voiced_ms=float("nan")), dict(wire, calls=[])]:
         check.assertFalse(valid_turn(bad))
-    check.assertTrue(valid_turn(good))
-    check.assertTrue(valid_turn(quiet))
+    check.assertTrue(valid_turn(wire))
+    check.assertTrue(valid_turn(dict(quiet, timer_changed=False)))
     aside = dict(good, admission="aside", held_back=True, grant_ms=None)
     check.assertIn("unrequested_tool", grade(dict(reply="ignore"), aside, "en")["issues"])
     check.assertEqual(grade(dict(reply="ignore"), aside, "en")["projected_issues"], [])
@@ -394,6 +453,11 @@ def self_test():
         check.assertEqual(len(literal), 3)
         for left, right in zip(literal, local):
             check.assertEqual(left[2] == right[2], lang == "en")
+            original, localized = words(left[2]), words(right[2])
+            check.assertTrue(catalog_words_preserved(left[0], original, original))
+            check.assertFalse(catalog_words_preserved(left[0], original, []))
+            check.assertIs(catalog_words_preserved(right[0], localized, localized),
+                           True if lang == "en" else None)
     interactions = dict(catalogue(json.loads(INTERACTIONS.read_bytes())))
     check.assertEqual(sum(map(len, interactions.values())), 36)
     cut = dict(good, calls=[], first_tool_ms=None, turn_done_ms=None, complete=False,
@@ -402,10 +466,11 @@ def self_test():
     check.assertEqual(grade(interrupt, cut, "en")["issues"], [])
     for missed in (None, 3250, 4220):
         check.assertIn("missed_interrupt", grade(interrupt, dict(cut, interrupt_ms=missed), "en")["issues"])
-    lifecycle = dict(case, timer_state="running")
-    for broken in (dict(timer_state="empty"), dict(timer_state="running", timer_ok=False), {}):
-        check.assertIn("wrong_timer_state", grade(lifecycle, dict(good, **broken), "en")["issues"])
-    check.assertEqual(grade(lifecycle, dict(good, timer_state="running", timer_ok=True), "en")["issues"], [])
+    for fixture in (case, scenes["corrections-en"][0][0], interactions["countdown-en"][0][0]):
+        for broken in (dict(timer_state="empty"), dict(timer_state="multiple"),
+                       dict(timer_ok=False), dict(timer_state=None)):
+            verdict = grade(fixture, dict(good, **broken), "en")
+            check.assertIn("wrong_timer_state", verdict["projected_issues"])
     choices = dict(catalogue(json.loads(CHOICES.read_bytes())))
     check.assertEqual(len(choices), 18)
     for turns in choices.values():
@@ -450,12 +515,16 @@ def valid_turn(turn):
         return False
     if any(turn.get(key) not in SCRIPTS for key in ("input_class", "output_class")):
         return False
-    if turn.get("admission") not in ("pending", "heard", "delegated", "noise", "aside"):
+    if turn.get("admission") not in ("pending", "heard", "delegated", "local_lookup", "noise", "aside"):
         return False
     if any(type(turn.get(key)) is not bool for key in ("complete", "quiet", "held_back", "tool_speech", "device_prompt")):
         return False
     for name in ("input_words", "input_finals", "last_input_text_ms"):
         if turn.get(name) is not None and (type(turn[name]) is not int or not 0 <= turn[name] <= 65536):
+            return False
+    for name in ("native_ms", "local_lookup_ms"):
+        value = turn.get(name)
+        if value is not None and (type(value) is not int or not 0 <= value <= 55000):
             return False
     if turn["complete"] and turn["quiet"]:
         return False
@@ -464,7 +533,7 @@ def valid_turn(turn):
         return False
     if turn.get("timer_state") not in (None, "empty", "running", "paused", "multiple"):
         return False
-    if "timer_ok" in turn and type(turn["timer_ok"]) is not bool:
+    if any(type(turn.get(k)) is not bool for k in ("timer_ok", "timer_changed")):
         return False
     for name in ("input_ms", "preroll_ms", "completions", "premature", "output_words",
                  "output_ms", "voiced_ms", "clipped_samples", "peak"):
@@ -533,8 +602,7 @@ def grade_choice(case, result):
                 admission=result["admission"], input_class=result["input_class"],
                 move_matched="wrong_game_move" not in projected,
                 endpoint_ms=result["eos_ms"] - start if result["eos_ms"] is not None else None,
-                native_ms=result["native_ms"] - start if type(result.get("native_ms")) is int
-                        and 0 <= result["native_ms"] <= 55000 else None,
+                native_ms=result["native_ms"] - start if result.get("native_ms") is not None else None,
                 streamed_replay=result.get("streamed_replay") is True,
                 input_words=result.get("input_words"), input_finals=result.get("input_finals"),
                 response_ms=ms, projected_response_ms=ms)
@@ -562,12 +630,17 @@ def grade(case, result, lang):
         issues.append("unexpected_interrupt")
     elif not result["complete"] and not (ignore and result["quiet"]):
         issues.append("incomplete")
-    if "timer_state" in case and (result.get("timer_state") != case["timer_state"]
-                                  or result.get("timer_ok") is not True):
+    state = case.get("timer_state")
+    if state is None and case.get("call") == "timer" and case.get("action") == ["set"]:
+        state = "running"
+    if state is not None and (result.get("timer_state") != state or result.get("timer_ok") is not True
+                              or (case.get("action") == ["set"] and result.get("timer_changed") is False)):
         issues.append("wrong_timer_state")
     if result["premature"] or result["completions"] > 1:
         issues.append("extra_completion")
     expected = case.get("call")
+    if result.get("timer_changed") and (expected != "timer" or case.get("action") == ["list"]):
+        issues.append("unexpected_timer_change")
     selection = None
     alternate = case.get("also_allow", {})
     if ignore:
@@ -613,6 +686,8 @@ def grade(case, result, lang):
             if calls[0].get("raw_selection") != "requested":
                 issues.append("wrong_recording")
     if case["reply"] == "speech":
+        if result.get("checked_audio") not in (None, "unscored", "target_heard"):
+            issues.append("spoken_target_unverified")
         if not spoken or result["first_voiced_ms"] is None:
             issues.append("no_speech")
         if result["clipped_samples"] > result["output_ms"] * 24 * .001:
@@ -672,8 +747,9 @@ def grade(case, result, lang):
             projected.remove("wrong_target")
         if calls[0].get("effective_query_match") is False and "wrong_target" not in projected:
             projected.append("wrong_target")
-    if len(calls) == 1 and calls[0]["name"] == "music" and calls[0].get("applied_action") in ("pause", "resume", "stop"):
-        wanted = case.get("action") if expected == "music" else alternate.get("music")
+    if len(calls) == 1 and "applied_action" in summarize_call(calls[0]):
+        tool = calls[0]["name"]
+        wanted = case.get("action") if expected == tool else alternate.get(tool)
         if wanted:
             if calls[0]["applied_action"] in wanted and "wrong_action" in projected:
                 projected.remove("wrong_action")
@@ -683,15 +759,17 @@ def grade(case, result, lang):
     if result["held_back"]:
         ready = None
         if ignore:
-            projected = [i for i in issues if i in ("transport_error", "incomplete", "tool_speech")]
+            projected = [i for i in issues if i in ("transport_error", "incomplete", "tool_speech",
+                                                  "unexpected_timer_change")]
         else:
             projected.append("false_rejection")
     elif latency is not None and result["grant_ms"] is not None:
         ready = max(latency, result["grant_ms"] - start)
         if ready > 2200 and "slow_response" not in projected:
             projected.append("slow_response")
-    offsets = {key:result[source] - start if result[source] is not None else None for key, source in (
+    offsets = {key:result[source] - start if result.get(source) is not None else None for key, source in (
         ("first_text_ms", "first_input_text_ms"), ("final_text_ms", "final_input_text_ms"),
+        ("native_ms", "native_ms"), ("local_lookup_ms", "local_lookup_ms"),
         ("tool_ms", "first_tool_ms"), ("packet_ms", "first_audio_ms"), ("done_ms", "turn_done_ms"))}
     recognized = result.get("recognition") or {}
     shape = {k: recognized[k] for k in ("edits","unique","longest")
@@ -702,6 +780,7 @@ def grade(case, result, lang):
                 input_class=result["input_class"], output_class=result["output_class"],
                 interrupt_delay_ms=cut-onset if cut is not None and onset is not None else None,
                 timer_state=result.get("timer_state"), timer_ok=result.get("timer_ok"),
+                timer_changed=result.get("timer_changed"),
                 actions=[summarize_call(c) for c in calls], input_words=result.get("input_words"),
                 input_finals=result.get("input_finals"), device_prompt=result.get("device_prompt") is True,
                 last_text_ms=result["last_input_text_ms"] - start if result.get("last_input_text_ms") is not None else None,
@@ -808,6 +887,20 @@ def prepare(spec, directory, source=SPEC):
     print(json.dumps(dict(status="ready", fixtures=len(files), digest=digest(directory/"manifest.json"))))
 
 
+def audit_replies(checker, directory, reported, turns):
+    # Local recognition can outlast the whole live session. Checkpoint the
+    # redacted measurements before any WAV is deleted. Normal cleanup removes
+    # the journal along with the private temporary directory.
+    pairs = list(zip(reported, turns))
+    with (directory / "pending-audio.jsonl").open("x") as journal:
+        rows = [dict(id=case["id"], lang=lang, **grade(case, t, lang))
+                for t, (case, lang, _) in pairs]
+        print(json.dumps(dict(status="pending_audio", turns=rows)), file=journal, flush=True)
+        for index, (t, (case, lang, _)) in enumerate(pairs):
+            t["checked_audio"] = audit_reply(checker, directory, index, case, lang)
+            print(json.dumps(dict(index=index, audio_check=t["checked_audio"])), file=journal, flush=True)
+
+
 def run_scene(bundle, files, model, cli, state, turns, checker=None):
     """A fresh session per scene. Reuse the same session for every turn inside it."""
     with tempfile.TemporaryDirectory(prefix="quack-dialogue-") as tmp:
@@ -858,8 +951,7 @@ def run_scene(bundle, files, model, cli, state, turns, checker=None):
                 not all(valid_turn(turn) for turn in reported)):
             return {"error":"invalid_report"}
         if checker:
-            for index, (t, (case, lang, _)) in enumerate(zip(reported, turns)):
-                t["checked_audio"] = audit_reply(checker, directory, index, case, lang)
+            audit_replies(checker, directory, reported, turns)
         return report
 
 

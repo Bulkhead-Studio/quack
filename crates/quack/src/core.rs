@@ -127,11 +127,11 @@ pub enum AlarmToolOp {
         tone: Option<String>,
     },
     Toggle {
-        id_or_query: String,
+        target: quack_agent::AlarmTarget,
         enabled: Option<bool>,
     },
     Cancel {
-        id_or_query: String,
+        target: quack_agent::AlarmTarget,
     },
 }
 
@@ -744,7 +744,8 @@ enum ListeningGateOutput {
 /// and `QuackVoiceThinking` resets the gate.
 const LOCAL_VAD_EOS_UNVOICED_FRAMES: usize = 5;
 /// Allow a full second of confirmed-speech silence before using the local endpoint fallback.
-const LOCAL_VAD_COMMIT_UNVOICED_FRAMES: usize = 50;
+const LOCAL_VAD_COMMIT_UNVOICED_FRAMES: usize =
+    quack_agent::voice::room::LOCAL_COMMIT_SILENCE_MS.div_ceil(20) as usize;
 
 #[derive(Debug)]
 enum ListeningAudioGate {
@@ -1504,11 +1505,11 @@ impl quack_agent::AlarmToolBackend for CoreAlarmBackend {
 
     fn toggle_alarm(
         &self,
-        id_or_query: &str,
+        target: quack_agent::AlarmTarget,
         enabled: Option<bool>,
     ) -> Result<quack_agent::AlarmSummary, String> {
         match self.invoke(AlarmToolOp::Toggle {
-            id_or_query: id_or_query.to_string(),
+            target,
             enabled,
         })? {
             AlarmToolResp::One(a) => Ok(a),
@@ -1516,10 +1517,8 @@ impl quack_agent::AlarmToolBackend for CoreAlarmBackend {
         }
     }
 
-    fn cancel_alarm(&self, id_or_query: &str) -> Result<quack_agent::AlarmSummary, String> {
-        match self.invoke(AlarmToolOp::Cancel {
-            id_or_query: id_or_query.to_string(),
-        })? {
+    fn cancel_alarm(&self, target: quack_agent::AlarmTarget) -> Result<quack_agent::AlarmSummary, String> {
+        match self.invoke(AlarmToolOp::Cancel { target })? {
             AlarmToolResp::One(a) => Ok(a),
             AlarmToolResp::List(_) => Err("unexpected alarm response".into()),
         }
@@ -1776,7 +1775,6 @@ impl Core {
                             sunrise_mins,
                             tone,
                         );
-                        self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
                         self.d
                             .alarms
                             .list()
@@ -1786,28 +1784,32 @@ impl Core {
                             .map(AlarmToolResp::One)
                             .ok_or_else(|| "created alarm missing".to_string())
                     }
-                    AlarmToolOp::Toggle {
-                        id_or_query,
-                        enabled,
-                    } => {
-                        if let Some(updated) = self.d.alarms.toggle(&id_or_query, enabled) {
-                            self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
-                            Ok(AlarmToolResp::One(alarm_to_summary(&updated)))
-                        } else {
-                            Err(format!("alarm '{id_or_query}' not found"))
-                        }
+                    AlarmToolOp::Toggle { target, enabled } => {
+                        let alarms = &mut self.d.alarms;
+                        target
+                            .unique_index(alarms.list().iter().map(alarm_to_summary))
+                            .and_then(|idx| {
+                                let alarm = &alarms.list()[idx];
+                                if enabled.is_none() && target.repeat_toggle(alarm.id) {
+                                    return Ok(AlarmToolResp::One(alarm_to_summary(alarm)));
+                                }
+                                let updated = alarms.toggle(alarm.id, enabled).ok_or("alarm missing")?;
+                                Ok(AlarmToolResp::One(alarm_to_summary(&updated)))
+                            })
                     }
-                    AlarmToolOp::Cancel { id_or_query } => {
-                        if let Some(id) = self.d.alarms.find_by_time_or_label(&id_or_query)
-                            && let Some(removed) = self.d.alarms.remove(id)
-                        {
-                            self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
-                            Ok(AlarmToolResp::One(alarm_to_summary(&removed)))
-                        } else {
-                            Err(format!("alarm '{id_or_query}' not found"))
-                        }
+                    AlarmToolOp::Cancel { target } => {
+                        let alarms = &mut self.d.alarms;
+                        target
+                            .unique_index(alarms.list().iter().map(alarm_to_summary))
+                            .and_then(|idx| {
+                                let removed = alarms.remove(alarms.list()[idx].id).ok_or("alarm missing")?;
+                                Ok(AlarmToolResp::One(alarm_to_summary(&removed)))
+                            })
                     }
                 };
+                if matches!(res, Ok(AlarmToolResp::One(_))) {
+                    self.ui(UiCommand::Alarms(self.d.alarms.list().to_vec()));
+                }
                 let _ = reply.send(res);
             }
             CoreEvent::QuackBrightness(p) => {
@@ -9360,9 +9362,36 @@ mod tests {
             assert_eq!((created.hour, created.minute, created.sunrise_mins), (7, 15, 15));
             let listed = backend.list_alarms();
             assert_eq!(listed.len(), 1);
-            let toggled = backend.toggle_alarm("workout", Some(false)).expect("toggle");
+            let target = |v| quack_agent::AlarmTarget::parse(&v).unwrap();
+            let other = backend
+                .set_alarm(7, 15, 0, Some("Школа".into()), 0, None)
+                .unwrap();
+            assert!(
+                backend
+                    .cancel_alarm(target(serde_json::json!({"id":"07:15"})))
+                    .is_err()
+            );
+            assert!(
+                backend
+                    .toggle_alarm(target(serde_json::json!({"time":"07:15"})), None)
+                    .is_err()
+            );
+            assert!(backend.list_alarms().iter().all(|alarm| alarm.on));
+            let toggled = backend
+                .toggle_alarm(target(serde_json::json!({"id":"workout"})), Some(false))
+                .expect("toggle");
             assert!(!toggled.on);
-            let removed = backend.cancel_alarm("workout").expect("cancel");
+            let selected = backend
+                .cancel_alarm(target(serde_json::json!({
+                    "time":"7:15 AM", "label":"школа"
+                })))
+                .expect("remove the one named alarm");
+            assert_eq!(selected.id, other.id);
+            let removed = backend
+                .cancel_alarm(target(serde_json::json!({
+                    "id":created.id.to_string()
+                })))
+                .expect("cancel");
             assert_eq!(removed.id, created.id);
         });
 

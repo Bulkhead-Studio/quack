@@ -53,8 +53,8 @@ use crate::sounds_pipeline::{
     ReadyPreference, SoundsPipeline, VisualProvider, validate_wav_bytes,
 };
 use crate::state::{
-    AccentPreset, AlarmSummary, AlarmToolBackend, ClockFace, DisplayOrientationSnapshot, FocusMode,
-    HomeAdapter, HomeEntity, LauncherMode, LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS,
+    AccentPreset, AlarmSummary, AlarmTarget, AlarmToolBackend, ClockFace, DisplayOrientationSnapshot,
+    FocusMode, HomeAdapter, HomeEntity, LauncherMode, LayoutProposal, LocaleConfig, MAX_ACTIVE_WAKE_WORDS,
     OrientationMode, SettingsPatch, SettingsStore, SoundPackEntry, SoundsCatalog, TimerStore,
     WakeToolBackend, available_apps, normalize_lang_tag, normalize_wake_sensitivity,
 };
@@ -2328,7 +2328,7 @@ impl QuackRuntime {
             {
                 (None, Some("superseded".into()))
             }
-            Some("music.play") if result.ok && result.output["dispatch"]["started"] == false => {
+            Some("music.play") if result.ok && !crate::duplex::music_play_started(&result.output) => {
                 (None, Some("not_started".into()))
             }
             Some("music.play") if !result.ok && result.output["code"] == "no_confident_match" => {
@@ -4821,13 +4821,17 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let target = extract_timer_or_alarm_target(&args, "alarm.toggle")?;
+                    let target = AlarmTarget::parse(&args).map_err(tool_err)?;
                     let enabled = args
                         .get("enabled")
                         .or_else(|| args.get("on"))
-                        .and_then(Value::as_bool);
+                        .map(|v| {
+                            v.as_bool()
+                                .ok_or_else(|| tool_err("expected boolean alarm state"))
+                        })
+                        .transpose()?;
                     let alarm = if let Some(backend) = c.alarm_backend() {
-                        tokio::task::spawn_blocking(move || backend.toggle_alarm(&target, enabled))
+                        tokio::task::spawn_blocking(move || backend.toggle_alarm(target, enabled))
                             .await
                             .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
                             .map_err(tool_err)?
@@ -4842,9 +4846,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "id": { "type": "string", "description": "Alarm ID, HH:MM time, or label." },
+                "time": { "type": "string" },
+                "label": { "type": "string" },
                 "enabled": { "type": "boolean" }
-            },
-            "required": ["id"]
+            }
         })));
     }
 
@@ -4857,9 +4862,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
-                    let target = extract_timer_or_alarm_target(&args, "alarm.cancel")?;
+                    let target = AlarmTarget::parse(&args).map_err(tool_err)?;
                     let removed = if let Some(backend) = c.alarm_backend() {
-                        tokio::task::spawn_blocking(move || backend.cancel_alarm(&target))
+                        tokio::task::spawn_blocking(move || backend.cancel_alarm(target))
                             .await
                             .map_err(|e| tool_err(format!("alarm worker failed: {e}")))?
                             .map_err(tool_err)?
@@ -4873,9 +4878,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         .with_parameters_schema_value(json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "Alarm ID, HH:MM time, or label." }
-            },
-            "required": ["id"]
+                "id": { "type": "string", "description": "Alarm ID, HH:MM time, or label." },
+                "time": { "type": "string" },
+                "label": { "type": "string" }
+            }
         })));
     }
 
@@ -7099,7 +7105,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 "reason": "media.stop",
                             }));
                         }
-                        crate::music::MusicPlayOwnership::NotStarted => {}
+                        crate::music::MusicPlayOwnership::NotStarted => {
+                            log::info!(event = "music_not_started";
+                                "The provider returned a recording without starting playback");
+                        }
                         crate::music::MusicPlayOwnership::Owned {
                             session_epoch: music_epoch,
                             stop_fence_epoch: stop_epoch,
@@ -7152,7 +7161,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "track": track,
                         "dispatch": dispatch,
                         "now_playing": now_playing,
-                        "quiet_ack": true,
+                        "quiet_ack": dispatch.started,
                     }))
                 }
             },
@@ -11185,6 +11194,13 @@ fn summarize_tool_reply(tool: &str, res: &ToolInvocationResult, lang: &str) -> S
             _ => format!("I can't do that: {msg}"),
         };
     }
+    if crate::duplex::waiting_for_device(&res.output) {
+        return match lang {
+            "he" => "עדיין מחכה לאישור מהמכשיר.".into(),
+            "ru" => "Жду подтверждения от устройства.".into(),
+            _ => "Waiting for the device to confirm.".into(),
+        };
+    }
     if res.output.get("status").and_then(Value::as_str) == Some("confirmation_required") {
         return match lang {
             "he" => "הפעולה הזו דורשת אישור. לאשר?".into(),
@@ -11313,45 +11329,25 @@ pub(crate) fn extract_timer_or_alarm_target(args: &Value, tool: &str) -> Result<
         .ok_or_else(|| tool_err(format!("{tool} requires id, time, or label")))
 }
 
+/// Use the same clock and weekday parsers as alarm.set. Keep distinct
+/// labels, days, tones and sunrise settings distinct within one request.
+pub fn alarm_set_key(args: &Value) -> Option<String> {
+    let (hour, minute) = parse_alarm_time_args(args).ok()?;
+    let days = args
+        .get("days")
+        .map(parse_alarm_days_value)
+        .transpose()
+        .ok()?
+        .unwrap_or(0);
+    let label = args["label"].as_str().unwrap_or_default().trim().to_lowercase();
+    let tone = args["tone"].as_str().unwrap_or_default().trim();
+    let sunrise = args["sunrise_mins"].as_u64().unwrap_or_default().min(30);
+    Some(json!([hour, minute, days, label, tone, sunrise]).to_string())
+}
+
 fn parse_alarm_time_args(args: &Value) -> Result<(u8, u8), AdkError> {
     if let Some(raw_time) = args.get("time").and_then(Value::as_str) {
-        let trimmed = raw_time.trim().to_ascii_lowercase();
-        let (is_am, is_pm, body) = if let Some(s) = trimmed.strip_suffix("am") {
-            (true, false, s.trim())
-        } else if let Some(s) = trimmed.strip_suffix("pm") {
-            (false, true, s.trim())
-        } else {
-            (false, false, trimmed.as_str())
-        };
-        let (hh_s, mm_s) = body
-            .split_once(':')
-            .ok_or_else(|| tool_err(format!("invalid alarm time '{raw_time}', expected HH:MM")))?;
-        let mut h = hh_s
-            .trim()
-            .parse::<u8>()
-            .map_err(|_| tool_err(format!("invalid hour in '{raw_time}'")))?;
-        let m = mm_s
-            .trim()
-            .parse::<u8>()
-            .map_err(|_| tool_err(format!("invalid minute in '{raw_time}'")))?;
-        if is_am {
-            if h == 12 {
-                h = 0;
-            } else if h > 12 {
-                return Err(tool_err(format!("invalid 12h AM hour in '{raw_time}'")));
-            }
-        } else if is_pm {
-            if h == 0 || h > 12 {
-                return Err(tool_err(format!("invalid 12h PM hour in '{raw_time}'")));
-            }
-            if h < 12 {
-                h += 12;
-            }
-        }
-        if h >= 24 || m >= 60 {
-            return Err(tool_err(format!("alarm time out of range: '{raw_time}'")));
-        }
-        return Ok((h, m));
+        return AlarmTarget::time(raw_time).map_err(tool_err);
     }
     let hour = args
         .get("hour")
@@ -11423,27 +11419,6 @@ fn parse_alarm_days_value(val: &Value) -> Result<u8, AdkError> {
     Err(tool_err("alarm days must be a bitmask, string, or day list"))
 }
 
-fn find_standalone_alarm_index(list: &[StandaloneAlarmRecord], query: &str) -> Option<usize> {
-    let q = query.trim();
-    if let Ok(id) = q.parse::<u32>()
-        && let Some(idx) = list.iter().position(|a| a.id == id)
-    {
-        return Some(idx);
-    }
-    if let Some((hh, mm)) = q.split_once(':')
-        && let (Ok(h), Ok(m)) = (hh.trim().parse::<u8>(), mm.trim().parse::<u8>())
-        && let Some(idx) = list.iter().position(|a| a.hour == h && a.minute == m)
-    {
-        return Some(idx);
-    }
-    let needle = q.to_ascii_lowercase();
-    list.iter().position(|a| {
-        a.label
-            .as_deref()
-            .is_some_and(|l| l.trim().to_ascii_lowercase() == needle)
-    })
-}
-
 impl RuntimeContext {
     fn load_standalone_alarms_locked(&self) -> Vec<StandaloneAlarmRecord> {
         let path = self.data_dir.join("alarms.json");
@@ -11500,25 +11475,25 @@ impl RuntimeContext {
 
     fn standalone_alarm_toggle(
         &self,
-        id_or_query: &str,
+        target: &AlarmTarget,
         enabled: Option<bool>,
     ) -> Result<AlarmSummary, String> {
         let _guard = self.standalone_alarms_lock.lock().unwrap();
         let mut list = self.load_standalone_alarms_locked();
-        let idx = find_standalone_alarm_index(&list, id_or_query)
-            .ok_or_else(|| format!("alarm '{id_or_query}' not found"))?;
-        let next = enabled.unwrap_or(!list[idx].on);
-        list[idx].on = next;
+        let idx = target.unique_index(list.iter().map(StandaloneAlarmRecord::to_summary))?;
+        if enabled.is_none() && target.repeat_toggle(list[idx].id) {
+            return Ok(list[idx].to_summary());
+        }
+        list[idx].on = enabled.unwrap_or(!list[idx].on);
         let summary = list[idx].to_summary();
         self.save_standalone_alarms_locked(&list)?;
         Ok(summary)
     }
 
-    fn standalone_alarm_cancel(&self, id_or_query: &str) -> Result<AlarmSummary, String> {
+    fn standalone_alarm_cancel(&self, target: &AlarmTarget) -> Result<AlarmSummary, String> {
         let _guard = self.standalone_alarms_lock.lock().unwrap();
         let mut list = self.load_standalone_alarms_locked();
-        let idx = find_standalone_alarm_index(&list, id_or_query)
-            .ok_or_else(|| format!("alarm '{id_or_query}' not found"))?;
+        let idx = target.unique_index(list.iter().map(StandaloneAlarmRecord::to_summary))?;
         let summary = list.remove(idx).to_summary();
         self.save_standalone_alarms_locked(&list)?;
         Ok(summary)
@@ -12131,6 +12106,16 @@ mod tests {
             assert_eq!(result.output["pending_confirmation"], pending);
             assert_eq!(result.output["observed"]["entity_id"], "light.kitchen");
             assert!(result.output["observed"]["attributes"].get(marker).is_none());
+            for (language, waiting, applied) in [
+                ("en", "Waiting for the device to confirm.", "Done."),
+                ("he", "עדיין מחכה לאישור מהמכשיר.", "בוצע."),
+                ("ru", "Жду подтверждения от устройства.", "Готово."),
+            ] {
+                assert_eq!(
+                    summarize_tool_reply("home.set", &result, language),
+                    if pending { waiting } else { applied }
+                );
+            }
         }
     }
 
@@ -14412,6 +14397,133 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn alarm_voice_followups_reject_ambiguity_and_honor_combined_multilingual_and_12h_targets() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path().to_path_buf())).unwrap();
+
+        let voice = |args: Value| {
+            let rt = &rt;
+            async move { rt.invoke(CallerPrincipal::FamilyVoice, "timer", args).await }
+        };
+
+        // Seed realistic family alarms through the voice facade.
+        let school = voice(json!({
+            "action": "alarm_set",
+            "time": "07:00",
+            "days": "weekdays",
+            "label": "School"
+        }))
+        .await;
+        assert!(school.ok, "{:?}", school.output);
+        let soccer = voice(json!({
+            "action": "alarm_set",
+            "time": "07:00",
+            "days": "weekend",
+            "label": "Soccer"
+        }))
+        .await;
+        assert!(soccer.ok, "{:?}", soccer.output);
+        let soccer_id = soccer.output["alarm"]["id"].as_u64().unwrap();
+
+        let ru_alarm = voice(json!({
+            "action": "alarm_set",
+            "time": "7:15 pm",
+            "label": "Школа"
+        }))
+        .await;
+        assert!(ru_alarm.ok, "{:?}", ru_alarm.output);
+        assert_eq!(ru_alarm.output["alarm"]["hour"], 19);
+        assert_eq!(ru_alarm.output["alarm"]["minute"], 15);
+
+        let he_alarm = voice(json!({
+            "action": "alarm_set",
+            "time": "08:00",
+            "label": "גן ילדים"
+        }))
+        .await;
+        assert!(he_alarm.ok, "{:?}", he_alarm.output);
+
+        // 1. Ambiguous time cancel must refuse rather than silently deleting the first 07:00 alarm.
+        let ambig = voice(json!({ "action": "alarm_cancel", "time": "07:00" })).await;
+        assert!(
+            !ambig.ok,
+            "ambiguous 07:00 cancel should fail: {:?}",
+            ambig.output
+        );
+
+        // 2. Combined time + non-matching label must not silently fall back to the 07:00 School alarm.
+        let wrong_label = voice(json!({
+            "action": "alarm_cancel",
+            "time": "07:00",
+            "label": "Piano"
+        }))
+        .await;
+        assert!(
+            !wrong_label.ok,
+            "mismatched combined time+label should fail: {:?}",
+            wrong_label.output
+        );
+
+        // 3. Combined time + matching label disambiguates and toggles only Soccer, leaving School on.
+        let disambig = voice(json!({
+            "action": "alarm_toggle",
+            "time": "07:00",
+            "label": "Soccer",
+            "enabled": false
+        }))
+        .await;
+        assert!(disambig.ok, "{:?}", disambig.output);
+        assert_eq!(disambig.output["alarm"]["label"], "Soccer");
+        assert_eq!(disambig.output["alarm"]["on"], false);
+
+        let list_after_disambig = voice(json!({ "action": "alarm_list" })).await;
+        let alarms = list_after_disambig.output["alarms"].as_array().unwrap();
+        assert_eq!(alarms.len(), 4);
+        assert!(
+            alarms.iter().any(|a| a["label"] == "School" && a["on"] == true),
+            "School alarm must remain enabled: {alarms:?}"
+        );
+
+        // 4. Russian Unicode case-insensitive label toggle + 12h AM/PM time cancel.
+        let ru_toggle = voice(json!({
+            "action": "alarm_toggle",
+            "label": "школа",
+            "enabled": false
+        }))
+        .await;
+        assert!(ru_toggle.ok, "{:?}", ru_toggle.output);
+        assert_eq!(ru_toggle.output["alarm"]["label"], "Школа");
+        assert_eq!(ru_toggle.output["alarm"]["on"], false);
+
+        let ru_cancel = voice(json!({ "action": "alarm_cancel", "time": "7:15 pm" })).await;
+        assert!(ru_cancel.ok, "{:?}", ru_cancel.output);
+        assert_eq!(ru_cancel.output["cancelled"]["label"], "Школа");
+
+        // 5. Working neighbors: unique Hebrew label, unique EN label, and numeric ID from alarm_list.
+        let he_toggle = voice(json!({
+            "action": "alarm_toggle",
+            "label": "גן ילדים",
+            "enabled": false
+        }))
+        .await;
+        assert!(he_toggle.ok, "{:?}", he_toggle.output);
+        assert_eq!(he_toggle.output["alarm"]["on"], false);
+
+        let en_cancel = voice(json!({ "action": "alarm_cancel", "label": "school" })).await;
+        assert!(en_cancel.ok, "{:?}", en_cancel.output);
+        assert_eq!(en_cancel.output["cancelled"]["label"], "School");
+
+        let id_cancel = voice(json!({ "action": "alarm_cancel", "id": soccer_id })).await;
+        assert!(id_cancel.ok, "{:?}", id_cancel.output);
+        assert_eq!(id_cancel.output["cancelled"]["label"], "Soccer");
+
+        let remaining = voice(json!({ "action": "alarm_list" })).await;
+        let left = remaining.output["alarms"].as_array().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["label"], "גן ילדים");
     }
 
     #[tokio::test]

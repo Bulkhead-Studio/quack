@@ -8,7 +8,9 @@
 mod catalog;
 mod choice;
 
-use crate::voice::room::{Admission, MAX_RECOGNITION_WAIT_MS, admit, recognition_budget_ms};
+use crate::voice::room::{
+    Admission, LOCAL_COMMIT_SILENCE_MS, MAX_RECOGNITION_WAIT_MS, admit, recognition_budget_ms,
+};
 use crate::voice::{
     ToolDefinition, VoiceEvent, VoiceSession, VoiceSessionConfig, WavStats,
     write_and_analyze_pcm16_wav,
@@ -166,8 +168,7 @@ fn spike_frames(pcm: &[u8]) -> impl Iterator<Item = [u8; SPIKE_FRAME_BYTES]> + '
         frame[..chunk.len()].copy_from_slice(chunk);
         frame
     });
-    // Match the Codex pre-roll and let server VAD own commit and response creation.
-    let tail = 1_000u32.div_ceil(SPIKE_FRAME_MS);
+    let tail = LOCAL_COMMIT_SILENCE_MS.div_ceil(SPIKE_FRAME_MS);
     std::iter::repeat_n(silence, (200 / SPIKE_FRAME_MS) as usize)
         .chain(frames)
         .chain(std::iter::repeat_n(silence, tail as usize))
@@ -350,6 +351,7 @@ struct SpikeCapture {
     dialogue: bool,
     choice_only: bool,
     native_ms: Option<u64>,
+    local_lookup_ms: Option<u64>,
     playout_until: Option<Instant>,
     playout_samples: u64,
     followup: bool,
@@ -409,6 +411,7 @@ impl SpikeCapture {
         if snapshot {
             return;
         }
+        self.admission.observe_words(text);
         self.input_transcript.push_str(text);
         if self.partial_word_ms.is_none()
             && self.final_input_text_ms.is_none()
@@ -608,10 +611,23 @@ impl SpikeCapture {
         let wav = matches!(input, SpikeInput::Wav { .. });
         let sent = std::sync::OnceLock::new();
         let dialogue = self.dialogue;
+        let offer_endpoint =
+            dialogue && wav && !self.choice_only && session.backend_name() == "openai-codex-webrtc";
         // Poll upload and receive independently. Cancelling next_event on every PCM
         // tick could lose a partially processed tool batch, and serial replay biases latency.
         let upload = async {
             input.send(session).await?;
+            // The fixture already sent a full second of paced silence. No
+            // reference words, expected action or language enter this signal.
+            if offer_endpoint {
+                session
+                    .commit_audio_guarded(std::sync::Arc::new(|enqueue| {
+                        enqueue()?;
+                        Ok(true)
+                    }))
+                    .await
+                    .map_err(|_| "pcm_send_failed")?;
+            }
             let _ = sent.set(Instant::now());
             Ok::<(), String>(())
         };
@@ -696,6 +712,25 @@ impl SpikeCapture {
                         self.native_ms.get_or_insert(ms);
                         if !self.choice_only {
                             self.observe_admission(true, ms);
+                        }
+                    }
+                    VoiceEvent::InputLocalLookup => {
+                        if self.admission == Admission::Pending
+                            && !self.word_game.awaiting_cue()
+                            && !self.choice_only
+                            && self.response_started_ms.is_none()
+                        {
+                            let spoken = ["en".to_owned(), "he".to_owned(), "ru".to_owned()];
+                            self.admission = Admission::local_lookup(
+                                &self.input_transcript,
+                                &spoken,
+                                self.followup,
+                                self.awaiting_answer,
+                            );
+                            if self.admission == Admission::LocalLookup {
+                                self.local_lookup_ms = Some(ms);
+                                self.granted_ms = Some(ms);
+                            }
                         }
                     }
                     VoiceEvent::AudioPcm24k(chunk) if !chunk.is_empty() => {
@@ -801,6 +836,22 @@ impl SpikeCapture {
                         };
                         let mut record = record;
                         let mut arguments = arguments;
+                        if self.admission.conflicts_with_lookup(
+                            &self.input_transcript,
+                            &name,
+                            &arguments,
+                        ) {
+                            self.tool_calls.push(record);
+                            session
+                                .send_tool_response(
+                                    &call_id,
+                                    &name,
+                                    json!({"ok":false,"error":"lookup_mismatch"}),
+                                )
+                                .await
+                                .map_err(|_| "tool_reply_failed")?;
+                            continue;
+                        }
                         if self.dialogue
                             && name == "youtube"
                             && arguments["action"] == "play"
@@ -849,6 +900,7 @@ impl SpikeCapture {
                                 &name,
                                 &mut applied,
                                 &self.input_transcript,
+                                Some(last_played_subject),
                             );
                         }
                         if dialogue
@@ -870,16 +922,21 @@ impl SpikeCapture {
                                 .apply(&mut arguments, expected_query, &mut record)
                                 .map_err(|_| "fixture_setup_failed")?;
                             if decision == crate::voice::spoken::Decision::Corrected {
-                                let mut resolved = json!({});
-                                sounds
-                                    .apply(&mut applied, expected_query, &mut resolved)
-                                    .map_err(|_| "fixture_setup_failed")?;
-                                record["effective_query_match"] = resolved["sound_match"].clone();
+                                if applied["action"] == "play" {
+                                    let mut resolved = json!({});
+                                    sounds
+                                        .apply(&mut applied, expected_query, &mut resolved)
+                                        .map_err(|_| "fixture_setup_failed")?;
+                                    record["effective_query_match"] = resolved["sound_match"].clone();
+                                } else if let Some(expected) = expected_query {
+                                    record["effective_query_match"] =
+                                        json!(spike_query_matches(expected, last_played_subject));
+                                }
                             }
                         }
                         if decision == crate::voice::spoken::Decision::Corrected {
                             arguments = applied;
-                            if name == "music" {
+                            if matches!(name.as_str(), "music" | "sounds") {
                                 record["applied_action"] = arguments["action"].clone();
                             }
                             if name == "timer" {
@@ -924,6 +981,12 @@ impl SpikeCapture {
                             );
                         }
                         if self.dialogue {
+                            self.admission.confirm_reading(
+                                &self.input_transcript,
+                                &name,
+                                &arguments,
+                                &mock,
+                            );
                             if name == "sounds" {
                                 record["applied_lang"] = mock["reply_lang"].clone();
                                 if let Some(sounds) = &self.sounds
@@ -1560,6 +1623,7 @@ pub async fn replay(
             ..Default::default()
         };
         let deadline = Duration::from_millis(audio_ms + 20_000);
+        let timers_before = timers.list();
         let prompt_count = session.device_prompt_count();
         let turn_started = Instant::now();
         let result = tokio::time::timeout(
@@ -1614,6 +1678,8 @@ pub async fn replay(
             "premature": capture.premature_turn_completes, "quiet":capture.silent_observation,
             "complete":capture.turn_complete_at.is_some(), "error":error,
         });
+        report["local_lookup_ms"] = json!(capture.local_lookup_ms);
+        report["timer_changed"] = json!(timers_before != timers.list());
         capture.tool_speech.finish();
         report["tool_speech"] = Value::Bool(capture.tool_speech.blocked());
         turns.push(report);
@@ -1636,6 +1702,52 @@ mod spike_tests {
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn dialogue_silence_can_release_a_reading_without_a_provider_endpoint() {
+        let tools = vec![ToolDefinition::new("clock_now")];
+        let (session, wire, _context, _audio) =
+            crate::voice_openai_codex::tests::codex_channel_with_prompts(
+                "offline".into(),
+                tools.clone(),
+                true,
+            )
+            .await;
+        let mut cap = SpikeCapture {
+            dialogue: true,
+            ..Default::default()
+        };
+        let pcm = [1, 8].repeat(3200);
+        let input = SpikeInput::Wav {
+            pcm: &pcm,
+            tools: &tools,
+            expected_query: None,
+        };
+        let mut subject = String::new();
+        let sender = async {
+            tokio::time::sleep(Duration::from_millis(420)).await;
+            wire.send(vec![
+                r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
+            ])
+            .await
+            .unwrap();
+        };
+        let run = cap.run(&session, input, Instant::now(), &mut subject);
+        let (_, measured) = tokio::join!(sender, tokio::time::timeout(Duration::from_secs(5), run));
+        measured.expect("no answer after the silent tail").unwrap();
+        assert_eq!(cap.tool_calls.len(), 1);
+        assert_eq!(cap.tool_calls[0]["name"], "clock_now");
+        assert!(cap.first_tool_ms.is_some_and(|ms| ms >= 1380));
+        assert!(
+            cap.local_lookup_ms
+                .is_some_and(|at| Some(at) <= cap.first_tool_ms)
+        );
+        assert_eq!(cap.admission.label(), "local_lookup");
+        assert!(cap.native_ms.is_none() && cap.end_of_speech_ms.is_none());
+        assert_eq!(cap.input_finals, 0);
+        assert!(cap.response_released && cap.voiced_ms > 60);
+        session.close().await.unwrap();
+    }
 
     #[test]
     fn barge_in_must_overlap_admitted_speech_and_have_a_following_turn() {

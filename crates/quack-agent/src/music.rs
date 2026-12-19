@@ -7857,6 +7857,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spoken_collaborators_select_the_recording_and_preserve_the_current_song_on_a_miss() {
+        for (title, credit, spoken, wrong) in [
+            ("Morning", "Ida May & Jules", "Morning by Ida May and Jules", "Morning by Ida May and June"),
+            ("עננים", "גל, ורד", "עננים של גל וורד", "עננים של גל ודנה"),
+            ("Весна", "Лена & Марк", "Весна в исполнении Марк и Лена", "Весна от Лена и Ян"),
+            ("אור", "שחר & River", "אור של שחר ו-River", "אור של שחר ו-Rivers"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let service = offline_catalog(dir.path(), vec![
+                catalog_track("qkCover0001", &format!("{title} (Cover)"), credit),
+                catalog_track("qkOther0001", title, &format!("{credit} Orchestra")),
+                catalog_track("qkRight0001", title, credit),
+            ]);
+            let (track, dispatch, state) = service.play(spoken, None, None).await.unwrap();
+            assert!(dispatch.started && state.playing);
+            assert_eq!(track.track_id, "qkRight0001", "{spoken}");
+            assert_eq!(state.track_id.as_deref(), Some(track.track_id.as_str()));
+            let epoch = service.playback_session_epoch();
+            assert_eq!(service.play(wrong, None, None).await.unwrap_err(), MusicError::NoConfidentMatch);
+            assert_eq!(service.playback_session_epoch(), epoch);
+            assert_eq!(service.now_playing().track_id, state.track_id);
+        }
+    }
+
+    #[tokio::test]
     async fn play_joins_an_already_started_prefetch_before_querying_again() {
         let dir = tempfile::tempdir().unwrap();
         let song = catalog_track("qkRight0001", "Lantern", "Mira Vale");

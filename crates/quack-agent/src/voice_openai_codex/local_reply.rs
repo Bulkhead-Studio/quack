@@ -8,37 +8,9 @@
 pub(super) mod timer;
 
 use super::{BrainFunctionCall, BrainStepOutput, RECOVERY_BRAIN_NOTE, normalize_utterance_key};
+use crate::voice::lookup::{Language, Question};
 use crate::voice::spoken::final_sound;
 use serde_json::{Value, json};
-
-#[derive(Clone, Copy)]
-enum Language {
-    English,
-    Hebrew,
-    Russian,
-}
-
-impl Language {
-    fn select(self, options: [&'static str; 3]) -> &'static str {
-        options[match self {
-            Self::English => 0,
-            Self::Hebrew => 1,
-            Self::Russian => 2,
-        }]
-    }
-
-    fn reply_language(self, data: &Value) -> Option<Self> {
-        match data.get("reply_lang") {
-            None => Some(self),
-            Some(tag) => match tag.as_str()? {
-                "en" => Some(Self::English),
-                "he" => Some(Self::Hebrew),
-                "ru" => Some(Self::Russian),
-                _ => None,
-            },
-        }
-    }
-}
 
 fn user_text(item: &Value) -> Option<&str> {
     if item["role"] != "user" {
@@ -179,15 +151,30 @@ pub(super) fn exact_media(request: &str) -> bool {
     crate::voice::spoken::transport(request).is_some() || recording(request).is_some()
 }
 
-/// A verified device action can finish before its ASR. Only an independently
-/// streamed playback request may replace a cumulative final, and the two
-/// streams must account for every word in that final.
+/// A device receipt may precede final transcription. Retain the settled
+/// prefix for one following request, even when its stream has already moved
+/// into a native handoff. Never use a model paraphrase as proof of speech.
 #[derive(Default)]
-pub(super) struct PlaybackBoundary(Option<(std::time::Instant, String)>);
+pub(super) struct SettledInput {
+    previous: Option<(std::time::Instant, String)>,
+    delegated: String,
+}
 
-impl PlaybackBoundary {
+impl SettledInput {
+    pub fn handoff(&mut self, input: &super::PendingUserTranscript) {
+        if self.previous.is_some()
+            && self.delegated.is_empty()
+            && input.streaming()
+            && input.text.len() <= 512
+        {
+            self.delegated.clone_from(&input.text);
+        } else {
+            *self = Self::default();
+        }
+    }
+
     pub fn settle(&mut self, calls: &[(String, String, Value)], asr: &str) -> bool {
-        self.0 = None;
+        *self = Self::default();
         let [(_, name, result)] = calls else {
             return false;
         };
@@ -212,28 +199,45 @@ impl PlaybackBoundary {
     }
 
     pub fn remember(&mut self, asr: &str) {
-        self.0 = (asr.len() <= 512 && asr.split_whitespace().count() >= 2)
+        // Both requests can settle before the final reporting them together.
+        // Keep the original prefix and its independently observed successor.
+        if !self.delegated.is_empty() && normalize_utterance_key(&self.delegated) == asr {
+            return;
+        }
+        self.delegated.clear();
+        self.previous = (asr.len() <= 512 && asr.split_whitespace().count() >= 2)
             .then(|| (std::time::Instant::now(), asr.to_owned()));
     }
 
     pub fn current(&self, cumulative: &str, stream: &str) -> Option<String> {
-        let (at, previous) = self.0.as_ref()?;
+        let (at, previous) = self.previous.as_ref()?;
         if at.elapsed() > std::time::Duration::from_secs(12)
             || cumulative.len() > 1024
-            || stream.len() > 512
-            || cumulative.contains(['?', '"', '“', '”', '«', '»', ';'])
+            || self.delegated.len() + stream.len() > 512
+            || cumulative.contains(['"', '“', '”', '«', '»', ';'])
         {
             return None;
         }
+        let streamed = format!("{}{stream}", self.delegated);
+        let stream = streamed.trim();
+        let fresh = normalize_utterance_key(stream);
         let full = normalize_utterance_key(cumulative);
-        let rest = full.strip_prefix(previous)?.strip_prefix(' ')?;
-        let stream = stream.trim();
-        if rest != normalize_utterance_key(stream) {
+        let lookup = Question::parse(&fresh).is_some();
+        let exact = full.strip_prefix(previous).and_then(|s| s.strip_prefix(' ')) == Some(&fresh);
+        // An ASR final can render spoken numbers as digits. Only a complete
+        // equivalent timer and an independently heard read-only question
+        // can use semantic equality. Playback still requires every word.
+        let same_timer = || {
+            cumulative.trim_end().strip_suffix(stream).is_some_and(|prefix| {
+                prefix.ends_with(char::is_whitespace) && timer::same_command(previous, prefix.trim_end())
+            })
+        };
+        if !exact && !(lookup && same_timer()) {
             return None;
         }
         let sound =
             !cumulative.contains(['\'', '‘', '’', '„', '‹', '›']) && final_sound(stream).is_some();
-        (sound || exact_media(stream)).then(|| stream.to_owned())
+        (lookup || (!cumulative.contains('?') && (sound || exact_media(stream)))).then(|| stream.to_owned())
     }
 }
 
@@ -269,89 +273,6 @@ fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str
         }
     }
     Some((name, args))
-}
-
-fn simple_lookup(key: &str) -> Option<(&'static str, Language)> {
-    let key = ["actually ", "and ", "please ", "רגע ", "подожди ", "а "]
-        .iter()
-        .find_map(|s| key.strip_prefix(*s))
-        .unwrap_or(key);
-    let key = key.strip_suffix(" please").unwrap_or(key);
-    use Language::*;
-    Some(match key {
-        "what time is it"
-        | "what time is it now"
-        | "what s the time"
-        | "tell me the time"
-        | "what is the time"
-        | "what s the time now"
-        | "what is the current time"
-        | "what time is it right now"
-        | "tell me what time it is" => ("clock_now", English),
-        "מה השעה" | "מה השעה עכשיו" | "תגיד לי מה השעה" | "כמה השעה" => {
-            ("clock_now", Hebrew)
-        }
-        "который час"
-        | "сколько времени"
-        | "сколько сейчас времени"
-        | "который сейчас час"
-        | "скажи сколько времени"
-        | "сколько время" => ("clock_now", Russian),
-        "what s the temperature"
-        | "what is the temperature"
-        | "what s the temperature outside"
-        | "what is the temperature outside"
-        | "how warm is it outside"
-        | "how hot is it outside"
-        | "how cold is it outside"
-        | "what s the current temperature" => ("weather", English),
-        "מה הטמפרטורה בחוץ"
-        | "מה הטמפרטורה"
-        | "כמה מעלות"
-        | "כמה מעלות עכשיו"
-        | "כמה מעלות בחוץ"
-        | "וכמה מעלות בחוץ" => ("weather", Hebrew),
-        "сколько градусов на улице"
-        | "сколько градусов сейчас"
-        | "сколько сейчас градусов"
-        | "какая температура на улице"
-        | "сколько градусов" => ("weather", Russian),
-        _ => return None,
-    })
-}
-
-fn format_clock(data: &Value, language: Language) -> Option<String> {
-    let (hour, minute) = data["time_24h"].as_str()?.split_once(':')?;
-    if hour.len() != 2
-        || minute.len() != 2
-        || !hour
-            .bytes()
-            .chain(minute.bytes())
-            .all(|b| b.is_ascii_digit())
-        || hour.parse::<u8>().ok()? > 23
-        || minute.parse::<u8>().ok()? > 59
-    {
-        return None;
-    }
-    let prefix = language.select(["It's", "השעה", "Сейчас"]);
-    Some(format!("{prefix} {}:{minute}.", hour.parse::<u8>().ok()?))
-}
-
-fn format_temperature(data: &Value, language: Language) -> Option<String> {
-    if data["available"] != true || data["is_home"] != true {
-        return None;
-    }
-    let temperature = data["temperature"].as_f64()?;
-    if !(-150.0..=180.0).contains(&temperature) {
-        return None;
-    }
-    let unit = match data["unit"].as_str()? {
-        "°C" => "°C",
-        "°F" => "°F",
-        _ => return None,
-    };
-    let prefix = language.select(["It's", "בחוץ", "На улице"]);
-    Some(format!("{prefix} {}{unit}.", temperature.round() as i32))
 }
 
 pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOutput> {
@@ -390,36 +311,21 @@ pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOu
         let text = if name == "timer" {
             timer::set_ack(request, &args, &data)?
         } else {
-            let (tool, lang) = simple_lookup(&key)?;
-            if name != tool {
-                return None;
-            }
-            let language = lang.reply_language(&data)?;
-            match tool {
-                "clock_now" if args == json!({}) => format_clock(&data, language)?,
-                "weather" if args == json!({"action":"get"}) => {
-                    format_temperature(&data, language)?
-                }
-                _ => return None,
-            }
+            let question = Question::parse(&key)?;
+            question.matches(name, &args).then_some(())?;
+            question.read(&data)?.caption()
         };
         return Some(BrainStepOutput {
             spoken_text: text,
             ..Default::default()
         });
     }
-    let (name, arguments) = if let Some((name, _)) = simple_lookup(&key) {
+    let (name, arguments) = if let Some(question) = Question::parse(&key) {
+        let name = question.name();
         if !declared(name) {
             return None;
         }
-        (
-            name,
-            if name == "weather" {
-                json!({"action":"get"})
-            } else {
-                json!({})
-            },
-        )
+        (name, question.arguments())
     } else {
         media_call(request, &key, tools)?
     };
@@ -438,11 +344,13 @@ fn single_call(name: &str, arguments: Value) -> BrainStepOutput {
     }
 }
 
-/// Only the pump owns timer identity and handles receipts. The asynchronous
-/// first step can wait for final speech, but cannot change session state.
-pub(super) struct TimerHandoff {
-    pub turn: Option<timer::Turn>,
+/// A final can revise a pending question, sound follow-up or timer.
+/// Only effects wait for the revision window. Lookups are read-only.
+pub(super) struct LocalHandoff {
+    pub timer: Option<timer::Turn>,
+    pub question: Option<Question>,
     pending: Option<tokio::sync::oneshot::Sender<BrainStepOutput>>,
+    sound: Option<SoundFocus>,
 }
 
 pub(super) struct FirstStep {
@@ -450,7 +358,7 @@ pub(super) struct FirstStep {
     revision: Option<tokio::sync::oneshot::Receiver<BrainStepOutput>>,
 }
 
-impl TimerHandoff {
+impl LocalHandoff {
     pub fn begin(
         focus: &mut timer::Focus,
         tools: &[Value],
@@ -460,8 +368,10 @@ impl TimerHandoff {
         let native_or_final = turn.as_ref().map(|t| t.step.clone());
         (
             Self {
-                turn,
+                timer: turn,
+                question: admitted.and_then(|s| Question::parse(&normalize_utterance_key(s))),
                 pending: None,
+                sound: None,
             },
             FirstStep {
                 native_or_final,
@@ -472,6 +382,7 @@ impl TimerHandoff {
 
     pub fn native(
         focus: &mut timer::Focus,
+        sound: &mut SoundFocus,
         tools: &[Value],
         request: &str,
         explicit_request: bool,
@@ -479,7 +390,20 @@ impl TimerHandoff {
     ) -> (Self, FirstStep) {
         let admitted = (explicit_request || input.explicit_final).then_some(request);
         let (mut handoff, mut first) = Self::begin(focus, tools, admitted);
-        if input.streaming() && timer::is_command(request) {
+        // The provider may delegate and never send a final. A complete
+        // matching speech stream can confirm a replay, never a new subject.
+        let agreed = input.streaming() && explicit_request && sound.agrees(request, &input.text);
+        let proposal = if input.streaming() && !agreed {
+            None
+        } else {
+            admitted
+        };
+        let previous = sound.clone();
+        first = first.with_sound(sound, proposal, tools);
+        if agreed && first.native_or_final.is_some() && handoff.timer.is_none() {
+            handoff.sound = Some(previous);
+        }
+        if input.streaming() && (timer::is_command(request) || handoff.sound.is_some()) {
             let (tx, rx) = tokio::sync::oneshot::channel();
             handoff.pending = Some(tx);
             first.revision = Some(rx);
@@ -488,7 +412,20 @@ impl TimerHandoff {
     }
 
     pub fn active(&self) -> bool {
-        self.turn.is_some() || self.pending.as_ref().is_some_and(|tx| !tx.is_closed())
+        self.question.is_some()
+            || self.timer.is_some()
+            || self.pending.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
+    pub fn revised(&self, request: &str, text: &str) -> bool {
+        if let Some(q) = self.question {
+            return Question::parse(&normalize_utterance_key(text)) != Some(q);
+        }
+        self.active()
+            && !match self.sound.as_ref() {
+                Some(focus) => focus.agrees(request, text),
+                None => timer::same_command(request, text),
+            }
     }
 
     pub fn accept_final(&mut self, focus: &mut timer::Focus, tools: &[Value], text: &str) {
@@ -497,12 +434,13 @@ impl TimerHandoff {
         };
         // A matching final releases the native proposal by dropping its sender.
         // An ID-only handoff needs affirmative final words to supply a proposal.
-        if self.turn.is_none()
+        if self.timer.is_none()
+            && self.sound.is_none()
             && !tx.is_closed()
             && let Some(turn) = focus.delegate(text, tools)
             && tx.send(turn.step.clone()).is_ok()
         {
-            self.turn = Some(turn);
+            self.timer = Some(turn);
         }
     }
 }
@@ -510,77 +448,21 @@ impl TimerHandoff {
 /// Only the immediately preceding successful presentation can authorize a
 /// short repeat. A new topic, interruption, timeout or attempted handoff
 /// consumes this evidence. Never infer a subject from conversation history.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct SoundFocus {
     since: Option<std::time::Instant>,
     // Only a canonical built-in matched from the last playback receipt.
     subject: Option<&'static str>,
 }
 
-fn followup(text: &str, subject: Option<&str>) -> Option<(&'static str, &'static str)> {
-    if text.len() > 128 || text.contains(['?', '"', '“', '”', '«', '»']) {
-        return None;
-    }
-    let key = normalize_utterance_key(text);
-    Some(match key.as_str() {
-        "again" | "again please" | "play it again" | "one more time" | "replay that sound" => {
-            ("replay", "en")
-        }
-        "עוד פעם" | "עוד פעם בבקשה" | "שוב" | "תשמיע שוב" => {
-            ("replay", "he")
-        }
-        "ещё раз" | "еще раз" | "ещё раз пожалуйста" | "еще раз пожалуйста" | "повтори" => {
-            ("replay", "ru")
-        }
-        "a different one" | "a different version" | "try a different one" => ("different", "en"),
-        "אחד אחר" | "גרסה אחרת" => ("different", "he"),
-        "другой вариант" | "другую версию" => ("different", "ru"),
-        _ => {
-            // "Same animal" constrains a new recording to the confirmed
-            // subject. A changed noun needs ordinary resolution.
-            let parts: Vec<_> = key.split_whitespace().collect();
-            let (noun, lang) = match parts.as_slice() {
-                ["the", "same", noun, rest @ ..] | ["same", noun, rest @ ..]
-                    if matches!(
-                        rest,
-                        ["but", "a", "different", "recording" | "take" | "version"]
-                            | ["a", "different", "recording" | "take" | "version"]
-                            | ["different", "recording" | "take" | "version"]
-                    ) =>
-                {
-                    (*noun, "en")
-                }
-                ["אותו" | "אותה", noun, rest @ ..]
-                    if matches!(
-                        rest,
-                        ["אבל", "הקלטה" | "גרסה", "אחרת"]
-                            | ["הקלטה" | "גרסה", "אחרת"]
-                            | ["אבל", "צליל", "אחר"]
-                    ) =>
-                {
-                    (*noun, "he")
-                }
-                ["та" | "тот" | "то", "же", noun, rest @ ..]
-                    if matches!(
-                        rest,
-                        ["но", "другая", "запись" | "версия"]
-                            | ["другая", "запись" | "версия"]
-                            | ["но", "другой", "звук"]
-                    ) =>
-                {
-                    (*noun, "ru")
-                }
-                _ => return None,
-            };
-            if crate::sounds_pipeline::builtin_sound_subject(noun)? != subject? {
-                return None;
-            }
-            ("different", lang)
-        }
-    })
-}
-
 impl SoundFocus {
+    fn agrees(&self, request: &str, stream: &str) -> bool {
+        use crate::voice::spoken::sound_followup;
+        self.since.is_some()
+            && sound_followup(request, self.subject)
+                .is_some_and(|target| sound_followup(stream, self.subject) == Some(target))
+    }
+
     pub fn confirmed(&mut self, presentation: &Value) {
         self.since = Some(std::time::Instant::now());
         self.subject = presentation["pack_id"]
@@ -590,7 +472,9 @@ impl SoundFocus {
     }
 
     pub fn observe(&mut self, request: &str) {
-        if self.since.is_some() && !request.is_empty() && followup(request, self.subject).is_none()
+        if self.since.is_some()
+            && !request.is_empty()
+            && crate::voice::spoken::sound_followup(request, self.subject).is_none()
         {
             *self = Self::default();
         }
@@ -601,7 +485,7 @@ impl SoundFocus {
         if focus.since?.elapsed() >= super::SOUND_FOLLOWUP_WINDOW {
             return None;
         }
-        let (action, lang) = followup(request?, focus.subject)?;
+        let (action, lang) = crate::voice::spoken::sound_followup(request?, focus.subject)?;
         let schema = &tools
             .iter()
             .find(|t| t["name"] == "sounds" && t["type"] == "function")?["parameters"];
@@ -1187,8 +1071,49 @@ mod tests {
 }
 
 #[test]
+fn settled_timer_accepts_digits_in_a_late_final_only_before_a_verified_question() {
+    for (spoken, digits, other, fresh) in [
+        (
+            "Set a timer for three minutes.",
+            "Set a timer for 3 minutes.",
+            "Set a timer for 30 minutes.",
+            "How cold is it outside?",
+        ),
+        (
+            "תפעיל טיימר לשלוש דקות.",
+            "תפעיל טיימר ל-3 דקות.",
+            "תפעיל טיימר ל-3 שעות.",
+            "מה השעה?",
+        ),
+        (
+            "Поставь таймер на три минуты.",
+            "Поставь таймер на 3 минуты.",
+            "Поставь таймер на 2 минуты.",
+            "А сколько градусов на улице?",
+        ),
+    ] {
+        let mut boundary = SettledInput::default();
+        boundary.remember(&normalize_utterance_key(spoken));
+        let merged = format!("{digits} {fresh}");
+        assert_eq!(boundary.current(&merged, fresh).as_deref(), Some(fresh));
+        assert!(boundary.current(&merged, "").is_none());
+        assert!(boundary.current(&format!("{other} {fresh}"), fresh).is_none());
+        assert!(
+            boundary
+                .current(&format!("{digits} more {fresh}"), fresh)
+                .is_none()
+        );
+        assert!(
+            boundary
+                .current(&format!("{digits} Pause the music."), "Pause the music.")
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn cumulative_timer_and_sound_require_both_complete_streams() {
-    let mut boundary = PlaybackBoundary::default();
+    let mut boundary = SettledInput::default();
     for (prior, fresh) in [
         (
             "תפעיל טיימר ל-3 דקות. לא, בעצם 4 דקות.",
@@ -1231,7 +1156,7 @@ fn cumulative_timer_and_sound_require_both_complete_streams() {
 
 #[test]
 fn cumulative_transcripts_require_a_verified_action_and_an_agreeing_new_stream() {
-    let mut boundary = PlaybackBoundary::default();
+    let mut boundary = SettledInput::default();
     let prior = "play green sea by red hill";
     let merged = "Play Green Sea by Red Hill. Pause the music.";
     for rejected in [
@@ -1284,6 +1209,6 @@ fn cumulative_transcripts_require_a_verified_action_and_an_agreeing_new_stream()
             )
             .is_some()
     );
-    boundary.0.as_mut().unwrap().0 -= std::time::Duration::from_secs(13);
+    boundary.previous.as_mut().unwrap().0 -= std::time::Duration::from_secs(13);
     assert!(boundary.current(merged, "Pause the music.").is_none());
 }

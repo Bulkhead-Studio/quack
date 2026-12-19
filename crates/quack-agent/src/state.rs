@@ -572,6 +572,116 @@ pub struct AlarmSummary {
     pub tone: Option<String>,
 }
 
+/// Every supplied selector must describe the same alarm. Selection runs under
+/// the owning store's lock or on the core event loop, in the mutation itself.
+#[derive(Debug, Clone)]
+pub struct AlarmTarget {
+    selectors: Vec<AlarmSelector>,
+    toggled: Option<AlarmToggles>,
+}
+
+pub(crate) type AlarmToggles = std::sync::Arc<Mutex<BTreeSet<u32>>>;
+
+#[derive(Debug, Clone)]
+enum AlarmSelector {
+    Id(u32),
+    Time(u8, u8),
+    Label(String),
+}
+
+impl AlarmTarget {
+    pub(crate) fn time(raw: &str) -> Result<(u8, u8), String> {
+        let raw = raw.trim().to_ascii_lowercase();
+        let (clock, pm) = match raw.strip_suffix("am") {
+            Some(t) => (t, Some(false)),
+            None => raw
+                .strip_suffix("pm")
+                .map_or((raw.as_str(), None), |t| (t, Some(true))),
+        };
+        let (h, m) = clock.split_once(':').ok_or("expected alarm time HH:MM")?;
+        let hour = h.trim().parse::<u8>().map_err(|_| "invalid alarm hour")?;
+        let minute = m.trim().parse::<u8>().map_err(|_| "invalid alarm minute")?;
+        let hour = match pm {
+            Some(pm) if (1..=12).contains(&hour) => hour % 12 + if pm { 12 } else { 0 },
+            None if hour < 24 => hour,
+            _ => return Err("invalid alarm hour".into()),
+        };
+        if minute >= 60 {
+            return Err("invalid alarm minute".into());
+        }
+        Ok((hour, minute))
+    }
+
+    pub fn parse(args: &Value) -> Result<Self, String> {
+        let mut selectors = Vec::new();
+        for key in ["id", "time", "label"] {
+            let Some(value) = args.get(key) else { continue };
+            if key == "id"
+                && let Some(id) = value.as_u64()
+            {
+                selectors.push(AlarmSelector::Id(
+                    u32::try_from(id).map_err(|_| "invalid alarm ID")?,
+                ));
+                continue;
+            }
+            let text = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid alarm selector")?;
+            // The granular ID slot also accepts a time or a label. Explicit
+            // labels such as "1" are always labels, even when an ID exists.
+            selectors.push(if key == "id" && text.bytes().all(|b| b.is_ascii_digit()) {
+                AlarmSelector::Id(text.parse().map_err(|_| "invalid alarm ID")?)
+            } else if key == "time" || (key == "id" && text.contains(':')) {
+                let (h, m) = Self::time(text)?;
+                AlarmSelector::Time(h, m)
+            } else {
+                AlarmSelector::Label(text.to_lowercase())
+            });
+        }
+        if selectors.is_empty() {
+            return Err("alarm requires id, time, or label".into());
+        }
+        let toggled = crate::voice_memory::CURRENT_REQUEST
+            .try_with(|r| r.alarm_toggles.clone())
+            .ok();
+        Ok(Self { selectors, toggled })
+    }
+
+    /// Call under the mutation lock, after resolving all selectors. A retry
+    /// can name the same alarm by label, time or ID, even in a parallel batch.
+    pub fn repeat_toggle(&self, id: u32) -> bool {
+        let duplicate = self
+            .toggled
+            .as_ref()
+            .is_some_and(|seen| !seen.lock().unwrap().insert(id));
+        if duplicate {
+            log::info!(event = "quack_alarm_toggle_retry"; "Kept the previously toggled alarm state");
+        }
+        duplicate
+    }
+
+    pub fn unique_index(&self, alarms: impl Iterator<Item = AlarmSummary>) -> Result<usize, String> {
+        let mut matches = alarms.enumerate().filter(|(_, alarm)| {
+            self.selectors.iter().all(|key| match key {
+                AlarmSelector::Id(id) => alarm.id == *id,
+                AlarmSelector::Time(h, m) => (alarm.hour, alarm.minute) == (*h, *m),
+                AlarmSelector::Label(label) => alarm
+                    .label
+                    .as_deref()
+                    .is_some_and(|s| s.trim().to_lowercase() == *label),
+            })
+        });
+        let (index, _) = matches.next().ok_or("no alarm matches that request")?;
+        if matches.next().is_some() {
+            log::info!(event = "quack_alarm_ambiguous"; "Declined a change matching multiple alarms");
+            return Err("multiple alarms match. Ask which alarm to change.".into());
+        }
+        Ok(index)
+    }
+}
+
 /// Narrow backend trait connecting `quack-agent` `alarm.*` tools to `quack` core alarms.
 pub trait AlarmToolBackend: Send + Sync {
     fn list_alarms(&self) -> Vec<AlarmSummary>;
@@ -586,10 +696,10 @@ pub trait AlarmToolBackend: Send + Sync {
     ) -> Result<AlarmSummary, String>;
     fn toggle_alarm(
         &self,
-        id_or_query: &str,
+        target: AlarmTarget,
         enabled: Option<bool>,
     ) -> Result<AlarmSummary, String>;
-    fn cancel_alarm(&self, id_or_query: &str) -> Result<AlarmSummary, String>;
+    fn cancel_alarm(&self, target: AlarmTarget) -> Result<AlarmSummary, String>;
 }
 
 fn default_wake_sensitivity() -> String {
@@ -2081,7 +2191,7 @@ impl SettingsStore {
 }
 
 /// A local on-device timer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalTimer {
     pub id: String,
     pub label: String,

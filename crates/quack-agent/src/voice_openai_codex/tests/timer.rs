@@ -460,3 +460,157 @@ async fn loopback_timer_native_cannot_erase_a_label_or_execute_a_game_cue() {
     assert_eq!(rt.ctx.timers.list().len(), 1);
     peer.session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_settled_timer_cannot_run_again_inside_a_delegated_question() {
+    // The peer accepts a timer before its user final, delegates the *next*
+    // question, then emits one user final spanning both utterances.
+    macro_rules! scenario {
+        ($prior:literal, $fresh:literal, $answer:literal) => {
+            (
+                concat!(
+                    r#"{"type":"session.input_transcript.delta","delta":""#,
+                    $prior,
+                    r#""}"#
+                ),
+                concat!(
+                    r#"{"type":"session.delegation.created","delegation":{"id":"first","request":""#,
+                    $prior,
+                    r#""}}"#
+                ),
+                concat!(
+                    r#"{"type":"session.input_transcript.delta","delta":""#,
+                    $fresh,
+                    r#""}"#
+                ),
+                concat!(
+                    r#"{"type":"session.delegation.created","delegation":{"id":"second","request":""#,
+                    $fresh,
+                    r#""}}"#
+                ),
+                concat!(
+                    r#"{"type":"turn.done","turn":{"role":"user","transcript":""#,
+                    $prior,
+                    " ",
+                    $fresh,
+                    r#""}}"#
+                ),
+                $fresh,
+                $answer,
+            )
+        };
+    }
+    let tools_dir = tempfile::tempdir().unwrap();
+    let (_, tools) = build_prod_facade_spike_config(tools_dir.path()).unwrap();
+    for ((delta, set, words, question, combined, expected, response), unit, local) in [
+        scenario!(
+            "Set a timer for three minutes.",
+            "And how warm is it outside?",
+            "It's 24°C."
+        ),
+        scenario!("תפעיל טיימר לשלוש דקות.", "וכמה מעלות בחוץ?", "בחוץ 24°C."),
+        scenario!(
+            "Поставь таймер на три минуты.",
+            "А сколько градусов на улице?",
+            "На улице 24°C."
+        ),
+    ]
+    .into_iter()
+    .flat_map(|row| [(row, "°C", false), (row, "°F", false), (row, "°C", true)])
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path());
+        let (session, wire, replies, _audio) =
+            codex_channel_with_prompts("offline".into(), tools.clone(), true).await;
+        let mut peer = Peer {
+            session,
+            wire,
+            replies,
+        };
+        assert!(matches!(peer.next().await, SessionReady));
+        peer.wire.send(vec![delta, set]).await.unwrap();
+        assert!(matches!(peer.next().await, InputTranscript(_)));
+        assert!(matches!(peer.next().await, InputSpeechEnded));
+        assert!(matches!(peer.next().await, InputDelegated));
+        let (id, args) = peer.call(json!({"action":"set","duration_secs":180})).await;
+        let timer = rt.invoke(CallerPrincipal::FamilyVoice, "timer", args).await;
+        assert!(timer.ok);
+        peer.session
+            .send_tool_response(&id, "timer", timer.output)
+            .await
+            .unwrap();
+        assert!(matches!(peer.next().await, OutputTranscript(_)));
+        assert!(matches!(peer.next().await, AudioPcm24k(_)));
+        assert!(matches!(peer.next().await, TurnComplete));
+        assert_eq!(next_context(&mut peer.replies).await["channel"], "commentary");
+        let id = rt.ctx.timers.list()[0].id.clone();
+
+        let frames = if local {
+            vec![words]
+        } else {
+            vec![words, question]
+        };
+        peer.wire.send(frames).await.unwrap();
+        assert!(matches!(peer.next().await, InputTranscript(_)));
+        if local {
+            super::ownership::confirmed_pause(&peer.session).await;
+            assert!(matches!(peer.next().await, InputLocalLookup));
+        } else {
+            assert!(matches!(peer.next().await, InputSpeechEnded));
+            assert!(matches!(peer.next().await, InputDelegated));
+        }
+        let ToolCall {
+            call_id,
+            name,
+            arguments,
+        } = peer.next().await
+        else {
+            panic!("missing weather request")
+        };
+        assert_eq!(name, "weather");
+        assert_eq!(arguments["action"], "get");
+        peer.session
+            .send_tool_response(
+                &call_id,
+                &name,
+                json!({
+                    "available":true,"is_home":true,"temperature":24,"unit":unit
+                }),
+            )
+            .await
+            .unwrap();
+        let spoken = next_context(&mut peer.replies).await;
+        if unit == "°C" {
+            assert_eq!(spoken["channel"], "commentary");
+            assert!(matches!(peer.next().await, OutputTranscript(t) if t == response));
+            assert!(matches!(peer.next().await, AudioPcm24k(p) if !p.is_empty()));
+            assert!(matches!(peer.next().await, TurnComplete));
+        } else {
+            assert_eq!(spoken["channel"], "speakable");
+            assert_eq!(spoken["content"][0]["text"], response.replace("°C", unit));
+        }
+        peer.wire
+            .send(vec![
+                combined,
+                r#"{"type":"turn.done","turn":{"role":"assistant"}}"#,
+            ])
+            .await
+            .unwrap();
+        if unit == "°C" {
+            // The device already finished. A cumulative final must not rotate
+            // a second time or displace the next speaker.
+            peer.hear(vec![user!("What time is it?")]).await;
+            assert!(matches!(peer.next().await, ToolCall { name, .. } if name == "clock_now"));
+        } else {
+            let event = peer.next().await;
+            assert!(
+                matches!(&event, InputTranscriptComplete(Some(t)) if t == expected),
+                "completed timer entered a second request ({expected}): {event:?}"
+            );
+            assert!(matches!(peer.next().await, TurnComplete));
+        }
+        assert_eq!(peer.session.take_reasoning_activity().unwrap().requests, 0);
+        assert!(matches!(rt.ctx.timers.list().as_slice(), [same] if same.id == id));
+        peer.session.close().await.unwrap();
+    }
+}

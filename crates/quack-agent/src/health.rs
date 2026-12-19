@@ -985,7 +985,17 @@ pub fn classify_transcript_script(text: &str) -> TranscriptClass {
     let mut has_ru = false;
     let mut has_digit = false;
 
-    for ch in cleaned.chars() {
+    for (i, ch) in cleaned.char_indices() {
+        // A temperature unit is notation. Keep English words and names
+        // in a Hebrew or Russian sentence visible as mixed speech.
+        if matches!(ch, 'C' | 'F')
+            && cleaned[..i]
+                .strip_suffix('°')
+                .is_some_and(|n| n.trim_end().ends_with(|c: char| c.is_ascii_digit()))
+            && !cleaned[i + 1..].starts_with(char::is_alphanumeric)
+        {
+            continue;
+        }
         if is_hebrew_niqqud(ch) {
             continue;
         }
@@ -1512,7 +1522,8 @@ fn compute_rollup(
             audible_empty_said_reply_count += 1;
             lang.audible_empty_said_reply_count += 1;
         }
-        let duplicate_launches = duplicate_launch_executions(trace);
+        let duplicate_launches = duplicate_launch_executions(trace)
+            + u64::from(trace.timer_set_pair.is_some_and(|pair| pair.duplicate()));
         if duplicate_launches > 0 {
             duplicate_same_turn_tool_count += duplicate_launches;
             lang.duplicate_same_turn_tool_count += duplicate_launches;
@@ -1993,7 +2004,7 @@ fn compute_rollup(
             "hard",
             duplicate_same_turn_tool_count,
             format!(
-                "{duplicate_same_turn_tool_count} duplicate sound/canvas/media launch(es) executed inside one turn"
+                "{duplicate_same_turn_tool_count} duplicate timer or media/display effect(s) in a single turn"
             ),
             duplicate_tool_turns,
         ));
@@ -2583,6 +2594,22 @@ mod tests {
     }
 
     #[test]
+    fn numeric_temperature_units_do_not_switch_the_reply_language() {
+        use TranscriptClass::*;
+        for (text, expected) in [
+            ("It's 24°C.", En),
+            ("בחוץ 24°C.", He),
+            ("На улице -2°C.", Ru),
+            ("בחוץ 68 °F.", He),
+            ("На улице 24°C in London.", Mixed),
+            ("בחוץ 24°Cool.", Mixed),
+            ("השיר C", Mixed),
+        ] {
+            assert_eq!(classify_transcript_script(text), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn classify_transcript_script_handles_household_mixed_empty_and_out_of_household() {
         assert_eq!(classify_transcript_script(""), TranscriptClass::Empty);
         assert_eq!(classify_transcript_script("   <noise> [inaudible] "), TranscriptClass::Empty);
@@ -3022,6 +3049,28 @@ mod tests {
         timer.trace.input_transcript_class = Some(input);
         timer.trace.output_transcript_class = Some(TranscriptClass::He);
         timer
+    }
+
+    #[test]
+    fn timer_incident_exports_only_comparisons_for_separate_creations() {
+        let mut turn = classed_turn(1, TranscriptClass::He);
+        let mut set = |label: &str, seconds: u64, id: &str| {
+            turn.trace.tools.push(launch_entry("timer.set", "ok", true));
+            turn.observe_timer_set(label, &json!({"timer":{"duration_secs":seconds,"id":id}}));
+        };
+        set("Private Tea", 120, "private-a");
+        set("Private Tea", 240, "private-b");
+        set("private  tea", 120, "private-c");
+        let traces = [turn.finish("ok")];
+        let card = evaluate_health_window(&traces, &[], None, 24.0);
+        assert_eq!(card.duplicate_same_turn_tool_count, 1);
+        let dir = tempdir().unwrap();
+        let files = export_failure_fixtures(&card, &traces, dir.path()).unwrap();
+        let file = files.iter().find(|p| p.ends_with("fixture-duplicate_same_turn_tool.json")).unwrap();
+        let data = std::fs::read_to_string(file).unwrap();
+        assert!(!data.to_lowercase().contains("private"));
+        let case: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(case["traces"][0]["timer_set_pair"]["same_literal_label"], false);
     }
 
     #[test]

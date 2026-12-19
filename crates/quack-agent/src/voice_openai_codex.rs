@@ -14,6 +14,7 @@ mod local_reply;
 mod playout;
 mod reasoning;
 
+use crate::voice::lookup::Question;
 use crate::voice::prompts;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -44,8 +45,8 @@ use crate::codex_auth::{
     resolve_codex_access_token_after_unauthorized, resolve_codex_access_token_with_flock,
 };
 use crate::voice::{
-    ToolDefinition, ToolReplyPlan, VoiceEvent, VoiceSession, VoiceSessionConfig, WavStats,
-    classify_tool_response_batch,
+    ToolDefinition, ToolReplyPlan, VoiceEvent, VoiceFrameAuthorizer, VoiceSession,
+    VoiceSessionConfig, WavStats, classify_tool_response_batch,
 };
 
 /// Default ChatGPT subscription live voice model (matches `openai/codex` & Hermes Agent).
@@ -1121,6 +1122,10 @@ impl CodexResponsesClient {
                 "Resolved a verified local step without a reasoning round trip");
             return Ok(step);
         }
+        self.remote_step(input).await
+    }
+
+    async fn remote_step(&self, input: &[Value]) -> Result<BrainStepOutput, CodexLiveError> {
         let initial_model = self.resolved_model.lock().await.clone();
         match self.post_responses_with_retry(&initial_model, input).await {
             Ok(out) => Ok(out),
@@ -1406,6 +1411,7 @@ fn parse_codex_responses_json(raw: &str) -> Result<BrainStepOutput, CodexLiveErr
 
 enum PumpCommand {
     SendPcm16(Vec<u8>),
+    LocalEndpoint(u64, Arc<VoiceFrameAuthorizer<'static>>),
     SendCommentary {
         delegation_id: Option<String>,
         text: String,
@@ -1429,6 +1435,8 @@ struct PendingUserTranscript {
     // A direct assistant response can end before the peer finalizes a short
     // user turn. Only the bridge may seal that stream, never tool recovery.
     answered_stream: bool,
+    last_word_at: Option<Instant>,
+    endpoint: Option<Arc<VoiceFrameAuthorizer<'static>>>,
     expires_at: Option<Instant>,
     // Match ASR split across a handoff or TurnComplete. Never request evidence.
     previous_fragment: String,
@@ -1465,7 +1473,14 @@ impl PendingUserTranscript {
             self.explicit_final = false;
         }
         append_bounded_transcript(&mut self.text, delta, MAX_TRANSCRIPT_WINDOW_CHARS);
-        self.expires_at = Some(Instant::now() + POST_EOS_RESPONSE_TIMEOUT);
+        let now = Instant::now();
+        // Punctuation can arrive as its own caption fragment after the
+        // microphone goes quiet. Only new words revoke the pending read.
+        if Self::has_text(delta) {
+            self.last_word_at = Some(now);
+            self.endpoint = None;
+        }
+        self.expires_at = Some(now + POST_EOS_RESPONSE_TIMEOUT);
         true
     }
 
@@ -1507,6 +1522,7 @@ impl PendingUserTranscript {
     }
 
     fn finish(&mut self, transcript: Option<&str>) -> Option<&str> {
+        self.endpoint = None;
         self.answered_stream = false;
         self.previous_fragment.clear();
         self.explicit_final = transcript.is_some_and(Self::has_text);
@@ -1581,13 +1597,44 @@ impl SilentFollowup {
 
 struct ActiveDelegation {
     delegation_id: String,
-    timer: local_reply::TimerHandoff,
+    local: local_reply::LocalHandoff,
     request_norm: String,
     asr_norm: String,
     is_recovery: bool,
+    // A local read is revocable until the answer arrives, even if the
+    // provider joins the same lookup in the meantime.
+    endpoint: Option<Arc<VoiceFrameAuthorizer<'static>>>,
     round: usize,
     pending_calls: HashMap<String, (String, Option<Value>)>,
     brain_input: Vec<Value>,
+}
+
+impl ActiveDelegation {
+    // A handoff may paraphrase the question. Only skip remote speech when
+    // the independent transcript, the single call and its receipt agree.
+    fn reading(
+        &self,
+        answered: &[(String, String, Value)],
+    ) -> Option<crate::voice::lookup::Reading> {
+        let [(id, name, data)] = answered else {
+            return None;
+        };
+        let question = self.local.question?;
+        let call = self.brain_input.last()?;
+        if self.round != 1
+            || Question::parse(&self.asr_norm)? != question
+            || Question::parse(&self.request_norm)? != question
+            || call["call_id"] != *id
+            || call["name"] != *name
+            || !question.matches(
+                name,
+                &serde_json::from_str(call["arguments"].as_str()?).ok()?,
+            )
+        {
+            return None;
+        }
+        question.read(data)
+    }
 }
 
 /// Synchronized downlink gate protecting WebRTC full-duplex audio against stale post-barge-in
@@ -2004,6 +2051,17 @@ async fn run_webrtc_pump(
     let mut last_downlink_audio_at: Option<Instant> = None;
     let mut emitted_input_speech_ended_for_turn = false;
     let mut pending_user = PendingUserTranscript::default();
+    // Keep filler muted across the final only when we can actually ask the
+    // device for the reading. A partial transcript alone never starts a call.
+    let local_lookup = |words: &str| {
+        device_prompts.is_some()
+            && Question::parse(&normalize_utterance_key(words)).is_some_and(|q| {
+                brain_client
+                    .tools_json
+                    .iter()
+                    .any(|t| t["name"] == q.name())
+            })
+    };
     // Silent completions bypass the assistant hold that normally retires ASR.
     let complete_delegated_turn = |epoch, pending: &mut PendingUserTranscript| {
         pending.retire();
@@ -2054,7 +2112,8 @@ async fn run_webrtc_pump(
     // A recovered action can settle before its native channel arrives.
     // This is only the exact, already spoken result, never request evidence.
     let mut pending_receipt: Option<String> = None;
-    let mut playback = local_reply::PlaybackBoundary::default();
+    let mut last_device_delegation_id = None;
+    let mut settled_input = local_reply::SettledInput::default();
     let mut delegated_turn_saw_user_done = false;
     let mut last_sounds_tool_at: Option<Instant> = None;
     let mut sound_focus = local_reply::SoundFocus::default();
@@ -2145,7 +2204,7 @@ async fn run_webrtc_pump(
                 last_seen_interrupt_epoch = latest_epoch;
                 timer_focus = Default::default();
                 sound_focus = Default::default();
-                playback = Default::default();
+                settled_input = Default::default();
                 pending_receipt = None;
                 // An early close can precede the entire speakable. A normal
                 // close still outranks trailing RTP while the speaker drains.
@@ -2253,7 +2312,6 @@ async fn run_webrtc_pump(
                                 && pending_speak_after_muted_turn.is_some();
                             let awaiting_late_asr = queued_delegation
                                 || (!delegated_turn_saw_user_done
-                                    && !last_delegated_was_recovery
                                     && last_delegated_at.is_some_and(|at| {
                                         at.elapsed() < Duration::from_secs(12)
                                     }));
@@ -2300,10 +2358,31 @@ async fn run_webrtc_pump(
                                         // ASR can straddle both the handoff and its reply. Keep
                                         // forwarding this turn's words without cancelling its
                                         // muted answer or its pending completion.
-                                        let late_asr = awaiting_late_asr && pending_user.could_echo(
-                                            &last_delegated_user_norm,
-                                            &last_delegated_asr_norm,
-                                        );
+                                        let late_asr = awaiting_late_asr
+                                            && pending_user.could_echo(
+                                                &last_delegated_user_norm,
+                                                &last_delegated_asr_norm,
+                                            );
+                                        // A qualifier can land while a read is in flight. Retire
+                                        // its result before the speaker's final words arrive.
+                                        let revised_read = !late_asr
+                                            && !delegated_turn_saw_user_done
+                                            && active_delegation.as_ref().is_some_and(|a| {
+                                                a.endpoint.is_some()
+                                                    && a.local.revised(
+                                                        &a.request_norm,
+                                                        &pending_user.text,
+                                                    )
+                                            });
+                                        if revised_read {
+                                            delegation_generation =
+                                                delegation_generation.wrapping_add(1);
+                                            if let Some(task) = active_brain_task.take() {
+                                                task.abort();
+                                            }
+                                            active_delegation = None;
+                                            pending_batch_ids.lock().unwrap().clear();
+                                        }
                                         let delta = if turn_complete_emitted_since_last_user {
                                             if late_asr {
                                                 continue;
@@ -2322,7 +2401,9 @@ async fn run_webrtc_pump(
                                                 Ordering::Release,
                                             );
                                         }
-                                        if turn_complete_emitted_since_last_user || (queued_delegation && !late_asr)
+                                        if revised_read
+                                            || turn_complete_emitted_since_last_user
+                                            || (queued_delegation && !late_asr)
                                         {
                                             last_delegated_was_recovery = false;
                                             last_delegated_user_norm.clear();
@@ -2353,7 +2434,9 @@ async fn run_webrtc_pump(
                                                 suppressed_direct_audio_in_turn = false;
                                                 emitted_input_speech_ended_for_turn = false;
                                             }
-                                            pending_user_recovery_at = None;
+                                            if pending_user.endpoint.is_none() {
+                                                pending_user_recovery_at = None;
+                                            }
                                             pending_turn_complete_at = None;
                                             pending_speak_after_muted_turn = None;
                                             assistant_turn_closed_since_user = false;
@@ -2361,12 +2444,10 @@ async fn run_webrtc_pump(
                                             if brain_client.has_tools() && active_delegation.is_none() {
                                                 let recent_sound_active = last_sounds_tool_at
                                                     .is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
-                                                suppress_undelegated_downlink =
-                                                    !word_game.holds_prefix(&pending_user.text)
-                                                    && should_mute_streaming_user_delta(
-                                                        &pending_user.text,
-                                                        recent_sound_active,
-                                                    );
+                                                let words = &pending_user.text;
+                                                suppress_undelegated_downlink = !word_game.holds_prefix(words)
+                                                    && (local_lookup(words)
+                                                        || should_mute_streaming_user_delta(words, recent_sound_active));
                                             }
                                         }
                                         if matches!(
@@ -2456,14 +2537,24 @@ async fn run_webrtc_pump(
                                         .map(str::to_string);
                                     if role == "user" {
                                         input_time.seal(&parsed["turn"]);
-                                        if pending_user.streaming()
-                                            && let Some(fresh) =
-                                                transcript.as_deref().and_then(|full| {
-                                                    playback.current(full, &pending_user.text)
-                                                })
+                                        // A blank close cannot confirm a provisional question.
+                                        // Keep the actual words and the microphone fence intact.
+                                        if active_delegation
+                                            .as_ref()
+                                            .is_some_and(|a| a.endpoint.is_some())
+                                            && !transcript
+                                                .as_deref()
+                                                .is_some_and(PendingUserTranscript::has_text)
                                         {
-                                            log::info!(event="codex_playback_prefix_retired";
-                                                "Kept only the independently streamed playback request");
+                                            continue;
+                                        }
+                                        let previous = std::mem::take(&mut settled_input);
+                                        if let Some(fresh) = transcript
+                                            .as_deref()
+                                            .and_then(|full| previous.current(full, &pending_user.text))
+                                        {
+                                            log::info!(event="codex_settled_input_retired";
+                                                "Kept only the independently streamed follow-up");
                                             transcript = Some(fresh);
                                         }
                                         let confirms_followup = after_silent_action
@@ -2492,11 +2583,13 @@ async fn run_webrtc_pump(
                                             effective_user.map(normalize_utterance_key).unwrap_or_default();
                                         // A matching raw prefix cannot override a changed final
                                         // action, a new label, a correction or a withdrawal.
-                                        let revised_timer = !delegated_turn_saw_user_done && !blank_final
-                                            && active_delegation.as_ref().is_some_and(|a|
-                                                a.timer.active()
-                                                    && effective_user.is_some_and(|text|
-                                                        !local_reply::timer::same_command(&a.request_norm, text)));
+                                        let revised_local = !delegated_turn_saw_user_done
+                                            && !blank_final
+                                            && active_delegation.as_ref().is_some_and(|a| {
+                                                effective_user.is_some_and(|text| {
+                                                    a.local.revised(&a.request_norm, text)
+                                                })
+                                            });
                                         // A blank final can close a held echo, but cannot
                                         // consume the one match without matching deltas.
                                         let matches_recent = awaiting_late_asr
@@ -2553,7 +2646,7 @@ async fn run_webrtc_pump(
                                             // an unrelated rule on either completion path.
                                             word_game.observe(trimmed);
                                         }
-                                        if !revised_timer && (matches_recent || matches_active) {
+                                        if !revised_local && (matches_recent || matches_active) {
                                             // Late `turn.done { role: "user" }` for the already
                                             // delegated native turn: preserve `pending_turn_complete_at`,
                                             // `assistant_turn_open`, and downlink mute intact so
@@ -2564,7 +2657,16 @@ async fn run_webrtc_pump(
                                                 if !blank_final && !word_game.protects(trimmed)
                                                     && let Some(active) = &mut active_delegation
                                                 {
-                                                    active.timer.accept_final(&mut timer_focus, &brain_client.tools_json, trimmed);
+                                                    // A matching final can complete a partial
+                                                    // question before its result arrives.
+                                                    if active.local.question.is_some() {
+                                                        active.asr_norm.clone_from(&incoming_norm);
+                                                    }
+                                                    active.local.accept_final(
+                                                        &mut timer_focus,
+                                                        &brain_client.tools_json,
+                                                        trimmed,
+                                                    );
                                                 }
                                                 push_unique_history_message(
                                                     &mut brain_history,
@@ -2574,7 +2676,6 @@ async fn run_webrtc_pump(
                                             }
                                             pending_user = PendingUserTranscript::default();
                                         } else if let Some(trimmed) = effective_user {
-                                            playback = Default::default();
                                             playout = None;
                                             sound_focus.observe(trimmed);
                                             let withdrawn = crate::voice::spoken::veto_countdown(trimmed);
@@ -2628,17 +2729,17 @@ async fn run_webrtc_pump(
                                                 "user",
                                                 trimmed,
                                             );
-                                            let recover = brain_client.has_tools() && !word_game.protects(trimmed)
-                                                && should_recover_missed_delegation_with_context(
-                                                    trimmed,
-                                                    "",
-                                                    recent_sound_active,
-                                                );
+                                            let recover = brain_client.has_tools()
+                                                && !word_game.protects(trimmed)
+                                                && ((!blank_final && local_lookup(trimmed))
+                                                    || should_recover_missed_delegation_with_context(
+                                                        trimmed, "", recent_sound_active,
+                                                    ));
                                             // A fresh withdrawal can retire a pending timer even
                                             // when the new turn needs no tool recovery of its own.
-                                            if active_delegation.as_ref().is_some_and(|a|
-                                                recover || a.timer.active() || word_game.protects(trimmed))
-                                            {
+                                            if active_delegation.as_ref().is_some_and(|a| {
+                                                recover || a.local.active() || word_game.protects(trimmed)
+                                            }) {
                                                 delegation_generation = delegation_generation.wrapping_add(1);
                                                 if let Some(prev) = active_brain_task.take() {
                                                     prev.abort();
@@ -2653,7 +2754,7 @@ async fn run_webrtc_pump(
                                                     Some(Instant::now() + USER_RECOVERY_DEFER);
                                             } else {
                                                 suppress_undelegated_downlink = false;
-                                                if revised_timer && withdrawn {
+                                                if revised_local && withdrawn {
                                                     pending_turn_complete_at = Some(Instant::now());
                                                 }
                                             }
@@ -2843,6 +2944,14 @@ async fn run_webrtc_pump(
                                     if let Some((del_id, mut explicit_text)) =
                                         parse_delegation_event(&parsed)
                                     {
+                                        // Replaying a completed handoff must not apply its action
+                                        // twice. A fresh request can use exactly the same words.
+                                        if last_device_delegation_id.as_ref() == Some(&del_id) {
+                                            log::info!(event = "codex_late_delegation_deduped",
+                                                wire_type = ev_type;
+                                                "Ignored a repeated handoff for a completed device answer");
+                                            continue;
+                                        }
                                         let has_explicit =
                                             PendingUserTranscript::has_text(&explicit_text);
                                         if word_game.protects(&pending_user.text)
@@ -2897,6 +3006,9 @@ async fn run_webrtc_pump(
                                             &last_delegated_user_norm,
                                             &last_delegated_asr_norm,
                                         ) {
+                                            if last_delegated_was_recovery && !delegated_turn_saw_user_done {
+                                                settled_input.handoff(&pending_user);
+                                            }
                                             // A bare ID cannot claim the echo. Keep the held
                                             // words available to identify a blank late final.
                                             if turn_complete_emitted_since_last_user && !has_explicit {
@@ -2911,19 +3023,27 @@ async fn run_webrtc_pump(
                                         } else {
                                             asr_norm.clone()
                                         };
-                                        let same_timer = last_delegated_was_recovery
+                                        let same_recovery = last_delegated_was_recovery
                                             && pending_user.text.is_empty()
-                                            && local_reply::timer::same_handoff(&last_delegated_user_norm, &explicit_text);
+                                            && (local_reply::timer::same_handoff(
+                                                &last_delegated_user_norm,
+                                                &explicit_text,
+                                            ) || Question::same_handoff(
+                                                &last_delegated_user_norm,
+                                                &effective_incoming_norm,
+                                            ));
                                         if let Some(active) = &active_delegation
-                                            && active.timer.active() && !active.is_recovery
-                                            && pending_user.text.is_empty() && active.delegation_id == del_id
+                                            && active.local.active()
+                                            && !active.is_recovery
+                                            && pending_user.text.is_empty()
+                                            && active.delegation_id == del_id
                                         {
                                             continue;
                                         }
                                         if let Some(ref mut active) = active_delegation
                                             && active.is_recovery
                                             && (effective_incoming_norm.is_empty()
-                                                || same_timer
+                                                || same_recovery
                                                 || effective_incoming_norm == active.request_norm
                                                 || (!active.asr_norm.is_empty()
                                                     && effective_incoming_norm == active.asr_norm))
@@ -2950,7 +3070,9 @@ async fn run_webrtc_pump(
                                                 at.elapsed() < Duration::from_secs(12)
                                             })
                                             && !last_delegated_user_norm.is_empty()
-                                            && (same_timer || effective_incoming_norm == last_delegated_user_norm
+                                            && (same_recovery
+                                                || effective_incoming_norm
+                                                    == last_delegated_user_norm
                                                 || (!last_delegated_asr_norm.is_empty()
                                                     && effective_incoming_norm
                                                         == last_delegated_asr_norm))
@@ -2970,6 +3092,8 @@ async fn run_webrtc_pump(
                                                         &receipt,
                                                     ),
                                                 );
+                                                // The device answered before the handoff had an ID.
+                                                last_device_delegation_id = Some(del_id);
                                             }
                                             last_delegated_was_recovery = false;
                                             log::info!(
@@ -2980,7 +3104,7 @@ async fn run_webrtc_pump(
                                             continue;
                                         }
                                         if !effective_incoming_norm.is_empty() {
-                                            playback = Default::default();
+                                            settled_input.handoff(&pending_user);
                                             playout = None;
                                             pending_user_recovery_at = None;
                                             pending_turn_complete_at = None;
@@ -2988,7 +3112,18 @@ async fn run_webrtc_pump(
                                             assistant_turn_closed_since_user = false;
                                             after_silent_action = None;
                                             let current = std::mem::take(&mut pending_user);
-                                            let user_request = if has_explicit {
+                                            // A short handoff can omit the city or change languages.
+                                            // Give conflicting speech intact to the reasoning model.
+                                            let disputed = has_explicit
+                                                && !asr_norm.is_empty()
+                                                && Question::parse(&effective_incoming_norm)
+                                                    .is_some_and(|q| {
+                                                        Some(q) != Question::parse(&asr_norm)
+                                                    })
+                                                && (current.finalized
+                                                    || !effective_incoming_norm
+                                                        .starts_with(&asr_norm));
+                                            let user_request = if has_explicit && !disputed {
                                                 explicit_text
                                             } else {
                                                 current.text.trim().to_string()
@@ -3062,12 +3197,14 @@ async fn run_webrtc_pump(
                                             last_delegated_at = Some(Instant::now());
                                             last_delegated_was_recovery = false;
                                             delegated_turn_saw_user_done = current.finalized;
-                                            let (timer, first) = local_reply::TimerHandoff::native(
-                                                &mut timer_focus, &brain_client.tools_json, &user_request, has_explicit, &current,
+                                            let (local, first) = local_reply::LocalHandoff::native(
+                                                &mut timer_focus,
+                                                &mut sound_focus,
+                                                &brain_client.tools_json,
+                                                &user_request,
+                                                has_explicit,
+                                                &current,
                                             );
-                                            let first = first.with_sound(&mut sound_focus,
-                                                (current.explicit_final || (has_explicit && !current.streaming())).then_some(user_request.as_str()),
-                                                &brain_client.tools_json);
                                             // Match a suffix arriving after a mid-word handoff.
                                             // This fragment can never supply a new request.
                                             if current.streaming() && req_norm != asr_norm
@@ -3094,10 +3231,11 @@ async fn run_webrtc_pump(
                                                 brain_history.iter().cloned().collect();
                                             active_delegation = Some(ActiveDelegation {
                                                 delegation_id: del_id.clone(),
-                                                timer,
+                                                local,
                                                 request_norm: req_norm,
                                                 asr_norm,
                                                 is_recovery: false,
+                                                endpoint: None,
                                                 round: 0,
                                                 pending_calls: HashMap::new(),
                                                 brain_input: input_items.clone(),
@@ -3107,7 +3245,11 @@ async fn run_webrtc_pump(
                                             let client = Arc::clone(&brain_client);
                                             let tx = brain_tx.clone();
                                             active_brain_task = Some(tokio::spawn(async move {
-                                                let result = first.run(&client, &input_items).await;
+                                                let result = if disputed {
+                                                    client.remote_step(&input_items).await
+                                                } else {
+                                                    first.run(&client, &input_items).await
+                                                };
                                                 let _ = tx
                                                     .send(BrainAsyncMsg::StepResult {
                                                         delegation_id: del_id,
@@ -3333,19 +3475,51 @@ async fn run_webrtc_pump(
             && !delegated_last_user_turn;
         if launch_recovery_now {
             pending_user_recovery_at = None;
+            // A microphone endpoint is revocable. Check it after the correction
+            // window, while the capture fence can still reject resumed speech.
+            let endpoint = pending_user.endpoint.take();
+            let local_read = endpoint.is_some();
+            if let Some(authorize) = &endpoint {
+                if !pending_user.streaming()
+                    || !local_lookup(&pending_user.text)
+                    || word_game.protects(&pending_user.text)
+                    || assistant_turn_open
+                    || pending_turn_complete_at.is_some()
+                    || turn_complete_emitted_since_last_user
+                    || last_seen_interrupt_epoch != interrupt_epoch.load(Ordering::Acquire)
+                {
+                    continue 'pump;
+                }
+                let mut sent = false;
+                let allowed = authorize(&mut || {
+                    sent = event_tx
+                        .try_send((last_seen_interrupt_epoch, VoiceEvent::InputLocalLookup))
+                        .is_ok();
+                    Ok(())
+                });
+                if !sent || !matches!(allowed, Ok(true)) {
+                    continue 'pump;
+                }
+            }
             pending_turn_complete_at = None;
-            let explicit_final = pending_user.explicit_final;
-            let user_req = pending_user.take_final();
+            let verified = pending_user.explicit_final || local_read;
+            let user_req = if local_read {
+                // Until the result settles, a new delta can still extend these words.
+                pending_user.text.clone()
+            } else {
+                pending_user.take_final()
+            };
             let recent_sound_active =
                 last_sounds_tool_at.is_some_and(|at| at.elapsed() < SOUND_FOLLOWUP_WINDOW);
             if brain_client.has_tools()
                 && !user_req.is_empty()
                 && !word_game.protects(&user_req)
-                && should_recover_missed_delegation_with_context(
-                    &user_req,
-                    &last_assistant_transcript,
-                    recent_sound_active,
-                )
+                && ((verified && local_lookup(&user_req))
+                    || should_recover_missed_delegation_with_context(
+                        &user_req,
+                        &last_assistant_transcript,
+                        recent_sound_active,
+                    ))
             {
                 let req_norm = normalize_utterance_key(&user_req);
                 delegated_last_user_turn = true;
@@ -3354,12 +3528,12 @@ async fn run_webrtc_pump(
                 last_delegated_at = Some(Instant::now());
                 pending_receipt = None;
                 last_delegated_was_recovery = true;
-                delegated_turn_saw_user_done = true;
+                delegated_turn_saw_user_done = !local_read;
                 log::info!(
                     event = "codex_delegation_recovered",
-                    trigger = "user_turn_parallel",
+                    trigger = if local_read { "local_endpoint" } else { "user_turn_parallel" },
                     user_chars = user_req.chars().count() as u64;
-                    "ChatGPT Live skipped delegation on a Quack tool/sound request; running parallel client recovery"
+                    "Starting an eligible request before a native handoff"
                 );
                 if let Some(prev) = active_brain_task.take() {
                     prev.abort();
@@ -3374,16 +3548,23 @@ async fn run_webrtc_pump(
                     "role": "user",
                     "content": [{"type": "input_text", "text": RECOVERY_BRAIN_NOTE}],
                 }));
-                let (timer, first) = local_reply::TimerHandoff::begin(
-                    &mut timer_focus, &brain_client.tools_json, explicit_final.then_some(user_req.as_str()),
+                let (local, first) = local_reply::LocalHandoff::begin(
+                    &mut timer_focus,
+                    &brain_client.tools_json,
+                    verified.then_some(user_req.as_str()),
                 );
-                let first = first.with_sound(&mut sound_focus, explicit_final.then_some(user_req.as_str()), &brain_client.tools_json);
+                let first = first.with_sound(
+                    &mut sound_focus,
+                    verified.then_some(user_req.as_str()),
+                    &brain_client.tools_json,
+                );
                 active_delegation = Some(ActiveDelegation {
                     delegation_id: String::new(),
-                    timer,
+                    local,
                     request_norm: req_norm.clone(),
                     asr_norm: req_norm,
                     is_recovery: true,
+                    endpoint,
                     round: 0,
                     pending_calls: HashMap::new(),
                     brain_input: input_items.clone(),
@@ -3469,16 +3650,17 @@ async fn run_webrtc_pump(
                         "role": "user",
                         "content": [{"type": "input_text", "text": RECOVERY_BRAIN_NOTE}],
                     }));
-                    let (timer, first) = local_reply::TimerHandoff::begin(
+                    let (local, first) = local_reply::LocalHandoff::begin(
                         &mut timer_focus, &brain_client.tools_json, explicit_final.then_some(user_req.as_str()),
                     );
                     let first = first.with_sound(&mut sound_focus, explicit_final.then_some(user_req.as_str()), &brain_client.tools_json);
                     active_delegation = Some(ActiveDelegation {
                         delegation_id: String::new(),
-                        timer,
+                        local,
                         request_norm: req_norm.clone(),
                         asr_norm: req_norm,
                         is_recovery: true,
+                        endpoint: None,
                         round: 0,
                         pending_calls: HashMap::new(),
                         brain_input: input_items.clone(),
@@ -3590,6 +3772,12 @@ async fn run_webrtc_pump(
             continue;
         }
 
+        let recorded = |id, text: String, kind| {
+            let pcm = device_prompts
+                .as_ref()
+                .and_then(|_| prompts::receipt(kind, &text));
+            Some((id, text, pcm))
+        };
         let mut settled_reply = None;
         let mut media_complete = None;
         tokio::select! {
@@ -3603,6 +3791,20 @@ async fn run_webrtc_pump(
                     break 'pump;
                 };
                 match cmd {
+                    PumpCommand::LocalEndpoint(epoch, authorize) => {
+                        if epoch == last_seen_interrupt_epoch
+                            && pending_user.streaming() && local_lookup(&pending_user.text)
+                            && active_delegation.is_none() && !delegated_last_user_turn
+                            && !turn_complete_emitted_since_last_user
+                            && pending_user_recovery_at.is_none()
+                            && let Some(at) = pending_user.last_word_at
+                        {
+                            pending_user.endpoint = Some(authorize);
+                            pending_user_recovery_at = Some(at + Duration::from_millis(
+                                crate::voice::spoken::REVISION_WAIT_MS,
+                            ));
+                        }
+                    }
                     PumpCommand::SendPcm16(bytes) => {
                         uplink_pcm_buf.extend_from_slice(&bytes);
                         while uplink_pcm_buf.len() >= OPUS_UPLINK_FRAME_BYTES_16K {
@@ -3659,7 +3861,8 @@ async fn run_webrtc_pump(
                         if let Some(ref mut active) = active_delegation {
                             for (call_id, name, resp_val) in responses {
                                 if let Some((tool_name, slot)) = active.pending_calls.get_mut(&call_id) {
-                                    *slot = Some(if active.timer.turn.is_some() && (*tool_name != name || slot.is_some()) {
+                                    *slot = Some(if (active.local.timer.is_some() || active.local.question.is_some())
+                                        && (*tool_name != name || slot.is_some()) {
                                         let silent = crate::voice::is_silent_tool_response_payload(&resp_val)
                                             || slot.as_ref().is_some_and(crate::voice::is_silent_tool_response_payload);
                                         json!({"ok":false, "silent_ack":silent})
@@ -3680,6 +3883,25 @@ async fn run_webrtc_pump(
                                     .filter_map(|(id, (name, v))| v.map(|val| (id, name, val)))
                                     .collect();
                                 pending_batch_ids.lock().unwrap().clear();
+                                let reading = device_prompts.as_ref()
+                                    .and_then(|_| active.reading(&answered))
+                                    .and_then(|r| r.audio().map(|pcm| (r, pcm)));
+                                if let Some(authorize) = &active.endpoint
+                                    && !delegated_turn_saw_user_done
+                                    && (reading.is_none() || !matches!(authorize(&mut || Ok(())), Ok(true)))
+                                {
+                                    // A revoked or unavailable read cannot start a reasoning round.
+                                    // Wait for the speaker's correction or a confirmed handoff.
+                                    active_delegation = None;
+                                    last_delegated_user_norm.clear();
+                                    last_delegated_asr_norm.clear();
+                                    last_delegated_at = None;
+                                    last_delegated_was_recovery = false;
+                                    delegated_last_user_turn = false;
+                                    log::info!(event = "codex_local_lookup_deferred";
+                                        "Waiting for confirmation after an unavailable or revoked reading");
+                                    continue 'pump;
+                                }
                                 let mut started = answered.iter().filter_map(|(_, name, val)| {
                                     crate::voice::extract_sound_lead_in_response(name, val)
                                         .map(|_| &val["presentation"])
@@ -3690,7 +3912,7 @@ async fn run_webrtc_pump(
                                 }
                                 match reply_plan(&answered) {
                                     ToolReplyPlan::Silent => {
-                                        if playback.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
+                                        if settled_input.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
                                             media_complete = Some(active.delegation_id.clone());
                                         }
                                         let summary = summarize_fast_path_tools(&answered);
@@ -3733,15 +3955,15 @@ async fn run_webrtc_pump(
                                             lead_in_chars = text.chars().count() as u64;
                                             "sending deterministic spoken Sound Pack lead-in before audio playback"
                                         );
-                                        settled_reply = Some((wire_del_id, text, prompts::Kind::Sound));
+                                        settled_reply = recorded(wire_del_id, text, prompts::Kind::Sound);
                                     }
-                                    ToolReplyPlan::Continue if let Some(timer) = active.timer.turn.take() => {
+                                    ToolReplyPlan::Continue if let Some(timer) = active.local.timer.take() => {
                                         let text = match timer.finish(&mut timer_focus, &answered) {
                                             Ok(reply) => {
                                                 // A native timer can settle without a user final.
                                                 // Only the actual stream can identify it later.
                                                 if !delegated_turn_saw_user_done {
-                                                    playback.remember(&active.asr_norm);
+                                                    settled_input.remember(&active.asr_norm);
                                                 }
                                                 reply
                                             }
@@ -3750,7 +3972,20 @@ async fn run_webrtc_pump(
                                         let id = (!active.delegation_id.is_empty()).then(|| active.delegation_id.clone());
                                         active_delegation = None;
                                         push_unique_history_message(&mut brain_history, "assistant", &text);
-                                        settled_reply = Some((id, text, prompts::Kind::Timer));
+                                        settled_reply = recorded(id, text, prompts::Kind::Timer);
+                                    }
+                                    ToolReplyPlan::Continue if let Some((reading, pcm)) = reading => {
+                                        if !delegated_turn_saw_user_done {
+                                            if active.is_recovery {
+                                                settled_input.handoff(&pending_user);
+                                            }
+                                            settled_input.remember(&active.asr_norm);
+                                        }
+                                        let id = (!active.delegation_id.is_empty()).then(|| active.delegation_id.clone());
+                                        let text = reading.caption();
+                                        active_delegation = None;
+                                        push_unique_history_message(&mut brain_history, "assistant", &text);
+                                        settled_reply = Some((id, text, Some(pcm)));
                                     }
                                     ToolReplyPlan::Continue => {
                                         for (call_id, _name, val) in answered {
@@ -3801,7 +4036,7 @@ async fn run_webrtc_pump(
                     PumpCommand::SettleCancelledTools(cancelled_ids) => {
                         let mut emit_turn_complete = false;
                         if let Some(ref mut active) = active_delegation {
-                            if active.timer.active()
+                            if active.local.active()
                                 && !cancelled_ids.iter().any(|id| active.pending_calls.contains_key(id))
                             {
                                 continue 'pump;
@@ -3837,7 +4072,7 @@ async fn run_webrtc_pump(
                                 pending_batch_ids.lock().unwrap().clear();
                                 match reply_plan(&answered) {
                                     ToolReplyPlan::Silent => {
-                                        if playback.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
+                                        if settled_input.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
                                             media_complete = Some(active.delegation_id.clone());
                                         }
                                         let summary = summarize_fast_path_tools(&answered);
@@ -3867,7 +4102,7 @@ async fn run_webrtc_pump(
                                             .as_ref()
                                             .map(|a| a.delegation_id.clone())
                                             .filter(|s| !s.is_empty());
-                                        settled_reply = Some((wire_del_id, text, prompts::Kind::Sound));
+                                        settled_reply = recorded(wire_del_id, text, prompts::Kind::Sound);
                                     }
                                     ToolReplyPlan::Continue => {
                                         for (call_id, _name, val) in answered {
@@ -3991,7 +4226,7 @@ async fn run_webrtc_pump(
                             {
                                 active.round += 1;
                                 active.pending_calls.clear();
-                                if active.timer.turn.is_none() && step.function_calls.iter().any(|fc| fc.name == "timer") {
+                                if active.local.timer.is_none() && step.function_calls.iter().any(|fc| fc.name == "timer") {
                                     timer_focus = Default::default();
                                 }
                                 let mut ids = Vec::with_capacity(step.function_calls.len());
@@ -4132,15 +4367,12 @@ async fn run_webrtc_pump(
                 build_context_append_frame(Some(&id), "commentary", note),
             );
         }
-        if let Some((id, text, kind)) = settled_reply {
+        if let Some((id, text, pcm)) = settled_reply {
             let epoch = last_seen_interrupt_epoch;
             if epoch != interrupt_epoch.load(Ordering::Acquire) {
                 continue 'pump;
             }
-            let Some((count, pcm)) = device_prompts
-                .as_ref()
-                .and_then(|count| prompts::receipt(kind, &text).map(|pcm| (count, pcm)))
-            else {
+            let Some((count, pcm)) = device_prompts.as_ref().zip(pcm) else {
                 pending_speak_after_muted_turn = schedule_speech(
                     id,
                     text,
@@ -4166,6 +4398,7 @@ async fn run_webrtc_pump(
                 events_channel_id,
                 build_context_append_frame(id.as_deref(), "commentary", &note),
             );
+            last_device_delegation_id = id;
             after_silent_action = Some(SilentFollowup::default());
             turn_complete_emitted_since_last_user = true;
             for ev in [
@@ -4596,6 +4829,25 @@ impl VoiceSession for OpenAiCodexLiveSession {
     async fn commit_audio(&self) -> Result<(), String> {
         // WebRTC full-duplex continuous stream relies on server VAD; no explicit commit frame.
         Ok(())
+    }
+
+    async fn commit_audio_guarded(
+        &self,
+        authorize: Arc<VoiceFrameAuthorizer<'static>>,
+    ) -> Result<bool, String> {
+        let epoch = self.interrupt_epoch.load(Ordering::Acquire);
+        let permit = self
+            .cmd_tx
+            .reserve()
+            .await
+            .map_err(|_| "ChatGPT Live pump stopped")?;
+        let mut permit = Some(permit);
+        authorize(&mut || {
+            if let Some(slot) = permit.take() {
+                slot.send(PumpCommand::LocalEndpoint(epoch, authorize.clone()));
+            }
+            Ok(())
+        })
     }
 
     async fn send_text(&self, text: &str) -> Result<(), String> {
@@ -5357,7 +5609,7 @@ pub async fn run_codex_voice_spike_with_options(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod ownership;
     mod timer;
 
@@ -5923,7 +6175,7 @@ You are Quack.\n\n\
         codex_channel_with_prompts(base_url, tools, false).await
     }
 
-    async fn codex_channel_with_prompts(
+    pub(crate) async fn codex_channel_with_prompts(
         base_url: String,
         tools: Vec<ToolDefinition>,
         device_prompts: bool,

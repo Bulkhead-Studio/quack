@@ -166,38 +166,7 @@ impl Alarms {
         id
     }
 
-    /// Match an alarm by numeric ID, `"HH:MM"` / `"H:MM"`, or case-insensitive label.
-    pub fn find_by_time_or_label(&self, query: &str) -> Option<u32> {
-        let q = query.trim();
-        if q.is_empty() {
-            return None;
-        }
-        if let Ok(id) = q.parse::<u32>()
-            && self.list.iter().any(|a| a.id == id)
-        {
-            return Some(id);
-        }
-        if let Some((hh, mm)) = q.split_once(':')
-            && let (Ok(h), Ok(m)) = (hh.trim().parse::<u8>(), mm.trim().parse::<u8>())
-            && h < 24
-            && m < 60
-            && let Some(a) = self.list.iter().find(|a| a.hour == h && a.minute == m)
-        {
-            return Some(a.id);
-        }
-        let needle = q.to_ascii_lowercase();
-        self.list
-            .iter()
-            .find(|a| {
-                a.label
-                    .as_deref()
-                    .is_some_and(|l| l.trim().to_ascii_lowercase() == needle)
-            })
-            .map(|a| a.id)
-    }
-
-    pub fn toggle(&mut self, id_or_query: &str, on: Option<bool>) -> Option<Alarm> {
-        let id = self.find_by_time_or_label(id_or_query)?;
+    pub fn toggle(&mut self, id: u32, on: Option<bool>) -> Option<Alarm> {
         let updated = {
             let a = self.list.iter_mut().find(|a| a.id == id)?;
             a.on = on.unwrap_or(!a.on);
@@ -412,16 +381,12 @@ mod tests {
             20,
             Some("gentle".into()),
         );
-        assert_eq!(alarms.find_by_time_or_label("early shift"), Some(id));
-        assert_eq!(alarms.find_by_time_or_label("00:10"), Some(id));
-        assert_eq!(alarms.find_by_time_or_label(&id.to_string()), Some(id));
-
         // 23:55 -> 15 min before 00:10 with 20 min sunrise window wraps across midnight cleanly.
         let p = alarms.sunrise_progress(at(2, 23, 55)).unwrap();
         assert!((p - 0.25).abs() < 1e-4, "expected 0.25 progress, got {p}");
         assert!(alarms.sunrise_progress(at(2, 23, 40)).is_none());
 
-        let toggled = alarms.toggle("early shift", Some(false)).unwrap();
+        let toggled = alarms.toggle(id, Some(false)).unwrap();
         assert!(!toggled.on);
         assert!(alarms.sunrise_progress(at(2, 23, 55)).is_none());
     }

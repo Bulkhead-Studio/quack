@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! Small, immutable speech clips for built-in games and exact tool receipts.
-//! Match settled sounds to a verified local script before any provider can
-//! narrate the receipt. Game audio and timer confirmations stay separate.
+//! Reading keys come from validated local values. Keep the other scripts
+//! separate so neither a title nor provider text can choose a reading.
 
 use serde::Deserialize;
 use std::sync::LazyLock;
 
+pub(super) const MAX_SECONDS: usize = 3;
 const DATA: &[u8] = include_bytes!("../../assets/spoken/clips.bin");
 static INDEX: LazyLock<Vec<Prompt>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../assets/spoken/manifest.json")).unwrap_or_default()
@@ -19,6 +20,7 @@ pub(crate) enum Kind {
     Game,
     Timer,
     Sound,
+    Reading,
 }
 
 #[derive(Deserialize)]
@@ -86,10 +88,23 @@ pub(crate) fn device_reply_plan(
 /// every digit and the unit. No fuzzy matching or duration inference here.
 pub(crate) fn receipt(kind: Kind, text: &str) -> Option<Vec<u8>> {
     let p = INDEX.iter().find(|p| {
-        p.kind != Kind::Game && p.kind == kind && p.receipt.as_deref().unwrap_or(&p.text) == text
+        matches!(p.kind, Kind::Sound | Kind::Timer)
+            && p.kind == kind
+            && p.receipt.as_deref().unwrap_or(&p.text) == text
     })?;
+    decode(p)
+}
+
+pub(super) fn reading(lang: &str, key: &str) -> Option<Vec<u8>> {
+    let part = INDEX
+        .iter()
+        .find(|p| p.kind == Kind::Reading && p.lang == lang && p.name == key)?;
+    decode(part)
+}
+
+fn decode(p: &Prompt) -> Option<Vec<u8>> {
     let (samples, rate) = crate::cloud_media::decode_ogg_to_mono_f32(p.clip()?.to_vec()).ok()?;
-    if rate != 48_000 || samples.len() > 3 * 48_000 {
+    if rate != 48_000 || samples.len() > MAX_SECONDS * 48_000 {
         return None;
     }
     // Opus carries a mono 24 kHz source. Low pass before returning to the
@@ -110,6 +125,7 @@ mod tests {
     #[test]
     fn every_script_is_unique_bounded_and_decodes_to_audible_unclipped_speech() {
         let mut keys = std::collections::HashSet::new();
+        let mut longest = std::collections::HashMap::new();
         let mut pos = 0;
         for p in INDEX.iter() {
             assert_eq!(pos, p.start);
@@ -122,6 +138,19 @@ mod tests {
             assert!((rate as usize / 4..=rate as usize * 8).contains(&samples.len()));
             assert!(samples.iter().all(|v| v.is_finite() && v.abs() < 0.999));
             assert!(samples.iter().filter(|v| v.abs() > 0.025).count() > 600);
+            if p.kind == Kind::Reading {
+                assert!(samples.len() <= MAX_SECONDS * 48_000);
+                let (hour, minute) = longest.entry(&p.lang).or_insert((0, 0));
+                if p.name.starts_with("hour") {
+                    *hour = samples.len().max(*hour);
+                } else if p.name.starts_with("minute") {
+                    *minute = samples.len().max(*minute);
+                }
+            }
+        }
+        // The longest pair bounds every clock without decoding 4,320 answers.
+        for (lang, (hour, minute)) in longest {
+            assert!(hour + minute <= MAX_SECONDS * 48_000, "{lang}");
         }
         assert_eq!(pos, DATA.len());
         for lang in ["en", "he", "ru"] {

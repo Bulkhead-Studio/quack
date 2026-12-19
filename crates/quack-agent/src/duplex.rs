@@ -71,11 +71,26 @@ pub struct ToolTurnOutcome {
     pub settings_keys: Vec<String>,
 }
 
+/// Home Assistant accepted the command but has not reported the new state yet.
+pub fn waiting_for_device(output: &Value) -> bool {
+    output["status"] == "pending_confirmation" || output["pending_confirmation"] == true
+}
+
 pub fn receipt_needs_confirmation(output: &Value) -> bool {
-    matches!(
-        output.get("status").and_then(Value::as_str),
-        Some("confirmation_required" | "pending_confirmation")
-    ) || output.get("pending_confirmation").and_then(Value::as_bool) == Some(true)
+    output["status"] == "confirmation_required" || waiting_for_device(output)
+}
+
+/// A successful lookup can still require an AirPlay handoff. Only the player's
+/// dispatch can authorize a silent acknowledgement and close the microphone.
+pub fn music_play_started(output: &Value) -> bool {
+    output["dispatch"]["started"] == true
+        && output["ok"] != false
+        && output["superseded"] != true
+        && !matches!(
+            output["status"].as_str(),
+            Some("superseded" | "cancelled" | "not_started" | "cache_miss" | "error")
+        )
+        && !receipt_needs_confirmation(output)
 }
 
 impl ToolTurnOutcome {
@@ -89,11 +104,7 @@ impl ToolTurnOutcome {
     ) -> Self {
         let needs_confirmation = receipt_needs_confirmation(output);
         let cache_miss = output.get("status").and_then(Value::as_str) == Some("cache_miss");
-        let silent_media_started = canonical_tool == "music.play"
-            && ok
-            && !needs_confirmation
-            && !cache_miss
-            && output.get("started").and_then(Value::as_bool) != Some(false);
+        let silent_media_started = canonical_tool == "music.play" && ok && music_play_started(output);
         let read_only_action = canonical_tool == "speaker.volume"
             && args.get("action").and_then(Value::as_str) == Some("status");
         let terminal_display_action = match canonical_tool {
@@ -170,7 +181,6 @@ fn is_terminal_utility_action(canonical_tool: &str, read_only_action: bool) -> b
             | "settings.patch"
             | "speaker.volume"
             | "focus.set"
-            | "music.play"
             | "music.control"
             | "media.stop"
             | "app.open"
@@ -191,6 +201,7 @@ pub fn classify_turn_closure(tool_outcomes: &[ToolTurnOutcome]) -> TurnClosurePo
             && !o.cache_miss
             && !o.sound_started
             && (o.terminal_display_action
+                || o.silent_media_started
                 || is_terminal_utility_action(&o.canonical_tool, o.read_only_action))
     });
     if all_terminal_clean {
@@ -1557,6 +1568,36 @@ mod tests {
         assert!(ctrl.can_stream_mic_at(t0 + Duration::from_secs(1), true));
     }
 
+    #[test]
+    fn music_turn_closes_only_for_a_confirmed_start() {
+        use serde_json::json;
+
+        for (ok, receipt, started) in [
+            (true, json!({"dispatch":{"started":true}}), true),
+            (true, json!({"dispatch":{"started":false}}), false),
+            (true, json!({"started":true}), false),
+            (true, json!({"dispatch":{"started":"true"}}), false),
+            (true, json!({"superseded":true,"dispatch":{"started":true}}), false),
+            (true, json!({"ok":false,"dispatch":{"started":true}}), false),
+            (true, json!({"status":"confirmation_required","dispatch":{"started":true}}), false),
+            (false, json!({"dispatch":{"started":true}}), false),
+        ] {
+            let outcome = ToolTurnOutcome::from_invocation("music.play", &json!({}), ok, &receipt, false);
+            let turn = &[outcome];
+            let ack = classify_voice_ack_for_media("", turn, &[], true);
+            let close = classify_turn_closure(turn);
+            assert_eq!(
+                (ack, close),
+                if started {
+                    (VoiceAckMode::Silent, TurnClosurePolicy::CloseMicPreserveSession)
+                } else {
+                    (VoiceAckMode::Spoken, TurnClosurePolicy::KeepBoundedFollowUp)
+                },
+                "{receipt}"
+            );
+        }
+    }
+
     fn outcome(tool: &str, ok: bool) -> ToolTurnOutcome {
         ToolTurnOutcome {
             canonical_tool: tool.to_string(),
@@ -1641,7 +1682,6 @@ mod tests {
             "settings.patch",
             "speaker.volume",
             "focus.set",
-            "music.play",
             "music.control",
             "media.stop",
             "app.open",
@@ -1894,7 +1934,7 @@ mod tests {
             "music.play",
             &serde_json::json!({ "query": "jazz" }),
             true,
-            &serde_json::json!({ "started": true }),
+            &serde_json::json!({ "dispatch": {"started": true} }),
             false,
         );
         assert_eq!(
@@ -1907,7 +1947,7 @@ mod tests {
             "music.play",
             &serde_json::json!({ "query": "jazz" }),
             true,
-            &serde_json::json!({ "started": false }),
+            &serde_json::json!({ "dispatch": {"started": false} }),
             false,
         );
         assert_eq!(

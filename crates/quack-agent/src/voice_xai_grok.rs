@@ -29,7 +29,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::voice::{
     DEFAULT_UPLINK_BATCH_MS, PcmUplinkBatcher, ToolDefinition, ToolReplyPlan, VoiceEvent,
-    VoiceSession, VoiceSessionConfig, ensure_rustls_crypto_provider, prompts,
+    VoiceSession, VoiceSessionConfig, ensure_rustls_crypto_provider,
+    lookup::{Question, Reading},
+    prompts,
 };
 use crate::xai_auth::{
     XAI_API_BASE_URL, XaiAuthError, XaiFlockRefreshHook,
@@ -371,6 +373,7 @@ struct GrokToolBatchState {
     first_buffered_tool_at: Option<Instant>,
     last_tool_buffer_wait_ms: Option<u64>,
     continuation: Option<ToolReplyPlan>,
+    question: Option<Question>,
 }
 
 impl GrokToolBatchState {
@@ -397,6 +400,7 @@ impl GrokToolBatchState {
     }
 
     fn clear_batch_buffers(&mut self) {
+        self.question = None;
         self.unanswered_call_ids.clear();
         self.buffered_tool_calls.clear();
         self.first_buffered_tool_at = None;
@@ -808,18 +812,17 @@ impl GrokRealtimeVoiceSession {
             })?;
         req.headers_mut().insert("sec-websocket-protocol", proto);
 
-        let (ws_stream, _) =
-            tokio::time::timeout(opts.setup_timeout, tokio_tungstenite::connect_async(req))
-                .await
-                .map_err(|_| {
-                    XaiLiveError::Transport(format!(
-                        "timed out after {}s connecting to Grok Voice WS",
-                        opts.setup_timeout.as_secs()
-                    ))
-                })?
-                .map_err(|e| {
-                    XaiLiveError::Transport(format!("Grok WebSocket connect failed: {e}"))
-                })?;
+        // Send response.create and interruptions immediately after short frames.
+        let connect = tokio_tungstenite::connect_async_with_config(req, None, true);
+        let (ws_stream, _) = tokio::time::timeout(opts.setup_timeout, connect)
+            .await
+            .map_err(|_| {
+                XaiLiveError::Transport(format!(
+                    "timed out after {}s connecting to Grok Voice WS",
+                    opts.setup_timeout.as_secs()
+                ))
+            })?
+            .map_err(|e| XaiLiveError::Transport(format!("Grok WebSocket connect failed: {e}")))?;
 
         let (mut sink, mut source) = ws_stream.split();
         let update_frame = build_grok_session_update(&cfg, opts.silence_duration_ms);
@@ -914,12 +917,21 @@ impl GrokRealtimeVoiceSession {
             .map_err(|e| format!("Grok WebSocket send error: {e}"))
     }
 
-    async fn continue_reply(&self, ready: Option<(ToolReplyPlan, u64)>) -> Result<(), String> {
+    async fn continue_reply(
+        &self,
+        ready: Option<(ToolReplyPlan, u64)>,
+        reading: Option<Reading>,
+    ) -> Result<(), String> {
         let Some((plan, epoch)) = ready else {
             return Ok(());
         };
-        let intro = match plan {
-            ToolReplyPlan::Continue => return self.send_response_create(Some(epoch)).await,
+        let local = match plan {
+            ToolReplyPlan::Continue => {
+                let Some(answer) = reading.and_then(|r| Some((r.caption(), r.audio()?))) else {
+                    return self.send_response_create(Some(epoch)).await;
+                };
+                Some(answer)
+            }
             ToolReplyPlan::Silent => None,
             ToolReplyPlan::SoundLeadIn { text } => {
                 prompts::receipt(prompts::Kind::Sound, &text).map(|pcm| (text, pcm))
@@ -930,11 +942,11 @@ impl GrokRealtimeVoiceSession {
         if self.closed.load(Ordering::Acquire) || epoch != batch.interrupt_epoch {
             return Ok(());
         }
-        if let Some((text, pcm)) = intro {
+        if let Some((text, pcm)) = local {
             queue.push_back(VoiceEvent::OutputTranscript(text));
             queue.push_back(VoiceEvent::AudioPcm24k(pcm));
             self.device_prompts.fetch_add(1, Ordering::Release);
-            log::info!(event = "xai_grok_device_prompt"; "Emitted verified sound introduction");
+            log::info!(event = "xai_grok_device_prompt"; "Emitted verified voice receipt");
         }
         queue.push_back(VoiceEvent::TurnComplete);
         self.pending_notify.notify_one();
@@ -1446,6 +1458,18 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             return Ok(());
         }
         let plan = prompts::device_reply_plan(&responses);
+        let reading = if let [(id, name, data)] = responses.as_slice() {
+            let mut batch = self.tool_batch.lock().unwrap();
+            batch
+                .question
+                .take()
+                .filter(|q| {
+                    q.name() == name && batch.unanswered_call_ids == std::slice::from_ref(id)
+                })
+                .and_then(|q| q.read(data))
+        } else {
+            None
+        };
         let mut recorded = Vec::with_capacity(responses.len());
         for (call_id, name, resp_val) in responses {
             let silent = crate::voice::is_silent_tool_response_payload(&resp_val);
@@ -1458,7 +1482,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             .lock()
             .unwrap()
             .record_responses(&recorded, plan);
-        self.continue_reply(ready).await
+        self.continue_reply(ready, reading).await
     }
 
     async fn settle_tool_call_batch(&self, call_ids: &[String]) -> Result<(), String> {
@@ -1466,7 +1490,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             return Ok(());
         }
         let ready = self.tool_batch.lock().unwrap().settle_cancelled(call_ids);
-        self.continue_reply(ready).await
+        self.continue_reply(ready, None).await
     }
 
     fn device_prompt_count(&self) -> u64 {
@@ -1721,12 +1745,12 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             continue;
                         }
                         batch.on_new_turn_boundary();
-                        if let Some(VoiceEvent::InputTranscript(text)) = raw_events.first()
-                            && asr.partial(item_id, text, true)
-                        {
-                            return Ok(Some(VoiceEvent::InputTranscriptSnapshot(text.clone())));
+                        if let Some(VoiceEvent::InputTranscript(text)) = raw_events.first() {
+                            if asr.partial(item_id, text, true) {
+                                return Ok(Some(VoiceEvent::InputTranscriptSnapshot(text.clone())));
+                            }
+                            asr.finish_transcription(text);
                         }
-                        asr.finish_transcription();
                     }
                     let mut events = Vec::with_capacity(raw_events.len() + 1);
                     {
@@ -1764,6 +1788,12 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             let mut asr = self.input_asr.lock().unwrap();
                             let locally_aborted = batch.is_aborted();
                             let (flushed, ready, was_aborted) = batch.on_response_done(aborted);
+                            // At this boundary we know all siblings. Never replace a
+                            // compound reply with the reading for one of its calls.
+                            batch.question = asr.take_question().filter(|q| {
+                                matches!(flushed.as_slice(), [VoiceEvent::ToolCall { name, arguments, .. }]
+                                    if q.matches(name, arguments))
+                            });
                             asr.on_response_done(was_aborted, !was_aborted && !is_tool_subturn);
                             (flushed, ready, was_aborted, locally_aborted)
                         };
@@ -1780,7 +1810,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         }
                         if ready.is_some() {
                             events.retain(|e| !matches!(e, VoiceEvent::TurnComplete));
-                            self.continue_reply(ready).await?;
+                            self.continue_reply(ready, None).await?;
                         }
                     }
                     // If a provider starts its response with no later final,
@@ -2176,6 +2206,18 @@ mod tests {
 
         session.close().await.unwrap();
         server.await.unwrap();
+        // A short tool output followed by response.create must not wait
+        // for an acknowledgement of the first write. Check the real socket
+        // rather than setting a wall-clock threshold on a busy builder.
+        let ws = session
+            .sink
+            .into_inner()
+            .reunite(session.source.into_inner())
+            .unwrap();
+        let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+            panic!("expected the loopback socket");
+        };
+        assert!(tcp.nodelay().unwrap());
     }
 
     #[test]
@@ -3744,6 +3786,96 @@ mod tests {
                 state.unanswered_call_ids.push("c".into());
                 state.on_barge_in();
                 assert_eq!(state.record_responses(&["c".into()], sound()), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_readings_require_a_matching_final_question_and_one_verified_result() {
+        use VoiceEvent::*;
+        let clock = json!({"time_24h":"11:38"});
+        let outside = json!({"available":true,"is_home":true,"unit":"°C","temperature":17.2});
+        for (question, name, data, expected) in [
+            (
+                "What's the time?",
+                "clock_now",
+                clock.clone(),
+                Some("It's 11:38."),
+            ),
+            ("מה השעה?", "clock_now", clock.clone(), Some("השעה 11:38.")),
+            (
+                "Сколько градусов?",
+                "weather",
+                outside.clone(),
+                Some("На улице 17°C."),
+            ),
+            ("What day is it?", "clock_now", clock.clone(), None),
+            ("מה השעה בלונדון?", "clock_now", clock.clone(), None),
+            (
+                "What time is it and what's the temperature?",
+                "clock_now",
+                clock,
+                None,
+            ),
+            ("Который час?", "weather", outside.clone(), None),
+            ("Will it rain?", "weather", outside, None),
+            (
+                "כמה מעלות בחוץ?",
+                "weather",
+                json!({"available":false}),
+                None,
+            ),
+            (
+                "What time is it?",
+                "clock_now",
+                json!({"time_24h":"25:35"}),
+                None,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (mut ws, session) =
+                tokio::join!(accept_grok_loopback(listener), connect_grok_loopback(addr));
+            let args = if name == "clock_now" {
+                "{}"
+            } else {
+                r#"{"action":"get"}"#
+            };
+            send_grok_frames(&mut ws, &[
+                json!({"type":"input_audio_buffer.speech_stopped","item_id":"q"}),
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"q","transcript":question}),
+                json!({"type":"response.created","response":{"id":"r"}}),
+                json!({"type":"response.function_call_arguments.done","response_id":"r","call_id":"c","name":name,"arguments":args}),
+                json!({"type":"response.done","response":{"id":"r","status":"completed","output":[{"type":"function_call","call_id":"c"}]}}),
+            ]).await;
+            assert!(matches!(next_ev(&session).await, InputSpeechEnded));
+            assert!(matches!(next_ev(&session).await, InputTranscript(_)));
+            assert!(matches!(
+                next_ev(&session).await,
+                InputTranscriptComplete(Some(_))
+            ));
+            assert!(matches!(next_ev(&session).await, ToolCall {call_id, ..} if call_id == "c"));
+            session.send_tool_response("c", name, data).await.unwrap();
+            expect_client_types(&mut ws, &["conversation.item.create"]).await;
+            assert_eq!(
+                session.device_prompt_count(),
+                u64::from(expected.is_some()),
+                "{question}"
+            );
+            if let Some(text) = expected {
+                assert!(matches!(next_ev(&session).await, OutputTranscript(t) if t == text));
+                assert!(matches!(next_ev(&session).await, AudioPcm24k(p) if !p.is_empty()));
+                assert!(matches!(next_ev(&session).await, TurnComplete));
+                session.close().await.unwrap();
+                assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    expect_client_types(&mut ws, &["response.create"]),
+                )
+                .await
+                .unwrap();
+                session.close().await.unwrap();
             }
         }
     }

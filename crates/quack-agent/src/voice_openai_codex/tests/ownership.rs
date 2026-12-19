@@ -464,3 +464,748 @@ async fn completed_music_cannot_replay_when_the_provider_merges_a_following_paus
     assert_eq!(next_context(&mut context).await["channel"], "commentary");
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn streamed_sound_followup_and_matching_native_handoff_use_the_confirmed_take() {
+    macro_rules! followup {
+        ($value:literal, $lang:literal) => {
+            (
+                concat!(
+                    r#"{"type":"session.input_transcript.delta","delta":""#,
+                    $value,
+                    r#""}"#
+                ),
+                concat!(
+                    r#"{"type":"session.delegation.created","delegation":{"id":"next","request":""#,
+                    $value,
+                    r#""}}"#
+                ),
+                concat!(
+                    r#"{"type":"session.delegation.created","delegation":{"id":"fresh","request":""#,
+                    $value,
+                    r#""}}"#
+                ),
+                $lang,
+            )
+        };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (_, tools) = build_prod_facade_spike_config(dir.path()).unwrap();
+    for (delta, delegate, fresh, lang) in [
+        followup!("The same duck, a different recording.", "en"),
+        followup!("אותו ברווז, אבל הקלטה אחרת.", "he"),
+        followup!("Та же утка, но другая запись.", "ru"),
+        followup!("A different one.", "revised"),
+    ] {
+        let (session, wire, mut replies, _audio) =
+            codex_channel_with_prompts("offline".into(), tools.clone(), true).await;
+        let next = || next_loopback_event(&session);
+        assert!(matches!(next().await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"Play a duck sound."}}"#,
+            r#"{"type":"session.delegation.created","delegation":{"id":"play","request":"Play a duck sound."}}"#,
+        ]).await.unwrap();
+        assert!(matches!(next().await, InputSpeechEnded));
+        assert!(matches!(next().await, InputTranscriptComplete(Some(_))));
+        let ToolCall {
+            name,
+            call_id,
+            arguments,
+        } = next().await
+        else {
+            panic!("initial sound")
+        };
+        assert_eq!(name, "sounds");
+        assert_eq!(arguments["subject"], "duck");
+        session
+            .send_tool_response(
+                &call_id,
+                &name,
+                json!({
+                    "status":"playing", "reply_lang":"en",
+                    "presentation":{"pack_id":"duck","title":"Duck","playing":true,"presentation_id":1}
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(next().await, OutputTranscript(_)));
+        assert!(matches!(next().await, AudioPcm24k(_)));
+        assert!(matches!(next().await, TurnComplete));
+        assert_eq!(next_context(&mut replies).await["channel"], "commentary");
+        let mut frames = vec![delta, delegate];
+        if lang == "revised" {
+            frames.push(r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#);
+        }
+        wire.send(frames).await.unwrap();
+        assert!(matches!(next().await, InputTranscript(_)));
+        assert!(matches!(next().await, InputSpeechEnded));
+        assert!(matches!(next().await, InputDelegated));
+        if lang == "revised" {
+            assert!(matches!(next().await, InputSpeechEnded));
+            assert!(matches!(next().await, InputTranscriptComplete(Some(t)) if t == "What time is it?"));
+            assert!(matches!(next().await, ToolCall { name, .. } if name=="clock_now"));
+            assert_eq!(session.take_reasoning_activity().unwrap().requests, 0);
+            session.close().await.unwrap();
+            continue;
+        }
+        let ToolCall {
+            name,
+            call_id,
+            arguments,
+        } = next().await
+        else {
+            panic!("missing independently agreed sound follow-up {lang}");
+        };
+        assert_eq!(name, "sounds");
+        assert_eq!(arguments, json!({"action":"different","lang":lang}));
+        assert_eq!(session.take_reasoning_activity().unwrap().requests, 0);
+        session
+            .send_tool_response(
+                &call_id,
+                &name,
+                json!({
+                    "status":"playing", "reply_lang":lang,
+                    "presentation":{"pack_id":"duck","title":"Duck","playing":true,"presentation_id":2}
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(next().await, OutputTranscript(_)));
+        assert!(matches!(next().await, AudioPcm24k(_)));
+        assert!(matches!(next().await, TurnComplete));
+        assert_eq!(next_context(&mut replies).await["channel"], "commentary");
+        // The provider repeats its handoff after playback. No new user words.
+        wire.send(vec![delegate, BARRIER]).await.unwrap();
+        let marker = next().await;
+        assert!(
+            matches!(marker, InputTranscriptComplete(None)),
+            "{marker:?}"
+        );
+        // Hearing the same words again still authorizes another recording.
+        wire.send(vec![delta, fresh]).await.unwrap();
+        let mut event = next().await;
+        while matches!(
+            event,
+            InputTranscript(_) | InputSpeechEnded | InputDelegated
+        ) {
+            event = next().await;
+        }
+        assert!(
+            matches!(&event, ToolCall { name, arguments, .. }
+                if name == "sounds" && arguments == &json!({"action":"different","lang":lang})),
+            "{event:?}"
+        );
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn local_readings_speak_once_without_waiting_for_remote_audio() {
+    // The WebRTC peer never supplies speech. A successful turn must carry
+    // the answer on the device and leave the channel open for the next one.
+    let tools = vec![
+        ToolDefinition::new("clock_now"),
+        ToolDefinition::new("weather"),
+    ];
+    let (session, wire, mut replies, _audio) =
+        codex_channel_with_prompts("offline".into(), tools, true).await;
+    assert!(matches!(next_loopback_event(&session).await, SessionReady));
+    macro_rules! ask {
+        ($words:literal, $id:literal) => {
+            vec![
+                concat!(
+                    r#"{"type":"session.input_transcript.delta","delta":""#,
+                    $words,
+                    r#""}"#
+                ),
+                concat!(
+                    r#"{"type":"delegation.created","delegation":{"id":""#,
+                    $id,
+                    r#"","request":""#,
+                    $words,
+                    r#""}}"#
+                ),
+            ]
+        };
+    }
+    let time = json!({"time_24h":"19:05"});
+    let outside = json!({"available":true,"is_home":true,"temperature":-2.3,"unit":"°C"});
+    let mut count = 0;
+    for (frames, tool, data, text) in [
+        (
+            ask!("What time is it?", "a"),
+            "clock_now",
+            &time,
+            "It's 19:05.",
+        ),
+        (
+            ask!("כמה מעלות בחוץ?", "b"),
+            "weather",
+            &outside,
+            "בחוץ -2°C.",
+        ),
+        (
+            ask!("Который час?", "c"),
+            "clock_now",
+            &time,
+            "Сейчас 19:05.",
+        ),
+        (
+            ask!("How cold is it outside?", "d"),
+            "weather",
+            &outside,
+            "It's -2°C.",
+        ),
+        (ask!("מה השעה?", "e"), "clock_now", &time, "השעה 19:05."),
+        (
+            ask!("Сколько градусов на улице?", "f"),
+            "weather",
+            &outside,
+            "На улице -2°C.",
+        ),
+    ] {
+        wire.send(frames).await.unwrap();
+        assert!(matches!(
+            next_loopback_event(&session).await,
+            InputTranscript(_)
+        ));
+        assert!(matches!(
+            next_loopback_event(&session).await,
+            InputSpeechEnded
+        ));
+        assert!(matches!(
+            next_loopback_event(&session).await,
+            InputDelegated
+        ));
+        let ToolCall { call_id, name, .. } = next_loopback_event(&session).await else {
+            panic!("missing lookup");
+        };
+        assert_eq!(name, tool);
+        session
+            .send_tool_response(&call_id, &name, data.clone())
+            .await
+            .unwrap();
+        assert_eq!(next_context(&mut replies).await["channel"], "commentary");
+        assert!(matches!(next_loopback_event(&session).await, OutputTranscript(t) if t == text));
+        assert!(
+            matches!(next_loopback_event(&session).await, AudioPcm24k(pcm)
+            if pcm.chunks_exact(2).any(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs() > 1024))
+        );
+        assert!(matches!(next_loopback_event(&session).await, TurnComplete));
+        count += 1;
+        assert_eq!(session.device_prompt_count(), count);
+        assert_eq!(session.take_reasoning_activity().unwrap().requests, 0);
+    }
+    // A real reading without a matching recording still needs a spoken reply.
+    wire.send(ask!("How hot is it outside?", "g"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        next_loopback_event(&session).await;
+    }
+    let ToolCall { call_id, name, .. } = next_loopback_event(&session).await else {
+        panic!("missing weather request");
+    };
+    session
+        .send_tool_response(
+            &call_id,
+            &name,
+            json!({
+                "available":true,"is_home":true,"temperature":78,"unit":"°F"
+            }),
+        )
+        .await
+        .unwrap();
+    let frame = next_context(&mut replies).await;
+    assert_eq!(frame["channel"], "speakable");
+    assert_eq!(frame["content"][0]["text"], "It's 78°F.");
+    assert_eq!(session.device_prompt_count(), count);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lookup_follows_the_speaker_through_corrections_and_late_handoffs() {
+    let open = || {
+        codex_channel_with_prompts(
+            "offline".into(),
+            vec![ToolDefinition::new("clock_now")],
+            true,
+        )
+    };
+    const CLOCK: &str =
+        r#"{"type":"delegation.created","delegation":{"id":"one","request":"What's the time?"}}"#;
+    const LONDON: &str =
+        r#"{"type":"turn.done","turn":{"role":"user","transcript":"What's the time in London?"}}"#;
+
+    // A shortened handoff must not erase a city from the recognized question.
+    // Only the reasoning service could answer it. This peer has no such service.
+    let (s, wire, _, _) = open().await;
+    assert!(matches!(next_loopback_event(&s).await, SessionReady));
+    wire.send(vec![LONDON, CLOCK]).await.unwrap();
+    assert!(matches!(next_loopback_event(&s).await, InputSpeechEnded));
+    assert!(matches!(
+        next_loopback_event(&s).await,
+        InputTranscriptComplete(_)
+    ));
+    assert!(matches!(next_loopback_event(&s).await, Error(_)));
+    s.close().await.unwrap();
+
+    // Reverse the order. A changed final must retire a pending lookup
+    // even when no second call is proposed.
+    let (s, wire, _, _) = open().await;
+    assert!(matches!(next_loopback_event(&s).await, SessionReady));
+    wire.send(vec![
+        r#"{"type":"session.input_transcript.delta","delta":"What's the time?"}"#,
+        MUTED,
+        CLOCK,
+    ])
+    .await
+    .unwrap();
+    assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
+    assert!(matches!(next_loopback_event(&s).await, InputSpeechEnded));
+    assert!(matches!(next_loopback_event(&s).await, InputDelegated));
+    let ToolCall { call_id, name, .. } = next_loopback_event(&s).await else {
+        panic!("expected the clock");
+    };
+    wire.send(vec![LONDON]).await.unwrap();
+    assert!(matches!(next_loopback_event(&s).await, InputSpeechEnded));
+    assert!(
+        matches!(next_loopback_event(&s).await, InputTranscriptComplete(Some(t)) if t.ends_with("London?"))
+    );
+    s.send_tool_response(&call_id, &name, json!({"time_24h":"14:39"}))
+        .await
+        .unwrap();
+    wire.send(vec![BARRIER]).await.unwrap();
+    assert!(matches!(
+        next_loopback_event(&s).await,
+        InputTranscriptComplete(None)
+    ));
+    assert_eq!(s.device_prompt_count(), 0);
+    s.close().await.unwrap();
+
+    // With the same ordering a complete matching final can vouch for
+    // a handoff that arrived partway through the last word.
+    let (s, wire, mut replies, _) = open().await;
+    assert!(matches!(next_loopback_event(&s).await, SessionReady));
+    wire.send(vec![
+        r#"{"type":"session.input_transcript.delta","delta":"What's the ti"}"#,
+        CLOCK,
+    ])
+    .await
+    .unwrap();
+    assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
+    assert!(matches!(next_loopback_event(&s).await, InputSpeechEnded));
+    assert!(matches!(next_loopback_event(&s).await, InputDelegated));
+    let ToolCall { call_id, name, .. } = next_loopback_event(&s).await else {
+        panic!("expected the clock");
+    };
+    const FINAL: &str =
+        r#"{"type":"turn.done","turn":{"role":"user","transcript":"What's the time?"}}"#;
+    wire.send(vec![FINAL]).await.unwrap();
+    let event = next_loopback_event(&s).await;
+    assert!(
+        matches!(event, InputTranscriptComplete(Some(ref t)) if t == "What's the time?"),
+        "{event:?}"
+    );
+    s.send_tool_response(&call_id, &name, json!({"time_24h":"14:39"}))
+        .await
+        .unwrap();
+    assert_eq!(next_context(&mut replies).await["channel"], "commentary");
+    assert!(matches!(next_loopback_event(&s).await, OutputTranscript(t) if t == "It's 14:39."));
+    assert!(matches!(next_loopback_event(&s).await, AudioPcm24k(_)));
+    assert!(matches!(next_loopback_event(&s).await, TurnComplete));
+    s.close().await.unwrap();
+
+    // A late translation after a recovered answer has no new speech.
+    // Fresh words in the next turn must still be able to ask the same question.
+    const QUESTION: &str =
+        r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#;
+    for (question, label) in [
+        (QUESTION, CLOCK),
+        (
+            QUESTION,
+            r#"{"type":"delegation.created","delegation":{"id":"he","request":"מה השעה?"}}"#,
+        ),
+        (FINAL, CLOCK),
+    ] {
+        let (s, wire, mut replies, _) = open().await;
+        assert!(matches!(next_loopback_event(&s).await, SessionReady));
+        for _ in 0..2 {
+            wire.send(vec![question, MUTED]).await.unwrap();
+            assert!(matches!(next_loopback_event(&s).await, InputSpeechEnded));
+            assert!(matches!(
+                next_loopback_event(&s).await,
+                InputTranscriptComplete(_)
+            ));
+            let event = next_loopback_event(&s).await;
+            let ToolCall { call_id, name, .. } = event else {
+                panic!("expected a fresh clock lookup for {question}, got {event:?}");
+            };
+            s.send_tool_response(&call_id, &name, json!({"time_24h":"14:39"}))
+                .await
+                .unwrap();
+            assert!(matches!(next_loopback_event(&s).await, OutputTranscript(_)));
+            assert!(matches!(next_loopback_event(&s).await, AudioPcm24k(_)));
+            assert!(matches!(next_loopback_event(&s).await, TurnComplete));
+            assert_eq!(next_context(&mut replies).await["channel"], "commentary");
+            wire.send(vec![label, MUTED_CLOSE, BARRIER]).await.unwrap();
+            let next = next_loopback_event(&s).await;
+            assert!(
+                matches!(next, InputTranscriptComplete(None)),
+                "{label}: {next:?}"
+            );
+            assert_eq!(next_context(&mut replies).await["channel"], "commentary");
+        }
+        assert_eq!(s.device_prompt_count(), 2);
+        s.close().await.unwrap();
+    }
+}
+
+pub(super) async fn confirmed_pause(s: &OpenAiCodexLiveSession) {
+    s.commit_audio_guarded(Arc::new(|enqueue| {
+        enqueue()?;
+        Ok(true)
+    }))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn local_endpoint_answers_only_a_settled_reading_once() {
+    let tools = vec![
+        ToolDefinition::new("clock_now"),
+        ToolDefinition::new("weather"),
+    ];
+    let (s, wire, mut context, _) = codex_channel_with_prompts("offline".into(), tools, true).await;
+    let next = || next_loopback_event(&s);
+    assert!(matches!(next().await, SessionReady));
+    for (words, tool, result, caption, late, handoff) in [
+        (
+            r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
+            "clock_now",
+            json!({"time_24h":"12:00"}),
+            "It's 12:00.",
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#,
+            r#"{"type":"delegation.created","delegation":{"id":"a","request":"What's the time?"}}"#,
+        ),
+        (
+            r#"{"type":"session.input_transcript.delta","delta":"כמה מעלות בחוץ?"}"#,
+            "weather",
+            json!({"is_home":true,"available":true,"temperature":24,"unit":"°C"}),
+            "בחוץ 24°C.",
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"כמה מעלות בחוץ?"}}"#,
+            r#"{"type":"delegation.created","delegation":{"id":"b","request":"מה הטמפרטורה?"}}"#,
+        ),
+        (
+            r#"{"type":"session.input_transcript.delta","delta":"Который час?"}"#,
+            "clock_now",
+            json!({"time_24h":"12:00"}),
+            "Сейчас 12:00.",
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"Который час?"}}"#,
+            r#"{"type":"delegation.created","delegation":{"id":"c","request":"Сколько времени?"}}"#,
+        ),
+    ] {
+        wire.send(vec![words]).await.unwrap();
+        assert!(matches!(next().await, InputTranscript(_)));
+        // No final transcript or delegation until the verified answer has finished.
+        confirmed_pause(&s).await;
+        let first = s.next_event(Duration::from_millis(1200)).await;
+        assert!(
+            matches!(first, Ok(Some(InputLocalLookup))),
+            "expected a local reading for {caption}: {first:?}"
+        );
+        let ToolCall { call_id, name, .. } = next().await else {
+            panic!("missing reading");
+        };
+        assert_eq!(name, tool);
+        s.send_tool_response(&call_id, &name, result).await.unwrap();
+        assert!(matches!(next().await, OutputTranscript(t) if t == caption));
+        assert!(matches!(next().await, AudioPcm24k(pcm) if pcm.len() > 2400));
+        assert!(matches!(next().await, TurnComplete));
+        assert_eq!(next_context(&mut context).await["channel"], "commentary");
+        // A retry of that late handoff must stay silent too.
+        wire.send(vec![late, handoff, MUTED_CLOSE, handoff, BARRIER])
+            .await
+            .unwrap();
+        let barrier = next().await;
+        assert!(
+            matches!(barrier, InputTranscriptComplete(None)),
+            "{barrier:?}"
+        );
+        assert_eq!(next_context(&mut context).await["channel"], "commentary");
+    }
+    assert_eq!(s.device_prompt_count(), 3);
+    assert_eq!(s.take_reasoning_activity().unwrap().requests, 0);
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_endpoint_yields_to_corrections_and_fresh_speech() {
+    const WORDS: &str = r#"{"type":"session.input_transcript.delta","delta":"What time is it"}"#;
+    const MORE: &str = r#"{"type":"session.input_transcript.delta","delta":" in London?"}"#;
+    const HANDOFF: &str = r#"{"type":"delegation.created","delegation":{"id":"normal","request":"What time is it?"}}"#;
+    let (s, wire, _, _) = codex_channel_with_prompts(
+        "offline".into(),
+        vec![ToolDefinition::new("clock_now")],
+        true,
+    )
+    .await;
+    assert!(matches!(next_loopback_event(&s).await, SessionReady));
+    wire.send(vec![WORDS]).await.unwrap();
+    assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
+    let permit = Arc::new(AtomicBool::new(true));
+    let authorized = permit.clone();
+    s.commit_audio_guarded(Arc::new(move |enqueue| {
+        if !authorized.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        enqueue()?;
+        Ok(true)
+    }))
+    .await
+    .unwrap();
+    // Capture resumed before the last transcript fragment caught up.
+    permit.store(false, Ordering::Release);
+    assert!(s.next_event(Duration::from_millis(600)).await.is_err());
+    wire.send(vec![MORE]).await.unwrap();
+    assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
+    confirmed_pause(&s).await;
+    assert!(s.next_event(Duration::from_millis(600)).await.is_err());
+    assert_eq!(s.device_prompt_count(), 0);
+    // The shortened handoff cannot convert this to the local time.
+    wire.send(vec![HANDOFF]).await.unwrap();
+    assert!(matches!(next_loopback_event(&s).await, InputSpeechEnded));
+    assert!(matches!(next_loopback_event(&s).await, InputDelegated));
+    assert!(matches!(next_loopback_event(&s).await, Error(_)));
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_endpoint_yields_if_a_city_arrives_during_lookup() {
+    let (s, wire, _, _) = codex_channel_with_prompts(
+        "offline".into(),
+        vec![ToolDefinition::new("clock_now")],
+        true,
+    )
+    .await;
+    let next = || next_loopback_event(&s);
+    assert!(matches!(next().await, SessionReady));
+    wire.send(vec![
+        r#"{"type":"session.input_transcript.delta","delta":"What time is it"}"#,
+    ])
+    .await
+    .unwrap();
+    assert!(matches!(next().await, InputTranscript(_)));
+    confirmed_pause(&s).await;
+    assert!(matches!(next().await, InputLocalLookup));
+    let ToolCall { call_id, name, .. } = next().await else {
+        panic!("missing clock");
+    };
+    wire.send(vec![
+        r#"{"type":"session.input_transcript.delta","delta":" in London?"}"#,
+    ])
+    .await
+    .unwrap();
+    assert!(matches!(next().await, InputTranscript(t) if t.contains("London")));
+    s.send_tool_response(&call_id, &name, json!({"time_24h":"12:00"}))
+        .await
+        .unwrap();
+    // The suffix made the local value invalid even before a fresh final.
+    let output = s.next_event(Duration::from_millis(200)).await;
+    assert!(output.is_err(), "stale clock after a city: {output:?}");
+    wire.send(vec![
+        r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it in London?"}}"#,
+    ])
+    .await
+    .unwrap();
+    assert!(matches!(next().await, InputSpeechEnded));
+    assert!(matches!(next().await, InputTranscriptComplete(Some(t)) if t.ends_with("London?")));
+    assert_eq!(s.device_prompt_count(), 0);
+    s.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_endpoint_cannot_start_effects_or_finish_a_fragment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, tools) = build_prod_facade_spike_config(dir.path()).unwrap();
+    for words in [
+        r#"{"type":"session.input_transcript.delta","delta":"What time"}"#,
+        r#"{"type":"session.input_transcript.delta","delta":"What time is it and turn off the lights?"}"#,
+        r#"{"type":"session.input_transcript.delta","delta":"What's the temperature in Rome?"}"#,
+        r#"{"type":"session.input_transcript.delta","delta":"Set a three minute timer."}"#,
+        r#"{"type":"session.input_transcript.delta","delta":"תשמיע לי ברווז."}"#,
+        r#"{"type":"session.input_transcript.delta","delta":"Выключи свет в спальне."}"#,
+    ] {
+        let (s, wire, _, _) =
+            codex_channel_with_prompts("offline".into(), tools.clone(), true).await;
+        assert!(matches!(next_loopback_event(&s).await, SessionReady));
+        wire.send(vec![words]).await.unwrap();
+        assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
+        confirmed_pause(&s).await;
+        let event = s.next_event(Duration::from_millis(600)).await;
+        assert!(event.is_err(), "{words} was released early: {event:?}");
+        assert_eq!(s.take_reasoning_activity().unwrap().requests, 0);
+        s.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn local_endpoint_failure_waits_for_the_provider_without_asking_for_more_tools() {
+    for blank_final in [false, true] {
+        let brain = parallel_batch_brain().await;
+        let tools = vec![
+            ToolDefinition::new("clock_now"),
+            ToolDefinition::new("timer"),
+        ];
+        let (s, wire, _, _) =
+            codex_channel_with_prompts(format!("http://{brain}"), tools, true).await;
+        let next = || next_loopback_event(&s);
+        assert!(matches!(next().await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next().await, InputTranscript(_)));
+        confirmed_pause(&s).await;
+        assert!(matches!(next().await, InputLocalLookup));
+        let ToolCall { call_id, name, .. } = next().await else {
+            panic!("clock");
+        };
+        if blank_final {
+            // The punctuation orders the empty server close before the receipt.
+            wire.send(vec![
+                BARRIER,
+                r#"{"type":"session.input_transcript.delta","delta":"?"}"#,
+            ])
+            .await
+            .unwrap();
+            assert!(matches!(
+                next().await,
+                InputTranscriptComplete(None) | InputTranscript(_)
+            ));
+        }
+        s.send_tool_response(
+            &call_id,
+            &name,
+            json!({"ok":false,"error":"lookup_mismatch"}),
+        )
+        .await
+        .unwrap();
+        let event = s.next_event(Duration::from_millis(500)).await;
+        assert!(event.is_err(), "unconfirmed read escalated: {event:?}");
+        assert_eq!(s.take_reasoning_activity().unwrap().requests, 0);
+
+        // A real handoff must be able to answer after the early read was rejected.
+        wire.send(vec![r#"{"type":"delegation.created","delegation":{"id":"native","request":"What time is it?"}}"#]).await.unwrap();
+        assert!(matches!(next().await, InputSpeechEnded));
+        assert!(matches!(next().await, InputDelegated));
+        let ToolCall { call_id, name, .. } = next().await else {
+            panic!("missing native retry");
+        };
+        assert_eq!(name, "clock_now");
+        s.send_tool_response(&call_id, &name, json!({"time_24h":"12:00"}))
+            .await
+            .unwrap();
+        assert!(matches!(next().await, OutputTranscript(_)));
+        assert!(matches!(next().await, AudioPcm24k(_)));
+        assert!(matches!(next().await, TurnComplete));
+        assert_eq!(s.device_prompt_count(), 1);
+        s.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_question_mark_after_the_pause_preserves_only_the_same_words() {
+    for changed in [false, true] {
+        let (s, wire, _, _) = codex_channel_with_prompts(
+            "offline".into(),
+            vec![ToolDefinition::new("clock_now")],
+            true,
+        )
+        .await;
+        let next = || next_loopback_event(&s);
+        assert!(matches!(next().await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"Который сейчас час"}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next().await, InputTranscript(_)));
+        confirmed_pause(&s).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        wire.send(vec![if changed {
+            r#"{"type":"session.input_transcript.delta","delta":" в Париже?"}"#
+        } else {
+            r#"{"type":"session.input_transcript.delta","delta":"?"}"#
+        }])
+        .await
+        .unwrap();
+        assert!(matches!(next().await, InputTranscript(_)));
+        let event = s.next_event(Duration::from_millis(900)).await;
+        if changed {
+            assert!(event.is_err(), "the question gained a city: {event:?}");
+        } else {
+            assert!(
+                matches!(event, Ok(Some(InputLocalLookup))),
+                "punctuation lost the endpoint: {event:?}"
+            );
+            assert!(matches!(next().await, ToolCall { name, .. } if name == "clock_now"));
+        }
+        s.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn local_endpoint_rechecks_silence_when_the_reading_arrives() {
+    let (s, wire, _, _) =
+        codex_channel_with_prompts("offline".into(), vec![ToolDefinition::new("weather")], true)
+            .await;
+    let next = || next_loopback_event(&s);
+    assert!(matches!(next().await, SessionReady));
+    wire.send(vec![
+        r#"{"type":"session.input_transcript.delta","delta":"How warm is it outside?"}"#,
+    ])
+    .await
+    .unwrap();
+    assert!(matches!(next().await, InputTranscript(_)));
+    let permit = Arc::new(AtomicBool::new(true));
+    let active = permit.clone();
+    s.commit_audio_guarded(Arc::new(move |enqueue| {
+        if !active.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        enqueue()?;
+        Ok(true)
+    }))
+    .await
+    .unwrap();
+    assert!(matches!(next().await, InputLocalLookup));
+    let ToolCall { call_id, name, .. } = next().await else {
+        panic!("weather")
+    };
+    // The speaker resumed before the weather service returned. The next
+    // transcript fragment has not caught up with the microphone yet.
+    permit.store(false, Ordering::Release);
+    s.send_tool_response(
+        &call_id,
+        &name,
+        json!({"is_home":true,"available":true,"temperature":24,"unit":"°C"}),
+    )
+    .await
+    .unwrap();
+    let event = s.next_event(Duration::from_millis(300)).await;
+    assert!(
+        event.is_err(),
+        "stale temperature after speech resumed: {event:?}"
+    );
+    assert_eq!(s.device_prompt_count(), 0);
+    assert_eq!(s.take_reasoning_activity().unwrap().requests, 0);
+    wire.send(vec![
+        r#"{"type":"session.input_transcript.delta","delta":" in London?"}"#,
+    ])
+    .await
+    .unwrap();
+    assert!(matches!(next().await,InputTranscript(t) if t.contains("London")));
+    s.close().await.unwrap();
+}

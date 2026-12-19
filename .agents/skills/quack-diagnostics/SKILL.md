@@ -48,9 +48,16 @@ Use the [offline release gate](../../../tools/quack-eval.py) for deployment. Kee
 
 ```sh
 quackctl traces --last 2000 --json | python3 tools/quack-field-eval.py --since 24h --json
+python3 tools/quack-eval.py --gate regressions --json
 python3 tools/quack-dialogue-eval.py --self-test --json
 python3 tools/quack-room-eval.py --self-test --json
 ```
+
+Compare `groups[].incidents` with `quality.activity_turns` for the same build and model. A turn may span several activities. Speech without a tool does not establish conversational success. Give the repair agent only the activity, symptom, language, count, build, model and comparison flags. An isolated skip or missing observation is insufficient evidence for a fix. Reproduce on synthetic data, keep a working neighboring case and run the offline regression gate before and after. Have a fresh reviewer check unseen variants against the same outcome. Never send household traces to a model.
+
+Read the regression result by family activity in `voice-regressions.subchecks`. Check the actual state, screen and speaker for that activity. A scripted replay can verify what happens after a transcript arrives. Live recognition and subjective quality need separate evidence.
+
+For latency, compare `quality.by_language` on the same build and model. Start with `local_end_to_audio_ms`, then check `tool_done_to_audio_ms` for device and provider speech after a single successful call. The bridge marks first audio on submission. Check rendered mixer blocks in [household replay](../../../crates/quack/src/quack_bridge/voice/household_replay.rs) for overlapping or missing playback. In synthetic dialogue, `native_ms` measures a reported handoff from the end of the clip. Audit changed spoken numbers with `python3 tools/quack-spoken-library.py --asr-dir "$whisper"`.
 
 For a signed-in synthetic test add `--live --quackctl "$ctl" --state-dir "$state" --dialogue-fixtures "$fixtures"` to field evaluation. It selects an affected model and scene from the counters. Report `skipped_depleted` separately, keep evaluating other models and never turn an unavailable test into a pass.
 

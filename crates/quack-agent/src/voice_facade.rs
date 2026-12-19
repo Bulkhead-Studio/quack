@@ -858,11 +858,6 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
         "timer" => {
             let obj = as_object_clean(args)?;
             let action = require_action(&obj, "timer")?;
-            let target_id = || {
-                non_empty_str(&obj, "id")
-                    .or_else(|| non_empty_str(&obj, "time"))
-                    .or_else(|| non_empty_str(&obj, "label"))
-            };
             match action.as_str() {
                 "set" => {
                     let secs = obj
@@ -921,20 +916,37 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     Ok(("alarm.set".into(), Value::Object(out)))
                 }
                 "alarm_list" => Ok(("alarm.list".into(), json!({}))),
-                "alarm_toggle" => {
-                    let id = target_id()
-                        .ok_or_else(|| "timer alarm_toggle requires id, time, or label".to_string())?;
+                "alarm_toggle" | "alarm_cancel" => {
+                    // Preserve all supplied selectors, including a numeric list result.
                     let mut out = Map::new();
-                    out.insert("id".into(), json!(id));
-                    if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
-                        out.insert("enabled".into(), json!(enabled));
+                    for field in ["id", "time", "label"] {
+                        if let Some(value) = obj.get(field)
+                            && !value.is_null()
+                            && !value.as_str().is_some_and(|s| s.trim().is_empty())
+                        {
+                            // A lone clock time has always used the granular ID slot.
+                            let key = if field == "time"
+                                && !obj.contains_key("id")
+                                && value.as_str().is_some_and(|s| s.contains(':'))
+                            {
+                                "id"
+                            } else {
+                                field
+                            };
+                            out.insert(key.into(), value.clone());
+                        }
                     }
-                    Ok(("alarm.toggle".into(), Value::Object(out)))
-                }
-                "alarm_cancel" => {
-                    let id = target_id()
-                        .ok_or_else(|| "timer alarm_cancel requires id, time, or label".to_string())?;
-                    Ok(("alarm.cancel".into(), json!({ "id": id })))
+                    if out.is_empty() {
+                        return Err(format!("timer {action} requires id, time, or label"));
+                    }
+                    if action == "alarm_toggle" {
+                        if let Some(enabled) = obj.get("enabled").filter(|v| !v.is_null()) {
+                            out.insert("enabled".into(), enabled.clone());
+                        }
+                        Ok(("alarm.toggle".into(), Value::Object(out)))
+                    } else {
+                        Ok(("alarm.cancel".into(), Value::Object(out)))
+                    }
                 }
                 other => Err(format!("unsupported timer action '{other}'")),
             }

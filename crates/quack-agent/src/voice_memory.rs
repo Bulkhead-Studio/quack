@@ -586,6 +586,7 @@ impl VoiceMemory {
             skip_text: AtomicBool::new(false),
             final_input: Mutex::new(String::new()),
             budget: Mutex::new(4),
+            alarm_toggles: Default::default(),
         })
     }
 }
@@ -606,6 +607,8 @@ pub struct VoiceMemoryRequest {
     skip_text: AtomicBool,
     final_input: Mutex<String>,
     budget: Mutex<u8>,
+    // Ephemeral request identity only. No alarm data is stored in voice memory.
+    pub(crate) alarm_toggles: crate::state::AlarmToggles,
 }
 
 impl Drop for VoiceMemoryRequest {

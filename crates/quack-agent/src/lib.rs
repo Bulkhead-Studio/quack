@@ -204,7 +204,7 @@ pub use screensaver::{
 pub use session::{LifecycleAction, SessionLifecycleConfig, SessionManager};
 pub use sounds_pipeline::{PackBudget, SoundsPipeline};
 pub use state::{
-    AlarmSummary, AlarmToolBackend, ClockFace, DeviceSettings, DisplayOrientationSnapshot,
+    AlarmSummary, AlarmTarget, AlarmToolBackend, ClockFace, DeviceSettings, DisplayOrientationSnapshot,
     FocusMode, HomeAdapter, LauncherMode, MockHomeAdapter, OrientationMode,
 };
 pub use system2::{

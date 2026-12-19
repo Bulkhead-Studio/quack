@@ -264,6 +264,21 @@ pub struct ReasoningActivity {
     pub active_ms: u64,
 }
 
+/// Only comparisons between two applied sets in the same voice request survive the turn.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TimerSetPair {
+    pub same_duration: bool,
+    pub same_literal_label: bool,
+    pub same_normalized_label: bool,
+    pub distinct_receipt_targets: bool,
+}
+
+impl TimerSetPair {
+    pub(crate) fn duplicate(self) -> bool {
+        self.same_duration && self.same_normalized_label && self.distinct_receipt_targets
+    }
+}
+
 /// Structured monotonic per-turn trace record shared identically by production units and evals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnTrace {
@@ -305,6 +320,9 @@ pub struct TurnTrace {
     /// An approved local clip supplied the spoken receipt in this turn.
     #[serde(default)]
     pub device_prompt: bool,
+    /// Guarded reading admitted before a native handoff, relative to turn start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_lookup_ms: Option<u64>,
     /// Missing on transports that do not meter delegated work. Zero means local or direct.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningActivity>,
@@ -321,6 +339,12 @@ pub struct TurnTrace {
     /// Detected function-call syntax in the spoken channel. No tools or text retained.
     #[serde(default)]
     pub tool_speech_blocked: bool,
+    /// A repeated home command was stopped before a second dispatch. No entity ID is stored.
+    #[serde(default)]
+    pub home_retry_blocked: bool,
+    /// Final words corrected the proposed repeat or alternate take on an active sound.
+    #[serde(default)]
+    pub sound_followup_corrected: bool,
     /// Admission result at a held response's deadline. Never includes speech.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_response_filter: Option<crate::voice::room::Admission>,
@@ -344,6 +368,8 @@ pub struct TurnTrace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
     pub tools: Vec<ToolTraceEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer_set_pair: Option<TimerSetPair>,
     /// Zero-PII dual-mic spatial DSP state sampled on turn completion (`None` when inactive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spatial: Option<SpatialTurnSnapshot>,
@@ -551,6 +577,8 @@ pub struct DiagnosticsSnapshot {
 /// Active builder for recording milestones relative to a monotonic turn origin.
 pub struct ActiveTurnTimer {
     origin: Instant,
+    // Private, transient state. Never add receipt IDs, labels or their hashes to TurnTrace.
+    timer_sets: Vec<(u64, String, String, Option<String>)>,
     pub trace: TurnTrace,
 }
 
@@ -558,6 +586,7 @@ impl ActiveTurnTimer {
     pub fn start(turn_id: u64, presentation_id: u64) -> Self {
         Self {
             origin: Instant::now(),
+            timer_sets: Vec::new(),
             trace: TurnTrace {
                 canvas: None,
                 turn_id,
@@ -583,11 +612,14 @@ impl ActiveTurnTimer {
                 audio_chunks_pre_tool: 0,
                 audio_chunks_post_tool: 0,
                 device_prompt: false,
+                local_lookup_ms: None,
                 reasoning: None,
                 suppressed_audio_chunks: 0,
                 recognition_wait_ms: None,
                 unrecognized_reply_blocked: false,
                 tool_speech_blocked: false,
+                home_retry_blocked: false,
+                sound_followup_corrected: false,
                 room_response_filter: None,
                 duplicate_leadin_suppressed: false,
                 dropped_pcm_frames: 0,
@@ -600,6 +632,7 @@ impl ActiveTurnTimer {
                 status: "running".to_string(),
                 error_kind: None,
                 tools: Vec::new(),
+                timer_set_pair: None,
                 spatial: None,
                 spatial_epoch: None,
                 scrubbed_summary: None,
@@ -716,6 +749,46 @@ impl ActiveTurnTimer {
 
     pub fn mark_tool_done(&mut self) {
         self.trace.tool_done_ms = Some(self.elapsed_ms());
+    }
+
+    /// Observe confirmed creations independently of the guard that is supposed to prevent them.
+    /// Use the requested label because the store assigns a new name to every unnamed timer.
+    pub fn observe_timer_set(&mut self, label: &str, receipt: &serde_json::Value) {
+        let timer = &receipt["timer"];
+        let (Some(seconds), Some(id)) = (timer["duration_secs"].as_u64(), timer["id"].as_str()) else {
+            return;
+        };
+        if receipt["ok"] == false
+            || id.is_empty()
+            || self.trace.timer_set_pair.is_some_and(TimerSetPair::duplicate)
+        {
+            return;
+        }
+        // This witness must survive a regression in TimerEffects::check_and_record.
+        fn name(raw: &str) -> String {
+            let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            match normalized.as_str() {
+                "timer" | "טיימר" | "таймер" => String::new(),
+                _ => normalized,
+            }
+        }
+        let normalized = name(label);
+        for (duration, original, target, alias) in &self.timer_sets {
+            let pair = TimerSetPair {
+                same_duration: seconds == *duration,
+                same_literal_label: label == original,
+                same_normalized_label: normalized == name(original) || alias.as_ref() == Some(&normalized),
+                distinct_receipt_targets: id != target,
+            };
+            self.trace.timer_set_pair = Some(pair);
+            if pair.duplicate() {
+                log::warn!(event = "duplicate_timer_set", same_literal_label = pair.same_literal_label;
+                    "Equivalent timer requests created distinct countdowns in one turn");
+                return;
+            }
+        }
+        let alias = timer["label"].as_str().filter(|_| normalized.is_empty()).map(name);
+        self.timer_sets.push((seconds, label.to_owned(), id.to_owned(), alias));
     }
 
     pub fn mark_first_frame(&mut self) {
@@ -955,6 +1028,7 @@ impl TraceStore {
                 }
                 current.aec_erle_db = current.aec_erle_db.or(item.aec_erle_db);
                 current.sound_pack_barge_in |= item.sound_pack_barge_in;
+                current.timer_set_pair = current.timer_set_pair.or(item.timer_set_pair);
                 if item.aec_active == Some(true) {
                     current.aec_active = Some(true);
                     current.align_playback_echo();
@@ -1717,6 +1791,41 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn timer_receipts_compare_effects_without_persisting_labels_or_ids() {
+        let mut turn = ActiveTurnTimer::start(1, 1);
+        let first = json!({"timer":{"id":"private-id","duration_secs":240}});
+        let second = json!({"timer":{"id":"private-id-2","duration_secs":240}});
+        turn.observe_timer_set("Private Name", &first);
+        turn.observe_timer_set("private name", &json!({"ok":false}));
+        assert!(turn.trace.timer_set_pair.is_none());
+        turn.observe_timer_set("private name", &first);
+        assert!(!turn.trace.timer_set_pair.unwrap().duplicate());
+        turn.observe_timer_set("different", &second);
+        assert!(!turn.trace.timer_set_pair.unwrap().duplicate());
+        turn.observe_timer_set("private\u{2002} NAME", &second);
+        turn.observe_timer_set("another", &json!({"timer":{"id":"third","duration_secs":50}}));
+        let store = TraceStore::new(4);
+        store.push(turn.finish("ok"));
+        let diag = serde_json::to_value(store.snapshot(1)).unwrap();
+        assert_eq!(diag["recent_turns"][0]["timer_set_pair"], json!({
+            "same_duration":true, "same_literal_label":false,
+            "same_normalized_label":true, "distinct_receipt_targets":true
+        }));
+        assert!(!diag.to_string().to_lowercase().contains("private"));
+        let mut fresh = ActiveTurnTimer::start(2, 1);
+        fresh.observe_timer_set("private name", &second);
+        let legacy = serde_json::to_value(fresh.finish("ok")).unwrap();
+        assert!(legacy.get("timer_set_pair").is_none());
+        assert!(serde_json::from_value::<TurnTrace>(legacy).is_ok());
+        for alias in ["טיימר", "Таймер", "timer 1"] {
+            let mut turn = ActiveTurnTimer::start(3, 1);
+            turn.observe_timer_set("", &json!({"timer":{"id":"first","label":"Timer 1","duration_secs":240}}));
+            turn.observe_timer_set(alias, &second);
+            assert!(turn.trace.timer_set_pair.unwrap().duplicate());
+        }
+    }
 
     #[test]
     fn default_capacity_is_2000_and_build_git_sha_is_stamped() {
