@@ -1209,3 +1209,64 @@ async fn local_endpoint_rechecks_silence_when_the_reading_arrives() {
     assert!(matches!(next().await,InputTranscript(t) if t.contains("London")));
     s.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn muted_undelegated_downlink_filler_does_not_cancel_local_lookup() {
+    let tools = vec![
+        ToolDefinition::new("clock_now"),
+        ToolDefinition::new("weather"),
+    ];
+    let (s, wire, mut context, audio) =
+        codex_channel_with_prompts("offline".into(), tools, true).await;
+    let next = || next_loopback_event(&s);
+    assert!(matches!(next().await, SessionReady));
+
+    for (words, tool, result, caption, late) in [
+        (
+            r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
+            "clock_now",
+            json!({"time_24h":"14:30"}),
+            "It's 14:30.",
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#,
+        ),
+        (
+            r#"{"type":"session.input_transcript.delta","delta":"How warm is it outside?"}"#,
+            "weather",
+            json!({"is_home":true,"available":true,"temperature":22,"unit":"°C"}),
+            "It's 22°C.",
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"How warm is it outside?"}}"#,
+        ),
+    ] {
+        wire.send(vec![words]).await.unwrap();
+        assert!(matches!(next().await, InputTranscript(_)));
+
+        // Provider starts streaming a muted undelegated filler (caption + Opus RTP)
+        // before the local endpoint fires. Downlink is muted, so assistant_turn_open
+        // must NOT abort the verified local lookup.
+        wire.send(vec![MUTED]).await.unwrap();
+        audio.send(()).await.unwrap();
+        confirmed_pause(&s).await;
+
+        let first = s.next_event(Duration::from_millis(1200)).await;
+        assert!(
+            matches!(first, Ok(Some(InputLocalLookup))),
+            "muted undelegated filler cancelled local_lookup for {tool}: {first:?}"
+        );
+        let ToolCall { call_id, name, .. } = next().await else {
+            panic!("expected local lookup tool call for {tool}");
+        };
+        assert_eq!(name, tool);
+        s.send_tool_response(&call_id, &name, result).await.unwrap();
+        assert!(matches!(next().await, OutputTranscript(t) if t == caption));
+        assert!(matches!(next().await, AudioPcm24k(pcm) if pcm.len() > 2400));
+        assert!(matches!(next().await, TurnComplete));
+        assert_eq!(next_context(&mut context).await["channel"], "commentary");
+
+        // Late user final + suppressed remote filler close must both stay silent before next turn.
+        wire.send(vec![late, MUTED_CLOSE, BARRIER]).await.unwrap();
+        assert!(matches!(next().await, InputTranscriptComplete(None)));
+    }
+    assert_eq!(s.device_prompt_count(), 2);
+    assert_eq!(s.take_reasoning_activity().unwrap().requests, 0);
+    s.close().await.unwrap();
+}

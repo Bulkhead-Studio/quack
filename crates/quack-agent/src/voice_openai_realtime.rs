@@ -53,6 +53,13 @@ pub const DEFAULT_LOCAL_UPLINK_BATCH_MS: u32 = 40;
 /// Minimum buffered PCM16 bytes (`100 ms` @ 16 kHz mono = 3,200 B) before explicit commit.
 const MIN_COMMIT_PCM16_BYTES: usize = 3_200;
 const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
+/// Fast TCP connect timeout so an offline/sleeping LAN Realtime server fails over in <= 2 s
+/// instead of blocking the voice turn for the full `session.updated` setup timeout.
+pub const DEFAULT_LAN_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn effective_tcp_connect_timeout(setup_timeout: Duration) -> Duration {
+    setup_timeout.min(DEFAULT_LAN_CONNECT_TIMEOUT)
+}
 
 /// Resolve a requested local voice name, normalizing canonical aliases while passing custom
 /// server-defined ASCII voice IDs through untouched.
@@ -100,6 +107,14 @@ impl LocalRealtimeError {
             self,
             Self::AuthRefused { .. } | Self::Transport(_) | Self::Protocol(_)
         )
+    }
+
+    /// True when `Auto` mode (with other configured cloud/local providers) may fall back cleanly,
+    /// even if the local Realtime config/URL is currently invalid or blocked, while an explicitly
+    /// pinned `local_realtime` provider still surfaces the exact `InvalidConfig`/`UrlBlocked` error.
+    pub fn is_auto_fallback_eligible(&self) -> bool {
+        self.is_fallback_eligible()
+            || matches!(self, Self::InvalidConfig(_) | Self::UrlBlocked(_))
     }
 
     pub fn kind_tag(&self) -> &'static str {
@@ -726,39 +741,51 @@ impl OpenAiRealtimeVoiceSession {
             req.headers_mut().insert("authorization", auth);
         }
 
-        let connect_fut = async move {
-            let tcp = tokio::net::TcpStream::connect(&pinned_addrs[..])
-                .await
-                .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
-            let _ = tcp.set_nodelay(true);
-            tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None).await
-        };
-        let (ws_stream, _) = tokio::time::timeout(opts.setup_timeout, connect_fut)
-            .await
-            .map_err(|_| {
-                LocalRealtimeError::Transport(format!(
-                    "timed out after {}s connecting to local realtime WS",
-                    opts.setup_timeout.as_secs()
-                ))
-            })?
-            .map_err(|e| match e {
-                tokio_tungstenite::tungstenite::Error::Http(resp) => {
-                    let status = resp.status().as_u16();
-                    if matches!(status, 401 | 403) {
-                        LocalRealtimeError::AuthRefused {
-                            status,
-                            detail: format!("HTTP {status} during WS upgrade"),
-                        }
-                    } else {
-                        LocalRealtimeError::Transport(format!(
-                            "local realtime WS upgrade HTTP {status}"
-                        ))
+        let tcp_connect_timeout = effective_tcp_connect_timeout(opts.setup_timeout);
+        let tcp = tokio::time::timeout(
+            tcp_connect_timeout,
+            tokio::net::TcpStream::connect(&pinned_addrs[..]),
+        )
+        .await
+        .map_err(|_| {
+            LocalRealtimeError::Transport(format!(
+                "timed out after {}ms connecting TCP to local realtime server",
+                tcp_connect_timeout.as_millis()
+            ))
+        })?
+        .map_err(|e| {
+            LocalRealtimeError::Transport(format!("local realtime TCP connect failed: {e}"))
+        })?;
+        let _ = tcp.set_nodelay(true);
+        let (ws_stream, _) = tokio::time::timeout(
+            opts.setup_timeout,
+            tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None),
+        )
+        .await
+        .map_err(|_| {
+            LocalRealtimeError::Transport(format!(
+                "timed out after {}s completing local realtime WS handshake",
+                opts.setup_timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                let status = resp.status().as_u16();
+                if matches!(status, 401 | 403) {
+                    LocalRealtimeError::AuthRefused {
+                        status,
+                        detail: format!("HTTP {status} during WS upgrade"),
                     }
+                } else {
+                    LocalRealtimeError::Transport(format!(
+                        "local realtime WS upgrade HTTP {status}"
+                    ))
                 }
-                other => {
-                    LocalRealtimeError::Transport(format!("local realtime WS connect failed: {other}"))
-                }
-            })?;
+            }
+            other => {
+                LocalRealtimeError::Transport(format!("local realtime WS connect failed: {other}"))
+            }
+        })?;
 
         let (mut sink, mut source) = ws_stream.split();
         let update_frame = build_local_realtime_session_update(&cfg, opts.silence_duration_ms);
@@ -1861,5 +1888,71 @@ mod tests {
             sent.iter().any(|t| t == "response.create"),
             "quick post-barge-in commit must send response.create even while aborted response is still winding down: {sent:?}"
         );
+    }
+
+    #[test]
+    fn local_realtime_error_fallback_helpers_preserve_config_errors_and_allow_auto_fallback() {
+        let transport = LocalRealtimeError::Transport("no route to host".into());
+        let auth = LocalRealtimeError::AuthRefused {
+            status: 401,
+            detail: "bad token".into(),
+        };
+        let proto = LocalRealtimeError::Protocol("bad frame".into());
+        let invalid = LocalRealtimeError::InvalidConfig("empty base_url".into());
+        let blocked = LocalRealtimeError::UrlBlocked("public http".into());
+
+        for err in [&transport, &auth, &proto] {
+            assert!(err.is_fallback_eligible());
+            assert!(err.is_auto_fallback_eligible());
+        }
+        for err in [&invalid, &blocked] {
+            assert!(!err.is_fallback_eligible());
+            assert!(err.is_auto_fallback_eligible());
+        }
+        assert_eq!(
+            effective_tcp_connect_timeout(Duration::from_secs(12)),
+            DEFAULT_LAN_CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            effective_tcp_connect_timeout(Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[tokio::test]
+    async fn local_realtime_offline_target_fails_fast_with_fallback_eligible_transport_error() {
+        // Bind and immediately drop a loopback listener to obtain a closed local port.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_LOCAL_REALTIME_MODEL.into(),
+            system_instruction: "test".into(),
+            voice: "serena".into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let opts = LocalRealtimeConnectOptions {
+            base_url: format!("http://{closed_addr}"),
+            allow_lan_http: true,
+            allow_loopback: true,
+            allow_tailscale: true,
+            setup_timeout: Duration::from_secs(12),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let err = match OpenAiRealtimeVoiceSession::connect(cfg, opts).await {
+            Ok(_) => panic!("closed loopback port must fail to connect"),
+            Err(err) => err,
+        };
+        assert!(
+            started.elapsed() < DEFAULT_LAN_CONNECT_TIMEOUT + Duration::from_millis(500),
+            "offline local target took {:?} instead of failing within LAN connect timeout",
+            started.elapsed()
+        );
+        assert!(matches!(err, LocalRealtimeError::Transport(_)), "{err:?}");
+        assert!(err.is_fallback_eligible());
+        assert!(err.is_auto_fallback_eligible());
     }
 }

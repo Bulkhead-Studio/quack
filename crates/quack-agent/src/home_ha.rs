@@ -36,6 +36,10 @@ use crate::voice::ensure_rustls_crypto_provider;
 /// Default bounded timeout for Home Assistant LAN REST calls.
 pub const DEFAULT_HA_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default bounded timeout for full `GET /api/states` entity dumps, which carry the complete
+/// household state table and can exceed 5 s on large installations or remote links.
+pub const DEFAULT_HA_LIST_ENTITIES_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// Internal marker attribute set on a `HomeEntity` returned by `set_entity` when HA accepted
 /// the service call asynchronously (`POST /api/services` returned `[]`) and the immediate
 /// `GET /api/states/<id>` readback still returned pre-command stale state. Callers must NOT
@@ -243,6 +247,11 @@ impl HttpHomeAssistantAdapter {
             return Err("Home Assistant base_url must start with http:// or https://".into());
         }
         let timeout = timeout.unwrap_or(DEFAULT_HA_TIMEOUT);
+        let list_entities_timeout = if timeout >= DEFAULT_HA_TIMEOUT {
+            timeout.max(DEFAULT_HA_LIST_ENTITIES_TIMEOUT)
+        } else {
+            timeout
+        };
         let client = build_ha_checked_client(&base_url, allow_loopback, timeout)
             .map_err(|e| format!("init HA http client: {e}"))?;
 
@@ -267,6 +276,7 @@ impl HttpHomeAssistantAdapter {
                     client,
                     base_url: worker_base,
                     tokens,
+                    list_entities_timeout,
                 });
                 rt.block_on(async move {
                     while let Some(cmd) = rx.recv().await {
@@ -514,6 +524,7 @@ struct HaRestClient {
     client: reqwest::Client,
     base_url: String,
     tokens: TokenSource,
+    list_entities_timeout: Duration,
 }
 
 impl HaRestClient {
@@ -561,18 +572,35 @@ impl HaRestClient {
 
     async fn list_entities(&self) -> Result<Vec<HomeEntity>, String> {
         let url = format!("{}/api/states", self.base_url);
+        let list_timeout = self.list_entities_timeout;
         let resp = self
             .send_authed("GET /api/states", |tok| {
-                self.client.get(&url).bearer_auth(tok)
+                self.client
+                    .get(&url)
+                    .bearer_auth(tok)
+                    .timeout(list_timeout)
             })
             .await?;
         if !resp.status().is_success() {
             return Err(format!("HA GET /api/states HTTP {}", resp.status()));
         }
-        let items: Vec<Value> = resp
-            .json()
-            .await
-            .map_err(|e| format!("HA /api/states JSON decode: {e}"))?;
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| sanitize_text(s.trim(), 64))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let bytes = resp.bytes().await.map_err(|e| {
+            let kind = if e.is_timeout() { "timeout" } else { "io" };
+            format!("HA /api/states read body ({kind}): {e}")
+        })?;
+        let items: Vec<Value> = serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "HA /api/states JSON decode (content_type={content_type}, bytes={}): {e}",
+                bytes.len()
+            )
+        })?;
         Ok(items.into_iter().filter_map(parse_ha_state).collect())
     }
 
@@ -2403,5 +2431,89 @@ mod tests {
         assert_eq!(resolved, target);
         let meta = std::fs::symlink_metadata(&target).unwrap();
         assert_eq!(owner, Some((meta.uid(), meta.gid())));
+    }
+
+    #[tokio::test]
+    async fn list_entities_distinguishes_body_read_timeout_and_json_syntax_without_leaking_body() {
+        use std::io::{Read, Write};
+
+        // 1. Non-JSON HTML error body reports content_type and byte length with zero body leakage.
+        let html_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let html_addr = html_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = html_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "<html>PRIVATE_TOKEN_LEAK</html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let adapter =
+            HttpHomeAssistantAdapter::new(format!("http://{html_addr}"), "test-tok", None).unwrap();
+        let err = adapter.try_list_entities().unwrap_err();
+        assert!(err.contains("HA /api/states JSON decode"), "{err}");
+        assert!(err.contains("content_type=text/html; charset=utf-8"), "{err}");
+        assert!(err.contains("bytes=31"), "{err}");
+        assert!(!err.contains("PRIVATE_TOKEN_LEAK"), "{err}");
+
+        // 2. Slow body read beyond timeout reports `HA /api/states read body (timeout)`.
+        let slow_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = slow_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n[{\"entity_id\":";
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let fast_timeout_adapter = HttpHomeAssistantAdapter::new(
+            format!("http://{slow_addr}"),
+            "test-tok",
+            Some(Duration::from_millis(150)),
+        )
+        .unwrap();
+        let err = fast_timeout_adapter.try_list_entities().unwrap_err();
+        assert!(err.contains("HA /api/states read body (timeout)"), "{err}");
+
+        // 3. Dedicated list_entities_timeout overrides the shorter client timeout on /api/states.
+        let delayed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let delayed_addr = delayed_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = delayed_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(220));
+                let body = r#"[{"entity_id":"light.office","state":"on","attributes":{"friendly_name":"Office"}}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let base_url = format!("http://{delayed_addr}");
+        let client = build_ha_checked_client(&base_url, true, Duration::from_millis(100)).unwrap();
+        let rest = HaRestClient {
+            client,
+            base_url,
+            tokens: TokenSource {
+                provider: Arc::new(|| Ok("test-tok".to_string())),
+                refresher: None,
+                kind: "static",
+            },
+            list_entities_timeout: Duration::from_secs(2),
+        };
+        let ents = rest.list_entities().await.expect(
+            "per-request list_entities_timeout must override shorter default client timeout",
+        );
+        assert_eq!(ents.len(), 1);
+        assert_eq!(ents[0].entity_id, "light.office");
     }
 }

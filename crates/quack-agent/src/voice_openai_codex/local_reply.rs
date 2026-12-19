@@ -355,7 +355,7 @@ pub(super) struct LocalHandoff {
 
 pub(super) struct FirstStep {
     native_or_final: Option<BrainStepOutput>,
-    revision: Option<tokio::sync::oneshot::Receiver<BrainStepOutput>>,
+    revision: Option<(tokio::sync::oneshot::Receiver<BrainStepOutput>, std::time::Duration)>,
 }
 
 impl LocalHandoff {
@@ -387,6 +387,7 @@ impl LocalHandoff {
         request: &str,
         explicit_request: bool,
         input: &super::PendingUserTranscript,
+        last_word_at: Option<std::time::Instant>,
     ) -> (Self, FirstStep) {
         let admitted = (explicit_request || input.explicit_final).then_some(request);
         let (mut handoff, mut first) = Self::begin(focus, tools, admitted);
@@ -404,9 +405,16 @@ impl LocalHandoff {
             handoff.sound = Some(previous);
         }
         if input.streaming() && (timer::is_command(request) || handoff.sound.is_some()) {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            handoff.pending = Some(tx);
-            first.revision = Some(rx);
+            let full_wait = std::time::Duration::from_millis(crate::voice::spoken::REVISION_WAIT_MS);
+            let remaining = match last_word_at {
+                Some(at) => full_wait.saturating_sub(at.elapsed()),
+                None => full_wait,
+            };
+            if !remaining.is_zero() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                handoff.pending = Some(tx);
+                first.revision = Some((rx, remaining));
+            }
         }
         (handoff, first)
     }
@@ -414,6 +422,7 @@ impl LocalHandoff {
     pub fn active(&self) -> bool {
         self.question.is_some()
             || self.timer.is_some()
+            || self.sound.is_some()
             || self.pending.as_ref().is_some_and(|tx| !tx.is_closed())
     }
 
@@ -527,11 +536,10 @@ impl FirstStep {
         input: &[Value],
     ) -> Result<BrainStepOutput, super::CodexLiveError> {
         let mut local = self.native_or_final;
-        if let Some(rx) = self.revision {
-            let wait = std::time::Duration::from_millis(crate::voice::spoken::REVISION_WAIT_MS);
-            if let Ok(Ok(final_step)) = tokio::time::timeout(wait, rx).await {
-                local = Some(final_step);
-            }
+        if let Some((rx, wait)) = self.revision
+            && let Ok(Ok(final_step)) = tokio::time::timeout(wait, rx).await
+        {
+            local = Some(final_step);
         }
         if let Some(step) = local {
             let sound = step.function_calls.iter().any(|call| call.name == "sounds");
@@ -1211,4 +1219,71 @@ fn cumulative_transcripts_require_a_verified_action_and_an_agreeing_new_stream()
     );
     boundary.previous.as_mut().unwrap().0 -= std::time::Duration::from_secs(13);
     assert!(boundary.current(merged, "Pause the music.").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn native_revision_wait_anchors_to_last_word_at() {
+    use super::{PendingUserTranscript, build_prod_facade_spike_config, to_responses_tools};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, defs) = build_prod_facade_spike_config(dir.path()).unwrap();
+    let tools = to_responses_tools(&defs);
+    let request = "Поставь таймер на три минуты.";
+    let mut input = PendingUserTranscript::default();
+    assert!(input.push_delta(request));
+
+    let full_wait = Duration::from_millis(crate::voice::spoken::REVISION_WAIT_MS);
+
+    // Late handoff (>400 ms after last_word_at): zero remaining wait, no revision armed.
+    let mut timer_focus = timer::Focus::default();
+    let mut sound_focus = SoundFocus::default();
+    let stale_word_at = Instant::now() - (full_wait + Duration::from_millis(50));
+    let (handoff, first) = LocalHandoff::native(
+        &mut timer_focus,
+        &mut sound_focus,
+        &tools,
+        request,
+        true,
+        &input,
+        Some(stale_word_at),
+    );
+    assert!(handoff.timer.is_some());
+    assert!(handoff.pending.is_none());
+    assert!(first.revision.is_none());
+
+    // Prompt handoff (<100 ms after last_word_at): revision armed with remaining window.
+    let mut timer_focus = timer::Focus::default();
+    let mut sound_focus = SoundFocus::default();
+    let recent_word_at = Instant::now() - Duration::from_millis(50);
+    let (handoff, first) = LocalHandoff::native(
+        &mut timer_focus,
+        &mut sound_focus,
+        &tools,
+        request,
+        true,
+        &input,
+        Some(recent_word_at),
+    );
+    assert!(handoff.timer.is_some());
+    assert!(handoff.pending.is_some());
+    let (_, remaining) = first.revision.expect("prompt handoff must arm revision wait");
+    assert!(remaining <= full_wait - Duration::from_millis(45));
+    assert!(remaining >= Duration::from_millis(200));
+
+    // Missing last_word_at falls back to full REVISION_WAIT_MS.
+    let mut timer_focus = timer::Focus::default();
+    let mut sound_focus = SoundFocus::default();
+    let (_, first) = LocalHandoff::native(
+        &mut timer_focus,
+        &mut sound_focus,
+        &tools,
+        request,
+        true,
+        &input,
+        None,
+    );
+    let (_, remaining) = first.revision.expect("missing last_word_at must arm full wait");
+    assert_eq!(remaining, full_wait);
 }

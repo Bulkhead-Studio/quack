@@ -365,6 +365,7 @@ struct SpikeCapture {
     partial_word_ms: Option<u64>,
     final_input_text_ms: Option<u64>,
     last_input_text_ms: Option<u64>,
+    last_word_ms: Option<u64>,
     input_finals: u32,
     completions: u32,
     end_of_speech_ms: Option<u64>,
@@ -393,6 +394,7 @@ impl SpikeCapture {
         }
         if interrupted {
             self.partial_word_ms = None;
+            self.last_word_ms = None;
             self.input_transcript.clear();
         }
         self.turn_complete_at = None;
@@ -410,6 +412,9 @@ impl SpikeCapture {
         }
         if snapshot {
             return;
+        }
+        if text.chars().any(char::is_alphanumeric) {
+            self.last_word_ms = Some(ms);
         }
         self.admission.observe_words(text);
         self.input_transcript.push_str(text);
@@ -469,12 +474,15 @@ impl SpikeCapture {
             let wait = native
                 && self.final_input_text_ms.is_none()
                 && crate::voice::spoken::may_be_revised(&self.input_transcript);
-            let grant = ms
-                + if wait {
-                    crate::voice::spoken::REVISION_WAIT_MS
-                } else {
-                    0
-                };
+            let remaining_wait = if wait {
+                let elapsed = self
+                    .last_word_ms
+                    .map_or(0, |last| ms.saturating_sub(last));
+                crate::voice::spoken::REVISION_WAIT_MS.saturating_sub(elapsed)
+            } else {
+                0
+            };
+            let grant = ms + remaining_wait;
             let earliest = self.granted_ms.map_or(grant, |old| old.min(grant));
             self.granted_ms = Some(earliest);
             self.response_released |= self
@@ -2637,5 +2645,31 @@ mod spike_tests {
         assert!(eos >= speech + 400);
         assert!(eos <= report.first_tool_ms.unwrap());
         assert!(report.first_tool_ms.unwrap() <= report.first_audio_ms.unwrap());
+    }
+
+    #[test]
+    fn native_revision_grant_anchors_to_last_input_word_ms() {
+        let rev = crate::voice::spoken::REVISION_WAIT_MS;
+
+        // Late native handoff (>400 ms after last incremental word): 0 ms extra wait.
+        let mut late = SpikeCapture::default();
+        late.observe_transcription("Поставь таймер на три минуты", false, 774);
+        late.observe_admission(true, 1_507);
+        assert_eq!(late.granted_ms, Some(1_507));
+
+        // Prompt native handoff (50 ms after last incremental word): waits remaining 350 ms.
+        let mut prompt = SpikeCapture::default();
+        prompt.observe_transcription("Set a timer for three minutes", false, 900);
+        prompt.observe_admission(true, 950);
+        assert_eq!(prompt.granted_ms, Some(950 + (rev - 50)));
+
+        // Interruption clears last_word_ms so a fresh turn starts with its own anchor.
+        let mut interrupted = SpikeCapture::default();
+        interrupted.observe_transcription("Set a timer for three minutes", false, 200);
+        interrupted.observe_onset(true, 1_000);
+        assert_eq!(interrupted.last_word_ms, None);
+        interrupted.observe_transcription("Set a timer for four minutes", false, 1_100);
+        interrupted.observe_admission(true, 1_180);
+        assert_eq!(interrupted.granted_ms, Some(1_180 + (rev - 80)));
     }
 }

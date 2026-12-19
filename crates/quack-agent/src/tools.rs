@@ -157,8 +157,8 @@ pub struct RuntimeContext {
     sound_surface_lock: Mutex<()>,
     /// `turn_id` on which `conversation.end` was most recently invoked.
     conversation_ended_turn_id: AtomicU64,
-    /// Last successful Home entity listing (fetched at, entities).
-    home_cache: Mutex<Option<(Instant, Vec<HomeEntity>)>>,
+    /// Last successful Home entity listing and failure backoff timestamp.
+    home_cache: Mutex<HomeCacheState>,
     home_action_version: AtomicU64,
     scene_command: Mutex<()>,
     scene_selection: Mutex<SceneSelection>,
@@ -226,6 +226,16 @@ pub struct SceneSelection {
     pub active: String,
     pub revision: u64,
     previous: Option<String>,
+}
+
+/// Cooldown after a failed Home Assistant `/api/states` refresh so periodic poll loops
+/// (`home_entities_cached(Duration::ZERO)`) do not hammer a failing endpoint every tick.
+pub const HOME_REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct HomeCacheState {
+    snapshot: Option<(Instant, Vec<HomeEntity>)>,
+    last_failed_at: Option<Instant>,
 }
 
 impl SceneSelection {
@@ -1169,6 +1179,7 @@ impl RuntimeContext {
 
     pub fn attach_home(&self, home: Arc<dyn HomeAdapter>) {
         *self.home.write().unwrap() = Some(home);
+        self.home_cache.lock().unwrap().last_failed_at = None;
         self.home_refresh.notify_one();
     }
 
@@ -1182,7 +1193,7 @@ impl RuntimeContext {
             *slot = Some(home);
             {
                 let mut cache = self.home_cache.lock().unwrap();
-                *cache = None;
+                *cache = HomeCacheState::default();
                 self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
                 self.home_action_version.fetch_add(1, Ordering::AcqRel);
             }
@@ -1202,7 +1213,7 @@ impl RuntimeContext {
         *slot = Some(home);
         {
             let mut cache = self.home_cache.lock().unwrap();
-            *cache = None;
+            *cache = HomeCacheState::default();
             self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
             self.home_action_version.fetch_add(1, Ordering::AcqRel);
         }
@@ -1218,7 +1229,7 @@ impl RuntimeContext {
             *slot = None;
             {
                 let mut cache = self.home_cache.lock().unwrap();
-                *cache = None;
+                *cache = HomeCacheState::default();
                 self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
                 self.home_action_version.fetch_add(1, Ordering::AcqRel);
             }
@@ -1238,7 +1249,7 @@ impl RuntimeContext {
         *slot = None;
         {
             let mut cache = self.home_cache.lock().unwrap();
-            *cache = None;
+            *cache = HomeCacheState::default();
             self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
             self.home_action_version.fetch_add(1, Ordering::AcqRel);
         }
@@ -1263,6 +1274,16 @@ impl RuntimeContext {
         self.home_refresh_failed.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// True while a recent Home Assistant `/api/states` refresh failure is still within its
+    /// [`HOME_REFRESH_FAILURE_BACKOFF`] cooldown window.
+    pub fn home_refresh_backoff_active(&self) -> bool {
+        self.home_cache
+            .lock()
+            .unwrap()
+            .last_failed_at
+            .is_some_and(|at| at.elapsed() < HOME_REFRESH_FAILURE_BACKOFF)
+    }
+
     pub fn available_apps(&self) -> Vec<&'static str> {
         let mut apps = available_apps(self.home_configured());
         if self.cameras.lock().unwrap().has_cameras() {
@@ -1272,8 +1293,15 @@ impl RuntimeContext {
     }
 
     pub fn home_projection_version(&self) -> (Option<Instant>, u64) {
-        (self.home_cache.lock().unwrap().as_ref().map(|(at, _)| *at),
-         self.home_action_version.load(Ordering::Acquire))
+        (
+            self.home_cache
+                .lock()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .map(|(at, _)| *at),
+            self.home_action_version.load(Ordering::Acquire),
+        )
     }
 
     pub fn recently_controlled_home_entities(&self) -> Vec<String> {
@@ -1281,7 +1309,7 @@ impl RuntimeContext {
     }
 
     pub fn has_home_snapshot(&self) -> bool {
-        self.home_cache.lock().unwrap().is_some()
+        self.home_cache.lock().unwrap().snapshot.is_some()
     }
 
     /// Record a fresh Home entity listing: refreshes the prompt cache and fills
@@ -1290,11 +1318,16 @@ impl RuntimeContext {
     fn record_home_entities(&self, entities: &[HomeEntity], action_version: u64) -> Vec<HomeEntity> {
         let mut cache = self.home_cache.lock().unwrap();
         // A listing that started before a command, server switch, or disconnect must never
-        // overwrite or refill the cache — even when `cache` is currently `None`.
+        // overwrite or refill the cache — even when `cache.snapshot` is currently `None`.
         if self.home_action_version.load(Ordering::Acquire) != action_version {
-            return cache.as_ref().map(|(_, current)| current.clone()).unwrap_or_default();
+            return cache
+                .snapshot
+                .as_ref()
+                .map(|(_, current)| current.clone())
+                .unwrap_or_default();
         }
         self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
+        cache.last_failed_at = None;
         {
             let mut safety = self.safety.lock().unwrap();
             for ent in entities {
@@ -1304,7 +1337,7 @@ impl RuntimeContext {
                     .or_insert_with(|| (ent.device_class.clone(), ent.friendly_name.clone()));
             }
         }
-        *cache = Some((Instant::now(), entities.to_vec()));
+        cache.snapshot = Some((Instant::now(), entities.to_vec()));
         entities.to_vec()
     }
 
@@ -1312,7 +1345,7 @@ impl RuntimeContext {
     /// Home Assistant WebSocket `state_changed`) without altering the user's "Recent" list.
     pub fn apply_external_home_state(&self, observed: &HomeEntity) -> bool {
         let mut cache = self.home_cache.lock().unwrap();
-        let Some((_, ents)) = cache.as_mut() else {
+        let Some((_, ents)) = cache.snapshot.as_mut() else {
             return false;
         };
         let mut next = observed.clone();
@@ -1353,7 +1386,7 @@ impl RuntimeContext {
             == Some(true);
         if !pending_async {
             let mut cache = self.home_cache.lock().unwrap();
-            if let Some((_, ents)) = cache.as_mut()
+            if let Some((_, ents)) = cache.snapshot.as_mut()
                 && let Some(slot) = ents.iter_mut().find(|e| e.entity_id == observed.entity_id)
             {
                 let mut next = observed.clone();
@@ -1395,21 +1428,36 @@ impl RuntimeContext {
         let Some((home, action_version)) = self.home_adapter_with_version() else {
             return Vec::new();
         };
-        if let Some((at, ents)) = self.home_cache.lock().unwrap().as_ref()
-            && at.elapsed() < max_age
         {
-            return ents.clone();
+            let cache = self.home_cache.lock().unwrap();
+            if let Some((at, ents)) = cache.snapshot.as_ref()
+                && at.elapsed() < max_age
+            {
+                return ents.clone();
+            }
+            if cache
+                .last_failed_at
+                .is_some_and(|at| at.elapsed() < HOME_REFRESH_FAILURE_BACKOFF)
+            {
+                return cache
+                    .snapshot
+                    .as_ref()
+                    .map(|(_, entities)| entities.clone())
+                    .unwrap_or_default();
+            }
         }
         match self.refresh_home_entities_at_version(home.as_ref(), action_version) {
             Ok(fresh) => fresh,
             Err(error) => {
                 let cached = {
-                    let cache = self.home_cache.lock().unwrap();
+                    let mut cache = self.home_cache.lock().unwrap();
                     if self.home_action_version.load(Ordering::Acquire) == action_version {
                         self.home_refresh_failed
                             .store(true, std::sync::atomic::Ordering::Release);
+                        cache.last_failed_at = Some(Instant::now());
                     }
                     cache
+                        .snapshot
                         .as_ref()
                         .map(|(_, entities)| entities.clone())
                         .unwrap_or_default()
@@ -1424,6 +1472,7 @@ impl RuntimeContext {
         self.home_cache
             .lock()
             .unwrap()
+            .snapshot
             .as_ref()
             .map(|(_, entities)| entities.clone())
             .unwrap_or_default()
@@ -1432,7 +1481,9 @@ impl RuntimeContext {
     /// Inject a synchronized Home Assistant entity snapshot (used by Quack iOS `SameHome` peer sync
     /// so the local voice prompt knows household lights/scenes even without duplicating HA tokens).
     pub fn set_home_cache_snapshot(&self, entities: Vec<HomeEntity>) {
-        *self.home_cache.lock().unwrap() = Some((Instant::now(), entities));
+        let mut cache = self.home_cache.lock().unwrap();
+        cache.snapshot = Some((Instant::now(), entities));
+        cache.last_failed_at = None;
     }
 
     /// True when a local or bridged Home Assistant adapter is attached.
@@ -2178,7 +2229,7 @@ impl QuackRuntime {
             music_youtube_stop: Mutex::new(None),
             sound_surface_lock: Mutex::new(()),
             conversation_ended_turn_id: AtomicU64::new(0),
-            home_cache: Mutex::new(None),
+            home_cache: Mutex::new(HomeCacheState::default()),
             home_action_version: AtomicU64::new(0),
             scene_command: Mutex::new(()),
             scene_selection: Mutex::default(),
@@ -17816,5 +17867,109 @@ duration_ms = 3200
         assert_eq!(ok_entry.action_summary.as_deref(), Some("autoplay_off"));
         assert_eq!(ok_entry.status.as_deref(), Some("ok"));
         assert!(ok_entry.ok);
+    }
+
+    #[test]
+    fn home_entities_cached_backs_off_after_failed_refresh_and_resets_on_expiry_or_replace() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FlakyHomeAdapter {
+            calls: Arc<AtomicUsize>,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl HomeAdapter for FlakyHomeAdapter {
+            fn list_entities(&self) -> Vec<HomeEntity> {
+                self.try_list_entities().unwrap_or_default()
+            }
+
+            fn try_list_entities(&self) -> Result<Vec<HomeEntity>, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail.load(Ordering::SeqCst) {
+                    Err("HA /api/states read body (timeout): timed out".into())
+                } else {
+                    Ok(vec![HomeEntity {
+                        entity_id: "light.office".into(),
+                        domain: "light".into(),
+                        friendly_name: "Office".into(),
+                        device_class: "light".into(),
+                        state: "on".into(),
+                        attributes: json!({}),
+                    }])
+                }
+            }
+
+            fn get_entity(&self, _entity_id: &str) -> Option<HomeEntity> {
+                None
+            }
+
+            fn set_entity(
+                &self,
+                _entity_id: &str,
+                _action: &str,
+                _params: &Value,
+            ) -> Result<HomeEntity, String> {
+                Err("unused".into())
+            }
+
+            fn activate_scene(&self, _scene_id: &str) -> Result<HomeEntity, String> {
+                Err("unused".into())
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.home_adapter = Some(Arc::new(FlakyHomeAdapter {
+            calls: Arc::clone(&calls),
+            fail: Arc::clone(&fail),
+        }));
+        let rt = QuackRuntime::new(cfg).unwrap();
+
+        // Initial fetch succeeds and populates cache.
+        let initial = rt.ctx.home_entities_cached(Duration::ZERO);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!rt.ctx.home_refresh_failed());
+        assert!(!rt.ctx.home_refresh_backoff_active());
+
+        // Subsequent failure records backoff and preserves stale cached snapshot.
+        fail.store(true, Ordering::SeqCst);
+        let after_fail = rt.ctx.home_entities_cached(Duration::ZERO);
+        assert_eq!(after_fail.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(rt.ctx.home_refresh_failed());
+        assert!(rt.ctx.home_refresh_backoff_active());
+
+        // Immediate poll ticks within the 30 s cooldown must NOT hammer the failing adapter.
+        let throttled = rt.ctx.home_entities_cached(Duration::ZERO);
+        assert_eq!(throttled.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Once backoff expires, the next call retries and clears failure state on recovery.
+        fail.store(false, Ordering::SeqCst);
+        rt.ctx.home_cache.lock().unwrap().last_failed_at =
+            Some(Instant::now() - HOME_REFRESH_FAILURE_BACKOFF - Duration::from_secs(1));
+        let recovered = rt.ctx.home_entities_cached(Duration::ZERO);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(!rt.ctx.home_refresh_failed());
+        assert!(!rt.ctx.home_refresh_backoff_active());
+
+        // Replacing the adapter clears any active failure backoff immediately.
+        fail.store(true, Ordering::SeqCst);
+        let _ = rt.ctx.home_entities_cached(Duration::ZERO);
+        assert!(rt.ctx.home_refresh_backoff_active());
+        let calls_before_replace = calls.load(Ordering::SeqCst);
+        fail.store(false, Ordering::SeqCst);
+        rt.ctx.replace_home(Arc::new(FlakyHomeAdapter {
+            calls: Arc::clone(&calls),
+            fail: Arc::clone(&fail),
+        }));
+        assert!(!rt.ctx.home_refresh_backoff_active());
+        let replaced = rt.ctx.home_entities_cached(Duration::ZERO);
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before_replace + 1);
     }
 }

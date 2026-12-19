@@ -465,6 +465,8 @@ fn build_http_client() -> Result<reqwest::Client, CodexLiveError> {
     CLIENT.get_or_init(|| reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(HTTP_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| e.to_string()))
         .clone().map_err(CodexLiveError::Transport)
@@ -1726,6 +1728,8 @@ fn select_local_host_ip(loopback_only: bool) -> IpAddr {
 pub struct OpenAiCodexLiveSession {
     reasoning: Arc<reasoning::Meter>,
     device_prompts: Arc<AtomicU64>,
+    uplink_rtp_write_errors: Arc<AtomicU64>,
+    empty_delegation_requests: Arc<AtomicU64>,
     cmd_tx: mpsc::Sender<PumpCommand>,
     event_rx: Mutex<mpsc::Receiver<(u64, VoiceEvent)>>,
     pending_session_ready: AtomicBool,
@@ -1742,6 +1746,16 @@ impl OpenAiCodexLiveSession {
     /// Returns the vendor call ID returned in the `Location` header.
     pub fn call_id(&self) -> &str {
         &self.call_id
+    }
+
+    /// Number of uplink Opus RTP write errors observed during this session.
+    pub fn uplink_rtp_write_error_count(&self) -> u64 {
+        self.uplink_rtp_write_errors.load(Ordering::Acquire)
+    }
+
+    /// Number of `delegation.created` frames received with empty request text during this session.
+    pub fn empty_delegation_request_count(&self) -> u64 {
+        self.empty_delegation_requests.load(Ordering::Acquire)
     }
 
     /// Connect using stored Codex OAuth credentials from `<state_dir>/ai-auth.json`
@@ -1871,11 +1885,15 @@ impl OpenAiCodexLiveSession {
 
         let reasoning = Arc::clone(&brain_client.reasoning);
         let device_prompts = Arc::new(AtomicU64::new(0));
+        let uplink_rtp_write_errors = Arc::new(AtomicU64::new(0));
+        let empty_delegation_requests = Arc::new(AtomicU64::new(0));
         let pump_closed = Arc::clone(&closed);
         let pump_interrupt_epoch = Arc::clone(&interrupt_epoch);
         let pump_downlink_gate = Arc::clone(&downlink_gate);
         let pump_wake_notify = Arc::clone(&wake_notify);
         let pump_pending_ids = Arc::clone(&pending_batch_ids);
+        let pump_uplink_errors = Arc::clone(&uplink_rtp_write_errors);
+        let pump_empty_delegations = Arc::clone(&empty_delegation_requests);
         let pump_handle = tokio::spawn(run_webrtc_pump(
             rtc,
             udp,
@@ -1890,6 +1908,8 @@ impl OpenAiCodexLiveSession {
             pump_wake_notify,
             pump_pending_ids,
             opts.device_prompts.then(|| Arc::clone(&device_prompts)),
+            pump_uplink_errors,
+            pump_empty_delegations,
         ));
 
         // Gate connect() on SessionReady (mirrors TungsteniteGeminiLiveSession::setupComplete).
@@ -1911,6 +1931,8 @@ impl OpenAiCodexLiveSession {
             Ok(Ok(())) => Ok(Self {
                 reasoning,
                 device_prompts,
+                uplink_rtp_write_errors,
+                empty_delegation_requests,
                 cmd_tx,
                 event_rx: Mutex::new(event_rx),
                 // INVARIANT: Re-emit `VoiceEvent::SessionReady` on first `next_event()` so the
@@ -2008,6 +2030,8 @@ async fn run_webrtc_pump(
     wake_notify: Arc<Notify>,
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
     device_prompts: Option<Arc<AtomicU64>>,
+    uplink_rtp_write_errors: Arc<AtomicU64>,
+    empty_delegation_requests: Arc<AtomicU64>,
 ) {
     let mut encoder = match OpusEncoder::new(16_000, 1, OpusApplication::Voip) {
         Ok(e) => e,
@@ -3204,6 +3228,7 @@ async fn run_webrtc_pump(
                                                 &user_request,
                                                 has_explicit,
                                                 &current,
+                                                current.last_word_at,
                                             );
                                             // Match a suffix arriving after a mid-word handoff.
                                             // This fragment can never supply a new request.
@@ -3260,9 +3285,13 @@ async fn run_webrtc_pump(
                                                     .await;
                                             }));
                                         } else {
+                                            let count = empty_delegation_requests
+                                                .fetch_add(1, Ordering::Relaxed)
+                                                + 1;
                                             log::warn!(
                                                 event = "codex_delegation_empty_request",
-                                                wire_type = ev_type;
+                                                wire_type = ev_type,
+                                                empty_count = count;
                                                 "ChatGPT Live delegation arrived with empty request text"
                                             );
                                         }
@@ -3483,7 +3512,7 @@ async fn run_webrtc_pump(
                 if !pending_user.streaming()
                     || !local_lookup(&pending_user.text)
                     || word_game.protects(&pending_user.text)
-                    || assistant_turn_open
+                    || (assistant_turn_open && !suppress_undelegated_downlink)
                     || pending_turn_complete_at.is_some()
                     || turn_complete_emitted_since_last_user
                     || last_seen_interrupt_epoch != interrupt_epoch.load(Ordering::Acquire)
@@ -3827,12 +3856,25 @@ async fn run_webrtc_pump(
                                 if let Some(pt) = opus_pt {
                                     let at = Instant::now();
                                     let media_time = MediaTime::new(uplink_clock.next(at), Frequency::FORTY_EIGHT_KHZ);
-                                    let _ = writer.write(
+                                    if let Err(err) = writer.write(
                                         pt,
                                         at,
                                         media_time,
                                         enc_packet[..encoded_len].to_vec(),
-                                    );
+                                    ) {
+                                        let count = uplink_rtp_write_errors
+                                            .fetch_add(1, Ordering::Relaxed)
+                                            + 1;
+                                        if count <= 5 || count.is_multiple_of(50) {
+                                            log::warn!(
+                                                event = "codex_uplink_rtp_write_error",
+                                                error_count = count,
+                                                bytes = encoded_len as u64,
+                                                error = err.to_string().as_str();
+                                                "ChatGPT Live uplink Opus RTP write failed"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }

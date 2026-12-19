@@ -614,3 +614,96 @@ async fn a_settled_timer_cannot_run_again_inside_a_delegated_question() {
         peer.session.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn loopback_late_native_timer_handoff_dispatches_immediately_while_prompt_waits_for_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path());
+    let mut peer = Peer::new(&rt).await;
+
+    // 1. Late native timer handoff arriving >400 ms after last_word_at dispatches immediately
+    //    without sleeping another full REVISION_WAIT_MS (400 ms).
+    peer.wire
+        .send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"Поставь таймер на три минуты."}"#,
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputTranscript(_)));
+    tokio::time::sleep(Duration::from_millis(
+        crate::voice::spoken::REVISION_WAIT_MS + 40,
+    ))
+    .await;
+    let handoff_sent = Instant::now();
+    peer.wire
+        .send(vec![
+            r#"{"type":"delegation.created","delegation":{"id":"late-ru","request":"Поставь таймер на три минуты."}}"#,
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputSpeechEnded));
+    assert!(matches!(peer.next().await, InputDelegated));
+    let (call_id, args) = peer.call(json!({"action":"set","duration_secs":180})).await;
+    let dispatch_elapsed = handoff_sent.elapsed();
+    assert!(
+        dispatch_elapsed < Duration::from_millis(200),
+        "late native timer handoff waited {dispatch_elapsed:?} instead of dispatching immediately"
+    );
+    let result = rt.invoke(CallerPrincipal::FamilyVoice, "timer", args).await;
+    assert!(result.ok);
+    peer.session
+        .send_tool_response(&call_id, "timer", result.output)
+        .await
+        .unwrap();
+    peer.reply("Таймер на 3 минуты.").await;
+
+    // 2. Prompt native timer handoff (<100 ms after last_word_at) still waits the remaining
+    //    revision window and accepts a turn.done(user) correction before dispatching.
+    peer.wire
+        .send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"Set a timer for three minutes"}"#,
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputTranscript(_)));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    peer.wire
+        .send(vec![
+            r#"{"type":"delegation.created","delegation":{"id":"prompt-en","request":"Set a timer for three minutes."}}"#,
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputSpeechEnded));
+    assert!(matches!(peer.next().await, InputDelegated));
+    // Must not dispatch the uncorrected 3-minute timer before the remaining revision window elapses.
+    assert!(
+        peer.session
+            .next_event(Duration::from_millis(80))
+            .await
+            .is_err(),
+        "prompt native handoff dispatched before the correction window closed"
+    );
+    peer.hear(vec![user!(
+        "Set a timer for three minutes, no make it four minutes."
+    )])
+    .await;
+    peer.execute(
+        &rt,
+        json!({"action":"set","duration_secs":240}),
+        "Timer set for 4 minutes.",
+    )
+    .await;
+
+    // 3. Bare delegation with empty request text increments observable telemetry counter.
+    assert_eq!(peer.session.empty_delegation_request_count(), 0);
+    peer.wire
+        .send(vec![
+            r#"{"type":"delegation.created","delegation":{"id":"empty-req","request":""}}"#,
+            r#"{"type":"turn.done","turn":{"role":"user"}}"#,
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputTranscriptComplete(None)));
+    assert_eq!(peer.session.empty_delegation_request_count(), 1);
+    peer.session.close().await.unwrap();
+}
