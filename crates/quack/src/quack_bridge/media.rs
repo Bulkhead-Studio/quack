@@ -1631,28 +1631,6 @@ async fn fetch_and_decode_yt_thumb(
     .flatten()
 }
 
-fn build_up_next_videos(
-    results: &[quack_agent::youtube::YouTubeVideo],
-    active_video_id: Option<&str>,
-) -> Vec<quack_agent::youtube::YouTubeVideo> {
-    let Some(active) = active_video_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    if let Some(idx) = results.iter().position(|v| v.video_id == active) {
-        results[idx + 1..]
-            .iter()
-            .chain(results[..idx].iter())
-            .cloned()
-            .collect()
-    } else {
-        results
-            .iter()
-            .filter(|v| v.video_id != active)
-            .cloned()
-            .collect()
-    }
-}
-
 fn project_yt_rows(
     videos: Vec<quack_agent::youtube::YouTubeVideo>,
     cache: &YouTubeThumbCache,
@@ -1744,7 +1722,7 @@ struct NativeYouTubeUiSync {
     controls: NativeYouTubeControls,
     thumbs: Arc<Mutex<YouTubeThumbCache>>,
     last_browse_sig: Option<(String, Vec<quack_agent::youtube::YouTubeVideo>, u64)>,
-    last_up_next_sig: Option<(Vec<String>, u64)>,
+    last_up_next_sig: Option<(Vec<quack_agent::youtube::YouTubeVideo>, u64)>,
     last_ext_sig: Option<(i32, i32, bool, i32)>,
     last_meta_sig: Option<(Option<String>, bool, u64, u64)>,
     last_frame_revs: Option<(u64, u64)>,
@@ -1819,15 +1797,7 @@ impl QuackUiDriver {
         let on_youtube_page = screen.get_page() == "youtube";
         let yt_playing = matches!(pb.status, YouTubeStatus::Playing | YouTubeStatus::Paused);
         let (results, category) = youtube.browse_snapshot();
-        let up_next = if yt_playing {
-            if !pb.up_next.is_empty() {
-                pb.up_next.clone()
-            } else {
-                build_up_next_videos(&results, pb.video_id.as_deref())
-            }
-        } else {
-            Vec::new()
-        };
+        let up_next = &pb.up_next;
 
         let keep_last_frame_for_eos = yt_playing && pb.eos_countdown_secs.is_some();
         #[cfg(feature = "qa")]
@@ -1943,12 +1913,10 @@ impl QuackUiDriver {
                 None
             };
 
-            let up_next_sig = (
-                up_next.iter().map(|v| v.video_id.clone()).collect::<Vec<_>>(),
-                thumb_rev,
-            );
-            let up_next_rows = if st.last_up_next_sig.as_ref() != Some(&up_next_sig) {
-                st.last_up_next_sig = Some(up_next_sig);
+            let up_next_rows = if st.last_up_next_sig.as_ref()
+                .is_none_or(|(rows, rev)| rows != up_next || *rev != thumb_rev)
+            {
+                st.last_up_next_sig = Some((up_next.clone(), thumb_rev));
                 let cache = thumbs_arc.lock().unwrap();
                 Some(project_yt_rows(up_next.clone(), &cache))
             } else {

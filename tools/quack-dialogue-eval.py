@@ -327,6 +327,9 @@ def self_test():
     conflict["calls"][0].update(sound_match=True, effective_query_match=True, take="initial")
     for layer in ("issues", "projected_issues"):
         check.assertIn("missing_device_prompt", grade(sound, conflict, "en")[layer])
+        check.assertEqual(grade(sound, conflict, "en", "grok-voice-latest")[layer], [])
+        check.assertIn("unexpected_device_prompt", grade(
+            sound, dict(conflict, device_prompt=True), "en", "grok-voice-latest")[layer])
     conflict["device_prompt"] = True
     check.assertEqual(grade(sound, conflict, "en")["issues"], [])
     for missing in ("unknown", None):
@@ -608,7 +611,7 @@ def grade_choice(case, result):
                 response_ms=ms, projected_response_ms=ms)
 
 
-def grade(case, result, lang):
+def grade(case, result, lang, model="gpt-live-1.1-codex"):
     if case["reply"] == "choice":
         return grade_choice(case, result)
     issues = []
@@ -668,9 +671,11 @@ def grade(case, result, lang):
             if calls[0].get("sound_match") is not True:
                 issues.append("wrong_sound")
         if expected == "sounds":
-            if (calls[0].get("take") in ("initial", "changed", "same")
-                    and not result.get("device_prompt")):
-                issues.append("missing_device_prompt")
+            if calls[0].get("take") in ("initial", "changed", "same"):
+                if model == "grok-voice-latest" and result.get("device_prompt"):
+                    issues.append("unexpected_device_prompt")
+                if model == "gpt-live-1.1-codex" and not result.get("device_prompt"):
+                    issues.append("missing_device_prompt")
             actions = case.get("action", [])
             wanted = "same" if "replay" in actions else "changed" if "different" in actions else None
             if wanted and calls[0].get("take") != wanted:
@@ -1002,7 +1007,7 @@ def evaluate(args, spec):
                 if turn.get("error") in ("skipped_depleted", "rate_limited"):
                     status = unavailable = turn["error"]
                 else:
-                    outcome = grade(case, turn, lang)
+                    outcome = grade(case, turn, lang, args.model)
                     if checker:
                         outcome["audio_check"] = turn["checked_audio"]
                     status = turn_status(outcome)

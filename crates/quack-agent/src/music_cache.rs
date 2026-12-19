@@ -359,6 +359,16 @@ pub struct SpeculativePlayIntent {
 /// `Some("bohemian rhapsody")`). Returns `None` for single-word tails or ambient sleep sounds.
 pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<SpeculativePlayIntent> {
     let mut intent = extract_play_intent(partial_transcript)?;
+    // A final command can have a single target. A streaming prefix needs more evidence.
+    if intent
+        .query
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .nth(1)
+        .is_none()
+    {
+        return None;
+    }
     // Match the key used for confirmed playback. An explicit song credit
     // disambiguates an ambient preset such as "Rain".
     if let Some((title, link, artist)) = crate::music::requested_pair(&intent.query) {
@@ -474,12 +484,7 @@ pub(crate) fn extract_play_intent(transcript: &str) -> Option<SpeculativePlayInt
         }
     }
 
-    // Require >= 2 non-trivial content words so half-spoken prefixes don't misfire.
-    let words: Vec<&str> = cleaned
-        .split_whitespace()
-        .filter(|w| !w.trim_matches(|c: char| !c.is_alphanumeric()).is_empty())
-        .collect();
-    if words.len() < 2 {
+    if !cleaned.chars().any(char::is_alphanumeric) {
         return None;
     }
 
@@ -585,6 +590,20 @@ mod tests {
                 .track_id,
             track.track_id
         );
+    }
+
+    #[test]
+    fn music_voice_single_word_final_does_not_enable_speculation() {
+        for (heard, query) in [
+            ("Hey Quack play music on Spotify.", "music"),
+            ("תנגן מוזיקה בבקשה", "מוזיקה"),
+            ("Включи музыку пожалуйста", "музыку"),
+        ] {
+            assert_eq!(extract_play_intent(heard).unwrap().query, query);
+            assert!(extract_speculative_play_intent(heard).is_none());
+        }
+        assert!(extract_speculative_play_intent("Play music -").is_none());
+        assert!(extract_play_intent("Play ...").is_none());
     }
 
     #[test]

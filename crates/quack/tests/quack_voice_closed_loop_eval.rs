@@ -4137,7 +4137,14 @@ fn mid_sentence_after_render(render_frames: Option<u32>) -> OfflineScenarioOutco
     assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["state"] == "listening"));
     voice.push(VoiceEvent::SessionReady);
     let wake_to_connect_ms = wake_t0.elapsed().as_secs_f64() * 1000.0;
-    app.settle_offline(Duration::from_millis(350), Some(&monitor));
+    // The accelerated event waiter clocks a whole capture frame per 5 ms poll.
+    // Use the render clock here so CPU load cannot change the room and AGC history.
+    let before = app.capture_index;
+    for _ in 0..350u32.div_ceil(FRAME_MS) {
+        tick_20ms_realtime(&mut app, &[], Some(&monitor), None, None);
+    }
+    let captured_ms = (app.capture_index - before) * u64::from(FRAME_MS);
+    assert!((350..350 + u64::from(FRAME_MS)).contains(&captured_ms));
     app.reset_window_metrics();
 
     // Epoch 1: 200 Hz TTS speaking mid-sentence (period 240.0 @ 48 kHz).
@@ -4279,7 +4286,7 @@ fn closed_loop_mid_sentence_barge_in_and_followup_cutoff_under_250ms() {
 fn closed_loop_interruptions_at_echo_cancellation_boundaries() {
     let full = std::env::var("QUACK_QA_FULL_OVERLAP").as_deref() == Ok("1");
     for frames in 22..=60 {
-        if !full && !matches!(frames, 22 | 29 | 48 | 49 | 50) {
+        if !full && !matches!(frames, 22 | 28 | 29 | 48 | 49 | 50) {
             continue;
         }
         // Each in-memory Slint backend must be created on a fresh thread.

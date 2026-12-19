@@ -589,8 +589,11 @@ impl ScreensaverUiState {
             }
         }
 
-        // 2. Periodically (or when dirty) project ScreensaverService & settings to Slint.
-        if dirty || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
+        // 2. Keep SQLite album counts and focal scans off the tray gesture. Suppression,
+        // worker draining and cleanup still run. Leave a refresh due on dismissal.
+        if control_open && self.active_qr_session_id.is_none() {
+            self.last_service_poll = Instant::now() - SERVICE_POLL_INTERVAL;
+        } else if dirty || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
             self.last_service_poll = Instant::now();
             self.sync_from_service(
                 controller,
@@ -1706,6 +1709,33 @@ mod tests {
             Some(buf),
         );
         assert_eq!(diptych_one.caption, "Gordon Beach");
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn control_tray_defers_photo_inventory_until_dismissal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = temp.path().display().to_string();
+        config.audio.backend = "null".into();
+        let mut runtime = quack_agent::QuackRuntimeConfig::new(temp.path());
+        runtime.screensaver_demo_fixtures = true;
+        runtime.screensaver_cache_dir = Some(temp.path().join("photos"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let display = crate::ui::renderer::prepare_fb(
+            crate::ui::renderer::Kind::Headless, Path::new(""), 0,
+        ).unwrap();
+        let screen = &display.screen;
+        let mut saver = ScreensaverUiState::new();
+        screen.set_control_open(true);
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert!(saver.last_projected_albums.is_none());
+        assert!(!screen.get_quack_screensaver_active());
+        screen.set_control_open(false);
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert!(saver.has_playable_photos());
+        assert!(!screen.get_quack_screensaver_active());
     }
 
     #[cfg(feature = "fbdev")]

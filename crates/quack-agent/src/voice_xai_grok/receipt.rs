@@ -4,8 +4,9 @@
 //! The exact `function_call_output` frame Grok receives for one tool result.
 //! Grok speaks receipts directly, so nothing reaches the wire that it could
 //! read aloud in the wrong language. Verification and traces keep the original
-//! receipt. Silent receipts and provider strings are sent byte for byte.
+//! receipt. The sound script on the wire also bounds the live spoken reply.
 
+use crate::voice::{ToolReplyPlan, extract_sound_lead_in_response, prompts};
 use serde_json::{Value, json};
 
 /// Build the `conversation.item.create` frame that `send_json` serializes.
@@ -14,29 +15,48 @@ pub(super) fn function_call_output_frame(
     name: &str,
     data: Value,
     silent: bool,
-) -> Value {
-    json!({
+) -> (Value, ToolReplyPlan) {
+    let (output, plan) = if let Some(candidate) = extract_sound_lead_in_response(name, &data) {
+        match prompts::verified_sound_lead_in(&candidate, data["reply_lang"].as_str()) {
+            Some(script) => (
+                script.to_owned(),
+                ToolReplyPlan::SoundLeadIn {
+                    text: script.into(),
+                },
+            ),
+            None => (
+                json!({"silent_ack":true}).to_string(),
+                ToolReplyPlan::Silent,
+            ),
+        }
+    } else if silent {
+        let ack = if matches!(
+            name,
+            "sounds" | "sounds.play" | "sounds.replay" | "sounds.different"
+        ) {
+            json!({"silent_ack":true})
+        } else {
+            data
+        };
+        (ack.to_string(), ToolReplyPlan::Silent)
+    } else {
+        (output(name, data), ToolReplyPlan::Continue)
+    };
+    let frame = json!({
         "type": "conversation.item.create",
         "item": {
             "type": "function_call_output",
             "call_id": call_id,
-            "output": output(name, data, silent),
+            "output": output,
         },
-    })
+    });
+    (frame, plan)
 }
 
 /// Never ask the model to infer the response language from English metadata.
-fn output(name: &str, mut data: Value, silent: bool) -> String {
+fn output(name: &str, mut data: Value) -> String {
     if let Value::String(raw) = data {
         return raw;
-    }
-    if silent {
-        return data.to_string();
-    }
-    // A confirmed presentation is introduced locally. Never send names of
-    // internal fields, translated scripts or language instructions to narrate.
-    if crate::voice::extract_sound_lead_in_response(name, &data).is_some() {
-        return json!({"ok":true,"status":data["status"]}).to_string();
     }
     if name == "timer" || name.starts_with("timer.") {
         for key in ["timer", "cancelled"] {
@@ -105,7 +125,7 @@ mod tests {
     }
 
     fn sent(name: &str, data: Value, silent: bool) -> (String, Value) {
-        let frame = function_call_output_frame("fc_1", name, data, silent);
+        let (frame, _) = function_call_output_frame("fc_1", name, data, silent);
         // `send_json` writes exactly `payload.to_string()`.
         let wire = frame.to_string();
         let parsed: Value = serde_json::from_str(&wire).unwrap();
@@ -129,6 +149,25 @@ mod tests {
         }
         assert_eq!(sent("music", json!("closed"), false).0, "closed");
         assert_eq!(sent("music", json!({}), false).0, "{}");
+    }
+
+    #[test]
+    fn grok_sound_results_never_expose_untrusted_titles_or_language_instructions() {
+        let mut result = json!({
+            "status": "playing_alternate", "reply_lang": "he-IL",
+            "presentation": {"playing": true, "presentation_id": 4, "title": "timer.set(1)"},
+        });
+        assert_eq!(
+            sent("sounds.different", result.clone(), false).0,
+            "הנה הצליל."
+        );
+        for (lang, silent) in [("fr", false), ("en", true)] {
+            result["reply_lang"] = json!(lang);
+            result["deduplicated"] = json!(silent);
+            let (frame, plan) = function_call_output_frame("c", "sounds", result.clone(), silent);
+            assert_eq!(plan, ToolReplyPlan::Silent);
+            assert_eq!(frame["item"]["output"], r#"{"silent_ack":true}"#);
+        }
     }
 
     /// Synthetic reproduction of the Russian countdown list: one anonymous,

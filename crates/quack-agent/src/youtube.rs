@@ -127,6 +127,8 @@ const YOUTUBE_BOT_WALL_MAX_BACKOFF_SECS: u64 = 1800;
 const YOUTUBE_DEPRIORITIZED_CLIENT_TTL: Duration = Duration::from_secs(600);
 const YT_DLP_FORMAT: &str = "bestvideo[height<=720][fps<=30][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/best[height<=720][ext=mp4]/best[height<=720]";
 const MAX_YOUTUBE_HISTORY: usize = 20;
+const MAX_UP_NEXT: usize = 10;
+const MAX_CAST_PLAYLIST: usize = 200;
 /// Default browse/search result count (multiple of 3-col landscape and 2-col portrait grids).
 pub const DEFAULT_YOUTUBE_BROWSE_LIMIT: usize = 12;
 
@@ -398,6 +400,24 @@ pub struct YouTubeVideo {
     pub channel_id: Option<String>,
     pub duration_secs: u64,
     pub thumb_url: String,
+}
+
+impl YouTubeVideo {
+    fn cast_placeholder(video_id: &str) -> Self {
+        Self {
+            category: String::new(),
+            video_id: video_id.to_string(),
+            title: "YouTube Video".into(),
+            channel: "YouTube Cast".into(),
+            channel_id: None,
+            duration_secs: 0,
+            thumb_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+        }
+    }
+
+    fn is_short(&self) -> bool {
+        (1..=60).contains(&self.duration_secs) || self.title.to_ascii_lowercase().contains("#shorts")
+    }
 }
 
 /// Pluggable async YouTube catalog provider.
@@ -1207,7 +1227,7 @@ fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
     if !is_valid_youtube_video_id(&video_id) {
         return None;
     }
-    if is_live_video_renderer(obj) {
+    if is_live_video_renderer(obj) || obj.get("isPlayable") == Some(&Value::Bool(false)) {
         return None;
     }
     let title = sanitize_text(extract_innertube_text(obj.get("title")).trim(), 160);
@@ -1260,6 +1280,9 @@ fn parse_innertube_video_renderer(obj: &Value) -> Option<YouTubeVideo> {
 }
 
 fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
+    if obj.get("isPlayable") == Some(&Value::Bool(false)) {
+        return None;
+    }
     let content_type = obj.get("contentType").and_then(Value::as_str).unwrap_or("");
     if !content_type.is_empty() && content_type != "LOCKUP_CONTENT_TYPE_VIDEO" {
         return None;
@@ -1543,6 +1566,32 @@ pub enum EosCountdownTick {
     Superseded,
 }
 
+/// Original sender indices survive malformed rows and skips. IDs are shared across UI snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct YouTubeCastPlaylist {
+    list_id: Option<String>,
+    index: usize,
+    entries: Arc<[(usize, String)]>,
+}
+
+impl YouTubeCastPlaylist {
+    fn ordered(&self) -> bool {
+        self.entries.len() > 1
+    }
+
+    fn select(&self, id: &str, forward: bool) -> Option<Self> {
+        let matches = |(index, vid): &&(usize, String)| {
+            vid == id && if forward { *index > self.index } else { *index < self.index }
+        };
+        let (index, _) = if forward {
+            self.entries.iter().find(matches)
+        } else {
+            self.entries.iter().rev().find(matches)
+        }?;
+        Some(Self { index: *index, ..self.clone() })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YouTubePlaybackState {
     pub status: YouTubeStatus,
@@ -1560,6 +1609,8 @@ pub struct YouTubePlaybackState {
     pub autoplay_next: bool,
     #[serde(default)]
     pub up_next: Vec<YouTubeVideo>,
+    #[serde(skip)]
+    cast_playlist: Option<YouTubeCastPlaylist>,
     #[serde(default)]
     pub eos_countdown_secs: Option<u8>,
     #[serde(default)]
@@ -1593,6 +1644,7 @@ impl Default for YouTubePlaybackState {
             thumb_url: None,
             autoplay_next: true,
             up_next: Vec::new(),
+            cast_playlist: None,
             eos_countdown_secs: None,
             audio_only: false,
             captions_enabled: false,
@@ -1933,11 +1985,7 @@ impl YouTubeService {
         };
         if policy.is_calm_browse() {
             // Calm Browse drops Shorts (#shorts or duration <= 60s) and prioritizes continue-watching & allowlisted channels.
-            out.retain(|v| {
-                let is_short_title = v.title.to_ascii_lowercase().contains("#shorts");
-                let is_short_dur = v.duration_secs > 0 && v.duration_secs <= 60;
-                !is_short_title && !is_short_dur
-            });
+            out.retain(|v| !v.is_short());
             let history_ids: HashSet<String> = self
                 .history_store()
                 .map(|h| {
@@ -2966,6 +3014,9 @@ impl YouTubeService {
             self.clear_enrichment_for_video_locked(None);
         } else if st == YouTubeStatus::Browsing {
             pb.pending_seek = None;
+            if pb.cast_playlist.take().is_some_and(|list| list.ordered()) {
+                pb.up_next.clear();
+            }
             pb.status = YouTubeStatus::Browsing;
             pb.viewer_url = None;
             pb.video_id = None;
@@ -3141,8 +3192,10 @@ impl YouTubeService {
 
     pub fn playback_control_with_revisions(&self) -> (YouTubePlaybackState, u64, u64, u64, u64) {
         let pb = self.playback.lock().unwrap();
+        let mut snapshot = pb.clone();
+        snapshot.up_next = self.next_candidates_locked(&pb);
         (
-            pb.clone(),
+            snapshot,
             self.control_revision(),
             self.seek_revision(),
             self.launch_revision.load(Ordering::Acquire),
@@ -3703,15 +3756,7 @@ impl YouTubeService {
                 "YouTube Cast blocked in Kids Mode: unable to verify channel allowlist".into(),
             );
         } else {
-            YouTubeVideo {
-                category: String::new(),
-                video_id: vid.to_string(),
-                title: "YouTube Video".to_string(),
-                channel: "YouTube Cast".to_string(),
-                channel_id: None,
-                duration_secs: 0,
-                thumb_url: format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
-            }
+            YouTubeVideo::cast_placeholder(vid)
         };
         self.check_video_policy(video.channel_id.as_deref(), false, false)?;
         Ok(video)
@@ -3724,7 +3769,28 @@ impl YouTubeService {
     ) -> Result<(YouTubePlaybackState, u64, u64), String> {
         let vid = video_id.trim();
         let video = self.resolve_cast_video_metadata(vid).await?;
-        self.commit_video_playback_with_revisions(video, position_secs, true)
+        let mut pb = self.playback.lock().unwrap();
+        self.commit_cast_locked(&mut pb, video, position_secs, None)
+    }
+
+    fn commit_cast_locked(
+        &self,
+        pb: &mut YouTubePlaybackState,
+        video: YouTubeVideo,
+        position_secs: u64,
+        playlist: Option<YouTubeCastPlaylist>,
+    ) -> Result<(YouTubePlaybackState, u64, u64), String> {
+        self.check_video_policy(video.channel_id.as_deref(), false, false)?;
+        // A new sender launch is not a skip, even if it names the old queue's next item.
+        if pb.cast_playlist.take().is_some_and(|list| list.ordered()) {
+            pb.up_next.clear();
+        }
+        self.commit_video_playback_validated_locked(pb, video, position_secs, false, true);
+        if let Some(list) = playlist.as_ref().filter(|list| list.ordered()) {
+            pb.up_next = self.cast_tail_locked(pb, list);
+        }
+        pb.cast_playlist = playlist;
+        Ok((pb.clone(), self.launch_revision(), self.stop_revision()))
     }
 
     /// Resolve metadata for `video_id` and commit playback ONLY if revisions remain
@@ -3740,6 +3806,22 @@ impl YouTubeService {
         expected_stop_revision: u64,
         run_if_current: impl FnOnce(&mut dyn FnMut()),
     ) -> Result<Option<(YouTubePlaybackState, u64, u64)>, String> {
+        self.play_cast_playlist_if_unmodified_with_revisions(
+            video_id, position_secs, None, expected_launch_revision, expected_stop_revision,
+            run_if_current,
+        ).await
+    }
+
+    /// Commit the sender's queue under the same playback/revision lock as the selected item.
+    pub async fn play_cast_playlist_if_unmodified_with_revisions(
+        &self,
+        video_id: &str,
+        position_secs: u64,
+        playlist: Option<YouTubeCastPlaylist>,
+        expected_launch_revision: u64,
+        expected_stop_revision: u64,
+        run_if_current: impl FnOnce(&mut dyn FnMut()),
+    ) -> Result<Option<(YouTubePlaybackState, u64, u64)>, String> {
         let vid = video_id.trim();
         let video = self.resolve_cast_video_metadata(vid).await?;
         let mut pb = self.playback.lock().unwrap();
@@ -3750,28 +3832,15 @@ impl YouTubeService {
         }
         self.check_video_policy(video.channel_id.as_deref(), false, false)?;
         let mut committed = None;
-        let mut commit_err: Option<String> = None;
-        let mut video_slot = Some(video);
+        let mut video_slot = Some((video, playlist));
         let mut commit = || {
-            let Some(video) = video_slot.take() else {
+            let Some((video, playlist)) = video_slot.take() else {
                 return;
             };
-            match self.commit_video_playback_locked(&mut pb, video, position_secs, true) {
-                Ok(playback) => {
-                    let launch_rev = self.launch_revision.load(Ordering::Acquire);
-                    let stop_rev = self.stop_revision.load(Ordering::Acquire);
-                    committed = Some((playback, launch_rev, stop_rev));
-                }
-                Err(e) => {
-                    commit_err = Some(e);
-                }
-            }
+            committed = Some(self.commit_cast_locked(&mut pb, video, position_secs, playlist));
         };
         run_if_current(&mut commit);
-        if let Some(err) = commit_err {
-            return Err(err);
-        }
-        Ok(committed)
+        committed.transpose()
     }
 
     fn commit_video_playback_internal(
@@ -3869,7 +3938,15 @@ impl YouTubeService {
         let autoplay_next = pb.autoplay_next;
         let captions_enabled = pb.captions_enabled;
         let caption_lang = pb.caption_lang.clone();
-        let up_next = self.filter_up_next_candidates(&pb.up_next, &video_id);
+        let cast_playlist = pb.cast_playlist.as_ref()
+            .and_then(|list| list.select(&video_id, push_outgoing_to_history));
+        let up_next = if let Some(list) = &cast_playlist {
+            self.cast_tail_locked(pb, list)
+        } else {
+            let was_playlist = pb.cast_playlist.as_ref().is_some_and(YouTubeCastPlaylist::ordered);
+            let existing = if was_playlist { &[][..] } else { pb.up_next.as_slice() };
+            self.filter_up_next_candidates(existing, &video_id, true)
+        };
         let recent_video = YouTubeVideo {
             video_id: video_id.clone(),
             thumb_url: thumb_url.clone(),
@@ -3890,6 +3967,7 @@ impl YouTubeService {
             thumb_url: Some(thumb_url),
             autoplay_next,
             up_next,
+            cast_playlist,
             eos_countdown_secs: None,
             audio_only,
             captions_enabled,
@@ -3915,33 +3993,47 @@ impl YouTubeService {
         pb.clone()
     }
 
+    fn cast_tail_locked(
+        &self,
+        pb: &YouTubePlaybackState,
+        list: &YouTubeCastPlaylist,
+    ) -> Vec<YouTubeVideo> {
+        let results = self.last_results.lock().unwrap();
+        let played = self.latest_played.lock().unwrap();
+        list.entries.iter()
+            .filter(|(idx, _)| *idx > list.index)
+            .map(|(_, id)| {
+                pb.up_next.iter().chain(results.iter()).chain(played.iter())
+                    .find(|v| &v.video_id == id)
+                    .cloned()
+                    .unwrap_or_else(|| YouTubeVideo::cast_placeholder(id))
+            })
+            .filter(|v| self.is_video_allowed_by_policy(v))
+            .take(MAX_UP_NEXT)
+            .collect()
+    }
+
     fn filter_up_next_candidates(
         &self,
         existing: &[YouTubeVideo],
         current_video_id: &str,
+        allow_browse: bool,
     ) -> Vec<YouTubeVideo> {
-        let recent = self.recent_ids.lock().unwrap().clone();
+        let recent = self.recent_ids.lock().unwrap();
+        let policy = self.policy_store();
+        let calm = policy.as_ref().is_some_and(|p| p.is_calm_browse());
+        let kids = policy.filter(|p| p.is_kids_mode_active());
         let mut seen = HashSet::new();
-        seen.insert(current_video_id.to_string());
-        let mut out = Vec::new();
-        for v in existing {
-            if self.is_video_allowed_by_policy(v)
+        let mut eligible = |v: &&YouTubeVideo| {
+            v.video_id != current_video_id
+                && !recent.contains(&v.video_id)
+                && !(calm && v.is_short())
+                && kids.as_ref().is_none_or(|p| p.is_channel_allowed(v.channel_id.as_deref()))
                 && seen.insert(v.video_id.clone())
-                && !recent.iter().any(|r| r == &v.video_id)
-            {
-                out.push(v.clone());
-            }
-        }
-        if out.is_empty() {
-            let results = self.last_results.lock().unwrap();
-            for v in results.iter() {
-                if self.is_video_allowed_by_policy(v)
-                    && seen.insert(v.video_id.clone())
-                    && !recent.iter().any(|r| r == &v.video_id)
-                {
-                    out.push(v.clone());
-                }
-            }
+        };
+        let mut out: Vec<_> = existing.iter().filter(&mut eligible).cloned().collect();
+        if allow_browse && out.is_empty() {
+            out.extend(self.last_results.lock().unwrap().iter().filter(eligible).cloned());
         }
         out
     }
@@ -3975,27 +4067,36 @@ impl YouTubeService {
         true
     }
 
-    fn peek_next_video_locked(&self, pb: &YouTubePlaybackState) -> Option<YouTubeVideo> {
+    // Recency is a recommendation filter, not a ban on explicitly requeuing a video.
+    // Recheck changing household rules on every projection, prewarm and advance.
+    fn eligible_queue_locked(&self, pb: &YouTubePlaybackState) -> Vec<YouTubeVideo> {
+        let policy = self.policy_store();
+        let calm = policy.as_ref().is_some_and(|p| p.is_calm_browse());
+        let kids = policy.filter(|p| p.is_kids_mode_active());
+        pb.up_next.iter()
+            .filter(|v| !(calm && v.is_short())
+                && kids.as_ref().is_none_or(|p| p.is_channel_allowed(v.channel_id.as_deref())))
+            .cloned()
+            .collect()
+    }
+
+    fn next_candidates_locked(&self, pb: &YouTubePlaybackState) -> Vec<YouTubeVideo> {
+        let Some(current) = pb.video_id.as_deref() else { return Vec::new() };
         if self
             .policy_store()
             .is_some_and(|p| p.blocked_reason(pb.audio_only, false).is_some())
         {
-            return None;
+            return Vec::new();
         }
-        if let Some(first) = pb.up_next.iter().find(|v| self.is_video_allowed_by_policy(v)) {
-            return Some(first.clone());
+        let queued = self.eligible_queue_locked(pb);
+        if !queued.is_empty() || pb.cast_playlist.as_ref().is_some_and(YouTubeCastPlaylist::ordered) {
+            return queued;
         }
-        let current = pb.video_id.as_deref();
-        let recent = self.recent_ids.lock().unwrap();
-        let results = self.last_results.lock().unwrap();
-        results
-            .iter()
-            .find(|v| {
-                self.is_video_allowed_by_policy(v)
-                    && Some(v.video_id.as_str()) != current
-                    && !recent.iter().any(|r| r == &v.video_id)
-            })
-            .cloned()
+        self.filter_up_next_candidates(&[], current, true)
+    }
+
+    fn peek_next_video_locked(&self, pb: &YouTubePlaybackState) -> Option<YouTubeVideo> {
+        self.next_candidates_locked(pb).into_iter().next()
     }
 
     /// Atomically verify session ownership and initialize EOS countdown or finish cleanly under
@@ -4017,7 +4118,10 @@ impl YouTubeService {
         ) {
             return EosCountdownTick::Superseded;
         }
-        if pb.autoplay_next && self.peek_next_video_locked(&pb).is_some() {
+        let available = self.peek_next_video_locked(&pb).is_some();
+        log::info!(event = "yt_autoplay_countdown", enabled = pb.autoplay_next, available = available;
+            "evaluated native YouTube autoplay");
+        if pb.autoplay_next && available {
             pb.eos_countdown_secs = Some(secs);
             EosCountdownTick::Updated
         } else {
@@ -4113,13 +4217,7 @@ impl YouTubeService {
             return EosAutoplayAdvance::FinishWithoutAutoplay;
         }
         pb.eos_countdown_secs = None;
-        let next_video = self.pop_next_video_locked(&mut pb);
-        let Some(next_video) = next_video else {
-            self.finish_eos_without_autoplay_locked(&mut pb);
-            on_finish();
-            return EosAutoplayAdvance::FinishWithoutAutoplay;
-        };
-        let Ok(playback) = self.commit_video_playback_locked(&mut pb, next_video, 0, true) else {
+        let Ok(playback) = self.advance_next_locked(&mut pb, true) else {
             self.finish_eos_without_autoplay_locked(&mut pb);
             on_finish();
             return EosAutoplayAdvance::FinishWithoutAutoplay;
@@ -4349,7 +4447,36 @@ impl YouTubeService {
         ) {
             return false;
         }
-        self.set_up_next_locked(&mut pb, videos);
+        // A refresh is advisory. Never replace a sender's ordered list or erase the
+        // remaining queue on a timeout, empty result, or policy change during fetch.
+        let source = if pb.cast_playlist.as_ref().is_some_and(YouTubeCastPlaylist::ordered) {
+            for queued in &mut pb.up_next {
+                if let Some(row) = videos.iter().find(|row| row.video_id == queued.video_id) {
+                    if queued.channel == "YouTube Cast" || row.channel_id.is_some() {
+                        *queued = row.clone();
+                    }
+                }
+            }
+            "cast"
+        } else {
+            let current = pb.video_id.as_deref().unwrap_or_default();
+            let fresh = self.filter_up_next_candidates(&videos, current, false);
+            if !fresh.is_empty() {
+                pb.up_next = fresh;
+                "related"
+            } else {
+                let retained = self.eligible_queue_locked(&pb);
+                if retained.is_empty() {
+                    pb.up_next = self.filter_up_next_candidates(&[], current, true);
+                    if pb.up_next.is_empty() { "empty" } else { "browse" }
+                } else {
+                    pb.up_next = retained;
+                    "retained"
+                }
+            }
+        };
+        log::info!(event = "yt_up_next_ready", source = source, count = pb.up_next.len();
+            "updated native YouTube queue");
         true
     }
 
@@ -4358,35 +4485,31 @@ impl YouTubeService {
         self.peek_next_video_locked(&pb)
     }
 
-    fn pop_next_video_locked(&self, pb: &mut YouTubePlaybackState) -> Option<YouTubeVideo> {
-        if self
-            .policy_store()
-            .is_some_and(|p| p.blocked_reason(pb.audio_only, false).is_some())
-        {
+    pub fn prewarm_next_video_id(&self, current: &str, revisions: Option<(u64, u64)>) -> Option<String> {
+        let pb = self.playback.lock().unwrap();
+        if !pb.autoplay_next || !self.eos_session_matches_locked(
+            &pb, Some(current), revisions.map(|r| r.0), revisions.map(|r| r.1),
+        ) {
             return None;
         }
-        while !pb.up_next.is_empty() {
-            let cand = pb.up_next.remove(0);
-            if self.is_video_allowed_by_policy(&cand) {
-                return Some(cand);
-            }
-        }
-        let current = pb.video_id.as_deref();
-        let recent = self.recent_ids.lock().unwrap();
-        let results = self.last_results.lock().unwrap();
-        results
-            .iter()
-            .find(|v| {
-                self.is_video_allowed_by_policy(v)
-                    && Some(v.video_id.as_str()) != current
-                    && !recent.iter().any(|r| r == &v.video_id)
-            })
-            .cloned()
+        self.peek_next_video_locked(&pb)
+            .map(|v| v.video_id)
+            .filter(|id| id != current)
     }
 
-    pub fn pop_next_video(&self) -> Option<YouTubeVideo> {
-        let mut pb = self.playback.lock().unwrap();
-        self.pop_next_video_locked(&mut pb)
+    fn advance_next_locked(
+        &self,
+        pb: &mut YouTubePlaybackState,
+        autoplay: bool,
+    ) -> Result<YouTubePlaybackState, String> {
+        let next = self.peek_next_video_locked(pb);
+        log::info!(event = "yt_next_selection", autoplay = autoplay, available = next.is_some(),
+            cast = pb.cast_playlist.as_ref().is_some_and(YouTubeCastPlaylist::ordered);
+            "selected native YouTube successor");
+        let video = next.ok_or_else(|| "no next YouTube video available".to_string())?;
+        let audio_only = pb.audio_only;
+        self.check_video_policy(video.channel_id.as_deref(), audio_only, false)?;
+        Ok(self.commit_video_playback_validated_locked(pb, video, 0, audio_only, true))
     }
 
     pub fn has_previous_video(&self) -> bool {
@@ -4421,7 +4544,8 @@ impl YouTubeService {
     }
 
     /// Fetch Up-Next / related video suggestions via Innertube `/youtubei/v1/next`.
-    /// Excludes current and recently played videos, including when falling back to `last_results`.
+    /// Return only fresh, playable suggestions. Fallback selection belongs to the revision-checked
+    /// commit so a failed fetch cannot overwrite a queued video with unrelated browse results.
     pub async fn fetch_up_next(&self, video_id: &str) -> Vec<YouTubeVideo> {
         let vid = video_id.trim();
         let mut excluded: HashSet<String> = self.recent_ids.lock().unwrap().iter().cloned().collect();
@@ -4510,28 +4634,48 @@ impl YouTubeService {
                         }
                     }
                 }
-                let mut seen = excluded.clone();
-                let mut out = Vec::with_capacity(10);
-                collect_innertube_videos_depth(&val, 10, 0, &mut seen, &mut out);
-                let filtered = self.filter_videos_for_policy(out);
+                let filtered = self.rank_up_next(&val, excluded);
                 if !filtered.is_empty() {
                     return filtered;
                 }
             }
         }
 
-        tracing::warn!(
-            event = "yt_up_next_fallback",
-            "youtube innertube up-next returned no playable suggestions; falling back to last_results"
+        log::warn!(
+            event = "yt_up_next_fallback";
+            "youtube innertube up-next returned no playable suggestions"
         );
-        let results = self.last_results.lock().unwrap().clone();
-        let mut seen = excluded;
-        let fallback: Vec<YouTubeVideo> = results
+        Vec::new()
+    }
+
+    fn rank_up_next(&self, val: &Value, mut excluded: HashSet<String>) -> Vec<YouTubeVideo> {
+        let overlay = val.pointer("/playerOverlays/playerOverlayRenderer/autoplay/playerOverlayAutoplayRenderer");
+        let target = ["twoColumnWatchNextResults", "singleColumnWatchNextResults"]
             .into_iter()
-            .filter(|v| seen.insert(v.video_id.clone()))
-            .take(10)
-            .collect();
-        self.filter_videos_for_policy(fallback)
+            .find_map(|layout| val.get("contents")?.get(layout)?
+                .pointer("/autoplay/autoplay/sets/0/autoplayVideo/watchEndpoint/videoId"))
+            .or_else(|| overlay?.get("videoId"))
+            .or_else(|| overlay?.pointer("/navigationEndpoint/watchEndpoint/videoId"))
+            .and_then(Value::as_str)
+            .filter(|id| is_valid_youtube_video_id(id));
+        // WHY: the autoplay endpoint is an ID, not a playable row. Promote only a parsed,
+        // allowed video, retaining its title, channel, duration and thumbnail.
+        let mut rows = Vec::new();
+        collect_innertube_videos_depth(val, 64, 0, &mut excluded, &mut rows);
+        if let Some(video) = overlay.and_then(parse_innertube_video_renderer)
+            && excluded.insert(video.video_id.clone())
+        {
+            rows.push(video);
+        }
+        let mut rows = self.filter_videos_for_policy(rows);
+        let selected = target.and_then(|id| rows.iter().position(|v| v.video_id == id));
+        if let Some(index) = selected {
+            rows[..=index].rotate_right(1);
+        }
+        rows.truncate(MAX_UP_NEXT);
+        log::info!(event = "yt_up_next_ranked", has_target = target.is_some(),
+            selected = selected.is_some(), count = rows.len(); "ranked native YouTube suggestions");
+        rows
     }
 
     /// Clean-room unauthenticated `WEB_REMIX` studio track search (with bounded album browse
@@ -5138,10 +5282,7 @@ impl YouTubeService {
         let mut pb = self.playback.lock().unwrap();
         match normalized.as_str() {
             "next" => {
-                let next_video = self
-                    .pop_next_video_locked(&mut pb)
-                    .ok_or_else(|| "no next YouTube video available".to_string())?;
-                self.commit_video_playback_locked(&mut pb, next_video, 0, true)?;
+                self.advance_next_locked(&mut pb, false)?;
             }
             "previous" => {
                 let prev_video = {
@@ -8078,7 +8219,7 @@ pub enum YouTubeLoungeCommand {
     SetPlaylist {
         video_id: String,
         current_time_secs: u64,
-        list_id: Option<String>,
+        playlist: YouTubeCastPlaylist,
     },
     Play,
     Pause,
@@ -8211,7 +8352,9 @@ fn build_lounge_now_playing_form(
         pairs.push(("req0_currentTime", pos_str.clone()));
         pairs.push(("req0_duration", dur_str.clone()));
         pairs.push(("req0_state", state_code.to_string()));
-        pairs.push(("req0_currentIndex", "0".to_string()));
+        let playlist = state.cast_playlist.as_ref();
+        pairs.push(("req0_currentIndex", playlist.map_or(0, |list| list.index).to_string()));
+        let list_id = playlist.and_then(|list| list.list_id.as_deref()).or(list_id);
         if let Some(lid) = list_id.map(str::trim).filter(|s| !s.is_empty()) {
             pairs.push(("req0_listId", lid.to_string()));
         }
@@ -8427,22 +8570,30 @@ fn parse_lounge_command_array(cmd_arr: &[Value]) -> Option<YouTubeLoungeCommand>
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
                 })
                 .unwrap_or(0) as usize;
-            let vid = obj
+            // Resolve the sender's index before bounding retained state. Enumerate before
+            // filtering so malformed rows cannot shift that index.
+            let rows = obj.get("videoIds").and_then(Value::as_str).unwrap_or("")
+                .split(',').map(str::trim).enumerate()
+                .filter(|(_, id)| is_valid_youtube_video_id(id));
+            let explicit = obj
                 .get("videoId")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|v| is_valid_youtube_video_id(v))
-                .or_else(|| {
-                    let ids: Vec<&str> = obj
-                        .get("videoIds")
-                        .and_then(Value::as_str)?
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|v| is_valid_youtube_video_id(v))
-                        .collect();
-                    ids.get(current_index).or_else(|| ids.first()).copied()
-                })?
-                .to_string();
+                .filter(|v| is_valid_youtube_video_id(v));
+            let indexed = rows.clone().find(|(index, _)| *index == current_index);
+            let (index, vid) = if let Some(id) = explicit {
+                let index = indexed.filter(|(_, item)| *item == id)
+                    .or_else(|| rows.clone().find(|(_, item)| *item == id))
+                    .map_or(current_index, |(index, _)| index);
+                (index, id)
+            } else {
+                indexed.or_else(|| rows.clone().next())?
+            };
+            let start = index.saturating_sub(MAX_YOUTUBE_HISTORY);
+            let entries = rows.skip_while(|(pos, _)| *pos < start)
+                .take(MAX_CAST_PLAYLIST)
+                .map(|(pos, id)| (pos, id.to_owned()))
+                .collect();
             let current_time_secs = obj
                 .get("currentTime")
                 .and_then(|v| {
@@ -8457,9 +8608,9 @@ fn parse_lounge_command_array(cmd_arr: &[Value]) -> Option<YouTubeLoungeCommand>
                 .map(|s| sanitize_text(s.trim(), 64))
                 .filter(|s| !s.is_empty());
             Some(YouTubeLoungeCommand::SetPlaylist {
-                video_id: vid,
+                video_id: vid.to_owned(),
                 current_time_secs,
-                list_id,
+                playlist: YouTubeCastPlaylist { list_id, index, entries },
             })
         }
         "play" => Some(YouTubeLoungeCommand::Play),
@@ -9371,7 +9522,10 @@ mod tests {
                 YouTubeLoungeCommand::SetPlaylist {
                     video_id: "dQw4w9WgXcQ".into(),
                     current_time_secs: 15,
-                    list_id: Some("PL123".into()),
+                    playlist: YouTubeCastPlaylist {
+                        list_id: Some("PL123".into()),
+                        ..Default::default()
+                    },
                 },
                 YouTubeLoungeCommand::SeekTo { position_secs: 42 },
                 YouTubeLoungeCommand::Pause,
@@ -9410,7 +9564,11 @@ mod tests {
                 YouTubeLoungeCommand::SetPlaylist {
                     video_id: "dQw4w9WgXcQ".into(),
                     current_time_secs: 242,
-                    list_id: Some("RD123".into()),
+                    playlist: YouTubeCastPlaylist {
+                        list_id: Some("RD123".into()),
+                        index: 1,
+                        entries: vec![(0, "aaa11111111".into()), (1, "dQw4w9WgXcQ".into())].into(),
+                    },
                 },
                 YouTubeLoungeCommand::SetVolume {
                     volume: Some(45),
@@ -9803,6 +9961,209 @@ mod tests {
                 }).collect::<Vec<_>>() }
             }] } }
         })
+    }
+
+    async fn native_next_fixture(status: &'static str, value: Value) -> YouTubeService {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body = value.to_string();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        YouTubeService::with_fixture().with_innertube_base_url(&base).unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_next_promotes_playable_autoplay_target_before_truncating() {
+        let mut rows: Vec<_> = (0..10).map(|i| serde_json::json!({
+            "lockupViewModel": next_lockup(&format!("otherVid{i:03}"), Some("24:53"))
+        })).collect();
+        rows.push(serde_json::json!({"compactVideoRenderer": {
+            "videoId": "nextFresh01", "title": {"simpleText": "Selected"},
+            "lengthText": {"simpleText": "3:48"},
+            "shortBylineText": {"simpleText": "Studio"}
+        }}));
+        let yt = native_next_fixture("200 OK", serde_json::json!({
+            "contents": {"twoColumnWatchNextResults": {
+                "autoplay": {"autoplay": {"sets": [{"autoplayVideo": {
+                    "watchEndpoint": {"videoId": "nextFresh01"}
+                }}]}},
+                "secondaryResults": {"secondaryResults": {"results": rows}}
+            }}
+        })).await;
+        let next = yt.fetch_up_next("qkDuckSng01").await;
+        assert_eq!(next.len(), 10);
+        assert_eq!(next[0].video_id, "nextFresh01");
+        assert_eq!(next[0].duration_secs, 228);
+        assert_eq!(next[0].channel, "Studio");
+        assert_eq!(next[1].video_id, "otherVid000");
+    }
+
+    #[tokio::test]
+    async fn native_next_failed_refresh_preserves_tail_for_eos_and_rejects_late_changes() {
+        let yt = native_next_fixture("503 Unavailable", serde_json::json!({})).await;
+        let rows = FixtureYouTubeProvider::default_videos();
+        yt.seed_qa_state(vec![rows[0].clone()], Some((rows[1].clone(), 0)), rows[2..4].to_vec());
+        let (b, launch, stop) = yt.control_with_revisions("next", None).unwrap();
+        let id = b.video_id.as_deref().unwrap();
+        let refresh = yt.fetch_up_next(id).await;
+        assert!(yt.set_up_next_if_revisions(Some(id), launch, stop, refresh));
+        assert_eq!(yt.playback_control_with_revisions().0.up_next[0], rows[3]);
+        assert_eq!(yt.start_eos_countdown_if_active(Some(id), Some(launch), Some(stop), 5),
+            EosCountdownTick::Updated);
+        let EosAutoplayAdvance::Advanced { playback, .. } =
+            yt.advance_eos_autoplay_if_active(Some(id), Some(launch), Some(stop))
+        else { panic!("queued video must survive a failed refresh") };
+        assert_eq!(playback.video_id.as_ref(), Some(&rows[3].video_id));
+        assert!(!yt.set_up_next_if_revisions(Some(id), launch, stop, vec![rows[4].clone()]));
+    }
+
+    #[tokio::test]
+    async fn native_next_screen_and_control_exclude_recent_and_newly_blocked_rows() {
+        use crate::youtube_policy::{RoomYouTubePolicy, YouTubePolicyStore, YouTubePolicyUpdate};
+        let yt = YouTubeService::with_fixture();
+        let rows = FixtureYouTubeProvider::default_videos();
+        yt.seed_qa_state(rows[..3].to_vec(), Some((rows[0].clone(), 0)), vec![]);
+        yt.control("next", None).unwrap();
+        let short = YouTubeVideo { duration_secs: 30, ..rows[3].clone() };
+        assert!(yt.set_up_next_if_revisions(
+            Some(&rows[1].video_id), yt.launch_revision(), yt.stop_revision(),
+            vec![rows[0].clone(), short, rows[2].clone()],
+        ));
+        let policy = Arc::new(YouTubePolicyStore::in_memory("test".into()));
+        yt.set_policy_store(Arc::clone(&policy));
+        policy.apply_owner_update(YouTubePolicyUpdate {
+            room: Some(RoomYouTubePolicy { calm_browse: true, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(yt.playback_control_with_revisions().0.up_next, vec![rows[2].clone()]);
+        assert_eq!(yt.peek_next_video(), Some(rows[2].clone()));
+        let revs = Some((yt.launch_revision(), yt.stop_revision()));
+        assert_eq!(yt.prewarm_next_video_id(&rows[1].video_id, revs), Some(rows[2].video_id.clone()));
+        yt.set_audio_only(true).unwrap();
+        assert!(yt.control("next", None).unwrap().audio_only);
+        assert!(yt.prewarm_next_video_id(&rows[1].video_id, revs).is_none());
+        assert!(yt.playback_control_with_revisions().0.up_next.is_empty());
+        assert!(yt.control("next", None).is_err());
+        yt.set_up_next(vec![rows[0].clone()]);
+        assert_eq!(yt.peek_next_video(), Some(rows[0].clone()));
+        assert_eq!(yt.control("next", None).unwrap().video_id.as_ref(), Some(&rows[0].video_id));
+    }
+
+    #[test]
+    fn native_next_overlay_never_revives_excluded_or_unplayable_videos() {
+        let yt = YouTubeService::with_fixture();
+        let mut val = serde_json::json!({
+            "contents": [{"lockupViewModel": next_lockup("nextFresh01", Some("8:00"))}],
+            "playerOverlays": {"playerOverlayRenderer": {"autoplay": {
+                "playerOverlayAutoplayRenderer": {
+                    "videoId": "nextFresh02", "title": {"simpleText": "Overlay"},
+                    "lengthText": {"simpleText": "3:30"}
+                }
+            }}}
+        });
+        assert_eq!(yt.rank_up_next(&val, HashSet::new())[0].video_id, "nextFresh02");
+        let excluded = HashSet::from(["nextFresh02".to_string()]);
+        let rows = yt.rank_up_next(&val, excluded);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].video_id, "nextFresh01");
+        val["playerOverlays"]["playerOverlayRenderer"]["autoplay"]["playerOverlayAutoplayRenderer"]
+            ["isPlayable"] = Value::Bool(false);
+        assert_eq!(yt.rank_up_next(&val, HashSet::new()), rows);
+    }
+
+    #[tokio::test]
+    async fn native_next_long_cast_playlist_keeps_sender_position_and_successor() {
+        let ids: Vec<_> = (0..202).map(|index| format!("cast{index:07}")).collect();
+        for explicit in [false, true] {
+            let mut payload = serde_json::json!({"videoIds": ids.join(","), "currentIndex": 200});
+            if explicit {
+                payload["videoId"] = Value::String(ids[200].clone());
+            }
+            let frame = serde_json::json!([[1, ["setPlaylist", payload]]]);
+            let (_, mut commands) = parse_lounge_payload(&frame.to_string());
+            let YouTubeLoungeCommand::SetPlaylist { video_id, playlist, .. } = commands.remove(0)
+            else { panic!("expected sender list") };
+            assert_eq!(video_id, ids[200]);
+            assert_eq!(playlist.index, 200);
+            assert!(playlist.entries.len() <= MAX_CAST_PLAYLIST);
+            let yt = YouTubeService::with_fixture();
+            yt.play_cast_playlist_if_unmodified_with_revisions(
+                &video_id, 0, Some(playlist), yt.launch_revision(), yt.stop_revision(), |commit| commit(),
+            ).await.unwrap().unwrap();
+            let next = yt.control("next", None).unwrap();
+            assert_eq!(next.video_id.as_ref(), Some(&ids[201]));
+            assert_eq!(next.cast_playlist.unwrap().index, 201);
+            assert!(yt.peek_next_video().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_next_fresh_cast_drops_previous_sender_tail_even_on_overlapping_id() {
+        for replacement in [None, Some(YouTubeCastPlaylist::default())] {
+            let yt = YouTubeService::with_fixture();
+            let (_, mut commands) = parse_lounge_payload(
+                r#"[[1,["setPlaylist",{"videoIds":"qkDuckSng01,qkLullaby02,qkPasta0003"}]]]"#,
+            );
+            let YouTubeLoungeCommand::SetPlaylist { video_id, playlist, .. } = commands.remove(0)
+            else { panic!("expected sender list") };
+            yt.play_cast_playlist_if_unmodified_with_revisions(
+                &video_id, 0, Some(playlist), yt.launch_revision(), yt.stop_revision(), |commit| commit(),
+            ).await.unwrap().unwrap();
+            assert_eq!(yt.peek_next_video().unwrap().video_id, "qkLullaby02");
+            let (state, launch, stop) = yt.play_cast_playlist_if_unmodified_with_revisions(
+                "qkLullaby02", 0, replacement, yt.launch_revision(), yt.stop_revision(), |commit| commit(),
+            ).await.unwrap().unwrap();
+            assert!(state.up_next.is_empty());
+            let id = state.video_id.as_deref();
+            assert!(yt.set_up_next_if_revisions(id, launch, stop, Vec::new()));
+            assert!(yt.control("next", None).is_err());
+            assert_eq!(yt.start_eos_countdown_if_active(id, Some(launch), Some(stop), 5),
+                EosCountdownTick::FinishWithoutAutoplay);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_next_cast_eos_reports_sender_indices_and_preserves_metadata() {
+        let yt = YouTubeService::with_fixture();
+        let videos = yt.search("", 5).await.unwrap();
+        let (_, mut commands) = parse_lounge_payload(
+            r#"[[1,["setPlaylist",{"videoIds":"invalid,qkDuckSng01,,qkLullaby02","currentIndex":1,"listId":"PL_TEST"}]]]"#,
+        );
+        let YouTubeLoungeCommand::SetPlaylist { video_id, playlist, .. } = commands.remove(0)
+        else { panic!("expected sender list") };
+        let (state, launch, stop) = yt.play_cast_playlist_if_unmodified_with_revisions(
+            &video_id, 0, Some(playlist), yt.launch_revision(), yt.stop_revision(), |commit| commit(),
+        ).await.unwrap().unwrap();
+        assert_eq!(state.video_id.as_deref(), Some("qkDuckSng01"));
+        assert_eq!(state.up_next, vec![videos[2].clone()]);
+        let mut session = YouTubeLoungeBindSession {
+            sid: "sid".into(), gsessionid: "gsess".into(), next_aid: 0, rid: 0, ofs: 0,
+        };
+        let body = build_lounge_now_playing_form(&mut session, &state, None, false);
+        assert!(body.contains("req0_currentIndex=1"));
+        assert!(body.contains("req0_listId=PL_TEST"));
+        let id = state.video_id.as_deref();
+        assert_eq!(yt.start_eos_countdown_if_active(id, Some(launch), Some(stop), 5),
+            EosCountdownTick::Updated);
+        let EosAutoplayAdvance::Advanced { playback, .. } =
+            yt.advance_eos_autoplay_if_active(id, Some(launch), Some(stop))
+        else { panic!("expected sender successor") };
+        assert_eq!(playback.video_id.as_deref(), Some("qkLullaby02"));
+        let body = build_lounge_now_playing_form(&mut session, &playback, None, false);
+        assert!(body.contains("req0_currentIndex=3"));
+        assert!(yt.peek_next_video().is_none());
+        let previous = yt.control("previous", None).unwrap();
+        assert_eq!(previous.video_id.as_deref(), Some("qkDuckSng01"));
+        assert_eq!(yt.peek_next_video().unwrap().video_id, "qkLullaby02");
     }
 
     #[test]

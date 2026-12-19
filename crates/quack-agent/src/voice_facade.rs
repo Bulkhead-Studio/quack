@@ -558,6 +558,12 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             let action = require_action(&obj, "music")?;
             match action.as_str() {
                 "play" | "discover" => {
+                    if obj.get("query").is_some_and(|q| !q.is_string()) {
+                        return Err("music query must be text".into());
+                    }
+                    if action == "play" && non_empty_str(&obj, "query").is_none() {
+                        return Err("Music play needs a target. Use discover only for an open music request.".into());
+                    }
                     let mut out = Map::new();
                     copy_opt_str(&mut out, &obj, "query");
                     copy_opt_str(&mut out, &obj, "provider");
@@ -1389,6 +1395,13 @@ mod tests {
 
     #[test]
     fn music_discovery_routes_separately_from_explicit_play() {
+        for args in [
+            json!({"action":"play"}),
+            json!({"action":"play","query":" "}),
+            json!({"action":"discover","query":42}),
+        ] {
+            assert!(resolve_voice_facade_call("music", args).is_err());
+        }
         let (tool, discovery) = resolve_voice_facade_call(
             "music",
             json!({
