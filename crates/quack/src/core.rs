@@ -699,10 +699,16 @@ const PRE_SPEECH_WARMUP_FRAMES: usize = 3;
 /// trailing post-speech noise-floor zeroing for the current `Listening` sub-turn.
 const POST_SPEECH_CONFIRM_MS: u32 = 120;
 /// Number of consecutive `20 ms` non-speech frames (`28 × 20 ms = 560 ms`) passed raw after
-/// confirmed speech before [`ListeningAudioGate`] switches room noise to digital silence
-/// (`0i16`), preserving natural mid-sentence pauses and soft trailing consonants while closing
-/// noisy-kitchen end-of-speech cleanly within `~0.8–1.1 s`.
+/// confirmed speech before [`ListeningAudioGate`] switches room noise to comfort noise when
+/// trailing audio has borderline voice probability or energy (`prob >= 0.20` or `rms > floor + 3 dB`).
 const POST_SPEECH_HOLD_FRAMES: usize = 28;
+/// Shorter post-speech raw hold (`12 × 20 ms = 240 ms`) when consecutive trailing frames are
+/// unambiguous steady ambient noise (`!chunk_voiced && prob < 0.20 && rms <= noise_floor + 3 dB`),
+/// cutting ~320 ms of noisy-kitchen EOS drag while preserving soft trailing consonants up to 560 ms
+/// and keeping the 140 ms lookback / 760 ms spoken-correction window intact.
+const POST_SPEECH_FAST_GATE_NOISE_FRAMES: usize = 12;
+const POST_SPEECH_FAST_GATE_MAX_PROB: f32 = 0.20;
+const POST_SPEECH_FAST_GATE_MARGIN_DB: f32 = 3.0;
 /// Shorter trailing raw hold (`10 × 20 ms = 200 ms`) for unconfirmed (`< 120 ms`) transients
 /// before re-arming pre-speech digital silence (`0i16`).
 const UNCONFIRMED_TRAILING_HOLD_FRAMES: usize = 10;
@@ -759,6 +765,7 @@ enum ListeningAudioGate {
     },
     SpeechConfirmed {
         trailing_nonspeech: usize,
+        unambiguous_noise_frames: usize,
         locally_confirmed: bool,
     },
     PostSpeechGated {
@@ -829,6 +836,7 @@ impl ListeningAudioGate {
                 let flushed = preroll.drain(..).collect();
                 *self = Self::SpeechConfirmed {
                     trailing_nonspeech: 0,
+                    unambiguous_noise_frames: 0,
                     locally_confirmed,
                 };
                 flushed
@@ -836,6 +844,7 @@ impl ListeningAudioGate {
             Self::UnconfirmedTransient { .. } => {
                 *self = Self::SpeechConfirmed {
                     trailing_nonspeech: 0,
+                    unambiguous_noise_frames: 0,
                     locally_confirmed,
                 };
                 Vec::new()
@@ -936,7 +945,18 @@ impl ListeningAudioGate {
         }
     }
 
+    #[cfg(test)]
     fn process(&mut self, frame: &CaptureFrame, update: audio::VadFrameUpdate) -> ListeningGateOutput {
+        self.process_with_noise_floor(frame, update, update.voice_active, f32::NEG_INFINITY)
+    }
+
+    fn process_with_noise_floor(
+        &mut self,
+        frame: &CaptureFrame,
+        update: audio::VadFrameUpdate,
+        chunk_voiced: bool,
+        noise_floor_dbfs: f32,
+    ) -> ListeningGateOutput {
         match self {
             Self::PreSpeechBuffering {
                 warmup_remaining,
@@ -951,6 +971,7 @@ impl ListeningAudioGate {
                     let flushed: Vec<CaptureFrame> = preroll.drain(..).collect();
                     *self = Self::SpeechConfirmed {
                         trailing_nonspeech: 0,
+                        unambiguous_noise_frames: 0,
                         locally_confirmed: true,
                     };
                     return Self::flush_or_raw(flushed);
@@ -974,6 +995,7 @@ impl ListeningAudioGate {
                 if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
                     *self = Self::SpeechConfirmed {
                         trailing_nonspeech: 0,
+                        unambiguous_noise_frames: 0,
                         locally_confirmed: true,
                     };
                     return ListeningGateOutput::Raw;
@@ -1000,15 +1022,30 @@ impl ListeningAudioGate {
             }
             Self::SpeechConfirmed {
                 trailing_nonspeech,
+                unambiguous_noise_frames,
                 locally_confirmed,
             } => {
                 *locally_confirmed |= update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS;
                 if update.sustained_speech_ms > 0 {
                     *trailing_nonspeech = 0;
+                    *unambiguous_noise_frames = 0;
                     return ListeningGateOutput::Raw;
                 }
                 *trailing_nonspeech = trailing_nonspeech.saturating_add(1);
-                if *trailing_nonspeech <= POST_SPEECH_HOLD_FRAMES {
+                let rms_dbfs = frame.level.rms_dbfs;
+                let is_unambiguous_noise = !chunk_voiced
+                    && update.peak_prob < POST_SPEECH_FAST_GATE_MAX_PROB
+                    && noise_floor_dbfs.is_finite()
+                    && !rms_dbfs.is_nan()
+                    && rms_dbfs <= noise_floor_dbfs + POST_SPEECH_FAST_GATE_MARGIN_DB;
+                if is_unambiguous_noise {
+                    *unambiguous_noise_frames = unambiguous_noise_frames.saturating_add(1);
+                } else {
+                    *unambiguous_noise_frames = 0;
+                }
+                if *trailing_nonspeech <= POST_SPEECH_HOLD_FRAMES
+                    && *unambiguous_noise_frames < POST_SPEECH_FAST_GATE_NOISE_FRAMES
+                {
                     return ListeningGateOutput::Raw;
                 }
                 let mut lookback = VecDeque::with_capacity(POST_SPEECH_LOOKBACK_FRAMES);
@@ -1037,6 +1074,7 @@ impl ListeningAudioGate {
                     Self::apply_edge_fade_in(&mut flushed);
                     *self = Self::SpeechConfirmed {
                         trailing_nonspeech: 0,
+                        unambiguous_noise_frames: 0,
                         locally_confirmed: *locally_confirmed
                             || update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS,
                     };
@@ -3572,7 +3610,12 @@ impl Core {
                     );
                 }
                 let prev_trailing = self.listening_gate.trailing_nonspeech_after_speech();
-                let gate_out = self.listening_gate.process(&f, update);
+                let gate_out = self.listening_gate.process_with_noise_floor(
+                    &f,
+                    update,
+                    self.vad.last_chunk_voiced(),
+                    self.vad.noise_floor_dbfs(),
+                );
                 let trailing = self.listening_gate.trailing_nonspeech_after_speech();
                 if let Some(handle) = self.quack_voice.as_ref() {
                     if trailing == Some(LOCAL_VAD_EOS_UNVOICED_FRAMES) {
@@ -11353,6 +11396,136 @@ mod tests {
             }
         }
         assert_eq!(commit_at, vec![50]);
+    }
+
+    #[test]
+    fn listening_gate_evidence_aware_post_speech_hold_fast_gates_noise_and_preserves_soft_tails() {
+        let mk_frame = |index: u64, amp: i16| -> CaptureFrame {
+            let samples = vec![amp; 320];
+            CaptureFrame {
+                level: audio::Level::of(&samples),
+                samples: samples.into(),
+                index,
+            }
+        };
+        let voiced = audio::VadFrameUpdate {
+            peak_prob: 0.92,
+            voice_active: true,
+            sustained_speech_ms: POST_SPEECH_CONFIRM_MS,
+            ..Default::default()
+        };
+        let steady_noise = audio::VadFrameUpdate {
+            peak_prob: 0.08,
+            // Even while NeuralVad's 250 ms hangover keeps `voice_active` true, `chunk_voiced=false`
+            // with `peak_prob < 0.20` and steady ambient RMS must fast-gate at 240 ms.
+            voice_active: true,
+            sustained_speech_ms: 0,
+            ..Default::default()
+        };
+        let soft_consonant = audio::VadFrameUpdate {
+            peak_prob: 0.30,
+            voice_active: false,
+            sustained_speech_ms: 0,
+            ..Default::default()
+        };
+        // -34 dBFS kitchen floor (~654 amplitude); -29 dBFS (~1163) exceeds floor + 3 dB.
+        let kitchen_floor_dbfs = -34.0;
+        let kitchen_noise_amp: i16 = 650;
+        let loud_tail_amp: i16 = 1200;
+
+        // (a) Clean noisy-room steady tail crossfades to PostSpeechGated on frame 12 (240 ms).
+        let mut gate = ListeningAudioGate::new();
+        for i in 0..=PRE_SPEECH_WARMUP_FRAMES as u64 {
+            let _ = gate.process_with_noise_floor(&mk_frame(i, 4000), voiced, true, kitchen_floor_dbfs);
+        }
+        for i in 1..POST_SPEECH_FAST_GATE_NOISE_FRAMES {
+            assert!(
+                matches!(
+                    gate.process_with_noise_floor(
+                        &mk_frame(10 + i as u64, kitchen_noise_amp),
+                        steady_noise,
+                        false,
+                        kitchen_floor_dbfs,
+                    ),
+                    ListeningGateOutput::Raw
+                ),
+                "frame {i} (< 240 ms) should still pass raw"
+            );
+            assert!(!gate.is_post_speech_gated());
+        }
+        assert!(matches!(
+            gate.process_with_noise_floor(
+                &mk_frame(10 + POST_SPEECH_FAST_GATE_NOISE_FRAMES as u64, kitchen_noise_amp),
+                steady_noise,
+                false,
+                kitchen_floor_dbfs,
+            ),
+            ListeningGateOutput::Zeroed(_)
+        ));
+        assert!(
+            gate.is_post_speech_gated(),
+            "12 consecutive unambiguous noise-floor frames (240 ms) must crossfade to PostSpeechGated"
+        );
+
+        // (c) Mid-tail resumed speech at ~360 ms (inside 300-760 ms correction window) flushes
+        //     7-frame (140 ms) raw lookback cleanly and does not hit local commit boundary.
+        for i in 1..=6u64 {
+            assert!(matches!(
+                gate.process_with_noise_floor(
+                    &mk_frame(30 + i, kitchen_noise_amp + i as i16),
+                    steady_noise,
+                    false,
+                    kitchen_floor_dbfs,
+                ),
+                ListeningGateOutput::Zeroed(_)
+            ));
+            assert!(!gate.reached_local_commit_boundary());
+        }
+        match gate.process_with_noise_floor(&mk_frame(40, 4500), voiced, true, kitchen_floor_dbfs) {
+            ListeningGateOutput::FlushWithPreRoll(lookback) => {
+                assert_eq!(lookback.len(), POST_SPEECH_LOOKBACK_FRAMES);
+                assert_eq!(lookback.last().unwrap().index, 36);
+            }
+            other => panic!("expected 140 ms lookback flush on mid-tail correction, got {other:?}"),
+        }
+        assert_eq!(gate.trailing_nonspeech_after_speech(), Some(0));
+
+        // (b) Soft trailing consonant (`prob = 0.30`) or above-floor energy (`> floor + 3 dB`)
+        //     holds the full POST_SPEECH_HOLD_FRAMES (28 frames = 560 ms) before gating.
+        for (label, amp, upd) in [
+            ("soft consonant prob=0.30", kitchen_noise_amp, soft_consonant),
+            ("elevated tail rms > floor+3dB", loud_tail_amp, steady_noise),
+        ] {
+            gate.reset();
+            for i in 0..=PRE_SPEECH_WARMUP_FRAMES as u64 {
+                let _ = gate.process_with_noise_floor(&mk_frame(i, 4000), voiced, true, kitchen_floor_dbfs);
+            }
+            for i in 1..=POST_SPEECH_HOLD_FRAMES {
+                assert!(
+                    matches!(
+                        gate.process_with_noise_floor(
+                            &mk_frame(100 + i as u64, amp),
+                            upd,
+                            false,
+                            kitchen_floor_dbfs,
+                        ),
+                        ListeningGateOutput::Raw
+                    ),
+                    "{label}: hold frame {i} within 560 ms must stay raw"
+                );
+                assert!(!gate.is_post_speech_gated());
+            }
+            assert!(matches!(
+                gate.process_with_noise_floor(
+                    &mk_frame(200, amp),
+                    upd,
+                    false,
+                    kitchen_floor_dbfs,
+                ),
+                ListeningGateOutput::Zeroed(_)
+            ));
+            assert!(gate.is_post_speech_gated(), "{label}: frame 29 must enter PostSpeechGated");
+        }
     }
 
     #[test]

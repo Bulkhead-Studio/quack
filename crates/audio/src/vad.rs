@@ -136,11 +136,12 @@ impl VadConfig {
         }
     }
 
-    /// Profile for local post-AEC3 barge-in during Sound Pack playback (`>= 260 ms`, `>= -32 dBFS`).
+    /// Profile for local post-AEC3 barge-in during Sound Pack playback (`>= 260 ms`, `>= -30 dBFS`,
+    /// matching TTS speaking barge-in strictness so harsh animal/vehicle onsets cannot false-trigger).
     pub fn for_media_barge_in() -> Self {
         Self {
             barge_in_min_speech_ms: 260,
-            barge_in_min_rms_dbfs: -32.0,
+            barge_in_min_rms_dbfs: -30.0,
             ..Self::default()
         }
     }
@@ -1305,15 +1306,43 @@ mod tests {
         }
         assert_eq!(baby_fp, 0, "synthetic baby coos must produce 0/256 false barge-ins");
 
-        // 6. Codex Blocker #2: MediaBargeInGuard (260 ms) and default (220 ms) MUST enforce their
-        //    exact configured duration even on loud -14 dBFS speech (no duration bypass)!
-        let mut media_vad = NeuralVad::new(VadConfig::for_media_barge_in());
+        // 6. Codex Blocker #2: MediaBargeInGuard (260 ms, -30 dBFS) and default (220 ms) MUST
+        //    enforce their exact configured duration & RMS floor even on loud -14 dBFS speech.
+        let media_cfg = VadConfig::for_media_barge_in();
+        assert_eq!(media_cfg.barge_in_min_speech_ms, 260);
+        assert!((media_cfg.barge_in_min_rms_dbfs - -30.0).abs() < f32::EPSILON);
+        let mut media_vad = NeuralVad::new(media_cfg);
+        media_vad.seed_noise_floor_dbfs(-34.0);
         for chunk in strong_chunks.iter().take(15) {
             // 15 chunks = 240 ms < 260 ms media minimum
             let c = scale_to_dbfs(chunk, -14.0);
             assert!(
                 !media_vad.feed_during_playback(&c).barge_in_triggered,
                 "for_media_barge_in() must enforce full 260 ms even at -14 dBFS"
+            );
+        }
+        // In a seeded -34 dBFS kitchen, effective media barge-in threshold must stay >= -26 dBFS
+        // even after AEC3 squelches frames to digital silence during playback.
+        media_vad.reset();
+        media_vad.seed_noise_floor_dbfs(-34.0);
+        for _ in 0..40 {
+            let _ = media_vad.feed_during_playback(&silence_chunk);
+        }
+        assert!(
+            (media_vad.noise_floor_dbfs() - -34.0).abs() < 0.01,
+            "feed_during_playback must keep seeded -34 dBFS kitchen floor frozen under AEC3 squelch"
+        );
+        for chunk in strong_chunks.iter().take(20) {
+            let sub_kitchen = scale_to_dbfs(chunk, -28.0);
+            let upd = media_vad.feed_during_playback(&sub_kitchen);
+            assert!(
+                !upd.barge_in_triggered,
+                "-28 dBFS echo burst below seeded -26 dBFS kitchen media floor must not trigger"
+            );
+            assert!(
+                upd.barge_in_threshold_dbfs.is_some_and(|t| t >= -26.01),
+                "expected seeded kitchen media floor >= -26 dBFS, got {:?}",
+                upd.barge_in_threshold_dbfs
             );
         }
         let mut default_vad = NeuralVad::default();

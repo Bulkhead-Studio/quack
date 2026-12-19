@@ -22,7 +22,7 @@ use crate::core::{CoreEvent, MicControl, MicMode};
 const PRE_ROLL_FRAMES: usize = 8;
 /// Start-of-sound grace window before arming local neural-VAD barge-in during `MediaPlaying`
 /// so WebRTC AEC3 settles on speaker onset transients (matches `FollowupPolicy::media_barge_in_grace`).
-const MEDIA_BARGE_IN_GRACE_MS: u32 = 450;
+const MEDIA_BARGE_IN_GRACE_MS: u32 = 650;
 /// Pre-roll frames buffered during `MediaPlaying` VAD confirmation (16 x 20 ms = 320 ms) so
 /// the user's interrupting opening words reach Gemini Live cleanly once `LocalBargeIn` fires.
 const MEDIA_BARGE_IN_PREROLL_FRAMES: usize = 16;
@@ -829,9 +829,19 @@ impl MediaBargeInGuard {
     }
 
     /// Evaluates one post-AEC3 capture frame while `MicMode::Wake && mic.local_barge_in_enabled()`.
-    fn feed(&mut self, frame: &CaptureFrame) -> Option<(f32, u32, Vec<CaptureFrame>)> {
+    ///
+    /// Seeds the private `RoomVad` from the wake gate's live ambient room noise floor upon arming
+    /// so noisy kitchens (`-34 dBFS`) never start cold at `-55 dBFS`, and routes audio through
+    /// `RoomVad::feed_media_barge_in` so playback-mode floor freezing, peak-decay, capture-boundary
+    /// below-gate resets, and the `-30 dBFS` / 8-window media gates all stay active.
+    fn feed(
+        &mut self,
+        frame: &CaptureFrame,
+        ambient_noise_floor_dbfs: f32,
+    ) -> Option<(f32, u32, Vec<CaptureFrame>)> {
         if !self.armed {
             self.vad.reset();
+            self.vad.seed_noise_floor_dbfs(ambient_noise_floor_dbfs);
             self.preroll.clear();
             self.armed = true;
             self.elapsed_ms = 0;
@@ -849,7 +859,7 @@ impl MediaBargeInGuard {
         while self.preroll.len() > MEDIA_BARGE_IN_PREROLL_FRAMES {
             self.preroll.pop_front();
         }
-        let update = self.vad.feed_armed(&frame.samples, false);
+        let update = self.vad.feed_media_barge_in(&frame.samples);
         if update.barge_in_triggered {
             self.fired = true;
             let preroll: Vec<CaptureFrame> = self.preroll.drain(..).collect();
@@ -970,7 +980,12 @@ pub fn spawn(
                     wake_vad.reset();
                     utterance_rms.clear();
                 } else if mic.local_barge_in_enabled() && mode == MicMode::Wake {
-                    if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
+                    let ambient_floor = mic
+                        .ambient_noise_floor_dbfs()
+                        .map_or(wake_vad.noise_floor_dbfs(), |f| f.max(wake_vad.noise_floor_dbfs()));
+                    if let Some((peak_prob, sustained_ms, preroll)) =
+                        barge_in.feed(&frame, ambient_floor)
+                    {
                         mic.set_local_barge_in(false);
                         mic.set(MicMode::Stream);
                         if let Some(d) = &mut detector {
@@ -1715,7 +1730,12 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     recent.clear();
                 } else {
                     if mic.local_barge_in_enabled() && mode == MicMode::Wake {
-                        if let Some((peak_prob, sustained_ms, preroll)) = barge_in.feed(&frame) {
+                        let ambient_floor = mic
+                            .ambient_noise_floor_dbfs()
+                            .map_or(wake_vad.noise_floor_dbfs(), |f| f.max(wake_vad.noise_floor_dbfs()));
+                        if let Some((peak_prob, sustained_ms, preroll)) =
+                            barge_in.feed(&frame, ambient_floor)
+                        {
                             mic.set_local_barge_in(false);
                             mic.set(MicMode::Stream);
                             spatial_log_ctx.speech_gate = true;
@@ -4209,6 +4229,49 @@ mod tests {
         assert_eq!(
             *snooze_post_agc_seen.lock().unwrap(),
             vec![1111i16; snooze_frames]
+        );
+    }
+
+    #[test]
+    fn media_barge_in_guard_seeds_kitchen_floor_enforces_650ms_grace_and_freezes_playback_floor() {
+        let mut guard = MediaBargeInGuard {
+            vad: crate::room_vad::RoomVad::without_runtime(audio::VadConfig::for_media_barge_in()),
+            armed: false,
+            elapsed_ms: 0,
+            fired: false,
+            preroll: VecDeque::with_capacity(MEDIA_BARGE_IN_PREROLL_FRAMES + 1),
+        };
+        let silence = CaptureFrame {
+            level: audio::Level::of(&[0i16; audio::FRAME_SAMPLES]),
+            samples: vec![0i16; audio::FRAME_SAMPLES].into(),
+            index: 0,
+        };
+
+        // First 32 frames (640 ms <= 650 ms grace) stay blocked; arming immediately seeds -34 dBFS.
+        for i in 0..32u64 {
+            let mut f = silence.clone();
+            f.index = i;
+            assert!(guard.feed(&f, -34.0).is_none());
+            assert!(guard.preroll.is_empty(), "preroll must not accumulate during 650 ms grace");
+        }
+        assert!(
+            (guard.vad.noise_floor_dbfs() - -34.0).abs() < 0.01,
+            "MediaBargeInGuard must seed live ambient floor (-34 dBFS) on arming, got {}",
+            guard.vad.noise_floor_dbfs()
+        );
+        assert_eq!(MEDIA_BARGE_IN_GRACE_MS, 650);
+
+        // Post-grace silence frames route through `feed_media_barge_in` (playback mode) so AEC3
+        // squelch never pulls the seeded kitchen floor downward.
+        for i in 32..60u64 {
+            let mut f = silence.clone();
+            f.index = i;
+            assert!(guard.feed(&f, -55.0).is_none());
+        }
+        assert!(
+            (guard.vad.noise_floor_dbfs() - -34.0).abs() < 0.01,
+            "post-grace AEC3 silence must not drag seeded -34 dBFS kitchen floor downward, got {}",
+            guard.vad.noise_floor_dbfs()
         );
     }
 }

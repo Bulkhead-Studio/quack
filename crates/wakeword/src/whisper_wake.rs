@@ -66,6 +66,18 @@ const MIN_SPEECH_BURST_SAMPLES: usize = 5_600;
 const MIN_TAIL_SPEECH_SAMPLES: usize = 4_800;
 /// Hop between consecutive active-speech evaluations (`200 ms` = `3,200` samples).
 const EVAL_HOP_SAMPLES: usize = 3_200;
+/// Backed-off eval hop during sustained continuous non-wake chatter (`400 ms` = `6,400` samples),
+/// halving ONNX encoder CPU without sacrificing utterance-onset or post-pause recall.
+const SUSTAINED_CHATTER_EVAL_HOP_SAMPLES: usize = 6_400;
+/// Continuous uninterrupted active-speech duration (`2,500 ms` = `40,000` samples @ 16 kHz)
+/// before backing off from 200 ms to 400 ms hop when no near-miss scores occurred recently.
+const SUSTAINED_CHATTER_TRIGGER_SAMPLES: usize = 40_000;
+/// Score proximity to trigger threshold (`score >= threshold - 0.15`) that immediately holds or
+/// restores the full `200 ms` eval hop.
+const HOP_BACKOFF_NEAR_MISS_MARGIN: f32 = 0.15;
+/// Hold window (`1,500 ms` = `24,000` samples @ 16 kHz) keeping `200 ms` hop active after any
+/// near-miss score.
+const HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES: u64 = 24_000;
 /// Post-speech settling tail (`120 ms` = `1,920` samples) for final end-of-utterance check.
 const POST_SPEECH_TAIL_SAMPLES: usize = 1_920;
 /// Per-slot refractory after emitting a detection (`1.8 s` = `28,800` samples).
@@ -1667,9 +1679,58 @@ struct WorkerJob {
 struct WorkerResult {
     generation: u64,
     detection: Option<(WakeDetection, Vec<f32>)>,
+    best_margin: f32,
+    at_samples: u64,
     worker_cpu_s: f64,
     pool_cpu_s: f64,
     eval_ms: f64,
+}
+
+/// Deterministic eval-hop backoff controller for sustained continuous ambient chatter:
+/// runs at `200 ms` (`EVAL_HOP_SAMPLES`) for utterance onset and `< 2.5 s` utterances, backs off
+/// to `400 ms` (`SUSTAINED_CHATTER_EVAL_HOP_SAMPLES`) once continuous active speech exceeds `2.5 s`
+/// with no near-miss (`score >= threshold - 0.15`) in the last `1.5 s`, and immediately restores
+/// `200 ms` on any silence gap or near-miss score.
+#[derive(Debug, Default, Clone, Copy)]
+struct ChatterEvalHopController {
+    continuous_speech_samples: usize,
+    last_near_miss_at_samples: Option<u64>,
+}
+
+impl ChatterEvalHopController {
+    fn reset(&mut self) {
+        self.continuous_speech_samples = 0;
+        self.last_near_miss_at_samples = None;
+    }
+
+    fn on_eval_result(&mut self, at_samples: u64, best_margin: f32) {
+        if best_margin.is_finite() && best_margin >= -HOP_BACKOFF_NEAR_MISS_MARGIN {
+            self.last_near_miss_at_samples = Some(at_samples);
+        }
+    }
+
+    fn on_audio(&mut self, speech_active: bool, n_samples: usize) {
+        if speech_active {
+            self.continuous_speech_samples =
+                self.continuous_speech_samples.saturating_add(n_samples);
+        } else {
+            self.continuous_speech_samples = 0;
+        }
+    }
+
+    fn current_hop_samples(&self, at_samples: u64) -> usize {
+        if self.continuous_speech_samples <= SUSTAINED_CHATTER_TRIGGER_SAMPLES {
+            return EVAL_HOP_SAMPLES;
+        }
+        let recent_near_miss = self.last_near_miss_at_samples.is_some_and(|t| {
+            at_samples.saturating_sub(t) < HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES
+        });
+        if recent_near_miss {
+            EVAL_HOP_SAMPLES
+        } else {
+            SUSTAINED_CHATTER_EVAL_HOP_SAMPLES
+        }
+    }
 }
 
 struct ProbeSlotState {
@@ -2275,6 +2336,7 @@ pub struct WhisperWakeGroup {
     samples_since_eval: usize,
     samples_since_speech_end: usize,
     pending_tail_eval: bool,
+    hop_controller: ChatterEvalHopController,
     sensitivity: WakeSensitivityLevel,
     media_playing: bool,
     last_hit_samples: Option<u64>,
@@ -2389,6 +2451,7 @@ impl WhisperWakeGroup {
                     }
                     let t0 = Instant::now();
                     let mut best_det: Option<(WakeDetection, Vec<f32>)> = None;
+                    let mut best_margin = f32::NEG_INFINITY;
 
                     let (t_even, mel) = mel_ext.extract_pcm(&job.pcm);
                     if t_even >= 6
@@ -2429,6 +2492,9 @@ impl WhisperWakeGroup {
                                             best_end_enc = end_enc;
                                             best_emb = Some(emb.as_slice());
                                         }
+                                    }
+                                    if best_score.is_finite() {
+                                        best_margin = best_margin.max(best_score - thr);
                                     }
                                     if best_score >= thr {
                                         // 1 Whisper encoder frame = 20 ms = 320 samples @ 16 kHz.
@@ -2496,6 +2562,8 @@ impl WhisperWakeGroup {
                         .send(WorkerResult {
                             generation: job.generation,
                             detection: best_det,
+                            best_margin,
+                            at_samples: job.at_samples,
                             worker_cpu_s,
                             pool_cpu_s,
                             eval_ms,
@@ -2538,6 +2606,7 @@ impl WhisperWakeGroup {
             samples_since_eval: 0,
             samples_since_speech_end: 0,
             pending_tail_eval: false,
+            hop_controller: ChatterEvalHopController::default(),
             sensitivity,
             media_playing: false,
             last_hit_samples: None,
@@ -2681,6 +2750,8 @@ impl WakeDetectorGroup for WhisperWakeGroup {
             if res.generation != cur_gen {
                 continue;
             }
+            self.hop_controller
+                .on_eval_result(res.at_samples, res.best_margin);
             if let Some((det, emb)) = res.detection {
                 let inside_ref = self.last_hit_samples.is_some_and(|last| {
                     det.at_samples.saturating_sub(last) < WHISPER_REFRACTORY_SAMPLES
@@ -2744,6 +2815,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         };
 
         self.samples_since_eval = self.samples_since_eval.saturating_add(samples.len());
+        self.hop_controller.on_audio(active, samples.len());
         if active {
             self.samples_since_speech_end = 0;
             self.active_speech_samples = self
@@ -2753,8 +2825,9 @@ impl WakeDetectorGroup for WhisperWakeGroup {
             if self.active_speech_samples >= MIN_TAIL_SPEECH_SAMPLES {
                 self.pending_tail_eval = true;
             }
+            let eval_hop = self.hop_controller.current_hop_samples(at_end);
             if self.active_speech_samples >= MIN_SPEECH_BURST_SAMPLES
-                && self.samples_since_eval >= EVAL_HOP_SAMPLES
+                && self.samples_since_eval >= eval_hop
             {
                 let _ = self.maybe_dispatch(at_end);
             }
@@ -2806,6 +2879,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         self.samples_since_eval = 0;
         self.samples_since_speech_end = 0;
         self.pending_tail_eval = false;
+        self.hop_controller.reset();
         self.last_hit_samples = None;
         self.prev_hit_samples = None;
         while self.result_rx.try_recv().is_ok() {}
@@ -4841,5 +4915,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chatter_eval_hop_backoff_halves_sustained_low_score_evals_and_restores_on_pause_or_near_miss()
+    {
+        let mut hop = ChatterEvalHopController::default();
+        let frame = 320usize; // 20 ms @ 16 kHz
+        let mut at = 0u64;
+
+        // (a) Onset & <= 2.5 s (125 x 20 ms = 40,000 samples) run at full 200 ms hop.
+        let mut onset_dispatches = 0usize;
+        let mut since_eval = 0usize;
+        for _ in 0..125 {
+            at += frame as u64;
+            since_eval += frame;
+            hop.on_audio(true, frame);
+            assert_eq!(hop.current_hop_samples(at), EVAL_HOP_SAMPLES);
+            if since_eval >= hop.current_hop_samples(at) {
+                onset_dispatches += 1;
+                since_eval = 0;
+                hop.on_eval_result(at, -0.45);
+            }
+        }
+        assert_eq!(
+            onset_dispatches, 12,
+            "2.5 s continuous speech at 200 ms hop must dispatch 12 evals"
+        );
+
+        // (b) Next 4.0 s (200 x 20 ms) of continuous low-score chatter backs off to 400 ms hop,
+        //     cutting eval frequency in half (10 evals vs 20 evals at 200 ms).
+        let mut chatter_dispatches = 0usize;
+        since_eval = 0;
+        for _ in 0..200 {
+            at += frame as u64;
+            since_eval += frame;
+            hop.on_audio(true, frame);
+            assert_eq!(
+                hop.current_hop_samples(at),
+                SUSTAINED_CHATTER_EVAL_HOP_SAMPLES
+            );
+            if since_eval >= hop.current_hop_samples(at) {
+                chatter_dispatches += 1;
+                since_eval = 0;
+                hop.on_eval_result(at, -0.35);
+            }
+        }
+        assert_eq!(
+            chatter_dispatches, 10,
+            "4.0 s sustained low-score chatter must halve evals to 10 (400 ms hop)"
+        );
+
+        // (c1) Near-miss (`score >= threshold - 0.15`, i.e. margin = -0.12) immediately restores
+        //      200 ms hop for 1.5 s (24,000 samples), then gracefully returns to 400 ms if quiet.
+        hop.on_eval_result(at, -0.12);
+        assert_eq!(hop.current_hop_samples(at), EVAL_HOP_SAMPLES);
+        assert_eq!(
+            hop.current_hop_samples(at + HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES - 1),
+            EVAL_HOP_SAMPLES
+        );
+        assert_eq!(
+            hop.current_hop_samples(at + HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES),
+            SUSTAINED_CHATTER_EVAL_HOP_SAMPLES
+        );
+
+        // (c2) Any silence gap (`speech_active == false`) immediately restores 200 ms hop for the
+        //      next utterance's onset.
+        at += HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES;
+        assert_eq!(
+            hop.current_hop_samples(at),
+            SUSTAINED_CHATTER_EVAL_HOP_SAMPLES
+        );
+        hop.on_audio(false, frame);
+        at += frame as u64;
+        hop.on_audio(true, frame);
+        at += frame as u64;
+        assert_eq!(hop.current_hop_samples(at), EVAL_HOP_SAMPLES);
     }
 }

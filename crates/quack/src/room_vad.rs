@@ -103,7 +103,7 @@ fn periodic(samples: &[i16; WINDOW]) -> bool {
 }
 
 impl Evidence {
-    fn observe(&mut self, probability: f32, rms: f32, floor: f32) -> bool {
+    fn observe(&mut self, probability: f32, rms: f32, floor: f32, min_speech_ms: u32) -> bool {
         let above_floor = rms.is_finite() && rms >= floor;
         self.support =
             (self.support << 1) | u8::from(above_floor && probability >= SUPPORT_CONFIDENCE);
@@ -117,7 +117,7 @@ impl Evidence {
         } else {
             self.gap = true;
         }
-        self.voiced && self.streak >= MIN_SPEECH_MS
+        self.voiced && self.streak >= min_speech_ms
     }
 
     /// Duration of the current acoustic candidate in either decision path.
@@ -169,6 +169,7 @@ impl Stream {
         mut samples: &[i16],
         floor: f32,
         playback: bool,
+        min_speech_ms: u32,
         mut update: VadFrameUpdate,
     ) -> Option<VadFrameUpdate> {
         // Never let a 16 ms first-stage flag interrupt before a full recurrent
@@ -201,13 +202,21 @@ impl Stream {
                     self.evidence.periodic =
                         (self.evidence.periodic << 1 | u8::from(voiced)) & 0b1_1111;
                 }
-                update.barge_in_triggered |= self.evidence.observe(probability, rms, gate);
+                update.barge_in_triggered |=
+                    self.evidence.observe(probability, rms, gate, min_speech_ms);
                 update.peak_prob = update.peak_prob.max(probability);
             }
         }
         update.barge_in_streak_ms = self.evidence.candidate_ms();
         Some(update)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefineMode {
+    Armed { tts: bool },
+    MediaBargeIn,
+    Followup { echo_tail: bool },
 }
 
 pub struct RoomVad {
@@ -286,30 +295,83 @@ impl RoomVad {
             }
             stream.started = true;
         }
-        self.refine(samples, tts, false)
+        self.refine(samples, RefineMode::Armed { tts })
+    }
+
+    /// Evaluate post-AEC3 capture audio while a Sound Pack / media clip is playing.
+    ///
+    /// Always freezes downward noise-floor adaptation (`feed_during_playback`), applies
+    /// relative peak-decay and capture-boundary below-gate hard resets, enforces the
+    /// configured media floor (`>= cfg.barge_in_min_rms_dbfs`, `-30 dBFS`) and 8-window
+    /// (`256 ms`) speech duration, and omits the TTS harmonic `corroborated()` rescue so
+    /// periodic animal/vehicle sound effects cannot self-interrupt.
+    pub fn feed_media_barge_in(&mut self, samples: &[i16]) -> VadFrameUpdate {
+        let cfg = self.base.config();
+        let adaptive_floor = self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB;
+        let floor = adaptive_floor.max(cfg.barge_in_min_rms_dbfs);
+        if let Some(stream) = self.stream.as_mut()
+            && !stream.started
+        {
+            let rms = Level::of(samples).rms_dbfs;
+            if adaptive_floor <= NOISY_ROOM_GATE_DBFS && rms < floor - 6. {
+                return VadFrameUpdate {
+                    peak_rms_dbfs: rms.is_finite().then_some(rms),
+                    barge_in_threshold_dbfs: Some(floor),
+                    ..Default::default()
+                };
+            }
+            stream.started = true;
+        }
+        self.refine(samples, RefineMode::MediaBargeIn)
     }
 
     /// Guard the very first uplink of a follow-up. The duplex controller owns
     /// the two confirmation durations. After confirmation, the ordinary VAD
     /// has already seen every sample and takes over endpointing immediately.
     pub fn feed_followup(&mut self, samples: &[i16], echo_tail: bool) -> VadFrameUpdate {
-        self.refine(samples, echo_tail, true)
+        self.refine(samples, RefineMode::Followup { echo_tail })
     }
 
-    fn refine(&mut self, samples: &[i16], echo: bool, followup: bool) -> VadFrameUpdate {
-        let update = if echo {
+    fn media_min_speech_ms(&self) -> u32 {
+        let cfg_ms = self.base.config().barge_in_min_speech_ms;
+        ((cfg_ms / WINDOW_MS).max(1) * WINDOW_MS).max(MIN_SPEECH_MS)
+    }
+
+    fn refine(&mut self, samples: &[i16], mode: RefineMode) -> VadFrameUpdate {
+        let use_playback_vad = match mode {
+            RefineMode::Armed { tts } => tts,
+            RefineMode::MediaBargeIn => true,
+            RefineMode::Followup { echo_tail } => echo_tail,
+        };
+        let update = if use_playback_vad {
             self.base.feed_during_playback(samples)
         } else {
             self.base.feed(samples)
         };
-        let floor = if followup {
-            (self.base.noise_floor_dbfs() + FOLLOWUP_MARGIN_DB).max(FOLLOWUP_FLOOR_DBFS)
-        } else {
-            (self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB).max(FLOOR_DBFS)
+        let floor = match mode {
+            RefineMode::Followup { .. } => {
+                (self.base.noise_floor_dbfs() + FOLLOWUP_MARGIN_DB).max(FOLLOWUP_FLOOR_DBFS)
+            }
+            RefineMode::MediaBargeIn => (self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB)
+                .max(self.base.config().barge_in_min_rms_dbfs),
+            RefineMode::Armed { .. } => {
+                (self.base.noise_floor_dbfs() + FLOOR_MARGIN_DB).max(FLOOR_DBFS)
+            }
+        };
+        let playback_guards = matches!(
+            mode,
+            RefineMode::Armed { tts: true } | RefineMode::MediaBargeIn
+        );
+        let followup = matches!(mode, RefineMode::Followup { .. });
+        let min_speech_ms = match mode {
+            RefineMode::MediaBargeIn => self.media_min_speech_ms(),
+            RefineMode::Armed { .. } | RefineMode::Followup { .. } => MIN_SPEECH_MS,
         };
         if let Some(stream) = self.stream.as_mut() {
-            if let Some(mut verified) = stream.feed(samples, floor, echo && !followup, update) {
-                if echo && !followup && floor > NOISY_ROOM_GATE_DBFS {
+            if let Some(mut verified) =
+                stream.feed(samples, floor, playback_guards, min_speech_ms, update)
+            {
+                if playback_guards && floor > NOISY_ROOM_GATE_DBFS {
                     // Observe the 20 ms capture boundary as well as the
                     // overlapping 32 ms model windows. Residual room noise
                     // between syllables must not replay earlier votes.
@@ -330,7 +392,9 @@ impl RoomVad {
                     verified.followup_speech_triggered =
                         stream.evidence.streak >= self.extension_ms;
                     verified.barge_in_triggered = false;
-                } else if echo && stream.evidence.corroborated(update) {
+                } else if matches!(mode, RefineMode::Armed { tts: true })
+                    && stream.evidence.corroborated(update)
+                {
                     verified.barge_in_triggered = true;
                     verified.barge_in_streak_ms =
                         verified.barge_in_streak_ms.max(update.sustained_speech_ms);
@@ -413,7 +477,7 @@ mod tests {
                 ..Default::default()
             };
             for _ in 0..10 {
-                assert!(!evidence.observe(0.35, -12., -39.));
+                assert!(!evidence.observe(0.35, -12., -39., MIN_SPEECH_MS));
             }
             assert!(!evidence.corroborated(VadFrameUpdate {
                 sustained_speech_ms: 320,
@@ -427,12 +491,12 @@ mod tests {
     fn partial_model_evidence_is_measured_but_cannot_interrupt_on_its_own() {
         let mut e = Evidence::default();
         for p in [0.87, 0.85, 0.84] {
-            assert!(!e.observe(p, -19., -28.));
+            assert!(!e.observe(p, -19., -28., MIN_SPEECH_MS));
         }
         assert_eq!(e.candidate_ms(), 96);
         assert_eq!(e.streak, 0);
         assert!(!e.corroborated(VadFrameUpdate::default()));
-        assert!(!e.observe(0.9, -34., -28.));
+        assert!(!e.observe(0.9, -34., -28., MIN_SPEECH_MS));
         assert_eq!(e.candidate_ms(), 0);
     }
 
@@ -448,10 +512,10 @@ mod tests {
             ..Default::default()
         };
         for p in [0.80, 0.7, 0.3, 0.5] {
-            assert!(!e.observe(p, -20., -39.));
+            assert!(!e.observe(p, -20., -39., MIN_SPEECH_MS));
             assert!(!e.corroborated(base));
         }
-        assert!(!e.observe(0.9, -24., -39.));
+        assert!(!e.observe(0.9, -24., -39., MIN_SPEECH_MS));
         assert!(e.corroborated(base));
         assert!(!e.corroborated(VadFrameUpdate {
             sustained_speech_ms: 144,
@@ -465,7 +529,7 @@ mod tests {
         assert!(!e.corroborated(base));
         e.periodic = 0b10101;
         for _ in 0..4 {
-            assert!(!e.observe(0.99, -57., -39.));
+            assert!(!e.observe(0.99, -57., -39., MIN_SPEECH_MS));
         }
         assert!(!e.corroborated(base));
     }
@@ -482,9 +546,9 @@ mod tests {
             periodic: 0b11011,
             ..Default::default()
         };
-        assert!(!e.observe(0.71, -18., -39.));
+        assert!(!e.observe(0.71, -18., -39., MIN_SPEECH_MS));
         assert!(!e.corroborated(strong));
-        assert!(!e.observe(0.35, -17., -39.));
+        assert!(!e.observe(0.35, -17., -39., MIN_SPEECH_MS));
         assert!(e.corroborated(strong));
         assert!(!e.corroborated(VadFrameUpdate {
             peak_prob: 0.76,
@@ -506,20 +570,20 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..8 {
-            assert!(!e.observe(0.82, -26., -39.));
+            assert!(!e.observe(0.82, -26., -39., MIN_SPEECH_MS));
             assert!(!e.corroborated(base));
         }
-        assert!(!e.observe(0.82, -19., -39.));
+        assert!(!e.observe(0.82, -19., -39., MIN_SPEECH_MS));
         assert!(e.corroborated(base));
         for _ in 0..8 {
-            assert!(!e.observe(0.82, -26., -39.));
+            assert!(!e.observe(0.82, -26., -39., MIN_SPEECH_MS));
         }
         assert!(!e.corroborated(base));
         // Far-field speech still takes the normal high-confidence path.
         for _ in 1..6 {
-            assert!(!e.observe(0.99, -36., -39.));
+            assert!(!e.observe(0.99, -36., -39., MIN_SPEECH_MS));
         }
-        assert!(e.observe(0.99, -36., -39.));
+        assert!(e.observe(0.99, -36., -39., MIN_SPEECH_MS));
     }
 
     #[test]
@@ -539,21 +603,55 @@ mod tests {
     fn one_gap_joins_syllables_but_two_gaps_reset_and_a_loud_bump_never_suffices() {
         let mut evidence = Evidence::default();
         for _ in 0..50 {
-            assert!(!evidence.observe(0.1, -8., -35.));
-            assert!(!evidence.observe(0.99, -42., -35.));
+            assert!(!evidence.observe(0.1, -8., -35., MIN_SPEECH_MS));
+            assert!(!evidence.observe(0.99, -42., -35., MIN_SPEECH_MS));
         }
         for _ in 0..5 {
-            assert!(!evidence.observe(0.99, -30., -35.));
+            assert!(!evidence.observe(0.99, -30., -35., MIN_SPEECH_MS));
         }
-        assert!(!evidence.observe(0.0, -30., -35.));
-        assert!(!evidence.observe(0.0, -30., -35.));
+        assert!(!evidence.observe(0.0, -30., -35., MIN_SPEECH_MS));
+        assert!(!evidence.observe(0.0, -30., -35., MIN_SPEECH_MS));
         assert_eq!(evidence.streak, 0);
         for _ in 0..5 {
-            assert!(!evidence.observe(0.99, -30., -35.));
+            assert!(!evidence.observe(0.99, -30., -35., MIN_SPEECH_MS));
         }
-        assert!(!evidence.observe(0.2, -35., -35.));
-        assert!(evidence.observe(0.99, -30., -35.));
-        assert!(!evidence.observe(0.99, f32::NAN, -35.));
+        assert!(!evidence.observe(0.2, -35., -35., MIN_SPEECH_MS));
+        assert!(evidence.observe(0.99, -30., -35., MIN_SPEECH_MS));
+        assert!(!evidence.observe(0.99, f32::NAN, -35., MIN_SPEECH_MS));
+    }
+
+    #[test]
+    fn media_barge_in_requires_eight_windows_and_freezes_seeded_kitchen_noise_floor() {
+        let mut vad = RoomVad::without_runtime(VadConfig::for_media_barge_in());
+        assert_eq!(vad.media_min_speech_ms(), 8 * WINDOW_MS);
+        assert_eq!(vad.media_min_speech_ms(), 256);
+
+        // 6-window (192 ms) and 7-window (224 ms) bursts do not satisfy media's 256 ms threshold;
+        // 8 windows (256 ms) above the -30 dBFS floor trigger cleanly.
+        let mut e = Evidence::default();
+        for _ in 0..7 {
+            assert!(!e.observe(0.96, -24.0, -30.0, vad.media_min_speech_ms()));
+        }
+        assert!(e.observe(0.96, -24.0, -30.0, vad.media_min_speech_ms()));
+        assert_eq!(e.support.count_ones(), 8);
+
+        // Seeded kitchen floor (-34 dBFS) stays frozen under AEC3 digital silence squelch when
+        // feeding `feed_media_barge_in` (whereas `feed_armed(..., false)` would pull it down).
+        vad.seed_noise_floor_dbfs(-34.0);
+        let silence = [0i16; 320];
+        for _ in 0..40 {
+            let upd = vad.feed_media_barge_in(&silence);
+            assert!(!upd.barge_in_triggered);
+            assert!(
+                upd.barge_in_threshold_dbfs.is_some_and(|t| t >= -26.01),
+                "expected seeded kitchen media floor >= -26 dBFS, got {:?}",
+                upd.barge_in_threshold_dbfs
+            );
+        }
+        assert!(
+            (vad.noise_floor_dbfs() - -34.0).abs() < 0.01,
+            "feed_media_barge_in must freeze downward noise-floor adaptation during playback"
+        );
     }
 }
 

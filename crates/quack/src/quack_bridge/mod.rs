@@ -233,6 +233,7 @@ pub struct QuackApplianceController {
     api_key_env: String,
     voice_cfg: crate::config::QuackVoiceCfg,
     voice_provider_cooldowns: Arc<Mutex<HashMap<quack_agent::VoiceProviderKind, Instant>>>,
+    local_ai_config_fingerprint: Mutex<Option<String>>,
     language: String,
     device_room: String,
     characters_dir: PathBuf,
@@ -681,6 +682,7 @@ impl QuackApplianceController {
             api_key_env: cfg.quack.api_key_env.clone(),
             voice_cfg: cfg.quack.voice.clone(),
             voice_provider_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            local_ai_config_fingerprint: Mutex::new(None),
             language,
             device_room: cfg.quack.room.trim().to_string(),
             characters_dir,
@@ -1357,6 +1359,7 @@ impl QuackApplianceController {
         let focus_config = Arc::new(self.focus_config.clone());
         let last_observed_ha_focus_state = Arc::new(Mutex::new(None));
         let last_home_generation = Arc::new(AtomicU64::new(ctx.home_config_generation()));
+        let ha_refresh_backoff = Arc::new(Mutex::new(HaRefreshBackoff::default()));
         let state_dir = self.state_dir.clone();
         let character_dir = self.character_dir.clone();
         let configured_wake_model = self.configured_wake_model.clone();
@@ -1372,17 +1375,21 @@ impl QuackApplianceController {
                 let focus_config = Arc::clone(&focus_config);
                 let last_observed_ha_focus_state = Arc::clone(&last_observed_ha_focus_state);
                 let last_home_generation = Arc::clone(&last_home_generation);
+                let ha_refresh_backoff_step = Arc::clone(&ha_refresh_backoff);
                 let state_dir = state_dir.clone();
                 let character_dir = character_dir.clone();
                 let configured_wake_model = configured_wake_model.clone();
                 let wake_cfg = wake_cfg.clone();
                 let wake_models = Arc::clone(&wake_models);
                 if let Err(err) = tokio::task::spawn_blocking(move || {
+                    let mut home_config_changed = false;
                     if let Some(config) = config {
                         let target_gen = worker_ctx.home_config_generation();
                         let prev_gen = last_home_generation.load(Ordering::Acquire);
                         let config_changed = target_gen != prev_gen;
+                        home_config_changed = config_changed;
                         if config_changed {
+                            ha_refresh_backoff_step.lock().unwrap().reset();
                             if let Some(controller) = controller_weak_step.upgrade() {
                                 controller.detach_home_state_ws();
                             }
@@ -1398,6 +1405,7 @@ impl QuackApplianceController {
                                 last_home_generation.store(target_gen, Ordering::Release);
                             }
                         } else if !worker_ctx.home_configured() {
+                            ha_refresh_backoff_step.lock().unwrap().reset();
                             match discover_home_adapter(&config) {
                                 Ok(Some(home)) => {
                                     let _ = worker_ctx.replace_home_if_generation(target_gen, home);
@@ -1419,45 +1427,57 @@ impl QuackApplianceController {
                             }
                         }
                     }
-                    let entities = if worker_ctx.home_configured() {
-                        worker_ctx.home_entities_cached(Duration::ZERO)
-                    } else {
-                        Vec::new()
-                    };
-                    if !focus_config.ha_entity.trim().is_empty()
-                        && let Some(entity) = entities.iter().find(|entity| {
-                            entity.entity_id == focus_config.ha_entity.trim()
-                        })
-                    {
-                        let mut last = last_observed_ha_focus_state.lock().unwrap();
-                        if last.as_deref() != Some(entity.state.as_str()) {
-                            let result = match focus_config.map_ha_state(&entity.state) {
-                                Some(mode) if mode != worker_ctx.settings.get().focus_mode => {
-                                    worker_ctx.settings.patch(SettingsPatch {
-                                        focus_mode: Some(mode),
-                                        ..Default::default()
-                                    }).map(|_| ())
+                    let now = Instant::now();
+                    let skip_ha_poll = !home_config_changed
+                        && worker_ctx.home_configured()
+                        && ha_refresh_backoff_step.lock().unwrap().should_skip(now);
+                    if !skip_ha_poll {
+                        let entities = if worker_ctx.home_configured() {
+                            let fetched = worker_ctx.home_entities_cached(Duration::ZERO);
+                            ha_refresh_backoff_step
+                                .lock()
+                                .unwrap()
+                                .record_result(!fetched.is_empty(), Instant::now());
+                            fetched
+                        } else {
+                            ha_refresh_backoff_step.lock().unwrap().reset();
+                            Vec::new()
+                        };
+                        if !focus_config.ha_entity.trim().is_empty()
+                            && let Some(entity) = entities.iter().find(|entity| {
+                                entity.entity_id == focus_config.ha_entity.trim()
+                            })
+                        {
+                            let mut last = last_observed_ha_focus_state.lock().unwrap();
+                            if last.as_deref() != Some(entity.state.as_str()) {
+                                let result = match focus_config.map_ha_state(&entity.state) {
+                                    Some(mode) if mode != worker_ctx.settings.get().focus_mode => {
+                                        worker_ctx.settings.patch(SettingsPatch {
+                                            focus_mode: Some(mode),
+                                            ..Default::default()
+                                        }).map(|_| ())
+                                    }
+                                    _ => Ok(()),
+                                };
+                                match result {
+                                    Ok(()) => *last = Some(entity.state.clone()),
+                                    Err(err) => log::warn!("quack: update Home Focus: {err}"),
                                 }
-                                _ => Ok(()),
-                            };
-                            match result {
-                                Ok(()) => *last = Some(entity.state.clone()),
-                                Err(err) => log::warn!("quack: update Home Focus: {err}"),
                             }
                         }
+                        let roster_next = PresenceRoster::from_entities(
+                            entities
+                                .iter()
+                                .map(|entity| presence::HaEntity {
+                                    entity_id: &entity.entity_id,
+                                    state: &entity.state,
+                                    friendly_name: Some(&entity.friendly_name),
+                                }),
+                            &[],
+                            &presence_config,
+                        );
+                        *roster.lock().unwrap() = Some(roster_next);
                     }
-                    let roster_next = PresenceRoster::from_entities(
-                        entities
-                            .iter()
-                            .map(|entity| presence::HaEntity {
-                                entity_id: &entity.entity_id,
-                                state: &entity.state,
-                                friendly_name: Some(&entity.friendly_name),
-                            }),
-                        &[],
-                        &presence_config,
-                    );
-                    *roster.lock().unwrap() = Some(roster_next);
                     let discovered_wake = crate::wake_models::discover_wake_models_with_config(
                         &state_dir,
                         &character_dir,
@@ -2320,6 +2340,39 @@ fn discover_ha_ws_credentials(
     Some((url, provider))
 }
 
+/// Consecutive empty/failed HA entity polls before entering bounded refresh backoff.
+const HA_REFRESH_FAILURE_THRESHOLD: u32 = 2;
+/// Backoff window skipping background `HA /api/states` polls after repeated failures.
+const HA_REFRESH_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct HaRefreshBackoff {
+    consecutive_failures: u32,
+    backoff_until: Option<Instant>,
+}
+
+impl HaRefreshBackoff {
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+
+    fn should_skip(&self, now: Instant) -> bool {
+        self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    fn record_result(&mut self, got_entities: bool, now: Instant) {
+        if got_entities {
+            self.reset();
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            if self.consecutive_failures >= HA_REFRESH_FAILURE_THRESHOLD {
+                self.backoff_until = Some(now + HA_REFRESH_BACKOFF);
+            }
+        }
+    }
+}
+
 /// Applies a YouTube Lounge `setVolume` command to [`quack_agent::state::SettingsStore`] without
 /// ever persisting `volume = 0` as the saved boot volume: when `volume == Some(0)`, a negative
 /// `delta` reaches `0`, or `muted == Some(true)`, patches `{ volume: None, muted: Some(true) }`
@@ -2368,4 +2421,42 @@ pub fn apply_lounge_volume_patch(
     let changed = patch.is_some_and(|p| settings.patch(p).is_ok());
     let updated = settings.get();
     (updated.volume, updated.muted, changed)
+}
+
+#[cfg(test)]
+mod ha_refresh_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn ha_refresh_backoff_skips_60s_after_repeated_failures_and_resets_on_recovery_or_reconfig() {
+        let mut backoff = HaRefreshBackoff::default();
+        let t0 = Instant::now();
+        assert!(!backoff.should_skip(t0));
+
+        // First failure allows one immediate retry.
+        backoff.record_result(false, t0);
+        assert!(!backoff.should_skip(t0));
+
+        // Second consecutive failure arms 60 s bounded backoff.
+        let t1 = t0 + Duration::from_secs(2);
+        backoff.record_result(false, t1);
+        assert!(backoff.should_skip(t1));
+        assert!(backoff.should_skip(t1 + Duration::from_secs(59)));
+        assert!(!backoff.should_skip(t1 + HA_REFRESH_BACKOFF));
+
+        // Recovery resets failure count and clears backoff immediately.
+        backoff.record_result(true, t1 + HA_REFRESH_BACKOFF);
+        assert!(!backoff.should_skip(t1 + HA_REFRESH_BACKOFF));
+        backoff.record_result(false, t1 + HA_REFRESH_BACKOFF);
+        assert!(
+            !backoff.should_skip(t1 + HA_REFRESH_BACKOFF),
+            "single failure after recovery must not immediately re-arm backoff"
+        );
+
+        // Explicit reset (e.g. HA config change) clears an active backoff immediately.
+        backoff.record_result(false, t1 + HA_REFRESH_BACKOFF);
+        assert!(backoff.should_skip(t1 + HA_REFRESH_BACKOFF));
+        backoff.reset();
+        assert!(!backoff.should_skip(t1 + HA_REFRESH_BACKOFF));
+    }
 }

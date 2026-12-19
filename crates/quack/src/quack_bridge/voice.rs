@@ -161,18 +161,64 @@ fn compute_wake_pack_sha256(pack: Option<&wakeword::WhisperWakePack>) -> Option<
     (!bytes.is_empty()).then(|| quack_agent::security::sha256_hex(&bytes))
 }
 
-fn resolve_runtime_git_sha() -> Option<String> {
-    option_env!("QUACK_GIT_SHA")
-        .or(option_env!("GIT_SHA"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+const LOCAL_REALTIME_UNREACHABLE_COOLDOWN: Duration = Duration::from_secs(300);
+
+fn normalize_git_sha(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
         .map(str::to_owned)
+}
+
+fn resolve_runtime_git_sha() -> Option<String> {
+    normalize_git_sha(option_env!("QUACK_GIT_SHA"))
+        .or_else(|| normalize_git_sha(option_env!("GIT_SHA")))
         .or_else(|| {
             std::env::var("QUACK_GIT_SHA")
                 .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+                .and_then(|s| normalize_git_sha(Some(&s)))
         })
+        .or_else(|| normalize_git_sha(Some(quack_agent::build_git_sha())))
+}
+
+fn local_realtime_error_allows_fallback(
+    err: &quack_agent::LocalRealtimeError,
+    pref: quack_agent::VoiceProviderPreference,
+    has_more: bool,
+) -> bool {
+    has_more
+        && (err.is_fallback_eligible()
+            || (pref == quack_agent::VoiceProviderPreference::Auto
+                && matches!(
+                    err,
+                    quack_agent::LocalRealtimeError::UrlBlocked(_)
+                        | quack_agent::LocalRealtimeError::InvalidConfig(_)
+                )))
+}
+
+fn compute_native_revision_deadline(
+    now: tokio::time::Instant,
+    last_input_transcript_at: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    let wait = Duration::from_millis(quack_agent::voice::spoken::REVISION_WAIT_MS);
+    let remaining = match last_input_transcript_at {
+        Some(last) => wait.saturating_sub(now.saturating_duration_since(last)),
+        None => wait,
+    };
+    (!remaining.is_zero()).then(|| now + remaining)
+}
+
+fn local_realtime_config_fingerprint(ai_cfg: &quack_agent::RuntimeAiConfig) -> String {
+    let (lan, loopback, tailscale) = ai_cfg.effective_realtime_lan_policy();
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        ai_cfg.local_realtime.enabled,
+        ai_cfg.local_realtime.use_shared_server,
+        ai_cfg.effective_realtime_base_url(),
+        ai_cfg.local_realtime.model.trim(),
+        lan,
+        loopback,
+        tailscale
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2369,6 +2415,14 @@ impl QuackApplianceController {
     ) -> Result<(Option<String>, Vec<quack_agent::VoiceProviderKind>), String> {
         let pref = self.effective_voice_provider_preference();
         let ai_cfg = self.effective_runtime_ai_config();
+        let local_fp = local_realtime_config_fingerprint(&ai_cfg);
+        let local_cfg_changed = if let Ok(mut prev) = self.local_ai_config_fingerprint.lock() {
+            let changed = prev.as_deref().is_some_and(|old| old != local_fp);
+            *prev = Some(local_fp);
+            changed
+        } else {
+            false
+        };
         let has_local_realtime = ai_cfg.has_local_realtime();
         let has_local_modular = ai_cfg.has_local_modular();
         let has_codex = quack_agent::has_codex_credentials(&self.state_dir);
@@ -2384,6 +2438,9 @@ impl QuackApplianceController {
             gemini_key.is_some(),
         );
         if let Ok(mut cooldowns) = self.voice_provider_cooldowns.lock() {
+            if local_cfg_changed {
+                cooldowns.remove(&quack_agent::VoiceProviderKind::LocalRealtime);
+            }
             Self::prioritize_non_cooled_providers(&mut candidates, &mut cooldowns, Instant::now());
         }
         if !candidates.is_empty() {
@@ -2501,6 +2558,7 @@ impl QuackApplianceController {
         } else {
             self.resolve_voice_candidates()?
         };
+        let voice_provider_pref = self.effective_voice_provider_preference();
         let state_dir_bg = self.state_dir.clone();
         let voice_cfg_bg = self.voice_cfg.clone();
 
@@ -3015,11 +3073,15 @@ impl QuackApplianceController {
                                     break;
                                 }
                                 Err(err) => {
-                                    let eligible = err.is_fallback_eligible();
+                                    let eligible = local_realtime_error_allows_fallback(
+                                        &err,
+                                        voice_provider_pref,
+                                        has_more,
+                                    );
                                     let reason_tag = err.kind_tag();
                                     last_err = err.to_string();
-                                    if has_more && eligible {
-                                        let cooldown = Duration::from_secs(60);
+                                    if eligible {
+                                        let cooldown = LOCAL_REALTIME_UNREACHABLE_COOLDOWN;
                                         if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                             cds.insert(provider_kind, Instant::now() + cooldown);
                                         }
@@ -3846,6 +3908,7 @@ impl QuackApplianceController {
             let mut pending_recognition = PendingRecognition::default();
             let mut admission = Admission::Pending;
             let mut native_revision_until = None;
+            let mut last_input_transcript_at: Option<tokio::time::Instant> = None;
             let mut word_game = quack_agent::voice::spoken::WordGame::default();
             let mut prompt_base = session.device_prompt_count();
             let mut activity_input = quack_agent::voice::activity::ActivityInput::default();
@@ -5390,6 +5453,9 @@ impl QuackApplianceController {
                                     continue;
                                 }
                             }
+                            if !delta.trim().is_empty() && !self_echo_suppressed_in_turn {
+                                last_input_transcript_at = Some(tokio::time::Instant::now());
+                            }
                             prefetcher.on_partial_transcript(&heard, Instant::now());
                             prefetch_deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_millis(160));
@@ -5537,11 +5603,13 @@ impl QuackApplianceController {
                                 // A native handoff can land mid-correction. Keep proposed
                                 // effects behind the final ASR for one bounded revision
                                 // window. Explicit handoffs without ASR stay immediate.
-                                if quack_agent::voice::spoken::may_be_revised(&heard) {
-                                    native_revision_until.get_or_insert_with(|| {
-                                        tokio::time::Instant::now() + Duration::from_millis(
-                                            quack_agent::voice::spoken::REVISION_WAIT_MS)
-                                    });
+                                if quack_agent::voice::spoken::may_be_revised(&heard)
+                                    && native_revision_until.is_none()
+                                {
+                                    native_revision_until = compute_native_revision_deadline(
+                                        tokio::time::Instant::now(),
+                                        last_input_transcript_at,
+                                    );
                                 }
                             }
                         }
@@ -6840,6 +6908,7 @@ impl QuackApplianceController {
                                 is_local_barge_in || preserve_barge_in_fence;
                             tool_loop_guard.reset();
                             native_revision_until = None;
+                            last_input_transcript_at = None;
                             for (_, tool) in in_flight_tools.drain() {
                                 tool.handle.abort();
                             }
@@ -7163,6 +7232,7 @@ impl QuackApplianceController {
                             asked_a_question = answer.trim_end().ends_with('?');
                             tool_loop_guard.reset();
                             native_revision_until = None;
+                            last_input_transcript_at = None;
                             let playback_pending =
                                 audio_feeder.is_some() || stream_bg.lock().unwrap().is_some();
 
@@ -17078,6 +17148,127 @@ mod capture_tests {
             "Sound Pack must release cleanly after lead-in TTS finishes"
         );
         handle.cancel(&controller);
+    }
+
+    #[test]
+    fn runtime_git_sha_filters_unknown_and_falls_back_to_build_git_sha() {
+        assert_eq!(normalize_git_sha(None), None);
+        assert_eq!(normalize_git_sha(Some("")), None);
+        assert_eq!(normalize_git_sha(Some("   ")), None);
+        assert_eq!(normalize_git_sha(Some("unknown")), None);
+        assert_eq!(normalize_git_sha(Some("UNKNOWN")), None);
+        assert_eq!(
+            normalize_git_sha(Some(" abc1234 ")),
+            Some("abc1234".to_string())
+        );
+        // When `quack_agent::build_git_sha()` is a valid commit SHA, `resolve_runtime_git_sha()`
+        // returns a non-empty, non-"unknown" SHA.
+        if let Some(expected) = normalize_git_sha(Some(quack_agent::build_git_sha())) {
+            let resolved = resolve_runtime_git_sha();
+            assert!(
+                resolved.as_deref().is_some_and(|s| !s.eq_ignore_ascii_case("unknown")),
+                "resolve_runtime_git_sha must never return unknown when build_git_sha={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_realtime_auto_failover_handles_url_blocked_invalid_config_and_300s_cooldown_reset() {
+        assert_eq!(LOCAL_REALTIME_UNREACHABLE_COOLDOWN, Duration::from_secs(300));
+        let url_blocked = quack_agent::LocalRealtimeError::UrlBlocked("private lan blocked".into());
+        let invalid_cfg = quack_agent::LocalRealtimeError::InvalidConfig("missing url".into());
+        let transport = quack_agent::LocalRealtimeError::Transport("connection refused".into());
+
+        // Auto with fallback candidates fails over cleanly on UrlBlocked and InvalidConfig too.
+        assert!(local_realtime_error_allows_fallback(
+            &url_blocked,
+            quack_agent::VoiceProviderPreference::Auto,
+            true
+        ));
+        assert!(local_realtime_error_allows_fallback(
+            &invalid_cfg,
+            quack_agent::VoiceProviderPreference::Auto,
+            true
+        ));
+        // Explicit LocalRealtime preference surfaces config/URL errors without silent fallback.
+        assert!(!local_realtime_error_allows_fallback(
+            &url_blocked,
+            quack_agent::VoiceProviderPreference::LocalRealtime,
+            true
+        ));
+        assert!(!local_realtime_error_allows_fallback(
+            &invalid_cfg,
+            quack_agent::VoiceProviderPreference::LocalRealtime,
+            true
+        ));
+        // No remaining fallback candidates -> never eligible.
+        assert!(!local_realtime_error_allows_fallback(
+            &transport,
+            quack_agent::VoiceProviderPreference::Auto,
+            false
+        ));
+
+        // Changing ai-config.json LocalRealtime URL changes fingerprint and immediately clears
+        // any active 300 s LocalRealtime cooldown during `resolve_voice_candidates`.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller = QuackApplianceController::from_config_with_override(&cfg, Some(runtime))
+            .unwrap();
+        let mut rt_ai = quack_agent::RuntimeAiConfig::default();
+        rt_ai.local_realtime.enabled = true;
+        rt_ai.local_realtime.use_shared_server = false;
+        rt_ai.local_realtime.base_url = "http://192.0.2.10:8000".into();
+        quack_agent::save_ai_config(dir.path(), &rt_ai).unwrap();
+        let _ = controller.resolve_voice_candidates();
+        {
+            let mut cds = controller.voice_provider_cooldowns.lock().unwrap();
+            cds.insert(
+                quack_agent::VoiceProviderKind::LocalRealtime,
+                Instant::now() + LOCAL_REALTIME_UNREACHABLE_COOLDOWN,
+            );
+        }
+        // Same config keeps cooldown active.
+        let _ = controller.resolve_voice_candidates();
+        assert!(
+            controller
+                .voice_provider_cooldowns
+                .lock()
+                .unwrap()
+                .contains_key(&quack_agent::VoiceProviderKind::LocalRealtime)
+        );
+        // Updating ai-config.json URL clears LocalRealtime cooldown immediately.
+        rt_ai.local_realtime.base_url = "http://192.0.2.20:8000".into();
+        quack_agent::save_ai_config(dir.path(), &rt_ai).unwrap();
+        let _ = controller.resolve_voice_candidates();
+        assert!(
+            !controller
+                .voice_provider_cooldowns
+                .lock()
+                .unwrap()
+                .contains_key(&quack_agent::VoiceProviderKind::LocalRealtime)
+        );
+    }
+
+    #[test]
+    fn native_revision_deadline_anchors_to_last_input_transcript_timestamp() {
+        let wait = Duration::from_millis(quack_agent::voice::spoken::REVISION_WAIT_MS);
+        let t0 = tokio::time::Instant::now();
+
+        // No prior InputTranscript timestamp -> full REVISION_WAIT_MS from now.
+        assert_eq!(compute_native_revision_deadline(t0, None), Some(t0 + wait));
+
+        // 150 ms elapsed since last word -> sleeps only the remaining 250 ms.
+        let t_delegated = t0 + Duration::from_millis(150);
+        assert_eq!(
+            compute_native_revision_deadline(t_delegated, Some(t0)),
+            Some(t0 + wait)
+        );
+
+        // >= REVISION_WAIT_MS already elapsed since last word -> zero extra wait (None).
+        let t_late = t0 + wait + Duration::from_millis(25);
+        assert_eq!(compute_native_revision_deadline(t_late, Some(t0)), None);
     }
 
     #[cfg(feature = "qa")]

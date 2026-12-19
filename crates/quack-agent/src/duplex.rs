@@ -421,7 +421,9 @@ impl Default for FollowupPolicy {
             // WHY: 5/12 live self-barge-ins fired at fa+474..575 ms, before AEC3 converged on TTS
             // onset; 650 ms clears that band while a deliberate "stop" still lands sub-second.
             speaking_barge_in_grace: Duration::from_millis(650),
-            media_barge_in_grace: Duration::from_millis(450),
+            // WHY: Match TTS speaking barge-in grace (650 ms) so WebRTC AEC3 converges on harsh
+            // high-THD Sound Pack animal/vehicle onsets before arming local barge-in.
+            media_barge_in_grace: Duration::from_millis(650),
             // After 420 ms of FIFO/reverb mute, buffer the onset of a quick "again"
             // (often 450–650 ms after playback). Sustained neural VAD confirms 260 ms
             // of speech before unconfirmed_followup releases those first frames.
@@ -1488,35 +1490,38 @@ mod tests {
         assert!(ctrl.is_listening());
         assert!(!ctrl.is_media_origin_followup());
 
-        // 3. MediaPlaying with AEC disabled vs enabled + 450 ms grace window.
+        // 3. MediaPlaying with AEC disabled vs enabled + 650 ms grace window.
         let sid = MediaSourceId(55);
         let t1 = t0 + Duration::from_secs(5);
         let media_epoch = ctrl.on_media_started(sid, t1);
+        assert_eq!(ctrl.policy().media_barge_in_grace, Duration::from_millis(650));
         assert!(!ctrl.should_arm_media_local_barge_in(false, true));
         assert!(!ctrl.should_arm_media_local_barge_in(true, false));
         assert!(ctrl.should_arm_media_local_barge_in(true, true));
 
-        assert!(!ctrl.can_local_barge_in(t1 + Duration::from_millis(449), true));
+        for blocked_ms in [449, 649] {
+            assert!(!ctrl.can_local_barge_in(t1 + Duration::from_millis(blocked_ms), true));
+            assert_eq!(
+                ctrl.on_vad_frame(
+                    t1 + Duration::from_millis(blocked_ms),
+                    vad_speech(true, false),
+                    true
+                ),
+                DuplexVadAction::None
+            );
+        }
         assert_eq!(
             ctrl.on_vad_frame(
-                t1 + Duration::from_millis(449),
-                vad_speech(true, false),
-                true
-            ),
-            DuplexVadAction::None
-        );
-        assert_eq!(
-            ctrl.on_vad_frame(
-                t1 + Duration::from_millis(500),
+                t1 + Duration::from_millis(700),
                 vad_speech(true, false),
                 false
             ),
             DuplexVadAction::None
         );
-        assert!(ctrl.can_local_barge_in(t1 + Duration::from_millis(450), true));
+        assert!(ctrl.can_local_barge_in(t1 + Duration::from_millis(650), true));
         assert_eq!(
             ctrl.on_vad_frame(
-                t1 + Duration::from_millis(460),
+                t1 + Duration::from_millis(660),
                 vad_speech(true, false),
                 true
             ),
