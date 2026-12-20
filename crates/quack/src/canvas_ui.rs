@@ -413,6 +413,7 @@ struct MixerSink<'a> {
     handle: &'a tokio::runtime::Handle,
     decoder: &'a ClueDecoder,
     results_tx: &'a mpsc::Sender<DecodeResult>,
+    ui_dirty: &'a crate::quack_bridge::UiDirtyWake,
 }
 
 impl CueSink<Arc<Clip>> for MixerSink<'_> {
@@ -437,10 +438,12 @@ impl CueSink<Arc<Clip>> for MixerSink<'_> {
     fn request_decode(&mut self, canonical_id: &str) {
         let decoder = Arc::clone(self.decoder);
         let tx = self.results_tx.clone();
+        let ui_dirty = self.ui_dirty.clone();
         let id = canonical_id.to_string();
         self.handle.spawn_blocking(move || {
             let result = decoder(&id);
             let _ = tx.send((id, result));
+            ui_dirty.mark();
         });
     }
 }
@@ -479,6 +482,7 @@ impl CanvasCueAudio {
         &mut self,
         player: &Player,
         handle: &tokio::runtime::Handle,
+        ui_dirty: &crate::quack_bridge::UiDirtyWake,
         stage: Option<StageKey>,
         cues: Vec<String>,
         host_turn: bool,
@@ -498,6 +502,7 @@ impl CanvasCueAudio {
             handle,
             decoder: &self.decoder,
             results_tx: &self.results_tx,
+            ui_dirty,
         };
         self.queue.sync_stage(stage, &mut sink, &mut events);
         if self.unavailable.is_some() && self.unavailable != stage {
@@ -924,14 +929,14 @@ impl CanvasUiState {
         }
         let stage = RenderedStage::of(&snap).stage();
         let live_stage = (snap.active && !snap.parked).then_some(stage);
-        let host_turn = controller.is_voice_speaking()
+        let host_turn = controller.is_voice_audio_playing()
             || matches!(
                 phase,
                 crate::core::Phase::Thinking
                     | crate::core::Phase::Speaking
                     | crate::core::Phase::Ringing
             );
-        self.step_cue_audio(controller, player, live_stage, cues, host_turn, now);
+        let has_incoming_cues = !cues.is_empty() || self.cue_audio.script.is_some();
 
         if snap.active {
             if self.last_session_id != snap.session_id {
@@ -1087,7 +1092,8 @@ impl CanvasUiState {
             let busy = phase == crate::core::Phase::Ringing
                 || snap.tier == "drawing"
                 || self.story_illustration_rx.is_some()
-                || self.cue_audio.busy();
+                || self.cue_audio.busy()
+                || has_incoming_cues;
             let hold = controller.overlay_has_activity(
                 phase,
                 &mut self.stage_activity_seq,
@@ -1101,6 +1107,7 @@ impl CanvasUiState {
             } else if snap.stay_on {
                 if canvas_svc.park_if_idle(snap.session_id, now) {
                     self.clear_stage(screen);
+                    self.step_cue_audio(controller, player, None, Vec::new(), host_turn, now);
                     controller.return_from_expired_canvas(screen);
                     return;
                 }
@@ -1109,6 +1116,7 @@ impl CanvasUiState {
             } else if now.duration_since(*since) >= CANVAS_STAGE_IDLE_RETURN {
                 canvas_svc.close();
                 self.clear_stage(screen);
+                self.step_cue_audio(controller, player, None, Vec::new(), host_turn, now);
                 controller.return_from_expired_canvas(screen);
                 return;
             }
@@ -1116,6 +1124,8 @@ impl CanvasUiState {
                 let deck_cards = if matches!(snap.template_kind, Some(TemplateKind::MemoryGrid)) {
                     let Some(cards) = canvas_svc.memory_deck_cards(snap.session_id, snap.round_id)
                     else {
+                        self.step_cue_audio(controller, player, live_stage, cues, host_turn, now);
+                        controller.mark_ui_dirty();
                         return;
                     };
                     cards
@@ -1149,6 +1159,7 @@ impl CanvasUiState {
                     });
                     if result.is_err() {
                         self.clear_stage(screen);
+                        self.step_cue_audio(controller, player, None, Vec::new(), host_turn, now);
                         self.reconnect_guard.record_disconnect(
                             (snap.session_id, snap.html.len(), hash_str(&snap.html)),
                             now,
@@ -1195,6 +1206,14 @@ impl CanvasUiState {
         if self.web.is_disconnected() || (!snap.active && self.web.is_idle_teardown_due(Instant::now()))
         {
             self.clear_stage(screen);
+        }
+
+        // Advance game audio AFTER `*self.rendered` is updated for this tick so fresh rounds
+        // and `replay_sound` revision bumps immediately satisfy `rendered == Some(stage)`.
+        let was_unavailable = self.cue_audio.clue_unavailable(stage);
+        self.step_cue_audio(controller, player, live_stage, cues, host_turn, now);
+        if self.cue_audio.clue_unavailable(stage) != was_unavailable {
+            controller.mark_ui_dirty();
         }
 
         // Project Play Library cards when on "play" page (or when dirty / periodic 500 ms).
@@ -1277,8 +1296,9 @@ impl CanvasUiState {
         let rendered = self.rendered.lock().unwrap().map(RenderedStage::stage);
         let revision = controller.runtime().ctx.sounds.packs_revision();
         let handle = controller.tokio_handle();
+        let ui_dirty = controller.ui_dirty_wake();
         self.cue_audio.step(
-            player, &handle, stage, cues, host_turn, rendered, revision, now,
+            player, &handle, &ui_dirty, stage, cues, host_turn, rendered, revision, now,
         );
         controller.set_game_audio_active(stage.is_some() && self.cue_audio.busy());
     }
@@ -1897,6 +1917,7 @@ mod tests {
             .build()
             .unwrap();
         let player = Player::headless(48_000);
+        let ui_dirty = crate::quack_bridge::UiDirtyWake::new(false);
         let mut audio = CanvasCueAudio::new(Some(decoder));
         let stage = StageKey {
             session: 7,
@@ -1906,6 +1927,7 @@ mod tests {
             .map(String::from)
             .into();
         let (mut started, mut unavailable, mut clue_frames) = (Vec::new(), Vec::new(), 0);
+        let mut saw_decode_wake = false;
         let t0 = Instant::now();
         for step in 0..600u64 {
             let now = t0 + Duration::from_millis(10 * step);
@@ -1913,6 +1935,7 @@ mod tests {
             for event in audio.step(
                 &player,
                 rt.handle(),
+                &ui_dirty,
                 Some(stage),
                 drained,
                 false,
@@ -1926,6 +1949,9 @@ mod tests {
                     _ => {}
                 }
             }
+            if ui_dirty.take() {
+                saw_decode_wake = true;
+            }
             let frames = player.render_frames(480, 1);
             if started.last().is_some_and(|c| c == "duck") && frames.iter().any(|s| s.abs() > 2_000)
             {
@@ -1936,6 +1962,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            saw_decode_wake,
+            "background clue decode completion must wake the UI loop via UiDirtyWake"
+        );
         assert_eq!(
             started,
             ["correct", "duck"],
@@ -1958,6 +1988,7 @@ mod tests {
         audio.step(
             &player,
             rt.handle(),
+            &ui_dirty,
             None,
             vec!["sound:duck".into()],
             false,
@@ -2036,5 +2067,173 @@ mod tests {
         assert!(!guard.allow_open(fp_b, t));
         guard.reset();
         assert!(guard.allow_open(fp_b, t));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn guess_the_sound_plays_clue_and_replay_during_live_listening_voice_session() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::pack_index::PackRecord;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            crate::quack_bridge::QuackApplianceController::from_config_with_override(
+                &cfg,
+                Some(rt_cfg),
+            )
+            .unwrap();
+
+        // Install 4 real decodable sound packs in the pack_index so Guess the Sound picks real
+        // installed audio clues (0 dB headless Player).
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        for id in ["duck", "lion", "cow", "dog"] {
+            let pdir = controller.packs_dir().join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join("pack.toml"),
+                format!("id = \"{id}\"\ntitle = \"{id}\"\n"),
+            )
+            .unwrap();
+            std::fs::write(pdir.join("visual.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+            let mut wav = hound::WavWriter::create(pdir.join("take1.wav"), spec).unwrap();
+            for i in 0..3_200 {
+                let phase = i as f32 * std::f32::consts::TAU * 440.0 / 16_000.0;
+                wav.write_sample((phase.sin() * 10_000.0) as i16).unwrap();
+            }
+            wav.finalize().unwrap();
+            controller
+                .runtime()
+                .ctx
+                .pack_index
+                .upsert(&PackRecord {
+                    canonical_id: id.into(),
+                    subject: id.into(),
+                    title: id.into(),
+                    category: "animals".into(),
+                    local_path: Some(pdir.display().to_string()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        // Launch builtin-guess-sound via the tool runtime.
+        let show = controller.invoke_sync(
+            quack_agent::policy::CallerPrincipal::FamilyVoice,
+            "canvas.show",
+            json!({ "pack_id": "builtin-guess-sound", "lang": "en" }),
+        );
+        assert!(show.ok, "{:?}", show.output);
+
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let player = Player::headless(48_000);
+        let mut ui = CanvasUiState::new(CanvasAssetRoots {
+            sounds_dir: controller.packs_dir().to_path_buf(),
+            characters_dir: controller.characters_dir().to_path_buf(),
+            canvas_dir: dir.path().join("canvas"),
+        });
+
+        // 1. Live voice session is open AND host TTS is actively playing -> clue MUST wait.
+        controller
+            .voice_speaking
+            .store(true, std::sync::atomic::Ordering::Release);
+        controller
+            .voice_audio_streams
+            .store(1, std::sync::atomic::Ordering::Release);
+        for _ in 0..8 {
+            ui.poll(
+                &controller,
+                screen,
+                &player,
+                false,
+                true,
+                crate::core::Phase::Speaking,
+                Instant::now(),
+            );
+            let _ = player.render_frames(480, 1);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let (clues_while_host, _, _, _) = ui.game_audio_stats();
+        assert_eq!(
+            clues_while_host, 0,
+            "clue must wait while host TTS audio is actively playing"
+        );
+
+        // 2. Host TTS finishes -> Phase::Listening while `voice_speaking` STAYS true (the exact
+        //    condition that previously deadlocked Guess the Sound for 30 s!).
+        controller
+            .voice_audio_streams
+            .store(0, std::sync::atomic::Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            ui.poll(
+                &controller,
+                screen,
+                &player,
+                false,
+                true,
+                crate::core::Phase::Listening,
+                Instant::now(),
+            );
+            let _ = player.render_frames(960, 1);
+            let (clues, _, busy, _) = ui.game_audio_stats();
+            if clues >= 1 && !busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (clues_after_launch, narrations, _, _) = ui.game_audio_stats();
+        assert!(
+            narrations >= 1,
+            "Guess the Sound must speak its opening narration during Phase::Listening"
+        );
+        assert!(
+            clues_after_launch >= 1,
+            "Guess the Sound MUST play the animal clue during Phase::Listening while voice session is open"
+        );
+
+        // 3. Trigger `replay_sound` while still in Phase::Listening -> must play clue again!
+        let snap = controller.runtime().ctx.canvas.snapshot();
+        let replay = controller.invoke_sync(
+            quack_agent::policy::CallerPrincipal::FamilyVoice,
+            "canvas.interact",
+            json!({
+                "command": "replay_sound",
+                "session_id": snap.session_id,
+                "round_id": snap.round_id,
+            }),
+        );
+        assert!(replay.ok, "{:?}", replay.output);
+        let replay_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < replay_deadline {
+            ui.poll(
+                &controller,
+                screen,
+                &player,
+                false,
+                true,
+                crate::core::Phase::Listening,
+                Instant::now(),
+            );
+            let _ = player.render_frames(960, 1);
+            let (clues, _, _, _) = ui.game_audio_stats();
+            if clues > clues_after_launch {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (clues_after_replay, _, _, _) = ui.game_audio_stats();
+        assert!(
+            clues_after_replay > clues_after_launch,
+            "replay_sound must replay the animal clue during Phase::Listening"
+        );
     }
 }

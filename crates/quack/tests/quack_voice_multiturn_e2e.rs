@@ -253,6 +253,12 @@ fn test_unarchived_cat_never_substitutes_lion() {
     app.app("sounds");
     app.settle(Duration::from_millis(400));
     let result = app.call("sounds.play", json!({"subject":"cat"}));
+    assert_eq!(result["status"], "cache_miss");
+    assert!(
+        result["create_job"].is_null(),
+        "sounds.play cache_miss must not auto-create by default"
+    );
+    let created = app.call("sounds.play", json!({"subject":"cat","auto_create":true}));
     let mut min_lit = usize::MAX;
     let mut stage_lion = false;
     app.wait(Duration::from_millis(450), |a| {
@@ -281,8 +287,8 @@ fn test_unarchived_cat_never_substitutes_lion() {
         .jobs
         .list(None, Some("sounds.create"))
         .jobs;
-    let substituted = result["status"] != "cache_miss"
-        || result.get("presentation").is_some_and(|v| !v.is_null())
+    let substituted = created["status"] != "cache_miss"
+        || created.get("presentation").is_some_and(|v| !v.is_null())
         || stage_lion;
     let queued = jobs
         .iter()
@@ -508,7 +514,15 @@ fn missing_whale_plays_once_when_installed_without_a_second_provider_prompt() {
     assert!(app.wait(WAIT, |_| !voice.responses().is_empty()));
     let (_, result) = &voice.responses()[0];
     assert_eq!(result["status"], "cache_miss");
-    let job_value = result["create_job"]["job"]["job_id"]
+    assert!(result["create_job"].is_null());
+    voice.push(tool(
+        "create",
+        "sounds",
+        json!({"action":"create","subject":"whale"}),
+    ));
+    assert!(app.wait(WAIT, |_| voice.responses().len() >= 2));
+    let (_, create_res) = &voice.responses()[1];
+    let job_value = create_res["job"]["job_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -580,7 +594,7 @@ fn sound_generated_during_followup_stays_in_background() {
     voice.push(tool(
         "miss",
         "sounds_play",
-        json!({"subject":"wooden whistle"}),
+        json!({"subject":"wooden whistle","auto_create":true}),
     ));
     assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
     let job_id = voice.responses()[0].1["create_job"]["job"]["job_id"]

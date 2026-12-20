@@ -654,6 +654,36 @@ pub fn non_sound_subject_hint(
             let cow_hint = (is_he || !core.is_ascii()).then_some("cow");
             Some(("non_sound_abstract_number", cow_hint))
         }
+        "teddy bear"
+        | "teddy"
+        | "teddybear"
+        | "stuffed bear"
+        | "plush bear"
+        | "דובי"
+        | "הדובי"
+        | "דובון"
+        | "плюшевый мишка"
+        | "плюшевый медведь"
+        | "мишка плюшевый" => Some(("non_sound_plush_toy", Some("bear"))),
+        "doll"
+        | "dolls"
+        | "plush"
+        | "plushie"
+        | "plushies"
+        | "stuffed animal"
+        | "stuffed toy"
+        | "toy"
+        | "toys"
+        | "action figure"
+        | "בובה"
+        | "בובות"
+        | "צעצוע"
+        | "צעצועים"
+        | "кукла"
+        | "куклы"
+        | "игрушка"
+        | "игрушки"
+        | "мягкая игрушка" => Some(("non_sound_abstract_toy", None)),
         "number" | "numbers" | "integer" | "zero" | "one" | "two" | "three" | "four" | "five"
         | "six" | "seven" | "eight" | "nine" | "ten" | "מספר" | "מספרים" | "המספר" | "цифра"
         | "цифры" | "число" | "числа" => Some(("non_sound_abstract_number", None)),
@@ -5575,6 +5605,24 @@ mod tests {
             non_sound_subject_hint("digit", Some("en")),
             Some(("non_sound_abstract_number", None))
         );
+        for (plush, lang) in [
+            ("teddy bear", Some("en")),
+            ("דובי", Some("he")),
+            ("плюшевый мишка", Some("ru")),
+        ] {
+            assert_eq!(
+                non_sound_subject_hint(plush, lang),
+                Some(("non_sound_plush_toy", Some("bear"))),
+                "{plush}"
+            );
+        }
+        for toy in ["doll", "stuffed animal", "plushie", "בובה", "צעצוע", "кукла", "игрушка"] {
+            assert_eq!(
+                non_sound_subject_hint(toy, Some("en")),
+                Some(("non_sound_abstract_toy", None)),
+                "{toy}"
+            );
+        }
         for blocked in [
             "number", "letter", "color", "shape", "מספר", "цифра", "צבע", "42", "٧",
             "number 7", "digit 7", "number seven", "ספרה 7", "מספר 5", "цифра 7",

@@ -866,6 +866,19 @@ impl RuntimeContext {
             .map(|opt| opt.expect("unconditional commit_sound_over_youtube returns Some"))
     }
 
+    /// Atomically fence presentations and stop competing Sound Pack, Ambient, YouTube, and local
+    /// Music playback under `sound_surface_lock` without closing an active Canvas/game session.
+    pub fn stop_competing_media_preserving_canvas(&self) -> (bool, bool, bool, bool) {
+        let _surface_guard = self.sound_surface_lock.lock().unwrap();
+        let _ = self.sessions.begin_presentation();
+        (
+            self.sounds.stop(),
+            self.ambient.stop(),
+            self.youtube.stop(),
+            self.music.stop_local(),
+        )
+    }
+
     /// Atomically fence presentations, stop active Sound Pack playback, and tear down any
     /// Sound Pack-owned ambient bed under `sound_surface_lock` (used by the offline Stop word).
     pub fn stop_sound_for_offline_stop_word(&self) {
@@ -2639,6 +2652,17 @@ impl QuackRuntime {
             self.ctx.home_refresh.notify_one();
         }
         if ok {
+            if canonical_name == "canvas.show"
+                && final_args.get("update_current").and_then(Value::as_bool) != Some(true)
+            {
+                let snap = self.ctx.canvas.snapshot();
+                // Launching a new interactive game or canvas takes clean ownership of the screen
+                // and speaker so active Music/YouTube/Sounds/Ambient never compete with game clues
+                // and the model never needs to pair `media.stop` with `canvas.show`.
+                if snap.active {
+                    let _ = self.ctx.stop_competing_media_preserving_canvas();
+                }
+            }
             self.record_screen_moment_for_tool(&canonical_name, &final_output);
         }
 
@@ -2695,6 +2719,7 @@ impl QuackRuntime {
                     let label = match app {
                         "photos" => "Opened Photo Frame".to_string(),
                         "sounds" => "Opened Sounds Library".to_string(),
+                        "play" => "Opened Games".to_string(),
                         "clock" => "Returned to Clock".to_string(),
                         other => format!("Opened {other}"),
                     };
@@ -4944,7 +4969,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
         let c = ctx.clone();
         add(FunctionTool::new(
             "sounds.play",
-            "Play a sound and full-bleed picture for a subject via strict exact Pack lookup (local cache first, archive re-hydration if evicted, frame-before-audio; auto-queues background creation on clean cache miss).",
+            "Play a sound and full-bleed picture for a subject via strict exact Pack lookup (local cache first, archive re-hydration if evicted, frame-before-audio; returns candidates/cache_miss when missing unless auto_create is explicitly true).",
             move |_tctx, args| {
                 let c = c.clone();
                 async move {
@@ -4991,7 +5016,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let auto_create = args
                         .get("auto_create")
                         .and_then(Value::as_bool)
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     let cur_app = c.settings.get().active_app;
                     let parent_surface = args
                         .get("parent_surface")
@@ -5227,15 +5252,18 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     //      fire-truck) and no qualifier was forced, return `ambiguous_miss` WITHOUT
                     //      wasteful blind generation so the model can immediately play or ask or create.
                     //    - If ZERO close candidates exist (e.g. "cat" when only "lion" exists, or
-                    //      "baby elephant"), auto-enqueue background `sounds.create` right away.
+                    //      "baby elephant"), return `cache_miss` (auto-creating only when
+                    //      `auto_create: true` is explicitly passed).
                     let search_q = match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
                         Some(q) => format!("{subject} {q}"),
                         None => subject.to_string(),
                     };
-                    let close_hits = if qualifier.is_none() {
-                        c.pack_index.find_close_candidates(subject, 12).unwrap_or_default()
+                    let (close_hits, partial_token_only) = if qualifier.is_none() {
+                        c.pack_index
+                            .find_close_candidates_classified(subject, 12)
+                            .unwrap_or_default()
                     } else {
-                        Vec::new()
+                        (Vec::new(), false)
                     };
                     let fts_hits = c
                         .pack_index
@@ -5254,13 +5282,19 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let candidates: Vec<Value> = combined_hits
                         .iter()
                         .map(|h| {
-                            json!({
+                            let mut entry = json!({
                                 "id": h.canonical_id,
                                 "category": h.category,
                                 "title": h.title,
                                 "custom": h.generated,
                                 "variant_labels": h.variant_labels,
-                            })
+                            });
+                            if partial_token_only
+                                && close_hits.iter().any(|c| c.canonical_id == h.canonical_id)
+                            {
+                                entry["match"] = json!("partial_token");
+                            }
+                            entry
                         })
                         .collect();
 
@@ -5269,10 +5303,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     {
                         if let Some(pid) = likely_pack_id
                             && !combined_hits.iter().any(|h| h.canonical_id == pid)
-                            && let Ok(mut hint_hits) = c.pack_index.find_close_candidates(pid, 1)
-                            && let Some(hit) = hint_hits
-                                .drain(..)
-                                .find(|h| h.canonical_id == pid)
+                            && let Ok(Some(hit)) =
+                                c.pack_index.resolve_sound_request(pid, None, Some(&lang))
+                            && hit.local_cached
                         {
                             combined_hits.insert(0, hit);
                         }
@@ -5304,7 +5337,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }));
                     }
 
-                    if !close_hits.is_empty() && qualifier.is_none() {
+                    if !close_hits.is_empty() && qualifier.is_none() && !partial_token_only {
                         return Ok(json!({
                             "status": "ambiguous_miss",
                             "cache_hit": false,
@@ -5320,7 +5353,9 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }));
                     }
 
-                    // Clean cache miss with zero close candidates: auto-enqueue background `sounds.create`.
+                    // Clean cache miss (or partial single-word token overlap on a multi-word
+                    // request): only enqueue background `sounds.create` when explicitly opted in
+                    // via `auto_create: true`.
                     let create_job = if auto_create {
                         c.sounds_pipeline
                             .enqueue_create_with_metadata(
@@ -5352,8 +5387,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
 
                     let hint = if create_job.is_some() {
                         "Exact subject not installed; background creation is already queued in create_job. Review `candidates` (and `available_packs`): if one is genuinely similar, briefly say you don't have the requested sound yet and are creating it, explain why that installed pack is similar, and call sounds(action=\"play\") for it; otherwise say sit tight while you create it and you'll tell them when it's done."
+                    } else if partial_token_only {
+                        "Exact subject not installed; `candidates` matched only one word of the multi-word request (for example 'sea lion' matching 'lion' or 'tiger gate' matching 'tiger'). NEVER auto-play a different animal or sound — briefly ask whether they meant one of these candidates or wanted a new pack created."
                     } else {
-                        "Exact subject not installed. Call sounds.create before acknowledging generation; optionally pick a genuinely similar pack from `candidates` and explain why."
+                        "Exact subject not installed (auto_create is off by default). Do NOT auto-create on uncertain or garbled requests. Review `candidates` (and `available_packs`): if an installed pack matches or is likely what the speaker meant, play it or ask briefly. Only call sounds.create explicitly when the user clearly asked for a specific real-world sound that is missing from the library."
                     };
                     Ok(json!({
                         "status": "cache_miss",
@@ -5380,7 +5417,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                 "lang": { "type": "string", "description": "Optional language tag for localized display title (e.g. en, he, ru)." },
                 "ambient_bed": { "type": "string", "description": "Optional continuous ambient soundscape layered under the sound at -10 dB (e.g. rain, ocean, fireplace, brown_noise)." },
                 "parent_surface": { "type": "string", "description": "Origin surface to restore on sounds.close (e.g. sounds, clock)." },
-                "auto_create": { "type": "boolean", "description": "Auto-enqueue background sounds.create on cache miss (default true)." }
+                "auto_create": { "type": "boolean", "description": "Auto-enqueue background sounds.create on cache miss (default false)." }
             },
             "required": ["subject"]
         })));
@@ -12258,7 +12295,8 @@ mod tests {
         assert_eq!(end.output["resume_token_cleared"], true);
         assert!(rt.ctx.effective_resume_token().is_none());
 
-        // 4. sounds.play("cat") NEVER substitutes "lion" and auto-enqueues cat creation!
+        // 4. sounds.play("cat") NEVER substitutes "lion" and does NOT auto-create by default;
+        //    explicit `auto_create: true` still enqueues cat creation.
         let cat = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
@@ -12268,7 +12306,18 @@ mod tests {
             .await;
         assert!(cat.ok, "{:?}", cat.output);
         assert_eq!(cat.output["status"], "cache_miss");
-        assert!(cat.output["create_job"]["job"]["job_id"].is_string());
+        assert!(cat.output["create_job"].is_null());
+
+        let cat_create = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds_play",
+                json!({ "subject": "cat", "auto_create": true }),
+            )
+            .await;
+        assert!(cat_create.ok, "{:?}", cat_create.output);
+        assert_eq!(cat_create.output["status"], "cache_miss");
+        assert!(cat_create.output["create_job"]["job"]["job_id"].is_string());
 
         // 5. sounds.play from Sounds Grid + sounds.close returns cleanly to "sounds", NOT "clock"!
         let _ = rt.ctx.settings.set_active_app("sounds");
@@ -13903,7 +13952,10 @@ mod tests {
             .await;
         assert!(res.ok, "{:?}", res.output);
         assert_eq!(res.output["status"], "cache_miss");
-        assert!(res.output["create_job"].is_object());
+        assert!(
+            res.output["create_job"].is_null(),
+            "sounds.play cache_miss must not auto-create by default"
+        );
         let avail: Vec<&str> = res.output["available_packs"]
             .as_array()
             .expect("available_packs array on cache_miss")
@@ -13916,6 +13968,17 @@ mod tests {
             rt.ctx.sounds.active().is_none(),
             "cache_miss must never silently substitute an active sound"
         );
+
+        let opt_in = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "capybara", "lang": "he", "auto_create": true }),
+            )
+            .await;
+        assert!(opt_in.ok, "{:?}", opt_in.output);
+        assert_eq!(opt_in.output["status"], "cache_miss");
+        assert!(opt_in.output["create_job"].is_object());
     }
 
     #[tokio::test]
@@ -16686,6 +16749,68 @@ mod tests {
             cands.iter().any(|c| c["id"] == "dump-truck" && c["category"] == "vehicles"),
             "expected dump-truck in structured candidates: {cands:?}"
         );
+
+        // 1b. Compound multi-word animals ("sea lion", "sea horse", "guinea pig") whose second
+        //     word matches an installed pack MUST return `cache_miss` (NEVER `ambiguous_miss`)
+        //     with `"match": "partial_token"` and `create_job: null` so the model asks instead of
+        //     auto-substituting `lion`/`horse`/`pig` or auto-creating a spurious pack.
+        for (pack_id, title) in [("lion", "Lion"), ("horse", "Horse"), ("pig", "Pig")] {
+            rt.ctx.sounds.register_pack(SoundPackEntry {
+                id: pack_id.into(),
+                subject: pack_id.into(),
+                title: title.into(),
+                titles: BTreeMap::from([("en".into(), title.into())]),
+                category: Some("animals".into()),
+                visual_path: format!("packs/{pack_id}/img1.jpg"),
+                images: vec![crate::state::SoundImage::new(
+                    format!("{pack_id}-img-1"),
+                    format!("packs/{pack_id}/img1.jpg"),
+                )],
+                takes: vec![crate::state::SoundTake::new(
+                    format!("{pack_id}-take-1"),
+                    format!("packs/{pack_id}/t1.wav"),
+                )],
+                ..Default::default()
+            });
+            rt.ctx
+                .pack_index
+                .upsert(&crate::pack_index::PackRecord {
+                    canonical_id: pack_id.into(),
+                    subject: pack_id.into(),
+                    title: title.into(),
+                    aliases_en: pack_id.into(),
+                    category: "animals".into(),
+                    local_path: Some(format!("packs/{pack_id}")),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for (compound, expected_partial) in [
+            ("sea lion", "lion"),
+            ("sea horse", "horse"),
+            ("guinea pig", "pig"),
+        ] {
+            let res = rt
+                .invoke(
+                    CallerPrincipal::FamilyVoice,
+                    "sounds.play",
+                    json!({ "subject": compound, "lang": "en" }),
+                )
+                .await;
+            assert!(res.ok, "{compound}: {:?}", res.output);
+            assert_eq!(
+                res.output["status"], "cache_miss",
+                "{compound} must return cache_miss, never ambiguous_miss: {:?}",
+                res.output
+            );
+            assert!(res.output["create_job"].is_null());
+            let cs = res.output["candidates"].as_array().unwrap();
+            assert!(
+                cs.iter()
+                    .any(|c| c["id"] == expected_partial && c["match"] == "partial_token"),
+                "{compound} should tag {expected_partial} as partial_token: {cs:?}"
+            );
+        }
 
         // 2. Variant-label photo jump: asking for "Golden Retriever" jumps straight to photo index 1 in `dog`!
         rt.ctx.sounds.register_pack(SoundPackEntry {

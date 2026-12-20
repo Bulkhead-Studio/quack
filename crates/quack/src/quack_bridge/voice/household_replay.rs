@@ -3128,21 +3128,26 @@ async fn a_delayed_drain_cannot_finish_the_next_speakers_stream() {
             channels: 1,
         }))
     };
-    let slot = Arc::new(Mutex::new(Some(open())));
+    let shared_streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slot = Arc::new(Mutex::new(VoiceStreamSlot::new(shared_streams.clone())));
+    assert!(slot.lock().unwrap().install(open()));
+    assert_eq!(shared_streams.load(Ordering::Acquire), 1);
     let cancel = Arc::new(AtomicBool::new(true));
     let retire = drain_voice_audio(slot.clone(), player.clone(), cancel, None);
 
     // The old drain was scheduled but hasn't been polled yet.
     let current = open();
-    slot.lock()
-        .unwrap()
-        .replace(current.clone())
-        .unwrap()
-        .abort();
+    assert!(slot.lock().unwrap().install(current.clone()));
     retire.await;
+    assert_eq!(
+        shared_streams.load(Ordering::Acquire),
+        1,
+        "a retired drain must not clear voice_audio_streams owned by the replacement stream"
+    );
     assert!(
         slot.lock()
             .unwrap()
+            .clone_stream()
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, &current))
     );

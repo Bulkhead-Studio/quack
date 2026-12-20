@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use audio::{Clip, Player, SourceId, Stream, StreamFormat};
+use audio::{Clip, Player, SourceId, StreamFormat};
 use quack_agent::calendar_ical::CalendarService;
 use quack_agent::cloud_media::{ChainedAudioProvider, ChainedVisualProvider};
 use quack_agent::home_ha::HttpHomeAssistantAdapter;
@@ -127,7 +127,7 @@ pub(crate) struct UiDirtyWake {
 }
 
 impl UiDirtyWake {
-    fn new(initial_dirty: bool) -> Self {
+    pub(crate) fn new(initial_dirty: bool) -> Self {
         Self {
             dirty: Arc::new(AtomicBool::new(initial_dirty)),
             wake_pending: Arc::new(AtomicBool::new(false)),
@@ -252,7 +252,8 @@ pub struct QuackApplianceController {
     #[cfg(test)]
     pub(crate) before_airplay_teardown_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     music_native_player: Mutex<Option<Arc<crate::music::NativeAudioPlayer>>>,
-    voice_speaking: Arc<AtomicBool>,
+    pub(crate) voice_speaking: Arc<AtomicBool>,
+    pub(crate) voice_audio_streams: Arc<std::sync::atomic::AtomicUsize>,
     game_audio_active: AtomicBool,
     voice_in_conversation: AtomicBool,
     live_turns: Arc<Mutex<usize>>,
@@ -741,6 +742,7 @@ impl QuackApplianceController {
             wake_enroll: Arc::new(Mutex::new(None)),
             wake_toast: Arc::new(Mutex::new(None)),
             voice_speaking: Arc::new(AtomicBool::new(false)),
+            voice_audio_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             game_audio_active: AtomicBool::new(false),
             voice_in_conversation: AtomicBool::new(false),
             live_turns: Arc::new(Mutex::new(0)),
@@ -1512,6 +1514,12 @@ impl QuackApplianceController {
         self.voice_speaking.load(Ordering::Acquire)
     }
 
+    /// True ONLY while at least one voice assistant spoken TTS audio stream is actively
+    /// playing/draining to the speaker (false during `Phase::Listening` and idle).
+    pub fn is_voice_audio_playing(&self) -> bool {
+        self.voice_audio_streams.load(Ordering::Acquire) > 0
+    }
+
     pub fn runtime(&self) -> &Arc<QuackRuntime> {
         &self.runtime
     }
@@ -1724,6 +1732,10 @@ impl QuackApplianceController {
 
     pub(crate) fn ui_dirty_flag(&self) -> Arc<AtomicBool> {
         self.ui_dirty.dirty_flag()
+    }
+
+    pub(crate) fn ui_dirty_wake(&self) -> UiDirtyWake {
+        self.ui_dirty.clone()
     }
 
     pub(crate) fn screensaver_syncing(&self) -> bool {

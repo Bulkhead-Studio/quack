@@ -853,13 +853,26 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
         query: &str,
         limit: usize,
     ) -> Result<Vec<PackSearchHit>, String> {
+        Ok(self.find_close_candidates_classified(query, limit)?.0)
+    }
+
+    /// Returns `(hits, partial_token_only)`. When `partial_token_only` is `true`, every hit came
+    /// solely from matching one substantive word of a multi-word query (e.g. `"sea lion"` ->
+    /// `lion` or `"tiger gate"` -> `tiger`); callers MUST treat those as clarification-only
+    /// `cache_miss` suggestions and NEVER auto-substitute them via `ambiguous_miss`.
+    pub fn find_close_candidates_classified(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<(Vec<PackSearchHit>, bool), String> {
         let q_norm = normalize_exact_phrase(query);
         if q_norm.chars().count() < 2 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
         let records = self.list_all_records()?;
         let mut hits: Vec<(bool, u64, PackRecord)> = Vec::new();
+        let mut partial_token_only = false;
         for rec in &records {
             if rec.local_path.is_none() {
                 continue;
@@ -885,6 +898,77 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
             });
             if matched {
                 hits.push((rec.pinned, rec.last_played_at, rec.clone()));
+            }
+        }
+        // Multi-word partial-token fallback (e.g. "tiger gate" -> `tiger`, "sea lion" -> `lion`):
+        // when all-token matching finds nothing on a >= 2 word query, match any substantive
+        // non-stopword token directly against an installed pack's exact subject/title/alias token.
+        // Marked `partial_token_only = true` so `sounds.play` surfaces clarification-only
+        // `cache_miss` candidates instead of auto-substituting a different animal via `ambiguous_miss`.
+        if hits.is_empty() && q_tokens.len() >= 2 {
+            let substantive: Vec<&str> = q_tokens
+                .iter()
+                .copied()
+                .filter(|qt| {
+                    let min_len = if qt.is_ascii() { 3 } else { 2 };
+                    qt.chars().count() >= min_len
+                        && !matches!(
+                            *qt,
+                            "the"
+                                | "and"
+                                | "for"
+                                | "with"
+                                | "sound"
+                                | "sounds"
+                                | "noise"
+                                | "noises"
+                                | "voice"
+                                | "animal"
+                                | "like"
+                                | "make"
+                                | "makes"
+                                | "play"
+                                | "hear"
+                                | "צליל"
+                                | "צלילים"
+                                | "קול"
+                                | "קולות"
+                                | "חיה"
+                                | "של"
+                                | "איך"
+                                | "עושה"
+                                | "звук"
+                                | "звуки"
+                                | "голос"
+                                | "животное"
+                                | "как"
+                                | "делает"
+                        )
+                })
+                .collect();
+            if !substantive.is_empty() {
+                for rec in &records {
+                    if rec.local_path.is_none() {
+                        continue;
+                    }
+                    let exact_names = [
+                        normalize_exact_phrase(&rec.subject),
+                        normalize_exact_phrase(&rec.title),
+                        normalize_exact_phrase(&rec.aliases_en),
+                        normalize_exact_phrase(&rec.aliases_he),
+                        normalize_exact_phrase(&rec.aliases_ru),
+                    ];
+                    let token_matched = exact_names.iter().any(|h| {
+                        h.split_whitespace()
+                            .any(|w| substantive.iter().any(|qt| w == *qt))
+                    });
+                    if token_matched {
+                        hits.push((rec.pinned, rec.last_played_at, rec.clone()));
+                    }
+                }
+                if !hits.is_empty() && substantive.len() > 1 {
+                    partial_token_only = true;
+                }
             }
         }
         // Bounded 1-edit ASR sibilant-bleed / typo fallback strictly for non-ASCII single-word
@@ -932,7 +1016,10 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
             (b.0, b.1, a.2.title.to_lowercase()).cmp(&(a.0, a.1, b.2.title.to_lowercase()))
         });
         hits.truncate(limit.clamp(1, 24));
-        Ok(hits.into_iter().map(|(_, _, r)| record_to_hit(r)).collect())
+        Ok((
+            hits.into_iter().map(|(_, _, r)| record_to_hit(r)).collect(),
+            partial_token_only,
+        ))
     }
 
     /// Compact category counts + recent/custom highlights for ~80-token prompt injection.
@@ -2149,6 +2236,20 @@ duration_ms = 4200
         assert!(tids.contains(&"dump-truck") && tids.contains(&"fire-truck"), "{tids:?}");
         let cat_cands = idx.find_close_candidates("cat", 12).unwrap();
         assert!(cat_cands.is_empty(), "cat must NEVER match lion via tags: {cat_cands:?}");
+
+        // Multi-word partial-token fallback: "lion gate" surfaces `lion` classified as
+        // `partial_token_only = true` (clarification-only, never auto-substituted), whereas
+        // all-token matches like "truck" have `partial_token_only = false`.
+        let (truck_hits, truck_partial) = idx.find_close_candidates_classified("truck", 12).unwrap();
+        assert!(!truck_hits.is_empty() && !truck_partial);
+        let (lion_bleed, lion_partial) =
+            idx.find_close_candidates_classified("lion gate", 12).unwrap();
+        assert!(
+            lion_partial && lion_bleed.iter().any(|m| m.canonical_id == "lion"),
+            "multi-word bleed must surface exact subject token as partial_token_only: {lion_bleed:?}"
+        );
+        let stop_only = idx.find_close_candidates("play sound", 12).unwrap();
+        assert!(stop_only.is_empty(), "stop-words alone must not match: {stop_only:?}");
 
         // Legacy v2 SQLite DB migrates cleanly to v3 columns without data loss.
         let dir = tempfile::tempdir().unwrap();

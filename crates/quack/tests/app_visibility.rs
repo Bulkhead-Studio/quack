@@ -4,7 +4,9 @@
 //! Query the actual item tree, including the elements Slint has made invisible.
 #![cfg(feature = "qa")]
 
-use std::{ops::ControlFlow, rc::Rc, time::Duration};
+use std::{ops::ControlFlow, rc::Rc, sync::Mutex, time::Duration};
+
+static SLINT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use quack::ui::sw::{CompanionWindow, MintDevice, MintRoom, SoundPackTile};
 use i_slint_backend_testing::{ElementHandle, ElementRoot, init_no_event_loop, mock_elapsed_time};
@@ -64,6 +66,7 @@ fn touch(screen: &CompanionWindow, points: &[(f32, f32)]) {
 
 #[test]
 fn hidden_page_contents_unmount_and_return_with_their_state() {
+    let _guard = SLINT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     init_no_event_loop();
     let screen = screen_with_back_route();
     screen.window().set_size(PhysicalSize::new(1280, 800));
@@ -158,6 +161,7 @@ fn first_row_y(screen: &CompanionWindow, name: &str) -> f32 {
 
 #[test]
 fn home_rows_leave_clock_and_return_at_the_same_scroll() {
+    let _guard = SLINT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     init_no_event_loop();
     let mut retained = Vec::new();
     for (width, height) in [(1280, 800), (800, 1280)] {
@@ -229,4 +233,53 @@ fn home_rows_leave_clock_and_return_at_the_same_scroll() {
         settle(&screen, "QuackMintHomeApp");
     }
     assert!(retained.is_empty(), "Clock retained retired rows: {retained:?}");
+}
+
+#[test]
+fn games_launcher_tile_opens_play_library_in_landscape_and_portrait() {
+    let _guard = SLINT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_no_event_loop();
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        for (ha_configured, cameras_available) in [
+            (true, true),
+            (true, false),
+            (false, true),
+            (false, false),
+        ] {
+            let screen = screen_with_back_route();
+            screen.window().set_size(PhysicalSize::new(width, height));
+            screen.set_page("home".into());
+            screen.set_apps_layout("grid".into());
+            screen.set_ha_configured(ha_configured);
+            screen.set_cameras_available(cameras_available);
+            screen.show().unwrap();
+            for _ in 0..25 {
+                tick(16);
+                let _ = screen.get_orient_settle_progress();
+            }
+            tap_element(
+                &screen,
+                ElementHandle::find_by_accessible_label(&screen, "Apps")
+                    .next()
+                    .expect("Apps dock button"),
+            );
+            assert_eq!(screen.get_page(), "apps");
+            settle(&screen, "QuackAppsLauncher");
+            tap_element(
+                &screen,
+                ElementHandle::find_by_accessible_label(&screen, "Games")
+                    .next()
+                    .expect("missing launcher tile Games"),
+            );
+            assert_eq!(
+                screen.get_page(),
+                "play",
+                "tapping Games in Apps launcher must open play page ({width}x{height}, ha={ha_configured}, cam={cameras_available})"
+            );
+            settle(&screen, "QuackPlayLibrary");
+            let mounted = items(&screen, "QuackPlayLibrary");
+            assert_eq!(mounted.len(), 1, "QuackPlayLibrary must mount cleanly");
+            assert!(mounted[0].is_visible(), "QuackPlayLibrary must be visible");
+        }
+    }
 }

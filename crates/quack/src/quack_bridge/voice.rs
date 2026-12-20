@@ -505,13 +505,17 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
         let status = output.get("status").and_then(Value::as_str).unwrap_or("");
         let ok_not_false = output.get("ok").and_then(Value::as_bool) != Some(false)
             && output.get("error").is_none();
-        let reply_lang = output
+        let explicit_reply_lang = output
             .get("reply_lang")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reply_lang = explicit_reply_lang
+            .as_deref()
             .unwrap_or("en")
             .to_string();
+        let mut localized_sound_title: Option<String> = None;
         let computed_lead_in = if ok_not_false
             && matches!(status, "playing" | "replaying" | "playing_alternate")
         {
@@ -529,6 +533,19 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
                     .next()
                     .unwrap_or("en")
                     .to_ascii_lowercase();
+                // Only rewrite `presentation.title` from `titles` when `reply_lang` was explicitly
+                // resolved for this turn — never overwrite with English fallback or raw `pack_id`.
+                if let Some(ref explicit) = explicit_reply_lang
+                    && let Some(titles) = pres.get("titles").and_then(Value::as_object)
+                    && let Some(matched) = titles
+                        .get(explicit.as_str())
+                        .or_else(|| titles.get(base_lang.as_str()))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    localized_sound_title = Some(matched.to_string());
+                }
                 let localized_title = pres
                     .get("titles")
                     .and_then(Value::as_object)
@@ -558,6 +575,9 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
             obj.insert("lead_in".to_string(), Value::String(lead_in));
         }
         if let Some(pres) = output.get_mut("presentation").and_then(Value::as_object_mut) {
+            if let Some(title) = localized_sound_title {
+                pres.insert("title".to_string(), Value::String(title));
+            }
             for key in [
                 "subtitle",
                 "visual_path",
@@ -595,11 +615,104 @@ fn has_sanitized_user_speech(runtime: &quack_agent::tools::QuackRuntime, heard: 
         .is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Mutex-serialized per-session owner of both the active TTS `audio::Stream` and its
+/// contribution to `controller.voice_audio_streams`. Keeping `stream`, `playing`, and `cancelled`
+/// under one mutex makes concurrent `install` vs `abort_and_clear` vs `clear_if_same` races (and
+/// refcount underflow/leak across overlapping voice sessions) structurally impossible.
+pub(super) struct VoiceStreamSlot {
+    stream: Option<Arc<audio::Stream>>,
+    playing: bool,
+    cancelled: bool,
+    shared: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl VoiceStreamSlot {
+    pub(super) fn new(shared: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self {
+            stream: None,
+            playing: false,
+            cancelled: false,
+            shared,
+        }
+    }
+
+    pub(super) fn is_none(&self) -> bool {
+        self.stream.is_none()
+    }
+
+    pub(super) fn is_some(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    pub(super) fn clone_stream(&self) -> Option<Arc<audio::Stream>> {
+        self.stream.clone()
+    }
+
+    pub(super) fn install(&mut self, st: Arc<audio::Stream>) -> bool {
+        if self.cancelled {
+            st.abort();
+            return false;
+        }
+        if let Some(prev) = self.stream.replace(st) {
+            prev.abort();
+        }
+        if !self.playing {
+            self.playing = true;
+            self.shared.fetch_add(1, Ordering::AcqRel);
+        }
+        true
+    }
+
+    pub(super) fn abort_and_clear(&mut self, mark_cancelled: bool) {
+        if mark_cancelled {
+            self.cancelled = true;
+        }
+        if let Some(st) = self.stream.take() {
+            st.abort();
+        }
+        self.clear_playing();
+    }
+
+    pub(super) fn clear_if_same(&mut self, drained: &Arc<audio::Stream>) {
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, drained))
+        {
+            self.stream.take();
+            self.clear_playing();
+        }
+    }
+
+    pub(super) fn clear_if_none(&mut self) {
+        if self.stream.is_none() {
+            self.clear_playing();
+        }
+    }
+
+    pub(super) fn clear_playing(&mut self) {
+        if self.playing {
+            self.playing = false;
+            self.shared.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for VoiceStreamSlot {
+    fn drop(&mut self) {
+        self.clear_playing();
+    }
+}
+
 fn abort_active_voice_playback(
     audio_drain_task: &mut Option<tokio::task::JoinHandle<()>>,
     audio_drain_rx: &mut Option<tokio::sync::oneshot::Receiver<()>>,
     audio_feeder: &mut Option<VoiceAudioFeeder>,
-    stream_bg: &Arc<Mutex<Option<Arc<audio::Stream>>>>,
+    stream_bg: &Arc<Mutex<VoiceStreamSlot>>,
 ) {
     if let Some(handle) = audio_drain_task.take() {
         handle.abort();
@@ -609,9 +722,7 @@ fn abort_active_voice_playback(
         feeder.tx.take();
         feeder.task.abort();
     }
-    if let Some(st) = stream_bg.lock().unwrap().take() {
-        st.abort();
-    }
+    stream_bg.lock().unwrap().abort_and_clear(false);
 }
 
 // Keep live transcript snapshots small even when a provider sends a very long reply.
@@ -651,28 +762,38 @@ impl TurnReplyLanguage {
         locale: &quack_agent::state::LocaleConfig,
         session_language: Option<&str>,
     ) -> Option<String> {
+        let has_explicit_lang_arg = args.get("lang").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
         let arg_lang = args["lang"].as_str().and_then(|tag| {
-            let tag = tag.trim();
+            let norm = quack_agent::state::normalize_lang_tag(tag);
+            if norm.is_empty() {
+                return None;
+            }
             locale
                 .spoken_languages
                 .iter()
-                .find(|lang| lang.as_str() == tag)
+                .find(|lang| lang.as_str() == norm)
                 .cloned()
         });
         let session_lang = session_language
             .filter(|lang| locale.spoken_languages.iter().any(|known| known.as_str() == *lang))
             .map(str::to_owned);
-        // Current-turn script evidence wins immediately. Otherwise, an explicit non-English
-        // `args["lang"]` overrides an English prior session tag (so switching English -> Hebrew
-        // before `InputTranscript` arrives keeps Hebrew), while a prior non-English household
-        // session tag still beats the model's default `"en"` guess.
+        // Current-turn script evidence wins immediately. Otherwise:
+        // - Any explicit non-English `args["lang"]` (normalized, e.g. `"ru-RU"` -> `"ru"`)
+        //   overrides ANY prior session tag so `he <-> ru` switches immediately before
+        //   `InputTranscript` arrives.
+        // - When `args["lang"]` is absent (tools without a `lang` parameter such as `clock_now`,
+        //   `timer`, `weather`, `home_control`) and no current-turn transcript has arrived yet in
+        //   a multilingual household, return `None` instead of forcing a stale prior-turn
+        //   `session_lang` cue over the user's live audio.
+        // - When `args["lang"]` is the model's default `"en"` guess, a prior non-English session
+        //   tag still holds until English words arrive.
         self.resolve(heard, locale)
             .map(str::to_owned)
             .or_else(|| {
-                if session_lang.as_deref() == Some("en")
-                    && arg_lang.as_deref().is_some_and(|lang| lang != "en")
-                {
+                if arg_lang.as_deref().is_some_and(|lang| lang != "en") {
                     arg_lang.clone()
+                } else if !has_explicit_lang_arg && locale.spoken_languages.len() > 1 {
+                    None
                 } else {
                     session_lang.or(arg_lang)
                 }
@@ -828,6 +949,18 @@ impl TurnToolLoopGuard {
     /// not blocked behind `already_in_progress`.
     fn cancel_pending_launch(&mut self, tool: &str, args: &Value) {
         self.record_launch_outcome(tool, args, false);
+    }
+
+    /// True if `canvas.show` has already been admitted in this provider turn.
+    fn has_canvas_launch(&self) -> bool {
+        self.launches.contains_key("canvas.show")
+    }
+
+    /// Clear prior `media.stop` deduplication when genuine new user speech arrives in the same
+    /// provider turn so a follow-up `"stop"` (e.g. after `[media.stop, canvas.show]` launched a
+    /// game from the Music screen) is never blocked as `already_applied`.
+    fn clear_media_stop_dedupe(&mut self) {
+        self.committed_ok.retain(|k, _| k.0 != "media.stop");
     }
 
     /// Return an honest receipt for an already committed, pending, failed, or excess call.
@@ -1762,7 +1895,7 @@ pub struct LiveVoiceTurnHandle {
     pub(super) local_barge_in: Arc<AtomicBool>,
     pub(super) barge_in_pace_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) barge_in_wake: Arc<tokio::sync::Notify>,
-    pub(super) voice_stream: Arc<Mutex<Option<Arc<Stream>>>>,
+    pub(super) voice_stream: Arc<Mutex<VoiceStreamSlot>>,
     pub(super) dropped_pcm_frames: Arc<AtomicU64>,
     pub(super) user_pcm_admitted: Arc<AtomicBool>,
     /// Final turn outcome for online wake-word adaptation:
@@ -2129,9 +2262,7 @@ impl LiveVoiceTurnHandle {
         self.cancel_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
         controller.runtime().ctx.clear_resume_token();
-        if let Some(stream) = self.voice_stream.lock().unwrap().take() {
-            stream.abort();
-        }
+        self.voice_stream.lock().unwrap().abort_and_clear(true);
         controller.clear_voice_tool_pill();
         controller.mark_ui_dirty();
         log::info!(
@@ -2167,9 +2298,7 @@ impl LiveVoiceTurnHandle {
         self.cancel_memory_capture();
         self.cancel_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
-        if let Some(stream) = self.voice_stream.lock().unwrap().take() {
-            stream.abort();
-        }
+        self.voice_stream.lock().unwrap().abort_and_clear(true);
         controller.mark_ui_dirty();
         log::info!(
             event = "quack_voice_idle_closed",
@@ -2194,9 +2323,7 @@ impl LiveVoiceTurnHandle {
         }
         self.barge_in_wake.notify_one();
         controller.voice_sound_boundary.store(0, Ordering::Release);
-        if let Some(stream) = self.voice_stream.lock().unwrap().take() {
-            stream.abort();
-        }
+        self.voice_stream.lock().unwrap().abort_and_clear(false);
         controller.mark_ui_dirty();
         log::info!(
             event = "quack_voice_local_barge_in",
@@ -2613,7 +2740,9 @@ impl QuackApplianceController {
         let barge_in_pace_bg = Arc::clone(&barge_in_pace_bytes);
         let barge_in_wake = Arc::new(tokio::sync::Notify::new());
         let barge_in_wake_bg = Arc::clone(&barge_in_wake);
-        let voice_stream: Arc<Mutex<Option<Arc<Stream>>>> = Arc::new(Mutex::new(None));
+        let voice_stream = Arc::new(Mutex::new(VoiceStreamSlot::new(Arc::clone(
+            &self.voice_audio_streams,
+        ))));
         let dropped_pcm_frames = Arc::new(AtomicU64::new(0));
         let user_pcm_admitted = Arc::new(AtomicBool::new(false));
         let wake_outcome = Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -3817,6 +3946,10 @@ impl QuackApplianceController {
             let mut sound_job: Option<PendingSoundJob> = None;
             let mut succeeded_domain_tool_in_turn = false;
             let mut media_stop_succeeded_turn: Option<u64> = None;
+            let mut media_stop_done_rx: Option<tokio::sync::watch::Receiver<bool>> = None;
+            let mut canvas_show_done_rx: Option<tokio::sync::watch::Receiver<bool>> = None;
+            let mut user_utterance_gen: u64 = 0;
+            let mut canvas_show_gen: Option<u64> = None;
             let mut pending_not_addressed_calls: Vec<PendingNotAddressedCall> = Vec::new();
             let mut pending_not_addressed_audio: Vec<Vec<u8>> = Vec::new();
             let mut pending_not_addressed_captions: Vec<String> = Vec::new();
@@ -4143,10 +4276,17 @@ impl QuackApplianceController {
                             let now = tokio::time::Instant::now();
                             pending_sound_release_cap
                                 .get_or_insert_with(|| now + Duration::from_millis(5_000));
-                            // Leave room for the handoff inside the three-second interaction
-                            // budget. A real lead-in caption still extends the deadline below.
+                            // Grok generates warm live agentic intros (`sound::MAX_WAIT = 3_200 ms`)
+                            // inside the five-second cap; keep the tighter 2_400 ms budget for
+                            // Codex/modular/silent providers so silent fallbacks never add 1 s lag.
+                            let sound_release_ms =
+                                if session.backend_name() == "xai-grok-realtime-ws" {
+                                    3_400
+                                } else {
+                                    2_400
+                                };
                             pending_sound_release_deadline
-                                .get_or_insert_with(|| now + Duration::from_millis(2_400));
+                                .get_or_insert_with(|| now + Duration::from_millis(sound_release_ms));
                         }
                         if close_on_terminal_turn
                             && silent_ack_request_end.is_some()
@@ -4741,6 +4881,7 @@ impl QuackApplianceController {
                         silent_ack_close_deadline = None;
                         audio_drain_rx = None;
                         audio_drain_task = None;
+                        stream_bg.lock().unwrap().clear_if_none();
                         if !last_assistant_output.is_empty() {
                             last_assistant_playback_ended_at = Some(Instant::now());
                         }
@@ -4755,6 +4896,9 @@ impl QuackApplianceController {
                         prefetcher.reset();
                         post_tool_stray_fence.start_window(Instant::now());
                         capture_bg.lock().unwrap().arm_after_playback();
+                        if audio_feeder.is_none() && audio_drain_rx.is_none() {
+                            stream_bg.lock().unwrap().clear_if_none();
+                        }
                         let had_assistant_playback = speaking_notified;
                         speaking_notified = false;
                         if had_assistant_playback && !last_assistant_output.is_empty() {
@@ -5202,10 +5346,17 @@ impl QuackApplianceController {
                             let lang = if late {
                                 completed.reply_lang.as_deref()
                             } else {
+                                let fallback_session = if !locale.follow_spoken_language
+                                    || locale.spoken_languages.len() <= 1
+                                {
+                                    last_session_reply_lang.as_deref()
+                                } else {
+                                    None
+                                };
                                 reply_language
                                     .resolved()
                                     .or(completed.reply_lang.as_deref())
-                                    .or(last_session_reply_lang.as_deref())
+                                    .or(fallback_session)
                             };
                             set_tool_reply_language(&mut completed.res.output, lang);
                             let flush_immediately = completed.res.tool == "media.stop";
@@ -5525,6 +5676,9 @@ impl QuackApplianceController {
                                     saw_input_transcript_bg.store(true, Ordering::Release);
                                     barge_in_fence_until_input = false;
                                     if !trailing_same_utterance {
+                                        user_utterance_gen = user_utterance_gen.wrapping_add(1);
+                                        canvas_show_gen = None;
+                                        tool_loop_guard.clear_media_stop_dedupe();
                                         media_stop_succeeded_turn = None;
                                         youtube_play_hold_deadline = None;
                                         silent_ack_close_deadline = None;
@@ -5548,6 +5702,14 @@ impl QuackApplianceController {
                             dialogue(DialogueUpdate::Heard(safe_heard));
                         }
                         Ok(Some(VoiceEvent::InputSpeechStarted)) => {
+                            if canvas_show_gen.is_some()
+                                || media_stop_succeeded_turn == Some(provider_turn)
+                            {
+                                user_utterance_gen = user_utterance_gen.wrapping_add(1);
+                                silent_ack_uttr_finalized = true;
+                                canvas_show_gen = None;
+                                tool_loop_guard.clear_media_stop_dedupe();
+                            }
                             if runtime.ctx.sessions.is_turn_current(turn_id)
                                 && !turn_complete_pending
                             {
@@ -5787,6 +5949,9 @@ impl QuackApplianceController {
                                         silent_ack_uttr_finalized = true;
                                         silent_ack_request_end = Some(heard.len());
                                     } else {
+                                        user_utterance_gen = user_utterance_gen.wrapping_add(1);
+                                        canvas_show_gen = None;
+                                        tool_loop_guard.clear_media_stop_dedupe();
                                         media_stop_succeeded_turn = None;
                                         youtube_play_hold_deadline = None;
                                         silent_ack_close_deadline = None;
@@ -6623,6 +6788,44 @@ impl QuackApplianceController {
                                 settle_pending_not_addressed_if_ready!();
                                 continue;
                             }
+                            // Guard against a model pairing `[canvas.show, media.stop]` in the
+                            // same utterance (e.g. launching a game while Music is playing):
+                            // `canvas.show` already stops competing Music/YouTube/Sounds/Ambient,
+                            // whereas running `media.stop` right after `canvas.show` would call
+                            // `c.canvas.close()` and immediately kill the game that just opened.
+                            // Scoped strictly to `user_utterance_gen` so trailing ASR extensions
+                            // of the same launch utterance still preserve Canvas while any new
+                            // user utterance (`"stop"`, even before `TurnComplete` or while
+                            // `canvas.show` is in flight) invalidates preservation cleanly.
+                            let same_batch_canvas = tool_loop_guard.has_canvas_launch()
+                                && canvas_show_gen == Some(user_utterance_gen);
+                            if canonical_tool == "media.stop" && same_batch_canvas {
+                                let (stopped_sound, stopped_ambient, stopped_youtube, stopped_music) =
+                                    runtime.ctx.stop_competing_media_preserving_canvas();
+                                log::info!(
+                                    event = "quack_voice_media_stop_preserved_same_turn_canvas",
+                                    turn_id = turn_id,
+                                    provider_turn = provider_turn,
+                                    call_id = call_id.as_str();
+                                    "Preserved same-turn canvas.show while fulfilling parallel media.stop for competing media"
+                                );
+                                send_response!(
+                                    &call_id,
+                                    &name,
+                                    json!({
+                                        "ok": true,
+                                        "stopped": true,
+                                        "stopped_sound": stopped_sound,
+                                        "stopped_ambient": stopped_ambient,
+                                        "stopped_youtube": stopped_youtube,
+                                        "stopped_music": stopped_music,
+                                        "stopped_canvas": false,
+                                        "silent_ack": true,
+                                    }),
+                                );
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
                             if let Some(receipt) = tool_loop_guard.check_and_record(&canonical_tool, &canonical_args) {
                                 timer.trace.home_retry_blocked |= matches!(canonical_tool.as_str(), "home.set" | "home.scene");
                                 log::warn!(
@@ -6765,10 +6968,62 @@ impl QuackApplianceController {
                             let wire_name_bg = name.clone();
                             let args_bg = arguments.clone();
                             let canonical_args_for_track = canonical_args.clone();
+                            // Strict-DAG serialization for opposing `[media.stop, canvas.show]`
+                            // and subsequent `[canvas.show, media.stop]` races:
+                            // - `canvas.show` waits on any earlier in-flight `media.stop` so an
+                            //   earlier sibling stop never finishes late and closes the new game.
+                            // - A later legitimate (non-`same_batch_canvas`) `media.stop` waits on
+                            //   any earlier in-flight `canvas.show` so a pending game launch never
+                            //   commits after the stop and reopens Canvas.
+                            let wait_for_media_stop = if canonical_tool == "canvas.show" {
+                                media_stop_done_rx.clone()
+                            } else {
+                                None
+                            };
+                            let wait_for_canvas_show = if canonical_tool == "media.stop" {
+                                canvas_show_done_rx.clone()
+                            } else {
+                                None
+                            };
+                            let canvas_show_done_tx = if canonical_tool == "canvas.show" {
+                                canvas_show_gen = Some(user_utterance_gen);
+                                let (tx, rx) = tokio::sync::watch::channel(false);
+                                canvas_show_done_rx = Some(rx);
+                                Some(tx)
+                            } else {
+                                None
+                            };
+                            let media_stop_done_tx = if canonical_tool == "media.stop" {
+                                let (tx, rx) = tokio::sync::watch::channel(false);
+                                media_stop_done_rx = Some(rx);
+                                Some(tx)
+                            } else {
+                                None
+                            };
                             let handle = tokio::spawn(async move {
+                                if let Some(mut stop_rx) = wait_for_media_stop {
+                                    while !*stop_rx.borrow_and_update() {
+                                        if stop_rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(mut show_rx) = wait_for_canvas_show {
+                                    while !*show_rx.borrow_and_update() {
+                                        if show_rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
                                 let res = rt_bg
                                     .invoke_for_voice(&request_bg, &wire_name_bg, args_bg.clone())
                                     .await;
+                                if let Some(show_tx) = canvas_show_done_tx {
+                                    let _ = show_tx.send(true);
+                                }
+                                if let Some(stop_tx) = media_stop_done_tx {
+                                    let _ = stop_tx.send(true);
+                                }
                                 let _ = tx_bg.send(CompletedToolCall {
                                     provider_turn,
                                     call_id: call_id_bg,
@@ -6888,6 +7143,10 @@ impl QuackApplianceController {
                             silent_ack_request_end = None;
                             silent_ack_uttr_finalized = false;
                             media_stop_succeeded_turn = None;
+                            media_stop_done_rx = None;
+                            canvas_show_done_rx = None;
+                            user_utterance_gen = user_utterance_gen.wrapping_add(1);
+                            canvas_show_gen = None;
                             pending_tool_responses.clear();
                             user_pcm_admitted_bg.store(false, Ordering::Release);
                             // Full-duplex server barge-in: abort tools and flush speaker audio in
@@ -6982,17 +7241,12 @@ impl QuackApplianceController {
                             for (_, tool) in in_flight_tools.drain() {
                                 tool.handle.abort();
                             }
-                            if let Some(handle) = audio_drain_task.take() {
-                                handle.abort();
-                            }
-                            audio_drain_rx = None;
-                            if let Some(mut feeder) = audio_feeder.take() {
-                                feeder.tx.take();
-                                feeder.task.abort();
-                            }
-                            if let Some(st) = stream_bg.lock().unwrap().take() {
-                                st.abort();
-                            }
+                            abort_active_voice_playback(
+                                &mut audio_drain_task,
+                                &mut audio_drain_rx,
+                                &mut audio_feeder,
+                                &stream_bg,
+                            );
 
                             stamp_local_vad_eos(&mut timer, turn_origin_ms_since_session);
                             flush_turn_usage(
@@ -7435,6 +7689,10 @@ impl QuackApplianceController {
                             silent_ack_request_end = None;
                             silent_ack_uttr_finalized = false;
                             media_stop_succeeded_turn = None;
+                            media_stop_done_rx = None;
+                            canvas_show_done_rx = None;
+                            user_utterance_gen = user_utterance_gen.wrapping_add(1);
+                            canvas_show_gen = None;
                             // Siblings can settle after TurnComplete while the spoken lead-in drains.
                             user_pcm_admitted_bg.store(false, Ordering::Release);
                             spurious_pre_output_interrupt = false;
@@ -7800,16 +8058,12 @@ impl QuackApplianceController {
             let _ = session.close().await;
 
             if cancel_bg.load(Ordering::Acquire) || abort_playback {
-                if let Some(handle) = audio_drain_task.take() {
-                    handle.abort();
-                }
-                if let Some(mut f) = audio_feeder.take() {
-                    f.tx.take();
-                    f.task.abort();
-                }
-                if let Some(st) = stream_bg.lock().unwrap().take() {
-                    st.abort();
-                }
+                abort_active_voice_playback(
+                    &mut audio_drain_task,
+                    &mut audio_drain_rx,
+                    &mut audio_feeder,
+                    &stream_bg,
+                );
             } else {
                 if let Some(handle) = audio_drain_task.take() {
                     let _ = handle.await;
@@ -7817,6 +8071,7 @@ impl QuackApplianceController {
                 drain_voice_audio(
                     stream_bg.clone(), player.clone(), cancel_bg.clone(), audio_feeder.take(),
                 ).await;
+                stream_bg.lock().unwrap().clear_playing();
             }
 
             if private_reply_complete {
@@ -8218,20 +8473,23 @@ impl QuackApplianceController {
 }
 
 fn drain_voice_audio(
-    stream: Arc<Mutex<Option<Arc<Stream>>>>,
+    stream: Arc<Mutex<VoiceStreamSlot>>,
     player: Player,
     cancel: Arc<AtomicBool>,
     feeder: Option<VoiceAudioFeeder>,
 ) -> impl Future<Output = ()> {
     // Bind the stream before spawning. A new answer can own the shared
     // handle by the time the feeder finishes or this task first runs.
-    let draining = stream.lock().unwrap().clone();
+    let draining = stream.lock().unwrap().clone_stream();
     async move {
         if let Some(mut feeder) = feeder {
             feeder.tx.take();
             let _ = feeder.task.await;
         }
-        let Some(draining) = draining else { return };
+        let Some(draining) = draining else {
+            stream.lock().unwrap().clear_if_none();
+            return;
+        };
         draining.finish();
         let deadline = Instant::now() + draining.queued() + Duration::from_secs(2);
         while player.is_active(draining.id()) {
@@ -8241,13 +8499,7 @@ fn drain_voice_audio(
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let mut current = stream.lock().unwrap();
-        if current
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, &draining))
-        {
-            current.take();
-        }
+        stream.lock().unwrap().clear_if_same(&draining);
     }
 }
 
@@ -8589,25 +8841,27 @@ fn format_silent_sound_create_failure(job: &quack_agent::jobs::JobRecord) -> Str
 
 fn push_voice_pcm_chunk(
     player: &audio::Player,
-    stream_bg: &Arc<std::sync::Mutex<Option<Arc<audio::Stream>>>>,
+    stream_bg: &Arc<std::sync::Mutex<VoiceStreamSlot>>,
     audio_feeder: &mut Option<VoiceAudioFeeder>,
     core_tx: &std::sync::mpsc::Sender<CoreEvent>,
     speaking_notified: &mut bool,
     timer: &mut ActiveTurnTimer,
     bytes: Vec<u8>,
 ) {
-    timer.mark_first_audio();
-    if !*speaking_notified {
-        *speaking_notified = true;
-        let _ = core_tx.send(CoreEvent::QuackVoiceSpeaking);
+    if stream_bg.lock().unwrap().is_cancelled() {
+        return;
     }
+    timer.mark_first_audio();
     if audio_feeder.is_none() {
         let st = Arc::new(player.open_voice_stream(StreamFormat {
             rate: 24_000,
             width: 2,
             channels: 1,
         }));
-        *stream_bg.lock().unwrap() = Some(Arc::clone(&st));
+        let installed = stream_bg.lock().unwrap().install(Arc::clone(&st));
+        if !installed {
+            return;
+        }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let task = tokio::task::spawn_blocking(move || {
             while let Some(chunk) = rx.blocking_recv() {
@@ -8617,6 +8871,10 @@ fn push_voice_pcm_chunk(
             }
         });
         *audio_feeder = Some(VoiceAudioFeeder { tx: Some(tx), task });
+    }
+    if !*speaking_notified {
+        *speaking_notified = true;
+        let _ = core_tx.send(CoreEvent::QuackVoiceSpeaking);
     }
     if let Some(feeder) = audio_feeder.as_ref()
         && let Some(ref tx) = feeder.tx
@@ -17403,6 +17661,258 @@ mod capture_tests {
             quack_agent::voice::room::Admission::Pending,
             "third-person follow-up aside must resolve to Pending, not NativeRequest"
         );
+    }
+
+    #[test]
+    fn turn_reply_language_switches_between_hebrew_and_russian_and_relocalizes_sound_title() {
+        let locale = quack_agent::state::LocaleConfig {
+            ui_language: "en".into(),
+            spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
+            follow_spoken_language: true,
+        };
+
+        // Hebrew -> Russian (including BCP-47 region tags like `"ru-RU"` / `"he-IL"`) before
+        // `InputTranscript` arrives (`heard == ""`) MUST switch immediately.
+        let mut trl = TurnReplyLanguage::default();
+        assert_eq!(
+            trl.tool_language(&json!({"lang": "ru-RU"}), "", &locale, Some("he")).as_deref(),
+            Some("ru")
+        );
+
+        // Russian -> Hebrew before `InputTranscript` arrives MUST switch immediately.
+        let mut trl = TurnReplyLanguage::default();
+        assert_eq!(
+            trl.tool_language(&json!({"lang": "he-IL"}), "", &locale, Some("ru")).as_deref(),
+            Some("he")
+        );
+
+        // Absent `args["lang"]` (e.g. `clock_now`/`timer`) in a multilingual household with
+        // `heard == ""` must NOT force a stale prior-turn `session_lang` cue.
+        let mut trl = TurnReplyLanguage::default();
+        assert_eq!(
+            trl.tool_language(&json!({}), "", &locale, Some("he")),
+            None
+        );
+
+        // Model's default `"en"` guess before `heard` arrives still preserves prior Hebrew session.
+        let mut trl = TurnReplyLanguage::default();
+        assert_eq!(
+            trl.tool_language(&json!({"lang": "en"}), "", &locale, Some("he")).as_deref(),
+            Some("he")
+        );
+
+        // Once English `heard` arrives, script evidence switches cleanly back to `"en"`.
+        assert_eq!(
+            trl.tool_language(&json!({"lang": "en"}), "what time is it", &locale, Some("he"))
+                .as_deref(),
+            Some("en")
+        );
+
+        // `shape_tool_response_for_voice` must re-localize `presentation.title` from `titles`
+        // when `reply_lang` switched late (e.g. Hebrew -> Russian).
+        let raw = json!({
+            "status": "playing",
+            "reply_lang": "ru",
+            "presentation": {
+                "playing": true,
+                "presentation_id": 7,
+                "title": "כבשה",
+                "titles": { "en": "Sheep", "he": "כבשה", "ru": "Овца" },
+            }
+        });
+        let shaped = shape_tool_response_for_voice("sounds.play", raw);
+        assert_eq!(shaped["presentation"]["title"], "Овца");
+        assert!(shaped["presentation"].get("titles").is_none());
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn parallel_canvas_show_and_media_stop_in_either_order_preserves_game_and_stops_music() {
+        for canvas_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.paths.state_dir = dir.path().display().to_string();
+            let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+            let controller =
+                QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+            // Simulate active Music receiver playback right before asking for Guess the Sound
+            // (do NOT start ambient afterward, since ambient itself stops Music).
+            controller.runtime().ctx.music.ingest_receiver_state(
+                "spotify",
+                quack_agent::music::MusicProviderKind::Spotify,
+                "Spotify",
+                "Yellow",
+                "Coldplay",
+                Some("Parachutes".to_string()),
+                None,
+                true,
+                15_000,
+                Some(269_000),
+                15_000,
+                quack_agent::music::ClockConfidence::Exact,
+                None,
+            );
+            assert!(
+                controller.runtime().ctx.music.now_playing().playing,
+                "Music must still be actively playing right before voice dispatch"
+            );
+
+            let (core_tx, _core_rx) = std::sync::mpsc::channel();
+            let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+            let session = Arc::new(ScriptedResultVoiceSession::new());
+            session.push_ok(VoiceEvent::SessionReady);
+            // Exercise trailing same-utterance ASR extension (`"play guess"` -> `" the sound"`):
+            // `[canvas.show, media.stop]` must still preserve Canvas even when ASR extends `heard`.
+            session.push_ok(VoiceEvent::InputTranscript("play guess".into()));
+            let show_ev = VoiceEvent::ToolCall {
+                call_id: "c-show".into(),
+                name: "canvas_show".into(),
+                arguments: json!({ "pack_id": "builtin-guess-sound", "lang": "en" }),
+            };
+            let stop_ev = VoiceEvent::ToolCall {
+                call_id: "c-stop".into(),
+                name: "media_stop".into(),
+                arguments: json!({}),
+            };
+            if canvas_first {
+                session.push_ok(show_ev);
+                session.push_ok(VoiceEvent::InputTranscript(" the sound".into()));
+                session.push_ok(stop_ev);
+            } else {
+                session.push_ok(stop_ev);
+                session.push_ok(VoiceEvent::InputTranscript(" the sound".into()));
+                session.push_ok(show_ev);
+            }
+            controller.inject_qa_voice(session.clone());
+
+            let handle = controller
+                .start_live_voice_turn(audio::Player::headless(48_000), core_tx, ui_tx, None)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while session.tool_response_count.load(Ordering::Acquire) < 2
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                session.tool_response_count.load(Ordering::Acquire),
+                2,
+                "canvas_first={canvas_first}: both tool calls must settle"
+            );
+            let snap = controller.runtime().ctx.canvas.snapshot();
+            assert!(
+                snap.active,
+                "canvas_first={canvas_first}: Guess the Sound must stay open despite parallel media.stop and trailing ASR"
+            );
+            assert!(
+                !controller.runtime().ctx.music.now_playing().playing,
+                "canvas_first={canvas_first}: active Music playback must stop when Guess the Sound opens"
+            );
+
+            // A subsequent legitimate `"stop"` utterance BEFORE `TurnComplete` (even when the
+            // provider omits a preceding `InputTranscriptComplete`) must still close Canvas cleanly
+            // in BOTH launch orders.
+            session.push_ok(VoiceEvent::InputSpeechStarted);
+            session.push_ok(VoiceEvent::InputTranscript("stop".into()));
+            session.push_ok(VoiceEvent::ToolCall {
+                call_id: "c-stop-later".into(),
+                name: "media_stop".into(),
+                arguments: json!({}),
+            });
+            let close_deadline = Instant::now() + Duration::from_secs(3);
+            while session.tool_response_count.load(Ordering::Acquire) < 3
+                && Instant::now() < close_deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                session.tool_response_count.load(Ordering::Acquire),
+                3,
+                "canvas_first={canvas_first}: subsequent stop call must settle"
+            );
+            assert!(
+                !controller.runtime().ctx.canvas.snapshot().active,
+                "canvas_first={canvas_first}: subsequent user 'stop' without InputTranscriptComplete must close Canvas"
+            );
+            handle.cancel(&controller);
+        }
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn voice_audio_playing_clears_on_audio_drain_while_voice_speaking_stays_true_for_followup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::OutputTranscript("Let's play!".into()));
+        // 100 ms of 24 kHz mono PCM16.
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![12u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session.clone());
+
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_audio_playing = false;
+        while Instant::now() < deadline {
+            if controller.is_voice_audio_playing() {
+                saw_audio_playing = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            saw_audio_playing,
+            "voice_audio_playing must be true while TTS audio is live"
+        );
+        assert!(controller.is_voice_speaking());
+
+        // Drain mixer frames so the short voice clip completes while the follow-up session stays open.
+        let drain_deadline = Instant::now() + Duration::from_secs(3);
+        while controller.is_voice_audio_playing() && Instant::now() < drain_deadline {
+            let _ = player.render_frames(480, 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !controller.is_voice_audio_playing(),
+            "voice_audio_playing must clear once TTS audio drains"
+        );
+        assert!(
+            controller.is_voice_speaking(),
+            "voice_speaking stays true while the follow-up voice session remains open"
+        );
+
+        // Server-initiated barge-in (`VoiceEvent::Interrupted`) during active TTS must also
+        // clear `is_voice_audio_playing()` immediately without stalling follow-up game cues.
+        session.push_ok(VoiceEvent::InputTranscript("tell me more".into()));
+        session.push_ok(VoiceEvent::OutputTranscript("Second reply...".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![12u8; 48_000]));
+        let speak2_deadline = Instant::now() + Duration::from_secs(3);
+        while !controller.is_voice_audio_playing() && Instant::now() < speak2_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(controller.is_voice_audio_playing());
+        session.push_ok(VoiceEvent::Interrupted);
+        let int_deadline = Instant::now() + Duration::from_secs(3);
+        while controller.is_voice_audio_playing() && Instant::now() < int_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !controller.is_voice_audio_playing(),
+            "server-initiated Interrupted must clear voice_audio_playing immediately"
+        );
+        handle.cancel(&controller);
     }
 
     #[cfg(feature = "qa")]

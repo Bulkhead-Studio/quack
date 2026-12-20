@@ -2581,12 +2581,17 @@ mod spike_tests {
                         assert_eq!(v["item"]["call_id"], "PRIVATE");
                         assert!(frames < 61, "tool response blocked until end of upload");
                         if action == "play" {
-                            assert_eq!(v["item"]["output"], "הנה הצליל.");
+                            let parsed: Value = serde_json::from_str(
+                                v["item"]["output"].as_str().unwrap(),
+                            )
+                            .unwrap();
+                            assert_eq!(parsed["status"], "playing");
+                            assert_eq!(parsed["reply_lang"], "he");
                         }
                         answered = true;
                     }
                     "response.create" if answered => {
-                        let caption = if action == "play" { "הנה הצליל." } else { "PRIVATE cat" };
+                        let caption = if action == "play" { "הנה חתול!" } else { "PRIVATE cat" };
                         for event in [
                             json!({"type":"response.created"}),
                             json!({"type":"response.audio.delta","delta":"AQACAA=="}),

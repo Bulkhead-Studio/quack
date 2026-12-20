@@ -1,23 +1,108 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! A sound-only continuation has one authorized sentence. Grok can send audio
-//! before its caption or revise the final words. Hold this short response until
-//! it closes so an unexpected action or spoken tool payload stays silent.
+//! Bounded live spoken introduction before a Sound Pack recording plays.
+//! Grok speaks naturally in the user's language (using guidance rather than a
+//! rigid script), while audio is held until `response.done` so an unexpected
+//! tool call, duplicate audio part, or spoken tool payload stays silent and the
+//! Sound Pack still releases cleanly.
 
 use crate::voice::{VoiceEvent, tool_speech::ToolSpeech};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-pub(super) const MAX_PCM_BYTES: usize = 3 * 24_000 * 2;
+/// Upper bound on a single spoken introduction (3.5 s of 24 kHz mono PCM16).
+pub(super) const MAX_PCM_BYTES: usize = 3_500 * 48;
 const MAX_CAPTION_BYTES: usize = 512;
-// The bridge releases an unintroduced sound after 2.4 seconds.
-const MAX_WAIT: Duration = Duration::from_millis(2_300);
+const MAX_INTRO_WORDS: usize = 10;
+// Safely below the bridge's `3_400 ms` Grok unintroduced-sound release deadline.
+const MAX_WAIT: Duration = Duration::from_millis(3_200);
+
+/// Lightweight deterministic content guard for agentic spoken Sound Pack intros:
+/// allows any natural warm phrasing in the user's language while blocking multi-sentence
+/// monologues, repeated onomatopoeia imitations ("moo moo moo"), and cross-script language drift.
+fn caption_is_valid_intro(caption: &str, expected_lang: Option<&str>) -> bool {
+    let trimmed = caption.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > MAX_INTRO_WORDS {
+        return false;
+    }
+    // Count terminal sentence-ending punctuation groups (ignoring ellipsis `...` / `…` and
+    // collapsing `!?` runs); allow up to 2 brief sentences within `MAX_INTRO_WORDS` so natural
+    // warm intros like `"Sure! Here's a cow."` or `"בבקשה! הנה אריה."` pass while multi-sentence
+    // monologues (`3+` sentences, including an unpunctuated trailing 3rd clause) are rejected.
+    let mut sentence_terminators = 0usize;
+    let mut chars = trimmed.chars().peekable();
+    let mut in_terminator = false;
+    let mut alnum_since_terminator = false;
+    while let Some(ch) = chars.next() {
+        if ch == '.' && chars.peek() == Some(&'.') {
+            while chars.peek() == Some(&'.') {
+                chars.next();
+            }
+            in_terminator = false;
+            continue;
+        }
+        let is_term = matches!(ch, '.' | '!' | '?');
+        if is_term && !in_terminator {
+            sentence_terminators += 1;
+            in_terminator = true;
+            alnum_since_terminator = false;
+        } else if !is_term {
+            in_terminator = false;
+            if ch.is_alphanumeric() {
+                alnum_since_terminator = true;
+            }
+        }
+    }
+    let total_sentences =
+        sentence_terminators + usize::from(sentence_terminators > 0 && alnum_since_terminator);
+    if total_sentences > 2 {
+        return false;
+    }
+    // Reject any normalized word repeated 3+ times (catches vocal imitations like "moo, moo, moo").
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for raw in &words {
+        let norm: String = raw
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if !norm.is_empty() {
+            let entry = counts.entry(norm).or_insert(0);
+            *entry += 1;
+            if *entry >= 3 {
+                return false;
+            }
+        }
+    }
+    if let Some(lang) = expected_lang {
+        match lang {
+            "he" if !trimmed
+                .chars()
+                .any(|c| ('\u{0590}'..='\u{05FF}').contains(&c)) =>
+            {
+                return false;
+            }
+            "ru" if !trimmed
+                .chars()
+                .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
 
 #[derive(Debug)]
 pub(super) struct Introduction {
     started: Instant,
-    expected: String,
+    expected_lang: Option<String>,
     caption: String,
     pcm: Vec<u8>,
     item_id: Option<String>,
@@ -27,21 +112,15 @@ pub(super) struct Introduction {
     tool_speech: bool,
 }
 
-pub(super) fn words(text: &str) -> String {
-    text.trim()
-        .trim_end_matches(['.', '!', '?'])
-        .chars()
-        .filter(|c| !matches!(*c, '\u{0591}'..='\u{05c7}' | '\u{0301}' | ','))
-        .map(|c| if c == '’' { '\'' } else { c })
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 impl Introduction {
-    pub(super) fn new(script: String) -> Self {
+    pub(super) fn new(expected_lang: Option<String>) -> Self {
+        let expected_lang = expected_lang
+            .as_deref()
+            .map(crate::state::normalize_lang_tag)
+            .filter(|s| !s.is_empty());
         Self {
             started: Instant::now(),
-            expected: words(&script),
+            expected_lang,
             caption: String::new(),
             pcm: Vec::new(),
             item_id: None,
@@ -104,7 +183,7 @@ impl Introduction {
     }
 
     // The transcript, content part, output item and response may each repeat
-    // the same final. A second audio part would speak the sentence twice.
+    // the same final. A second audio part would speak a duplicate introduction.
     fn bind_audio(&mut self, item: Option<&str>, output: Option<u64>, content: Option<u64>) {
         if let Some(id) = item {
             self.rejected |= id.len() > super::MAX_RESPONSE_ID_BYTES
@@ -149,16 +228,10 @@ impl Introduction {
             return;
         }
         self.tool_speech |= ToolSpeech::rejects_complete(text);
-        self.rejected |=
-            words(text) != self.expected || !self.expected.starts_with(&words(&self.caption));
         self.caption = text.to_owned();
     }
 
-    pub(super) fn finish(
-        mut self,
-        frame: &Value,
-        events: &mut Vec<VoiceEvent>,
-    ) -> Option<(String, Vec<u8>)> {
+    pub(super) fn finish(mut self, frame: &Value, events: &mut Vec<VoiceEvent>) -> bool {
         if let Some(items) = frame["response"]["output"].as_array() {
             for (index, item) in items.iter().enumerate() {
                 self.check_item(item, Some(index as u64));
@@ -170,33 +243,37 @@ impl Introduction {
             _ => "unknown",
         };
         self.tool_speech |= ToolSpeech::rejects_complete(&self.caption);
+        let caption_valid = caption_is_valid_intro(&self.caption, self.expected_lang.as_deref());
+        let caption_chars = self.caption.chars().count() as u64;
+        let pcm_bytes = self.pcm.len() as u64;
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
         let release = status == "completed"
             && !self.tool_speech
             && !self.rejected
+            && caption_valid
             && Instant::now() < self.deadline()
             && !self.pcm.is_empty()
-            && self.pcm.len() % 2 == 0
-            && words(&self.caption) == self.expected;
-        let verified = if release {
-            let cached_pcm = self.pcm.clone();
+            && self.pcm.len() % 2 == 0;
+        if release {
             events.push(VoiceEvent::OutputTranscript(self.caption));
             events.push(VoiceEvent::AudioPcm24k(self.pcm));
-            Some((self.expected, cached_pcm))
-        } else {
-            if self.tool_speech {
-                events.push(VoiceEvent::ToolSpeechBlocked);
-            }
-            None
-        };
+        } else if self.tool_speech {
+            events.push(VoiceEvent::ToolSpeechBlocked);
+        }
         events.push(VoiceEvent::TurnComplete);
         log::info!(
             event = "xai_grok_sound_introduction",
             status = status,
             released = release,
-            tool_speech = self.tool_speech;
+            tool_speech = self.tool_speech,
+            rejected = self.rejected,
+            caption_valid = caption_valid,
+            elapsed_ms = elapsed_ms,
+            caption_chars = caption_chars,
+            pcm_bytes = pcm_bytes;
             "Settled live Grok sound introduction"
         );
-        verified
+        release
     }
 }
 
@@ -206,42 +283,80 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn live_introductions_require_one_bounded_matching_sentence_and_pcm() {
+    fn live_introductions_allow_varied_natural_intros_and_reject_unsafe_or_unbounded_output() {
         let done = json!({"response":{"status":"completed"}});
-        for (caption, bytes) in [
-            ("", 4),
-            ("Here's a duck.", 0),
-            ("Here's a duck.", 3),
-            ("Here's a duck.", MAX_PCM_BYTES + 2),
-            ("Here's a duck. Here's a duck.", 4),
-            ("Here's a duck. Enjoy!", 4),
-            ("Here's a dog.", 4),
+        for (lang, caption, bytes) in [
+            (None, "", 4),
+            (None, "   ", 4),
+            (None, "Listen to this duck!", 0),
+            (None, "Listen to this duck!", 3),
+            (None, "Listen to this duck!", MAX_PCM_BYTES + 2),
+            // Reject multi-sentence monologues, repeated imitations, rambling, and script drift.
+            (Some("en"), "Here's a cow! Moo, moo, moo!", 4),
+            (Some("en"), "Moo moo moo", 4),
+            (Some("en"), "Okay! Listen closely. Here comes a cow!", 4),
+            (Some("en"), "Okay! Listen closely. Here comes a cow", 4),
+            (Some("en"), "Here comes a very big loud brown farm cow sound right now for you today", 4),
+            (Some("ru"), "Here is a cow!", 4),
+            (Some("he"), "Listen to this cow!", 4),
         ] {
-            let mut intro = Introduction::new("Here's a duck.".into());
+            let mut intro = Introduction::new(lang.map(str::to_owned));
             let mut events = vec![
                 VoiceEvent::AudioPcm24k(vec![1; bytes]),
                 VoiceEvent::OutputTranscript(caption.to_owned()),
             ];
             intro.hold(&json!({}), &mut events);
             assert!(events.is_empty());
-            intro.finish(&done, &mut events);
+            assert!(
+                !intro.finish(&done, &mut events),
+                "intro should be rejected: lang={lang:?} caption={caption:?} bytes={bytes}"
+            );
             assert!(matches!(events.as_slice(), [VoiceEvent::TurnComplete]));
         }
-        let mut intro = Introduction::new("Here's a duck.".into());
-        let mut events = vec![
-            VoiceEvent::AudioPcm24k(vec![1, 2]),
-            VoiceEvent::OutputTranscript("Here’s a".into()),
-            VoiceEvent::AudioPcm24k(vec![3, 4]),
+
+        // Tool syntax in a live intro must still be blocked and reported.
+        let mut bad = Introduction::new(Some("en".into()));
+        let mut bad_events = vec![
+            VoiceEvent::AudioPcm24k(vec![1, 2, 3, 4]),
+            VoiceEvent::OutputTranscript("Here's sounds.play({})".into()),
         ];
-        intro.hold(&json!({}), &mut events);
-        intro.finish(
-            &json!({"response":{"output":[{"content":[{"transcript":"Here’s a duck!"}]}]}}),
-            &mut events,
-        );
+        bad.hold(&json!({}), &mut bad_events);
+        assert!(!bad.finish(&done, &mut bad_events));
         assert!(matches!(
-            events.as_slice(),
-            [VoiceEvent::OutputTranscript(text), VoiceEvent::AudioPcm24k(bytes), VoiceEvent::TurnComplete]
-            if text == "Here’s a duck!" && bytes == &[1, 2, 3, 4]
+            bad_events.as_slice(),
+            [VoiceEvent::ToolSpeechBlocked, VoiceEvent::TurnComplete]
         ));
+
+        // Natural, varied agentic introductions in EN/HE/RU (not matching any fixed script) pass.
+        for (lang, natural) in [
+            (Some("en"), "Listen to this tiger!"),
+            (Some("en"), "Sure! Here's a cow."),
+            (Some("en"), "Listen... a lion!"),
+            (Some("he"), "הנה הנמר שלנו!"),
+            (Some("he"), "בבקשה! הנה אריה."),
+            (Some("ru"), "Послушай, как рычит тигр!"),
+            (Some("ru"), "Вот лев. Слушай!"),
+            (None, "Coming right up!"),
+        ] {
+            let mut intro = Introduction::new(lang.map(str::to_owned));
+            let mut events = vec![
+                VoiceEvent::AudioPcm24k(vec![1, 2]),
+                VoiceEvent::OutputTranscript(natural.to_owned()),
+                VoiceEvent::AudioPcm24k(vec![3, 4]),
+            ];
+            intro.hold(&json!({}), &mut events);
+            assert!(
+                intro.finish(
+                    &json!({"response":{"output":[{"content":[{"transcript":natural}]}]}}),
+                    &mut events,
+                ),
+                "natural intro should pass: lang={lang:?} caption={natural:?}"
+            );
+            assert!(matches!(
+                events.as_slice(),
+                [VoiceEvent::OutputTranscript(text), VoiceEvent::AudioPcm24k(bytes), VoiceEvent::TurnComplete]
+                if text == natural && bytes == &[1, 2, 3, 4]
+            ));
+        }
     }
 }

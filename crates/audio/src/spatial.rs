@@ -713,6 +713,7 @@ pub struct DualMicSpatialProcessor {
     health: MicArrayHealth,
     logged_fallback: bool,
     inverted_polarity_streak: u32,
+    narrowband_polarity_streak: u32,
     in_phase_confidence: u32,
     polarity_warned: bool,
     invert_ch1: bool,
@@ -859,6 +860,7 @@ impl DualMicSpatialProcessor {
             health: MicArrayHealth::DualSteered,
             logged_fallback: false,
             inverted_polarity_streak: 0,
+            narrowband_polarity_streak: 0,
             in_phase_confidence: 0,
             polarity_warned: false,
             invert_ch1: false,
@@ -2014,9 +2016,9 @@ impl DualMicSpatialProcessor {
 
             let mut chosen_lag = None;
             let mut chosen_alpha = 0.25f32;
-            if !was_inverted && self.invert_ch1 {
-                // Polarity correction just latched and reset covariance/EMA buffers; skip steering
-                // on pre-flip cross-spectrum data for this block.
+            if was_inverted != self.invert_ch1 {
+                // Polarity correction just flipped (latched or reverted) and reset covariance/EMA
+                // buffers; skip steering on pre-flip cross-spectrum data for this block.
             } else if mvdr_ready && self.noise_is_directional {
                 // Only steer target DOA during active speech when a stationary directional
                 // interferer is present (so stochastic hood surges never hijack steering).
@@ -2097,6 +2099,8 @@ impl DualMicSpatialProcessor {
             }
         } else {
             self.last_coherence *= 0.85;
+            self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_sub(1);
+            self.narrowband_polarity_streak = self.narrowband_polarity_streak.saturating_sub(1);
         }
 
         // Reset 20 ms block accumulators.
@@ -2131,6 +2135,7 @@ impl DualMicSpatialProcessor {
         self.gcc_buf.fill((0.0, 0.0));
 
         let mut mag_sum = 0.0f32;
+        let mut peak_mag = 0.0f32;
         let mut excess_bins = 0usize;
         for bi in 0..SPEECH_BAND_BINS {
             let k = SPEECH_BIN_LO + bi;
@@ -2144,7 +2149,9 @@ impl DualMicSpatialProcessor {
             } else {
                 self.ema_p10[bi]
             };
-            mag_sum += (re * re + im * im).sqrt();
+            let mag = (re * re + im * im).sqrt();
+            mag_sum += mag;
+            peak_mag = peak_mag.max(mag);
             if subtract_noise {
                 let cov = self.noise_cov[k];
                 let p_obs = self.ema_p00[bi] + self.ema_p11[bi];
@@ -2159,6 +2166,7 @@ impl DualMicSpatialProcessor {
         }
 
         let mean_mag = mag_sum / (SPEECH_BAND_BINS as f32);
+        let coh_bin_mag_floor = (0.04 * peak_mag).max(0.15 * mean_mag).max(1e-7);
         let reg = if subtract_noise {
             0.18 * mean_mag + 1e-9
         } else {
@@ -2167,6 +2175,11 @@ impl DualMicSpatialProcessor {
 
         let mut weight_sum = 0.0f32;
         let mut active_bins = 0usize;
+        let mut low_coh_bins = 0usize;
+        let mut mid_coh_bins = 0usize;
+        let mut high_coh_bins = 0usize;
+        let mut coh_p00_sum = 0.0f32;
+        let mut coh_p11_sum = 0.0f32;
         for bi in 0..SPEECH_BAND_BINS {
             let k = SPEECH_BIN_LO + bi;
             let (re, im, snr_w) = if subtract_noise {
@@ -2187,9 +2200,24 @@ impl DualMicSpatialProcessor {
                 // Squared-MSC weighted GCC-PHAT: sharply emphasizes coherent speech formants /
                 // tones over uncorrelated inter-formant sensor noise.
                 let (re, im) = self.ema_p10[bi];
+                let bin_mag = (re * re + im * im).sqrt();
                 let msc = ((re * re + im * im)
                     / (self.ema_p00[bi] * self.ema_p11[bi] + 1e-12))
                     .clamp(0.0, 1.0);
+                // Gate broadband polarity-evidence bins on actual spectral energy relative to
+                // the peak/mean bin so scale-invariant MSC on Hann-window leakage of a single
+                // narrowband hum tone never masquerades as broadband speech.
+                if msc >= 0.45 && bin_mag >= coh_bin_mag_floor {
+                    coh_p00_sum += self.ema_p00[bi];
+                    coh_p11_sum += self.ema_p11[bi];
+                    if k <= 17 {
+                        low_coh_bins += 1;
+                    } else if k <= 39 {
+                        mid_coh_bins += 1;
+                    } else {
+                        high_coh_bins += 1;
+                    }
+                }
                 (re, im, msc * msc)
             };
             let mag = (re * re + im * im).sqrt();
@@ -2206,6 +2234,10 @@ impl DualMicSpatialProcessor {
         }
         let min_bins = if subtract_noise { 6 } else { 8 };
         if active_bins < min_bins || weight_sum <= 1e-6 {
+            if !subtract_noise && !exclude_noise {
+                self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_sub(1);
+                self.narrowband_polarity_streak = self.narrowband_polarity_streak.saturating_sub(1);
+            }
             return (self.smoothed_lag, 0.0);
         }
 
@@ -2253,41 +2285,103 @@ impl DualMicSpatialProcessor {
         // combinations so neither normal MVDR nor playback steering selects an inverted sidelobe.
         //
         // Keep instantaneous inverted-sidelobe rejection at `min_val < -0.55` / `1.05x` across all
-        // modes, while gating permanent hardware polarity latching behind:
+        // modes, while gating `invert_ch1` polarity flips behind:
         // 1. Clean non-playback window outside the 300 ms post-playback reverb tail.
-        // 2. Deeper negative peak (`min_val <= -0.65`, `> 1.05x` positive peak) so weaker tonal
-        //    reverb echoes (`min=-0.59, max=+0.48`) never latch, while both narrowband 8-bin
-        //    inverted speech and broadband inverted speech across 0..90 deg still latch reliably.
-        // 3. A bounded `in_phase_confidence` counterweight (`<= 50` blocks = 1.0 s) so confirmed
-        //    in-phase arrays shrug off transient bursts while real inverted hardware preceded by
-        //    brief startup common-mode noise still drains the counterweight and recovers.
-        const MAX_IN_PHASE_CONFIDENCE: u32 = DEAD_HOLD_BLOCKS * 2;
+        // 2. Deeper negative peak (`min_val <= -0.65`, `> 1.05x` positive peak).
+        // 3. Active-level broadband multi-subband support (`>= -42 dBFS` full-band on both mics,
+        //    qualifying speech-band RMS `>= -44 dBFS` on both mics via Parseval scaling of
+        //    `ema_p00`/`ema_p11`, and `>= 12` coherent bins with `MSC >= 0.45` and
+        //    `bin_mag >= (0.04 * peak_mag).max(0.15 * mean_mag).max(1e-7)` spanning `>= 2`
+        //    subbands with `>= 3` bins each) so quiet-room `-55..-48 dBFS` idle hum, narrowband
+        //    `-36 dBFS` appliance tones, and out-of-band low-frequency hum + quiet anti-phase
+        //    noise cannot hijack GCC-PHAT normalization and flip an in-phase array.
+        // 4. Decay accumulated polarity streaks on every ineligible block (quiet hum, playback,
+        //    reverb grace tail, low-bin blocks) so stale partial evidence expires cleanly instead
+        //    of surviving minutes of quiet hum until a single transient arrives.
+        // 5. Symmetric reversible toggling with a bounded `in_phase_confidence` counterweight
+        //    (`<= 100` blocks = 2.0 s): real inverted hardware latches cleanly on broadband speech,
+        //    narrowband inverted sources warn and refuse sidelobe steering without latching, AND
+        //    if an in-phase array were ever mis-latched, sustained broadband speech flips
+        //    `invert_ch1` back to `false` instead of staying stuck at `coherence = 0.000`.
+        const MAX_IN_PHASE_CONFIDENCE: u32 = DEAD_HOLD_BLOCKS * 4;
+        const MIN_POLARITY_LATCH_RMS_DBFS: f32 = -42.0;
+        const MIN_POLARITY_LATCH_SPEECH_BAND_DBFS: f32 = -44.0;
+        // Exact Parseval conversion from one-sided 256-pt `sin(pi*n/256)` windowed DFT PSD sum
+        // (`sum(win_a^2) = STFT_NFFT / 2 = 128`) to time-domain mean-square power:
+        // `MS = 2 * sum(|X[k]|^2) / (N * sum(w^2)) = 4 / N^2`.
+        const PARSEVAL_SPEECH_BAND_SCALE: f32 = 4.0 / ((STFT_NFFT * STFT_NFFT) as f32);
         let clean_polarity_window =
             !subtract_noise && !exclude_noise && !self.last_playback_active && self.playback_tail_hops == 0;
-        if clean_polarity_window && !self.invert_ch1 {
-            if best_val >= 0.70 && best_val >= (-min_val).max(0.0) * 1.5 {
-                self.in_phase_confidence =
-                    self.in_phase_confidence.saturating_add(1).min(MAX_IN_PHASE_CONFIDENCE);
-            }
+        let active_level = self
+            .last_cap_ch0_rms_dbfs
+            .min(self.last_cap_ch1_rms_dbfs)
+            >= MIN_POLARITY_LATCH_RMS_DBFS;
+        let speech_band_coh_ms = coh_p00_sum.min(coh_p11_sum) * PARSEVAL_SPEECH_BAND_SCALE;
+        let speech_band_coh_dbfs = 10.0 * speech_band_coh_ms.max(1e-12).log10();
+        let speech_band_active = speech_band_coh_dbfs >= MIN_POLARITY_LATCH_SPEECH_BAND_DBFS;
+        let subbands_active = usize::from(low_coh_bins >= 3)
+            + usize::from(mid_coh_bins >= 3)
+            + usize::from(high_coh_bins >= 3);
+        let broadband_polarity_evidence = active_level
+            && speech_band_active
+            && (low_coh_bins + mid_coh_bins + high_coh_bins) >= 12
+            && subbands_active >= 2;
+        if clean_polarity_window
+            && broadband_polarity_evidence
+            && best_val >= 0.70
+            && best_val >= (-min_val).max(0.0) * 1.5
+        {
+            self.in_phase_confidence = self
+                .in_phase_confidence
+                .saturating_add(1)
+                .min(MAX_IN_PHASE_CONFIDENCE);
         }
         if min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
-            if clean_polarity_window && !self.invert_ch1 && min_val <= -0.65 {
-                if self.in_phase_confidence > 0 {
-                    self.in_phase_confidence -= 1;
-                    self.inverted_polarity_streak = 0;
+            if clean_polarity_window && active_level && min_val <= -0.65 {
+                if broadband_polarity_evidence {
+                    self.narrowband_polarity_streak = 0;
+                    if self.in_phase_confidence > 0 {
+                        self.in_phase_confidence -= 1;
+                        self.inverted_polarity_streak = 0;
+                    } else {
+                        self.inverted_polarity_streak =
+                            self.inverted_polarity_streak.saturating_add(1);
+                        if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS {
+                            self.toggle_polarity_inversion(min_val, best_val);
+                        }
+                    }
                 } else {
-                    self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
-                    if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS {
-                        self.latch_inverted_polarity(min_val, best_val);
+                    // Narrowband or out-of-band-dominated anti-phase source: NEVER prime the
+                    // broadband flip counter (decay gently instead of hard-zeroing so brief
+                    // consonant dips inside real broadband speech do not erase accumulated speech
+                    // evidence). Only surface a narrowband warning when speech-band energy itself
+                    // is active (avoiding false warnings from quiet anti-phase floor under hum).
+                    self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_sub(1);
+                    if speech_band_active && self.in_phase_confidence == 0 {
+                        self.narrowband_polarity_streak =
+                            self.narrowband_polarity_streak.saturating_add(1);
+                        if self.narrowband_polarity_streak >= DEAD_HOLD_BLOCKS && !self.invert_ch1 {
+                            self.polarity_warned = true;
+                        }
+                    } else {
+                        self.narrowband_polarity_streak =
+                            self.narrowband_polarity_streak.saturating_sub(1);
                     }
                 }
+            } else if !subtract_noise && !exclude_noise {
+                // Ineligible window (quiet hum, playback active, reverb grace tail, or shallow
+                // peak): decay accumulated streaks so stale partial evidence expires cleanly.
+                self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_sub(1);
+                self.narrowband_polarity_streak = self.narrowband_polarity_streak.saturating_sub(1);
             }
             return (self.smoothed_lag, 0.0);
         } else if !subtract_noise && !exclude_noise {
             if best_val >= 0.45 && best_val > (-min_val).max(0.0) * 1.05 {
                 self.inverted_polarity_streak = 0;
+                self.narrowband_polarity_streak = 0;
             } else {
                 self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_sub(1);
+                self.narrowband_polarity_streak = self.narrowband_polarity_streak.saturating_sub(1);
             }
         }
 
@@ -2347,13 +2441,16 @@ impl DualMicSpatialProcessor {
         (lag_samples, best_val.clamp(0.0, 1.0))
     }
 
-    /// Latches permanent channel-1 polarity inversion once sustained inverted inter-channel
-    /// correlation is confirmed (e.g. ThinkSmart DMIC wiring), aligning the active analysis buffer
-    /// and resetting noise/covariance/steering state cleanly once.
-    fn latch_inverted_polarity(&mut self, min_val: f32, best_val: f32) {
-        self.invert_ch1 = true;
-        self.polarity_warned = true;
+    /// Toggles channel-1 polarity inversion once sustained broadband inverted inter-channel
+    /// correlation is confirmed (either latching on genuinely inverted DMIC wiring or reverting
+    /// a false latch back to in-phase), aligning the active analysis buffer and resetting
+    /// noise/covariance/steering state cleanly.
+    fn toggle_polarity_inversion(&mut self, min_val: f32, best_val: f32) {
+        self.invert_ch1 = !self.invert_ch1;
+        self.polarity_warned = self.invert_ch1;
         self.inverted_polarity_streak = 0;
+        self.narrowband_polarity_streak = 0;
+        self.in_phase_confidence = 0;
 
         // Flip already-buffered DC-blocked ch1 samples and current-hop spectrum in place so the
         // very next hop and current DAS output are immediately phase-aligned without a DC pop.
@@ -2365,7 +2462,7 @@ impl DualMicSpatialProcessor {
             bin.1 = -bin.1;
         }
 
-        // Clean one-time reset of pre-flip noise covariance, rollback ring, CDR PSD, and steering.
+        // Clean reset of pre-flip noise covariance, rollback ring, CDR PSD, and steering.
         self.noise_cov.fill(Cov2x2::default());
         for frame in self.cov_ring.iter_mut() {
             frame.fill(Cov2x2::default());
@@ -2403,13 +2500,14 @@ impl DualMicSpatialProcessor {
 
         log::warn!(
             event = "spatial_polarity_corrected",
-            polarity_inverted = true,
+            polarity_inverted = self.invert_ch1,
             min_corr = (min_val * 1000.0).round() / 1000.0,
             max_corr = (best_val * 1000.0).round() / 1000.0;
-            "dual-mic spatial front-end confirmed sustained inverted inter-channel polarity \
-             (min_corr={:.2}, max_corr={:.2}); latching ch1 sign inversion and resetting noise covariance",
+            "dual-mic spatial front-end confirmed sustained broadband inverted inter-channel polarity \
+             (min_corr={:.2}, max_corr={:.2}); setting ch1 sign inversion={} and resetting noise covariance",
             min_val,
-            best_val
+            best_val,
+            self.invert_ch1
         );
     }
 
@@ -2941,6 +3039,197 @@ mod tests {
         assert!(
             peak_coh >= 0.85,
             "coherence after startup-noise recovery must reach >= 0.85, got {peak_coh:.3}"
+        );
+    }
+
+    #[test]
+    fn quiet_idle_and_narrowband_antiphase_hum_never_latch_polarity_inversion() {
+        use crate::virtual_room::synth_speech_band_16k;
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+
+        // 1. Quiet-room ~-52 dBFS anti-phase 500 Hz hum right after boot (`in_phase_confidence == 0`),
+        // reproducing quiet post-boot idle anti-phase hum (`min_corr=-0.90, max_corr=-0.06, -53 dBFS`).
+        let mut phase = 0.0f32;
+        for _blk in 0..150 {
+            for i in 0..320 {
+                let hum = (phase * 2.0 * PI * 500.0 / 16_000.0).sin() * 0.0035;
+                phase += 1.0;
+                left[i] = f32_to_i16(hum);
+                right[i] = f32_to_i16(-hum);
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(
+            !proc.polarity_inverted(),
+            "quiet -52 dBFS idle anti-phase hum must never latch polarity_inverted"
+        );
+
+        // 2. Active-level -36 dBFS narrowband 437.5 Hz standing-wave/appliance tone for 5 full
+        // seconds (reproducing active-level narrowband appliance hum, `min_corr=-0.76, max_corr=-0.07`).
+        for _blk in 0..250 {
+            for i in 0..320 {
+                let tone = (phase * 2.0 * PI * 437.5 / 16_000.0).sin() * 0.022;
+                phase += 1.0;
+                left[i] = f32_to_i16(tone);
+                right[i] = f32_to_i16(-tone);
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(
+            !proc.polarity_inverted(),
+            "sustained narrowband -36 dBFS anti-phase hum must never latch polarity_inverted"
+        );
+
+        // 2b. A single 20 ms broadband anti-phase clatter transient immediately after 5 s of
+        // narrowband hum must NEVER flip `polarity_inverted` (narrowband hum must not prime the
+        // 25-block broadband flip streak).
+        let burst = synth_speech_band_16k(320 * 2, 0x501A_001A, 0.25);
+        for blk in 0..2 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = burst[base + i];
+                right[i] = burst[base + i].saturating_neg();
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(
+            !proc.polarity_inverted(),
+            "narrowband hum must not prime broadband polarity flip streak for a brief transient"
+        );
+
+        // 3. Subsequent normal in-phase speech must immediately retain high coherence.
+        let speech_i16 = synth_speech_band_16k(320 * 50, 0x501A_0019, 0.35);
+        let speech_f32: Vec<f32> = speech_i16.iter().map(|&s| s as f32 / 32_768.0).collect();
+        let (sl, sr) = kitchen.place_point_source(&speech_f32, 10.0);
+        let mut peak_coh = 0.0f32;
+        for blk in 0..50 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = f32_to_i16(sl[base + i]);
+                right[i] = f32_to_i16(sr[base + i]);
+            }
+            proc.process_stereo_16k_into(&left, &right, true, false, &mut out);
+            peak_coh = peak_coh.max(proc.last_coherence());
+        }
+        assert!(!proc.polarity_inverted());
+        assert!(
+            peak_coh >= 0.85,
+            "in-phase speech coherence must stay >= 0.85 after quiet/narrowband hum, got {peak_coh:.3}"
+        );
+    }
+
+    #[test]
+    fn false_latched_polarity_reverts_cleanly_on_broadband_in_phase_speech() {
+        use crate::virtual_room::synth_speech_band_16k;
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        // Simulate a stale mis-latched polarity state.
+        proc.toggle_polarity_inversion(-0.80, -0.10);
+        assert!(proc.polarity_inverted());
+
+        let speech_i16 = synth_speech_band_16k(320 * 120, 0x501A_0021, 0.35);
+        let speech_f32: Vec<f32> = speech_i16.iter().map(|&s| s as f32 / 32_768.0).collect();
+        let (sl, sr) = kitchen.place_point_source(&speech_f32, 0.0);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+        let mut peak_coh_after = 0.0f32;
+        for blk in 0..120 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = f32_to_i16(sl[base + i]);
+                right[i] = f32_to_i16(sr[base + i]);
+            }
+            proc.process_stereo_16k_into(&left, &right, true, false, &mut out);
+            if blk >= 60 {
+                peak_coh_after = peak_coh_after.max(proc.last_coherence());
+            }
+        }
+        assert!(
+            !proc.polarity_inverted(),
+            "mis-latched polarity_inverted must revert to false on sustained broadband in-phase speech"
+        );
+        assert!(
+            peak_coh_after >= 0.85,
+            "coherence must recover >= 0.85 after polarity revert, got {peak_coh_after:.3}"
+        );
+    }
+
+    #[test]
+    fn out_of_band_hum_plus_quiet_antiphase_broadband_noise_and_stale_streak_never_flip_polarity() {
+        use crate::virtual_room::synth_speech_band_16k;
+
+        // 1. Strong in-phase 125 Hz out-of-band appliance tone (~-36 dBFS) + quiet -53 dBFS
+        // anti-phase broadband noise inside speech band must NEVER pass the speech-band energy
+        // gate and must NEVER latch polarity_inverted (or warn).
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let quiet_noise = synth_speech_band_16k(320 * 100, 0x501A_0031, 0.0045);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+        let mut phase = 0.0f32;
+        for blk in 0..100 {
+            let base = blk * 320;
+            for i in 0..320 {
+                let hum_125hz = (phase * 2.0 * PI * 125.0 / 16_000.0).sin() * 0.022;
+                phase += 1.0;
+                let n_f = quiet_noise[base + i] as f32 / 32_768.0;
+                left[i] = f32_to_i16(hum_125hz + n_f);
+                right[i] = f32_to_i16(hum_125hz - n_f);
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(
+            !proc.polarity_inverted(),
+            "out-of-band -36 dBFS 125 Hz tone + -53 dBFS anti-phase noise must never latch polarity"
+        );
+        assert!(
+            !proc.inverted_polarity_suspected(),
+            "out-of-band hum + quiet noise floor must not raise narrowband polarity warning"
+        );
+
+        // 2. Accumulated anti-phase broadband evidence (480 ms = 24 blocks, 1 short of latch)
+        // followed by 5 s of -53 dBFS quiet anti-phase hum MUST decay back to 0 so a subsequent
+        // 20 ms broadband transient cannot complete a stale flip.
+        let mut proc2 = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let pre_burst = synth_speech_band_16k(320 * 24, 0x501A_0032, 0.25);
+        for blk in 0..24 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = pre_burst[base + i];
+                right[i] = pre_burst[base + i].saturating_neg();
+            }
+            proc2.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(!proc2.polarity_inverted());
+        let mut hum_phase = 0.0f32;
+        for _blk in 0..250 {
+            for i in 0..320 {
+                let hum = (hum_phase * 2.0 * PI * 500.0 / 16_000.0).sin() * 0.0032;
+                hum_phase += 1.0;
+                left[i] = f32_to_i16(hum);
+                right[i] = f32_to_i16(-hum);
+            }
+            proc2.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        let final_burst = synth_speech_band_16k(320 * 2, 0x501A_0033, 0.25);
+        for blk in 0..2 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = final_burst[base + i];
+                right[i] = final_burst[base + i].saturating_neg();
+            }
+            proc2.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(
+            !proc2.polarity_inverted(),
+            "5 s of quiet hum must decay accumulated broadband polarity streak before a later transient"
         );
     }
 
