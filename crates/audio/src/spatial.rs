@@ -2255,10 +2255,9 @@ impl DualMicSpatialProcessor {
         // Keep instantaneous inverted-sidelobe rejection at `min_val < -0.55` / `1.05x` across all
         // modes, while gating permanent hardware polarity latching behind:
         // 1. Clean non-playback window outside the 300 ms post-playback reverb tail.
-        // 2. Stronger broadband negative dominance (`min_val <= -0.62`, `|min_val| >= 1.45 * max`)
-        //    so tonal/reverberant echoes (`min=-0.59, max=+0.48`, ratio 1.23) never latch, while
-        //    genuinely inverted broadband speech across 0..90 deg (positive sidelobes ~0.26..0.38)
-        //    still latches reliably.
+        // 2. Deeper negative peak (`min_val <= -0.65`, `> 1.05x` positive peak) so weaker tonal
+        //    reverb echoes (`min=-0.59, max=+0.48`) never latch, while both narrowband 8-bin
+        //    inverted speech and broadband inverted speech across 0..90 deg still latch reliably.
         // 3. A bounded `in_phase_confidence` counterweight (`<= 50` blocks = 1.0 s) so confirmed
         //    in-phase arrays shrug off transient bursts while real inverted hardware preceded by
         //    brief startup common-mode noise still drains the counterweight and recovers.
@@ -2272,11 +2271,7 @@ impl DualMicSpatialProcessor {
             }
         }
         if min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
-            if clean_polarity_window
-                && !self.invert_ch1
-                && min_val <= -0.62
-                && (-min_val) >= best_val.max(0.0) * 1.45
-            {
+            if clean_polarity_window && !self.invert_ch1 && min_val <= -0.65 {
                 if self.in_phase_confidence > 0 {
                     self.in_phase_confidence -= 1;
                     self.inverted_polarity_streak = 0;

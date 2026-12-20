@@ -37,6 +37,9 @@ webrtc_cache=${QUACK_WEBRTC_CACHE:-"$HOME/.cache/quack-webrtc-aarch64"}
 wake_bench_cache=${QUACK_WAKE_BENCH_DIR:-"$HOME/.cache/quack-wake-bench"}
 wake_pack_dir=${QUACK_WAKE_PACK_DIR:-"$HOME/.cache/quack-wake-pack"}
 ort_lib_dir=${QUACK_ORT_LIB_DIR:-"$wake_bench_cache/ort-1.28.2/onnxruntime-linux-aarch64-glibc2_17-Release-1.28.2/lib"}
+if [[ -z "${QUACK_ORT_LIB_DIR:-}" && ! -f "$ort_lib_dir/libonnxruntime.so" && -f "$HOME/.cache/quack-speaker/lib/libonnxruntime.so" ]]; then
+    ort_lib_dir="$HOME/.cache/quack-speaker/lib"
+fi
 if [[ "$CONTAINER_RT" == "container" ]]; then
     build_jobs=${CARGO_BUILD_JOBS:-1}
     no_sccache=${QUACK_NO_SCCACHE:-1}
