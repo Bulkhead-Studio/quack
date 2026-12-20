@@ -2246,8 +2246,8 @@ def run_workflows(
 
     def check_app_inventory(tree, orientation):
         buttons = {el.get("label") for el in tree["elements"] if el.get("role") == "Button"}
-        expected_apps = {"Sounds", "YouTube", "Weather", "Photos", "Settings"}
-        hidden_apps = {"Games", "AirPlay", "Characters"}
+        expected_apps = {"Sounds", "YouTube", "Music", "Games", "Weather", "Photos", "Settings"}
+        hidden_apps = {"AirPlay", "Characters"}
         check(f"02-app-inventory-{orientation}",
               expected_apps <= buttons and not (hidden_apps & buttons),
               f"buttons={sorted(label for label in buttons if label)}")
