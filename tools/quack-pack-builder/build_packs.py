@@ -245,11 +245,30 @@ BAD_AUDIO_KEYWORDS = (
     "test tone",
     "sine wave",
     "imitation",
+    "imitations",
+    "imitating",
+    "imitates",
+    "imitate",
+    "imitated",
     "impression",
+    "mimic",
+    "mimicking",
+    "mimics",
+    "mimicked",
+    "comedic",
+    "comedy",
+    "parody",
     "human",
     "vocal",
+    "vocals",
     "mouth",
     "voice",
+    "burp",
+    "belch",
+    "falsetto",
+    "pretend",
+    "acting",
+    "actor",
     "gibberish",
     "throat singing",
     "hunting call",
@@ -443,6 +462,14 @@ def has_bad_keyword(text: str, bad_words: tuple[str, ...]) -> bool:
     low = f" {text.lower()} "
     for kw in bad_words:
         if kw in low:
+            return True
+    return False
+
+
+def has_bad_audio_keyword(text: str, bad_words: tuple[str, ...] = BAD_AUDIO_KEYWORDS) -> bool:
+    low = text.lower()
+    for kw in bad_words:
+        if re.search(rf"(?<![a-z0-9]){re.escape(kw)}s?(?![a-z0-9])", low):
             return True
     return False
 
@@ -1000,10 +1027,11 @@ def fetch_openverse_audio_candidates(
             if not is_open_license(lic):
                 continue
             title = str(item.get("title") or "")
+            desc = str(item.get("description") or "")
             genres = " ".join(str(g) for g in (item.get("genres") or []))
             tags = " ".join(str(t.get("name", "")) for t in (item.get("tags") or []) if isinstance(t, dict))
-            combined = f"{title} {genres} {tags}"
-            if has_bad_keyword(combined, BAD_AUDIO_KEYWORDS):
+            combined = f"{title} {desc} {genres} {tags}"
+            if has_bad_audio_keyword(combined, BAD_AUDIO_KEYWORDS):
                 continue
             item_cat = str(item.get("category") or "").lower()
             if item_cat == "music" and category != "instruments":
@@ -1079,7 +1107,7 @@ def fetch_wikimedia_audio_candidates(
                 continue
             desc = strip_html(str((meta.get("ImageDescription") or {}).get("value") or ""))
             cats = strip_html(str((meta.get("Categories") or {}).get("value") or ""))
-            if has_bad_keyword(f"{title} {desc} {cats}", BAD_AUDIO_KEYWORDS):
+            if has_bad_audio_keyword(f"{title} {desc} {cats}", BAD_AUDIO_KEYWORDS):
                 continue
             seen.add(url)
             author = strip_html(str((meta.get("Artist") or {}).get("value") or "Wikimedia Commons contributor"))
@@ -1137,7 +1165,9 @@ def fetch_freesound_audio_candidates(
             if not is_open_license(lic):
                 continue
             title = str(item.get("name") or "")
-            if has_bad_keyword(title, BAD_AUDIO_KEYWORDS):
+            desc = str(item.get("description") or "")
+            tags = " ".join(str(t) for t in (item.get("tags") or []))
+            if has_bad_audio_keyword(f"{title} {desc} {tags}", BAD_AUDIO_KEYWORDS):
                 continue
             seen.add(url)
             out.append(

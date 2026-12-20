@@ -5264,6 +5264,46 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         })
                         .collect();
 
+                    if let Some((reason, likely_pack_id)) =
+                        crate::sounds_pipeline::non_sound_subject_hint(subject, Some(&lang))
+                    {
+                        if let Some(pid) = likely_pack_id
+                            && !combined_hits.iter().any(|h| h.canonical_id == pid)
+                            && let Ok(mut hint_hits) = c.pack_index.find_close_candidates(pid, 1)
+                            && let Some(hit) = hint_hits
+                                .drain(..)
+                                .find(|h| h.canonical_id == pid)
+                        {
+                            combined_hits.insert(0, hit);
+                        }
+                        let candidates: Vec<Value> = combined_hits
+                            .iter()
+                            .map(|h| {
+                                json!({
+                                    "id": h.canonical_id,
+                                    "category": h.category,
+                                    "title": h.title,
+                                    "custom": h.generated,
+                                    "variant_labels": h.variant_labels,
+                                })
+                            })
+                            .collect();
+                        return Ok(json!({
+                            "status": "non_sound_subject",
+                            "reason": reason,
+                            "cache_hit": false,
+                            "rehydrated": false,
+                            "rehydrate_unavailable": false,
+                            "subject": subject,
+                            "qualifier": qualifier,
+                            "reply_lang": lang,
+                            "presentation_id": presentation_id,
+                            "create_job": Value::Null,
+                            "candidates": candidates,
+                            "hint": "This subject does not make a real-world sound and may be a speech-recognition slip (for example Hebrew 'ספרה' when the speaker said 'פרה'/cow). Do NOT call sounds.create. If `candidates` lists the obviously intended animal or object, ask briefly if they meant it (or play it directly when clearly intended); otherwise tell them briefly that it doesn't make a sound."
+                        }));
+                    }
+
                     if !close_hits.is_empty() && qualifier.is_none() {
                         return Ok(json!({
                             "status": "ambiguous_miss",

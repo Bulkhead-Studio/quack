@@ -13,8 +13,13 @@ from urllib.parse import unquote
 
 _SOURCE = re.compile(
     r"pronunci|prononciation|wiktionary|lingua[-_ ]?libre|aussprache|произношен|uitspraak|הגייה"
-    r"|spoken[-_ ](?:by|word)|human[-_ ]speech|voice[-_ ]?over|audiobook", re.I,
+    r"|spoken[-_ ](?:by|word)|human[-_ ](?:speech|imitation)|(?:vocal|voice)[-_ ]imitation"
+    r"|mouth[-_ ](?:sound|sfx)|imitating|imitates|mimicking|voice[-_ ]?over|audiobook"
+    r"|freesound\.org/(?:people/[^/\s]+/sounds|previews/\d+)/(?:171151|547525|571287|678971|570721)(?![0-9])",
+    re.I,
 )
+_BLOCKED_FREESOUND_IDS = frozenset((171151, 547525, 571287, 678971, 570721))
+_KNOWN_SIZES = frozenset((16141, 105884, 9201, 25668, 19064, 36410, 44663))
 _HASHES = {line.split()[0] for line in (
     Path(__file__).resolve().parents[2] / "crates/quack-agent/assets/sounds/spoken.sha256"
 ).read_text().splitlines() if line}
@@ -44,10 +49,17 @@ def pronunciation(value: str) -> bool:
 
 
 def known_spoken(raw: bytes) -> bool:
-    return len(raw) in (16141, 105884) and hashlib.sha256(raw).hexdigest() in _HASHES
+    return len(raw) in _KNOWN_SIZES and hashlib.sha256(raw).hexdigest() in _HASHES
 
 
 def spoken_recording(item: dict, path: Path | None = None) -> bool:
+    raw_id = item.get("id")
+    if raw_id is not None:
+        try:
+            if int(raw_id) in _BLOCKED_FREESOUND_IDS:
+                return True
+        except (TypeError, ValueError):
+            pass
     fields = [item.get(k) for k in (
         "name", "title", "url", "source_url", "foreign_landing_url", "descriptionurl",
         "description", "provenance", "file", "path", "source",
@@ -64,5 +76,5 @@ def spoken_recording(item: dict, path: Path | None = None) -> bool:
         return True
     if str(item.get("sha256", "")).lower() in _HASHES:
         return True
-    return bool(path and path.is_file() and path.stat().st_size in (16141, 105884)
+    return bool(path and path.is_file() and path.stat().st_size in _KNOWN_SIZES
                 and known_spoken(path.read_bytes()))

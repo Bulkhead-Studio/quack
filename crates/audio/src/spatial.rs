@@ -705,6 +705,7 @@ pub struct DualMicSpatialProcessor {
     last_cdr_avg_gain: f32,
     last_noise_frozen: bool,
     last_playback_active: bool,
+    playback_tail_hops: u8,
     ch0_dead_streak: u32,
     ch1_dead_streak: u32,
     ch0_healthy_streak: u32,
@@ -712,6 +713,7 @@ pub struct DualMicSpatialProcessor {
     health: MicArrayHealth,
     logged_fallback: bool,
     inverted_polarity_streak: u32,
+    in_phase_confidence: u32,
     polarity_warned: bool,
     invert_ch1: bool,
     rollback_count: u64,
@@ -849,6 +851,7 @@ impl DualMicSpatialProcessor {
             last_cdr_avg_gain: 1.0,
             last_noise_frozen: false,
             last_playback_active: false,
+            playback_tail_hops: 0,
             ch0_dead_streak: 0,
             ch1_dead_streak: 0,
             ch0_healthy_streak: 0,
@@ -856,6 +859,7 @@ impl DualMicSpatialProcessor {
             health: MicArrayHealth::DualSteered,
             logged_fallback: false,
             inverted_polarity_streak: 0,
+            in_phase_confidence: 0,
             polarity_warned: false,
             invert_ch1: false,
             rollback_count: 0,
@@ -1242,6 +1246,13 @@ impl DualMicSpatialProcessor {
     /// Processes exactly one 64-sample (`4 ms`) STFT hop with zero heap allocations.
     fn process_hop(&mut self, external_speech_active: bool, playback_active: bool) {
         self.last_playback_active = playback_active;
+        if playback_active {
+            // Hold polarity estimation off for 300 ms (75 x 4 ms hops) after playback stops so
+            // reverberant speaker decay tails cannot look like inverted DMIC wiring.
+            self.playback_tail_hops = 75;
+        } else {
+            self.playback_tail_hops = self.playback_tail_hops.saturating_sub(1);
+        }
         // 1. Slide 256-sample analysis buffers by 64 samples.
         self.in_l.copy_within(STFT_HOP.., 0);
         self.in_l[STFT_NFFT - STFT_HOP..].copy_from_slice(&self.hop_l);
@@ -2240,11 +2251,40 @@ impl DualMicSpatialProcessor {
         // Check inverted inter-channel polarity against the un-notched global GCC-PHAT peak BEFORE
         // `exclude_noise` mutates `best_val`/`best_m` across all `(subtract_noise, exclude_noise)`
         // combinations so neither normal MVDR nor playback steering selects an inverted sidelobe.
+        //
+        // Keep instantaneous inverted-sidelobe rejection at `min_val < -0.55` / `1.05x` across all
+        // modes, while gating permanent hardware polarity latching behind:
+        // 1. Clean non-playback window outside the 300 ms post-playback reverb tail.
+        // 2. Stronger broadband negative dominance (`min_val <= -0.62`, `|min_val| >= 1.45 * max`)
+        //    so tonal/reverberant echoes (`min=-0.59, max=+0.48`, ratio 1.23) never latch, while
+        //    genuinely inverted broadband speech across 0..90 deg (positive sidelobes ~0.26..0.38)
+        //    still latches reliably.
+        // 3. A bounded `in_phase_confidence` counterweight (`<= 50` blocks = 1.0 s) so confirmed
+        //    in-phase arrays shrug off transient bursts while real inverted hardware preceded by
+        //    brief startup common-mode noise still drains the counterweight and recovers.
+        const MAX_IN_PHASE_CONFIDENCE: u32 = DEAD_HOLD_BLOCKS * 2;
+        let clean_polarity_window =
+            !subtract_noise && !exclude_noise && !self.last_playback_active && self.playback_tail_hops == 0;
+        if clean_polarity_window && !self.invert_ch1 {
+            if best_val >= 0.70 && best_val >= (-min_val).max(0.0) * 1.5 {
+                self.in_phase_confidence =
+                    self.in_phase_confidence.saturating_add(1).min(MAX_IN_PHASE_CONFIDENCE);
+            }
+        }
         if min_val < -0.55 && (-min_val) > best_val.max(0.0) * 1.05 {
-            if !subtract_noise && !exclude_noise && !self.last_playback_active {
-                self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
-                if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS && !self.invert_ch1 {
-                    self.latch_inverted_polarity(min_val, best_val);
+            if clean_polarity_window
+                && !self.invert_ch1
+                && min_val <= -0.62
+                && (-min_val) >= best_val.max(0.0) * 1.45
+            {
+                if self.in_phase_confidence > 0 {
+                    self.in_phase_confidence -= 1;
+                    self.inverted_polarity_streak = 0;
+                } else {
+                    self.inverted_polarity_streak = self.inverted_polarity_streak.saturating_add(1);
+                    if self.inverted_polarity_streak >= DEAD_HOLD_BLOCKS {
+                        self.latch_inverted_polarity(min_val, best_val);
+                    }
                 }
             }
             return (self.smoothed_lag, 0.0);
@@ -2795,6 +2835,117 @@ mod tests {
             proc.last_coherence() >= 0.65,
             "in-phase directional source should keep high coherence, got {:.3}",
             proc.last_coherence()
+        );
+    }
+
+    #[test]
+    fn tonal_reverb_echo_after_in_phase_speech_never_latches_inverted_polarity() {
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        // 1. Confirm normal in-phase dual-mic array using directional broadband speech/ambience.
+        let src = kitchen.synth_range_hood(320 * 60, 0x501A_0007, 0.08);
+        let (l_ok, r_ok) = kitchen.place_point_source(&src, 15.0);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+        for blk in 0..60 {
+            let base = blk * 320;
+            for i in 0..320 {
+                left[i] = f32_to_i16(l_ok[base + i]);
+                right[i] = f32_to_i16(r_ok[base + i]);
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+        }
+        assert!(!proc.polarity_inverted());
+        assert!(
+            proc.in_phase_confidence >= DEAD_HOLD_BLOCKS,
+            "sustained in-phase audio must build in_phase_confidence, got {}",
+            proc.in_phase_confidence
+        );
+
+        // 2. Feed a comb-filtered / tonal echo burst with inverted phase; must NEVER flip polarity.
+        let mut phase = 0.0f32;
+        for blk in 0..60 {
+            for i in 0..320 {
+                let tone = (phase * 2.0 * PI * 900.0 / 16_000.0).sin() * 0.25;
+                phase += 1.0;
+                left[i] = f32_to_i16(tone);
+                right[i] = f32_to_i16(-tone);
+            }
+            proc.process_stereo_16k_into(&left, &right, false, blk < 10, &mut out);
+        }
+        assert!(
+            !proc.polarity_inverted(),
+            "tonal/reverb echo after confirmed in-phase speech must never false-latch polarity_inverted"
+        );
+    }
+
+    #[test]
+    fn auto_polarity_correction_latches_inverted_speech_across_angles_and_after_startup_noise() {
+        use crate::virtual_room::synth_speech_band_16k;
+
+        let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+        let speech_len = 320 * 200; // 4.0 s
+        let speech_i16 = synth_speech_band_16k(speech_len, 0x501A_0011, 0.35);
+        let speech_f32: Vec<f32> = speech_i16.iter().map(|&s| s as f32 / 32_768.0).collect();
+
+        for deg in [0.0f32, 15.0, 25.0, 45.0, 60.0, 90.0] {
+            let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+            let (sig_l, sig_r) = kitchen.place_point_source(&speech_f32, deg);
+            let mut left = [0i16; 320];
+            let mut right = [0i16; 320];
+            let mut out = [0i16; 320];
+            let mut peak_coh = 0.0f32;
+            for blk in 0..200 {
+                let base = blk * 320;
+                for i in 0..320 {
+                    left[i] = f32_to_i16(sig_l[base + i]);
+                    right[i] = f32_to_i16(-sig_r[base + i]);
+                }
+                proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+                if blk >= 120 {
+                    peak_coh = peak_coh.max(proc.last_coherence());
+                }
+            }
+            assert!(
+                proc.polarity_inverted(),
+                "inverted speech at {deg} deg must latch polarity_inverted"
+            );
+            assert!(
+                peak_coh >= 0.85,
+                "inverted speech at {deg} deg must recover coherence >= 0.85, got {peak_coh:.3}"
+            );
+        }
+
+        // Startup 600 ms common-mode noise followed by 3.4 s inverted directional source at -55 deg
+        // must drain startup in_phase_confidence and still recover polarity cleanly.
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let src = kitchen.synth_range_hood(320 * 200, 0x501A_0012, 0.08);
+        let (src_l, src_r) = kitchen.place_point_source(&src, -55.0);
+        let cm_noise = kitchen.synth_range_hood(320 * 30, 0x501A_0013, 0.25);
+        let mut left = [0i16; 320];
+        let mut right = [0i16; 320];
+        let mut out = [0i16; 320];
+        let mut peak_coh = 0.0f32;
+        for blk in 0..200 {
+            let base = blk * 320;
+            for i in 0..320 {
+                let cm = if blk < 30 { cm_noise[base + i] } else { 0.0 };
+                left[i] = f32_to_i16(src_l[base + i] + cm);
+                right[i] = f32_to_i16(-src_r[base + i] + cm);
+            }
+            proc.process_stereo_16k_into(&left, &right, false, false, &mut out);
+            if blk >= 140 {
+                peak_coh = peak_coh.max(proc.last_coherence());
+            }
+        }
+        assert!(
+            proc.polarity_inverted(),
+            "startup common-mode noise must not permanently block inverted-hardware recovery"
+        );
+        assert!(
+            peak_coh >= 0.85,
+            "coherence after startup-noise recovery must reach >= 0.85, got {peak_coh:.3}"
         );
     }
 

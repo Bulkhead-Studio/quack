@@ -12,6 +12,7 @@ final class QuackAppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         PhotoKitSyncBridge.registerBackgroundSync()
         EventKitSyncBridge.registerBackgroundSync()
+        QuackVoiceActivityManager.clearOrphanedActivities()
         return true
     }
 }
@@ -154,6 +155,7 @@ struct QuackCompanionApp: App {
             guard !coordinator.isDemoMode else { return }
             switch newPhase {
             case .active:
+                voiceController.ensureLiveActivityOnForeground()
                 let unitIds = coordinator.unitStore.savedUnits.map(\.id)
                 if !unitIds.isEmpty {
                     Task.detached(priority: .utility) {

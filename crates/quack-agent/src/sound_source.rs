@@ -14,12 +14,45 @@ pub(crate) const MARMOT: &[u8] = include_bytes!("../assets/sounds/marmot.wav");
 pub(crate) const MARMOT_SOURCE: &str =
     "wikimedia:https://commons.wikimedia.org/wiki/File:Adult_marmot_whistling.ogv";
 
-// Public dictionary recording and its previously mastered PCM. Match the
-// bytes even if a legacy restore has lost every source field.
+// Public dictionary recording, previously mastered PCM, and verified human-imitation
+// stock takes. Match exact bytes even if a legacy restore loses source provenance.
 const SPOKEN: &str = include_str!("../assets/sounds/spoken.sha256");
 
+fn is_known_spoken_size(len: u64) -> bool {
+    matches!(
+        len,
+        16_141 | 105_884 | 9_201 | 25_668 | 19_064 | 36_410 | 44_663
+    )
+}
+
+const BLOCKED_FREESOUND_IDS: &[u64] = &[171_151, 547_525, 571_287, 678_971, 570_721];
+
+pub(crate) fn is_blocked_freesound_id(id: u64) -> bool {
+    BLOCKED_FREESOUND_IDS.contains(&id)
+}
+
+fn contains_blocked_freesound_url(decoded_lower: &str) -> bool {
+    if !decoded_lower.contains("freesound.org/") {
+        return false;
+    }
+    let bytes = decoded_lower.as_bytes();
+    for id in BLOCKED_FREESOUND_IDS {
+        let needle = format!("/{id}");
+        let mut start = 0usize;
+        while let Some(rel) = decoded_lower[start..].find(&needle) {
+            let idx = start + rel;
+            let end = idx + needle.len();
+            if end == bytes.len() || !bytes[end].is_ascii_digit() {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    false
+}
+
 pub(crate) fn known_spoken(bytes: &[u8]) -> bool {
-    if !matches!(bytes.len(), 16_141 | 105_884) {
+    if !is_known_spoken_size(bytes.len() as u64) {
         return false;
     }
     let hash = sha256_hex(bytes);
@@ -31,6 +64,9 @@ pub(crate) fn known_spoken(bytes: &[u8]) -> bool {
 pub(crate) fn pronunciation(raw: &str) -> bool {
     let decoded = crate::companion::percent_decode_component(raw).to_lowercase();
     let text = decoded.replace(['_', '-'], " ");
+    if contains_blocked_freesound_url(&decoded) {
+        return true;
+    }
     // /wikipedia/commons/ is also the normal path for genuine field recordings.
     if [
         "pronunci",
@@ -45,6 +81,14 @@ pub(crate) fn pronunciation(raw: &str) -> bool {
         "spoken word",
         "spoken by",
         "human speech",
+        "human imitation",
+        "vocal imitation",
+        "voice imitation",
+        "mouth sound",
+        "mouth sfx",
+        "imitating",
+        "imitates",
+        "mimicking",
         "audiobook",
         "voiceover",
         "voice over",
@@ -111,9 +155,9 @@ pub(crate) fn file_allowed(path: &Path) -> bool {
     if blocked_file_name(path) {
         return false;
     }
-    // Only the two known sizes need a read on a library scan.
+    // Only known blocked recording sizes need a read on a library scan.
     match path.metadata() {
-        Ok(meta) if matches!(meta.len(), 16_141 | 105_884) => {
+        Ok(meta) if is_known_spoken_size(meta.len()) => {
             std::fs::read(path).is_ok_and(|bytes| !known_spoken(&bytes))
         }
         Ok(meta) => meta.is_file(),
@@ -353,6 +397,14 @@ image_id="original"
             "Dictionary pronunciation",
             "Lingua Libre",
             "File:De-Aussprache.ogg",
+            "https://freesound.org/people/esperar/sounds/171151",
+            "https://cdn.freesound.org/previews/171/171151_123-hq.ogg",
+            "https://freesound.org/people/Alexadiaz12/sounds/547525",
+            "https://freesound.org/people/Bonniefan2004/sounds/571287",
+            "https://freesound.org/people/bowlingballout/sounds/678971",
+            "https://freesound.org/people/szymalix/sounds/570721",
+            "Comedic vocal imitation of a sheep",
+            "Human imitation mouth sound",
         ] {
             assert!(pronunciation(bad), "{bad}");
         }
@@ -362,6 +414,8 @@ image_id="original"
             "hi-hat",
             "File:Hi-hat.ogg",
             "https://example.org/CC-BY-SA/whistle.ogg?region=us-east-1",
+            "https://freesound.org/people/michaelperfect/sounds/710297",
+            "https://freesound.org/people/mrrap4food/sounds/618980",
             "duck_flock.ogg",
             "animal vocalizations",
             "https://upload.wikimedia.org/wikipedia/commons/0/a6/Wolf_howl.ogg",

@@ -380,6 +380,7 @@ AUDIOSET_GROUPS: dict[str, frozenset[str]] = {
 CLAP_DEFECT_FOILS: dict[str, str] = {
     "foil_white_noise": "static white noise hiss and harsh broadband static",
     "foil_speech": "a human person talking speaking voice narration",
+    "foil_human_imitation": "a human person vocally imitating or mimicking an animal sound with their mouth or voice",
     "foil_music": "background music song melody with drums and beat",
     "foil_horror_synth": "eerie dissonant sci-fi horror synthesizer organ drone",
     "foil_cartoon_blip": "silly cartoon retro video game synth boing blip",
@@ -1364,7 +1365,7 @@ def audit_sound_packs(
                 continue
             if fkey in ("foil_music", "foil_horror_synth") and is_music:
                 continue
-            if fkey == "foil_speech" and is_human_vocal:
+            if fkey in ("foil_speech", "foil_human_imitation") and is_human_vocal:
                 continue
             if fkey == "foil_horror_synth" and cid in ("ghost", "haunted_house", "alien"):
                 continue
@@ -1419,6 +1420,13 @@ def audit_sound_packs(
             reject_reasons.append(f"audioset_unwanted_speech (p={speech_p:.2f}, top={top_ast_label})")
         elif (not is_human_vocal) and speech_p >= 0.25:
             warn_reasons.append(f"audioset_possible_speech (p={speech_p:.2f})")
+
+        burp_p = max(
+            (float(t["prob"]) for t in ast["top_tags"] if t.get("label") == "Burping, eructation"),
+            default=0.0,
+        )
+        if (not is_human_vocal) and burp_p >= 0.25:
+            reject_reasons.append(f"audioset_human_imitation_burp (p={burp_p:.2f}, top={top_ast_label})")
 
         if (not is_music) and music_p >= 0.35:
             reject_reasons.append(f"audioset_unwanted_music_or_synth (p={music_p:.2f}, top={top_ast_label})")
@@ -1712,6 +1720,12 @@ class LocalPackAudioJudge:
                 reject_reasons.append(f"audioset_unwanted_speech (p={speech_p:.2f})")
             elif (not is_human_vocal) and speech_p >= 0.25:
                 warn_reasons.append(f"audioset_possible_speech (p={speech_p:.2f})")
+            burp_p = max(
+                (float(t["prob"]) for t in ast["top_tags"] if t.get("label") == "Burping, eructation"),
+                default=0.0,
+            )
+            if (not is_human_vocal) and burp_p >= 0.25:
+                reject_reasons.append(f"audioset_human_imitation_burp (p={burp_p:.2f})")
             if (not is_music) and music_p >= 0.35:
                 reject_reasons.append(f"audioset_unwanted_music_or_synth (p={music_p:.2f})")
             elif (not is_music) and music_p >= 0.22:
@@ -1747,7 +1761,7 @@ class LocalPackAudioJudge:
                     continue
                 if fkey in ("foil_music", "foil_horror_synth") and is_music:
                     continue
-                if fkey == "foil_speech" and is_human_vocal:
+                if fkey in ("foil_speech", "foil_human_imitation") and is_human_vocal:
                     continue
                 if fkey == "foil_horror_synth" and cid in ("ghost", "haunted_house", "alien"):
                     continue

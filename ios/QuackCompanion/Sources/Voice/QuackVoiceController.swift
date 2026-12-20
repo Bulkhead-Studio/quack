@@ -43,6 +43,7 @@ final class QuackVoiceController {
     private var syncPeer: HomePeerConnection?
     private var demoTask: Task<Void, Never>?
     private var resetOutputCaptionOnNextDelta = false
+    private var visionUtteranceTrigger = VisionUtteranceFrameTrigger()
 
     var hasAPIKey: Bool {
         isDemoMode || keyStore.hasGeminiAPIKey
@@ -224,6 +225,7 @@ final class QuackVoiceController {
                     inputCaption = initialText ?? ""
                     outputCaption = ""
                     resetOutputCaptionOnNextDelta = false
+                    visionUtteranceTrigger.resetForNewSession()
                     outputLevel = 0
                     toolBadges = []
                     phase = .connecting
@@ -330,9 +332,22 @@ final class QuackVoiceController {
         await sendText(undoPrompt)
     }
 
+    func ensureLiveActivityOnForeground() {
+        let now = Date()
+        let hasLiveTimer = toolBadges.contains { !$0.isUndone && ($0.timerEndDate.map { $0 > now } ?? false) }
+        guard phase.isActive || hasLiveTimer else {
+            activityManager.end()
+            return
+        }
+        activityManager.ensureActiveOnForeground()
+    }
+
     func sendText(_ text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if isCameraStreaming {
+            visionCapture.requestFreshFrame()
+        }
         if !phase.isActive {
             await startTurn(trigger: "text", initialText: trimmed)
             return
@@ -406,8 +421,26 @@ final class QuackVoiceController {
                 Task { @MainActor [weak self] in
                     self?.stop()
                 }
+            },
+            onStalled: { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleAudioStall()
+                }
             }
         )
+    }
+
+    private func handleAudioStall() {
+        guard phase.isActive else { return }
+        if let id = admission.cancel() { backend?.stopVoiceTurn(id) }
+        isHoldToTalkActive = false
+        stopCameraVision()
+        micLevel = 0
+        outputLevel = 0
+        errorMessage = "Microphone stopped responding. Tap Talk to try again."
+        phase = .error
+        haptics.playToolDone(succeeded: false)
+        syncLiveActivity(urgent: true)
     }
 
     private func handleEngineEvent(_ event: QuackVoiceEngineEvent) {
@@ -429,12 +462,16 @@ final class QuackVoiceController {
         case .inputCaption(let text):
             inputCaption = text
             resetOutputCaptionOnNextDelta = true
+            if visionUtteranceTrigger.consumeInputCaptionFragment(), isCameraStreaming {
+                visionCapture.requestFreshFrame()
+            }
             syncLiveActivity()
         case .outputCaption(let delta):
             if resetOutputCaptionOnNextDelta {
                 outputCaption = ""
                 resetOutputCaptionOnNextDelta = false
             }
+            visionUtteranceTrigger.markAssistantReplyOrTurnBoundary()
             outputCaption += delta
             syncLiveActivity()
         case .toolCall(let callId, let tool):
@@ -453,21 +490,23 @@ final class QuackVoiceController {
                 }
             }
             haptics.playToolDone(succeeded: ok)
-            syncLiveActivity()
+            syncLiveActivity(urgent: true)
         case .bargeIn:
             audioIO.flushPlayback()
             outputCaption = ""
             outputLevel = 0
+            visionUtteranceTrigger.markAssistantReplyOrTurnBoundary()
             haptics.playBargeIn()
-            syncLiveActivity()
+            syncLiveActivity(urgent: true)
         case .turnComplete(let closure):
             outputLevel = 0
             resetOutputCaptionOnNextDelta = true
+            visionUtteranceTrigger.markAssistantReplyOrTurnBoundary()
             if closure == "close_mic" {
                 audioIO.stop()
                 stopCameraVision()
             }
-            syncLiveActivity()
+            syncLiveActivity(urgent: true)
         case .error(let message):
             if let id = admission.cancel() { backend?.stopVoiceTurn(id) }
             isHoldToTalkActive = false
@@ -476,16 +515,18 @@ final class QuackVoiceController {
             audioIO.stop()
             stopCameraVision()
             haptics.playToolDone(succeeded: false)
-            syncLiveActivity()
+            syncLiveActivity(urgent: true)
         }
     }
 
-    private func syncLiveActivity() {
-        let activeTimer = toolBadges.last { $0.timerEndDate != nil && !$0.isUndone }
+    private func syncLiveActivity(urgent: Bool = false) {
+        let now = Date()
+        let activeTimer = toolBadges.last { !$0.isUndone && ($0.timerEndDate.map { $0 > now } ?? false) }
         activityManager.sync(
             phase: phase,
             caption: outputCaption.isEmpty ? inputCaption : outputCaption,
-            activeTimer: activeTimer
+            activeTimer: activeTimer,
+            urgent: urgent
         )
     }
 

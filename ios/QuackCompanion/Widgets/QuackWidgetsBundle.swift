@@ -57,6 +57,7 @@ struct QuackVoiceLiveActivity: Widget {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.white)
                             .lineLimit(2)
+                            .privacySensitive()
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 6)
                     }
@@ -108,6 +109,7 @@ struct QuackVoiceLiveActivity: Widget {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .lineLimit(2)
+                        .privacySensitive()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

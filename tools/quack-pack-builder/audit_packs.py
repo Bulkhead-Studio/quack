@@ -1584,7 +1584,9 @@ def run_self_test() -> int:
         {"url": "preview.ogg", "alt_files": [{"url": bad}]},
         {"title": "Marmot", "source_url": bad}, {"tags": [{"name": "speech"}]},
         {"url": bad.replace(".ogg", ".wav/preview.mp3")},
-    ]), "pronunciation file, aliases, hidden preview, or speech tag"))
+        {"title": "Sheep", "source_url": "https://freesound.org/people/esperar/sounds/171151"},
+        {"title": "Sheep vocal imitation", "description": "comedic human imitation of a sheep"},
+    ]), "pronunciation file, aliases, hidden preview, speech tag, or human vocal imitation"))
     checks.append(("natural_source_allowed", not spoken_recording({
         "url": "https://upload.wikimedia.org/wikipedia/commons/f/fc/Adult_marmot_whistling.ogv",
         "source_url": "https://example.org/CC-BY-SA/hi-hat.ogg?region=us-east-1",

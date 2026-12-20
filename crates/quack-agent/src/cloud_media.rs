@@ -90,9 +90,13 @@ const BAD_WIKIMEDIA_VISUAL_TERMS: &[&str] = &[
 
 const BAD_AUDIO_TERMS: &[&str] = &[
     "ll-q", "pronunciation", "spoken", "wiktionary", "wikipedia", "speech",
-    "interview", "podcast", "lecture", "imitation", "impression", "human",
-    "voice", "vocal", "mouth", "beatbox", "dubstep", "remix", "karaoke",
-    "lyrics", "sine wave", "test tone",
+    "interview", "podcast", "lecture", "imitation", "imitations", "imitating",
+    "imitates", "imitate", "imitated", "impression", "impressions", "mimic",
+    "mimicking", "mimics", "mimicked", "comedic", "comedy", "parody",
+    "human", "voice", "voices", "vocal", "vocals",
+    "mouth", "beatbox", "burp", "burps", "belch", "falsetto", "throat singing",
+    "hunting call", "duck call", "pretend", "pretending", "acting", "actor",
+    "actors", "dubstep", "remix", "karaoke", "lyrics", "sine wave", "test tone",
 ];
 
 /// Visual backend configuration for `HttpVisualProvider`.
@@ -1479,7 +1483,7 @@ impl HttpAudioProvider {
                     .header(reqwest::header::AUTHORIZATION, format!("Token {api_key}"))
                     .query(&[
                         ("query", query.as_str()),
-                        ("fields", "id,name,duration,previews,tags,description"),
+                        ("fields", "id,name,url,duration,previews,tags,description"),
                         ("filter", "duration:[0.8 TO 8.0]"),
                         ("page_size", "8"),
                     ])
@@ -2701,6 +2705,33 @@ fn contains_bad_term(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|t| low.contains(t))
 }
 
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_bad_audio_metadata(text: &str, subject_query: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    let subj = subject_query.to_ascii_lowercase();
+    BAD_AUDIO_TERMS
+        .iter()
+        .any(|t| !contains_word_phrase(&subj, t) && contains_word_phrase(&low, t))
+}
+
 /// Build a deduplicated, ordered multi-stage acoustic query fallback sequence for Openverse
 /// and Wikimedia Commons audio searches so specific breeds, sound verbs, and unadorned nouns
 /// (e.g. `"Portuguese Water Dog"`, `"neigh"`, `"engine"`) gracefully broaden to authentic
@@ -3019,9 +3050,7 @@ fn pick_openverse_audio_urls(
     for item in results {
         check_media_cancelled(cancelled)?;
         let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-        if spoken_recording(item) || contains_bad_term(title, BAD_AUDIO_TERMS) {
-            continue;
-        }
+        let desc = item.get("description").and_then(Value::as_str).unwrap_or("");
         let tags_joined = item
             .get("tags")
             .and_then(Value::as_array)
@@ -3032,6 +3061,11 @@ fn pick_openverse_audio_urls(
                     .join(" ")
             })
             .unwrap_or_default();
+        if spoken_recording(item)
+            || contains_bad_audio_metadata(&format!("{title} {desc} {tags_joined}"), subject_query)
+        {
+            continue;
+        }
         if !audio_metadata_matches_subject(&format!("{title} {tags_joined}"), subject_query) {
             continue;
         }
@@ -3122,7 +3156,24 @@ fn pick_freesound_ogg_url(
     for item in results {
         check_media_cancelled(cancelled)?;
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-        if spoken_recording(item) || contains_bad_term(name, BAD_AUDIO_TERMS) {
+        let desc = item.get("description").and_then(Value::as_str).unwrap_or("");
+        let tags_joined = item
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.as_str().or_else(|| t.get("name").and_then(Value::as_str)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        if item
+            .get("id")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .is_some_and(crate::sound_source::is_blocked_freesound_id)
+            || spoken_recording(item)
+            || contains_bad_audio_metadata(&format!("{name} {desc} {tags_joined}"), subject_query)
+        {
             continue;
         }
         if !name.is_empty() && !audio_metadata_matches_subject(name, subject_query) {
@@ -3158,7 +3209,7 @@ fn pick_wikimedia_audio_urls(
     for page in pages.values() {
         check_media_cancelled(cancelled)?;
         let title = page.get("title").and_then(Value::as_str).unwrap_or("");
-        if spoken_recording(page) || contains_bad_term(title, BAD_AUDIO_TERMS) {
+        if spoken_recording(page) || contains_bad_audio_metadata(title, subject_query) {
             continue;
         }
         if !audio_metadata_matches_subject(title, subject_query) {
@@ -4151,6 +4202,7 @@ mod tests {
         let bad_audio = json!({
             "results": [
                 { "title": "Human voice cow moo imitation", "duration": 2500, "url": "https://example.org/bad.ogg" },
+                { "title": "sheep 2.mp3", "description": "comedic vocal imitation of a man mimicking a sheep", "tags": [{"name": "sheep"}, {"name": "comedy"}], "duration": 1200, "url": "https://example.org/bad_sheep.ogg" },
                 { "title": "Wind blowing across meadow", "duration": 3000, "url": "https://example.org/off_subject.ogg" },
                 { "title": "Real farm cow moo field recording", "duration": 3100, "url": "https://example.org/good.ogg" }
             ]
@@ -4158,6 +4210,29 @@ mod tests {
         assert_eq!(
             pick_openverse_audio_url(&bad_audio, "cow").as_deref(),
             Some("https://example.org/good.ogg")
+        );
+        assert_eq!(pick_openverse_audio_url(&bad_audio, "sheep"), None);
+        let bad_freesound = json!({
+            "results": [
+                {
+                    "name": "sheep 2.mp3",
+                    "description": "comedic vocal imitation of a man mimicking a sheep",
+                    "tags": ["sheep", "funny", "voice"],
+                    "previews": { "preview-hq-ogg": "https://example.org/bad_fs.ogg" }
+                },
+                {
+                    "name": "sheep bleat field recording.wav",
+                    "description": "real ewe bleating in a meadow",
+                    "tags": ["sheep", "farm", "animal"],
+                    "previews": { "preview-hq-ogg": "https://example.org/good_fs.ogg" }
+                }
+            ]
+        });
+        assert_eq!(
+            pick_freesound_ogg_url(&bad_freesound, "sheep", &|| false)
+                .unwrap()
+                .as_deref(),
+            Some("https://example.org/good_fs.ogg")
         );
         // Tractor query must reject generic farm/wind clips lacking 'tractor'.
         let off_subject_tractor = json!({
@@ -5489,5 +5564,36 @@ mod tests {
         .unwrap();
         assert!(with_fal.readiness().has_generative_sfx);
         assert!(!with_fal.readiness().summary().contains("free Openverse/Wikimedia search only"));
+    }
+
+    #[test]
+    fn bad_audio_metadata_uses_word_boundaries_and_blocks_freesound_ids() {
+        // Legitimate wildlife / machinery terms containing substrings ("actor" in "tractor",
+        // "vocal" in "vocalizations") must NOT be false-rejected.
+        assert!(!contains_bad_audio_metadata("Diesel tractor idling on a farm", "tractor"));
+        assert!(!contains_bad_audio_metadata("Ewe vocalizations recorded on a farm", "sheep"));
+        // Explicit human imitations (including plural/conjugated forms) must be rejected.
+        assert!(contains_bad_audio_metadata("A man imitating a sheep", "sheep"));
+        assert!(contains_bad_audio_metadata("A man imitates a sheep", "sheep"));
+        assert!(contains_bad_audio_metadata("Sheep imitations by a man", "sheep"));
+        assert!(contains_bad_audio_metadata("Comedic vocal imitation of a sheep", "sheep"));
+        assert!(contains_bad_audio_metadata("Voice actor doing lion growl", "lion"));
+
+        // Blocked Freesound ID must be rejected even when `url` is omitted from the payload.
+        let blocked_payload = json!({
+            "results": [
+                {
+                    "id": 171151,
+                    "name": "sheep 2.mp3",
+                    "description": "sheep sound",
+                    "tags": ["sheep"],
+                    "previews": { "preview-hq-ogg": "https://cdn.freesound.org/previews/171/171151_hq.ogg" }
+                }
+            ]
+        });
+        assert_eq!(
+            pick_freesound_ogg_url(&blocked_payload, "sheep", &|| false).unwrap(),
+            None
+        );
     }
 }

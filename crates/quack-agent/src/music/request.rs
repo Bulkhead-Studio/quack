@@ -345,11 +345,18 @@ pub(super) fn strip_song_wrappers(raw: &str) -> &str {
             "the original ",
             "הגרסה המקורית של ",
             "גרסה מקורית של ",
+            "הגרסה המקורית ",
+            "גרסה מקורית ",
             "ההקלטה המקורית של ",
             "הקלטה מקורית של ",
+            "גרסת האולפן של ",
+            "גרסת אולפן של ",
             "оригинальную версию песни ",
             "оригинальную версию трека ",
             "оригинальную версию ",
+            "студийную версию песни ",
+            "студийную версию трека ",
+            "студийную версию ",
             "оригинал песни ",
             "оригинал трека ",
             "оригинал ",
@@ -415,6 +422,455 @@ pub(super) fn split_credit_parts(raw: &str) -> Option<(&str, &str, &str, &str)> 
     Some((title, raw_connector, connector, artist))
 }
 
+const NEGATION_PREFIXES: &[&str] = &[
+    "without ", "not ", "no ", "לא ", "בלי ", "ללא ", "без ", "не ",
+];
+
+const INLINE_NEGATIONS: &[&str] = &[
+    " without ", " not ", " no ", " לא ", " בלי ", " ללא ", " без ", " не ",
+];
+
+fn is_rejected_version_clause(clause: &str) -> bool {
+    let rejected = words(clause);
+    rejected.iter().any(|w| is_version_word(w))
+        && rejected.iter().all(|w| {
+            is_version_word(w)
+                || matches!(
+                    w.as_str(),
+                    "a" | "the"
+                        | "or"
+                        | "and"
+                        | "version"
+                        | "recording"
+                        | "track"
+                        | "audiotrack"
+                        | "גרסת"
+                        | "גרסה"
+                        | "הגרסה"
+                        | "הקלטה"
+                        | "הקלטת"
+                        | "של"
+                        | "או"
+                        | "версия"
+                        | "версии"
+                        | "версию"
+                        | "запись"
+                        | "записи"
+                        | "или"
+                        | "и"
+                )
+        })
+}
+
+fn is_prefixed_rejected_version_clause(segment: &str) -> bool {
+    let trimmed = segment.trim();
+    let lower = trimmed.to_lowercase();
+    let body = ["и ", "или ", "and ", "or ", "או ", "ו"]
+        .iter()
+        .find_map(|conj| lower.strip_prefix(conj))
+        .unwrap_or(lower.as_str());
+    NEGATION_PREFIXES.iter().any(|prefix| {
+        body.strip_prefix(prefix)
+            .is_some_and(is_rejected_version_clause)
+    })
+}
+
+/// Split a negated tail on clause delimiters (`,`, ` – `, ` — `, ` - `) and conjunction-linked
+/// repeated negations (e.g. ` и без `, ` and without `, ` או בלי `) so repeated negations strip
+/// cleanly while non-negated trailing clauses (e.g. `– live version`, `, live version`) survive.
+fn split_negated_tail_segments(rest: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let slice = &rest[i..];
+        let slice_lower = slice.to_lowercase();
+        if bytes[i] == b',' {
+            out.push(rest[start..i].trim());
+            i += 1;
+            start = i;
+            continue;
+        }
+        if bytes[i] == b'(' || bytes[i] == b'[' {
+            let before = rest[start..i].trim();
+            if !before.is_empty() {
+                out.push(before);
+                start = i;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(sep_len) = [" – ", " — ", " - ", "–", "—"]
+            .iter()
+            .find_map(|sep| slice.starts_with(sep).then_some(sep.len()))
+        {
+            out.push(rest[start..i].trim());
+            i += sep_len;
+            start = i;
+            continue;
+        }
+        if let Some(conj_len) = [
+            " и без ",
+            " и не ",
+            " или без ",
+            " and without ",
+            " and no ",
+            " and not ",
+            " or without ",
+            " או בלי ",
+            " או ללא ",
+            " ובלי ",
+        ]
+        .iter()
+        .find_map(|pat| {
+            slice_lower
+                .starts_with(pat)
+                .then_some(pat.len())
+        }) {
+            // Keep the leading conjunction+negation at the start of the next segment so
+            // `is_prefixed_rejected_version_clause` recognizes it as a negated clause.
+            let _ = conj_len;
+            out.push(rest[start..i].trim());
+            start = i + 1;
+            i += 1;
+            continue;
+        }
+        let ch_len = slice.chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    out.push(rest[start..].trim());
+    out
+}
+
+fn is_rejected_version_clauses(clause: &str) -> bool {
+    let segs = split_negated_tail_segments(clause);
+    let Some((first, rest)) = segs.split_first() else {
+        return false;
+    };
+    is_rejected_version_clause(first) && rest.iter().all(|s| is_prefixed_rejected_version_clause(s))
+}
+
+fn strip_explicit_version_prefix(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    for _ in 0..3 {
+        let lower = cur.to_lowercase();
+        let mut stripped = None;
+        for prefix in [
+            "the original version of the song ",
+            "the original version of ",
+            "original version of the song ",
+            "original version of ",
+            "the original recording of ",
+            "original recording of ",
+            "the studio version of ",
+            "studio version of ",
+            "studio recording of ",
+            "הגרסה המקורית של השיר ",
+            "הגרסה המקורית של ",
+            "הגרסה המקורית ",
+            "גרסה מקורית של השיר ",
+            "גרסה מקורית של ",
+            "גרסה מקורית ",
+            "ההקלטה המקורית של ",
+            "הקלטה מקורית של ",
+            "גרסת האולפן של ",
+            "גרסת אולפן של ",
+            "оригинальную версию песни ",
+            "оригинальную версию трека ",
+            "оригинальную версию ",
+            "оригинальная версия песни ",
+            "оригинальная версия трека ",
+            "оригинальная версия ",
+            "студийную версию песни ",
+            "студийную версию трека ",
+            "студийную версию ",
+            "оригинал песни ",
+            "оригинал трека ",
+            "оригинал ",
+        ] {
+            if lower.starts_with(prefix)
+                && lower.len() == cur.len()
+                && let Some(rest) = cur.get(prefix.len()..).map(str::trim_start)
+                && !rest.is_empty()
+            {
+                let rest_lower = rest.to_lowercase();
+                let starts_with_connector = ["by ", "של ", "от ", "группы ", "- ", "— ", "– "]
+                    .iter()
+                    .any(|c| rest_lower.starts_with(c));
+                if !starts_with_connector {
+                    stripped = Some(rest);
+                    break;
+                }
+            }
+        }
+        match stripped {
+            Some(rest) => cur = rest,
+            None => break,
+        }
+    }
+    cur
+}
+
+fn strip_negated_version_clauses(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim().trim_end_matches(['.', '!', ',']);
+    let lower = trimmed.to_lowercase();
+    if lower.len() != trimmed.len() {
+        return (trimmed.to_string(), false);
+    }
+
+    // Handle trailing parenthetical clauses: strip negated ones like "(without karaoke)",
+    // and peel off non-negated ones like "(live version)" so an inline negation before them
+    // never swallows the user's positive version request.
+    let mut working = trimmed;
+    let mut preserved_paren: Option<&str> = None;
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(inner) = working.strip_suffix(close)
+            && let Some(open_idx) = inner.rfind(open)
+        {
+            let content = inner[open_idx + 1..].trim();
+            let content_lower = content.to_lowercase();
+            if let Some(after_neg) = NEGATION_PREFIXES
+                .iter()
+                .find_map(|p| content_lower.strip_prefix(p))
+                && is_rejected_version_clauses(after_neg)
+            {
+                let head = working[..open_idx]
+                    .trim_end()
+                    .trim_end_matches([',', '-', '—', '–'])
+                    .trim();
+                return (head.to_string(), true);
+            }
+            if !content.is_empty() {
+                preserved_paren = Some(working[open_idx..].trim());
+                working = working[..open_idx].trim_end();
+                break;
+            }
+        }
+    }
+
+    let work_lower = working.to_lowercase();
+    if work_lower.len() != working.len() {
+        return (trimmed.to_string(), false);
+    }
+
+    // Handle inline negated version clauses, stripping repeated comma/dash/conjunction-chained
+    // negations (e.g. "без караоке и без ремикса") while preserving any non-negated positive
+    // version clause that follows a delimiter (e.g. "without karaoke – live version").
+    let match_pos = INLINE_NEGATIONS
+        .iter()
+        .filter_map(|negation| {
+            let (main, rest) = work_lower.split_once(negation)?;
+            let first_seg = split_negated_tail_segments(rest).into_iter().next().unwrap_or("");
+            is_rejected_version_clause(first_seg).then_some((main.len(), negation.len()))
+        })
+        .min_by_key(|(idx, _)| *idx);
+
+    if let Some((i, neg_len)) = match_pos
+        && let Some(head) = working.get(..i)
+        && let Some(rest_orig) = working.get(i + neg_len..)
+    {
+        let cleaned_head = head
+            .trim_end()
+            .trim_end_matches([',', '-', '—', '–', '(', '['])
+            .trim();
+        let mut kept_tail: Vec<&str> = split_negated_tail_segments(rest_orig)
+            .into_iter()
+            .skip(1)
+            .filter(|seg| !seg.is_empty() && !is_prefixed_rejected_version_clause(seg))
+            .collect();
+        if let Some(paren) = preserved_paren {
+            kept_tail.push(paren);
+        }
+        if kept_tail.is_empty() {
+            return (cleaned_head.to_string(), true);
+        }
+        return (format!("{cleaned_head} {}", kept_tail.join(" ")), true);
+    }
+
+    (trimmed.to_string(), false)
+}
+
+fn strip_trailing_original_descriptor(raw: &str, allow_bare_original: bool) -> (&str, bool) {
+    let trimmed = raw.trim().trim_end_matches(['.', '!', ',']).trim();
+    let lower = trimmed.to_lowercase();
+    if lower.len() != trimmed.len() {
+        return (trimmed, false);
+    }
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(inner) = trimmed.strip_suffix(close)
+            && let Some(open_idx) = inner.rfind(open)
+        {
+            let content = inner[open_idx + 1..].trim().to_lowercase();
+            if matches!(
+                content.as_str(),
+                "original"
+                    | "original version"
+                    | "the original"
+                    | "the original version"
+                    | "original recording"
+                    | "studio"
+                    | "studio version"
+                    | "studio recording"
+                    | "official audio"
+                    | "official version"
+                    | "מקורי"
+                    | "מקורית"
+                    | "המקורית"
+                    | "הגרסה המקורית"
+                    | "גרסה מקורית"
+                    | "גרסת אולפן"
+                    | "הקלטה מקורית"
+                    | "оригинал"
+                    | "оригинальная версия"
+                    | "студийная версия"
+            ) {
+                let head = trimmed[..open_idx]
+                    .trim_end()
+                    .trim_end_matches([',', '-', '—', '–'])
+                    .trim();
+                return (head, true);
+            }
+        }
+    }
+    for suffix in [
+        " original studio version",
+        " the original version",
+        " original version",
+        " the original recording",
+        " original recording",
+        " the studio version",
+        " studio version",
+        " studio recording",
+        " official audio",
+        " official version",
+        " official track",
+        " הגרסה המקורית",
+        " גרסה מקורית",
+        " גרסת האולפן",
+        " גרסת אולפן",
+        " ההקלטה המקורית",
+        " הקלטה מקורית",
+        " оригинальная версия",
+        " оригинальную версию",
+        " студийная версия",
+        " студийную версию",
+        " студийная запись",
+        " официальная версия",
+        ", original",
+        ", the original",
+        ", מקורי",
+        ", מקורית",
+        ", המקורית",
+        ", оригинал",
+    ] {
+        if lower.ends_with(suffix)
+            && let Some(head) = trimmed.get(..trimmed.len() - suffix.len())
+        {
+            let cleaned = head.trim_end().trim_end_matches([',', '-', '—', '–']).trim();
+            return (cleaned, true);
+        }
+    }
+    if allow_bare_original {
+        for suffix in [
+            " the original",
+            " original",
+            " המקורית",
+            " מקורית",
+            " מקורי",
+            " оригинал",
+        ] {
+            if lower.ends_with(suffix)
+                && let Some(head) = trimmed.get(..trimmed.len() - suffix.len())
+            {
+                let cleaned = head.trim_end().trim_end_matches([',', '-', '—', '–']).trim();
+                return (cleaned, true);
+            }
+        }
+    }
+    (trimmed, false)
+}
+
+/// Clean model-emitted music queries that carry explicit original/studio wrappers or
+/// negated version clauses (e.g. Hebrew/Russian cross-script corrections where the spoken
+/// transcript transliterated the English title/artist so transcript-matching skipped).
+/// Never strips positive requested versions (live/acoustic/remix/karaoke/cover) or
+/// bare leading "original" words that can be part of a real song title ("Original Sin").
+fn canonicalize_qualified_model_query(raw: &str) -> Option<String> {
+    let original = raw.trim();
+    if original.is_empty() || original.chars().count() > 160 || original.contains([';', '?', '!']) {
+        return None;
+    }
+    let mut cur = original.to_string();
+    let mut changed = false;
+    let mut had_negation = false;
+
+    // Strip a leading correction/play interjection only when followed by an explicit version wrapper.
+    let lower = cur.to_lowercase();
+    if lower.len() == cur.len() {
+        for prefix in [
+            "no, play ",
+            "no, ",
+            "play ",
+            "לא, תנגן את ",
+            "לא, תנגן ",
+            "לא, ",
+            "תנגן את ",
+            "תנגן ",
+            "נגן את ",
+            "нет, включи ",
+            "нет, ",
+            "включи ",
+        ] {
+            if lower.starts_with(prefix)
+                && let Some(rest) = cur.get(prefix.len()..).map(str::trim_start)
+                && strip_explicit_version_prefix(rest) != rest
+            {
+                cur = rest.to_string();
+                changed = true;
+                break;
+            }
+        }
+    }
+
+    for _ in 0..4 {
+        let mut step = false;
+        let (after_neg, neg_changed) = strip_negated_version_clauses(&cur);
+        if neg_changed {
+            cur = after_neg;
+            had_negation = true;
+            step = true;
+        }
+        let (after_desc, desc_changed) = strip_trailing_original_descriptor(&cur, had_negation);
+        if desc_changed {
+            cur = after_desc.to_string();
+            step = true;
+        }
+        let after_wrap = strip_explicit_version_prefix(&cur);
+        if after_wrap != cur {
+            cur = after_wrap.to_string();
+            step = true;
+        }
+        if step {
+            changed = true;
+        } else {
+            break;
+        }
+    }
+
+    let cleaned = cur.trim().trim_end_matches(',').trim();
+    if !changed
+        || cleaned.is_empty()
+        || cleaned == original
+        || cleaned.chars().count() < 2
+        || is_generic_or_non_music_title(cleaned)
+        || words(cleaned).is_empty()
+    {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
 fn split_credit_link(raw: &str) -> Option<(&str, &str, &str, &str)> {
     if raw.chars().count() > 160 || raw.contains([';', '?', '!']) {
         return None;
@@ -423,55 +879,17 @@ fn split_credit_link(raw: &str) -> Option<(&str, &str, &str, &str)> {
     if split.len() != raw.len() {
         return None;
     }
-    let head = [
-        " without ",
-        " not ",
-        " no ",
-        " לא ",
-        " בלי ",
-        " ללא ",
-        " без ",
-        " не ",
-    ]
-    .iter()
-    .filter_map(|negation| {
-        let (main, rejected) = split.split_once(negation)?;
-        let rejected = words(rejected);
-        (rejected.iter().any(|w| is_version_word(w))
-            && rejected.iter().all(|w| {
-                is_version_word(w)
-                    || matches!(
-                        w.as_str(),
-                        "a" | "the"
-                            | "or"
-                            | "and"
-                            | "version"
-                            | "recording"
-                            | "track"
-                            | "audiotrack"
-                            | "גרסת"
-                            | "גרסה"
-                            | "הגרסה"
-                            | "הקלטה"
-                            | "הקלטת"
-                            | "של"
-                            | "או"
-                            | "версия"
-                            | "версии"
-                            | "версию"
-                            | "запись"
-                            | "записи"
-                            | "или"
-                            | "и"
-                    )
-            }))
-        .then_some(main.len())
-    })
-    .min()
-    .map(|i| raw.get(..i))
-    .unwrap_or(Some(raw))?
-    .trim_end_matches(',')
-    .trim();
+    let head = INLINE_NEGATIONS
+        .iter()
+        .filter_map(|negation| {
+            let (main, rejected) = split.split_once(negation)?;
+            is_rejected_version_clauses(rejected).then_some(main.len())
+        })
+        .min()
+        .map(|i| raw.get(..i))
+        .unwrap_or(Some(raw))?
+        .trim_end_matches(',')
+        .trim();
     if head.contains(',') {
         return None;
     }
@@ -530,6 +948,14 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
     let Some(intent) =
         extract_play_intent(heard).or_else(|| extract_play_intent(strip_polite_prefix(heard)))
     else {
+        if !missing
+            && !discovery
+            && let Some(cleaned) = args["query"]
+                .as_str()
+                .and_then(canonicalize_qualified_model_query)
+        {
+            args["query"] = Value::String(cleaned);
+        }
         return;
     };
     let Value::Object(fields) = args else {
@@ -578,6 +1004,9 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
         return;
     };
     let Some((title, separator, artist)) = pair else {
+        if let Some(cleaned) = canonicalize_qualified_model_query(query) {
+            args["query"] = Value::String(cleaned);
+        }
         return;
     };
     let title_words = words(title);
@@ -681,10 +1110,16 @@ pub fn ground_song_query(name: &str, args: &mut Value, heard: &str) {
     if !same_credits(&model) && !shortened_artist && model != title_words && model != artist_words {
         model.dedup();
         if !same_credits(&model) {
+            if let Some(cleaned) = canonicalize_qualified_model_query(query) {
+                args["query"] = Value::String(cleaned);
+            }
             return;
         }
     }
-    args["query"] = Value::String(format!("{title}{separator}{artist}"));
+    let grounded = format!("{title}{separator}{artist}");
+    args["query"] = Value::String(
+        canonicalize_qualified_model_query(&grounded).unwrap_or(grounded),
+    );
 }
 
 /// Exact token multiset, including repetitions, with only optional credit syntax.
@@ -1032,6 +1467,122 @@ mod tests {
                 "תנגן את ילו של קולדפליי.",
                 "Yellow by Coldplay",
                 "Yellow by Coldplay",
+            ),
+            // Cross-script correction with Hebrew/Russian/English original + negated version qualifiers
+            // must strip qualifiers without clobbering the model's Latin spelling back to phonetic text.
+            (
+                "לא, תנגן את הגרסה המקורית של יילו של קולדפליי, בלי קריוקי.",
+                "הגרסה המקורית של Yellow של Coldplay בלי קריוקי",
+                "Yellow של Coldplay",
+            ),
+            (
+                "לא תנגן את הגרסה המקורית של יילו של קולדפליי בלי קריוקי",
+                "Yellow של Coldplay, הגרסה המקורית, בלי קריוקי",
+                "Yellow של Coldplay",
+            ),
+            (
+                "לא, תנגן את הגרסה המקורית של יילו של קולדפליי, בלי הופעה חיה.",
+                "הגרסה המקורית של השיר Yellow של Coldplay (בלי הופעה חיה)",
+                "Yellow של Coldplay",
+            ),
+            (
+                "Нет, включи оригинал Йеллоу группы Колдплей, без караоке.",
+                "оригинал Yellow группы Coldplay без караоке",
+                "Yellow группы Coldplay",
+            ),
+            (
+                "לא, תנגן את הגרסה המקורית של יילו של קולדפליי, בלי קריוקי.",
+                "Yellow Coldplay original version without karaoke",
+                "Yellow Coldplay",
+            ),
+            (
+                "לא, תנגן את הגרסה המקורית של יילו של קולדפליי, בלי קריוקי.",
+                "Yellow by Coldplay original without karaoke",
+                "Yellow by Coldplay",
+            ),
+            (
+                "לא, תנגן את הגרסה המקורית של יילו של קולדפליי, בלי קריוקי.",
+                "לא, תנגן את הגרסה המקורית של Yellow של Coldplay בלי קריוקי",
+                "Yellow של Coldplay",
+            ),
+            // Positive version requests and literal "Original" song titles must stay intact.
+            (
+                "תנגן את גרסת הלייב של יילו של קולדפליי.",
+                "Yellow by Coldplay live version",
+                "Yellow by Coldplay live version",
+            ),
+            (
+                "תנגן את אוריג'ינל סין של אינקסס.",
+                "Original Sin by INXS",
+                "Original Sin by INXS",
+            ),
+            // Literal "The Original" / "The Song" titles must never be truncated.
+            (
+                "תנגן את דה אוריג'ינל של סוויטצ'פוט.",
+                "The Original by Switchfoot",
+                "The Original by Switchfoot",
+            ),
+            (
+                "תנגן את דה סונג רימיינס דה סיים של לד זפלין.",
+                "The Song Remains the Same by Led Zeppelin",
+                "The Song Remains the Same by Led Zeppelin",
+            ),
+            // Positive version after negation must stay intact; repeated negations and single-word
+            // titles with explicit negations must strip cleanly.
+            (
+                "תנגן את יילו של קולדפליי בלי קריוקי, גרסת לייב.",
+                "Yellow by Coldplay without karaoke, live version",
+                "Yellow by Coldplay live version",
+            ),
+            (
+                "Включи Йеллоу без караоке.",
+                "Yellow без караоке",
+                "Yellow",
+            ),
+            (
+                "Включи Йеллоу группы Колдплей без караоке, без ремикса.",
+                "Yellow by Coldplay без караоке, без ремикса",
+                "Yellow by Coldplay",
+            ),
+            (
+                "Включи Йеллоу группы Колдплей без караоке и без ремикса.",
+                "Yellow by Coldplay без караоке и без ремикса",
+                "Yellow by Coldplay",
+            ),
+            (
+                "תנגן את יילו של קולדפליי בלי קריוקי (גרסת לייב).",
+                "Yellow by Coldplay without karaoke (live version)",
+                "Yellow by Coldplay (live version)",
+            ),
+            (
+                "תנגן את יילו של קולדפליי בלי קריוקי - גרסת לייב.",
+                "Yellow by Coldplay without karaoke – live version",
+                "Yellow by Coldplay live version",
+            ),
+            (
+                "תנגן את יילו של קולדפליי בלי קריוקי - גרסת לייב.",
+                "Yellow by Coldplay without karaoke—live version",
+                "Yellow by Coldplay live version",
+            ),
+            (
+                "Play Yellow by Coldplay without karaoke (live version).",
+                "Yellow by Coldplay without karaoke (live version)",
+                "Yellow by Coldplay (live version)",
+            ),
+            (
+                "Play Yellow by Coldplay without karaoke – live version.",
+                "Yellow by Coldplay without karaoke – live version",
+                "Yellow by Coldplay live version",
+            ),
+            (
+                "תנגן את יילו בגרסה המקורית.",
+                "Yellow (original version)",
+                "Yellow",
+            ),
+            (
+                "תנגן את יילו בגרסת האולפן.",
+                "Yellow studio version",
+                "Yellow",
             ),
             // Unrelated extra words inside a title cannot be discarded as version tags.
             (

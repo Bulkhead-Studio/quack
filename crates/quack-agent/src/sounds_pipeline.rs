@@ -553,6 +553,126 @@ pub enum ReadyPromptDecision {
     BackgroundInstalledQuiet,
 }
 
+/// Reject abstract or non-sound-making subjects (digits, numbers, letters, colors, shapes,
+/// calendar units, concepts) from `sounds.create` and auto-creation on `sounds.play`.
+/// Returns `(reason_code, optional_likely_confusion_pack_id)` so high-frequency ASR slips
+/// such as Hebrew `"איך עושה פרה"` -> `"איך עושה ספרה"` ("digit") surface `"cow"` cleanly
+/// instead of generating a nonsensical Sound Pack.
+pub fn non_sound_subject_hint(
+    subject: &str,
+    lang: Option<&str>,
+) -> Option<(&'static str, Option<&'static str>)> {
+    let raw: String = subject
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|ch| !('\u{0591}'..='\u{05C7}').contains(ch))
+        .collect();
+    let trimmed = raw
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let core = trimmed
+        .strip_prefix("a ")
+        .or_else(|| trimmed.strip_prefix("an "))
+        .or_else(|| trimmed.strip_prefix("the "))
+        .unwrap_or(trimmed.as_str());
+    let is_numeric_token = |tok: &str| -> bool {
+        !tok.is_empty() && tok.chars().all(|c| c.is_numeric())
+    };
+    let is_number_word = |tok: &str| -> bool {
+        matches!(
+            tok,
+            "zero"
+                | "one"
+                | "two"
+                | "three"
+                | "four"
+                | "five"
+                | "six"
+                | "seven"
+                | "eight"
+                | "nine"
+                | "ten"
+                | "eleven"
+                | "twelve"
+                | "אפס"
+                | "אחת"
+                | "אחד"
+                | "שתיים"
+                | "שניים"
+                | "שלוש"
+                | "ארבע"
+                | "חמש"
+                | "שש"
+                | "שבע"
+                | "שמונה"
+                | "תשע"
+                | "עשר"
+                | "ноль"
+                | "один"
+                | "два"
+                | "три"
+                | "четыре"
+                | "пять"
+                | "шесть"
+                | "семь"
+                | "восемь"
+                | "девять"
+                | "десять"
+        )
+    };
+    if is_numeric_token(core) {
+        return Some(("non_sound_abstract_number", None));
+    }
+    let is_he = lang.is_some_and(|l| l.eq_ignore_ascii_case("he"));
+    let tokens: Vec<&str> = core.split_whitespace().collect();
+    if tokens.len() == 2
+        && (is_numeric_token(tokens[1]) || is_number_word(tokens[1]))
+        && matches!(
+            tokens[0],
+            "digit"
+                | "numeral"
+                | "number"
+                | "integer"
+                | "ספרה"
+                | "הספרה"
+                | "מספר"
+                | "המספר"
+                | "цифра"
+                | "число"
+        )
+    {
+        return Some(("non_sound_abstract_number", None));
+    }
+    match core {
+        "digit" | "digits" | "numeral" | "numerals" | "ספרה" | "ספרות" | "הספרה" => {
+            let cow_hint = (is_he || !core.is_ascii()).then_some("cow");
+            Some(("non_sound_abstract_number", cow_hint))
+        }
+        "number" | "numbers" | "integer" | "zero" | "one" | "two" | "three" | "four" | "five"
+        | "six" | "seven" | "eight" | "nine" | "ten" | "מספר" | "מספרים" | "המספר" | "цифра"
+        | "цифры" | "число" | "числа" => Some(("non_sound_abstract_number", None)),
+        "letter" | "letters" | "alphabet" | "word" | "words" | "sentence" | "text" | "אות"
+        | "אותיות" | "מילה" | "מילים" | "буква" | "буквы" | "алфавит" | "слово" | "слова" => {
+            Some(("non_sound_abstract_text", None))
+        }
+        "color" | "colors" | "colour" | "colours" | "red" | "blue" | "green" | "yellow"
+        | "purple" | "orange" | "pink" | "black" | "white" | "shape" | "shapes" | "circle"
+        | "square" | "rectangle" | "math" | "mathematics" | "idea" | "thought"
+        | "feeling" | "emotion" | "dream" | "memory" | "time" | "date" | "day" | "week"
+        | "month" | "year" | "צבע" | "צבעים" | "צורה" | "צורות" | "חשבון" | "רעיון"
+        | "רגש" | "זמן" | "цвет" | "цвета" | "форма" | "формы" | "идея" | "мысль" | "время" => {
+            Some(("non_sound_abstract_concept", None))
+        }
+        _ => None,
+    }
+}
+
 /// Status of a `sounds.create` job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1171,6 +1291,16 @@ impl SoundsPipeline {
         let norm_subject = normalize_subject(&canon_subject);
         if norm_subject.is_empty() {
             return Err("subject must not be empty".into());
+        }
+        let existing_installed = self.catalog.get_pack(&norm_subject).is_some();
+        if !existing_installed
+            && (non_sound_subject_hint(subject, metadata.lang.as_deref()).is_some()
+                || non_sound_subject_hint(&canon_subject, metadata.lang.as_deref()).is_some())
+        {
+            return Err(
+                "non_sound_subject: abstract concepts like digits, numbers, letters, colors, or shapes do not make real-world sounds; do not create a Sound Pack (check if the user meant a similar-sounding animal or object such as Hebrew 'פרה' / cow)."
+                    .into(),
+            );
         }
         let norm_qual = canon_qualifier
             .as_deref()
@@ -5421,6 +5551,73 @@ mod tests {
             err.contains("FREESOUND_API_KEY"),
             "audio failure must surface provider readiness diagnostics: {err}"
         );
+    }
+
+    #[test]
+    fn non_sound_abstract_subjects_are_refused_and_hebrew_digit_suggests_cow() {
+        assert_eq!(
+            non_sound_subject_hint("digit", Some("he")),
+            Some(("non_sound_abstract_number", Some("cow")))
+        );
+        assert_eq!(
+            non_sound_subject_hint("ספרה", Some("he")),
+            Some(("non_sound_abstract_number", Some("cow")))
+        );
+        assert_eq!(
+            non_sound_subject_hint("סִפְרָה", Some("he")),
+            Some(("non_sound_abstract_number", Some("cow")))
+        );
+        assert_eq!(
+            non_sound_subject_hint("7", Some("en")),
+            Some(("non_sound_abstract_number", None))
+        );
+        assert_eq!(
+            non_sound_subject_hint("digit", Some("en")),
+            Some(("non_sound_abstract_number", None))
+        );
+        for blocked in [
+            "number", "letter", "color", "shape", "מספר", "цифра", "צבע", "42", "٧",
+            "number 7", "digit 7", "number seven", "ספרה 7", "מספר 5", "цифра 7",
+        ] {
+            assert!(non_sound_subject_hint(blocked, Some("en")).is_some(), "{blocked}");
+        }
+        for allowed in ["cow", "sheep", "thunder", "clock", "bell", "triangle", "פרה", "כבשה"] {
+            assert!(non_sound_subject_hint(allowed, Some("he")).is_none(), "{allowed}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::empty());
+        let pack_index = Arc::new(PackIndex::open_in_memory().unwrap());
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path().join("packs"),
+                None,
+                PackBudget::default(),
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(FixtureAudioProvider::default()),
+                catalog,
+                pack_index,
+                Arc::new(SessionManager::default()),
+                Arc::new(JobRegistry::new()),
+            )
+            .unwrap(),
+        );
+        let err = pipeline
+            .enqueue_create("digit", None, false)
+            .expect_err("non-sound subject 'digit' must be refused before creating a job");
+        assert!(err.contains("non_sound_subject"), "{err}");
+        let add_take_err = pipeline
+            .enqueue_create_with_metadata(
+                "digit",
+                None,
+                false,
+                CreatePackMetadata {
+                    add_take: true,
+                    ..Default::default()
+                },
+            )
+            .expect_err("add_take=true must not bypass non_sound_subject when no pack exists");
+        assert!(add_take_err.contains("non_sound_subject"), "{add_take_err}");
     }
 }
 

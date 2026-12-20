@@ -811,6 +811,43 @@ impl PackIndex {
     ///
     /// STRICTLY excludes broad `tags` (so `"cat"` NEVER treats `"lion"` with tag `"big cat"` as
     /// a close candidate).
+/// Bounded Levenshtein edit distance `<= 1` over Unicode scalar values (covers single-letter
+/// ASR insertions, deletions, or substitutions such as Hebrew `"ספרה"` <-> `"פרה"`).
+fn edit_distance_le_one(a: &str, b: &str) -> bool {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let (al, bl) = (ac.len(), bc.len());
+    if al.abs_diff(bl) > 1 {
+        return false;
+    }
+    if al == bl {
+        let mut diffs = 0usize;
+        for (x, y) in ac.iter().zip(bc.iter()) {
+            if x != y {
+                diffs += 1;
+                if diffs > 1 {
+                    return false;
+                }
+            }
+        }
+        return diffs <= 1;
+    }
+    let (short, long) = if al < bl { (&ac, &bc) } else { (&bc, &ac) };
+    let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
+}
+
     pub fn find_close_candidates(
         &self,
         query: &str,
@@ -823,7 +860,7 @@ impl PackIndex {
         let q_tokens: Vec<&str> = q_norm.split_whitespace().collect();
         let records = self.list_all_records()?;
         let mut hits: Vec<(bool, u64, PackRecord)> = Vec::new();
-        for rec in records {
+        for rec in &records {
             if rec.local_path.is_none() {
                 continue;
             }
@@ -847,7 +884,48 @@ impl PackIndex {
                 })
             });
             if matched {
-                hits.push((rec.pinned, rec.last_played_at, rec));
+                hits.push((rec.pinned, rec.last_played_at, rec.clone()));
+            }
+        }
+        // Bounded 1-edit ASR sibilant-bleed / typo fallback strictly for non-ASCII single-word
+        // subjects (e.g. Hebrew "ספרה" -> "פרה" cow when "עושה פרה" bleeds /s/).
+        // ASCII / English subjects are excluded so distinct catalog animals within edit distance 1
+        // (cat/car, monkey/donkey, moose/goose, moose/mouse) never suppress legitimate creation.
+        if hits.is_empty()
+            && q_tokens.len() == 1
+            && !q_tokens[0].is_ascii()
+            && (4..=12).contains(&q_tokens[0].chars().count())
+        {
+            let qt = q_tokens[0];
+            let qt_len = qt.chars().count();
+            for rec in &records {
+                if rec.local_path.is_none() {
+                    continue;
+                }
+                let haystacks = [
+                    normalize_exact_phrase(&rec.subject),
+                    normalize_exact_phrase(&rec.title),
+                    normalize_exact_phrase(&rec.aliases_en),
+                    normalize_exact_phrase(&rec.aliases_he),
+                    normalize_exact_phrase(&rec.aliases_ru),
+                ];
+                let fuzzy_matched = haystacks.iter().any(|h| {
+                    h.split_whitespace().any(|w| {
+                        if w.is_ascii() {
+                            return false;
+                        }
+                        let w_len = w.chars().count();
+                        if qt_len >= 4 && w_len >= 4 {
+                            Self::edit_distance_le_one(qt, w)
+                        } else {
+                            // 1-char prefix bleed such as Hebrew "ספרה" (4) -> "פרה" (3).
+                            qt_len == w_len + 1 && w_len >= 3 && qt.ends_with(w)
+                        }
+                    })
+                });
+                if fuzzy_matched {
+                    hits.push((rec.pinned, rec.last_played_at, rec.clone()));
+                }
             }
         }
         hits.sort_by(|a, b| {
@@ -2154,5 +2232,53 @@ duration_ms = 4200
         assert!(reopened.get("bulk-pack-149").unwrap().is_some());
         let wal_reopened = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         assert_eq!(wal_reopened, 0);
+    }
+
+    #[test]
+    fn find_close_candidates_recovers_single_letter_hebrew_asr_slip() {
+        let idx = PackIndex::open_in_memory().unwrap();
+        idx.upsert(&PackRecord {
+            canonical_id: "cow".into(),
+            subject: "cow".into(),
+            title: "Cow".into(),
+            aliases_en: "cow, calf".into(),
+            aliases_he: "פרה, עגל".into(),
+            aliases_ru: "корова".into(),
+            category: "animals".into(),
+            local_path: Some("packs/cow".into()),
+            pinned: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        for (id, title) in [("car", "Car"), ("monkey", "Monkey"), ("moose", "Moose")] {
+            idx.upsert(&PackRecord {
+                canonical_id: id.into(),
+                subject: id.into(),
+                title: title.into(),
+                aliases_en: id.into(),
+                category: "animals".into(),
+                local_path: Some(format!("packs/{id}")),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let hits = idx.find_close_candidates("ספרה", 5).unwrap();
+        assert_eq!(hits.len(), 1, "expected 1-edit match ספרה -> פרה (cow)");
+        assert_eq!(hits[0].canonical_id, "cow");
+        // Vowel-pointed niqqud Hebrew must resolve identically.
+        let niqqud_hits = idx.find_close_candidates("סִפְרָה", 5).unwrap();
+        assert_eq!(niqqud_hits.len(), 1);
+        assert_eq!(niqqud_hits[0].canonical_id, "cow");
+        // Distinct English catalog subjects within edit distance 1 must NOT fuzzy-collide.
+        for distinct in ["cat", "donkey", "goose", "mouse"] {
+            assert!(
+                idx.find_close_candidates(distinct, 5).unwrap().is_empty(),
+                "distinct English subject '{distinct}' must not fuzzy-collide with installed packs"
+            );
+        }
+        // Distant unrelated word must NOT match.
+        assert!(idx.find_close_candidates("שולחן", 5).unwrap().is_empty());
     }
 }
