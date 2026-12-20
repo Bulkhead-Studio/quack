@@ -857,18 +857,24 @@ def audit_transition_frames(frames_png_b64: list[str]) -> dict:
     black_dips = sum(1 for r in lit_ratios[1:-1] if endpoints_lit and r < 0.002)
     lum_ceiling = max(lums[0], lums[-1]) + 6.0
     bright_spikes = sum(1 for lum in lums[1:-1] if lum > lum_ceiling)
-    flicker_reversals = 0
+    peak_reversals = 0
+    dip_reversals = 0
     for idx in range(1, len(lums) - 1):
         d1 = lums[idx] - lums[idx - 1]
         d2 = lums[idx + 1] - lums[idx]
-        if abs(d1) > 5.0 and abs(d2) > 5.0 and (d1 * d2) < 0:
-            flicker_reversals += 1
+        if d1 > 5.0 and d2 < -5.0:
+            peak_reversals += 1
+        elif d1 < -5.0 and d2 > 5.0:
+            dip_reversals += 1
+    flicker_reversals = peak_reversals + dip_reversals
 
     return {
         "frames": len(lums),
         "black_dips": black_dips,
         "bright_spikes": bright_spikes,
         "flicker_reversals": flicker_reversals,
+        "peak_reversals": peak_reversals,
+        "dip_reversals": dip_reversals,
         "min_lum": round(min(lums), 2),
         "max_lum": round(max(lums), 2),
         "ok": black_dips == 0 and bright_spikes == 0 and flicker_reversals == 0,
@@ -5946,12 +5952,17 @@ def run_workflows(
                         max_frames=28,
                     )
                     v_audit = audit_transition_frames(film_voice.get("frames_png_base64") or [])
+                    # Voice Mode opens from dark Home into the bright Cyan listening overlay,
+                    # crossfades smoothly to Sage speaking, and returns to dark Home — a smooth
+                    # unimodal arch can have at most 1 up->down summit (`peak_reversals <= 1`)
+                    # while strictly forbidding any black dips or down->up flash reversals.
                     check(
                         "12-voice-mode-no-flash",
                         film_voice.get("black_frames", 1) == 0
                         and float(film_voice.get("max_ui_tick_ms", 99.0)) < 16.6
                         and v_audit["black_dips"] == 0
-                        and v_audit["flicker_reversals"] == 0,
+                        and v_audit.get("dip_reversals", v_audit["flicker_reversals"]) == 0
+                        and v_audit.get("peak_reversals", v_audit["flicker_reversals"]) <= 1,
                         f"black_frames={film_voice.get('black_frames')} tick={film_voice.get('max_ui_tick_ms')}ms audit={v_audit}",
                     )
 
