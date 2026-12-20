@@ -1220,6 +1220,10 @@ def _run_quack_cargo(
                 / "lib"
             )
         )
+        if not os.environ.get("QUACK_ORT_LIB_DIR") and not (ort_lib_dir / "libonnxruntime.so").is_file():
+            speaker_ort_dir = Path.home() / ".cache" / "quack-speaker" / "lib"
+            if (speaker_ort_dir / "libonnxruntime.so").is_file():
+                ort_lib_dir = speaker_ort_dir
         if (ort_lib_dir / "libonnxruntime.so").is_file():
             cmd.extend(["-v", f"{ort_lib_dir.resolve()}:/ort-lib:ro"])
 

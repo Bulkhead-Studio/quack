@@ -10,7 +10,7 @@
 #   ./tools/ios-companion.sh test                         # Run QuackKit swift test + iOS Simulator tests
 #   ./tools/ios-companion.sh build                        # Build iOS Simulator debug app
 #   ./tools/ios-companion.sh run [--demo|--live]          # Build & launch on iOS Simulator
-#   ./tools/ios-companion.sh device [--udid <id>]         # Build, install & launch wirelessly on a paired iPhone
+#   ./tools/ios-companion.sh device [--udid <id>] [--install-only] # Build, install & launch wirelessly on a paired iPhone
 #   ./tools/ios-companion.sh sim-screenshots [out_dir]    # Capture demo screenshots on Simulator
 #   ./tools/ios-companion.sh archive                      # Archive Release .xcarchive
 #   ./tools/ios-companion.sh testflight                   # Auto-bump build #, archive & upload to TestFlight
@@ -499,10 +499,12 @@ cmd_run() {
 cmd_device() {
     local requested=""
     local replace_duplicate=0
+    local install_only=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --udid) shift; requested="${1:-}" ;;
             --replace-duplicate) replace_duplicate=1 ;;
+            --install-only) install_only=1 ;;
             *) requested="$1" ;;
         esac
         shift || true
@@ -533,33 +535,63 @@ cmd_device() {
         exit 1
     fi
 
-    cmd_gen device
-    prepare_asc_auth_args
-    mkdir -p "$BUILD_DIR"
     local derived_data
     derived_data="$(resolve_derived_data_dir "$BUILD_DIR/DerivedData-Device")"
-    local log_file="$BUILD_DIR/xcodebuild-device.log"
-    echo "==> Building $SCHEME for $dev_name"
-    local status=0
-    run_heavy xcodebuild build \
-        -project "$PROJECT_FILE" \
-        -scheme "$SCHEME" \
-        -configuration Debug \
-        -destination "platform=iOS,id=$udid" \
-        -derivedDataPath "$derived_data" \
-        -xcconfig "$LOCAL_SIGNING" \
-        -allowProvisioningUpdates \
-        -allowProvisioningDeviceRegistration \
-        ${ASC_AUTH_ARGS[@]+"${ASC_AUTH_ARGS[@]}"} \
-        >"$log_file" 2>&1 || status=$?
-    grep -E '(error:|warning:|BUILD SUCCEEDED|BUILD FAILED)' "$log_file" || true
-    if [[ "$status" -ne 0 ]]; then
-        echo "error: device build failed (exit $status); tail of $log_file:" >&2
-        tail -n 60 "$log_file" >&2
-        return "$status"
+    local app_path="$derived_data/Build/Products/Debug-iphoneos/QuackCompanion.app"
+
+    if [[ "$install_only" -eq 0 ]]; then
+        cmd_gen device
+        prepare_asc_auth_args
+        mkdir -p "$BUILD_DIR"
+        local log_file="$BUILD_DIR/xcodebuild-device.log"
+        # Build and sign against generic/platform=iOS first so xcodebuild never stalls 60s
+        # waiting on CoreDevice/DDI mount when the iPhone screen is locked; fall back to
+        # the concrete device destination only when first-time UDID registration is needed.
+        echo "==> Building $SCHEME for $dev_name (generic/platform=iOS)"
+        local status=0
+        run_heavy xcodebuild build \
+            -project "$PROJECT_FILE" \
+            -scheme "$SCHEME" \
+            -configuration Debug \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$derived_data" \
+            -xcconfig "$LOCAL_SIGNING" \
+            -allowProvisioningUpdates \
+            -allowProvisioningDeviceRegistration \
+            ${ASC_AUTH_ARGS[@]+"${ASC_AUTH_ARGS[@]}"} \
+            >"$log_file" 2>&1 || status=$?
+        if [[ "$status" -ne 0 ]] && grep -qiE '(not registered|isn.t registered|No profiles for|provisioning profile.*doesn.t include)' "$log_file"; then
+            echo "==> Retrying build with concrete destination ($dev_name) for provisioning registration"
+            status=0
+            run_heavy xcodebuild build \
+                -project "$PROJECT_FILE" \
+                -scheme "$SCHEME" \
+                -configuration Debug \
+                -destination "platform=iOS,id=$udid" \
+                -derivedDataPath "$derived_data" \
+                -xcconfig "$LOCAL_SIGNING" \
+                -allowProvisioningUpdates \
+                -allowProvisioningDeviceRegistration \
+                ${ASC_AUTH_ARGS[@]+"${ASC_AUTH_ARGS[@]}"} \
+                >"$log_file" 2>&1 || status=$?
+        fi
+        grep -E '(error:|warning:|BUILD SUCCEEDED|BUILD FAILED)' "$log_file" || true
+        if [[ "$status" -ne 0 ]]; then
+            echo "error: device build failed (exit $status); tail of $log_file:" >&2
+            tail -n 60 "$log_file" >&2
+            return "$status"
+        fi
+    elif [[ ! -d "$app_path" ]]; then
+        echo "error: --install-only requested but signed app is missing at $app_path" >&2
+        echo "run: ./tools/ios-companion.sh device" >&2
+        exit 1
     fi
 
-    local app_path="$derived_data/Build/Products/Debug-iphoneos/QuackCompanion.app"
+    if xcrun devicectl device info lockState --device "$ctl_id" 2>/dev/null | grep -qiE 'passcodeRequired:[[:space:]]*true'; then
+        echo "error: $dev_name is locked; signed app is ready at $app_path." >&2
+        echo "unlock $dev_name and run: ./tools/ios-companion.sh device --install-only" >&2
+        return 70
+    fi
     local bundle_id display_name
     bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app_path/Info.plist")"
     display_name="$(/usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$app_path/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Print :CFBundleName" "$app_path/Info.plist")"
