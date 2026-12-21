@@ -3337,20 +3337,33 @@ class _FreesoundPageParser(HTMLParser):
         self.all_cc_urls: list[str] = []
         self.authors: list[str] = []
 
-    def _record_cc(self, url: str, *, is_rel_license: bool = False) -> None:
+    def _resolve_href(self, raw_url: str) -> str:
+        return urllib.parse.urljoin("https://freesound.org/", (raw_url or "").strip())
+
+    def _record_cc(self, raw_url: str) -> None:
+        resolved = self._resolve_href(raw_url)
         if re.match(
             r"^https?://creativecommons\.org/(?:publicdomain/zero/[\d.]+|licenses/[a-z0-9+-]+/[\d.]+)/?$",
-            url.strip(),
+            resolved,
             re.IGNORECASE,
         ):
-            self.all_cc_urls.append(url.strip())
-            if is_rel_license:
-                self.rel_license_urls.append(url.strip())
+            self.all_cc_urls.append(resolved)
 
-    def _record_sound_author_from_url(self, url: str) -> None:
-        m = re.search(
-            rf"(?:^|https?://(?:www\.)?freesound\.org)/people/([^/?#]+)/sounds/{re.escape(self._sound_id)}/?(?:$|[?#])",
-            url.strip(),
+    def _record_rel_license(self, raw_url: str) -> None:
+        resolved = self._resolve_href(raw_url)
+        if resolved:
+            self.rel_license_urls.append(resolved)
+        self._record_cc(raw_url)
+
+    def _record_sound_author_from_url(self, raw_url: str) -> None:
+        resolved = self._resolve_href(raw_url)
+        parsed = urllib.parse.urlsplit(resolved)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if parsed.scheme != "https" or host not in ("freesound.org", "www.freesound.org"):
+            return
+        m = re.fullmatch(
+            rf"/people/([^/?#]+)/sounds/{re.escape(self._sound_id)}/?",
+            parsed.path,
             re.IGNORECASE,
         )
         if m:
@@ -3380,19 +3393,16 @@ class _FreesoundPageParser(HTMLParser):
             if "canonical" in rels and href:
                 self._record_sound_author_from_url(href)
             if "license" in rels and href:
-                self._record_cc(href, is_rel_license=True)
+                self._record_rel_license(href)
         elif t == "a":
             rels = set(amap.get("rel", "").lower().split())
             href = amap.get("href", "").strip()
             if href:
-                self._record_cc(href, is_rel_license=("license" in rels))
+                if "license" in rels:
+                    self._record_rel_license(href)
+                else:
+                    self._record_cc(href)
                 self._record_sound_author_from_url(href)
-                if "author" in rels:
-                    m_u = re.search(r"/people/([^/?#]+)/?$", href, re.IGNORECASE)
-                    if m_u:
-                        user = urllib.parse.unquote(m_u.group(1)).strip()
-                        if user and user not in self.authors:
-                            self.authors.append(user)
 
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "title":
@@ -3409,8 +3419,11 @@ def _parse_freesound_api_candidate(
     """Validate Freesound API v2 sound payload, license, speech/imitation filters, and exact-ID preview path."""
     if str(item.get("id") or "") != sound_id or spoken_recording(item):
         return None
-    lic = str(item.get("license") or "")
-    if not is_open_license(lic):
+    lic = str(item.get("license") or "").strip()
+    lic_norm = _normalize_cc_license_url(lic) if "creativecommons.org/" in lic.lower() else (
+        normalize_license(lic) if is_open_license(lic) else None
+    )
+    if not lic_norm:
         return None
     title = str(item.get("name") or "")
     desc = str(item.get("description") or "")
@@ -3435,7 +3448,7 @@ def _parse_freesound_api_candidate(
         return None
     return {
         "url": dl_url,
-        "license": normalize_license(lic),
+        "license": lic_norm,
         "author": author,
         "sound_id": sound_id,
     }
@@ -3449,13 +3462,16 @@ def _parse_freesound_html_candidate(html: str, sound_id: str, source_url: str) -
     parser.feed(html)
     parser.close()
 
-    # Check every CC link anywhere on the page (raw regex + parsed links) so a non-open CC-BY-NC/ND
-    # license anywhere on the sound page fails closed immediately.
-    raw_cc_urls = re.findall(
-        r"https?://creativecommons\.org/(?:publicdomain/zero/[\d.]+|licenses/[a-z0-9+-]+/[\d.]+)/?",
-        html,
-        re.IGNORECASE,
-    )
+    # Check every CC link anywhere on the page (including scheme-relative //creativecommons.org/...)
+    # so a non-open CC-BY-NC/ND license anywhere on the sound page fails closed immediately.
+    raw_cc_urls = [
+        urllib.parse.urljoin("https://freesound.org/", u)
+        for u in re.findall(
+            r"(?:https?:)?//creativecommons\.org/(?:publicdomain/zero/[\d.]+|licenses/[a-z0-9+-]+/[\d.]+)/?",
+            html,
+            re.IGNORECASE,
+        )
+    ]
     all_cc = list(dict.fromkeys([*parser.all_cc_urls, *raw_cc_urls]))
     if not all_cc:
         return None
@@ -3467,8 +3483,13 @@ def _parse_freesound_html_candidate(html: str, sound_id: str, source_url: str) -
         normalized_all.add(cur_norm)
 
     if parser.rel_license_urls:
-        rel_norms = {_normalize_cc_license_url(u) for u in parser.rel_license_urls}
-        rel_norms.discard(None)
+        rel_norms: set[str] = set()
+        for rel_u in parser.rel_license_urls:
+            norm = _normalize_cc_license_url(rel_u)
+            if not norm:
+                # Unrecognized or non-open authoritative rel="license" -> fail closed immediately.
+                return None
+            rel_norms.add(norm)
         if len(rel_norms) != 1:
             return None
         lic_norm = next(iter(rel_norms))
@@ -3478,8 +3499,8 @@ def _parse_freesound_html_candidate(html: str, sound_id: str, source_url: str) -
         # Multiple distinct CC licenses without an authoritative rel="license" link -> fail closed.
         return None
 
-    # Require positively verified uploader username from the sound page (canonical/author/sound link).
-    if not parser.authors:
+    # Require a single unambiguously verified Freesound-hosted uploader bound to this exact sound_id.
+    if len(parser.authors) != 1:
         return None
     author = re.sub(r"\s+", " ", parser.authors[0]).strip()[:120]
     if not author:

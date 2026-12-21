@@ -1983,24 +1983,35 @@ def run_self_test() -> int:
         )
     except ValueError:
         fs_redir_wrong_id_blocked = True
-    # Freesound API parser rejects query-spoofed mismatched preview IDs.
-    fs_api_spoof = bp._parse_freesound_api_candidate(
+    # Freesound API parser accepts exact-ID open-license CC URL previews and rejects query-spoofed
+    # mismatched preview IDs (varying ONLY the preview URL between positive and negative controls).
+    fs_api_base = {
+        "id": 123456,
+        "name": "Dog bark",
+        "username": "fieldrec",
+        "license": "http://creativecommons.org/publicdomain/zero/1.0/",
+        "tags": ["dog"],
+        "description": "real dog",
+    }
+    fs_api_ok = bp._parse_freesound_api_candidate(
         {
-            "id": 123456,
-            "name": "Dog bark",
-            "username": "fieldrec",
-            "license": "http://creativecommons.org/publicdomain/zero/1.0/",
-            "previews": {
-                "preview-hq-ogg": "https://cdn.freesound.org/previews/999/999999_1-hq.ogg?ref=/123456_7"
-            },
-            "tags": ["dog"],
-            "description": "real dog",
+            **fs_api_base,
+            "previews": {"preview-hq-ogg": "https://cdn.freesound.org/previews/123/123456_7-hq.ogg"},
         },
         "123456",
     )
-    # Freesound HTML parser rejects sidebar wrong-ID previews, blocked IDs, CC-BY-NC, apostrophe-containing
-    # imitation descriptions, conflicting licenses without rel="license", and missing verified author,
-    # while accepting exact-ID CC0 previews with verified author.
+    fs_api_spoof = bp._parse_freesound_api_candidate(
+        {
+            **fs_api_base,
+            "previews": {
+                "preview-hq-ogg": "https://cdn.freesound.org/previews/999/999999_1-hq.ogg?ref=/123456_7"
+            },
+        },
+        "123456",
+    )
+    # Freesound HTML parser rejects sidebar wrong-ID previews, blocked IDs, CC-BY-NC (including
+    # scheme-relative //creativecommons.org/...), unrecognized rel="license", apostrophe-containing
+    # imitation descriptions, conflicting licenses/authors, and external rel="author" links.
     fs_wrong_id = bp._parse_freesound_html_candidate(
         '<title>Dog bark</title><link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
         '<a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
@@ -2014,6 +2025,37 @@ def run_self_test() -> int:
         'https://cdn.freesound.org/previews/123/123456_1-hq.ogg',
         "123456",
         "https://freesound.org/people/fieldrec/sounds/123456/",
+    )
+    fs_scheme_rel_nc = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
+        '<a rel="license" href="//creativecommons.org/licenses/by-nc/4.0/">NC</a>'
+        '<a href="https://creativecommons.org/publicdomain/zero/1.0/">sidebar CC0</a>'
+        'https://cdn.freesound.org/previews/123/123456_7-hq.ogg',
+        "123456",
+        "https://freesound.org/people/fieldrec/sounds/123456/",
+    )
+    fs_unknown_rel_lic = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
+        '<a rel="license" href="https://example.org/proprietary-license">Prop</a>'
+        '<a href="https://creativecommons.org/publicdomain/zero/1.0/">sidebar CC0</a>'
+        'https://cdn.freesound.org/previews/123/123456_7-hq.ogg',
+        "123456",
+        "https://freesound.org/people/fieldrec/sounds/123456/",
+    )
+    fs_external_author = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><a rel="author" href="https://example.org/people/unrelated/">Other</a>'
+        '<a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        'https://cdn.freesound.org/previews/123/123456_7-hq.ogg',
+        "123456",
+        "https://freesound.org/s/123456/",
+    )
+    fs_conflict_authors = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><a href="/people/alice/sounds/123456/">a</a>'
+        '<a href="/people/bob/sounds/123456/">b</a>'
+        '<a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        'https://cdn.freesound.org/previews/123/123456_7-hq.ogg',
+        "123456",
+        "https://freesound.org/s/123456/",
     )
     fs_apostrophe_imitation = bp._parse_freesound_html_candidate(
         '<title>Dog</title><meta name="description" content="It\'s a human imitation of a dog">'
@@ -2113,9 +2155,19 @@ def run_self_test() -> int:
             ssrf_blocked
             and redir_blocked
             and fs_redir_wrong_id_blocked
+            and fs_api_ok == {
+                "url": "https://cdn.freesound.org/previews/123/123456_7-hq.ogg",
+                "license": "CC0-1.0",
+                "author": "fieldrec",
+                "sound_id": "123456",
+            }
             and fs_api_spoof is None
             and fs_wrong_id is None
             and fs_nc is None
+            and fs_scheme_rel_nc is None
+            and fs_unknown_rel_lic is None
+            and fs_external_author is None
+            and fs_conflict_authors is None
             and fs_apostrophe_imitation is None
             and fs_no_author is None
             and fs_conflict_lic is None

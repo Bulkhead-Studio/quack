@@ -3416,15 +3416,40 @@ fn live_variant_labels_csv(entry: &SoundPackEntry, strict_disk: bool) -> String 
     seen.join(", ")
 }
 
+/// Mirror `pack_index.rs:resolve_for_play_for_lang`: a qualified pack (`qualifier: Some(...)`)
+/// never hijacks an unqualified or differently-qualified request unless the query explicitly
+/// names its canonical ID or `"<subject> <qualifier>"`.
+fn catalog_entry_satisfies_unqualified_or_exact(entry: &SoundPackEntry, query: &str) -> bool {
+    let Some(rq) = entry
+        .qualifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return true;
+    };
+    let query_slug = crate::state::normalize_subject(query);
+    if !query_slug.is_empty() && entry.id == query_slug {
+        return true;
+    }
+    let full = format!(
+        "{} {}",
+        normalize_exact_phrase(&entry.subject),
+        normalize_exact_phrase(rq)
+    );
+    normalize_exact_phrase(query) == full
+}
+
 fn catalog_sound_request<'a>(
     sounds: &SoundsCatalog,
     subject: &'a str,
     qualifier: Option<&'a str>,
 ) -> Option<(SoundPackEntry, Option<&'a str>)> {
     let Some(q) = qualifier else {
-        // Dedicated pack names and aliases always outrank a photo variant inside another pack.
+        // Dedicated unqualified pack names and aliases always outrank a photo variant inside another pack.
         return sounds
             .find_pack(subject, None)
+            .filter(|entry| catalog_entry_satisfies_unqualified_or_exact(entry, subject))
             .map(|entry| (entry, None))
             .or_else(|| {
                 sounds
@@ -3437,7 +3462,11 @@ fn catalog_sound_request<'a>(
     if want.is_empty() {
         return None;
     }
-    if entry.qualifier.as_deref().is_some_and(|v| normalize_exact_phrase(v) == want) {
+    if entry
+        .qualifier
+        .as_deref()
+        .is_some_and(|v| normalize_exact_phrase(v) == want)
+    {
         return Some((entry, None));
     }
     let base = normalize_exact_phrase(subject);
@@ -3448,10 +3477,21 @@ fn catalog_sound_request<'a>(
         .chain(entry.titles.values())
         .map(|name| normalize_exact_phrase(name))
         .collect();
-    if names.contains(&want) || names.contains(&forward) || names.contains(&reverse) {
+    let entry_unqualified = entry
+        .qualifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    if (entry_unqualified
+        && (names.contains(&want) || names.contains(&forward) || names.contains(&reverse)))
+        || (!entry_unqualified
+            && (catalog_entry_satisfies_unqualified_or_exact(&entry, &forward)
+                || catalog_entry_satisfies_unqualified_or_exact(&entry, &reverse)))
+    {
         return Some((entry, None));
     }
-    if names.contains(&base) && !variant_image_indices(&entry, q).is_empty() {
+    if entry_unqualified && names.contains(&base) && !variant_image_indices(&entry, q).is_empty() {
         return Some((entry, Some(q)));
     }
     None
@@ -6377,9 +6417,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .pack_index
                             .resolve_for_play_for_lang(subj, None, Some(&lang))
                         {
-                            // A dedicated catalog-only pack outranks an indexed photo variant.
+                            // A dedicated unqualified catalog-only pack outranks an indexed photo variant.
                             if hit.matched_variant.is_some()
-                                && let Some(dedicated) = c.sounds.find_pack(subj, None)
+                                && let Some(dedicated) = c
+                                    .sounds
+                                    .find_pack(subj, None)
+                                    .filter(|e| catalog_entry_satisfies_unqualified_or_exact(e, subj))
                             {
                                 Some(dedicated)
                             } else {
@@ -6398,12 +6441,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                         .or_else(|| {
                             matched_variant = None;
-                            c.sounds.find_pack(subj, None).or_else(|| {
-                                c.sounds.find_pack_by_variant_label(subj).map(|(entry, _)| {
-                                    matched_variant = Some(subj.to_string());
-                                    entry
+                            c.sounds
+                                .find_pack(subj, None)
+                                .filter(|e| catalog_entry_satisfies_unqualified_or_exact(e, subj))
+                                .or_else(|| {
+                                    c.sounds.find_pack_by_variant_label(subj).map(|(entry, _)| {
+                                        matched_variant = Some(subj.to_string());
+                                        entry
+                                    })
                                 })
-                            })
                         });
                         let pack = resolved.ok_or_else(|| {
                             tool_err(format!("no installed sound pack matching '{subj}' to remix"))
@@ -17142,6 +17188,39 @@ mod tests {
         rt.ctx.sounds.register_pack(entry);
         let _ = rt.ctx.pack_index.sync_disk_packs(&packs_dir, &rt.ctx.sounds);
 
+        // Install a qualified pack (`golden-retriever-in-a-cave`, qualifier = "in a cave") in
+        // both catalog and pack_index: unqualified `"golden retriever"` and `("dog", "golden retriever")`
+        // must STILL resolve to `dog`'s Golden Retriever variant in both `sounds.play` and `sounds.remix`!
+        let cave_dir = packs_dir.join("golden-retriever-in-a-cave");
+        std::fs::create_dir_all(&cave_dir).unwrap();
+        std::fs::write(cave_dir.join("cave.jpg"), &retriever_jpg).unwrap();
+        std::fs::write(cave_dir.join("bark.wav"), &bark_wav).unwrap();
+        std::fs::write(
+            cave_dir.join("pack.toml"),
+            "schema_version = 2\nid = \"golden-retriever-in-a-cave\"\nsubject = \"golden retriever\"\n\
+             qualifier = \"in a cave\"\ntitle = \"Golden Retriever In A Cave\"\ncategory = \"animals\"\n\
+             [[photos]]\nid = \"gr-cave-1\"\nfile = \"cave.jpg\"\nsource = \"wikimedia\"\n\
+             [[takes]]\nid = \"gr-cave-bark\"\npath = \"bark.wav\"\nduration_ms = 1000\n",
+        )
+        .unwrap();
+        let cave_entry = SoundPackEntry::from_pack_dir(&cave_dir).unwrap();
+        rt.ctx.sounds.register_pack(cave_entry);
+        let _ = rt.ctx.pack_index.sync_disk_packs(&packs_dir, &rt.ctx.sounds);
+
+        for play_args in [
+            json!({ "subject": "golden retriever", "lang": "en" }),
+            json!({ "subject": "dog", "qualifier": "golden retriever", "lang": "en" }),
+        ] {
+            let play_res = rt
+                .invoke(CallerPrincipal::FamilyVoice, "sounds.play", play_args)
+                .await;
+            assert!(play_res.ok, "{:?}", play_res.output);
+            assert_eq!(play_res.output["status"], "playing");
+            assert_eq!(play_res.output["presentation"]["pack_id"], "dog");
+            assert_eq!(play_res.output["presentation"]["image_index"], 1);
+            assert_eq!(play_res.output["variant_matched"], true);
+        }
+
         let remix_res = rt
             .invoke(
                 CallerPrincipal::FamilyVoice,
@@ -17152,9 +17231,12 @@ mod tests {
         assert!(remix_res.ok, "{:?}", remix_res.output);
         assert_eq!(remix_res.output["status"], "remixed");
         assert_eq!(remix_res.output["pack_id"], "dog");
-        // Reference image was index 1 (Golden Retriever, warm gold), not index 0 (dark Border Collie).
+        // Reference image was index 1 (Golden Retriever, warm gold), not index 0 (un-decodable Border Collie),
+        // and the qualified cave pack was NOT hijacked.
         let updated_toml = std::fs::read_to_string(dog_dir.join("pack.toml")).unwrap();
         assert!(updated_toml.contains("wearing sunglasses"), "{updated_toml}");
+        let cave_toml = std::fs::read_to_string(cave_dir.join("pack.toml")).unwrap();
+        assert!(!cave_toml.contains("wearing sunglasses"), "{cave_toml}");
         // Stale variant label with no installed photo must fail instead of silently remixing index 0.
         rt.ctx
             .pack_index
