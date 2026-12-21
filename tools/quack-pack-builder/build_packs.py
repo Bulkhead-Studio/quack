@@ -3310,15 +3310,21 @@ def _freesound_preview_path_re(sound_id: str) -> re.Pattern[str]:
 
 
 def _normalize_cc_license_url(raw_lic_url: str) -> str | None:
-    lic_url = (raw_lic_url or "").strip().lower()
-    if "/publicdomain/zero/" in lic_url:
+    parsed = urllib.parse.urlsplit((raw_lic_url or "").strip())
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if parsed.scheme not in ("http", "https") or host not in ("creativecommons.org", "www.creativecommons.org"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.port not in (None, 80, 443):
+        return None
+    path = parsed.path.lower()
+    if re.fullmatch(r"/publicdomain/zero/[0-9.]+/?", path):
         cur_norm = "CC0-1.0"
-    elif re.search(r"/licenses/by/([0-9.]+)?", lic_url) and "nc" not in lic_url and "nd" not in lic_url:
-        ver_m = re.search(r"/licenses/by/([0-9.]+)", lic_url)
-        cur_norm = f"CC-BY-{ver_m.group(1) if ver_m else '4.0'}"
-    elif re.search(r"/licenses/by-sa/([0-9.]+)?", lic_url) and "nc" not in lic_url and "nd" not in lic_url:
-        ver_m = re.search(r"/licenses/by-sa/([0-9.]+)", lic_url)
-        cur_norm = f"CC-BY-SA-{ver_m.group(1) if ver_m else '4.0'}"
+    elif m_by := re.fullmatch(r"/licenses/by/([0-9.]+)/?", path):
+        cur_norm = f"CC-BY-{m_by.group(1)}"
+    elif m_bysa := re.fullmatch(r"/licenses/by-sa/([0-9.]+)/?", path):
+        cur_norm = f"CC-BY-SA-{m_bysa.group(1)}"
     else:
         return None
     return cur_norm if is_open_license(cur_norm) else None

@@ -3799,8 +3799,9 @@ impl SoundsCatalog {
         self.find_pack_exact(subject, qualifier)
     }
 
-    /// Match a specific `SoundImage.variant_label` across installed packs (e.g. `"Golden Retriever"`
-    /// inside `"dog"`) so `sounds.play` can immediately open that exact photo index.
+    /// Match a specific `SoundImage.variant_label` across installed unqualified packs
+    /// (e.g. `"Golden Retriever"` inside `"dog"`) so `sounds.play` can immediately open that
+    /// exact photo index without letting a qualified pack hijack unqualified queries.
     pub fn find_pack_by_variant_label(&self, query: &str) -> Option<(SoundPackEntry, usize)> {
         let q = normalize_subject(query);
         if q.is_empty() {
@@ -3808,6 +3809,13 @@ impl SoundsCatalog {
         }
         let packs = self.packs.lock().unwrap();
         for pack in packs.values() {
+            if pack
+                .qualifier
+                .as_deref()
+                .is_some_and(|pq| !pq.trim().is_empty())
+            {
+                continue;
+            }
             for (idx, img) in pack.images.iter().enumerate() {
                 if let Some(ref lbl) = img.variant_label
                     && !lbl.trim().is_empty()

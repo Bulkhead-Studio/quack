@@ -3457,41 +3457,58 @@ fn catalog_sound_request<'a>(
                     .map(|(entry, _)| (entry, Some(subject)))
             });
     };
-    let entry = sounds.find_pack(subject, Some(q))?;
     let want = normalize_exact_phrase(q);
     if want.is_empty() {
         return None;
     }
-    if entry
-        .qualifier
-        .as_deref()
-        .is_some_and(|v| normalize_exact_phrase(v) == want)
+    let norm_sub = crate::state::normalize_subject(subject);
+    let matches_subject = |entry: &SoundPackEntry| {
+        !norm_sub.is_empty()
+            && (entry.id == norm_sub
+                || crate::state::normalize_subject(&entry.subject) == norm_sub
+                || crate::state::normalize_subject(&entry.title) == norm_sub
+                || entry
+                    .titles
+                    .values()
+                    .any(|t| crate::state::normalize_subject(t) == norm_sub))
+    };
+    // 1. Exact `(subject, q)` qualified pack (never short-circuiting on a differently-qualified pack).
+    if let Some(entry) = sounds.find_pack(subject, Some(q)).filter(|e| {
+        matches_subject(e)
+            && e.qualifier
+                .as_deref()
+                .is_some_and(|v| normalize_exact_phrase(v) == want)
+    }) {
+        return Some((entry, None));
+    }
+    // 2. Unqualified dedicated pack matching `q` alone (e.g. `("chicken", Some("rooster"))` -> `rooster`).
+    if let Some(entry) = sounds
+        .find_pack(q, None)
+        .filter(|e| catalog_entry_satisfies_unqualified_or_exact(e, q))
     {
         return Some((entry, None));
     }
+    // 3. Dedicated pack matching compound `"subject q"` / `"q subject"` (unqualified or exact-qualified).
     let base = normalize_exact_phrase(subject);
-    let forward = format!("{base} {want}");
-    let reverse = format!("{want} {base}");
-    let names: Vec<_> = [&entry.id, &entry.subject, &entry.title]
-        .into_iter()
-        .chain(entry.titles.values())
-        .map(|name| normalize_exact_phrase(name))
-        .collect();
-    let entry_unqualified = entry
-        .qualifier
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none();
-    if (entry_unqualified
-        && (names.contains(&want) || names.contains(&forward) || names.contains(&reverse)))
-        || (!entry_unqualified
-            && (catalog_entry_satisfies_unqualified_or_exact(&entry, &forward)
-                || catalog_entry_satisfies_unqualified_or_exact(&entry, &reverse)))
-    {
-        return Some((entry, None));
+    if !base.is_empty() {
+        for phrase in [format!("{base} {want}"), format!("{want} {base}")] {
+            if let Some(entry) = sounds
+                .find_pack(&phrase, None)
+                .filter(|e| catalog_entry_satisfies_unqualified_or_exact(e, &phrase))
+            {
+                return Some((entry, None));
+            }
+        }
     }
-    if entry_unqualified && names.contains(&base) && !variant_image_indices(&entry, q).is_empty() {
+    // 4. Unqualified pack matching `subject` that carries a photo with `variant_label == q`.
+    if let Some(entry) = sounds.find_pack(subject, None).filter(|e| {
+        e.qualifier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+            && !variant_image_indices(e, q).is_empty()
+    }) {
         return Some((entry, Some(q)));
     }
     None
@@ -17237,6 +17254,45 @@ mod tests {
         assert!(updated_toml.contains("wearing sunglasses"), "{updated_toml}");
         let cave_toml = std::fs::read_to_string(cave_dir.join("pack.toml")).unwrap();
         assert!(!cave_toml.contains("wearing sunglasses"), "{cave_toml}");
+
+        // Catalog-only (unindexed) regression: even when `dog` is absent from `pack_index` and
+        // qualified `golden-retriever-in-a-cave` (including a photo variant_label `"Echo Pup"`)
+        // is in `c.sounds`:
+        // 1. `sounds.play("dog", Some("golden retriever"))` resolves to `dog` image 1 (NOT cache_miss).
+        // 2. `sounds.play("echo pup")` and `sounds.remix("echo pup", ...)` NEVER hijack the qualified cave pack!
+        let mut cave_with_label = rt.ctx.sounds.get_pack("golden-retriever-in-a-cave").unwrap();
+        cave_with_label.images[0].variant_label = Some("Echo Pup".into());
+        rt.ctx.sounds.register_pack(cave_with_label);
+        let _ = rt.ctx.pack_index.delete("dog");
+        let cat_only_play = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "dog", "qualifier": "golden retriever", "lang": "en" }),
+            )
+            .await;
+        assert!(cat_only_play.ok, "{:?}", cat_only_play.output);
+        assert_eq!(cat_only_play.output["status"], "playing");
+        assert_eq!(cat_only_play.output["presentation"]["pack_id"], "dog");
+        assert_eq!(cat_only_play.output["presentation"]["image_index"], 1);
+        let qualified_var_play = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({ "subject": "echo pup", "lang": "en" }),
+            )
+            .await;
+        assert_eq!(qualified_var_play.output["status"], "cache_miss");
+        let qualified_var_remix = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "subject": "echo pup", "instruction": "wearing a hat" }),
+            )
+            .await;
+        assert!(!qualified_var_remix.ok, "{:?}", qualified_var_remix.output);
+        // Restore `dog` in pack_index for the remaining assertions below.
+        let _ = rt.ctx.pack_index.sync_disk_packs(&packs_dir, &rt.ctx.sounds);
         // Stale variant label with no installed photo must fail instead of silently remixing index 0.
         rt.ctx
             .pack_index

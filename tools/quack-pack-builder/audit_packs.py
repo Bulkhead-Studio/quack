@@ -2042,6 +2042,14 @@ def run_self_test() -> int:
         "123456",
         "https://freesound.org/people/fieldrec/sounds/123456/",
     )
+    fs_spoof_host_cc0 = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
+        '<a rel="license" href="https://example.org/publicdomain/zero/1.0/">Spoof CC0</a>'
+        '<a href="https://creativecommons.org/publicdomain/zero/1.0/">sidebar CC0</a>'
+        'https://cdn.freesound.org/previews/123/123456_7-hq.ogg',
+        "123456",
+        "https://freesound.org/people/fieldrec/sounds/123456/",
+    )
     fs_external_author = bp._parse_freesound_html_candidate(
         '<title>Dog bark</title><a rel="author" href="https://example.org/people/unrelated/">Other</a>'
         '<a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
@@ -2166,6 +2174,7 @@ def run_self_test() -> int:
             and fs_nc is None
             and fs_scheme_rel_nc is None
             and fs_unknown_rel_lic is None
+            and fs_spoof_host_cc0 is None
             and fs_external_author is None
             and fs_conflict_authors is None
             and fs_apostrophe_imitation is None
