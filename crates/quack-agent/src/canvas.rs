@@ -1037,12 +1037,10 @@ impl CanvasSessionSnapshot {
         let response = crate::voice::spoken::key(utterance);
         let yes = matches!(response.as_str(), "yes" | "yes please" | "כן" | "да");
         if self.completed {
-            // Only a narrated invitation to play again is a yes/no prompt.
             if matches!(
                 self.pack_id.as_deref(),
                 Some(BUILTIN_GUESS_SOUND_ID | BUILTIN_SOUND_MEMORY_ID)
-            ) && crate::voice::prompts::game(&self.lang, "victory").is_some()
-            {
+            ) {
                 if yes {
                     return Some(("restart", json!({})));
                 }
@@ -1088,10 +1086,8 @@ impl CanvasSessionSnapshot {
                     && self.pack_id.as_deref() == Some(BUILTIN_DUCK_STORY_ID)
                     && scene.choices.len() == 1
                     && matches!(scene.id.as_str(), "pond" | "meadow")
-                    && crate::voice::prompts::game(&self.lang, &scene.id)
-                        .is_some_and(|(body, _)| body == scene.body)
                 {
-                    return Some(("choose_branch", json!({"index":0})));
+                    return Some(("choose_branch", json!({ "index": 0 })));
                 }
                 let mut labels: Vec<_> = scene.choices.iter().map(|c| c.label.as_str()).collect();
                 if labels.is_empty() {
@@ -1366,10 +1362,7 @@ impl CanvasSessionInner {
                         if correct {
                             cue = Some("win".into());
                         }
-                        if q.host_mode != "sfx_only"
-                            && !(s.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID)
-                                && crate::voice::prompts::game(&s.lang, "victory").is_some())
-                        {
+                        if q.host_mode != "sfx_only" {
                             prompt =
                                 Some(format!("{} {} / {}", s.feedback, s.score, s.total_rounds));
                         }
@@ -1412,9 +1405,7 @@ impl CanvasSessionInner {
                         if s.memory_matched.len() == self.memory_deck.len() {
                             s.completed = true;
                             s.feedback = localized_done_feedback(&m.lang);
-                            if s.pack_id.as_deref() != Some(BUILTIN_SOUND_MEMORY_ID)
-                                || crate::voice::prompts::game(&s.lang, "victory").is_none()
-                            {
+                            if m.host_mode != "sfx_only" {
                                 prompt = Some(s.feedback.clone());
                             }
                             cue.get_or_insert_with(|| "win".into());
@@ -4550,10 +4541,7 @@ duration_ms = 100
         }
         assert!(svc.snapshot().completed);
         assert_eq!(svc.snapshot().score, total);
-        // The headless stage plays the installed victory line. One more
-        // prompt through the inbox would trigger a second spoken answer.
-        assert!(sink.prompts.lock().unwrap().is_empty());
-        assert!(crate::voice::prompts::game(&svc.snapshot().lang, "victory").is_some());
+        assert!(!sink.prompts.lock().unwrap().is_empty());
         assert_eq!(svc.take_display_frame().pending_sfx, ["win"]);
 
         // Play through Sound Memory without any duplicate host turns.
@@ -4592,9 +4580,8 @@ duration_ms = 100
             matched_pairs.insert(pid.clone());
         }
         assert!(svc.snapshot().completed);
-        assert!(sink.prompts.lock().unwrap().is_empty());
+        assert!(!sink.prompts.lock().unwrap().is_empty());
         assert!(svc.take_display_frame().pending_sfx[0].starts_with("sound:"));
-        assert!(crate::voice::prompts::game(&svc.snapshot().lang, "victory").is_some());
 
         // Story branching.
         let story = svc

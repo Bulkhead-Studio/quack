@@ -890,7 +890,7 @@ mod tests {
                 if labels.is_empty() {
                     continue;
                 }
-                // Exercise the actual question from the shipped narration manifest.
+                // Exercise the actual question from the built-in story scene body.
                 let question = scene.body.rsplit_once(". ").unwrap().1;
                 let answers: Vec<_> = trim_prefix(question, &["Should we", "Shall we"])
                     .trim_end_matches('?')

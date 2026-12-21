@@ -1525,7 +1525,7 @@ pub fn build_sounds_memory_pack(packs: &[PackSearchHit], lang: &str) -> FastPack
 /// in EN, HE, or RU.
 pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
     let lang = normalize_canvas_lang(lang);
-    let (title, subtitle, mut scenes) = match lang {
+    let (title, subtitle, scenes) = match lang {
         "he" => (
             "הרפתקת הברווזון הקטן",
             "בחרו לאן הברווזון ייצא היום",
@@ -1533,7 +1533,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "start".into(),
                     heading: "בוקר של שמש בבריכה".into(),
-                    body: "הברווזון הקטן מתעורר ושומע צחוק רך ברוח. הוא רוצה לצאת להרפתקה קטנה! לאן כדאי לו ללכת קודם?".into(),
+                    body: "הברווזון רוצה לצאת לטיול. נלך לאי או לשדה הפרחים?".into(),
                     emoji: "🦆".into(),
                     image_uri: None,
                     audio_cue: None,
@@ -1555,7 +1555,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "pond".into(),
                     heading: "אי החבצלות המנצנץ".into(),
-                    body: "על עלה ירוק גדול יושבת צפרדע ידידותית שמנגנת מנגינה מצחיקה. הברווזון מוחא כנפיים בשמחה!".into(),
+                    body: "הברווזון רוקד לצלילי המוזיקה. נחזור הביתה?".into(),
                     emoji: "🐸".into(),
                     image_uri: None,
                     audio_cue: Some("cheer".into()),
@@ -1569,7 +1569,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "meadow".into(),
                     heading: "אחו הפרחים הזהוב".into(),
-                    body: "פרפר כחול מוביל את הברווזון אל גבעה שקטה שרואים ממנה את כל העננים הרכים בשמיים.".into(),
+                    body: "פרפר כחול מראה לנו פרחים. נחזור הביתה?".into(),
                     emoji: "🦋".into(),
                     image_uri: None,
                     audio_cue: Some("cheer".into()),
@@ -1583,7 +1583,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "ending".into(),
                     heading: "לילה רגוע ונעים".into(),
-                    body: "הברווזון חוזר אל הקן החמים, מביט בכוכבים הזהובים ומחייך. איזה יום נפלא של הרפתקאות!".into(),
+                    body: "הברווזון סופר כוכבים בקן החם ונרדם. לילה טוב!".into(),
                     emoji: "🌙".into(),
                     image_uri: None,
                     audio_cue: Some("win".into()),
@@ -1598,7 +1598,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "start".into(),
                     heading: "Солнечное утро у пруда".into(),
-                    body: "Маленький утёнок проснулся и услышал весёлый ветерок. Он хочет отправиться в приключение! Куда пойдём сначала?".into(),
+                    body: "Утёнок отправляется в путешествие. Поплывём к острову или пойдём на луг?".into(),
                     emoji: "🦆".into(),
                     image_uri: None,
                     audio_cue: None,
@@ -1620,7 +1620,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "pond".into(),
                     heading: "Остров кувшинок".into(),
-                    body: "На большом зелёном листе сидит добрая лягушка и напевает весёлую песенку. Утёнок радостно хлопает крылышками!".into(),
+                    body: "Лягушка поёт на листе кувшинки. Утёнок танцует на воде. Поплывём домой?".into(),
                     emoji: "🐸".into(),
                     image_uri: None,
                     audio_cue: Some("cheer".into()),
@@ -1634,7 +1634,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "meadow".into(),
                     heading: "Золотой луг".into(),
-                    body: "Голубая бабочка провожает утёнка на тихий холм, откуда видны пушистые белые облака.".into(),
+                    body: "Синяя бабочка показывает утёнку море цветов. Пойдём домой под звёздами?".into(),
                     emoji: "🦋".into(),
                     image_uri: None,
                     audio_cue: Some("cheer".into()),
@@ -1648,7 +1648,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "ending".into(),
                     heading: "Уютный вечер".into(),
-                    body: "Утёнок возвращается в тёплое гнёздышко, смотрит на золотые звёзды и улыбается. Какой чудесный день!".into(),
+                    body: "В тёплом гнезде утёнок считает звёзды и засыпает. Сладких снов!".into(),
                     emoji: "🌙".into(),
                     image_uri: None,
                     audio_cue: Some("win".into()),
@@ -1663,7 +1663,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "start".into(),
                     heading: "A Sunny Morning by the Pond".into(),
-                    body: "The little duck wakes up and hears a gentle breeze whispering through the reeds. Where should our adventure begin?".into(),
+                    body: "The little duck is off on an adventure. Should we swim to the island or explore the meadow?".into(),
                     emoji: "🦆".into(),
                     image_uri: None,
                     audio_cue: None,
@@ -1685,7 +1685,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "pond".into(),
                     heading: "Sparkling Lily Pad Island".into(),
-                    body: "A friendly green frog taps out a playful rhythm on a giant lily pad. The little duck splashes happily along!".into(),
+                    body: "A frog plays a tune on a lily pad. The little duck splashes along. Shall we sail home?".into(),
                     emoji: "🐸".into(),
                     image_uri: None,
                     audio_cue: Some("cheer".into()),
@@ -1699,7 +1699,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "meadow".into(),
                     heading: "The Golden Flower Meadow".into(),
-                    body: "A bright blue butterfly guides the little duck up a soft hill where fluffy clouds drift like sailboats.".into(),
+                    body: "A blue butterfly shows the duck a sea of golden flowers. Shall we walk home under the stars?".into(),
                     emoji: "🦋".into(),
                     image_uri: None,
                     audio_cue: Some("cheer".into()),
@@ -1713,7 +1713,7 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
                 StoryScene {
                     id: "ending".into(),
                     heading: "Cozy Starlight Nest".into(),
-                    body: "Back in its warm nest, the little duck gazes at the golden stars and smiles. What a wonderful adventure!".into(),
+                    body: "Back in the warm nest, the little duck counts the stars and falls asleep. Sweet dreams!".into(),
                     emoji: "🌙".into(),
                     image_uri: None,
                     audio_cue: Some("win".into()),
@@ -1723,16 +1723,6 @@ pub fn build_default_story_pack(lang: &str) -> FastPackPayload {
         ),
     };
 
-    for scene in &mut scenes {
-        let key = if scene.id == "start" {
-            "story"
-        } else {
-            &scene.id
-        };
-        if let Some((text, _)) = crate::voice::prompts::game(lang, key) {
-            scene.body = text.into();
-        }
-    }
     FastPackPayload::SpotlightStory(SpotlightStoryPack {
         title: title.to_string(),
         subtitle: subtitle.to_string(),

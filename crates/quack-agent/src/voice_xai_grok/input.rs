@@ -6,7 +6,6 @@
 //! a new endpoint or commit before it can authorize an assistant action.
 //! A local interrupt keeps an item the provider opened after the latest response.
 
-use crate::voice::lookup::Question;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -40,7 +39,6 @@ struct Input {
     response_output_at: Option<Instant>,
     fallback_at: Option<Instant>,
     delivered: bool,
-    question: Option<Question>,
     completed: bool,
     required: Evidence,
 }
@@ -225,25 +223,13 @@ impl GrokInputAsrState {
         Some(text)
     }
 
-    pub(super) fn finish_transcription(&mut self, text: &str) {
+    pub(super) fn finish_transcription(&mut self, _text: &str) {
         if let Some(active) = self.active.as_mut() {
-            active.question = Question::parse(&crate::voice::spoken::key(text));
             active.delivered = true;
             active.provisional = false;
             active.fallback_at = None;
             active.early_final = None;
         }
-    }
-
-    /// Only the first response to this final can use a recording. A reply
-    /// already underway or a provisional caption stays with the provider.
-    pub(super) fn take_question(&mut self) -> Option<Question> {
-        let input = self.active.as_mut()?;
-        let question = input.question.take()?;
-        (matches!(self.response, Response::Running(epoch) if epoch == self.epoch)
-            && !input.completed
-            && input.response_output_at.is_none())
-        .then_some(question)
     }
 
     pub(super) fn retract_early_final(&mut self, id: Option<&str>) {
@@ -427,34 +413,6 @@ impl GrokInputAsrState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn readings_expire_on_output_interrupt_or_a_new_speaker() {
-        let mut state = GrokInputAsrState::default();
-        for (i, action) in ["output", "interrupt", "next", "valid"]
-            .into_iter()
-            .enumerate()
-        {
-            let id = i.to_string();
-            state.on_speech_stopped(Some(&id));
-            state.accept_transcription_completed(Some(&id)).unwrap();
-            state.finish_transcription("What time is it?");
-            state.on_response_created();
-            match action {
-                "output" => state.on_response_output(),
-                "interrupt" => state.on_local_interrupt(true),
-                "next" => assert!(state.on_speech_started(Some("next"), true, true)),
-                _ => {}
-            }
-            assert_eq!(
-                state.take_question().is_some(),
-                action == "valid",
-                "{action}"
-            );
-            assert!(state.take_question().is_none());
-            state.on_response_done(false, true);
-        }
-    }
 
     #[test]
     fn field_diagnostics_distinguish_repeated_finals_from_an_unseen_item() {

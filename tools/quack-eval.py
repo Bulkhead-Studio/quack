@@ -71,7 +71,6 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "tools::tests::diagnostics_keep_timing_and_exclude_household_content",
     "voice::room::",
     "voice::lookup::",
-    "voice::prompts::",
     "voice::tool_speech::",
     "voice::activity::",
     "canvas::",
@@ -6318,8 +6317,6 @@ def main() -> int:
         for name in ("field", "dialogue", "room"):
             cmd = [sys.executable, f"tools/quack-{name}-eval.py", "--self-test", "--json"]
             gates.append(run_simple_gate(f"{name}-eval-selftest", cmd, shlex.join(cmd)))
-        cmd = [sys.executable, "tools/quack-spoken-library.py"]
-        gates.append(run_simple_gate("spoken-library", cmd, shlex.join(cmd)))
 
     def _run_gate_fast() -> None:
         gates.extend(run_hygiene_gates())

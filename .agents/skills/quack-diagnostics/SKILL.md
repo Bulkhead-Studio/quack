@@ -57,7 +57,7 @@ Compare `groups[].incidents` with `quality.activity_turns` for the same build an
 
 Read the regression result by family activity in `voice-regressions.subchecks`. Check the actual state, screen and speaker for that activity. A scripted replay can verify what happens after a transcript arrives. Live recognition and subjective quality need separate evidence.
 
-For latency, compare `quality.by_language` on the same build and model. Start with `local_end_to_audio_ms`, then check `tool_done_to_audio_ms` for device and provider speech after a single successful call. The bridge marks first audio on submission. Check rendered mixer blocks in [household replay](../../../crates/quack/src/quack_bridge/voice/household_replay.rs) for overlapping or missing playback. In synthetic dialogue, `native_ms` measures a reported handoff from the end of the clip. Audit changed spoken numbers with `python3 tools/quack-spoken-library.py --asr-dir "$whisper"`.
+For latency, compare `quality.by_language` on the same build and model. Start with `local_end_to_audio_ms`, then check `tool_done_to_audio_ms` for provider speech after a single successful call. The bridge marks first audio on submission. Check rendered mixer blocks in [household replay](../../../crates/quack/src/quack_bridge/voice/household_replay.rs) for overlapping or missing playback. In synthetic dialogue, `native_ms` measures a reported handoff from the end of the clip.
 
 For a signed-in synthetic test add `--live --quackctl "$ctl" --state-dir "$state" --dialogue-fixtures "$fixtures"` to field evaluation. It selects an affected model and scene from the counters. Report `skipped_depleted` separately, keep evaluating other models and never turn an unavailable test into a pass.
 

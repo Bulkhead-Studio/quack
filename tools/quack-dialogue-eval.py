@@ -326,11 +326,10 @@ def self_test():
         check.assertIn("wrong_sound", grade(sound, conflict, "en")[metric])
     conflict["calls"][0].update(sound_match=True, effective_query_match=True, take="initial")
     for layer in ("issues", "projected_issues"):
-        check.assertIn("missing_device_prompt", grade(sound, conflict, "en")[layer])
-        check.assertEqual(grade(sound, conflict, "en", "grok-voice-latest")[layer], [])
-        check.assertIn("unexpected_device_prompt", grade(
-            sound, dict(conflict, device_prompt=True), "en", "grok-voice-latest")[layer])
-    conflict["device_prompt"] = True
+        for model_name in ("gpt-live-1.1-codex", "grok-voice-latest"):
+            check.assertEqual(grade(sound, conflict, "en", model_name)[layer], [])
+            check.assertIn("unexpected_device_prompt", grade(
+                sound, dict(conflict, device_prompt=True), "en", model_name)[layer])
     check.assertEqual(grade(sound, conflict, "en")["issues"], [])
     for missing in ("unknown", None):
         absent = dict(conflict, calls=[dict(conflict["calls"][0], take=missing)])
@@ -345,13 +344,13 @@ def self_test():
                                         effective_query_match=True)])
     # A conflicting subject is visible in the raw score. The device uses
     # its active sound for replay/different, even with a stray subject.
-    previous = dict(good, device_prompt=True, calls=[dict(name="sounds", arguments={"action":"different"}, take="changed",
+    previous = dict(good, device_prompt=False, calls=[dict(name="sounds", arguments={"action":"different"}, take="changed",
                                      query_match=False, effective_query_match=True)])
     repeat = grade(dict(call="sounds", action=["different"], query="frog", reply="speech"), previous, "en")
     check.assertEqual(repeat["issues"], ["wrong_target"])
     check.assertEqual(repeat["projected_issues"], [])
     for take in ("same", "changed"):
-        fixed = dict(good, device_prompt=True, calls=[dict(name="sounds", arguments={"action":"replay"},
+        fixed = dict(good, device_prompt=False, calls=[dict(name="sounds", arguments={"action":"replay"},
                      applied_action="different", take=take, query_match=True, effective_query_match=True)])
         result = grade(dict(sound, action=["different"]), fixed, "en")
         check.assertIn("wrong_action", result["issues"])
@@ -359,7 +358,7 @@ def self_test():
     for tag in ("en", "he", "ru"):
         again = dict(sound, action=["replay","play"])
         for action, take in (("play","changed"),("play","unknown"),("replay",None),("replay","same")):
-            recorded = dict(good, output_class=tag, device_prompt=True, calls=[dict(name="sounds", arguments={"action":action},
+            recorded = dict(good, output_class=tag, device_prompt=False, calls=[dict(name="sounds", arguments={"action":action},
                 query_match=True, effective_query_match=True, sound_match=True, take=take)])
             scored = grade(again, recorded, tag)
             check.assertEqual("wrong_take" in scored["issues"], take!="same")
@@ -671,11 +670,8 @@ def grade(case, result, lang, model="gpt-live-1.1-codex"):
             if calls[0].get("sound_match") is not True:
                 issues.append("wrong_sound")
         if expected == "sounds":
-            if calls[0].get("take") in ("initial", "changed", "same"):
-                if model == "grok-voice-latest" and result.get("device_prompt"):
-                    issues.append("unexpected_device_prompt")
-                if model == "gpt-live-1.1-codex" and not result.get("device_prompt"):
-                    issues.append("missing_device_prompt")
+            if result.get("device_prompt"):
+                issues.append("unexpected_device_prompt")
             actions = case.get("action", [])
             wanted = "same" if "replay" in actions else "changed" if "different" in actions else None
             if wanted and calls[0].get("take") != wanted:

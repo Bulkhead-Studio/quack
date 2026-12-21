@@ -41,7 +41,6 @@ impl Cue {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Cue::Earcon(_) => "earcon",
-            Cue::Clue(id) if id.starts_with('@') => "narration",
             Cue::Clue(_) => "clue",
         }
     }
@@ -241,18 +240,6 @@ impl<C, S: Copy + Eq + std::fmt::Debug> CueQueue<C, S> {
             return;
         };
         self.enqueue_cue(cue, now, events);
-    }
-
-    // A service cue can never enter this private namespace. Reuse the same
-    // stage fence, playback FIFO and preemption rules as the clue itself.
-    pub(crate) fn narrate(
-        &mut self,
-        lang: &str,
-        script: &str,
-        now: Instant,
-        events: &mut Vec<CueEvent>,
-    ) {
-        self.enqueue_cue(Cue::Clue(format!("@{lang}/{script}")), now, events);
     }
 
     fn enqueue_cue(&mut self, cue: Cue, now: Instant, events: &mut Vec<CueEvent>) {
@@ -754,7 +741,6 @@ mod tests {
     fn notes_follow_the_same_revision_and_replay_rules_as_recorded_clues() {
         for old in ["notes:tap", "notes:flip", "notes:correct", "notes:win"] {
             let (mut q, mut sink, mut ev, t0) = rig(S1);
-            q.narrate("en", "ear", t0, &mut ev);
             q.enqueue(old, t0, &mut ev);
             q.tick(t0, false, Some(S1), &mut sink, &mut ev);
             let next = StageKey {

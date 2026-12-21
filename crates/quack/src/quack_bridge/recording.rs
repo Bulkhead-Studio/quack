@@ -50,12 +50,24 @@ mod tests {
     #[test]
     fn reject_human_speech_without_muting_animal_whistles() {
         let clear = include_bytes!("../../../quack-agent/assets/sounds/marmot.wav");
-        for lang in ["en", "he", "ru"] {
-            let (_, words) = quack_agent::voice::prompts::game(lang, "quiz").unwrap();
+        for (label, words) in [
+            (
+                "amy-hey-alfred",
+                include_bytes!("../../../wakeword/fixtures/alfred/amy_hey_alfred.wav").as_slice(),
+            ),
+            (
+                "lessac-hey-alfred",
+                include_bytes!("../../../wakeword/fixtures/alfred/lessac_hey_alfred.wav").as_slice(),
+            ),
+            (
+                "paola-hey-alfred",
+                include_bytes!("../../../wakeword/fixtures/alfred/paola_hey_alfred.wav").as_slice(),
+            ),
+        ] {
             assert_eq!(
                 check(words),
                 Err(SoundCreateFailure::AudioSpeechDetected),
-                "{lang}"
+                "{label}"
             );
             assert_eq!(check(clear), Ok(()));
         }

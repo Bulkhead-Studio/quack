@@ -3414,10 +3414,7 @@ impl QuackApplianceController {
                                 tools: cfg.tools.clone(),
                                 manual_vad: false,
                             };
-                            let mut codex_opts = quack_agent::CodexVoiceConnectOptions {
-                                device_prompts: true,
-                                ..Default::default()
-                            };
+                            let mut codex_opts = quack_agent::CodexVoiceConnectOptions::default();
                             if !voice_cfg_bg.codex_brain_model.trim().is_empty() {
                                 codex_opts.brain_model =
                                     voice_cfg_bg.codex_brain_model.trim().to_string();
@@ -4073,7 +4070,6 @@ impl QuackApplianceController {
             let mut native_revision_cap: Option<tokio::time::Instant> = None;
             let mut last_input_transcript_at: Option<tokio::time::Instant> = None;
             let mut word_game = quack_agent::voice::spoken::WordGame::default();
-            let mut prompt_base = session.device_prompt_count();
             let mut activity_input = quack_agent::voice::activity::ActivityInput::default();
             let mut activity_completed_locally = false;
             #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5500,9 +5496,6 @@ impl QuackApplianceController {
                     LoopAction::Voice(event) => voice_event = Some(event),
                 }
                 if let Some(event) = voice_event {
-                    if matches!(&event, Ok(Some(VoiceEvent::AudioPcm24k(_) | VoiceEvent::TurnComplete))) {
-                        timer.trace.device_prompt |= session.device_prompt_count() > prompt_base;
-                    }
                     if after_display == AfterDisplay::RetiringReply {
                         let onset = match &event {
                             // A single server frame can finalize the words that opened
@@ -7218,7 +7211,6 @@ impl QuackApplianceController {
                             );
                             stamp_live_acoustics(&mut timer.trace);
                             turn_complete_pending = false;
-                            prompt_base = session.device_prompt_count();
                             activity_input = Default::default();
                             activity_completed_locally = false;
                             if after_display != AfterDisplay::Ordinary {
@@ -7540,7 +7532,6 @@ impl QuackApplianceController {
                             }
                             let prompted = proactive_prompt_sent_in_turn || awaiting_unvoiced_tool_rotation_reply
                                 || admission == Admission::NativeRequest || admission.is_local();
-                            prompt_base = session.device_prompt_count();
                             activity_input = Default::default();
                             activity_completed_locally = false;
                             after_display = if local_display_complete {

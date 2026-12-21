@@ -2,10 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 //! A time or temperature question is narrower than the tool it uses.
-//! Both transports check the entire question, exact call and real result.
-//! The caption and the recording always come from the same reading.
+//! Transports check the entire question, exact call and real result so the
+//! live assistant voice speaks the grounded reading without extra LLM turns.
 
-use super::prompts;
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,28 +181,6 @@ impl Reading {
             }
         }
     }
-
-    // Whole hours and temperatures are complete recordings. For every other
-    // time join the spoken hour with one minute phrase at the natural pause.
-    pub(crate) fn audio(&self) -> Option<Vec<u8>> {
-        let part =
-            |lang: Language, key: String| prompts::reading(lang.select(["en", "he", "ru"]), &key);
-        match *self {
-            Self::Clock(lang, h, 0) => part(lang, format!("exact{h}")),
-            Self::Clock(lang, h, m) => {
-                let (hour, suffix) = if lang == Language::English {
-                    (h % 12, if h < 12 { "am" } else { "pm" })
-                } else {
-                    (h, "")
-                };
-                let mut pcm = part(lang, format!("hour{hour}"))?;
-                pcm.extend(part(lang, format!("minute{m}{suffix}"))?);
-                (pcm.len() <= prompts::MAX_SECONDS * 24_000 * 2).then_some(pcm)
-            }
-            Self::Temperature(lang, t, "°C") => part(lang, format!("celsius{t}")),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -212,40 +189,20 @@ mod tests {
 
     #[test]
     fn clock_boundaries_and_signed_temperatures_are_grounded() {
-        for (language, lang) in [(English, "en"), (Hebrew, "he"), (Russian, "ru")] {
+        for language in [English, Hebrew, Russian] {
             let clock = Question::Clock(language);
-            for (time, hour, suffix) in [
-                ("00:00", 0, ""),
-                ("07:05", 7, "am"),
-                ("12:00", 12, ""),
-                ("19:05", 19, "pm"),
-                ("23:59", 23, "pm"),
+            for (time, hour) in [
+                ("00:00", 0),
+                ("07:05", 7),
+                ("12:00", 12),
+                ("19:05", 19),
+                ("23:59", 23),
             ] {
                 let reading = clock.read(&json!({"time_24h":time})).unwrap();
                 assert!(
                     reading
                         .caption()
                         .ends_with(&format!("{hour}:{}.", &time[3..]))
-                );
-                let part = |key: String| prompts::reading(lang, &key).unwrap();
-                let expected = if suffix.is_empty() {
-                    part(format!("exact{hour}"))
-                } else {
-                    let minute = if hour == 23 { 59 } else { 5 };
-                    let (h, marker) = if lang == "en" {
-                        (hour % 12, suffix)
-                    } else {
-                        (hour, "")
-                    };
-                    [
-                        part(format!("hour{h}")),
-                        part(format!("minute{minute}{marker}")),
-                    ]
-                    .concat()
-                };
-                assert!(
-                    reading.audio().as_deref() == Some(expected.as_slice()),
-                    "{lang} {time}"
                 );
             }
             let outside = Question::Temperature(language);
@@ -257,9 +214,8 @@ mod tests {
             };
             let cold = temperature(-1.6);
             assert!(cold.caption().ends_with("-2°C."));
-            assert!(cold.audio().unwrap() != temperature(2.0).audio().unwrap());
-            assert!(temperature(46.0).audio().is_none());
-            assert!(temperature(-16.0).audio().is_none());
+            assert!(temperature(2.0).caption().ends_with("2°C."));
+            assert!(outside.read(&json!({"temperature":20.0,"unit":"°F","available":true,"is_home":true})).unwrap().caption().ends_with("20°F."));
         }
     }
 }

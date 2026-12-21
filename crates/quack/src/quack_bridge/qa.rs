@@ -60,8 +60,7 @@ impl QuackUiDriver {
         value["canvas_round_id"] = json!(frame.round_id);
         value["canvas_round_index"] = json!(frame.round_index);
         value["canvas_session_id"] = json!(frame.session_id);
-        let (started, spoken, unavailable, art) = self.canvas.game_audio_stats();
-        value["canvas_narration_starts"] = json!(spoken);
+        let (started, unavailable, art) = self.canvas.game_audio_stats();
         value["canvas_game_completed"] = json!(frame.completed);
         value["canvas_game_ready"] =
             json!(self.controller.runtime.ctx.canvas.game_revision().is_some());

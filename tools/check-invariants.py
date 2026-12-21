@@ -1343,6 +1343,21 @@ def check_no_legacy_characters_dir(root: pathlib.Path) -> list[str]:
     return []
 
 
+def check_no_embedded_tts_library(root: pathlib.Path) -> list[str]:
+    """Forbid reintroducing pre-recorded local TTS clip banks (BlueV3 clips.bin / voice::prompts)."""
+    errs: list[str] = []
+    for rel in (
+        "crates/quack-agent/assets/spoken",
+        "crates/quack-agent/src/voice/prompts.rs",
+        "tools/quack-spoken-library.py",
+    ):
+        if (root / rel).exists():
+            errs.append(
+                f"{rel}: retired local TTS clip library must not be reintroduced -> use live voice models and real SFX/recordings only"
+            )
+    return errs
+
+
 def _strip_c_comments(src: str) -> str:
     """Remove C `//` and non-nested `/* ... */` comments outside string/char literals, preserving newlines."""
     out: list[str] = []
@@ -1786,6 +1801,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("no_retired_inter_font", check_no_retired_inter_font),
     ("no_legacy_wake_and_eval_relics", check_no_legacy_wake_and_eval_relics),
     ("no_legacy_characters_dir", check_no_legacy_characters_dir),
+    ("no_embedded_tts_library", check_no_embedded_tts_library),
     ("eval_baseline_contract", check_eval_baseline_contract),
     ("eval_harnesses_selftest", check_eval_harnesses_selftest),
     ("voice_facade_schema_cap", check_voice_facade_schema_cap),
@@ -2733,6 +2749,12 @@ def run_self_test() -> int:
             check_no_legacy_characters_dir,
             lambda r: (r / "characters").mkdir(parents=True, exist_ok=True),
             "legacy characters/",
+        ),
+        (
+            "no_embedded_tts_library",
+            check_no_embedded_tts_library,
+            lambda r: _write_file(r / "crates/quack-agent/assets/spoken/clips.bin", "fake"),
+            "retired local TTS clip library",
         ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:

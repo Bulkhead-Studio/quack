@@ -79,8 +79,7 @@ async fn loopback_verified_timer_without_a_final_cannot_replay_in_the_next_sound
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(dir.path());
     let (_, tools) = build_prod_facade_spike_config(dir.path()).unwrap();
-    let (session, wire, replies, _audio) =
-        codex_channel_with_prompts("offline".into(), tools, true).await;
+    let (session, wire, replies, _audio) = codex_data_channel("offline".into(), tools).await;
     let mut peer = Peer {
         session,
         wire,
@@ -103,13 +102,7 @@ async fn loopback_verified_timer_without_a_final_cannot_replay_in_the_next_sound
         .send_tool_response(&id, "timer", result.output)
         .await
         .unwrap();
-    assert!(matches!(peer.next().await, OutputTranscript(_)));
-    assert!(matches!(peer.next().await, AudioPcm24k(_)));
-    assert!(matches!(peer.next().await, TurnComplete));
-    assert_eq!(
-        next_context(&mut peer.replies).await["channel"],
-        "commentary"
-    );
+    assert_eq!(next_context(&mut peer.replies).await["channel"], "speakable");
     let original = rt.ctx.timers.list().pop().unwrap();
     assert_eq!(original.duration_secs, 240);
 
@@ -150,10 +143,9 @@ async fn loopback_verified_timer_without_a_final_cannot_replay_in_the_next_sound
         )
         .await
         .unwrap();
-    assert!(matches!(peer.next().await, OutputTranscript(t) if t == "הנה כלב."));
-    assert!(matches!(peer.next().await, AudioPcm24k(_)));
-    assert!(matches!(peer.next().await, TurnComplete));
-    assert_eq!(peer.session.device_prompt_count(), 2);
+    let frame = next_context(&mut peer.replies).await;
+    assert_eq!(frame["channel"], "speakable");
+    assert_eq!(frame["content"][0]["text"], "הנה כלב.");
     assert_eq!(peer.session.take_reasoning_activity().unwrap().requests, 0);
     assert!(matches!(rt.ctx.timers.list().as_slice(), [same] if same.id == original.id));
     peer.session.close().await.unwrap();
@@ -521,7 +513,7 @@ async fn a_settled_timer_cannot_run_again_inside_a_delegated_question() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime(dir.path());
         let (session, wire, replies, _audio) =
-            codex_channel_with_prompts("offline".into(), tools.clone(), true).await;
+            codex_data_channel("offline".into(), tools.clone()).await;
         let mut peer = Peer {
             session,
             wire,
@@ -539,10 +531,12 @@ async fn a_settled_timer_cannot_run_again_inside_a_delegated_question() {
             .send_tool_response(&id, "timer", timer.output)
             .await
             .unwrap();
-        assert!(matches!(peer.next().await, OutputTranscript(_)));
-        assert!(matches!(peer.next().await, AudioPcm24k(_)));
+        assert_eq!(next_context(&mut peer.replies).await["channel"], "speakable");
+        peer.wire
+            .send(vec![r#"{"type":"turn.done","turn":{"role":"assistant"}}"#])
+            .await
+            .unwrap();
         assert!(matches!(peer.next().await, TurnComplete));
-        assert_eq!(next_context(&mut peer.replies).await["channel"], "commentary");
         let id = rt.ctx.timers.list()[0].id.clone();
 
         let frames = if local {
@@ -580,15 +574,8 @@ async fn a_settled_timer_cannot_run_again_inside_a_delegated_question() {
             .await
             .unwrap();
         let spoken = next_context(&mut peer.replies).await;
-        if unit == "°C" {
-            assert_eq!(spoken["channel"], "commentary");
-            assert!(matches!(peer.next().await, OutputTranscript(t) if t == response));
-            assert!(matches!(peer.next().await, AudioPcm24k(p) if !p.is_empty()));
-            assert!(matches!(peer.next().await, TurnComplete));
-        } else {
-            assert_eq!(spoken["channel"], "speakable");
-            assert_eq!(spoken["content"][0]["text"], response.replace("°C", unit));
-        }
+        assert_eq!(spoken["channel"], "speakable");
+        assert_eq!(spoken["content"][0]["text"], response.replace("°C", unit));
         peer.wire
             .send(vec![
                 combined,
@@ -596,19 +583,12 @@ async fn a_settled_timer_cannot_run_again_inside_a_delegated_question() {
             ])
             .await
             .unwrap();
-        if unit == "°C" {
-            // The device already finished. A cumulative final must not rotate
-            // a second time or displace the next speaker.
-            peer.hear(vec![user!("What time is it?")]).await;
-            assert!(matches!(peer.next().await, ToolCall { name, .. } if name == "clock_now"));
-        } else {
-            let event = peer.next().await;
-            assert!(
-                matches!(&event, InputTranscriptComplete(Some(t)) if t == expected),
-                "completed timer entered a second request ({expected}): {event:?}"
-            );
-            assert!(matches!(peer.next().await, TurnComplete));
-        }
+        let event = peer.next().await;
+        assert!(
+            matches!(&event, InputTranscriptComplete(Some(t)) if t == expected),
+            "completed timer entered a second request ({expected}): {event:?}"
+        );
+        assert!(matches!(peer.next().await, TurnComplete));
         assert_eq!(peer.session.take_reasoning_activity().unwrap().requests, 0);
         assert!(matches!(rt.ctx.timers.list().as_slice(), [same] if same.id == id));
         peer.session.close().await.unwrap();

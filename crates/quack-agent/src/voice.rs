@@ -11,7 +11,6 @@
 pub mod activity;
 pub(crate) mod countdown;
 pub(crate) mod lookup;
-pub mod prompts;
 pub mod room;
 pub mod spoken;
 mod timer_effects;
@@ -783,11 +782,6 @@ pub trait VoiceSession: Send + Sync {
     /// completion and batch flush (`response.done`) during the finished turn.
     fn take_tool_buffer_wait_ms(&self) -> Option<u64> {
         None
-    }
-
-    /// Number of verified local voice receipts emitted by this session.
-    fn device_prompt_count(&self) -> u64 {
-        0
     }
 
     fn backend_name(&self) -> &'static str;

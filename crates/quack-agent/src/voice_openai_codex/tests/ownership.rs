@@ -27,8 +27,6 @@ enum Handoff {
     BeforeReceipt,
     AfterReceipt,
     Absent,
-    OnDevice,
-    OnDeviceAfterInterrupt,
 }
 
 struct Peer {
@@ -90,10 +88,7 @@ impl Peer {
             ),
         };
         let tool_name = tool.name.clone();
-        let interrupted = matches!(handoff, Handoff::OnDeviceAfterInterrupt);
-        let on_device = interrupted || matches!(handoff, Handoff::OnDevice);
-        let (session, wire, context, audio) =
-            codex_channel_with_prompts("offline".into(), vec![tool], on_device).await;
+        let (session, wire, context, audio) = codex_data_channel("offline".into(), vec![tool]).await;
         let mut peer = Self {
             session,
             wire,
@@ -101,17 +96,7 @@ impl Peer {
             audio,
         };
         assert!(matches!(peer.next().await, SessionReady));
-        if interrupted {
-            peer.wire.send(vec![MUTED]).await.unwrap();
-            assert!(matches!(peer.next().await, OutputTranscript(_)));
-            peer.audio.send(()).await.unwrap();
-            assert!(matches!(peer.next().await, AudioPcm24k(_)));
-            peer.session.interrupt().await.unwrap();
-            peer.audio.send(()).await.unwrap();
-            peer.wire.send(vec![delta, user]).await.unwrap();
-        } else {
-            peer.wire.send(vec![delta, MUTED, user]).await.unwrap();
-        }
+        peer.wire.send(vec![delta, MUTED, user]).await.unwrap();
         assert!(matches!(peer.next().await, InputTranscript(_)));
         assert!(matches!(peer.next().await, InputSpeechEnded));
         assert!(matches!(
@@ -135,39 +120,6 @@ impl Peer {
             .send_tool_response(&call_id, &name, receipt)
             .await
             .unwrap();
-        if on_device {
-            // The remote assistant is still open and will send no fresh audio.
-            // A matching native handoff and its close must not reapply the tool.
-            assert!(matches!(peer.next().await, OutputTranscript(t) if t == speech));
-            assert!(matches!(peer.next().await, AudioPcm24k(data) if data.len() > 12000));
-            assert!(matches!(peer.next().await, TurnComplete));
-            if interrupted {
-                // The next user turn can race the interrupted answer's close.
-                peer.barrier(vec![native]).await;
-            } else {
-                peer.barrier(vec![native, MUTED_CLOSE, CAT, CLOSE]).await;
-            }
-            assert_eq!(peer.session.device_prompt_count(), 1);
-            let local = next_context(&mut peer.context).await;
-            assert_eq!(local["channel"], "commentary");
-            assert_eq!(local["type"], "session.context.append");
-            assert!(
-                local["content"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains(speech)
-            );
-            let ack = next_context(&mut peer.context).await;
-            assert_eq!(ack["type"], "delegation.context.append");
-            assert_eq!(ack["channel"], "commentary");
-            assert_eq!(ack["content"], local["content"]);
-            peer.session.send_silent_context("done").await.unwrap();
-            assert_eq!(
-                next_context(&mut peer.context).await["content"][0]["text"],
-                "done"
-            );
-            return peer;
-        }
         // The command FIFO proves the pump consumed the receipt and is still
         // waiting for the muted close before sending any speakable text.
         peer.session.send_silent_context("settled").await.unwrap();
@@ -286,34 +238,6 @@ async fn loopback_interrupt_after_normal_speakable_close_allows_short_reply() {
 }
 
 #[tokio::test]
-async fn loopback_interrupt_close_after_device_prompt_allows_early_direct_reply() {
-    for (request, frames) in [
-        // No peer close for the local prompt. Only the interrupted answer
-        // closes, just before or just after the following user's first word.
-        (Request::Timer, vec![MUTED_CLOSE, CAT, TREE, LEAF]),
-        (Request::Sound, vec![TREE, MUTED_CLOSE, LEAF]),
-    ] {
-        let peer = Peer::recover(request, Handoff::OnDeviceAfterInterrupt).await;
-        peer.wire.send(frames).await.unwrap();
-        assert!(matches!(peer.next().await, InputTranscript(t) if t == "Tree"));
-        peer.expect_no_output_on_packet().await;
-        peer.wire.send(vec![CLOSE, TREE_FINAL]).await.unwrap();
-        assert!(matches!(peer.next().await, InputSpeechEnded));
-        assert!(matches!(peer.next().await, InputTranscriptComplete(Some(t)) if t == "Tree"));
-        let reply = peer
-            .session
-            .next_event(INTERRUPTED_AUDIO_QUIET)
-            .await
-            .unwrap();
-        assert!(matches!(reply, Some(OutputTranscript(t)) if t == "Leaf!"));
-        assert!(matches!(peer.next().await, AudioPcm24k(pcm) if pcm.len() == 960));
-        assert!(matches!(peer.next().await, TurnComplete));
-        assert_eq!(peer.session.device_prompt_count(), 1);
-        peer.session.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn loopback_recovered_sound_late_caption_does_not_require_another_close() {
     let peer = Peer::recover(Request::Sound, Handoff::BeforeReceipt).await;
     peer.wire.send(vec![CLOSE, CAT]).await.unwrap();
@@ -409,19 +333,10 @@ async fn delayed_word_inside_a_sealed_turn_cannot_become_a_fresh_action() {
 }
 
 #[tokio::test]
-async fn verified_prompts_speak_once_even_when_the_provider_never_speaks() {
-    for request in [Request::Sound, Request::Timer] {
-        let peer = Peer::recover(request, Handoff::OnDevice).await;
-        peer.session.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
 async fn completed_music_cannot_replay_when_the_provider_merges_a_following_pause() {
     let dir = tempfile::tempdir().unwrap();
     let (_, tools) = build_prod_facade_spike_config(dir.path()).unwrap();
-    let (session, wire, mut context, _audio) =
-        codex_channel_with_prompts("offline".into(), tools, true).await;
+    let (session, wire, mut context, _audio) = codex_data_channel("offline".into(), tools).await;
     assert!(matches!(next_loopback_event(&session).await, SessionReady));
     wire.send(vec![
         r#"{"type":"session.input_transcript.delta","delta":"Play Northern Skies by Maple Grove."}"#,
@@ -498,7 +413,7 @@ async fn streamed_sound_followup_and_matching_native_handoff_use_the_confirmed_t
         followup!("A different one.", "revised"),
     ] {
         let (session, wire, mut replies, _audio) =
-            codex_channel_with_prompts("offline".into(), tools.clone(), true).await;
+            codex_data_channel("offline".into(), tools.clone()).await;
         let next = || next_loopback_event(&session);
         assert!(matches!(next().await, SessionReady));
         wire.send(vec![
@@ -528,10 +443,7 @@ async fn streamed_sound_followup_and_matching_native_handoff_use_the_confirmed_t
             )
             .await
             .unwrap();
-        assert!(matches!(next().await, OutputTranscript(_)));
-        assert!(matches!(next().await, AudioPcm24k(_)));
-        assert!(matches!(next().await, TurnComplete));
-        assert_eq!(next_context(&mut replies).await["channel"], "commentary");
+        assert_eq!(next_context(&mut replies).await["channel"], "speakable");
         let mut frames = vec![delta, delegate];
         if lang == "revised" {
             frames.push(r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#);
@@ -570,10 +482,7 @@ async fn streamed_sound_followup_and_matching_native_handoff_use_the_confirmed_t
             )
             .await
             .unwrap();
-        assert!(matches!(next().await, OutputTranscript(_)));
-        assert!(matches!(next().await, AudioPcm24k(_)));
-        assert!(matches!(next().await, TurnComplete));
-        assert_eq!(next_context(&mut replies).await["channel"], "commentary");
+        assert_eq!(next_context(&mut replies).await["channel"], "speakable");
         // The provider repeats its handoff after playback. No new user words.
         wire.send(vec![delegate, BARRIER]).await.unwrap();
         let marker = next().await;
@@ -600,15 +509,14 @@ async fn streamed_sound_followup_and_matching_native_handoff_use_the_confirmed_t
 }
 
 #[tokio::test]
-async fn local_readings_speak_once_without_waiting_for_remote_audio() {
-    // The WebRTC peer never supplies speech. A successful turn must carry
-    // the answer on the device and leave the channel open for the next one.
+async fn local_readings_speak_via_live_voice_without_reasoning_round() {
+    // Every time/temperature reading speaks through the live ChatGPT voice
+    // (`channel: "speakable"`) with zero reasoning requests and zero local TTS.
     let tools = vec![
         ToolDefinition::new("clock_now"),
         ToolDefinition::new("weather"),
     ];
-    let (session, wire, mut replies, _audio) =
-        codex_channel_with_prompts("offline".into(), tools, true).await;
+    let (session, wire, mut replies, _audio) = codex_data_channel("offline".into(), tools).await;
     assert!(matches!(next_loopback_event(&session).await, SessionReady));
     macro_rules! ask {
         ($words:literal, $id:literal) => {
@@ -630,7 +538,6 @@ async fn local_readings_speak_once_without_waiting_for_remote_audio() {
     }
     let time = json!({"time_24h":"19:05"});
     let outside = json!({"available":true,"is_home":true,"temperature":-2.3,"unit":"°C"});
-    let mut count = 0;
     for (frames, tool, data, text) in [
         (
             ask!("What time is it?", "a"),
@@ -685,18 +592,11 @@ async fn local_readings_speak_once_without_waiting_for_remote_audio() {
             .send_tool_response(&call_id, &name, data.clone())
             .await
             .unwrap();
-        assert_eq!(next_context(&mut replies).await["channel"], "commentary");
-        assert!(matches!(next_loopback_event(&session).await, OutputTranscript(t) if t == text));
-        assert!(
-            matches!(next_loopback_event(&session).await, AudioPcm24k(pcm)
-            if pcm.chunks_exact(2).any(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs() > 1024))
-        );
-        assert!(matches!(next_loopback_event(&session).await, TurnComplete));
-        count += 1;
-        assert_eq!(session.device_prompt_count(), count);
+        let frame = next_context(&mut replies).await;
+        assert_eq!(frame["channel"], "speakable");
+        assert_eq!(frame["content"][0]["text"], text);
         assert_eq!(session.take_reasoning_activity().unwrap().requests, 0);
     }
-    // A real reading without a matching recording still needs a spoken reply.
     wire.send(ask!("How hot is it outside?", "g"))
         .await
         .unwrap();
@@ -719,19 +619,12 @@ async fn local_readings_speak_once_without_waiting_for_remote_audio() {
     let frame = next_context(&mut replies).await;
     assert_eq!(frame["channel"], "speakable");
     assert_eq!(frame["content"][0]["text"], "It's 78°F.");
-    assert_eq!(session.device_prompt_count(), count);
     session.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn lookup_follows_the_speaker_through_corrections_and_late_handoffs() {
-    let open = || {
-        codex_channel_with_prompts(
-            "offline".into(),
-            vec![ToolDefinition::new("clock_now")],
-            true,
-        )
-    };
+    let open = || codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]);
     const CLOCK: &str =
         r#"{"type":"delegation.created","delegation":{"id":"one","request":"What's the time?"}}"#;
     const LONDON: &str =
@@ -780,7 +673,6 @@ async fn lookup_follows_the_speaker_through_corrections_and_late_handoffs() {
         next_loopback_event(&s).await,
         InputTranscriptComplete(None)
     ));
-    assert_eq!(s.device_prompt_count(), 0);
     s.close().await.unwrap();
 
     // With the same ordering a complete matching final can vouch for
@@ -810,10 +702,9 @@ async fn lookup_follows_the_speaker_through_corrections_and_late_handoffs() {
     s.send_tool_response(&call_id, &name, json!({"time_24h":"14:39"}))
         .await
         .unwrap();
-    assert_eq!(next_context(&mut replies).await["channel"], "commentary");
-    assert!(matches!(next_loopback_event(&s).await, OutputTranscript(t) if t == "It's 14:39."));
-    assert!(matches!(next_loopback_event(&s).await, AudioPcm24k(_)));
-    assert!(matches!(next_loopback_event(&s).await, TurnComplete));
+    let frame = next_context(&mut replies).await;
+    assert_eq!(frame["channel"], "speakable");
+    assert_eq!(frame["content"][0]["text"], "It's 14:39.");
     s.close().await.unwrap();
 
     // A late translation after a recovered answer has no new speech.
@@ -844,19 +735,16 @@ async fn lookup_follows_the_speaker_through_corrections_and_late_handoffs() {
             s.send_tool_response(&call_id, &name, json!({"time_24h":"14:39"}))
                 .await
                 .unwrap();
-            assert!(matches!(next_loopback_event(&s).await, OutputTranscript(_)));
-            assert!(matches!(next_loopback_event(&s).await, AudioPcm24k(_)));
-            assert!(matches!(next_loopback_event(&s).await, TurnComplete));
-            assert_eq!(next_context(&mut replies).await["channel"], "commentary");
             wire.send(vec![label, MUTED_CLOSE, BARRIER]).await.unwrap();
+            let frame = next_context(&mut replies).await;
+            assert_eq!(frame["channel"], "speakable");
+            assert_eq!(frame["content"][0]["text"], "It's 14:39.");
             let next = next_loopback_event(&s).await;
             assert!(
                 matches!(next, InputTranscriptComplete(None)),
                 "{label}: {next:?}"
             );
-            assert_eq!(next_context(&mut replies).await["channel"], "commentary");
         }
-        assert_eq!(s.device_prompt_count(), 2);
         s.close().await.unwrap();
     }
 }
@@ -876,7 +764,7 @@ async fn local_endpoint_answers_only_a_settled_reading_once() {
         ToolDefinition::new("clock_now"),
         ToolDefinition::new("weather"),
     ];
-    let (s, wire, mut context, _) = codex_channel_with_prompts("offline".into(), tools, true).await;
+    let (s, wire, mut context, _) = codex_data_channel("offline".into(), tools).await;
     let next = || next_loopback_event(&s);
     assert!(matches!(next().await, SessionReady));
     for (words, tool, result, caption, late, handoff) in [
@@ -919,22 +807,21 @@ async fn local_endpoint_answers_only_a_settled_reading_once() {
         };
         assert_eq!(name, tool);
         s.send_tool_response(&call_id, &name, result).await.unwrap();
-        assert!(matches!(next().await, OutputTranscript(t) if t == caption));
-        assert!(matches!(next().await, AudioPcm24k(pcm) if pcm.len() > 2400));
-        assert!(matches!(next().await, TurnComplete));
-        assert_eq!(next_context(&mut context).await["channel"], "commentary");
-        // A retry of that late handoff must stay silent too.
+        let frame = next_context(&mut context).await;
+        assert_eq!(frame["channel"], "speakable");
+        assert_eq!(frame["content"][0]["text"], caption);
+        // A late user final and retried handoff must stay silent and never re-run the tool.
         wire.send(vec![late, handoff, MUTED_CLOSE, handoff, BARRIER])
             .await
             .unwrap();
+        assert!(matches!(next().await, InputTranscriptComplete(Some(_))));
         let barrier = next().await;
         assert!(
             matches!(barrier, InputTranscriptComplete(None)),
             "{barrier:?}"
         );
-        assert_eq!(next_context(&mut context).await["channel"], "commentary");
+        assert!(matches!(next().await, TurnComplete));
     }
-    assert_eq!(s.device_prompt_count(), 3);
     assert_eq!(s.take_reasoning_activity().unwrap().requests, 0);
     s.close().await.unwrap();
 }
@@ -944,12 +831,8 @@ async fn local_endpoint_yields_to_corrections_and_fresh_speech() {
     const WORDS: &str = r#"{"type":"session.input_transcript.delta","delta":"What time is it"}"#;
     const MORE: &str = r#"{"type":"session.input_transcript.delta","delta":" in London?"}"#;
     const HANDOFF: &str = r#"{"type":"delegation.created","delegation":{"id":"normal","request":"What time is it?"}}"#;
-    let (s, wire, _, _) = codex_channel_with_prompts(
-        "offline".into(),
-        vec![ToolDefinition::new("clock_now")],
-        true,
-    )
-    .await;
+    let (s, wire, _, _) =
+        codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
     assert!(matches!(next_loopback_event(&s).await, SessionReady));
     wire.send(vec![WORDS]).await.unwrap();
     assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
@@ -971,7 +854,6 @@ async fn local_endpoint_yields_to_corrections_and_fresh_speech() {
     assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
     confirmed_pause(&s).await;
     assert!(s.next_event(Duration::from_millis(600)).await.is_err());
-    assert_eq!(s.device_prompt_count(), 0);
     // The shortened handoff cannot convert this to the local time.
     wire.send(vec![HANDOFF]).await.unwrap();
     assert!(matches!(next_loopback_event(&s).await, InputSpeechEnded));
@@ -982,12 +864,8 @@ async fn local_endpoint_yields_to_corrections_and_fresh_speech() {
 
 #[tokio::test]
 async fn local_endpoint_yields_if_a_city_arrives_during_lookup() {
-    let (s, wire, _, _) = codex_channel_with_prompts(
-        "offline".into(),
-        vec![ToolDefinition::new("clock_now")],
-        true,
-    )
-    .await;
+    let (s, wire, _, _) =
+        codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
     let next = || next_loopback_event(&s);
     assert!(matches!(next().await, SessionReady));
     wire.send(vec![
@@ -1020,7 +898,6 @@ async fn local_endpoint_yields_if_a_city_arrives_during_lookup() {
     .unwrap();
     assert!(matches!(next().await, InputSpeechEnded));
     assert!(matches!(next().await, InputTranscriptComplete(Some(t)) if t.ends_with("London?")));
-    assert_eq!(s.device_prompt_count(), 0);
     s.close().await.unwrap();
 }
 
@@ -1036,8 +913,7 @@ async fn local_endpoint_cannot_start_effects_or_finish_a_fragment() {
         r#"{"type":"session.input_transcript.delta","delta":"תשמיע לי ברווז."}"#,
         r#"{"type":"session.input_transcript.delta","delta":"Выключи свет в спальне."}"#,
     ] {
-        let (s, wire, _, _) =
-            codex_channel_with_prompts("offline".into(), tools.clone(), true).await;
+        let (s, wire, _, _) = codex_data_channel("offline".into(), tools.clone()).await;
         assert!(matches!(next_loopback_event(&s).await, SessionReady));
         wire.send(vec![words]).await.unwrap();
         assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
@@ -1057,8 +933,7 @@ async fn local_endpoint_failure_waits_for_the_provider_without_asking_for_more_t
             ToolDefinition::new("clock_now"),
             ToolDefinition::new("timer"),
         ];
-        let (s, wire, _, _) =
-            codex_channel_with_prompts(format!("http://{brain}"), tools, true).await;
+        let (s, wire, mut context, _) = codex_data_channel(format!("http://{brain}"), tools).await;
         let next = || next_loopback_event(&s);
         assert!(matches!(next().await, SessionReady));
         wire.send(vec![
@@ -1107,10 +982,9 @@ async fn local_endpoint_failure_waits_for_the_provider_without_asking_for_more_t
         s.send_tool_response(&call_id, &name, json!({"time_24h":"12:00"}))
             .await
             .unwrap();
-        assert!(matches!(next().await, OutputTranscript(_)));
-        assert!(matches!(next().await, AudioPcm24k(_)));
-        assert!(matches!(next().await, TurnComplete));
-        assert_eq!(s.device_prompt_count(), 1);
+        let frame = next_context(&mut context).await;
+        assert_eq!(frame["channel"], "speakable");
+        assert_eq!(frame["content"][0]["text"], "It's 12:00.");
         s.close().await.unwrap();
     }
 }
@@ -1118,12 +992,8 @@ async fn local_endpoint_failure_waits_for_the_provider_without_asking_for_more_t
 #[tokio::test]
 async fn a_question_mark_after_the_pause_preserves_only_the_same_words() {
     for changed in [false, true] {
-        let (s, wire, _, _) = codex_channel_with_prompts(
-            "offline".into(),
-            vec![ToolDefinition::new("clock_now")],
-            true,
-        )
-        .await;
+        let (s, wire, _, _) =
+            codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
         let next = || next_loopback_event(&s);
         assert!(matches!(next().await, SessionReady));
         wire.send(vec![
@@ -1159,8 +1029,7 @@ async fn a_question_mark_after_the_pause_preserves_only_the_same_words() {
 #[tokio::test]
 async fn local_endpoint_rechecks_silence_when_the_reading_arrives() {
     let (s, wire, _, _) =
-        codex_channel_with_prompts("offline".into(), vec![ToolDefinition::new("weather")], true)
-            .await;
+        codex_data_channel("offline".into(), vec![ToolDefinition::new("weather")]).await;
     let next = || next_loopback_event(&s);
     assert!(matches!(next().await, SessionReady));
     wire.send(vec![
@@ -1199,7 +1068,6 @@ async fn local_endpoint_rechecks_silence_when_the_reading_arrives() {
         event.is_err(),
         "stale temperature after speech resumed: {event:?}"
     );
-    assert_eq!(s.device_prompt_count(), 0);
     assert_eq!(s.take_reasoning_activity().unwrap().requests, 0);
     wire.send(vec![
         r#"{"type":"session.input_transcript.delta","delta":" in London?"}"#,
@@ -1216,8 +1084,7 @@ async fn muted_undelegated_downlink_filler_does_not_cancel_local_lookup() {
         ToolDefinition::new("clock_now"),
         ToolDefinition::new("weather"),
     ];
-    let (s, wire, mut context, audio) =
-        codex_channel_with_prompts("offline".into(), tools, true).await;
+    let (s, wire, mut context, audio) = codex_data_channel("offline".into(), tools).await;
     let next = || next_loopback_event(&s);
     assert!(matches!(next().await, SessionReady));
 
@@ -1257,16 +1124,19 @@ async fn muted_undelegated_downlink_filler_does_not_cancel_local_lookup() {
         };
         assert_eq!(name, tool);
         s.send_tool_response(&call_id, &name, result).await.unwrap();
-        assert!(matches!(next().await, OutputTranscript(t) if t == caption));
-        assert!(matches!(next().await, AudioPcm24k(pcm) if pcm.len() > 2400));
-        assert!(matches!(next().await, TurnComplete));
-        assert_eq!(next_context(&mut context).await["channel"], "commentary");
 
-        // Late user final + suppressed remote filler close must both stay silent before next turn.
-        wire.send(vec![late, MUTED_CLOSE, BARRIER]).await.unwrap();
+        // Closing the muted remote filler releases the speakable live-voice reply;
+        // the following assistant close finishes the live-voice turn cleanly.
+        wire.send(vec![late, MUTED_CLOSE, MUTED_CLOSE, BARRIER])
+            .await
+            .unwrap();
+        let frame = next_context(&mut context).await;
+        assert_eq!(frame["channel"], "speakable");
+        assert_eq!(frame["content"][0]["text"], caption);
+        assert!(matches!(next().await, InputTranscriptComplete(Some(_))));
         assert!(matches!(next().await, InputTranscriptComplete(None)));
+        assert!(matches!(next().await, TurnComplete));
     }
-    assert_eq!(s.device_prompt_count(), 2);
     assert_eq!(s.take_reasoning_activity().unwrap().requests, 0);
     s.close().await.unwrap();
 }

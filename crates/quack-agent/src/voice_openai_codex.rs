@@ -15,7 +15,6 @@ mod playout;
 mod reasoning;
 
 use crate::voice::lookup::Question;
-use crate::voice::prompts;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -414,9 +413,6 @@ pub struct CodexVoiceConnectOptions {
     pub ready_timeout: Duration,
     /// Bind loopback-only UDP (used in deterministic offline tests).
     pub loopback_only: bool,
-    /// Use exact approved recordings for settled actions on the appliance.
-    /// Plain provider probes keep the remote speech path.
-    pub device_prompts: bool,
     /// Optional Flock owner-unit refresh brokering hook.
     pub broker_from_owner: Option<CodexFlockRefreshHook>,
     /// Optional Flock broadcast trigger after local single-use refresh-token rotation.
@@ -443,7 +439,6 @@ impl Default for CodexVoiceConnectOptions {
             brain_model: DEFAULT_CODEX_BRAIN_MODEL.to_string(),
             ready_timeout: CONNECT_READY_TIMEOUT,
             loopback_only: false,
-            device_prompts: false,
             broker_from_owner: None,
             on_rotated_broadcast: None,
         }
@@ -1727,7 +1722,6 @@ fn select_local_host_ip(loopback_only: bool) -> IpAddr {
 /// Pure-Rust WebRTC + Opus + Codex `/responses` live voice session implementing [`VoiceSession`].
 pub struct OpenAiCodexLiveSession {
     reasoning: Arc<reasoning::Meter>,
-    device_prompts: Arc<AtomicU64>,
     uplink_rtp_write_errors: Arc<AtomicU64>,
     empty_delegation_requests: Arc<AtomicU64>,
     cmd_tx: mpsc::Sender<PumpCommand>,
@@ -1884,7 +1878,6 @@ impl OpenAiCodexLiveSession {
         let pending_batch_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let reasoning = Arc::clone(&brain_client.reasoning);
-        let device_prompts = Arc::new(AtomicU64::new(0));
         let uplink_rtp_write_errors = Arc::new(AtomicU64::new(0));
         let empty_delegation_requests = Arc::new(AtomicU64::new(0));
         let pump_closed = Arc::clone(&closed);
@@ -1907,7 +1900,6 @@ impl OpenAiCodexLiveSession {
             pump_downlink_gate,
             pump_wake_notify,
             pump_pending_ids,
-            opts.device_prompts.then(|| Arc::clone(&device_prompts)),
             pump_uplink_errors,
             pump_empty_delegations,
         ));
@@ -1930,7 +1922,6 @@ impl OpenAiCodexLiveSession {
         match ready {
             Ok(Ok(())) => Ok(Self {
                 reasoning,
-                device_prompts,
                 uplink_rtp_write_errors,
                 empty_delegation_requests,
                 cmd_tx,
@@ -2029,7 +2020,6 @@ async fn run_webrtc_pump(
     downlink_gate: Arc<AtomicU8>,
     wake_notify: Arc<Notify>,
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
-    device_prompts: Option<Arc<AtomicU64>>,
     uplink_rtp_write_errors: Arc<AtomicU64>,
     empty_delegation_requests: Arc<AtomicU64>,
 ) {
@@ -2078,13 +2068,12 @@ async fn run_webrtc_pump(
     // Keep filler muted across the final only when we can actually ask the
     // device for the reading. A partial transcript alone never starts a call.
     let local_lookup = |words: &str| {
-        device_prompts.is_some()
-            && Question::parse(&normalize_utterance_key(words)).is_some_and(|q| {
-                brain_client
-                    .tools_json
-                    .iter()
-                    .any(|t| t["name"] == q.name())
-            })
+        Question::parse(&normalize_utterance_key(words)).is_some_and(|q| {
+            brain_client
+                .tools_json
+                .iter()
+                .any(|t| t["name"] == q.name())
+        })
     };
     // Silent completions bypass the assistant hold that normally retires ASR.
     let complete_delegated_turn = |epoch, pending: &mut PendingUserTranscript| {
@@ -2104,11 +2093,7 @@ async fn run_webrtc_pump(
     let mut assistant_turn_closed_since_user = false;
     let mut suppress_undelegated_downlink = false;
     let mut suppressed_direct_audio_in_turn = false;
-    let reply_plan = if device_prompts.is_some() {
-        prompts::device_reply_plan
-    } else {
-        classify_tool_response_batch
-    };
+    let reply_plan = classify_tool_response_batch;
     let mut pending_speak_after_muted_turn: Option<(Option<String>, String, Instant)> = None;
     let discard_superseded_reply = |open: &mut bool, deadline: &mut Option<Instant>| {
         *open = false;
@@ -3105,7 +3090,7 @@ async fn run_webrtc_pump(
                                             // the muted answer. Claim the vendor channel without
                                             // resubmitting the tool or an already sent reply.
                                             if let Some((id, _, _)) = &mut pending_speak_after_muted_turn {
-                                                *id = Some(del_id);
+                                                *id = Some(del_id.clone());
                                             } else if let Some(receipt) = pending_receipt.take() {
                                                 send_dc_json(
                                                     &mut rtc,
@@ -3116,9 +3101,10 @@ async fn run_webrtc_pump(
                                                         &receipt,
                                                     ),
                                                 );
-                                                // The device answered before the handoff had an ID.
-                                                last_device_delegation_id = Some(del_id);
                                             }
+                                            // The device answered before the handoff had an ID;
+                                            // remember it so any provider retry stays silent.
+                                            last_device_delegation_id = Some(del_id);
                                             last_delegated_was_recovery = false;
                                             log::info!(
                                                 event = "codex_late_delegation_deduped",
@@ -3801,13 +3787,7 @@ async fn run_webrtc_pump(
             continue;
         }
 
-        let recorded = |id, text: String, kind| {
-            let pcm = device_prompts
-                .as_ref()
-                .and_then(|_| prompts::receipt(kind, &text));
-            Some((id, text, pcm))
-        };
-        let mut settled_reply = None;
+        let mut settled_reply: Option<(Option<String>, String)> = None;
         let mut media_complete = None;
         tokio::select! {
             biased;
@@ -3925,9 +3905,7 @@ async fn run_webrtc_pump(
                                     .filter_map(|(id, (name, v))| v.map(|val| (id, name, val)))
                                     .collect();
                                 pending_batch_ids.lock().unwrap().clear();
-                                let reading = device_prompts.as_ref()
-                                    .and_then(|_| active.reading(&answered))
-                                    .and_then(|r| r.audio().map(|pcm| (r, pcm)));
+                                let reading = active.reading(&answered);
                                 if let Some(authorize) = &active.endpoint
                                     && !delegated_turn_saw_user_done
                                     && (reading.is_none() || !matches!(authorize(&mut || Ok(())), Ok(true)))
@@ -3954,7 +3932,7 @@ async fn run_webrtc_pump(
                                 }
                                 match reply_plan(&answered) {
                                     ToolReplyPlan::Silent => {
-                                        if settled_input.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
+                                        if settled_input.settle(&answered, &active.asr_norm) {
                                             media_complete = Some(active.delegation_id.clone());
                                         }
                                         let summary = summarize_fast_path_tools(&answered);
@@ -3995,9 +3973,9 @@ async fn run_webrtc_pump(
                                             mode = "sound_lead_in",
                                             tool_count = answered.len() as u64,
                                             lead_in_chars = text.chars().count() as u64;
-                                            "sending deterministic spoken Sound Pack lead-in before audio playback"
+                                            "sending live Sound Pack lead-in via ChatGPT Live voice"
                                         );
-                                        settled_reply = recorded(wire_del_id, text, prompts::Kind::Sound);
+                                        settled_reply = Some((wire_del_id, text));
                                     }
                                     ToolReplyPlan::Continue if let Some(timer) = active.local.timer.take() => {
                                         let text = match timer.finish(&mut timer_focus, &answered) {
@@ -4014,12 +3992,13 @@ async fn run_webrtc_pump(
                                         let id = (!active.delegation_id.is_empty()).then(|| active.delegation_id.clone());
                                         active_delegation = None;
                                         push_unique_history_message(&mut brain_history, "assistant", &text);
-                                        settled_reply = recorded(id, text, prompts::Kind::Timer);
+                                        settled_reply = Some((id, text));
                                     }
-                                    ToolReplyPlan::Continue if let Some((reading, pcm)) = reading => {
+                                    ToolReplyPlan::Continue if let Some(reading) = reading => {
                                         if !delegated_turn_saw_user_done {
                                             if active.is_recovery {
                                                 settled_input.handoff(&pending_user);
+                                                pending_user.retire();
                                             }
                                             settled_input.remember(&active.asr_norm);
                                         }
@@ -4027,7 +4006,7 @@ async fn run_webrtc_pump(
                                         let text = reading.caption();
                                         active_delegation = None;
                                         push_unique_history_message(&mut brain_history, "assistant", &text);
-                                        settled_reply = Some((id, text, Some(pcm)));
+                                        settled_reply = Some((id, text));
                                     }
                                     ToolReplyPlan::Continue => {
                                         for (call_id, _name, val) in answered {
@@ -4114,7 +4093,7 @@ async fn run_webrtc_pump(
                                 pending_batch_ids.lock().unwrap().clear();
                                 match reply_plan(&answered) {
                                     ToolReplyPlan::Silent => {
-                                        if settled_input.settle(&answered, &active.asr_norm) && device_prompts.is_some() {
+                                        if settled_input.settle(&answered, &active.asr_norm) {
                                             media_complete = Some(active.delegation_id.clone());
                                         }
                                         let summary = summarize_fast_path_tools(&answered);
@@ -4144,7 +4123,7 @@ async fn run_webrtc_pump(
                                             .as_ref()
                                             .map(|a| a.delegation_id.clone())
                                             .filter(|s| !s.is_empty());
-                                        settled_reply = recorded(wire_del_id, text, prompts::Kind::Sound);
+                                        settled_reply = Some((wire_del_id, text));
                                     }
                                     ToolReplyPlan::Continue => {
                                         for (call_id, _name, val) in answered {
@@ -4409,67 +4388,20 @@ async fn run_webrtc_pump(
                 build_context_append_frame(Some(&id), "commentary", note),
             );
         }
-        if let Some((id, text, pcm)) = settled_reply {
+        if let Some((id, text)) = settled_reply {
             let epoch = last_seen_interrupt_epoch;
             if epoch != interrupt_epoch.load(Ordering::Acquire) {
                 continue 'pump;
             }
-            let Some((count, pcm)) = device_prompts.as_ref().zip(pcm) else {
-                pending_speak_after_muted_turn = schedule_speech(
-                    id,
-                    text,
-                    suppress_undelegated_downlink && assistant_turn_open,
-                );
-                continue 'pump;
-            };
-            // The action is settled. Own its one introduction here, even if
-            // the discarded provider answer never closes. Never append TTS too.
-            playout = None;
-            pending_turn_complete_at = None;
-            pending_speak_after_muted_turn = None;
-            recent_assistant_transcript.clear();
-            last_assistant_transcript.clone_from(&text);
-            let note = format!(
-                "Completed on the device. Already spoken: {text} Wait for a new request. Do not repeat."
+            if id.is_some() {
+                last_device_delegation_id = id.clone();
+            }
+            pending_speak_after_muted_turn = schedule_speech(
+                id,
+                text,
+                suppress_undelegated_downlink && assistant_turn_open,
             );
-            if id.is_none() && last_delegated_was_recovery {
-                pending_receipt = Some(note.clone());
-            }
-            send_dc_json(
-                &mut rtc,
-                events_channel_id,
-                build_context_append_frame(id.as_deref(), "commentary", &note),
-            );
-            last_device_delegation_id = id;
-            after_silent_action = Some(SilentFollowup::default());
-            turn_complete_emitted_since_last_user = true;
-            for ev in [
-                VoiceEvent::OutputTranscript(text),
-                VoiceEvent::AudioPcm24k(pcm),
-            ] {
-                match send_control_event(
-                    &event_tx,
-                    epoch,
-                    ev,
-                    &interrupt_epoch,
-                    &closed,
-                    &wake_notify,
-                )
-                .await
-                {
-                    ControlSendOutcome::Sent => {}
-                    ControlSendOutcome::Closed => break 'pump,
-                    ControlSendOutcome::DroppedStale => continue 'pump,
-                }
-            }
-            count.fetch_add(1, Ordering::Release);
-            log::info!(event = "codex_device_prompt"; "Emitted verified voice receipt");
-            if matches!(
-                complete_delegated_turn(epoch, &mut pending_user).await,
-                ControlSendOutcome::Closed
-            ) {
-                break 'pump;
-            }
+            continue 'pump;
         }
     }
 
@@ -4840,10 +4772,6 @@ pub fn parse_delegation_event(parsed: &Value) -> Option<(String, String)> {
 impl VoiceSession for OpenAiCodexLiveSession {
     fn take_reasoning_activity(&self) -> Option<crate::trace::ReasoningActivity> {
         Some(self.reasoning.take())
-    }
-
-    fn device_prompt_count(&self) -> u64 {
-        self.device_prompts.load(Ordering::Acquire)
     }
 
     fn backend_name(&self) -> &'static str {
@@ -6205,22 +6133,9 @@ You are Quack.\n\n\
         brain_addr
     }
 
-    async fn codex_data_channel(
+    pub(crate) async fn codex_data_channel(
         base_url: String,
         tools: Vec<ToolDefinition>,
-    ) -> (
-        OpenAiCodexLiveSession,
-        mpsc::Sender<Vec<&'static str>>,
-        mpsc::Receiver<Value>,
-        mpsc::Sender<()>,
-    ) {
-        codex_channel_with_prompts(base_url, tools, false).await
-    }
-
-    pub(crate) async fn codex_channel_with_prompts(
-        base_url: String,
-        tools: Vec<ToolDefinition>,
-        device_prompts: bool,
     ) -> (
         OpenAiCodexLiveSession,
         mpsc::Sender<Vec<&'static str>>,
@@ -6238,7 +6153,6 @@ You are Quack.\n\n\
             manual_vad: false,
         };
         let opts = CodexVoiceConnectOptions {
-            device_prompts,
             base_url,
             brain_model: DEFAULT_CODEX_BRAIN_MODEL.into(),
             ready_timeout: Duration::from_secs(10),
@@ -6372,7 +6286,7 @@ You are Quack.\n\n\
             sock.write_all(resp.as_bytes()).await.unwrap();
         });
         let (session, wire, mut context, _) =
-            codex_channel_with_prompts(format!("http://{addr}"), vec![], true).await;
+            codex_data_channel(format!("http://{addr}"), vec![]).await;
         assert!(matches!(next_loopback_event(&session).await, SessionReady));
         wire.send(vec![
             r#"{"type":"session.delegation.created","delegation":{"id":"question","request":"Tell me a fact about frogs"}}"#,
@@ -6393,7 +6307,6 @@ You are Quack.\n\n\
         let note = next_context(&mut context).await;
         assert_ne!(note["channel"], "speakable");
         assert!(!note.to_string().contains("duration_secs"));
-        assert_eq!(session.device_prompt_count(), 0);
         session.close().await.unwrap();
     }
 
@@ -6947,18 +6860,26 @@ You are Quack.\n\n\
 
     async fn check_unanswered_input(late: Vec<&'static str>) {
         use VoiceEvent::*;
+        let end_tool = ToolDefinition {
+            name: "conversation_end".into(),
+            description: Some("End conversation.".into()),
+            parameters: Some(json!({
+                "type": "object",
+                "properties": { "reason": { "type": "string" } }
+            })),
+        };
         let (session, wire, _, _) =
-            codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
+            codex_data_channel("offline".into(), vec![end_tool]).await;
         assert!(matches!(next_loopback_event(&session).await, SessionReady));
-        // Recognized by the local clock tool only if a handoff or promise triggers it.
+        // Recognized by the local farewell tool only if a handoff or promise triggers it.
         wire.send(vec![
-            r#"{"type":"turn.done","turn":{"role":"user","transcript":"Tell me the time"}}"#,
+            r#"{"type":"turn.done","turn":{"role":"user","transcript":"Goodbye"}}"#,
         ])
         .await
         .unwrap();
         assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
         assert!(
-            matches!(next_loopback_event(&session).await, InputTranscriptComplete(Some(t)) if t == "Tell me the time")
+            matches!(next_loopback_event(&session).await, InputTranscriptComplete(Some(t)) if t == "Goodbye")
         );
         tokio::time::sleep(session.post_eos_response_timeout()).await;
         wire.send(late).await.unwrap();

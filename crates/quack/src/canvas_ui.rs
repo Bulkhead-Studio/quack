@@ -192,63 +192,8 @@ fn installed_pack(
     Ok((dir, entry))
 }
 
-/// Only the built-in activities own these scripts. A user-authored pack
-/// or a cameo can have different text and must never speak over it.
-fn game_narration(s: &CanvasSessionSnapshot) -> Option<&'static str> {
-    use quack_agent::canvas::{
-        BUILTIN_DUCK_STORY_ID, BUILTIN_GUESS_SOUND_ID, BUILTIN_SOUND_MEMORY_ID,
-    };
-    if s.cameo.is_some() {
-        return None;
-    }
-    let action = s.latest_ui_state["action"].as_str()?;
-    let opening = matches!(action, "opened" | "restart");
-    let name = match (s.pack_id.as_deref()?, s.payload.as_ref()?) {
-        (BUILTIN_GUESS_SOUND_ID, FastPackPayload::ChoiceQuiz(_))
-        | (BUILTIN_SOUND_MEMORY_ID, FastPackPayload::MemoryGrid(_))
-            if s.completed =>
-        {
-            "victory"
-        }
-        (BUILTIN_GUESS_SOUND_ID, FastPackPayload::ChoiceQuiz(q)) if opening => {
-            if q.rounds
-                .first()?
-                .audio_cue
-                .as_deref()?
-                .starts_with("sound:")
-            {
-                "quiz"
-            } else {
-                "ear"
-            }
-        }
-        (BUILTIN_SOUND_MEMORY_ID, FastPackPayload::MemoryGrid(_)) if opening => "memory",
-        (BUILTIN_DUCK_STORY_ID, FastPackPayload::SpotlightStory(story)) if !s.completed => {
-            let scene = story.scenes.get(s.round_index as usize)?;
-            let key = match scene.id.as_str() {
-                "start" => "story",
-                "pond" => "pond",
-                "meadow" => "meadow",
-                "ending" => "ending",
-                _ => return None,
-            };
-            if quack_agent::voice::prompts::game(&s.lang, key)?.0 != scene.body {
-                return None;
-            }
-            key
-        }
-        _ => return None,
-    };
-    Some(name)
-}
-
 fn installed_clue_decoder(index: Arc<PackIndex>, packs_root: PathBuf) -> ClueDecoder {
     Arc::new(move |id: &str| {
-        if let Some((lang, name)) = id.strip_prefix('@').and_then(|v| v.split_once('/')) {
-            let (_, bytes) = quack_agent::voice::prompts::game(lang, name)
-                .ok_or_else(|| "no_narration".to_string())?;
-            return Clip::from_opus_or_ogg(bytes).map_err(|_| "narration_decode".to_string());
-        }
         if let Some(pattern) = quack_agent::canvas_templates::musical_clue(id) {
             return Ok(synthesize_sfx_clip(pattern));
         }
@@ -400,10 +345,6 @@ struct CanvasCueAudio {
     results_rx: mpsc::Receiver<DecodeResult>,
     library_revision: Option<u64>,
     unavailable: Option<StageKey>,
-    seen_frame: Option<(u64, u64)>,
-    script: Option<(String, &'static str)>,
-    #[cfg(feature = "qa")]
-    narration_starts: u64,
     #[cfg(feature = "qa")]
     clue_starts: u64,
 }
@@ -459,10 +400,6 @@ impl CanvasCueAudio {
             results_rx,
             library_revision: None,
             unavailable: None,
-            seen_frame: None,
-            script: None,
-            #[cfg(feature = "qa")]
-            narration_starts: 0,
             #[cfg(feature = "qa")]
             clue_starts: 0,
         }
@@ -508,34 +445,13 @@ impl CanvasCueAudio {
         if self.unavailable.is_some() && self.unavailable != stage {
             self.unavailable = None;
         }
-        let script = self.script.take();
-        if let Some((lang, name)) = &script
-            && *name != "victory"
-        {
-            self.queue.narrate(lang, name, now, &mut events);
-        }
         for cue in &cues {
             self.queue.enqueue(cue, now, &mut events);
-        }
-        // The last memory card must be audible before the celebration.
-        if let Some((lang, "victory")) = script {
-            self.queue.narrate(&lang, "victory", now, &mut events);
         }
         self.queue
             .tick(now, host_turn, rendered, &mut sink, &mut events);
         for event in &events {
             match event {
-                CueEvent::Started {
-                    cue: cue_audio::Cue::Clue(id),
-                    ..
-                } if id.starts_with('@') => {
-                    #[cfg(feature = "qa")]
-                    {
-                        self.narration_starts += 1;
-                    }
-                }
-                CueEvent::Unavailable { id, .. } | CueEvent::Expired { id, .. }
-                    if id.starts_with('@') => {}
                 CueEvent::Unavailable { stage, .. } | CueEvent::Expired { stage, .. } => {
                     self.unavailable = Some(*stage);
                 }
@@ -650,10 +566,9 @@ impl CanvasUiState {
     }
 
     #[cfg(feature = "qa")]
-    pub fn game_audio_stats(&self) -> (u64, u64, bool, usize) {
+    pub fn game_audio_stats(&self) -> (u64, bool, usize) {
         (
             self.cue_audio.clue_starts,
-            self.cue_audio.narration_starts,
             self.cue_audio.unavailable.is_some(),
             self.game_art.images.len(),
         )
@@ -912,21 +827,7 @@ impl CanvasUiState {
         // Drain game cues against the snapshot they belong to, then let the cue queue fence,
         // decode off-thread and serialize them on the mixer (0 dB silent in QA AudioTap).
         let mut snap = canvas_svc.take_display_frame();
-        let mut cues = std::mem::take(&mut snap.pending_sfx);
-        let revision = (snap.session_id, snap.round_id);
-        if snap.active && !snap.parked && self.cue_audio.seen_frame != Some(revision) {
-            self.cue_audio.seen_frame = Some(revision);
-            if let Some(script) = game_narration(&snap) {
-                // Do not read a story over a transition jingle, or mask the
-                // opening question. Keep the actual quiz clue in queue.
-                if !matches!(script, "quiz" | "ear") {
-                    cues.retain(|cue| {
-                        matches!(cue_audio::parse_cue(cue), Some(cue_audio::Cue::Clue(_)))
-                    });
-                }
-                self.cue_audio.script = Some((snap.lang.clone(), script));
-            }
-        }
+        let cues = std::mem::take(&mut snap.pending_sfx);
         let stage = RenderedStage::of(&snap).stage();
         let live_stage = (snap.active && !snap.parked).then_some(stage);
         let host_turn = controller.is_voice_audio_playing()
@@ -936,7 +837,7 @@ impl CanvasUiState {
                     | crate::core::Phase::Speaking
                     | crate::core::Phase::Ringing
             );
-        let has_incoming_cues = !cues.is_empty() || self.cue_audio.script.is_some();
+        let has_incoming_cues = !cues.is_empty();
 
         if snap.active {
             if self.last_session_id != snap.session_id {
@@ -2161,7 +2062,7 @@ mod tests {
             let _ = player.render_frames(480, 1);
             std::thread::sleep(Duration::from_millis(25));
         }
-        let (clues_while_host, _, _, _) = ui.game_audio_stats();
+        let (clues_while_host, _, _) = ui.game_audio_stats();
         assert_eq!(
             clues_while_host, 0,
             "clue must wait while host TTS audio is actively playing"
@@ -2184,17 +2085,13 @@ mod tests {
                 Instant::now(),
             );
             let _ = player.render_frames(960, 1);
-            let (clues, _, busy, _) = ui.game_audio_stats();
+            let (clues, busy, _) = ui.game_audio_stats();
             if clues >= 1 && !busy {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let (clues_after_launch, narrations, _, _) = ui.game_audio_stats();
-        assert!(
-            narrations >= 1,
-            "Guess the Sound must speak its opening narration during Phase::Listening"
-        );
+        let (clues_after_launch, _, _) = ui.game_audio_stats();
         assert!(
             clues_after_launch >= 1,
             "Guess the Sound MUST play the animal clue during Phase::Listening while voice session is open"
@@ -2224,13 +2121,13 @@ mod tests {
                 Instant::now(),
             );
             let _ = player.render_frames(960, 1);
-            let (clues, _, _, _) = ui.game_audio_stats();
+            let (clues, _, _) = ui.game_audio_stats();
             if clues > clues_after_launch {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let (clues_after_replay, _, _, _) = ui.game_audio_stats();
+        let (clues_after_replay, _, _) = ui.game_audio_stats();
         assert!(
             clues_after_replay > clues_after_launch,
             "replay_sound must replay the animal clue during Phase::Listening"

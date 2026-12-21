@@ -441,8 +441,7 @@ def quiz_labels_clear(elements, photos):
 
 def check_game_choices(client, dispatch, check, grab, prior):
     frame = game_frame(client, lambda s: s.get("canvas_template_kind") == "choice_quiz"
-                       and s["canvas_narration_starts"] > prior.get("canvas_narration_starts", 0))
-    frame = game_frame(client, lambda s: s["canvas_clue_starts"] > prior.get("canvas_clue_starts", 0),
+                       and s["canvas_clue_starts"] > prior.get("canvas_clue_starts", 0),
                        timeout=8)
     deadline = time.monotonic() + 4
     while True:
@@ -450,8 +449,8 @@ def check_game_choices(client, dispatch, check, grab, prior):
         if samples > 0 or time.monotonic() > deadline:
             break
         time.sleep(.05)
-    check("10d-quiz-spoken-prompt", samples > 0 and not frame.get("canvas_clue_unavailable"),
-          f"narration={frame['canvas_narration_starts']} recordings={frame['canvas_clue_starts']} frames={samples}")
+    check("10d-quiz-clue-audio", samples > 0 and not frame.get("canvas_clue_unavailable"),
+          f"recordings={frame['canvas_clue_starts']} frames={samples}")
     def layout(frame, orientation):
         elements = client.call("qa.ui_tree")["elements"]
         check(f"10d-quiz-label-clear-{orientation}",
@@ -460,16 +459,14 @@ def check_game_choices(client, dispatch, check, grab, prior):
 
     layout(frame, "landscape")
     if frame["canvas_face_assets"]:
-        # Exclude the narrator's samples. Only a fresh signal after playback
-        # of the real recorded clue has begun can pass the second check.
-        client.call("qa.audio_tap", action="clear")
-        time.sleep(.45)
+        # Verify the real recorded animal clue renders non-zero audio frames.
+        time.sleep(.35)
         clue = client.call("qa.audio_tap", action="status")
         check("10d-animal-recording", clue["nonzero_frames"] > 1000,
               f"frames={clue['nonzero_frames']}")
     else:
         # With no installed animals the picker offers a real counting game.
-        # A replay must issue exactly one melody, independent of the narration.
+        # A replay must issue exactly one melody.
         count = frame["canvas_clue_starts"]
         client.call("qa.audio_tap", action="clear")
         game_command(client, frame, "replay_sound")

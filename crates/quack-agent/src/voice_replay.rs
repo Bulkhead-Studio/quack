@@ -1580,10 +1580,7 @@ pub async fn replay(
                 OpenAiCodexLiveSession::connect_from_state_dir(
                     state_dir,
                     cfg,
-                    CodexVoiceConnectOptions {
-                        device_prompts: true,
-                        ..Default::default()
-                    },
+                    CodexVoiceConnectOptions::default(),
                 )
                 .await
                 .map_err(|e| connection_failure(e.kind_tag(), &e.to_string()))?,
@@ -1632,7 +1629,6 @@ pub async fn replay(
         };
         let deadline = Duration::from_millis(audio_ms + 20_000);
         let timers_before = timers.list();
-        let prompt_count = session.device_prompt_count();
         let turn_started = Instant::now();
         let result = tokio::time::timeout(
             deadline,
@@ -1660,7 +1656,7 @@ pub async fn replay(
                     .is_some_and(|(command, _)| command == "replay_sound")),
             "choice":game.as_ref().filter(|_| capture.admission.allows_reply()
                 && capture.final_input_text_ms.is_some()).map(|f|choice::resolve(f,&capture.input_transcript)),
-            "device_prompt":session.device_prompt_count() > prompt_count,
+            "device_prompt":false,
             "reasoning":session.take_reasoning_activity(),
             "recognition":speech_evidence(case.reference.as_deref(),&capture.input_transcript),
             "input_ms": audio_ms, "preroll_ms": 200,
@@ -1714,13 +1710,9 @@ mod spike_tests {
     #[tokio::test]
     async fn dialogue_silence_can_release_a_reading_without_a_provider_endpoint() {
         let tools = vec![ToolDefinition::new("clock_now")];
-        let (session, wire, _context, _audio) =
-            crate::voice_openai_codex::tests::codex_channel_with_prompts(
-                "offline".into(),
-                tools.clone(),
-                true,
-            )
-            .await;
+        let (session, wire, mut context, audio) =
+            crate::voice_openai_codex::tests::codex_data_channel("offline".into(), tools.clone())
+                .await;
         let mut cap = SpikeCapture {
             dialogue: true,
             ..Default::default()
@@ -1739,6 +1731,18 @@ mod spike_tests {
             ])
             .await
             .unwrap();
+            let spoken = tokio::time::timeout(Duration::from_secs(4), context.recv())
+                .await
+                .expect("timed out waiting for speakable reading")
+                .expect("context channel closed");
+            assert_eq!(spoken["channel"], "speakable");
+            for _ in 0..5 {
+                audio.send(()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            wire.send(vec![r#"{"type":"turn.done","turn":{"role":"assistant"}}"#])
+                .await
+                .unwrap();
         };
         let run = cap.run(&session, input, Instant::now(), &mut subject);
         let (_, measured) = tokio::join!(sender, tokio::time::timeout(Duration::from_secs(5), run));
