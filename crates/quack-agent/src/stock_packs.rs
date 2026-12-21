@@ -41,9 +41,9 @@ pub const STOCK_PACKS_VERSION: &str = "v3.0";
 pub const STOCK_PACKS_RELEASE_URL: &str =
     "https://github.com/Guydada/quack/releases/download/sound-packs-v3.0/quack-sound-packs-v3.0.tar";
 
-/// Exact lowercase SHA-256 hex digest of `quack-sound-packs-v3.0.tar` (287 packs, 177,848,320 bytes).
+/// Exact lowercase SHA-256 hex digest of `quack-sound-packs-v3.0.tar` (287 packs, 170,229,760 bytes).
 pub const STOCK_PACKS_SHA256: &str =
-    "78c124021dea28e939887790904b6b53aba7cebeab99e7c5b3bab537633738fb";
+    "d94d7ea5ab023792b515c49f7cf6c969e3bafac11904f985b5ff22b376e3846b";
 
 pub const STOCK_PACKS_COUNT: usize = 287;
 
