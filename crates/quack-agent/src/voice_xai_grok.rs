@@ -1804,6 +1804,17 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         Ok(())
     }
 
+    async fn flush_pcm_uplink(&self) -> Result<(), String> {
+        let flushed = {
+            let mut batcher = self.batcher.lock().await;
+            batcher.flush()
+        };
+        if let Some(chunk) = flushed {
+            self.send_pcm_chunk(&chunk).await?;
+        }
+        Ok(())
+    }
+
     async fn commit_audio(&self) -> Result<(), String> {
         let flushed = {
             let mut batcher = self.batcher.lock().await;
@@ -6026,28 +6037,38 @@ mod tests {
         .unwrap();
         assert!(matches!(next_ev(&session).await, VoiceEvent::SessionReady));
 
-        // Send a 16,000 B (500 ms) cold-connect burst with distinct sample values.
+        // Send a 16,000 B (500 ms) cold-connect burst plus a 640 B (20 ms) sub-batch tail,
+        // then flush_pcm_uplink() without committing.
         let mut burst = Vec::with_capacity(16_000);
         for i in 0..8_000u16 {
             burst.extend_from_slice(&i.to_le_bytes());
         }
+        let tail = vec![0x5Au8; 640];
         session.send_pcm16_16k(&burst).await.unwrap();
+        session.send_pcm16_16k(&tail).await.unwrap();
+        session.flush_pcm_uplink().await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         session.close().await.unwrap();
         server.await.unwrap();
 
         let chunks = decoded_chunks.lock().unwrap();
-        assert_eq!(chunks.len(), 13, "16,000 B must slice into 12 x 1,280 B + 1 x 640 B");
+        assert_eq!(
+            chunks.len(),
+            14,
+            "16,000 B + 640 B tail must slice into 12 x 1,280 B + 2 x 640 B after flush_pcm_uplink"
+        );
         assert!(
             chunks
                 .iter()
                 .all(|c| c.len() <= MAX_GROK_APPEND_PCM_BYTES && c.len() % 2 == 0),
             "every append frame must be whole PCM16 samples <= 1,280 B (40 ms)"
         );
+        let mut expected = burst;
+        expected.extend_from_slice(&tail);
         assert_eq!(
             chunks.concat(),
-            burst,
-            "sliced append frames must reconstruct the cold-connect burst byte-for-byte"
+            expected,
+            "sliced append frames + flushed tail must reconstruct the cold-connect bytes byte-for-byte"
         );
     }
 

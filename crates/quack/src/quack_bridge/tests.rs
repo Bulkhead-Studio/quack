@@ -1462,6 +1462,9 @@ mod voice_canvas_tests {
         sent_pcm_chunks: std::sync::Mutex<Vec<Vec<u8>>>,
         interrupt_count: std::sync::atomic::AtomicUsize,
         commit_count: std::sync::atomic::AtomicUsize,
+        flush_count: std::sync::atomic::AtomicUsize,
+        send_pcm_delay_ms: std::sync::atomic::AtomicU64,
+        flush_delay_ms: std::sync::atomic::AtomicU64,
         closed: AtomicBool,
     }
 
@@ -1476,8 +1479,23 @@ mod voice_canvas_tests {
                 sent_pcm_chunks: std::sync::Mutex::default(),
                 interrupt_count: std::sync::atomic::AtomicUsize::new(0),
                 commit_count: std::sync::atomic::AtomicUsize::new(0),
+                flush_count: std::sync::atomic::AtomicUsize::new(0),
+                send_pcm_delay_ms: std::sync::atomic::AtomicU64::new(0),
+                flush_delay_ms: std::sync::atomic::AtomicU64::new(0),
                 closed: AtomicBool::new(false),
             }
+        }
+
+        fn set_send_pcm_delay_ms(&self, ms: u64) {
+            self.send_pcm_delay_ms.store(ms, Ordering::Release);
+        }
+
+        fn set_flush_delay_ms(&self, ms: u64) {
+            self.flush_delay_ms.store(ms, Ordering::Release);
+        }
+
+        fn flush_count(&self) -> usize {
+            self.flush_count.load(Ordering::Acquire)
         }
 
         fn push(&self, evt: VoiceEvent) {
@@ -1529,7 +1547,19 @@ mod voice_canvas_tests {
             "recording-mock"
         }
         async fn send_pcm16_16k(&self, pcm: &[u8]) -> Result<(), String> {
+            let delay_ms = self.send_pcm_delay_ms.load(Ordering::Acquire);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
             self.sent_pcm_chunks.lock().unwrap().push(pcm.to_vec());
+            Ok(())
+        }
+        async fn flush_pcm_uplink(&self) -> Result<(), String> {
+            let delay_ms = self.flush_delay_ms.load(Ordering::Acquire);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            self.flush_count.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
         async fn commit_audio(&self) -> Result<(), String> {
@@ -2224,6 +2254,219 @@ mod voice_canvas_tests {
             "resumed speech clearing local_vad_eos must cancel the deferred cold-connect commit"
         );
         handle2.cancel(&controller);
+
+        // Case 3: InputSpeechEnded followed immediately by InputSpeechStarted (provisional EOS
+        // retraction without clear_local_vad_eos) permanently revokes the deferred marker so it
+        // can never later commit resumed speech.
+        let (core_tx3, _core_rx3) = std::sync::mpsc::channel();
+        let (ui_tx3, _ui_rx3) = std::sync::mpsc::channel();
+        let session3 = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session3.clone());
+        let handle3 = controller
+            .start_live_voice_turn(audio.player(), core_tx3, ui_tx3, Some("he".into()))
+            .unwrap();
+        for n in 1..=60usize {
+            handle3.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        handle3.mark_local_vad_eos();
+        handle3.queue_input_end();
+        session3.push(VoiceEvent::SessionReady);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(session3.commit_count(), 0);
+        session3.push(VoiceEvent::InputSpeechEnded);
+        session3.push(VoiceEvent::InputSpeechStarted);
+        std::thread::sleep(Duration::from_millis(1450));
+        assert_eq!(
+            session3.commit_count(),
+            0,
+            "server EOS retracted by InputSpeechStarted must permanently revoke deferred local EOS"
+        );
+        handle3.cancel(&controller);
+
+        // Case 4: Continuous live PCM arrival must NOT starve an expired deferred EOS deadline.
+        let (core_tx4, _core_rx4) = std::sync::mpsc::channel();
+        let (ui_tx4, _ui_rx4) = std::sync::mpsc::channel();
+        let session4 = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session4.clone());
+        let handle4 = controller
+            .start_live_voice_turn(audio.player(), core_tx4, ui_tx4, Some("he".into()))
+            .unwrap();
+        for n in 1..=40usize {
+            handle4.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        handle4.mark_local_vad_eos();
+        handle4.queue_input_end();
+        session4.push(VoiceEvent::SessionReady);
+        let flood_deadline = Instant::now() + Duration::from_millis(1850);
+        while Instant::now() < flood_deadline && session4.commit_count() == 0 {
+            handle4.push_pcm(&[1i16; audio::FRAME_SAMPLES]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            session4.commit_count(),
+            1,
+            "continuous live PCM must not starve the expired cold-connect EOS deadline"
+        );
+        handle4.cancel(&controller);
+
+        // Case 5: Slow initial backlog drain (> 1,300 ms) must NOT fire a queued EOS before the
+        // initial backlog finishes sending + the full 1,300 ms post-drain grace elapses.
+        let (core_tx5, _core_rx5) = std::sync::mpsc::channel();
+        let (ui_tx5, _ui_rx5) = std::sync::mpsc::channel();
+        let session5 = Arc::new(RecordingMockVoiceSession::new());
+        session5.set_send_pcm_delay_ms(750);
+        controller.inject_qa_voice(session5.clone());
+        let handle5 = controller
+            .start_live_voice_turn(audio.player(), core_tx5, ui_tx5, Some("he".into()))
+            .unwrap();
+        for n in 1..=30usize {
+            handle5.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        handle5.mark_local_vad_eos();
+        handle5.queue_input_end();
+        for n in 31..=60usize {
+            handle5.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        session5.push(VoiceEvent::SessionReady);
+        let full_backlog_bytes = 60 * audio::FRAME_SAMPLES * 2;
+        let drain_wait = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < drain_wait {
+            let total: usize = session5.sent_pcm_chunks().iter().map(Vec::len).sum();
+            if total >= full_backlog_bytes {
+                break;
+            }
+            assert_eq!(
+                session5.commit_count(),
+                0,
+                "queued EOS must not fire while slow initial backlog is still draining"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            session5.sent_pcm_chunks().iter().map(Vec::len).sum::<usize>() >= full_backlog_bytes
+        );
+        assert_eq!(
+            session5.commit_count(),
+            0,
+            "EOS must still wait for post-drain grace immediately after slow backlog finishes"
+        );
+        let commit_wait = Instant::now() + Duration::from_millis(1850);
+        while Instant::now() < commit_wait && session5.commit_count() == 0 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            session5.commit_count(),
+            1,
+            "deferred EOS must fire once slow backlog drain + post-drain grace complete"
+        );
+        handle5.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn cold_connect_noise_revokes_eos_flushes_sub_batch_tail_and_clears_stale_backlog_eos() {
+        let dir = TestDir::new("cold-eos-r2");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+
+        // Case A: Noise-classified InputTranscriptComplete followed by InputSpeechEnded and fresh
+        // InputSpeechStarted must revoke the deferred local EOS generation so it never commits.
+        let (core_tx_a, _core_rx_a) = std::sync::mpsc::channel();
+        let (ui_tx_a, _ui_rx_a) = std::sync::mpsc::channel();
+        let session_a = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session_a.clone());
+        let handle_a = controller
+            .start_live_voice_turn(audio.player(), core_tx_a, ui_tx_a, Some("he".into()))
+            .unwrap();
+        for n in 1..=40usize {
+            handle_a.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        handle_a.mark_local_vad_eos();
+        handle_a.queue_input_end();
+        session_a.push(VoiceEvent::SessionReady);
+        std::thread::sleep(Duration::from_millis(80));
+        session_a.push(VoiceEvent::InputTranscriptComplete(Some("...".into())));
+        session_a.push(VoiceEvent::InputSpeechEnded);
+        session_a.push(VoiceEvent::InputSpeechStarted);
+        std::thread::sleep(Duration::from_millis(1450));
+        assert_eq!(
+            session_a.commit_count(),
+            0,
+            "Noise/Aside InputSpeechEnded must still revoke any deferred local EOS generation"
+        );
+        handle_a.cancel(&controller);
+
+        // Case B: Transport flush_pcm_uplink() must complete BEFORE the 1,300 ms grace starts.
+        let (core_tx_b, _core_rx_b) = std::sync::mpsc::channel();
+        let (ui_tx_b, _ui_rx_b) = std::sync::mpsc::channel();
+        let session_b = Arc::new(RecordingMockVoiceSession::new());
+        session_b.set_flush_delay_ms(500);
+        controller.inject_qa_voice(session_b.clone());
+        let handle_b = controller
+            .start_live_voice_turn(audio.player(), core_tx_b, ui_tx_b, Some("he".into()))
+            .unwrap();
+        for n in 1..=76usize {
+            handle_b.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        handle_b.mark_local_vad_eos();
+        handle_b.queue_input_end();
+        session_b.push(VoiceEvent::SessionReady);
+        let t0 = Instant::now();
+        std::thread::sleep(Duration::from_millis(1450));
+        assert_eq!(session_b.flush_count(), 1, "backlog drain must call flush_pcm_uplink()");
+        assert_eq!(
+            session_b.commit_count(),
+            0,
+            "grace must begin AFTER flush_pcm_uplink() completes, not before"
+        );
+        let wait_b = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < wait_b && session_b.commit_count() == 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session_b.commit_count(), 1);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(1700),
+            "expected commit after flush_delay(500ms) + grace(1300ms), got {:?}",
+            t0.elapsed()
+        );
+        handle_b.cancel(&controller);
+
+        // Case C: Startup backlog of 75 PCM frames (3 full 16 KB bursts) + 1 revoked standalone
+        // EOS must anchor the grace window immediately on drain so Turn 2 commits without delay.
+        let (core_tx_c, _core_rx_c) = std::sync::mpsc::channel();
+        let (ui_tx_c, _ui_rx_c) = std::sync::mpsc::channel();
+        let session_c = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session_c.clone());
+        let handle_c = controller
+            .start_live_voice_turn(audio.player(), core_tx_c, ui_tx_c, Some("he".into()))
+            .unwrap();
+        for n in 1..=75usize {
+            handle_c.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        handle_c.mark_local_vad_eos();
+        handle_c.queue_input_end();
+        // Revoke the backlog EOS before SessionReady so it pops standalone and invalid.
+        handle_c.clear_local_vad_eos();
+        session_c.push(VoiceEvent::SessionReady);
+        std::thread::sleep(Duration::from_millis(1450));
+        assert_eq!(session_c.commit_count(), 0);
+        assert_eq!(session_c.flush_count(), 1);
+        // Turn 2 arrives after the startup grace window has elapsed -> commits immediately.
+        handle_c.push_pcm(&[7i16; audio::FRAME_SAMPLES]);
+        handle_c.mark_local_vad_eos();
+        handle_c.queue_input_end();
+        let turn2_start = Instant::now();
+        let turn2_wait = turn2_start + Duration::from_millis(400);
+        while Instant::now() < turn2_wait && session_c.commit_count() == 0 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            session_c.commit_count(),
+            1,
+            "Turn 2 EOS must commit immediately when stale backlog EOS already closed startup drain"
+        );
+        handle_c.cancel(&controller);
     }
 
 

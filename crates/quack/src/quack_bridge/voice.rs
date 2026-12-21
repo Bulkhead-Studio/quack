@@ -1940,6 +1940,12 @@ pub struct LiveVoiceTurnHandle {
     /// active turn timer (`0` = unset, `ms + 1` = ms elapsed since `session_origin`).
     session_origin: Instant,
     local_vad_eos_ms_since_session: Arc<AtomicU64>,
+    /// Monotonic local-EOS generation counter and currently armed generation (`0` = disarmed).
+    /// Server-side `InputSpeechEnded` and provisional-EOS retractions clear `local_eos_armed_gen`
+    /// without erasing `local_vad_eos_ms_since_session` telemetry, permanently invalidating any
+    /// deferred cold-connect `VoiceUplink::EndOfSpeech(gen)` timer.
+    local_eos_seq: Arc<AtomicU64>,
+    local_eos_armed_gen: Arc<AtomicU64>,
     local_vad_eos_explicit: Arc<AtomicBool>,
     local_speech_confirmed: Arc<AtomicBool>,
     local_vad_eos_fallback: Arc<Mutex<LocalVadEosFallback>>,
@@ -2100,21 +2106,25 @@ impl LiveVoiceTurnHandle {
     /// Records when local neural VAD / `ListeningAudioGate` detects speech end for the active
     /// turn so `TurnTrace` can compute `eos_drag_ms = end_of_speech_ms - local_vad_eos_ms`.
     pub fn mark_local_vad_eos(&self) {
+        let _fence = self.outbound_fence.lock().unwrap();
         let ms = self.session_origin.elapsed().as_millis() as u64;
         self.local_vad_eos_explicit.store(true, Ordering::Release);
         self.local_speech_confirmed.store(true, Ordering::Release);
         self.local_vad_eos_ms_since_session
             .store(ms.saturating_add(1), Ordering::Release);
+        let eos_gen = self.local_eos_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.local_eos_armed_gen.store(eos_gen, Ordering::Release);
     }
 
     pub fn clear_local_vad_eos(&self) {
         let _fence = self.outbound_fence.lock().unwrap();
+        self.local_eos_armed_gen.store(0, Ordering::Release);
         self.local_vad_eos_ms_since_session.store(0, Ordering::Release);
     }
 
     /// Enqueue the fallback behind the PCM it ends. A full queue leaves automatic VAD in charge.
     pub fn queue_input_end(&self) {
-        let marker = self.local_vad_eos_ms_since_session.load(Ordering::Acquire);
+        let marker = self.local_eos_armed_gen.load(Ordering::Acquire);
         let _capture = self.memory_capture.lock().unwrap();
         if marker != 0
             && !self.cancel.load(Ordering::Acquire)
@@ -2323,6 +2333,7 @@ impl LiveVoiceTurnHandle {
             .store(BARGE_IN_PREROLL_PACE_BUDGET_BYTES, Ordering::Release);
         {
             let _fence = self.outbound_fence.lock().unwrap();
+            self.local_eos_armed_gen.store(0, Ordering::Release);
             self.local_vad_eos_ms_since_session.store(0, Ordering::Release);
             self.local_speech_confirmed.store(false, Ordering::Release);
             self.local_barge_in.store(true, Ordering::Release);
@@ -2780,6 +2791,9 @@ impl QuackApplianceController {
         let session_origin = Instant::now();
         let local_vad_eos_ms_since_session = Arc::new(AtomicU64::new(0));
         let local_vad_eos_ms_bg = Arc::clone(&local_vad_eos_ms_since_session);
+        let local_eos_seq = Arc::new(AtomicU64::new(0));
+        let local_eos_armed_gen = Arc::new(AtomicU64::new(0));
+        let local_eos_armed_gen_bg = Arc::clone(&local_eos_armed_gen);
         let local_vad_eos_explicit = Arc::new(AtomicBool::new(false));
         let local_vad_eos_explicit_bg = Arc::clone(&local_vad_eos_explicit);
         let local_speech_confirmed = Arc::new(AtomicBool::new(false));
@@ -2903,10 +2917,12 @@ impl QuackApplianceController {
             let note_server_input_ended = || {
                 let _fence = outbound_fence_bg.lock().unwrap();
                 server_input_ended.store(true, Ordering::Release);
+                local_eos_armed_gen_bg.store(0, Ordering::Release);
             };
             let reset_local_vad_eos_for_next_turn = || -> u64 {
                 let _fence = outbound_fence_bg.lock().unwrap();
                 server_input_ended.store(false, Ordering::Release);
+                local_eos_armed_gen_bg.store(0, Ordering::Release);
                 local_vad_eos_ms_bg.store(0, Ordering::Release);
                 local_vad_eos_explicit_bg.store(false, Ordering::Release);
                 local_speech_confirmed_bg.store(false, Ordering::Release);
@@ -3808,7 +3824,7 @@ impl QuackApplianceController {
             let uplink_cancel_wake = Arc::clone(&wake_bg);
             let uplink_barge_in_pace = Arc::clone(&barge_in_pace_bg);
             let uplink_user_pcm_admitted = Arc::clone(&user_pcm_admitted_bg);
-            let uplink_local_eos = Arc::clone(&local_vad_eos_ms_bg);
+            let uplink_local_eos_gen = Arc::clone(&local_eos_armed_gen_bg);
             let uplink_server_ended = Arc::clone(&server_input_ended);
             let uplink_outbound_fence = Arc::clone(&outbound_fence_bg);
             let uplink_capture = Arc::clone(&capture_bg);
@@ -3822,40 +3838,48 @@ impl QuackApplianceController {
                     _ = uplink_cancel_wake.notified() => return,
                 }
                 let mut pending = None;
-                let mut backlog_draining = !pcm_rx.is_empty();
-                let mut earliest_cold_eos_at = backlog_draining
-                    .then(|| tokio::time::Instant::now() + COLD_CONNECT_LOCAL_EOS_MIN_WAIT);
-                let mut deferred_eos: Option<(u64, tokio::time::Instant)> = None;
+                let mut initial_backlog_remaining = pcm_rx.len();
+                let mut had_initial_backlog = initial_backlog_remaining > 0;
+                let mut cold_eos_ready_at: Option<tokio::time::Instant> = None;
+                let mut deferred_eos: Option<(u64, Option<tokio::time::Instant>)> = None;
                 loop {
                     drain_budget.draining(pcm_rx.len());
+                    if let Some((marker, _)) = deferred_eos
+                        && (uplink_local_eos_gen.load(Ordering::Acquire) != marker
+                            || uplink_server_ended.load(Ordering::Acquire))
+                    {
+                        deferred_eos = None;
+                    }
                     let packet = match pending.take() {
                         Some(marker) => marker,
                         None => {
-                            if let Some((marker, _)) = deferred_eos
-                                && (uplink_local_eos.load(Ordering::Acquire) != marker
-                                    || uplink_server_ended.load(Ordering::Acquire))
-                            {
-                                deferred_eos = None;
-                            }
-                            if let Some((marker, deadline)) = deferred_eos {
+                            if let Some((marker, Some(deadline))) = deferred_eos {
                                 tokio::select! {
                                     biased;
                                     _ = uplink_cancel_wake.notified() => break,
-                                    pkt = pcm_rx.recv() => match pkt {
-                                        Some(packet) => packet,
-                                        None => break,
-                                    },
                                     _ = tokio::time::sleep_until(deadline) => {
                                         deferred_eos = None;
                                         VoiceUplink::EndOfSpeech(marker)
                                     }
+                                    pkt = pcm_rx.recv() => match pkt {
+                                        Some(packet) => {
+                                            initial_backlog_remaining =
+                                                initial_backlog_remaining.saturating_sub(1);
+                                            packet
+                                        }
+                                        None => break,
+                                    },
                                 }
                             } else {
                                 tokio::select! {
                                     biased;
                                     _ = uplink_cancel_wake.notified() => break,
                                     pkt = pcm_rx.recv() => match pkt {
-                                        Some(packet) => packet,
+                                        Some(packet) => {
+                                            initial_backlog_remaining =
+                                                initial_backlog_remaining.saturating_sub(1);
+                                            packet
+                                        }
                                         None => break,
                                     },
                                 }
@@ -3869,29 +3893,65 @@ impl QuackApplianceController {
                     }
                     let (result, pace_after) = match packet {
                         VoiceUplink::EndOfSpeech(marker) => {
-                            if uplink_local_eos.load(Ordering::Acquire) != marker
+                            if had_initial_backlog
+                                && initial_backlog_remaining == 0
+                                && cold_eos_ready_at.is_none()
+                            {
+                                // The initial backlog ended with this EOS (even if already
+                                // revoked/stale): flush any sub-batch PCM tail and anchor the
+                                // cold-connect grace window now so Turn 2's first PCM cannot
+                                // start a fresh grace window later.
+                                let flush_res = uplink_session.flush_pcm_uplink().await;
+                                if uplink_cancel.load(Ordering::Acquire)
+                                    || uplink_memory_blocked.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                let ready_at = tokio::time::Instant::now()
+                                    + COLD_CONNECT_LOCAL_EOS_MIN_WAIT;
+                                cold_eos_ready_at = Some(ready_at);
+                                if let Some((_, ref mut deadline)) = deferred_eos {
+                                    *deadline = Some(deadline.map_or(ready_at, |d| d.max(ready_at)));
+                                }
+                                if let Err(err) = flush_res {
+                                    if !uplink_cancel.load(Ordering::Acquire)
+                                        && let Some(tx) = uplink_err_tx.take()
+                                    {
+                                        let _ = tx.send(err);
+                                    }
+                                    break;
+                                }
+                            }
+                            if uplink_local_eos_gen.load(Ordering::Acquire) != marker
                                 || uplink_server_ended.load(Ordering::Acquire)
                             {
                                 continue;
                             }
-                            let now = tokio::time::Instant::now();
-                            if let Some(earliest) = earliest_cold_eos_at {
-                                if now < earliest {
-                                    deferred_eos = Some((marker, earliest));
+                            if had_initial_backlog {
+                                if initial_backlog_remaining > 0 {
+                                    deferred_eos = Some((marker, None));
+                                    continue;
+                                }
+                                let now = tokio::time::Instant::now();
+                                let ready_at = *cold_eos_ready_at
+                                    .get_or_insert_with(|| now + COLD_CONNECT_LOCAL_EOS_MIN_WAIT);
+                                if now < ready_at {
+                                    deferred_eos = Some((marker, Some(ready_at)));
                                     log::debug!(
                                         event = "quack_live_local_eos_deferred",
-                                        defer_ms = earliest.saturating_duration_since(now).as_millis() as u64;
+                                        defer_ms = ready_at.saturating_duration_since(now).as_millis() as u64;
                                         "Deferred cold-connect local voice endpoint until post-drain grace elapses"
                                     );
                                     continue;
                                 }
-                                earliest_cold_eos_at = None;
+                                had_initial_backlog = false;
+                                cold_eos_ready_at = None;
                             }
                             let outbound_fence = uplink_outbound_fence.clone();
                             let capture = uplink_capture.clone();
                             let cancel = uplink_cancel.clone();
                             let memory_blocked = uplink_memory_blocked.clone();
-                            let local_eos = uplink_local_eos.clone();
+                            let local_eos_gen = uplink_local_eos_gen.clone();
                             let server_ended = uplink_server_ended.clone();
                             let result = uplink_session
                                 .commit_audio_guarded(Arc::new(move |enqueue| {
@@ -3900,7 +3960,7 @@ impl QuackApplianceController {
                                     let _capture = capture.lock().unwrap();
                                     if cancel.load(Ordering::Acquire)
                                         || memory_blocked.load(Ordering::Acquire)
-                                        || local_eos.load(Ordering::Acquire) != marker
+                                        || local_eos_gen.load(Ordering::Acquire) != marker
                                         || server_ended.load(Ordering::Acquire)
                                     {
                                         return Ok(false);
@@ -3926,8 +3986,14 @@ impl QuackApplianceController {
                             };
                             while chunk.len() < burst_cap {
                                 match pcm_rx.try_recv() {
-                                    Ok(VoiceUplink::Pcm(next)) => chunk.extend_from_slice(&next),
+                                    Ok(VoiceUplink::Pcm(next)) => {
+                                        initial_backlog_remaining =
+                                            initial_backlog_remaining.saturating_sub(1);
+                                        chunk.extend_from_slice(&next);
+                                    }
                                     Ok(marker @ VoiceUplink::EndOfSpeech(_)) => {
+                                        initial_backlog_remaining =
+                                            initial_backlog_remaining.saturating_sub(1);
                                         pending = Some(marker);
                                         break;
                                     }
@@ -3948,14 +4014,24 @@ impl QuackApplianceController {
                             if chunk.chunks_exact(2).any(|b| b != [0, 0]) {
                                 uplink_user_pcm_admitted.store(true, Ordering::Release);
                             }
-                            let send_res = uplink_session.send_pcm16_16k(&chunk).await;
-                            if backlog_draining && pcm_rx.is_empty() {
-                                backlog_draining = false;
-                                let ready_at =
-                                    tokio::time::Instant::now() + COLD_CONNECT_LOCAL_EOS_MIN_WAIT;
-                                earliest_cold_eos_at = Some(ready_at);
-                                if let Some((_, ref mut deadline)) = deferred_eos {
-                                    *deadline = (*deadline).max(ready_at);
+                            let mut send_res = uplink_session.send_pcm16_16k(&chunk).await;
+                            if send_res.is_ok()
+                                && had_initial_backlog
+                                && initial_backlog_remaining == 0
+                                && cold_eos_ready_at.is_none()
+                            {
+                                // Flush any sub-batch PCM tail (e.g. a 640-byte remainder held in
+                                // PcmUplinkBatcher) onto the transport before starting the
+                                // post-drain grace window.
+                                send_res = uplink_session.flush_pcm_uplink().await;
+                                if send_res.is_ok() {
+                                    let ready_at = tokio::time::Instant::now()
+                                        + COLD_CONNECT_LOCAL_EOS_MIN_WAIT;
+                                    cold_eos_ready_at = Some(ready_at);
+                                    if let Some((_, ref mut deadline)) = deferred_eos {
+                                        *deadline =
+                                            Some(deadline.map_or(ready_at, |d| d.max(ready_at)));
+                                    }
                                 }
                             }
                             (
@@ -5798,6 +5874,7 @@ impl QuackApplianceController {
                                     post_eos_response_deadline = None;
                                     {
                                         let _fence = outbound_fence_bg.lock().unwrap();
+                                        local_eos_armed_gen_bg.store(0, Ordering::Release);
                                         server_input_ended.store(false, Ordering::Release);
                                     }
                                     timer.retract_provisional_eos();
@@ -5817,6 +5894,13 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::InputSpeechEnded)) => {
+                            // Always revoke any armed local-EOS generation on server speech end
+                            // (including Noise/Aside early returns) so a deferred cold-connect
+                            // commit can never later fire onto a resumed speech segment.
+                            {
+                                let _fence = outbound_fence_bg.lock().unwrap();
+                                local_eos_armed_gen_bg.store(0, Ordering::Release);
+                            }
                             if matches!(admission, Admission::Noise | Admission::Aside) {
                                 // Grok can finalize ASR before it signals the endpoint.
                                 continue;
@@ -8300,6 +8384,8 @@ impl QuackApplianceController {
             barge_in_vad,
             session_origin,
             local_vad_eos_ms_since_session,
+            local_eos_seq,
+            local_eos_armed_gen,
             local_vad_eos_explicit,
             local_speech_confirmed,
             local_vad_eos_fallback,

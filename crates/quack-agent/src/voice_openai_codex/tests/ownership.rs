@@ -765,6 +765,9 @@ pub(super) async fn confirmed_pause(s: &OpenAiCodexLiveSession) {
     .unwrap();
 }
 
+const PRIOR_GA_DELEGATION: &str =
+    r#"{"type":"session.delegation.created","delegation":{"id":"prior","type":"delegation","target":"client"}}"#;
+
 #[tokio::test]
 async fn local_endpoint_answers_only_a_settled_reading_once() {
     let tools = vec![
@@ -774,6 +777,7 @@ async fn local_endpoint_answers_only_a_settled_reading_once() {
     let (s, wire, mut context, _) = codex_data_channel("offline".into(), tools).await;
     let next = || next_loopback_event(&s);
     assert!(matches!(next().await, SessionReady));
+    wire.send(vec![PRIOR_GA_DELEGATION]).await.unwrap();
     for (words, tool, result, caption, late, handoff) in [
         (
             r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
@@ -843,7 +847,7 @@ async fn local_endpoint_yields_to_corrections_and_fresh_speech() {
     let (s, wire, _, _) =
         codex_data_channel("offline".into(), vec![ToolDefinition::new("clock_now")]).await;
     assert!(matches!(next_loopback_event(&s).await, SessionReady));
-    wire.send(vec![WORDS]).await.unwrap();
+    wire.send(vec![PRIOR_GA_DELEGATION, WORDS]).await.unwrap();
     assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
     let permit = Arc::new(AtomicBool::new(true));
     let authorized = permit.clone();
@@ -878,6 +882,7 @@ async fn local_endpoint_yields_if_a_city_arrives_during_lookup() {
     let next = || next_loopback_event(&s);
     assert!(matches!(next().await, SessionReady));
     wire.send(vec![
+        PRIOR_GA_DELEGATION,
         r#"{"type":"session.input_transcript.delta","delta":"What time is it"}"#,
     ])
     .await
@@ -924,7 +929,7 @@ async fn local_endpoint_cannot_start_effects_or_finish_a_fragment() {
     ] {
         let (s, wire, _, _) = codex_data_channel("offline".into(), tools.clone()).await;
         assert!(matches!(next_loopback_event(&s).await, SessionReady));
-        wire.send(vec![words]).await.unwrap();
+        wire.send(vec![PRIOR_GA_DELEGATION, words]).await.unwrap();
         assert!(matches!(next_loopback_event(&s).await, InputTranscript(_)));
         confirmed_pause(&s).await;
         let event = s.next_event(Duration::from_millis(600)).await;
@@ -946,6 +951,7 @@ async fn local_endpoint_failure_waits_for_the_provider_without_asking_for_more_t
         let next = || next_loopback_event(&s);
         assert!(matches!(next().await, SessionReady));
         wire.send(vec![
+            PRIOR_GA_DELEGATION,
             r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
         ])
         .await
@@ -1006,6 +1012,7 @@ async fn a_question_mark_after_the_pause_preserves_only_the_same_words() {
         let next = || next_loopback_event(&s);
         assert!(matches!(next().await, SessionReady));
         wire.send(vec![
+            PRIOR_GA_DELEGATION,
             r#"{"type":"session.input_transcript.delta","delta":"Который сейчас час"}"#,
         ])
         .await
@@ -1042,6 +1049,7 @@ async fn local_endpoint_rechecks_silence_when_the_reading_arrives() {
     let next = || next_loopback_event(&s);
     assert!(matches!(next().await, SessionReady));
     wire.send(vec![
+        PRIOR_GA_DELEGATION,
         r#"{"type":"session.input_transcript.delta","delta":"How warm is it outside?"}"#,
     ])
     .await

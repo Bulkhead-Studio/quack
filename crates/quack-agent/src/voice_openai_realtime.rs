@@ -902,6 +902,17 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
         Ok(())
     }
 
+    async fn flush_pcm_uplink(&self) -> Result<(), String> {
+        let flushed = {
+            let mut batcher = self.batcher.lock().await;
+            batcher.flush()
+        };
+        if let Some(chunk) = flushed {
+            self.send_pcm_chunk(&chunk).await?;
+        }
+        Ok(())
+    }
+
     async fn commit_audio(&self) -> Result<(), String> {
         let flushed = {
             let mut batcher = self.batcher.lock().await;

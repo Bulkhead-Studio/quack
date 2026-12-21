@@ -833,6 +833,10 @@ pub trait VoiceSession: Send + Sync {
         false
     }
     async fn send_pcm16_16k(&self, pcm_bytes: &[u8]) -> Result<(), String>;
+    /// Flush any sub-batch PCM tail buffered in the transport without committing a turn.
+    async fn flush_pcm_uplink(&self) -> Result<(), String> {
+        Ok(())
+    }
     async fn commit_audio(&self) -> Result<(), String>;
     /// Enqueue a conditional endpoint while the authorization guard holds the transport sink.
     async fn commit_audio_guarded(
@@ -2410,6 +2414,14 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
             Some(b) => self.send_audio_now(&b).await,
             None => Ok(()),
         }
+    }
+
+    async fn flush_pcm_uplink(&self) -> Result<(), String> {
+        let rest = self.uplink.lock().unwrap().flush();
+        if let Some(b) = rest {
+            self.send_audio_now(&b).await?;
+        }
+        Ok(())
     }
 
     async fn commit_audio(&self) -> Result<(), String> {

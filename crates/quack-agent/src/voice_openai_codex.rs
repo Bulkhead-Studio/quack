@@ -4995,13 +4995,13 @@ async fn run_webrtc_pump(
                 };
                 match cmd {
                     PumpCommand::LocalEndpoint(epoch, authorize) => {
-                        // On GA `/live/sessions` (`gpt-live-1.2-codex`), Turn 1 has no server
-                        // `delegation_id` yet so `session.commentary.append` cannot speak a
-                        // pre-delegation local lookup until `session.delegation.created` arrives.
-                        // Letting Turn 1 wait for native delegation avoids burning the bridge's
-                        // recognition budget while Turn 2+ reuses `last_vendor_delegation_id`.
-                        let ga_awaiting_first_delegation = last_vendor_delegation_id.is_none()
-                            && attested_model.lock().unwrap().is_some();
+                        // On GA `/live/sessions`, Turn 1 has no server `delegation_id` yet so
+                        // `session.commentary.append` cannot speak a pre-delegation local lookup
+                        // until `session.delegation.created` arrives (even if `session.started`
+                        // omitted `session.model`). Letting Turn 1 wait for native delegation
+                        // avoids burning the bridge's recognition budget while Turn 2+ reuses
+                        // `last_vendor_delegation_id`.
+                        let ga_awaiting_first_delegation = last_vendor_delegation_id.is_none();
                         if epoch == last_seen_interrupt_epoch
                             && !ga_awaiting_first_delegation
                             && pending_user.streaming() && local_lookup(&pending_user.text)
@@ -10848,62 +10848,69 @@ You are Quack.\n\n\
     #[tokio::test]
     async fn ga_turn1_local_endpoint_defers_until_first_server_delegation_id() {
         use VoiceEvent::*;
-        let tools = vec![ToolDefinition::new("clock_now")];
-        let (session, wire, mut context, _) = codex_data_channel("offline".into(), tools).await;
-        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        for attested in [true, false] {
+            let tools = vec![ToolDefinition::new("clock_now")];
+            let (session, wire, mut context, _) = codex_data_channel("offline".into(), tools).await;
+            assert!(matches!(next_loopback_event(&session).await, SessionReady));
 
-        // Attest GA model on session.started; Turn 1 has no server delegation_id yet.
-        wire.send(vec![
-            r#"{"type":"session.started","session":{"id":"live_ga_1","model":"gpt-live-1.2-codex"}}"#,
-            r#"{"type":"session.input_transcript.delta","start_ms":100,"end_ms":500,"delta":"What time is it?"}"#,
-        ])
-        .await
-        .unwrap();
-        assert!(matches!(next_loopback_event(&session).await, InputTranscript(_)));
+            // Test both attested `session.started` and model-less `session.started`: Turn 1 has
+            // no server delegation_id yet, so LocalEndpoint must never start a local lookup.
+            let mut frames = Vec::new();
+            if attested {
+                frames.push(
+                    r#"{"type":"session.started","session":{"id":"live_ga_1","model":"gpt-live-1.2-codex"}}"#,
+                );
+            }
+            frames.push(
+                r#"{"type":"session.input_transcript.delta","start_ms":100,"end_ms":500,"delta":"What time is it?"}"#,
+            );
+            wire.send(frames).await.unwrap();
+            assert!(matches!(next_loopback_event(&session).await, InputTranscript(_)));
 
-        // LocalEndpoint on Turn 1 must NOT prematurely emit InputLocalLookup before a delegation_id exists.
-        session
-            .commit_audio_guarded(Arc::new(|enqueue| {
-                enqueue()?;
-                Ok(true)
-            }))
-            .await
-            .unwrap();
-        assert!(
+            // LocalEndpoint on Turn 1 must NOT prematurely emit InputLocalLookup before a delegation_id exists.
             session
-                .next_event(Duration::from_millis(
-                    crate::voice::spoken::REVISION_WAIT_MS + 120,
-                ))
+                .commit_audio_guarded(Arc::new(|enqueue| {
+                    enqueue()?;
+                    Ok(true)
+                }))
                 .await
-                .is_err(),
-            "GA Turn 1 LocalEndpoint must defer until a server delegation_id exists"
-        );
+                .unwrap();
+            assert!(
+                session
+                    .next_event(Duration::from_millis(
+                        crate::voice::spoken::REVISION_WAIT_MS + 120,
+                    ))
+                    .await
+                    .is_err(),
+                "GA Turn 1 LocalEndpoint must defer until a server delegation_id exists (attested={attested})"
+            );
 
-        // Native GA delegation arrives with a real delegation_id -> dispatches immediately & speaks.
-        wire.send(vec![
-            r#"{"type":"session.delegation.created","offset_ms":600,"delegation":{"id":"del_t1","type":"delegation","target":"client"}}"#,
-        ])
-        .await
-        .unwrap();
-        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
-        assert!(matches!(next_loopback_event(&session).await, InputDelegated));
-        assert!(matches!(
-            next_loopback_event(&session).await,
-            InputTranscriptComplete(Some(ref t)) if t == "What time is it?"
-        ));
-        let ToolCall { call_id, name, .. } = next_loopback_event(&session).await else {
-            panic!("expected clock_now on native GA Turn 1 delegation");
-        };
-        assert_eq!(name, "clock_now");
-        session
-            .send_tool_response(&call_id, &name, json!({"time_24h": "12:00"}))
+            // Native GA delegation arrives with a real delegation_id -> dispatches immediately & speaks.
+            wire.send(vec![
+                r#"{"type":"session.delegation.created","offset_ms":600,"delegation":{"id":"del_t1","type":"delegation","target":"client"}}"#,
+            ])
             .await
             .unwrap();
-        let reply = next_context(&mut context).await;
-        assert!(is_ga_complete(&reply));
-        assert_eq!(reply["delegation_id"], "del_t1");
+            assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+            assert!(matches!(next_loopback_event(&session).await, InputDelegated));
+            assert!(matches!(
+                next_loopback_event(&session).await,
+                InputTranscriptComplete(Some(ref t)) if t == "What time is it?"
+            ));
+            let ToolCall { call_id, name, .. } = next_loopback_event(&session).await else {
+                panic!("expected clock_now on native GA Turn 1 delegation");
+            };
+            assert_eq!(name, "clock_now");
+            session
+                .send_tool_response(&call_id, &name, json!({"time_24h": "12:00"}))
+                .await
+                .unwrap();
+            let reply = next_context(&mut context).await;
+            assert!(is_ga_complete(&reply));
+            assert_eq!(reply["delegation_id"], "del_t1");
 
-        session.close().await.unwrap();
+            session.close().await.unwrap();
+        }
     }
 
     #[tokio::test]

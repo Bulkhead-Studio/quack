@@ -1032,23 +1032,25 @@ impl ListeningAudioGate {
             WAKE_PREROLL_MIN_SPEECH_DBFS
         };
         let voiced = |f: &CaptureFrame| f.level.rms_dbfs.is_finite() && f.level.rms_dbfs >= speech_thr;
-        // Walk backwards from speech onset: keep any connected trailing command speech (e.g.
-        // warmup frames or zero-pause "Hey Quack what time is it"), then measure the preceding
-        // unvoiced silence valley.
+        // Walk backwards across any short intra-speech micro-dips (< 140 ms) until we find the
+        // most recent qualifying silence valley (>= 140 ms) separating the wake word from the
+        // spoken command.
         let mut i = preroll.len();
-        while i > 0 && voiced(&preroll[i - 1]) {
-            i -= 1;
-        }
-        let sil_end = i;
-        while i > 0 && !voiced(&preroll[i - 1]) {
-            i -= 1;
-        }
-        let sil_len = sil_end - i;
-        if sil_len >= WAKE_PREROLL_SILENCE_VALLEY_FRAMES {
-            // Strip stale wake-word audio (or excess pre-command dead air) before the >= 140 ms
-            // silence valley while keeping up to 160 ms of clean lead-in right before speech.
-            let cut = i.max(sil_end.saturating_sub(WAKE_PREROLL_LEAD_IN_FRAMES));
-            return preroll.into_iter().skip(cut).collect();
+        while i > 0 {
+            while i > 0 && voiced(&preroll[i - 1]) {
+                i -= 1;
+            }
+            let sil_end = i;
+            while i > 0 && !voiced(&preroll[i - 1]) {
+                i -= 1;
+            }
+            let sil_len = sil_end - i;
+            if sil_len >= WAKE_PREROLL_SILENCE_VALLEY_FRAMES {
+                // Strip stale wake-word audio (or excess pre-command dead air) before the >= 140 ms
+                // silence valley while keeping up to 160 ms of clean lead-in right before speech.
+                let cut = i.max(sil_end.saturating_sub(WAKE_PREROLL_LEAD_IN_FRAMES));
+                return preroll.into_iter().skip(cut).collect();
+            }
         }
         preroll
     }
@@ -11797,6 +11799,29 @@ mod tests {
             }
             other => panic!("expected zero-pause command with 100 ms dip to stay intact, got {other:?}"),
         }
+
+        // (a7) Short trailing micro-dip (1 quiet frame) inside command warmup must not mask a
+        //      preceding >= 140 ms (9-frame) silence valley behind the wake word.
+        let mut trailing_dip_preroll = Vec::new();
+        for idx in 0..18u64 {
+            trailing_dip_preroll.push(mk_frame(idx, 3500));
+        }
+        for idx in 18..27u64 {
+            trailing_dip_preroll.push(mk_frame(idx, quiet_pause_amp));
+        }
+        for idx in 27..29u64 {
+            trailing_dip_preroll.push(mk_frame(idx, 3800));
+        }
+        trailing_dip_preroll.push(mk_frame(29, quiet_pause_amp));
+        trailing_dip_preroll.push(mk_frame(30, 3900));
+        let trimmed = ListeningAudioGate::trim_wake_preroll(trailing_dip_preroll, office_floor_dbfs);
+        assert_eq!(
+            trimmed.len(),
+            WAKE_PREROLL_LEAD_IN_FRAMES + 4,
+            "must trim all 18 wake frames behind the 9-frame valley despite trailing 1-frame dip"
+        );
+        assert_eq!(trimmed.first().unwrap().index, 19);
+        assert_eq!(trimmed.last().unwrap().index, 30);
 
         // (c) Mid-tail resumed speech inside 760 ms correction window flushes
         //     7-frame (140 ms) raw lookback cleanly and does not hit local commit boundary.
