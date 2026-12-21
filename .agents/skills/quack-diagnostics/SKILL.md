@@ -21,6 +21,8 @@ ssh root@192.0.2.10 'journalctl -u quack --since "24 hours ago" --no-pager | gre
 curl -fsS -H "Authorization: Bearer <owner-token>" 'http://192.0.2.10:8080/api/logs?severity=warn_plus&type=all&since_secs=86400&limit=100'
 ```
 
+- **ThinkSmart View (`msm8916-wcd-digital`) ALSA quirk:** `TX1/TX2 HPF Switch = off` means `NO_BYPASS` (the hardware 75 Hz HPF is **active**; switching it `on` disables the HPF), and `TX1/TX2 Digital Volume = 115` is the upstream board default (`<= 0.65 dB` L/R match, `-105 dBFS` 50 Hz floor); do not tune board ALSA gain per room.
+
 ## 2. Turn Traces, Wake Telemetry & Health Scorecards (`quackctl`)
 
 Inspect persisted `TurnTrace` (`voice-traces.jsonl`, including zero-PII `barge_in_vad` post-AEC window metrics), wake telemetry (`wake_detected`, `wake_feedback`), API usage, and `device.diagnostics`:
