@@ -1446,6 +1446,12 @@ const STARTUP_UPLINK_CAPACITY: usize =
 /// 40 ms.
 pub const LIVE_VOICE_MAX_BURST_BYTES: usize = 16_000;
 
+/// Minimum wall-clock wait after cold-connect backlog drain finishes before a queued local-VAD
+/// `EndOfSpeech` rescue commit may fire. Prevents capture-time local silence counters from
+/// slamming `input_audio_buffer.commit` into server VAD 0–600 ms after `SessionReady` while the
+/// provider is still processing drained Turn-1 audio.
+const COLD_CONNECT_LOCAL_EOS_MIN_WAIT: Duration = Duration::from_millis(1_300);
+
 /// Coalesced uplink chunk size (1,920 B = 60 ms) and byte budget (60 x 20 ms = 1,200 ms) used when
 /// pacing a post-`local_barge_in` silence-prefix + pre-roll replay at ~3x realtime so Gemini Live's
 /// streaming server-side VAD reliably triggers `START_OF_ACTIVITY_INTERRUPTS` on short commands
@@ -3816,14 +3822,45 @@ impl QuackApplianceController {
                     _ = uplink_cancel_wake.notified() => return,
                 }
                 let mut pending = None;
+                let mut backlog_draining = !pcm_rx.is_empty();
+                let mut earliest_cold_eos_at = backlog_draining
+                    .then(|| tokio::time::Instant::now() + COLD_CONNECT_LOCAL_EOS_MIN_WAIT);
+                let mut deferred_eos: Option<(u64, tokio::time::Instant)> = None;
                 loop {
                     drain_budget.draining(pcm_rx.len());
                     let packet = match pending.take() {
                         Some(marker) => marker,
-                        None => match pcm_rx.recv().await {
-                            Some(packet) => packet,
-                            None => break,
-                        },
+                        None => {
+                            if let Some((marker, _)) = deferred_eos
+                                && (uplink_local_eos.load(Ordering::Acquire) != marker
+                                    || uplink_server_ended.load(Ordering::Acquire))
+                            {
+                                deferred_eos = None;
+                            }
+                            if let Some((marker, deadline)) = deferred_eos {
+                                tokio::select! {
+                                    biased;
+                                    _ = uplink_cancel_wake.notified() => break,
+                                    pkt = pcm_rx.recv() => match pkt {
+                                        Some(packet) => packet,
+                                        None => break,
+                                    },
+                                    _ = tokio::time::sleep_until(deadline) => {
+                                        deferred_eos = None;
+                                        VoiceUplink::EndOfSpeech(marker)
+                                    }
+                                }
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    _ = uplink_cancel_wake.notified() => break,
+                                    pkt = pcm_rx.recv() => match pkt {
+                                        Some(packet) => packet,
+                                        None => break,
+                                    },
+                                }
+                            }
+                        }
                     };
                     if uplink_cancel.load(Ordering::Acquire)
                         || uplink_memory_blocked.load(Ordering::Acquire)
@@ -3836,6 +3873,19 @@ impl QuackApplianceController {
                                 || uplink_server_ended.load(Ordering::Acquire)
                             {
                                 continue;
+                            }
+                            let now = tokio::time::Instant::now();
+                            if let Some(earliest) = earliest_cold_eos_at {
+                                if now < earliest {
+                                    deferred_eos = Some((marker, earliest));
+                                    log::debug!(
+                                        event = "quack_live_local_eos_deferred",
+                                        defer_ms = earliest.saturating_duration_since(now).as_millis() as u64;
+                                        "Deferred cold-connect local voice endpoint until post-drain grace elapses"
+                                    );
+                                    continue;
+                                }
+                                earliest_cold_eos_at = None;
                             }
                             let outbound_fence = uplink_outbound_fence.clone();
                             let capture = uplink_capture.clone();
@@ -3898,8 +3948,18 @@ impl QuackApplianceController {
                             if chunk.chunks_exact(2).any(|b| b != [0, 0]) {
                                 uplink_user_pcm_admitted.store(true, Ordering::Release);
                             }
+                            let send_res = uplink_session.send_pcm16_16k(&chunk).await;
+                            if backlog_draining && pcm_rx.is_empty() {
+                                backlog_draining = false;
+                                let ready_at =
+                                    tokio::time::Instant::now() + COLD_CONNECT_LOCAL_EOS_MIN_WAIT;
+                                earliest_cold_eos_at = Some(ready_at);
+                                if let Some((_, ref mut deadline)) = deferred_eos {
+                                    *deadline = (*deadline).max(ready_at);
+                                }
+                            }
                             (
-                                uplink_session.send_pcm16_16k(&chunk).await,
+                                send_res,
                                 pace_rem > 0 && chunk.len() >= BARGE_IN_PREROLL_BURST_BYTES,
                             )
                         }

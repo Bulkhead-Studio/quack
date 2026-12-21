@@ -2133,6 +2133,99 @@ mod voice_canvas_tests {
         handle.cancel(&controller);
     }
 
+    #[cfg(feature = "qa")]
+    #[test]
+    fn cold_connect_defers_local_eos_commit_and_cancels_when_server_vad_ends_or_speech_resumes() {
+        let dir = TestDir::new("cold-eos-defer");
+        let cfg = test_config(&dir.0);
+        let controller = QuackApplianceController::from_config_with_override(&cfg, None).unwrap();
+        let audio = audio::Audio::start(&cfg.audio_config(), Box::new(|_| {})).unwrap();
+
+        // Case 1: Short cold-wake command finishes before SessionReady; live silence keeps
+        // streaming while EndOfSpeech is deferred, and server InputSpeechEnded cancels commit.
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(audio.player(), core_tx, ui_tx, Some("he".into()))
+            .unwrap();
+
+        for n in 1..=80usize {
+            handle.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        handle.mark_local_vad_eos();
+        handle.queue_input_end();
+        session.push(VoiceEvent::SessionReady);
+
+        // Wait for backlog to drain; commit must NOT fire immediately after SessionReady.
+        let backlog_bytes = 80 * audio::FRAME_SAMPLES * 2;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            let total: usize = session.sent_pcm_chunks().iter().map(Vec::len).sum();
+            if total >= backlog_bytes {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            session.commit_count(),
+            0,
+            "cold-connect local EOS must be deferred rather than committing immediately after drain"
+        );
+
+        // Live PCM frames pushed during the deferral window must still stream immediately.
+        handle.push_pcm(&[42i16; audio::FRAME_SAMPLES]);
+        let post_bytes = backlog_bytes + audio::FRAME_SAMPLES * 2;
+        let live_deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < live_deadline {
+            let total: usize = session.sent_pcm_chunks().iter().map(Vec::len).sum();
+            if total >= post_bytes {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            session.sent_pcm_chunks().iter().map(Vec::len).sum::<usize>() >= post_bytes,
+            "live post-connect frames must keep streaming while cold-connect EOS is deferred"
+        );
+
+        // Server VAD closes normally within the grace window: rescue commit must stay 0.
+        session.push(VoiceEvent::InputSpeechEnded);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(
+            session.commit_count(),
+            0,
+            "server InputSpeechEnded during deferral window must cancel the local EOS commit"
+        );
+        handle.cancel(&controller);
+
+        // Case 2: Speaker resumes (clear_local_vad_eos) during the deferral window -> commit stays 0.
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(RecordingMockVoiceSession::new());
+        controller.inject_qa_voice(session2.clone());
+        let handle2 = controller
+            .start_live_voice_turn(audio.player(), core_tx2, ui_tx2, Some("he".into()))
+            .unwrap();
+        for n in 1..=60usize {
+            handle2.push_pcm(&[n as i16; audio::FRAME_SAMPLES]);
+        }
+        handle2.mark_local_vad_eos();
+        handle2.queue_input_end();
+        session2.push(VoiceEvent::SessionReady);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(session2.commit_count(), 0);
+        handle2.clear_local_vad_eos();
+        std::thread::sleep(Duration::from_millis(1450));
+        assert_eq!(
+            session2.commit_count(),
+            0,
+            "resumed speech clearing local_vad_eos must cancel the deferred cold-connect commit"
+        );
+        handle2.cancel(&controller);
+    }
+
 
     #[cfg(feature = "qa")]
     fn write_consent_0600(dir: &std::path::Path, bytes: &[u8]) {

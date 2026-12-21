@@ -737,6 +737,20 @@ const PRE_SPEECH_PREROLL_FRAMES: usize = 16;
 /// 28 frames (`560 ms`) of WhisperWake chatter-backoff pre-roll plus `PRE_SPEECH_WARMUP_FRAMES`
 /// (`3` frames = `60 ms`), so opening post-wake command syllables never get truncated.
 const WAKE_PREROLL_MAX_FRAMES: usize = 32;
+/// Minimum contiguous unvoiced silence valley (`7 × 20 ms = 140 ms`, matching `room_vad::phrase_frames`'s
+/// `> 120 ms` syllable-separation rule) inside a wake pre-roll ring that separates stale `"Hey Quack"`
+/// audio from the post-wake command. Zero-pause commands (`"Hey Quack what time is it"`) have no
+/// `>= 140 ms` valley and flush intact.
+const WAKE_PREROLL_SILENCE_VALLEY_FRAMES: usize = 7;
+/// Quiet room lead-in (`8 × 20 ms = 160 ms`) retained immediately ahead of post-wake command onset
+/// after stripping stale wake-word audio before a silence valley, preserving soft opening Hebrew
+/// prefixes (`ת־/ש־/ל־/ב־`) without replaying `"Quack"` or `640 ms` of dead air.
+const WAKE_PREROLL_LEAD_IN_FRAMES: usize = 8;
+/// Speech-vs-silence energy margin (`+4.5 dB` above `noise_floor_dbfs`, floored at `-45.0 dBFS`,
+/// matching `room_vad::FOLLOWUP_MARGIN_DB` / `FOLLOWUP_FLOOR_DBFS`) used to detect the silence
+/// valley inside `wake_preroll`.
+const WAKE_PREROLL_SPEECH_MARGIN_DB: f32 = 4.5;
+const WAKE_PREROLL_MIN_SPEECH_DBFS: f32 = -45.0;
 /// Initial frames (`3 × 20 ms = 60 ms`) after `reset()` kept in the pre-roll ring before
 /// pre-speech onset unlocking, matching `WakeVadGate` so `earshot` GRU cold-start never leaks
 /// noise while real speech at `t=0` is preserved in the `320 ms` ring and flushed intact.
@@ -807,6 +821,8 @@ enum ListeningAudioGate {
         warmup_remaining: usize,
         preroll: VecDeque<CaptureFrame>,
         preroll_cap: usize,
+        has_wake_preroll: bool,
+        last_noise_floor_dbfs: f32,
     },
     UnconfirmedTransient {
         trailing_nonspeech: usize,
@@ -837,6 +853,8 @@ impl ListeningAudioGate {
             warmup_remaining: PRE_SPEECH_WARMUP_FRAMES,
             preroll: VecDeque::with_capacity(PRE_SPEECH_PREROLL_FRAMES),
             preroll_cap: PRE_SPEECH_PREROLL_FRAMES,
+            has_wake_preroll: false,
+            last_noise_floor_dbfs: f32::NEG_INFINITY,
         }
     }
 
@@ -852,10 +870,12 @@ impl ListeningAudioGate {
         if let Self::PreSpeechBuffering {
             preroll,
             preroll_cap,
+            has_wake_preroll,
             ..
         } = self
         {
             *preroll_cap = WAKE_PREROLL_MAX_FRAMES;
+            *has_wake_preroll = true;
             Self::push_ring(preroll, frame, *preroll_cap);
         }
     }
@@ -890,8 +910,15 @@ impl ListeningAudioGate {
 
     fn mark_speech_seen(&mut self, locally_confirmed: bool) -> Vec<CaptureFrame> {
         match self {
-            Self::PreSpeechBuffering { preroll, .. } => {
-                let flushed = preroll.drain(..).collect();
+            Self::PreSpeechBuffering {
+                preroll,
+                has_wake_preroll,
+                last_noise_floor_dbfs,
+                ..
+            } => {
+                let wake = *has_wake_preroll;
+                let floor = *last_noise_floor_dbfs;
+                let flushed = Self::finalize_pre_speech_flush(preroll.drain(..).collect(), wake, floor);
                 *self = Self::SpeechConfirmed {
                     trailing_nonspeech: 0,
                     unambiguous_noise_frames: 0,
@@ -995,6 +1022,51 @@ impl ListeningAudioGate {
         ring.push_back(frame.clone());
     }
 
+    fn trim_wake_preroll(preroll: Vec<CaptureFrame>, noise_floor_dbfs: f32) -> Vec<CaptureFrame> {
+        if preroll.len() <= WAKE_PREROLL_LEAD_IN_FRAMES {
+            return preroll;
+        }
+        let speech_thr = if noise_floor_dbfs.is_finite() {
+            (noise_floor_dbfs + WAKE_PREROLL_SPEECH_MARGIN_DB).max(WAKE_PREROLL_MIN_SPEECH_DBFS)
+        } else {
+            WAKE_PREROLL_MIN_SPEECH_DBFS
+        };
+        let voiced = |f: &CaptureFrame| f.level.rms_dbfs.is_finite() && f.level.rms_dbfs >= speech_thr;
+        // Walk backwards from speech onset: keep any connected trailing command speech (e.g.
+        // warmup frames or zero-pause "Hey Quack what time is it"), then measure the preceding
+        // unvoiced silence valley.
+        let mut i = preroll.len();
+        while i > 0 && voiced(&preroll[i - 1]) {
+            i -= 1;
+        }
+        let sil_end = i;
+        while i > 0 && !voiced(&preroll[i - 1]) {
+            i -= 1;
+        }
+        let sil_len = sil_end - i;
+        if sil_len >= WAKE_PREROLL_SILENCE_VALLEY_FRAMES {
+            // Strip stale wake-word audio (or excess pre-command dead air) before the >= 140 ms
+            // silence valley while keeping up to 160 ms of clean lead-in right before speech.
+            let cut = i.max(sil_end.saturating_sub(WAKE_PREROLL_LEAD_IN_FRAMES));
+            return preroll.into_iter().skip(cut).collect();
+        }
+        preroll
+    }
+
+    fn finalize_pre_speech_flush(
+        preroll: Vec<CaptureFrame>,
+        has_wake_preroll: bool,
+        noise_floor_dbfs: f32,
+    ) -> Vec<CaptureFrame> {
+        let mut flushed = if has_wake_preroll {
+            Self::trim_wake_preroll(preroll, noise_floor_dbfs)
+        } else {
+            preroll
+        };
+        Self::apply_edge_fade_in(&mut flushed);
+        flushed
+    }
+
     fn flush_or_raw(flushed: Vec<CaptureFrame>) -> ListeningGateOutput {
         if flushed.is_empty() {
             ListeningGateOutput::Raw
@@ -1020,14 +1092,22 @@ impl ListeningAudioGate {
                 warmup_remaining,
                 preroll,
                 preroll_cap,
+                has_wake_preroll,
+                last_noise_floor_dbfs,
             } => {
+                *last_noise_floor_dbfs = noise_floor_dbfs;
                 if *warmup_remaining > 0 {
                     *warmup_remaining -= 1;
                     Self::push_ring(preroll, frame, *preroll_cap);
                     return ListeningGateOutput::Zeroed(Self::zero_frame_like(frame));
                 }
                 if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
-                    let flushed: Vec<CaptureFrame> = preroll.drain(..).collect();
+                    let wake = *has_wake_preroll;
+                    let flushed = Self::finalize_pre_speech_flush(
+                        preroll.drain(..).collect(),
+                        wake,
+                        noise_floor_dbfs,
+                    );
                     *self = Self::SpeechConfirmed {
                         trailing_nonspeech: 0,
                         unambiguous_noise_frames: 0,
@@ -1037,7 +1117,12 @@ impl ListeningAudioGate {
                 }
                 let onset_detected = update.voice_active || update.sustained_speech_ms > 0;
                 if onset_detected {
-                    let flushed: Vec<CaptureFrame> = preroll.drain(..).collect();
+                    let wake = *has_wake_preroll;
+                    let flushed = Self::finalize_pre_speech_flush(
+                        preroll.drain(..).collect(),
+                        wake,
+                        noise_floor_dbfs,
+                    );
                     *self = Self::UnconfirmedTransient {
                         trailing_nonspeech: 0,
                         rearm_preroll: VecDeque::with_capacity(PRE_SPEECH_PREROLL_FRAMES),
@@ -1077,6 +1162,8 @@ impl ListeningAudioGate {
                     warmup_remaining: 0,
                     preroll,
                     preroll_cap: PRE_SPEECH_PREROLL_FRAMES,
+                    has_wake_preroll: false,
+                    last_noise_floor_dbfs: noise_floor_dbfs,
                 };
                 ListeningGateOutput::Zeroed(Self::zero_frame_like(frame))
             }
@@ -11608,8 +11695,107 @@ mod tests {
                 assert_eq!(flushed.len(), 28 + PRE_SPEECH_WARMUP_FRAMES);
                 assert_eq!(flushed.first().unwrap().index, 0);
                 assert_eq!(flushed.last().unwrap().index, 30);
+                // Smooth 8 ms cosine fade-in prevents a hard digital step from 0i16 silence.
+                assert_eq!(flushed[0].samples[0], 0);
+                assert_eq!(flushed[0].samples[EDGE_FADE_IN_SAMPLES], 1200);
             }
             other => panic!("expected full 28-frame wake pre-roll + warmup flush, got {other:?}"),
+        }
+
+        // (a4) Post-wake pause (>= 140 ms unvoiced silence valley between "Hey Quack" and
+        //      command onset) strips stale wake-word frames while preserving up to 160 ms of
+        //      quiet lead-in plus any trailing command warmup frames.
+        let mut pause_gate = ListeningAudioGate::new();
+        let office_floor_dbfs = -60.0;
+        let quiet_pause_amp: i16 = 30; // ~ -61 dBFS
+        let unvoiced = audio::VadFrameUpdate {
+            peak_prob: 0.05,
+            voice_active: false,
+            sustained_speech_ms: 0,
+            ..Default::default()
+        };
+        // 18 frames of "Hey Quack" (indices 0..18) + 10 frames (200 ms) of post-wake silence (18..28).
+        for idx in 0..18u64 {
+            pause_gate.push_wake_preroll(&mk_frame(idx, 3500));
+        }
+        for idx in 18..28u64 {
+            pause_gate.push_wake_preroll(&mk_frame(idx, quiet_pause_amp));
+        }
+        // 3 warmup frames: 1 more quiet frame (28) + 2 command opening frames (29..31).
+        assert!(matches!(
+            pause_gate.process_with_noise_floor(&mk_frame(28, quiet_pause_amp), unvoiced, false, office_floor_dbfs),
+            ListeningGateOutput::Zeroed(_)
+        ));
+        for idx in 29..31u64 {
+            assert!(matches!(
+                pause_gate.process_with_noise_floor(&mk_frame(idx, 3600), voiced, true, office_floor_dbfs),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        match pause_gate.process_with_noise_floor(&mk_frame(31, 4000), voiced, true, office_floor_dbfs) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                // Silence valley spans 18..=28 (11 frames >= 7). Keep last 8 quiet frames (21..=28)
+                // + 2 command warmup frames (29..=30) = 10 frames; all "Hey Quack" frames (0..18) stripped!
+                assert_eq!(flushed.len(), WAKE_PREROLL_LEAD_IN_FRAMES + 2);
+                assert_eq!(flushed.first().unwrap().index, 21);
+                assert_eq!(flushed.last().unwrap().index, 30);
+                assert_eq!(flushed[0].samples[0], 0);
+            }
+            other => panic!("expected silence-valley trimmed wake pre-roll, got {other:?}"),
+        }
+
+        // (a5) Exact 140 ms (7-frame) boundary pause excludes the final wake frame cleanly.
+        let mut exact_valley_gate = ListeningAudioGate::new();
+        for idx in 0..21u64 {
+            exact_valley_gate.push_wake_preroll(&mk_frame(idx, 3500));
+        }
+        for idx in 21..28u64 {
+            exact_valley_gate.push_wake_preroll(&mk_frame(idx, quiet_pause_amp));
+        }
+        for idx in 28..(28 + PRE_SPEECH_WARMUP_FRAMES as u64) {
+            let _ = exact_valley_gate.process_with_noise_floor(
+                &mk_frame(idx, 3800),
+                voiced,
+                true,
+                office_floor_dbfs,
+            );
+        }
+        match exact_valley_gate.process_with_noise_floor(&mk_frame(31, 4000), voiced, true, office_floor_dbfs) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                assert_eq!(flushed.len(), WAKE_PREROLL_SILENCE_VALLEY_FRAMES + PRE_SPEECH_WARMUP_FRAMES);
+                assert_eq!(flushed.first().unwrap().index, 21, "must never leak final wake frame (20)");
+                assert_eq!(flushed.last().unwrap().index, 30);
+            }
+            other => panic!("expected exact 7-frame valley trim, got {other:?}"),
+        }
+
+        // (a6) Short inter-syllable dip (< 140 ms, e.g. 5 frames = 100 ms) inside a continuous
+        //      zero-pause command ("Hey Quack what time is it") keeps all pre-roll intact.
+        let mut zero_pause_dip_gate = ListeningAudioGate::new();
+        for idx in 0..16u64 {
+            zero_pause_dip_gate.push_wake_preroll(&mk_frame(idx, 3500));
+        }
+        for idx in 16..21u64 {
+            zero_pause_dip_gate.push_wake_preroll(&mk_frame(idx, quiet_pause_amp));
+        }
+        for idx in 21..28u64 {
+            zero_pause_dip_gate.push_wake_preroll(&mk_frame(idx, 3600));
+        }
+        for idx in 28..(28 + PRE_SPEECH_WARMUP_FRAMES as u64) {
+            let _ = zero_pause_dip_gate.process_with_noise_floor(
+                &mk_frame(idx, 3800),
+                voiced,
+                true,
+                office_floor_dbfs,
+            );
+        }
+        match zero_pause_dip_gate.process_with_noise_floor(&mk_frame(31, 4000), voiced, true, office_floor_dbfs) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                assert_eq!(flushed.len(), 28 + PRE_SPEECH_WARMUP_FRAMES);
+                assert_eq!(flushed.first().unwrap().index, 0);
+                assert_eq!(flushed.last().unwrap().index, 30);
+            }
+            other => panic!("expected zero-pause command with 100 ms dip to stay intact, got {other:?}"),
         }
 
         // (c) Mid-tail resumed speech inside 760 ms correction window flushes

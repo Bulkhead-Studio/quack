@@ -113,6 +113,11 @@ impl PcmUplinkBatcher {
         self.buf.len()
     }
 
+    /// Configured batch threshold in bytes (`0` when batching is disabled).
+    pub fn target_bytes(&self) -> usize {
+        self.target_bytes
+    }
+
     /// Drop anything buffered (e.g. on barge-in / cancel).
     pub fn clear(&mut self) {
         self.buf.clear();

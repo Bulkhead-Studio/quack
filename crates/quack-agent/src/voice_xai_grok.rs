@@ -56,6 +56,12 @@ const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 /// Minimum 16 kHz mono PCM16 bytes (100 ms) required by Realtime `input_audio_buffer.commit`.
 const MIN_COMMIT_PCM16_BYTES: usize = 3_200;
+/// Maximum 16 kHz mono PCM16 bytes per `input_audio_buffer.append` frame (`40 ms`, matching
+/// `DEFAULT_UPLINK_BATCH_MS`). Slicing larger cold-connect backlog bursts (`16 KB` / `500 ms`)
+/// into `40 ms` WebSocket frames prevents Grok `server_vad` / `grok-transcribe` from shifting
+/// `audio_start_ms` or corrupting short Hebrew Turn-1 commands.
+const MAX_GROK_APPEND_PCM_BYTES: usize =
+    DEFAULT_UPLINK_BATCH_MS as usize * crate::voice::PCM16_16K_BYTES_PER_MS;
 mod input;
 mod receipt;
 mod sound;
@@ -1096,6 +1102,7 @@ pub struct GrokRealtimeVoiceSession {
     sink: Mutex<WsSink>,
     source: Mutex<WsSource>,
     batcher: Mutex<PcmUplinkBatcher>,
+    max_append_bytes: usize,
     pending_events: Mutex<VecDeque<VoiceEvent>>,
     pending_notify: Notify,
     seen_tool_calls: Mutex<HashSet<String>>,
@@ -1293,11 +1300,14 @@ impl GrokRealtimeVoiceSession {
                 // first `next_event()` call after `connect()` returns so the voice bridge opens
                 // microphone PCM uplink immediately (otherwise all mic frames drop on full channel).
                 queued.push_front(VoiceEvent::SessionReady);
+                let batcher = PcmUplinkBatcher::new(opts.uplink_batch_ms);
+                let max_append_bytes = MAX_GROK_APPEND_PCM_BYTES.max(batcher.target_bytes());
                 Ok((
                     Self {
                         sink: Mutex::new(sink),
                         source: Mutex::new(source),
-                        batcher: Mutex::new(PcmUplinkBatcher::new(opts.uplink_batch_ms)),
+                        batcher: Mutex::new(batcher),
+                        max_append_bytes,
                         pending_events: Mutex::new(queued),
                         pending_notify: Notify::new(),
                         seen_tool_calls: Mutex::new(seen_tools),
@@ -1437,12 +1447,31 @@ impl GrokRealtimeVoiceSession {
     }
 
     async fn send_pcm_chunk(&self, pcm_bytes: &[u8]) -> Result<(), String> {
-        let b64 = BASE64_STANDARD.encode(pcm_bytes);
-        self.send_json(&json!({
-            "type": "input_audio_buffer.append",
-            "audio": b64,
-        }))
-        .await?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("Grok Voice session is closed".into());
+        }
+        if pcm_bytes.is_empty() {
+            return Ok(());
+        }
+        let chunk_limit = self.max_append_bytes;
+        let mut sink = self.sink.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("Grok Voice session is closed".into());
+        }
+        for slice in pcm_bytes.chunks(chunk_limit) {
+            let b64 = BASE64_STANDARD.encode(slice);
+            let frame = json!({
+                "type": "input_audio_buffer.append",
+                "audio": b64,
+            })
+            .to_string();
+            sink.feed(Message::Text(frame.into()))
+                .await
+                .map_err(|e| format!("Grok WebSocket send error: {e}"))?;
+        }
+        sink.flush()
+            .await
+            .map_err(|e| format!("Grok WebSocket flush error: {e}"))?;
         self.audio_bytes_since_commit
             .fetch_add(pcm_bytes.len(), Ordering::AcqRel);
         Ok(())
@@ -5938,13 +5967,87 @@ mod tests {
         assert_eq!(
             frames,
             [
+                // 3,840 B sliced into 3 x 1,280 B (40 ms)
                 "input_audio_buffer.append",
                 "input_audio_buffer.append",
+                "input_audio_buffer.append",
+                // 2,560 B sliced into 2 x 1,280 B (40 ms)
+                "input_audio_buffer.append",
+                "input_audio_buffer.append",
+                // 640 B buffered tail flushed before rescue commit
                 "input_audio_buffer.append",
                 "input_audio_buffer.commit",
+                // 3,840 B sliced into 3 x 1,280 B (40 ms)
+                "input_audio_buffer.append",
+                "input_audio_buffer.append",
                 "input_audio_buffer.append",
             ],
-            "server_vad EOS rescue must skip unconfirmed noise and commit open stalled speech once without sending response.create"
+            "server_vad EOS rescue must slice bursts into 40 ms appends, skip unconfirmed noise, and commit open stalled speech once without sending response.create"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grok_cold_connect_burst_slices_into_40ms_append_frames_preserving_bytes() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let decoded_chunks: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let decoded_srv = Arc::clone(&decoded_chunks);
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    && v.get("type").and_then(Value::as_str) == Some("input_audio_buffer.append")
+                    && let Some(b64) = v.get("audio").and_then(Value::as_str)
+                {
+                    let pcm = BASE64_STANDARD.decode(b64).unwrap();
+                    decoded_srv.lock().unwrap().push(pcm);
+                }
+            }
+        });
+
+        let cfg = VoiceSessionConfig {
+            model: DEFAULT_XAI_LIVE_MODEL.into(),
+            system_instruction: "test".into(),
+            voice: DEFAULT_XAI_LIVE_VOICE.into(),
+            tools: vec![],
+            manual_vad: false,
+        };
+        let session = GrokRealtimeVoiceSession::connect_with_client_secret(
+            &format!("ws://{addr}"),
+            "test-secret",
+            cfg,
+            XaiVoiceConnectOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(next_ev(&session).await, VoiceEvent::SessionReady));
+
+        // Send a 16,000 B (500 ms) cold-connect burst with distinct sample values.
+        let mut burst = Vec::with_capacity(16_000);
+        for i in 0..8_000u16 {
+            burst.extend_from_slice(&i.to_le_bytes());
+        }
+        session.send_pcm16_16k(&burst).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.close().await.unwrap();
+        server.await.unwrap();
+
+        let chunks = decoded_chunks.lock().unwrap();
+        assert_eq!(chunks.len(), 13, "16,000 B must slice into 12 x 1,280 B + 1 x 640 B");
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.len() <= MAX_GROK_APPEND_PCM_BYTES && c.len() % 2 == 0),
+            "every append frame must be whole PCM16 samples <= 1,280 B (40 ms)"
+        );
+        assert_eq!(
+            chunks.concat(),
+            burst,
+            "sliced append frames must reconstruct the cold-connect burst byte-for-byte"
         );
     }
 
