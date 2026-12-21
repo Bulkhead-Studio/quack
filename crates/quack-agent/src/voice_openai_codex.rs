@@ -4574,8 +4574,10 @@ async fn run_webrtc_pump(
             && last_seen_interrupt_epoch == interrupt_epoch.load(Ordering::Acquire)
             && let Some((wire_del_id, spoken, _)) = pending_speak_after_muted_turn.take()
         {
-            let forced_over_open_muted_turn =
-                assistant_turn_open || suppressed_direct_audio_in_turn;
+            let forced_over_open_muted_turn = assistant_turn_open
+                || suppressed_direct_audio_in_turn
+                || downlink_gate.load(Ordering::Acquire)
+                    == DownlinkGateState::DiscardingInterruptedResponse as u8;
             downlink_gate.store(DownlinkGateState::Open as u8, Ordering::Release);
             assistant_turn_open = false;
             assistant_turn_closed_since_user = false;

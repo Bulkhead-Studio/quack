@@ -752,6 +752,18 @@ def analyze_pcm16_dsp(
             else:
                 break
 
+    tail_200_max_20ms_ratio = 0.0
+    if rms > 1.0:
+        win_20 = max(1, int(round(sample_rate * 0.02)))
+        tail_lo = max(0, n - int(round(sample_rate * 0.20)))
+        for lo in range(tail_lo, max(tail_lo + 1, n - win_20 + 1), max(1, win_20 // 2)):
+            hi = min(n, lo + win_20)
+            seg = samples[lo:hi]
+            r = math.sqrt(sum(s * s for s in seg) / len(seg)) / rms
+            if r > tail_200_max_20ms_ratio:
+                tail_200_max_20ms_ratio = r
+    tail_200_max_20ms_ratio = round(tail_200_max_20ms_ratio, 3)
+
     issues: list[str] = []
     if enforce_pack_bounds:
         cid = pack_id.strip().lower()
@@ -760,6 +772,8 @@ def analyze_pcm16_dsp(
             and end_180ms_ratio < 0.35
             and end_200_ratio < 0.35
             and quiet_tail_ms >= 80
+            and end_400_200_ratio < 0.92
+            and tail_200_max_20ms_ratio < 0.65
         )
         if first_2ms_peak >= 300:
             issues.append(f"start_click (first_2ms_peak={first_2ms_peak} >= 300)")
@@ -2850,6 +2864,17 @@ def run_self_test() -> dict[str, Any]:
         enforce_pack_bounds=True,
         pack_id="rain",
     )
+    # Negative control 7: steady rain cliff + 80 ms silence + 20 ms full-level restart burst + 100 ms silence
+    rain_restart = list(rain_36[: int(sr * 3.40)])
+    rain_restart.extend([0.0] * int(sr * 0.08))
+    rain_restart.extend(rain_36[int(sr * 3.48) : int(sr * 3.50)])
+    rain_restart.extend([0.0] * int(sr * 0.10))
+    st_rain_restart = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(rain_restart, fade_out_s=0.0, power=2.0)),
+        sample_rate=sr,
+        enforce_pack_bounds=True,
+        pack_id="rain",
+    )
     checks.append(
         {
             "id": "abrupt_prefade_cut_rejects_chops_and_passes_natural_and_long_fades",
@@ -2869,7 +2894,9 @@ def run_self_test() -> dict[str, Any]:
             and st_dog_nat["dsp_ok"]
             and st_smooth_long["dsp_ok"]
             and st_rain_smooth["dsp_ok"]
-            and (not st_rain_chop["dsp_ok"]),
+            and (not st_rain_chop["dsp_ok"])
+            and (not st_rain_restart["dsp_ok"])
+            and any("abrupt_prefade_cut" in x for x in st_rain_restart["dsp_issues"]),
             "details": (
                 f"guitar_pf={st_guitar_chop['prefade_ratio']}/qt={st_guitar_chop['quiet_tail_ms']}, "
                 f"drums_lpk={st_drums_chop['late_spike_ratio']}/qt={st_drums_chop['quiet_tail_ms']}, "
@@ -2878,7 +2905,7 @@ def run_self_test() -> dict[str, Any]:
                 f"short_eof_end180={st_short_eof_burst['end_180ms_ratio']}/lpk={st_short_eof_burst['late_spike_ratio']}, "
                 f"dog_nat_ok={st_dog_nat['dsp_ok']}/qt={st_dog_nat['quiet_tail_ms']}, "
                 f"smooth_long_ok={st_smooth_long['dsp_ok']}/pf={st_smooth_long['prefade_ratio']}/qt={st_smooth_long['quiet_tail_ms']}, "
-                f"rain_smooth_ok={st_rain_smooth['dsp_ok']}, rain_chop_ok={st_rain_chop['dsp_ok']}"
+                f"rain_smooth_ok={st_rain_smooth['dsp_ok']}, rain_chop_ok={st_rain_chop['dsp_ok']}, rain_restart_ok={st_rain_restart['dsp_ok']}"
             ),
         }
     )

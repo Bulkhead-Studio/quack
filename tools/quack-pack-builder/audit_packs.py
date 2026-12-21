@@ -784,6 +784,18 @@ def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
             else:
                 break
 
+    tail_200_max_20ms_ratio = 0.0
+    if rms > 1.0:
+        win_20 = max(1, int(round(sr * 0.02)))
+        tail_lo = max(0, n - int(round(sr * 0.20)))
+        for lo in range(tail_lo, max(tail_lo + 1, n - win_20 + 1), max(1, win_20 // 2)):
+            hi = min(n, lo + win_20)
+            seg = samples[lo:hi]
+            r = math.sqrt(sum(s * s for s in seg) / len(seg)) / rms
+            if r > tail_200_max_20ms_ratio:
+                tail_200_max_20ms_ratio = r
+    tail_200_max_20ms_ratio = round(tail_200_max_20ms_ratio, 3)
+
     issues: list[str] = []
     cid = pack_id.strip().lower()
     smooth_ambient_fade = (
@@ -791,6 +803,8 @@ def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
         and end_180ms_ratio < 0.35
         and end_200_ratio < 0.35
         and quiet_tail_ms >= 80
+        and end_400_200_ratio < 0.92
+        and tail_200_max_20ms_ratio < 0.65
     )
     if first_2ms_peak >= 300:
         issues.append(f"start click ({first_2ms_peak} counts >= 300)")
@@ -1842,8 +1856,16 @@ def run_self_test() -> int:
         rain_vals = [0.22 * rain_rng.uniform(-1.0, 1.0) for _ in range(int(sr * 3.6))]
         w_rain_smooth = Path(td) / "rain_smooth.wav"
         w_rain_chop = Path(td) / "rain_chop.wav"
+        w_rain_restart = Path(td) / "rain_restart.wav"
         _write_wav(w_rain_smooth, rain_vals, fade_out_s=0.42, power=2.0)
         _write_wav(w_rain_chop, rain_vals, fade_out_s=0.0, power=2.0)
+        rain_restart_vals = (
+            list(rain_vals[: int(sr * 3.40)])
+            + ([0.0] * int(sr * 0.08))
+            + list(rain_vals[int(sr * 3.48) : int(sr * 3.50)])
+            + ([0.0] * int(sr * 0.10))
+        )
+        _write_wav(w_rain_restart, rain_restart_vals, fade_out_s=0.0, power=2.0)
         st_gc = analyze_audio_dsp(w_guitar_chop, pack_id="guitar")
         st_dc = analyze_audio_dsp(w_drums_chop, pack_id="drums")
         st_cc = analyze_audio_dsp(w_cow_chop, pack_id="cow")
@@ -1853,6 +1875,7 @@ def run_self_test() -> int:
         st_seof = analyze_audio_dsp(w_short_eof, pack_id="dog")
         st_rs = analyze_audio_dsp(w_rain_smooth, pack_id="rain")
         st_rc = analyze_audio_dsp(w_rain_chop, pack_id="rain")
+        st_rr = analyze_audio_dsp(w_rain_restart, pack_id="rain")
         checks.append(
             (
                 "dsp_prefade_cutoff_catches_chops_and_passes_natural_endings",
@@ -1870,11 +1893,13 @@ def run_self_test() -> int:
                 and st_dogn["dsp_ok"]
                 and st_sl["dsp_ok"]
                 and st_rs["dsp_ok"]
-                and (not st_rc["dsp_ok"]),
+                and (not st_rc["dsp_ok"])
+                and (not st_rr["dsp_ok"])
+                and any("abrupt_prefade_cut" in x for x in st_rr["dsp_issues"]),
                 f"guitar={st_gc['dsp_issues']}, drums={st_dc['dsp_issues']}, cow={st_cc['dsp_issues']}, "
                 f"dog_chop={st_dogc['dsp_issues']}, short_eof={st_seof['dsp_issues']}, "
                 f"dog_nat_ok={st_dogn['dsp_ok']}, smooth_long_ok={st_sl['dsp_ok']}, "
-                f"rain_smooth_ok={st_rs['dsp_ok']}, rain_chop_ok={st_rc['dsp_ok']}",
+                f"rain_smooth_ok={st_rs['dsp_ok']}, rain_chop_ok={st_rc['dsp_ok']}, rain_restart_ok={st_rr['dsp_ok']}",
             )
         )
 
@@ -1938,7 +1963,7 @@ def run_self_test() -> int:
             ssrf_blocked = False
         except ValueError:
             pass
-    # Redirect handler must reject hop to non-allowlisted / loopback target.
+    # Redirect handler must reject hop to non-allowlisted / loopback target or mismatched Freesound preview ID.
     redir_handler = bp._ValidatedRedirectHandler(allowed_hosts=bp.REMASTER_SOURCE_HOSTS)
     redir_req = urllib.request.Request("https://freesound.org/s/123/")
     redir_blocked = False
@@ -1946,33 +1971,101 @@ def run_self_test() -> int:
         redir_handler.redirect_request(redir_req, None, 302, "Found", {}, "https://127.0.0.1/internal")
     except ValueError:
         redir_blocked = True
-    # Freesound HTML parser rejects sidebar wrong-ID previews, blocked IDs, CC-BY-NC, and spoken titles,
-    # while accepting exact-ID CC0 previews.
+    fs_redir_handler = bp._ValidatedRedirectHandler(
+        allowed_hosts=bp.REMASTER_DOWNLOAD_HOSTS,
+        expected_path_re=bp._freesound_preview_path_re("123456"),
+    )
+    fs_redir_req = urllib.request.Request("https://cdn.freesound.org/previews/123/123456_7-hq.ogg")
+    fs_redir_wrong_id_blocked = False
+    try:
+        fs_redir_handler.redirect_request(
+            fs_redir_req, None, 302, "Found", {}, "https://cdn.freesound.org/previews/999/999999_1-hq.ogg"
+        )
+    except ValueError:
+        fs_redir_wrong_id_blocked = True
+    # Freesound API parser rejects query-spoofed mismatched preview IDs.
+    fs_api_spoof = bp._parse_freesound_api_candidate(
+        {
+            "id": 123456,
+            "name": "Dog bark",
+            "username": "fieldrec",
+            "license": "http://creativecommons.org/publicdomain/zero/1.0/",
+            "previews": {
+                "preview-hq-ogg": "https://cdn.freesound.org/previews/999/999999_1-hq.ogg?ref=/123456_7"
+            },
+            "tags": ["dog"],
+            "description": "real dog",
+        },
+        "123456",
+    )
+    # Freesound HTML parser rejects sidebar wrong-ID previews, blocked IDs, CC-BY-NC, apostrophe-containing
+    # imitation descriptions, conflicting licenses without rel="license", and missing verified author,
+    # while accepting exact-ID CC0 previews with verified author.
     fs_wrong_id = bp._parse_freesound_html_candidate(
-        '<title>Dog bark</title><a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        '<title>Dog bark</title><link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
+        '<a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
         'https://cdn.freesound.org/previews/999/999999_1-hq.ogg',
         "123456",
-        "https://freesound.org/people/u/sounds/123456/",
+        "https://freesound.org/people/fieldrec/sounds/123456/",
     )
     fs_nc = bp._parse_freesound_html_candidate(
-        '<title>Dog bark</title><a href="https://creativecommons.org/licenses/by-nc/4.0/">NC</a>'
+        '<title>Dog bark</title><link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
+        '<a rel="license" href="https://creativecommons.org/licenses/by-nc/4.0/">NC</a>'
         'https://cdn.freesound.org/previews/123/123456_1-hq.ogg',
         "123456",
-        "https://freesound.org/people/u/sounds/123456/",
+        "https://freesound.org/people/fieldrec/sounds/123456/",
+    )
+    fs_apostrophe_imitation = bp._parse_freesound_html_candidate(
+        '<title>Dog</title><meta name="description" content="It\'s a human imitation of a dog">'
+        '<link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
+        '<a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        'https://cdn.freesound.org/previews/123/123456_7-hq.ogg',
+        "123456",
+        "https://freesound.org/people/fieldrec/sounds/123456/",
+    )
+    fs_no_author = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        'https://cdn.freesound.org/previews/123/123456_7-hq.ogg',
+        "123456",
+        "https://freesound.org/s/123456/",
+    )
+    fs_conflict_lic = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
+        '<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        '<a href="https://creativecommons.org/licenses/by/4.0/">CC-BY</a>'
+        'https://cdn.freesound.org/previews/123/123456_7-hq.ogg',
+        "123456",
+        "https://freesound.org/people/fieldrec/sounds/123456/",
     )
     fs_blocked_id = bp._parse_freesound_html_candidate(
-        '<title>Sheep</title><a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        '<title>Sheep</title><link rel="canonical" href="https://freesound.org/people/u/sounds/171151/">'
+        '<a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
         'https://cdn.freesound.org/previews/171/171151_1-hq.ogg',
         "171151",
         "https://freesound.org/people/u/sounds/171151/",
     )
     fs_ok = bp._parse_freesound_html_candidate(
-        '<title>Dog bark</title><a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        '<title>Dog bark</title><link rel="canonical" href="https://freesound.org/people/fieldrec/sounds/123456/">'
+        '<a rel="license" href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
         'https://cdn.freesound.org/previews/999/999999_1-lq.ogg '
         'https://cdn.freesound.org/previews/123/123456_7-lq.ogg',
         "123456",
-        "https://freesound.org/people/u/sounds/123456/",
+        "https://freesound.org/people/fieldrec/sounds/123456/",
     )
+    # ATTRIBUTION.md sync updates author & license when remastering updates take metadata.
+    with tempfile.TemporaryDirectory(prefix="quack-attr-test-") as td_attr:
+        ap_file = Path(td_attr) / "ATTRIBUTION.md"
+        ap_file.write_text(
+            "# Attribution\n\n## Audio Takes\n\n"
+            "- `takes/take_1.ogg` — **OldAuthor** (CC0-1.0, via freesound): https://freesound.org/s/123456/\n",
+            encoding="utf-8",
+        )
+        bp._patch_attribution_md_takes(
+            ap_file,
+            [{"file": "takes/take_1.ogg", "author": "OldAuthor", "license": "CC0-1.0", "source": "freesound", "source_url": "https://freesound.org/s/123456/"}],
+            {"takes/take_1.ogg": {"author": "NewAuthor", "license": "CC-BY-4.0"}},
+        )
+        attr_updated = ap_file.read_text(encoding="utf-8")
     # Wikimedia imageinfo parser rejects CC-BY-NC & spoken pronunciation entries, accepts open audio.
     wm_nc = bp._parse_wikimedia_imageinfo_candidate(
         {
@@ -2019,13 +2112,21 @@ def run_self_test() -> int:
             "remaster_ssrf_provenance_license_and_empty_pcm_safety",
             ssrf_blocked
             and redir_blocked
+            and fs_redir_wrong_id_blocked
+            and fs_api_spoof is None
             and fs_wrong_id is None
             and fs_nc is None
+            and fs_apostrophe_imitation is None
+            and fs_no_author is None
+            and fs_conflict_lic is None
             and fs_blocked_id is None
             and fs_ok == {
                 "url": "https://cdn.freesound.org/previews/123/123456_7-hq.ogg",
                 "license": "CC0-1.0",
+                "author": "fieldrec",
+                "sound_id": "123456",
             }
+            and "**NewAuthor** (CC-BY-4.0, via freesound)" in attr_updated
             and wm_nc is None
             and wm_ok == {
                 "url": "https://upload.wikimedia.org/wikipedia/commons/a/a1/Dog_bark.ogg",
@@ -2035,7 +2136,7 @@ def run_self_test() -> int:
             and empty_st["abrupt_prefade_cut"] is False
             and empty_st["prefade_ratio"] == 0.0
             and empty_st["quiet_tail_ms"] == 0,
-            f"ssrf={ssrf_blocked}, redir={redir_blocked}, fs_ok={fs_ok}, wm_ok={wm_ok}, empty_cut={empty_st['abrupt_prefade_cut']}",
+            f"ssrf={ssrf_blocked}, redir={redir_blocked}, fs_redir_id={fs_redir_wrong_id_blocked}, fs_ok={fs_ok}, wm_ok={wm_ok}, empty_cut={empty_st['abrupt_prefade_cut']}",
         )
     )
 

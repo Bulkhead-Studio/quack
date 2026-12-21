@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from html.parser import HTMLParser
 import io
 import ipaddress
 import json
@@ -397,8 +398,9 @@ def _validate_remote_url(
     url: str,
     *,
     allowed_hosts: frozenset[str] | None = None,
+    expected_path_re: re.Pattern[str] | None = None,
 ) -> urllib.parse.SplitResult:
-    """Enforce strict HTTPS authority validation (zero SSRF, zero non-HTTPS/IP/local targets)."""
+    """Enforce strict HTTPS authority and optional path validation (zero SSRF)."""
     parsed = urllib.parse.urlsplit((url or "").strip())
     if parsed.scheme != "https":
         raise ValueError(f"refusing non-HTTPS URL scheme: {parsed.scheme!r}")
@@ -422,6 +424,8 @@ def _validate_remote_url(
         raise ValueError(f"refusing local/internal host: {host}")
     if allowed_hosts is not None and host not in allowed_hosts:
         raise ValueError(f"host {host!r} not in allowlist {sorted(allowed_hosts)}")
+    if expected_path_re is not None and not expected_path_re.fullmatch(parsed.path):
+        raise ValueError(f"path {parsed.path!r} does not match expected pattern {expected_path_re.pattern!r}")
     return parsed
 
 
@@ -430,10 +434,12 @@ class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
         self,
         *,
         allowed_hosts: frozenset[str] | None = None,
+        expected_path_re: re.Pattern[str] | None = None,
         max_redirects: int = 5,
     ) -> None:
         super().__init__()
         self._allowed_hosts = allowed_hosts
+        self._expected_path_re = expected_path_re
         self._max_redirects = max_redirects
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -443,7 +449,11 @@ class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
                 newurl, code, f"too many redirects (>{self._max_redirects})", headers, fp
             )
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_remote_url(resolved, allowed_hosts=self._allowed_hosts)
+        _validate_remote_url(
+            resolved,
+            allowed_hosts=self._allowed_hosts,
+            expected_path_re=self._expected_path_re,
+        )
         next_req = super().redirect_request(req, fp, code, msg, headers, resolved)
         if next_req is not None:
             setattr(next_req, "_quack_redirect_hops", hops + 1)
@@ -472,8 +482,9 @@ def http_get_bytes(
     retries: int = 3,
     extra_headers: dict[str, str] | None = None,
     allowed_hosts: frozenset[str] | None = None,
+    expected_path_re: re.Pattern[str] | None = None,
 ) -> bytes:
-    _validate_remote_url(url, allowed_hosts=allowed_hosts)
+    _validate_remote_url(url, allowed_hosts=allowed_hosts, expected_path_re=expected_path_re)
     cache_path = None
     if cache_dir is not None:
         h = hashlib.sha256(url.encode("utf-8")).hexdigest()
@@ -486,7 +497,11 @@ def http_get_bytes(
         headers.update(extra_headers)
 
     opener = urllib.request.build_opener(
-        _ValidatedRedirectHandler(allowed_hosts=allowed_hosts, max_redirects=5)
+        _ValidatedRedirectHandler(
+            allowed_hosts=allowed_hosts,
+            expected_path_re=expected_path_re,
+            max_redirects=5,
+        )
     )
     last_err: Exception | None = None
     for attempt in range(retries):
@@ -494,7 +509,11 @@ def http_get_bytes(
         req = urllib.request.Request(url, headers=headers)
         try:
             with opener.open(req, timeout=timeout) as resp:
-                _validate_remote_url(resp.geturl(), allowed_hosts=allowed_hosts)
+                _validate_remote_url(
+                    resp.geturl(),
+                    allowed_hosts=allowed_hosts,
+                    expected_path_re=expected_path_re,
+                )
                 cl = resp.headers.get("Content-Length")
                 if cl and cl.isdigit() and int(cl) > max_bytes:
                     raise ValueError(f"response too large: {cl} bytes")
@@ -1482,6 +1501,18 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000, *, pack_id: str = "") -> dict[str
             else:
                 break
 
+    tail_200_max_20ms_ratio = 0.0
+    if rms > 1.0:
+        win_20 = max(1, int(round(sr * 0.02)))
+        tail_lo = max(0, n - int(round(sr * 0.20)))
+        for lo in range(tail_lo, max(tail_lo + 1, n - win_20 + 1), max(1, win_20 // 2)):
+            hi = min(n, lo + win_20)
+            seg = samples[lo:hi]
+            r = math.sqrt(sum(x * x for x in seg) / len(seg)) / rms
+            if r > tail_200_max_20ms_ratio:
+                tail_200_max_20ms_ratio = r
+    tail_200_max_20ms_ratio = round(tail_200_max_20ms_ratio, 3)
+
     duration_ms = int(round(n * 1000.0 / sr))
     cid = pack_id.strip().lower()
     smooth_ambient_fade = (
@@ -1489,6 +1520,8 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000, *, pack_id: str = "") -> dict[str
         and end_180ms_ratio < 0.35
         and end_200_ratio < 0.35
         and quiet_tail_ms >= 80
+        and end_400_200_ratio < 0.92
+        and tail_200_max_20ms_ratio < 0.65
     )
     abrupt_prefade_reason = ""
     if duration_ms >= 1950 and rms > 1.0 and not smooth_ambient_fade:
@@ -3272,58 +3305,250 @@ def _patch_pack_toml_takes(pack_toml_path: Path, updates_by_file: dict[str, dict
     tmp.replace(pack_toml_path)
 
 
+def _freesound_preview_path_re(sound_id: str) -> re.Pattern[str]:
+    return re.compile(rf"^/previews/\d+/{re.escape(sound_id)}_\d+-(?:hq|lq)\.(?:ogg|mp3)$")
+
+
+def _normalize_cc_license_url(raw_lic_url: str) -> str | None:
+    lic_url = (raw_lic_url or "").strip().lower()
+    if "/publicdomain/zero/" in lic_url:
+        cur_norm = "CC0-1.0"
+    elif re.search(r"/licenses/by/([0-9.]+)?", lic_url) and "nc" not in lic_url and "nd" not in lic_url:
+        ver_m = re.search(r"/licenses/by/([0-9.]+)", lic_url)
+        cur_norm = f"CC-BY-{ver_m.group(1) if ver_m else '4.0'}"
+    elif re.search(r"/licenses/by-sa/([0-9.]+)?", lic_url) and "nc" not in lic_url and "nd" not in lic_url:
+        ver_m = re.search(r"/licenses/by-sa/([0-9.]+)", lic_url)
+        cur_norm = f"CC-BY-SA-{ver_m.group(1) if ver_m else '4.0'}"
+    else:
+        return None
+    return cur_norm if is_open_license(cur_norm) else None
+
+
+class _FreesoundPageParser(HTMLParser):
+    """Properly decode HTML metadata/links (handling apostrophes/entities in attributes)."""
+
+    def __init__(self, sound_id: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._sound_id = sound_id
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.meta_texts: list[str] = []
+        self.rel_license_urls: list[str] = []
+        self.all_cc_urls: list[str] = []
+        self.authors: list[str] = []
+
+    def _record_cc(self, url: str, *, is_rel_license: bool = False) -> None:
+        if re.match(
+            r"^https?://creativecommons\.org/(?:publicdomain/zero/[\d.]+|licenses/[a-z0-9+-]+/[\d.]+)/?$",
+            url.strip(),
+            re.IGNORECASE,
+        ):
+            self.all_cc_urls.append(url.strip())
+            if is_rel_license:
+                self.rel_license_urls.append(url.strip())
+
+    def _record_sound_author_from_url(self, url: str) -> None:
+        m = re.search(
+            rf"(?:^|https?://(?:www\.)?freesound\.org)/people/([^/?#]+)/sounds/{re.escape(self._sound_id)}/?(?:$|[?#])",
+            url.strip(),
+            re.IGNORECASE,
+        )
+        if m:
+            user = urllib.parse.unquote(m.group(1)).strip()
+            if user and user not in self.authors:
+                self.authors.append(user)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        amap = {k.lower(): (v or "") for k, v in attrs}
+        if t == "title":
+            self._in_title = True
+        elif t == "meta":
+            name = amap.get("name", "").strip().lower()
+            prop = amap.get("property", "").strip().lower()
+            content = amap.get("content", "").strip()
+            if content and (
+                name in ("description", "keywords", "twitter:title", "twitter:description")
+                or prop in ("og:title", "og:description")
+            ):
+                self.meta_texts.append(content)
+            if content and prop == "og:url":
+                self._record_sound_author_from_url(content)
+        elif t == "link":
+            rels = set(amap.get("rel", "").lower().split())
+            href = amap.get("href", "").strip()
+            if "canonical" in rels and href:
+                self._record_sound_author_from_url(href)
+            if "license" in rels and href:
+                self._record_cc(href, is_rel_license=True)
+        elif t == "a":
+            rels = set(amap.get("rel", "").lower().split())
+            href = amap.get("href", "").strip()
+            if href:
+                self._record_cc(href, is_rel_license=("license" in rels))
+                self._record_sound_author_from_url(href)
+                if "author" in rels:
+                    m_u = re.search(r"/people/([^/?#]+)/?$", href, re.IGNORECASE)
+                    if m_u:
+                        user = urllib.parse.unquote(m_u.group(1)).strip()
+                        if user and user not in self.authors:
+                            self.authors.append(user)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+
+
+def _parse_freesound_api_candidate(
+    item: dict[str, Any], sound_id: str
+) -> dict[str, str] | None:
+    """Validate Freesound API v2 sound payload, license, speech/imitation filters, and exact-ID preview path."""
+    if str(item.get("id") or "") != sound_id or spoken_recording(item):
+        return None
+    lic = str(item.get("license") or "")
+    if not is_open_license(lic):
+        return None
+    title = str(item.get("name") or "")
+    desc = str(item.get("description") or "")
+    tags = " ".join(str(t) for t in (item.get("tags") or []))
+    if has_bad_audio_keyword(f"{title} {desc} {tags}", BAD_AUDIO_KEYWORDS):
+        return None
+    author = str(item.get("username") or "").strip()[:120]
+    if not author:
+        return None
+    previews = item.get("previews") or {}
+    dl_url = str(previews.get("preview-hq-ogg") or previews.get("preview-hq-mp3") or "").strip()
+    if not dl_url:
+        return None
+    path_re = _freesound_preview_path_re(sound_id)
+    try:
+        _validate_remote_url(
+            dl_url,
+            allowed_hosts=REMASTER_DOWNLOAD_HOSTS,
+            expected_path_re=path_re,
+        )
+    except ValueError:
+        return None
+    return {
+        "url": dl_url,
+        "license": normalize_license(lic),
+        "author": author,
+        "sound_id": sound_id,
+    }
+
+
 def _parse_freesound_html_candidate(html: str, sound_id: str, source_url: str) -> dict[str, str] | None:
-    """Validate Freesound sound-page provenance, open license, and exact-ID preview URL."""
+    """Validate Freesound sound-page provenance, open license, verified author, and exact-ID preview URL."""
     if spoken_recording({"id": int(sound_id), "source_url": source_url}):
         return None
-    # Reject if no CC license link is found OR if any CC link on the sound page is non-open (NC/ND/sampling+).
-    lic_matches = re.findall(
+    parser = _FreesoundPageParser(sound_id)
+    parser.feed(html)
+    parser.close()
+
+    # Check every CC link anywhere on the page (raw regex + parsed links) so a non-open CC-BY-NC/ND
+    # license anywhere on the sound page fails closed immediately.
+    raw_cc_urls = re.findall(
         r"https?://creativecommons\.org/(?:publicdomain/zero/[\d.]+|licenses/[a-z0-9+-]+/[\d.]+)/?",
         html,
         re.IGNORECASE,
     )
-    if not lic_matches:
+    all_cc = list(dict.fromkeys([*parser.all_cc_urls, *raw_cc_urls]))
+    if not all_cc:
         return None
-    lic_norm = ""
-    for raw_lic_url in lic_matches:
-        lic_url = raw_lic_url.lower()
-        if "/publicdomain/zero/" in lic_url:
-            cur_norm = "CC0-1.0"
-        elif re.search(r"/licenses/by/([0-9.]+)?", lic_url) and "nc" not in lic_url and "nd" not in lic_url:
-            ver_m = re.search(r"/licenses/by/([0-9.]+)", lic_url)
-            cur_norm = f"CC-BY-{ver_m.group(1) if ver_m else '4.0'}"
-        elif re.search(r"/licenses/by-sa/([0-9.]+)?", lic_url) and "nc" not in lic_url and "nd" not in lic_url:
-            ver_m = re.search(r"/licenses/by-sa/([0-9.]+)", lic_url)
-            cur_norm = f"CC-BY-SA-{ver_m.group(1) if ver_m else '4.0'}"
-        else:
+    normalized_all: set[str] = set()
+    for raw_lic_url in all_cc:
+        cur_norm = _normalize_cc_license_url(raw_lic_url)
+        if not cur_norm:
             return None
-        if not is_open_license(cur_norm):
-            return None
-        if not lic_norm:
-            lic_norm = cur_norm
+        normalized_all.add(cur_norm)
 
-    title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-    desc_m = re.search(
-        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)["\']',
-        html,
-        re.IGNORECASE,
-    )
-    title_txt = strip_html(title_m.group(1)) if title_m else ""
-    desc_txt = strip_html(desc_m.group(1)) if desc_m else ""
-    if spoken_recording({"id": int(sound_id), "name": title_txt, "description": desc_txt, "source_url": source_url}):
-        return None
-    if has_bad_audio_keyword(f"{title_txt} {desc_txt}", BAD_AUDIO_KEYWORDS):
+    if parser.rel_license_urls:
+        rel_norms = {_normalize_cc_license_url(u) for u in parser.rel_license_urls}
+        rel_norms.discard(None)
+        if len(rel_norms) != 1:
+            return None
+        lic_norm = next(iter(rel_norms))
+    elif len(normalized_all) == 1:
+        lic_norm = next(iter(normalized_all))
+    else:
+        # Multiple distinct CC licenses without an authoritative rel="license" link -> fail closed.
         return None
 
-    # Require exact matching Freesound sound_id in preview filename so sidebar/related previews
-    # on the same HTML page can NEVER substitute the manifest recording.
+    # Require positively verified uploader username from the sound page (canonical/author/sound link).
+    if not parser.authors:
+        return None
+    author = re.sub(r"\s+", " ", parser.authors[0]).strip()[:120]
+    if not author:
+        return None
+
+    title_txt = strip_html(" ".join(parser.title_parts))
+    meta_txt = " ".join(strip_html(m) for m in parser.meta_texts)
+    if spoken_recording(
+        {
+            "id": int(sound_id),
+            "name": title_txt,
+            "description": meta_txt,
+            "source_url": source_url,
+        }
+    ):
+        return None
+    if has_bad_audio_keyword(f"{title_txt} {meta_txt}", BAD_AUDIO_KEYWORDS):
+        return None
+
+    # Require exact matching Freesound sound_id in preview filename path so sidebar/related previews
+    # or spoofed query parameters can NEVER substitute the manifest recording.
     exact_pat = rf'https://cdn\.freesound\.org/previews/\d+/{re.escape(sound_id)}_\d+-(?:hq|lq)\.ogg'
     matches = re.findall(exact_pat, html)
     if not matches:
         return None
     chosen = next((u for u in matches if u.endswith("-hq.ogg")), matches[0].replace("-lq.ogg", "-hq.ogg"))
-    _validate_remote_url(chosen, allowed_hosts=REMASTER_DOWNLOAD_HOSTS)
-    return {"url": chosen, "license": lic_norm}
+    path_re = _freesound_preview_path_re(sound_id)
+    _validate_remote_url(
+        chosen,
+        allowed_hosts=REMASTER_DOWNLOAD_HOSTS,
+        expected_path_re=path_re,
+    )
+    return {"url": chosen, "license": lic_norm, "author": author, "sound_id": sound_id}
+
+
+def _patch_attribution_md_takes(
+    attr_path: Path,
+    takes_meta: list[dict[str, Any]],
+    updates_by_file: dict[str, dict[str, Any]],
+) -> None:
+    """Keep ATTRIBUTION.md synchronized when remastering verifies/updates take license or author."""
+    if not attr_path.is_file():
+        return
+    take_by_file = {str(tk.get("file", "")): tk for tk in takes_meta}
+    lines = attr_path.read_text(encoding="utf-8").splitlines()
+    changed = False
+    out_lines: list[str] = []
+    for ln in lines:
+        replaced = False
+        for rel, upd in updates_by_file.items():
+            if ("license" not in upd and "author" not in upd) or f"`{rel}`" not in ln:
+                continue
+            tk = take_by_file.get(rel, {})
+            author = str(upd.get("author") or tk.get("author") or "Open-license contributor")
+            lic = str(upd.get("license") or tk.get("license") or "Open-License")
+            src = str(tk.get("source") or "source")
+            src_url = str(tk.get("source_url") or "")
+            new_ln = f"- `{rel}` — **{author}** ({lic}, via {src}): {src_url}"
+            if new_ln != ln:
+                changed = True
+            out_lines.append(new_ln)
+            replaced = True
+            break
+        if not replaced:
+            out_lines.append(ln)
+    if changed:
+        tmp = attr_path.with_suffix(".md.tmp")
+        tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        tmp.replace(attr_path)
 
 
 def _parse_wikimedia_imageinfo_candidate(data: dict[str, Any], source_url: str) -> dict[str, str] | None:
@@ -3384,26 +3609,7 @@ def _resolve_verified_original_source(source_url: str) -> dict[str, str] | None:
                     extra_headers={"Authorization": f"Token {api_key}"},
                     allowed_hosts=frozenset({"freesound.org"}),
                 )
-                if str(item.get("id") or "") != sound_id or spoken_recording(item):
-                    return None
-                lic = str(item.get("license") or "")
-                if not is_open_license(lic):
-                    return None
-                title = str(item.get("name") or "")
-                desc = str(item.get("description") or "")
-                tags = " ".join(str(t) for t in (item.get("tags") or []))
-                if has_bad_audio_keyword(f"{title} {desc} {tags}", BAD_AUDIO_KEYWORDS):
-                    return None
-                previews = item.get("previews") or {}
-                dl_url = str(previews.get("preview-hq-ogg") or previews.get("preview-hq-mp3") or "")
-                if not dl_url or f"/{sound_id}_" not in dl_url:
-                    return None
-                _validate_remote_url(dl_url, allowed_hosts=REMASTER_DOWNLOAD_HOSTS)
-                out = {"url": dl_url, "license": normalize_license(lic)}
-                author = str(item.get("username") or "").strip()[:120]
-                if author:
-                    out["author"] = author
-                return out
+                return _parse_freesound_api_candidate(item, sound_id)
             canonical_page = f"https://freesound.org/s/{sound_id}/"
             html = http_get_bytes(
                 canonical_page,
@@ -3520,11 +3726,17 @@ def remaster_pack_durations(
                     verified_src = _resolve_verified_original_source(str(tk.get("source_url", "")))
                     if verified_src:
                         try:
+                            path_re = (
+                                _freesound_preview_path_re(verified_src["sound_id"])
+                                if verified_src.get("sound_id")
+                                else None
+                            )
                             raw_orig = http_get_bytes(
                                 verified_src["url"],
                                 timeout=15,
                                 max_bytes=20 * 1024 * 1024,
                                 allowed_hosts=REMASTER_DOWNLOAD_HOSTS,
+                                expected_path_re=path_re,
                             )
                             if not known_spoken(raw_orig):
                                 ok, new_st, msg = master_audio_take(
@@ -3568,6 +3780,7 @@ def remaster_pack_durations(
                     from_source += 1
         if updates:
             _patch_pack_toml_takes(pdir / "pack.toml", updates)
+            _patch_attribution_md_takes(pdir / "ATTRIBUTION.md", meta.get("takes", []), updates)
         return {"cid": cid, "remastered": remastered, "from_source": from_source, "skipped": skipped}
 
     packs_touched = 0
