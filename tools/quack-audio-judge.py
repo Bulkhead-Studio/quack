@@ -65,13 +65,23 @@ CLAP_MODEL_ID = "laion/larger_clap_general"
 AESTHETICS_MODEL_ID = "facebook/audiobox-aesthetics"
 FEATURE_CACHE_VERSION = "v1"
 
-# Unified Nest-grade Sound Pack duration bounds (2.0-3.6 s mastering target + Opus framing tolerance).
+# Unified Nest-grade Sound Pack duration bounds (2.0-5.2 s mastering target + Opus framing tolerance,
+# safely under the 6.0 s runtime cap so natural phrases finish without mid-note chops).
 PACK_MIN_DURATION_MS = 1950
-PACK_MAX_DURATION_MS = 3850
-# Clips near the upper cap whose final 180 ms still sit >= 0.50x body RMS were abruptly chopped
-# mid-phrase/mid-note instead of fading out smoothly (~0.19x for a 420 ms Hann fade-out).
-PACK_ABRUPT_END_MIN_MS = 3300
+PACK_MAX_DURATION_MS = 5500
+# Clips whose final 180 ms still sit >= 0.50x body RMS were abruptly chopped mid-phrase/mid-note.
+PACK_ABRUPT_END_MIN_MS = 2200
 PACK_ABRUPT_END_MAX_RATIO = 0.50
+# Pre-fade cutoff thresholds catching mid-phrase chops hidden behind a short 420 ms fade-out:
+# - high pre-fade energy (-600..-200 ms >= 0.70x overall RMS) with short quiet tail (< 170 ms)
+# - late transient burst (-600..-180 ms 100 ms peak >= 1.25x overall RMS) with short quiet tail (< 170 ms)
+# - unfaded/barely-faded active end (-400..-200 ms >= 0.55x AND -200..0 ms >= 0.30x with quiet tail < 100 ms)
+PACK_PREFADE_MAX_RATIO = 0.70
+PACK_LATE_SPIKE_MAX_RATIO = 1.25
+PACK_QUIET_TAIL_MIN_MS = 170
+PACK_UNFADED_MID_RATIO = 0.55
+PACK_UNFADED_END_RATIO = 0.30
+PACK_UNFADED_QUIET_TAIL_MS = 100
 
 # Packs whose authentic sound is legitimately broadband/steady noise or low drone.
 AMBIENT_NOISE_EXEMPT_IDS = frozenset(
@@ -692,7 +702,9 @@ def analyze_pcm16_dsp(
 
     spec = compute_spectral_features(samples, sample_rate=sample_rate)
 
-    # Measure ending smoothness: final 180 ms RMS relative to body RMS (20%-80% span).
+    # Measure ending smoothness: final 180 ms RMS relative to body RMS (20%-80% span),
+    # plus pre-fade cutoff metrics (-600..-200 ms, late 100 ms spike in -600..-180 ms,
+    # -400..-200 ms / -200..0 ms active tail, and 10 ms quiet-tail duration < 0.15x overall RMS).
     body_start = int(n * 0.20)
     body_end = max(body_start + 1, int(n * 0.80))
     body_slice = samples[body_start:body_end]
@@ -701,6 +713,44 @@ def analyze_pcm16_dsp(
     end_slice = samples[n - end_180_n :]
     end_180_rms = math.sqrt(sum(s * s for s in end_slice) / max(len(end_slice), 1))
     end_180ms_ratio = round(end_180_rms / max(body_rms, 1.0), 3) if body_rms > 0 else 0.0
+
+    def _tail_window_ratio(start_before_end_s: float, end_before_end_s: float) -> float:
+        if rms <= 1.0:
+            return 0.0
+        lo = max(0, n - int(round(sample_rate * start_before_end_s)))
+        hi = max(lo + 1, n - int(round(sample_rate * end_before_end_s)))
+        seg = samples[lo:hi]
+        seg_rms = math.sqrt(sum(s * s for s in seg) / max(len(seg), 1))
+        return round(seg_rms / rms, 3)
+
+    prefade_ratio = _tail_window_ratio(0.60, 0.20)
+    end_400_200_ratio = _tail_window_ratio(0.40, 0.20)
+    end_200_ratio = _tail_window_ratio(0.20, 0.00)
+
+    late_spike_ratio = 0.0
+    if rms > 1.0:
+        win_100 = max(1, int(round(sample_rate * 0.10)))
+        for off_ms in range(600, 180, -20):
+            lo = max(0, n - int(round(sample_rate * off_ms / 1000.0)))
+            hi = min(n, lo + win_100)
+            if hi > lo:
+                seg = samples[lo:hi]
+                r = math.sqrt(sum(s * s for s in seg) / len(seg)) / rms
+                if r > late_spike_ratio:
+                    late_spike_ratio = r
+    late_spike_ratio = round(late_spike_ratio, 3)
+
+    step_10ms = max(1, int(round(sample_rate * 0.01)))
+    quiet_tail_ms = 0
+    if rms > 1.0:
+        quiet_thresh = 0.15 * rms
+        for end_i in range(n, step_10ms - 1, -step_10ms):
+            seg = samples[end_i - step_10ms : end_i]
+            seg_rms = math.sqrt(sum(s * s for s in seg) / len(seg))
+            if seg_rms < quiet_thresh:
+                quiet_tail_ms += 10
+            else:
+                break
 
     issues: list[str] = []
     if enforce_pack_bounds:
@@ -714,6 +764,26 @@ def analyze_pcm16_dsp(
             issues.append(
                 f"abrupt_ending_cut (end_180ms_ratio={end_180ms_ratio:.2f} >= {PACK_ABRUPT_END_MAX_RATIO:.2f} at {duration_ms} ms)"
             )
+        if duration_ms >= PACK_MIN_DURATION_MS and rms > 1.0:
+            if quiet_tail_ms < PACK_QUIET_TAIL_MIN_MS and prefade_ratio >= PACK_PREFADE_MAX_RATIO:
+                issues.append(
+                    f"abrupt_prefade_cut (prefade_ratio={prefade_ratio:.2f} >= {PACK_PREFADE_MAX_RATIO:.2f}, "
+                    f"quiet_tail={quiet_tail_ms} ms < {PACK_QUIET_TAIL_MIN_MS} ms)"
+                )
+            elif quiet_tail_ms < PACK_QUIET_TAIL_MIN_MS and late_spike_ratio >= PACK_LATE_SPIKE_MAX_RATIO:
+                issues.append(
+                    f"abrupt_prefade_cut (late_spike_ratio={late_spike_ratio:.2f} >= {PACK_LATE_SPIKE_MAX_RATIO:.2f}, "
+                    f"quiet_tail={quiet_tail_ms} ms < {PACK_QUIET_TAIL_MIN_MS} ms)"
+                )
+            elif (
+                quiet_tail_ms < PACK_UNFADED_QUIET_TAIL_MS
+                and end_400_200_ratio >= PACK_UNFADED_MID_RATIO
+                and end_200_ratio >= PACK_UNFADED_END_RATIO
+            ):
+                issues.append(
+                    f"abrupt_prefade_cut (end_400_200={end_400_200_ratio:.2f}, "
+                    f"end_200={end_200_ratio:.2f}, quiet_tail={quiet_tail_ms} ms < {PACK_UNFADED_QUIET_TAIL_MS} ms)"
+                )
         if active_ratio < 0.35:
             issues.append(f"mostly_silent (active_ratio={active_ratio:.2f} < 0.35)")
         if peak < 1800 or rms_dbfs < -42.0:
@@ -744,6 +814,11 @@ def analyze_pcm16_dsp(
         "active_ratio": active_ratio,
         "env_cv": env_cv,
         "end_180ms_ratio": end_180ms_ratio,
+        "prefade_ratio": prefade_ratio,
+        "late_spike_ratio": late_spike_ratio,
+        "end_400_200_ratio": end_400_200_ratio,
+        "end_200_ratio": end_200_ratio,
+        "quiet_tail_ms": quiet_tail_ms,
         **spec,
         "dsp_ok": not issues,
         "dsp_issues": issues,
@@ -1723,6 +1798,9 @@ def audit_sound_packs(
                     "active_ratio": dsp["active_ratio"],
                     "env_cv": dsp["env_cv"],
                     "end_180ms_ratio": dsp["end_180ms_ratio"],
+                    "prefade_ratio": dsp["prefade_ratio"],
+                    "late_spike_ratio": dsp["late_spike_ratio"],
+                    "quiet_tail_ms": dsp["quiet_tail_ms"],
                     "spectral_flatness_med": dsp["spectral_flatness_med"],
                     "spectral_flatness_p90": dsp["spectral_flatness_p90"],
                     "spectral_centroid_hz": dsp["spectral_centroid_hz"],
@@ -2522,7 +2600,7 @@ def run_self_test() -> dict[str, Any]:
     rng = random.Random(42)
     checks: list[dict[str, Any]] = []
 
-    def _fade(vals: list[float], fade_out_s: float = 0.25) -> list[float]:
+    def _fade(vals: list[float], fade_out_s: float = 0.75, power: float = 2.5) -> list[float]:
         out = list(vals)
         fi = int(sr * 0.03)
         fo = int(sr * fade_out_s)
@@ -2530,7 +2608,7 @@ def run_self_test() -> dict[str, Any]:
             out[i] *= (i / fi) ** 3
         for i in range(min(fo, len(out))):
             t = i / max(fo, 1)
-            out[len(out) - 1 - i] *= math.sin(0.5 * math.pi * t) ** 2
+            out[len(out) - 1 - i] *= math.sin(0.5 * math.pi * t) ** power
         return out
 
     # 1. Negative control: pure white noise must fail broadband_noise_hiss on non-ambient pack
@@ -2673,37 +2751,96 @@ def run_self_test() -> dict[str, Any]:
             }
         )
 
-    # 10. Unified duration bounds: <1950 ms and >3850 ms rejected
-    short_tone = _fade([0.3 * math.sin(2.0 * math.pi * 600.0 * i / sr) for i in range(int(sr * 1.2))])
+    # 10. Unified duration bounds: <1950 ms and >5500 ms rejected; 4.8 s natural clip passes
+    short_tone = _fade([0.3 * math.sin(2.0 * math.pi * 600.0 * i / sr) for i in range(int(sr * 1.2))], fade_out_s=0.35)
     st_short = analyze_pcm16_dsp(_synth_pcm16(short_tone), sample_rate=sr, enforce_pack_bounds=True, pack_id="triangle")
-    long_tone = _fade([0.3 * math.sin(2.0 * math.pi * 600.0 * i / sr) for i in range(int(sr * 4.5))], fade_out_s=0.42)
-    st_long = analyze_pcm16_dsp(_synth_pcm16(long_tone), sample_rate=sr, enforce_pack_bounds=True, pack_id="piano")
+    ok_long_tone = _fade([0.3 * math.sin(2.0 * math.pi * 600.0 * i / sr) for i in range(int(sr * 4.8))], fade_out_s=0.78, power=2.5)
+    st_ok_long = analyze_pcm16_dsp(_synth_pcm16(ok_long_tone), sample_rate=sr, enforce_pack_bounds=True, pack_id="piano")
+    over_long_tone = _fade([0.3 * math.sin(2.0 * math.pi * 600.0 * i / sr) for i in range(int(sr * 5.8))], fade_out_s=0.78, power=2.5)
+    st_over_long = analyze_pcm16_dsp(_synth_pcm16(over_long_tone), sample_rate=sr, enforce_pack_bounds=True, pack_id="piano")
     checks.append(
         {
             "id": "neg_non_unified_durations_rejected",
             "passed": (not st_short["dsp_ok"])
             and any("duration_out_of_bounds" in x for x in st_short["dsp_issues"])
-            and (not st_long["dsp_ok"])
-            and any("duration_out_of_bounds" in x for x in st_long["dsp_issues"]),
-            "details": f"short={st_short['dsp_issues']}, long={st_long['dsp_issues']}",
+            and st_ok_long["dsp_ok"]
+            and (not st_over_long["dsp_ok"])
+            and any("duration_out_of_bounds" in x for x in st_over_long["dsp_issues"]),
+            "details": f"short={st_short['dsp_issues']}, ok_4800={st_ok_long['dsp_ok']}, over={st_over_long['dsp_issues']}",
         }
     )
 
-    # 11. Abrupt 80 ms cut at 3.5 s cap rejected; smooth 420 ms musical fade-out passes
-    raw_35 = [0.3 * math.sin(2.0 * math.pi * 660.0 * i / sr) for i in range(int(sr * 3.5))]
-    st_abrupt = analyze_pcm16_dsp(
-        _synth_pcm16(_fade(raw_35, fade_out_s=0.06)), sample_rate=sr, enforce_pack_bounds=True, pack_id="violin"
+    # 11. Pre-fade cutoff detector catches cow/guitar/drums/dog abrupt chops even behind 420 ms fade,
+    #     while passing natural quiet-tail endings (dog/take_3) and smooth 780 ms musical fades.
+    raw_36 = [0.3 * math.sin(2.0 * math.pi * 660.0 * i / sr) for i in range(int(sr * 3.6))]
+    st_abrupt_60 = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(raw_36, fade_out_s=0.06, power=2.0)), sample_rate=sr, enforce_pack_bounds=True, pack_id="violin"
     )
-    st_smooth = analyze_pcm16_dsp(
-        _synth_pcm16(_fade(raw_35, fade_out_s=0.42)), sample_rate=sr, enforce_pack_bounds=True, pack_id="violin"
+    # Guitar/take_2 & drums/take_1 pattern: continuous sound chopped at 3.6 s behind 420 ms Hann fade
+    st_guitar_chop = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(raw_36, fade_out_s=0.42, power=2.0)), sample_rate=sr, enforce_pack_bounds=True, pack_id="guitar"
+    )
+    # Drums/take_1 pattern: strong beat burst at -600..-400 ms followed by 420 ms Hann fade
+    drums_raw = [
+        (0.45 if (i % int(sr * 0.50)) < int(sr * 0.22) else 0.14) * math.sin(2.0 * math.pi * 320.0 * i / sr)
+        for i in range(int(sr * 3.6))
+    ]
+    st_drums_chop = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(drums_raw, fade_out_s=0.42, power=2.0)), sample_rate=sr, enforce_pack_bounds=True, pack_id="drums"
+    )
+    # Cow/take_1 pattern: 2.62 s moo with brief dip at -600..-400 ms (prefade < 0.70) then rising end with 20 ms quiet tail
+    cow_raw = [
+        (0.45 if i < int(sr * 1.70) else (0.14 if i < int(sr * 2.22) else 0.25))
+        * math.sin(2.0 * math.pi * 280.0 * i / sr)
+        for i in range(int(sr * 2.62))
+    ]
+    st_cow_chop = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(cow_raw, fade_out_s=0.06, power=2.0)), sample_rate=sr, enforce_pack_bounds=True, pack_id="cow"
+    )
+    # Dog/take_1 pattern: quiet gap then late bark spike in -500..-200 ms chopped behind 420 ms fade
+    dog_chop_raw = [0.004 * math.sin(2.0 * math.pi * 400.0 * i / sr) for _ in range(int(sr * 3.8))]
+    for start_s, end_s in ((0.2, 0.65), (1.1, 1.55), (2.0, 2.45), (3.30, 3.72)):
+        for i in range(int(sr * start_s), min(len(dog_chop_raw), int(sr * end_s))):
+            dog_chop_raw[i] = 0.45 * math.sin(2.0 * math.pi * 520.0 * i / sr)
+    st_dog_chop = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(dog_chop_raw, fade_out_s=0.42, power=2.0)), sample_rate=sr, enforce_pack_bounds=True, pack_id="dog"
+    )
+    # Positive control 1: Dog/take_3 natural ending with 420 ms quiet tail after final bark
+    dog_nat_raw = [0.002 * math.sin(2.0 * math.pi * 400.0 * i / sr) for _ in range(int(sr * 3.05))]
+    for start_s, end_s in ((0.15, 0.65), (1.05, 1.55), (2.10, 2.60)):
+        for i in range(int(sr * start_s), min(len(dog_nat_raw), int(sr * end_s))):
+            dog_nat_raw[i] = 0.45 * math.sin(2.0 * math.pi * 520.0 * i / sr)
+    st_dog_nat = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(dog_nat_raw, fade_out_s=0.14, power=2.0)), sample_rate=sr, enforce_pack_bounds=True, pack_id="dog"
+    )
+    # Positive control 2: Continuous musical phrase with smooth 780 ms cos^2.5 fade at 5.0 s
+    raw_50 = [0.3 * math.sin(2.0 * math.pi * 660.0 * i / sr) for i in range(int(sr * 5.0))]
+    st_smooth_long = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(raw_50, fade_out_s=0.78, power=2.5)), sample_rate=sr, enforce_pack_bounds=True, pack_id="guitar"
     )
     checks.append(
         {
-            "id": "abrupt_cut_rejected_and_smooth_musical_fade_passes",
-            "passed": (not st_abrupt["dsp_ok"])
-            and any("abrupt_ending_cut" in x for x in st_abrupt["dsp_issues"])
-            and st_smooth["dsp_ok"],
-            "details": f"abrupt_ratio={st_abrupt['end_180ms_ratio']}, smooth_ratio={st_smooth['end_180ms_ratio']}",
+            "id": "abrupt_prefade_cut_rejects_chops_and_passes_natural_and_long_fades",
+            "passed": (not st_abrupt_60["dsp_ok"])
+            and any("abrupt_ending_cut" in x for x in st_abrupt_60["dsp_issues"])
+            and (not st_guitar_chop["dsp_ok"])
+            and any("abrupt_prefade_cut" in x for x in st_guitar_chop["dsp_issues"])
+            and (not st_drums_chop["dsp_ok"])
+            and any("abrupt_prefade_cut" in x for x in st_drums_chop["dsp_issues"])
+            and (not st_cow_chop["dsp_ok"])
+            and any("abrupt_prefade_cut" in x for x in st_cow_chop["dsp_issues"])
+            and (not st_dog_chop["dsp_ok"])
+            and any("abrupt_prefade_cut" in x for x in st_dog_chop["dsp_issues"])
+            and st_dog_nat["dsp_ok"]
+            and st_smooth_long["dsp_ok"],
+            "details": (
+                f"guitar_pf={st_guitar_chop['prefade_ratio']}/qt={st_guitar_chop['quiet_tail_ms']}, "
+                f"drums_lpk={st_drums_chop['late_spike_ratio']}/qt={st_drums_chop['quiet_tail_ms']}, "
+                f"cow_r42={st_cow_chop['end_400_200_ratio']}/r20={st_cow_chop['end_200_ratio']}/qt={st_cow_chop['quiet_tail_ms']}, "
+                f"dog_chop_lpk={st_dog_chop['late_spike_ratio']}/qt={st_dog_chop['quiet_tail_ms']}, "
+                f"dog_nat_ok={st_dog_nat['dsp_ok']}/qt={st_dog_nat['quiet_tail_ms']}, "
+                f"smooth_long_ok={st_smooth_long['dsp_ok']}/pf={st_smooth_long['prefade_ratio']}/qt={st_smooth_long['quiet_tail_ms']}"
+            ),
         }
     )
 

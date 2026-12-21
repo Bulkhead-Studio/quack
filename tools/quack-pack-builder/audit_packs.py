@@ -746,13 +746,64 @@ def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
     end_180_rms = math.sqrt(sum(s * s for s in end_slice) / max(len(end_slice), 1))
     end_180ms_ratio = round(end_180_rms / max(body_rms, 1.0), 3) if body_rms > 0 else 0.0
 
+    def _tail_window_ratio(start_before_end_s: float, end_before_end_s: float) -> float:
+        if rms <= 1.0:
+            return 0.0
+        lo = max(0, n - int(round(sr * start_before_end_s)))
+        hi = max(lo + 1, n - int(round(sr * end_before_end_s)))
+        seg = samples[lo:hi]
+        seg_rms = math.sqrt(sum(s * s for s in seg) / max(len(seg), 1))
+        return round(seg_rms / rms, 3)
+
+    prefade_ratio = _tail_window_ratio(0.60, 0.20)
+    end_400_200_ratio = _tail_window_ratio(0.40, 0.20)
+    end_200_ratio = _tail_window_ratio(0.20, 0.00)
+
+    late_spike_ratio = 0.0
+    if rms > 1.0:
+        win_100 = max(1, int(round(sr * 0.10)))
+        for off_ms in range(600, 180, -20):
+            lo = max(0, n - int(round(sr * off_ms / 1000.0)))
+            hi = min(n, lo + win_100)
+            if hi > lo:
+                seg = samples[lo:hi]
+                r = math.sqrt(sum(s * s for s in seg) / len(seg)) / rms
+                if r > late_spike_ratio:
+                    late_spike_ratio = r
+    late_spike_ratio = round(late_spike_ratio, 3)
+
+    step_10ms = max(1, int(round(sr * 0.01)))
+    quiet_tail_ms = 0
+    if rms > 1.0:
+        quiet_thresh = 0.15 * rms
+        for end_i in range(n, step_10ms - 1, -step_10ms):
+            seg = samples[end_i - step_10ms : end_i]
+            seg_rms = math.sqrt(sum(s * s for s in seg) / len(seg))
+            if seg_rms < quiet_thresh:
+                quiet_tail_ms += 10
+            else:
+                break
+
     issues: list[str] = []
     if first_2ms_peak >= 300:
         issues.append(f"start click ({first_2ms_peak} counts >= 300)")
-    if duration_ms < 1950 or duration_ms > 3850:
-        issues.append(f"duration outside unified 1.95-3.85s range ({duration_ms} ms)")
-    if duration_ms >= 3300 and end_180ms_ratio >= 0.50:
+    if duration_ms < 1950 or duration_ms > 5500:
+        issues.append(f"duration outside unified 1.95-5.50s range ({duration_ms} ms)")
+    if duration_ms >= 2200 and end_180ms_ratio >= 0.50:
         issues.append(f"abrupt_ending_cut (end_180ms_ratio={end_180ms_ratio:.2f} >= 0.50 at {duration_ms} ms)")
+    if duration_ms >= 1950 and rms > 1.0:
+        if quiet_tail_ms < 170 and prefade_ratio >= 0.70:
+            issues.append(
+                f"abrupt_prefade_cut (prefade_ratio={prefade_ratio:.2f} >= 0.70, quiet_tail={quiet_tail_ms} ms < 170 ms)"
+            )
+        elif quiet_tail_ms < 170 and late_spike_ratio >= 1.25:
+            issues.append(
+                f"abrupt_prefade_cut (late_spike_ratio={late_spike_ratio:.2f} >= 1.25, quiet_tail={quiet_tail_ms} ms < 170 ms)"
+            )
+        elif quiet_tail_ms < 100 and end_400_200_ratio >= 0.55 and end_200_ratio >= 0.30:
+            issues.append(
+                f"abrupt_prefade_cut (end_400_200={end_400_200_ratio:.2f}, end_200={end_200_ratio:.2f}, quiet_tail={quiet_tail_ms} ms < 100 ms)"
+            )
     if active_ratio < 0.35:
         issues.append(f"too much silence (active_ratio={active_ratio:.2f} < 0.35)")
     if peak < 1800 or rms_dbfs < -42.0:
@@ -780,6 +831,12 @@ def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
         "rms_dbfs": rms_dbfs,
         "active_ratio": active_ratio,
         "env_cv": env_cv,
+        "end_180ms_ratio": end_180ms_ratio,
+        "prefade_ratio": prefade_ratio,
+        "late_spike_ratio": late_spike_ratio,
+        "end_400_200_ratio": end_400_200_ratio,
+        "end_200_ratio": end_200_ratio,
+        "quiet_tail_ms": quiet_tail_ms,
         **spec,
         "dsp_ok": not issues,
         "dsp_issues": issues,
@@ -1677,15 +1734,21 @@ def run_self_test() -> int:
         )
     )
 
-    # 4. DSP spectral flatness & 55 Hz sub-bass rejection on real temp WAVs
+    # 4. DSP spectral flatness, sub-bass rejection, and pre-fade cutoff detection on real temp WAVs
     sr = 16000
-    n = int(sr * 1.5)
+    n = int(sr * 2.5)
     rng = random.Random(7)
-    def _write_wav(p: Path, vals: list[float]) -> None:
+    def _write_wav(p: Path, vals: list[float], fade_out_s: float = 0.0, power: float = 2.0) -> None:
+        buf = list(vals)
         fi = int(sr * 0.03)
-        for i in range(fi):
-            vals[i] *= (i / fi) ** 3
-        ints = [max(-32767, min(32767, int(round(x * 32767.0)))) for x in vals]
+        for i in range(min(fi, len(buf))):
+            buf[i] *= (i / fi) ** 3
+        if fade_out_s > 0.0:
+            fo = int(sr * fade_out_s)
+            for i in range(min(fo, len(buf))):
+                t = i / max(fo, 1)
+                buf[len(buf) - 1 - i] *= math.sin(0.5 * math.pi * t) ** power
+        ints = [max(-32767, min(32767, int(round(x * 32767.0)))) for x in buf]
         with wave.open(str(p), "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -1695,8 +1758,8 @@ def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="quack-audit-selftest-") as td:
         w_noise = Path(td) / "white.wav"
         w_sub = Path(td) / "sub55.wav"
-        _write_wav(w_noise, [rng.uniform(-0.35, 0.35) for _ in range(n)])
-        _write_wav(w_sub, [0.35 * math.sin(2.0 * math.pi * 55.0 * i / sr) for i in range(n)])
+        _write_wav(w_noise, [rng.uniform(-0.35, 0.35) for _ in range(n)], fade_out_s=0.75, power=2.5)
+        _write_wav(w_sub, [0.35 * math.sin(2.0 * math.pi * 55.0 * i / sr) for i in range(n)], fade_out_s=0.75, power=2.5)
         st_noise = analyze_audio_dsp(w_noise, pack_id="spaceship")
         st_sub = analyze_audio_dsp(w_sub, pack_id="spaceship")
         checks.append(
@@ -1704,6 +1767,81 @@ def run_self_test() -> int:
                 "dsp_rejects_white_noise_and_subbass",
                 (not st_noise["dsp_ok"]) and (not st_sub["dsp_ok"]),
                 f"noise={st_noise['dsp_issues']}, sub={st_sub['dsp_issues']}",
+            )
+        )
+
+        # 4b. Pre-fade cutoff positive & negative controls (cow/guitar/drums/dog chops vs natural/smooth endings)
+        w_guitar_chop = Path(td) / "guitar_chop.wav"
+        w_drums_chop = Path(td) / "drums_chop.wav"
+        w_cow_chop = Path(td) / "cow_chop.wav"
+        w_dog_chop = Path(td) / "dog_chop.wav"
+        w_dog_nat = Path(td) / "dog_nat.wav"
+        w_smooth_long = Path(td) / "guitar_smooth.wav"
+        _write_wav(
+            w_guitar_chop,
+            [0.3 * math.sin(2.0 * math.pi * 440.0 * i / sr) for i in range(int(sr * 3.6))],
+            fade_out_s=0.42,
+            power=2.0,
+        )
+        _write_wav(
+            w_drums_chop,
+            [
+                (0.45 if (i % int(sr * 0.50)) < int(sr * 0.22) else 0.14)
+                * math.sin(2.0 * math.pi * 320.0 * i / sr)
+                for i in range(int(sr * 3.6))
+            ],
+            fade_out_s=0.42,
+            power=2.0,
+        )
+        _write_wav(
+            w_cow_chop,
+            [
+                (0.45 if i < int(sr * 1.70) else (0.14 if i < int(sr * 2.22) else 0.25))
+                * math.sin(2.0 * math.pi * 280.0 * i / sr)
+                for i in range(int(sr * 2.62))
+            ],
+            fade_out_s=0.06,
+            power=2.0,
+        )
+        dog_chop_vals = [0.004 * math.sin(2.0 * math.pi * 400.0 * i / sr) for i in range(int(sr * 3.8))]
+        for s0, s1 in ((0.2, 0.65), (1.1, 1.55), (2.0, 2.45), (3.30, 3.72)):
+            for i in range(int(sr * s0), min(len(dog_chop_vals), int(sr * s1))):
+                dog_chop_vals[i] = 0.45 * math.sin(2.0 * math.pi * 520.0 * i / sr)
+        _write_wav(w_dog_chop, dog_chop_vals, fade_out_s=0.42, power=2.0)
+
+        dog_nat_vals = [0.002 * math.sin(2.0 * math.pi * 400.0 * i / sr) for i in range(int(sr * 3.05))]
+        for s0, s1 in ((0.15, 0.65), (1.05, 1.55), (2.10, 2.60)):
+            for i in range(int(sr * s0), min(len(dog_nat_vals), int(sr * s1))):
+                dog_nat_vals[i] = 0.45 * math.sin(2.0 * math.pi * 520.0 * i / sr)
+        _write_wav(w_dog_nat, dog_nat_vals, fade_out_s=0.14, power=2.0)
+
+        _write_wav(
+            w_smooth_long,
+            [0.3 * math.sin(2.0 * math.pi * 440.0 * i / sr) for i in range(int(sr * 5.0))],
+            fade_out_s=0.78,
+            power=2.5,
+        )
+        st_gc = analyze_audio_dsp(w_guitar_chop, pack_id="guitar")
+        st_dc = analyze_audio_dsp(w_drums_chop, pack_id="drums")
+        st_cc = analyze_audio_dsp(w_cow_chop, pack_id="cow")
+        st_dogc = analyze_audio_dsp(w_dog_chop, pack_id="dog")
+        st_dogn = analyze_audio_dsp(w_dog_nat, pack_id="dog")
+        st_sl = analyze_audio_dsp(w_smooth_long, pack_id="guitar")
+        checks.append(
+            (
+                "dsp_prefade_cutoff_catches_chops_and_passes_natural_endings",
+                (not st_gc["dsp_ok"])
+                and any("abrupt_prefade_cut" in x for x in st_gc["dsp_issues"])
+                and (not st_dc["dsp_ok"])
+                and any("abrupt_prefade_cut" in x for x in st_dc["dsp_issues"])
+                and (not st_cc["dsp_ok"])
+                and any("abrupt_prefade_cut" in x for x in st_cc["dsp_issues"])
+                and (not st_dogc["dsp_ok"])
+                and any("abrupt_prefade_cut" in x for x in st_dogc["dsp_issues"])
+                and st_dogn["dsp_ok"]
+                and st_sl["dsp_ok"],
+                f"guitar={st_gc['dsp_issues']}, drums={st_dc['dsp_issues']}, cow={st_cc['dsp_issues']}, "
+                f"dog_chop={st_dogc['dsp_issues']}, dog_nat_ok={st_dogn['dsp_ok']}, smooth_long_ok={st_sl['dsp_ok']}",
             )
         )
 

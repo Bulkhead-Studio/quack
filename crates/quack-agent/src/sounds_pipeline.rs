@@ -79,8 +79,8 @@ pub const MIN_ASPECT_RATIO: f64 = 1.45;
 pub const MAX_ASPECT_RATIO: f64 = 1.85;
 pub const THUMB_WIDTH: u32 = 320;
 pub const THUMB_HEIGHT: u32 = 200;
-/// Hard Nest-Hub-grade SFX ceiling (4.8 s tolerance for 4.5 s mastered target + framing).
-pub const MAX_SFX_DURATION_MS: u64 = 4_800;
+/// Hard Nest-Hub-grade SFX ceiling (5.8 s tolerance for 5.5 s mastered target + framing).
+pub const MAX_SFX_DURATION_MS: u64 = 5_800;
 
 /// Configurable storage budget (defaults to 128 MiB = 16 MiB staging + 112 MiB installed).
 #[derive(Debug, Clone, Copy)]
@@ -179,7 +179,7 @@ pub struct MediaFetchHint {
     pub require_generated: bool,
     /// Optional non-personal reference image bytes for live conversational image remixing.
     pub reference_image_bytes: Option<Vec<u8>>,
-    /// Target Nest-grade SFX duration in seconds (`1.5..=4.5`).
+    /// Target Nest-grade SFX duration in seconds (`1.95..=5.2`).
     pub target_duration_secs: Option<f32>,
     /// Household names / room labels stripped before cloud prompt egress.
     pub blocked_pii_names: Vec<String>,
@@ -1110,7 +1110,7 @@ impl SoundsPipeline {
              - is_fictional: true if mythical/sci-fi/fictional/impossible scene, false if real-world animal/instrument/vehicle/nature\n\
              - category: one of ['animals', 'vehicles', 'instruments', 'nature', 'everyday', 'fantasy', 'scenes']\n\
              - tags: 2-5 concise lowercase English semantic search tags (include broad parent noun like 'truck', 'cat', 'dog', 'guitar', 'farm', 'emergency' when applicable so the voice model can discover siblings via FTS5)\n\
-             - duration_secs: unified Nest-style sound bite length in seconds between 2.2 and 3.6 (e.g. 2.5 for bark/meow/hammer, 3.3 for tractor/truck/train, 3.5 for guitar/piano/instrument riff)\n\
+             - duration_secs: unified Nest-style sound bite length in seconds between 2.4 and 5.0 (e.g. 2.8 for bark/meow/hammer, 3.8 for tractor/truck/train, 4.6 for guitar/piano/instrument riff)\n\
              - visual_query: ALWAYS IN ENGLISH, clean 3-5 word Wikimedia/photo search query of ONE whole intact standalone subject (NO people/players/disassembled parts/diagrams/engravings/logos/drawings/white background)\n\
              - visual_prompt: ALWAYS IN ENGLISH, single unbroken edge-to-edge full-bleed photorealistic editorial wildlife and nature widescreen 16:10 photograph with NO black letterbox bars, NO split panels, and NO vertical seam lines (for clearly mythical/fantasy subjects like dragons, unicorns, aliens, or whimsical scenes, use rich cinematic fantasy illustration — NEVER black-and-white engraving, labeled diagram, or white studio cutout). Centered dual-orientation composition: frame ONE whole intact healthy subject in its natural upright orientation (musical instruments standing upright naturally with bell/keys clearly visible, never upside-down) centered in the middle of the frame with generous continuous seamless real-world background extending smoothly across both the left and right sides (indoor concert hall/room for instruments, workshop/home for household tools, natural habitat for animals) with warm natural lighting and shallow depth of field, so both landscape and center-cropped portrait keep the whole subject intact without chopping. Never mention numeric pixel percentages or crop zones in the prompt. Immediately recognizable at a single glance, no bystanders/players (unless the subject itself is a person), no disassembled parts, no text or watermarks.\n\
              - audio_query: ALWAYS IN ENGLISH, clean 2-3 word authentic field-recording search query using the core acoustic animal/object noun plus its sound (e.g. 'dog bark' for any dog breed, 'horse neigh' for 'neigh', 'car engine' for 'engine'; no breed adjectives, no speech, no human voice imitation, no music unless musical instrument)\n\
@@ -2632,7 +2632,7 @@ impl SoundsPipeline {
         let target_duration_secs = plan
             .as_ref()
             .and_then(|p| p.duration_secs)
-            .map(|d| d.clamp(1.5, 4.5));
+            .map(|d| d.clamp(1.95, 5.2));
         let visual_hint = plan
             .as_ref()
             .map(|p| MediaFetchHint {

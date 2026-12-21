@@ -1314,30 +1314,138 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
     end_180_sq = sum(x * x for x in samples[n - end_180_n :])
     end_180_rms = math.sqrt(end_180_sq / max(end_180_n, 1))
     end_180ms_ratio = round(end_180_rms / max(body_rms, 1.0), 3) if body_rms > 1.0 else 0.0
+
+    def _tail_window_ratio(start_before_end_s: float, end_before_end_s: float) -> float:
+        if rms <= 1.0:
+            return 0.0
+        lo = max(0, n - int(round(sr * start_before_end_s)))
+        hi = max(lo + 1, n - int(round(sr * end_before_end_s)))
+        seg = samples[lo:hi]
+        seg_rms = math.sqrt(sum(x * x for x in seg) / max(len(seg), 1))
+        return round(seg_rms / rms, 3)
+
+    prefade_ratio = _tail_window_ratio(0.60, 0.20)
+    end_400_200_ratio = _tail_window_ratio(0.40, 0.20)
+    end_200_ratio = _tail_window_ratio(0.20, 0.00)
+
+    late_spike_ratio = 0.0
+    if rms > 1.0:
+        win_100 = max(1, int(round(sr * 0.10)))
+        for off_ms in range(600, 180, -20):
+            lo = max(0, n - int(round(sr * off_ms / 1000.0)))
+            hi = min(n, lo + win_100)
+            if hi > lo:
+                seg = samples[lo:hi]
+                r = math.sqrt(sum(x * x for x in seg) / len(seg)) / rms
+                if r > late_spike_ratio:
+                    late_spike_ratio = r
+    late_spike_ratio = round(late_spike_ratio, 3)
+
+    step_10ms = max(1, int(round(sr * 0.01)))
+    quiet_tail_ms = 0
+    if rms > 1.0:
+        quiet_thresh = 0.15 * rms
+        for end_i in range(n, step_10ms - 1, -step_10ms):
+            seg = samples[end_i - step_10ms : end_i]
+            seg_rms = math.sqrt(sum(x * x for x in seg) / len(seg))
+            if seg_rms < quiet_thresh:
+                quiet_tail_ms += 10
+            else:
+                break
+
+    duration_ms = int(round(n * 1000.0 / sr))
+    abrupt_prefade_reason = ""
+    if duration_ms >= 1950 and rms > 1.0:
+        if quiet_tail_ms < 170 and prefade_ratio >= 0.70:
+            abrupt_prefade_reason = (
+                f"abrupt_prefade_cut (prefade_ratio={prefade_ratio:.2f} >= 0.70, quiet_tail={quiet_tail_ms} ms < 170 ms)"
+            )
+        elif quiet_tail_ms < 170 and late_spike_ratio >= 1.25:
+            abrupt_prefade_reason = (
+                f"abrupt_prefade_cut (late_spike_ratio={late_spike_ratio:.2f} >= 1.25, quiet_tail={quiet_tail_ms} ms < 170 ms)"
+            )
+        elif quiet_tail_ms < 100 and end_400_200_ratio >= 0.55 and end_200_ratio >= 0.30:
+            abrupt_prefade_reason = (
+                f"abrupt_prefade_cut (end_400_200={end_400_200_ratio:.2f}, end_200={end_200_ratio:.2f}, quiet_tail={quiet_tail_ms} ms < 100 ms)"
+            )
+
     return {
         "samples": n,
-        "duration_ms": int(round(n * 1000.0 / sr)),
+        "duration_ms": duration_ms,
         "peak": peak,
         "first_2ms_peak": first_2ms_peak,
         "rms_dbfs": rms_dbfs,
         "active_ratio": round(active_ratio, 3),
         "end_180ms_ratio": end_180ms_ratio,
+        "prefade_ratio": prefade_ratio,
+        "late_spike_ratio": late_spike_ratio,
+        "end_400_200_ratio": end_400_200_ratio,
+        "end_200_ratio": end_200_ratio,
+        "quiet_tail_ms": quiet_tail_ms,
+        "abrupt_prefade_cut": bool(abrupt_prefade_reason),
+        "abrupt_prefade_reason": abrupt_prefade_reason,
         "envelope": env,
     }
+
+
+def _find_last_silence_valley_end_idx(
+    energies: list[float],
+    lo_idx: int,
+    hi_idx: int,
+    ref_rms: float,
+    floor_thresh: float,
+    *,
+    min_run_frames: int = 4,
+) -> int | None:
+    """Find the latest genuine quiet valley (`>= 200 ms`, `< 0.15x` ref_rms) in `[lo_idx, hi_idx)`.
+
+    Returns the frame index just past the first 5 frames (~250 ms) of that quiet valley so
+    impulsive calls (e.g., dog barks) stop cleanly on a natural breath rather than stepping
+    into a fresh transient burst that would get chopped at the duration ceiling.
+    """
+    if hi_idx - lo_idx < min_run_frames:
+        return None
+    strict_lim = max(ref_rms * 0.15, min(floor_thresh, ref_rms * 0.20))
+    runs: list[tuple[int, int]] = []
+    cur_start: int | None = None
+    for idx in range(lo_idx, hi_idx):
+        if energies[idx] < strict_lim:
+            if cur_start is None:
+                cur_start = idx
+        else:
+            if cur_start is not None and (idx - cur_start) >= min_run_frames:
+                runs.append((cur_start, idx))
+            cur_start = None
+    if cur_start is not None and (hi_idx - cur_start) >= min_run_frames:
+        runs.append((cur_start, hi_idx))
+    if runs:
+        v_start, v_end = runs[-1]
+        # Keep 200-300 ms of genuine quiet tail after the phrase finishes.
+        return min(v_end, v_start + max(min_run_frames + 1, 5))
+
+    # Fallback: sustained soft decay valley (>= 200 ms averaging < 0.22x ref_rms, max < 0.30x).
+    best_soft: int | None = None
+    for idx in range(lo_idx, hi_idx - min_run_frames + 1):
+        sl = energies[idx : idx + min_run_frames]
+        if (sum(sl) / len(sl)) < ref_rms * 0.22 and max(sl) < ref_rms * 0.30:
+            best_soft = idx + min_run_frames
+    return best_soft
 
 
 def find_active_window(
     samples: tuple[int, ...],
     sr: int = 48000,
-    max_sec: float = 3.6,
-    phrase_max_sec: float = 3.75,
+    max_sec: float = 5.0,
+    phrase_min_sec: float = 2.4,
+    phrase_max_sec: float = 5.2,
 ) -> tuple[int, int, bool]:
-    """Trim leading/trailing silence using P75-floor gating and select a clean unified <=3.6 s window.
+    """Trim leading/trailing silence using P75-floor gating and select a clean natural-ending window.
 
-    Returns `(start_i, end_i, trimmed_tail)` where `trimmed_tail` is True when the active recording
-    extended past the cap (so `master_audio_take` applies a smooth 420 ms musical fade-out rather
-    than chopping mid-phrase/mid-note). Searches `[2.8 s, phrase_max_sec]` for a natural energy
-    valley so instruments and calls land cleanly on a phrase/breath boundary whenever possible.
+    Returns `(start_i, end_i, trimmed_tail)` where `trimmed_tail` is True when no genuine quiet
+    valley (`>= 180 ms` below `0.15x` RMS) exists within `[phrase_min_sec, phrase_max_sec]` (so
+    `master_audio_take` applies a smooth `750-780 ms` cosine-power fade-out rather than an abrupt
+    chop). Strongly prefers ending inside the latest genuine silence valley in `[2.4 s, 5.2 s]`
+    so impulsive sounds never start a new transient burst right before the ceiling.
     """
     n = len(samples)
     if n < sr // 3:
@@ -1362,9 +1470,9 @@ def find_active_window(
     first_idx = next((i for i, e in enumerate(energies) if e >= thresh), 0)
     last_idx = len(energies) - 1 - next((i for i, e in enumerate(reversed(energies)) if e >= thresh), 0)
     start_s = max(0.0, first_idx * 0.05 - 0.02)
-    end_s = min(n / sr, (last_idx + 1) * 0.05 + 0.10)
+    end_s = min(n / sr, (last_idx + 1) * 0.05 + 0.22)
 
-    cap_sec = min(max_sec, 3.6)
+    cap_sec = min(max_sec, 5.2)
     trimmed_tail = False
     if end_s - start_s > cap_sec:
         win_frames = max(1, int(round(cap_sec / 0.05)))
@@ -1382,21 +1490,40 @@ def find_active_window(
             best_i = first_idx
         start_s = max(0.0, best_i * 0.05 - 0.02)
         raw_end_s = min(n / sr, start_s + cap_sec)
-        # Phrase-aware valley search in [start + 2.8 s, min(end_s, start + phrase_max_sec)].
-        win_med = sorted(energies[best_i : best_i + win_frames])[win_frames // 2]
-        search_lo = min(len(energies) - 1, int(round((start_s + 2.8) / 0.05)))
+        win_slice = energies[best_i : min(len(energies), best_i + win_frames)]
+        win_rms = math.sqrt(sum(e * e for e in win_slice) / max(len(win_slice), 1))
+
+        # Search [start + phrase_min_sec, min(end_s, start + phrase_max_sec)] for a genuine >=200 ms valley.
+        search_lo = min(len(energies), int(round((start_s + phrase_min_sec) / 0.05)))
         search_hi = min(len(energies), int(round(min(end_s, start_s + phrase_max_sec) / 0.05)))
-        valley_idx = None
-        valley_e = float("inf")
-        for idx in range(search_lo, search_hi):
-            if energies[idx] < valley_e:
-                valley_e = energies[idx]
-                valley_idx = idx
-        if valley_idx is not None and valley_e <= max(win_med * 0.35, thresh):
-            end_s = min(n / sr, (valley_idx + 1) * 0.05 + 0.05)
+        valley_end = _find_last_silence_valley_end_idx(energies, search_lo, search_hi, win_rms, thresh)
+        if valley_end is not None:
+            end_s = min(n / sr, valley_end * 0.05)
         else:
             end_s = raw_end_s
             trimmed_tail = True
+    else:
+        # Even when total active span fits under cap_sec, check whether the recording ends
+        # abruptly on a chopped late burst (like a final bark right before EOF) and step back
+        # to a genuine >=200 ms silence valley in [start + phrase_min_sec, end - 0.25 s] if present.
+        end_frame = min(len(energies), int(round(end_s / 0.05)))
+        start_frame = max(0, int(round(start_s / 0.05)))
+        seg_e = energies[start_frame:end_frame]
+        if len(seg_e) >= int(round(2.8 / 0.05)):
+            seg_rms = math.sqrt(sum(e * e for e in seg_e) / len(seg_e))
+            tail_4 = seg_e[-4:] if len(seg_e) >= 4 else seg_e
+            tail_quiet = all(e < max(seg_rms * 0.15, 160.0) for e in tail_4)
+            if not tail_quiet:
+                v_lo = min(end_frame, int(round((start_s + phrase_min_sec) / 0.05)))
+                v_hi = max(v_lo, end_frame - 5)
+                valley_end = _find_last_silence_valley_end_idx(energies, v_lo, v_hi, seg_rms, thresh)
+                # Only step back if the truncated final burst was genuinely cut off at EOF
+                # (last 250 ms still energetic > 0.35x seg_rms, not a natural gentle tail).
+                last_5_rms = math.sqrt(sum(e * e for e in seg_e[-5:]) / min(5, len(seg_e)))
+                if valley_end is not None and last_5_rms >= seg_rms * 0.35:
+                    end_s = min(n / sr, valley_end * 0.05)
+                elif last_5_rms >= seg_rms * 0.30:
+                    trimmed_tail = True
     return int(round(start_s * sr)), min(n, int(round(end_s * sr))), trimmed_tail
 
 
@@ -1406,10 +1533,10 @@ def master_audio_take(
     audio_format: str,
     tmpdir: Path,
 ) -> tuple[bool, dict[str, Any], str]:
-    """Unified Nest-grade deterministic DSP mastering: P75 silence trim, unified 2.0-3.75 s
+    """Unified Nest-grade deterministic DSP mastering: P75 silence trim, unified 2.0-5.2 s
     phrase-aware window, -16 LUFS active loudness norm, -2.5 dBFS soft-knee limiter, 20 ms
-    cubic attack, adaptive 120 ms / 420 ms smooth Hann fade-out, active_ratio >= 0.35, and
-    <300 counts in first 2 ms."""
+    cubic attack, adaptive 140 ms natural / 720-780 ms smooth cosine-power fade-out,
+    active_ratio >= 0.35, pre-fade cutoff guard, and <300 counts in first 2 ms."""
     if known_spoken(raw_bytes):
         return False, {}, "spoken recording"
     raw_path = tmpdir / "raw_input.audio"
@@ -1425,7 +1552,9 @@ def master_audio_take(
     sr = 48000
     raw_samples = struct.unpack(f"<{n_raw}h", pcm_raw[: n_raw * 2])
 
-    start_i, end_i, trimmed_tail = find_active_window(raw_samples, sr=sr, max_sec=3.6, phrase_max_sec=3.75)
+    start_i, end_i, trimmed_tail = find_active_window(
+        raw_samples, sr=sr, max_sec=5.0, phrase_min_sec=2.4, phrase_max_sec=5.2
+    )
     active_len = end_i - start_i
     if active_len < int(1.95 * sr):
         # If the full clip is >= 1.95 s (e.g. a crisp ring/hit with natural resonant decay tail),
@@ -1480,13 +1609,13 @@ def master_audio_take(
             y = math.copysign(min(ay, ceiling), y)
         scaled.append(y)
 
-    # 3. Hard-cap at 3.75 s (unified Nest-grade target 2.0-3.6 s + 150 ms phrase completion margin).
-    max_len = int(3.75 * sr)
+    # 3. Hard-cap at 5.40 s (unified Nest-grade target 2.0-5.2 s + margin, safely under 5.5 s / 6.0 s runtime cap).
+    max_len = int(5.40 * sr)
     if len(scaled) > max_len:
         scaled = scaled[:max_len]
         trimmed_tail = True
 
-    # Measure tail energy to decide between smooth 420 ms musical fade-out and 120 ms natural tail fade.
+    # Measure tail energy to decide between smooth 720-780 ms musical fade-out and 140 ms natural tail fade.
     body_s = scaled[int(len(scaled) * 0.20) : max(int(len(scaled) * 0.80), 1)]
     tail_300_s = scaled[max(0, len(scaled) - int(0.30 * sr)) :]
     tail_180_s = scaled[max(0, len(scaled) - int(0.18 * sr)) :]
@@ -1495,16 +1624,24 @@ def master_audio_take(
         math.sqrt(sum(v * v for v in tail_300_s) / max(len(tail_300_s), 1)),
         math.sqrt(sum(v * v for v in tail_180_s) / max(len(tail_180_s), 1)),
     )
-    needs_musical_fade = trimmed_tail or (body_rms_f > 1e-4 and (tail_rms_f / body_rms_f) >= 0.25)
-    fade_out_sec = 0.420 if needs_musical_fade else 0.120
+    if trimmed_tail:
+        fade_out_sec = 0.780
+        fade_power = 2.5
+    elif body_rms_f > 1e-4 and (tail_rms_f / body_rms_f) >= 0.22:
+        fade_out_sec = 0.720
+        fade_power = 2.5
+    else:
+        fade_out_sec = 0.140
+        fade_power = 2.0
 
-    # 4. Apply 20 ms cubic attack + adaptive Hann fade-out (with 3 ms zero guard, Opus peak backoff, & smooth-tail retry).
+    # 4. Apply 20 ms cubic attack + adaptive smooth fade-out (with 3 ms zero guard, Opus peak backoff, & smooth-tail retry).
     peak_scale = 1.0
     for attempt in range(3):
         lead_zeros = 0 if attempt == 0 else int(0.003 * sr)
         fade_in_n = int((0.020 if attempt == 0 else 0.028) * sr)
-        cur_fade_out_sec = fade_out_sec if attempt == 0 else max(fade_out_sec, 0.480 if attempt == 1 else 0.650)
-        fade_out_n = min(int(cur_fade_out_sec * sr), len(scaled) // 3)
+        cur_fade_out_sec = fade_out_sec if attempt == 0 else max(fade_out_sec, 0.840 if attempt == 1 else 0.960)
+        cur_fade_power = fade_power if attempt == 0 else 2.5
+        fade_out_n = min(int(cur_fade_out_sec * sr), len(scaled) // 2)
 
         buf = ([0.0] * lead_zeros) + [v * peak_scale for v in scaled]
         if len(buf) > max_len:
@@ -1517,7 +1654,7 @@ def master_audio_take(
             buf[lead_zeros + i] *= env
         for i in range(min(fade_out_n, len(buf))):
             t = i / max(fade_out_n, 1)
-            env = math.sin(0.5 * math.pi * t) ** 2
+            env = math.sin(0.5 * math.pi * t) ** cur_fade_power
             buf[len(buf) - 1 - i] *= env
 
         pcm_out = [max(-32767, min(32767, int(round(v * 32767.0)))) for v in buf]
@@ -1572,8 +1709,8 @@ def master_audio_take(
         decoded_pcm = decode_to_pcm16_48k(primary_path)
         stats = analyze_pcm16(decoded_pcm, sr=sr)
 
-        if stats["duration_ms"] < 1950 or stats["duration_ms"] > 3850:
-            return False, {}, f"duration out of unified 1950..3850ms range ({stats['duration_ms']} ms)"
+        if stats["duration_ms"] < 1950 or stats["duration_ms"] > 5500:
+            return False, {}, f"duration out of unified 1950..5500ms range ({stats['duration_ms']} ms)"
         # 0.35 floor rejects dead-silence clips while allowing natural gaps between impulsive
         # sounds (dog barks, door knocks, hammer hits, owl hoots, clock ticks).
         if stats["active_ratio"] < 0.35:
@@ -1587,10 +1724,11 @@ def master_audio_take(
             return False, {}, f"hard peak clipping after encode (peak={stats['peak']} > 31800)"
         if stats["peak"] < 1800 or stats["rms_dbfs"] < -42.0:
             return False, {}, f"output too quiet (peak={stats['peak']}, rms={stats['rms_dbfs']:.1f} dBFS)"
-        if stats["duration_ms"] >= 3300 and stats["end_180ms_ratio"] >= 0.48:
+        if (stats["duration_ms"] >= 2200 and stats["end_180ms_ratio"] >= 0.48) or stats["abrupt_prefade_cut"]:
             if attempt < 2:
                 continue
-            return False, {}, f"abrupt ending after fade-out (end_180ms_ratio={stats['end_180ms_ratio']:.2f})"
+            reason_tail = stats["abrupt_prefade_reason"] or f"end_180ms_ratio={stats['end_180ms_ratio']:.2f}"
+            return False, {}, f"abrupt ending after fade-out ({reason_tail})"
         if stats["first_2ms_peak"] < 300:
             if len(outputs) > 1:
                 sec_stats = analyze_pcm16(decode_to_pcm16_48k(outputs[1][1]), sr=sr)
@@ -2112,7 +2250,7 @@ def build_single_pack(
                     or "duration_ms" not in tk
                     or int(tk["first_2ms_peak_counts"]) >= 300
                     or not (1800 <= int(tk["peak_counts"]) <= 31800)
-                    or not (1950 <= int(tk["duration_ms"]) <= 3850)
+                    or not (1950 <= int(tk["duration_ms"]) <= 5500)
                 ):
                     takes_ok = False
                     break
@@ -2992,16 +3130,77 @@ def _patch_pack_toml_takes(pack_toml_path: Path, updates_by_file: dict[str, dict
     tmp.replace(pack_toml_path)
 
 
+def _resolve_original_source_audio_url(source_url: str) -> str | None:
+    """Resolve an open-licensed Freesound or Wikimedia Commons landing page to its raw audio URL ($0)."""
+    url = (source_url or "").strip()
+    if not url or url.startswith("generated:"):
+        return None
+    try:
+        if "freesound.org/" in url:
+            html = http_get_bytes(url.rstrip("/") + "/", timeout=15).decode("utf-8", errors="replace")
+            m_lq = re.search(r'https://cdn\.freesound\.org/previews/[^"\'<> ]+-lq\.ogg', html)
+            if m_lq:
+                return m_lq.group(0).replace("-lq.ogg", "-hq.ogg")
+            m_ogg = re.search(r'https://cdn\.freesound\.org/previews/[^"\'<> ]+\.ogg', html)
+            if m_ogg:
+                return m_ogg.group(0)
+            return None
+        if "commons.wikimedia.org" in url:
+            if "curid=" in url:
+                m_id = re.search(r"curid=(\d+)", url)
+                if not m_id:
+                    return None
+                api = (
+                    "https://commons.wikimedia.org/w/api.php?"
+                    + urllib.parse.urlencode(
+                        {
+                            "action": "query",
+                            "pageids": m_id.group(1),
+                            "prop": "imageinfo",
+                            "iiprop": "url",
+                            "format": "json",
+                        }
+                    )
+                )
+            elif "/wiki/" in url:
+                title = urllib.parse.unquote(url.split("/wiki/", 1)[1])
+                api = (
+                    "https://commons.wikimedia.org/w/api.php?"
+                    + urllib.parse.urlencode(
+                        {
+                            "action": "query",
+                            "titles": title,
+                            "prop": "imageinfo",
+                            "iiprop": "url",
+                            "format": "json",
+                        }
+                    )
+                )
+            else:
+                return None
+            data = http_get_json(api, timeout=15)
+            for page in (data.get("query") or {}).get("pages", {}).values():
+                ii = (page.get("imageinfo") or [{}])[0]
+                if ii.get("url"):
+                    return str(ii["url"])
+    except Exception:
+        return None
+    return None
+
+
 def remaster_pack_durations(
     out_root: Path,
     *,
     only_ids: set[str] | None = None,
     workers: int = 4,
+    fetch_originals: bool = True,
 ) -> dict[str, Any]:
-    """Locally re-master over-long (>3850 ms) or abruptly cut (>=3300 ms, end_180ms_ratio >= 0.45) takes
-    into unified 2.0-3.6 s clips with smooth 420 ms Hann musical fade-outs at $0 API cost.
+    """Locally re-master over-long (>5500 ms) or abruptly cut (`abrupt_ending_cut` / `abrupt_prefade_cut`)
+    takes into unified 2.0-5.2 s natural-ending clips with smooth 720-780 ms fades at $0 API cost.
 
-    Preserves all photos, thumbnails, attribution, labels, and already-clean takes untouched.
+    When `fetch_originals` is enabled, resolves open-licensed Freesound/Wikimedia `source_url` entries
+    first so previously truncated clips recover their full natural ending before falling back to local
+    tail-smoothing. Preserves all photos, thumbnails, attribution, labels, and already-clean takes untouched.
     """
     pack_dirs = sorted(
         p
@@ -3016,6 +3215,7 @@ def remaster_pack_durations(
         meta = tomllib.loads((pdir / "pack.toml").read_text(encoding="utf-8"))
         cid = meta["canonical_id"]
         remastered = 0
+        from_source = 0
         skipped: list[str] = []
         updates: dict[str, dict[str, Any]] = {}
         for tk in meta.get("takes", []):
@@ -3027,15 +3227,33 @@ def remaster_pack_durations(
             st = analyze_pcm16(pcm, sr=48000)
             dur = st["duration_ms"]
             end_ratio = st["end_180ms_ratio"]
-            needs_fix = (dur > 3850) or (dur >= 3300 and end_ratio >= 0.45)
+            needs_fix = (dur > 5500) or (dur >= 2200 and end_ratio >= 0.48) or st["abrupt_prefade_cut"]
             if not needs_fix:
                 continue
             with tempfile.TemporaryDirectory(prefix=f"quack_rm_{cid}_") as td:
                 td_p = Path(td)
                 out_base = td_p / tp.stem
-                ok, new_st, msg = master_audio_take(tp.read_bytes(), out_base, "opus", td_p)
+                ok = False
+                new_st: dict[str, Any] = {}
+                msg = ""
+                used_source = False
+
+                if fetch_originals:
+                    dl_url = _resolve_original_source_audio_url(str(tk.get("source_url", "")))
+                    if dl_url:
+                        try:
+                            raw_orig = http_get_bytes(dl_url, timeout=15, max_bytes=20 * 1024 * 1024)
+                            ok, new_st, msg = master_audio_take(raw_orig, out_base, "opus", td_p)
+                            used_source = ok
+                        except Exception:
+                            ok = False
+
                 if not ok:
-                    skipped.append(f"{cid}/{rel}: {msg} (was {dur}ms, end_ratio={end_ratio:.2f})")
+                    ok, new_st, msg = master_audio_take(tp.read_bytes(), out_base, "opus", td_p)
+                if not ok:
+                    skipped.append(
+                        f"{cid}/{rel}: {msg} (was {dur}ms, pf={st['prefade_ratio']:.2f}, qt={st['quiet_tail_ms']}ms)"
+                    )
                     continue
                 new_path = Path(new_st["primary_path"])
                 new_bytes = new_path.read_bytes()
@@ -3051,12 +3269,15 @@ def remaster_pack_durations(
                     "sha256": hashlib.sha256(new_bytes).hexdigest(),
                 }
                 remastered += 1
+                if used_source:
+                    from_source += 1
         if updates:
             _patch_pack_toml_takes(pdir / "pack.toml", updates)
-        return {"cid": cid, "remastered": remastered, "skipped": skipped}
+        return {"cid": cid, "remastered": remastered, "from_source": from_source, "skipped": skipped}
 
     packs_touched = 0
     takes_remastered = 0
+    takes_from_source = 0
     all_skipped: list[str] = []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futs = [pool.submit(_remaster_one, pd) for pd in pack_dirs]
@@ -3065,11 +3286,13 @@ def remaster_pack_durations(
             if res["remastered"] > 0:
                 packs_touched += 1
                 takes_remastered += res["remastered"]
+                takes_from_source += res["from_source"]
             all_skipped.extend(res["skipped"])
     return {
         "packs_scanned": len(pack_dirs),
         "packs_touched": packs_touched,
         "takes_remastered": takes_remastered,
+        "takes_from_source": takes_from_source,
         "skipped": sorted(all_skipped),
     }
 
@@ -3262,12 +3485,14 @@ def run_qa_audit(out_root: Path) -> dict[str, Any]:
                 failures.append(f"{cid}: {tk['file']} silent/quiet peak {st['peak']} rms {st['rms_dbfs']:.1f}")
             if st["active_ratio"] < 0.35:
                 failures.append(f"{cid}: {tk['file']} low active_ratio {st['active_ratio']:.2f} < 0.35")
-            if not (1950 <= st["duration_ms"] <= 3850):
-                failures.append(f"{cid}: {tk['file']} duration {st['duration_ms']}ms out of unified 1950..=3850ms bounds")
-            if st["duration_ms"] >= 3300 and st["end_180ms_ratio"] >= 0.50:
+            if not (1950 <= st["duration_ms"] <= 5500):
+                failures.append(f"{cid}: {tk['file']} duration {st['duration_ms']}ms out of unified 1950..=5500ms bounds")
+            if st["duration_ms"] >= 2200 and st["end_180ms_ratio"] >= 0.50:
                 failures.append(
                     f"{cid}: {tk['file']} abrupt ending cut (end_180ms_ratio={st['end_180ms_ratio']:.2f} at {st['duration_ms']}ms)"
                 )
+            if st["abrupt_prefade_cut"]:
+                failures.append(f"{cid}: {tk['file']} {st['abrupt_prefade_reason']}")
 
     return {
         "packs": len(pack_dirs),
@@ -3357,7 +3582,7 @@ def main() -> int:
     parser.add_argument(
         "--remaster-durations",
         action="store_true",
-        help="Locally re-master over-long (>3850 ms) or abruptly cut takes into unified 2.0-3.6 s clips with smooth 420 ms fade-outs ($0 API cost)",
+        help="Re-master over-long (>5500 ms) or abruptly cut takes into unified 2.0-5.2 s natural-ending clips ($0 API cost)",
     )
     parser.add_argument(
         "--prune-rejected-takes",
