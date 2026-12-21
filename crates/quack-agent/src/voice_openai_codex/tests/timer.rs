@@ -687,3 +687,66 @@ async fn loopback_late_native_timer_handoff_dispatches_immediately_while_prompt_
     assert_eq!(peer.session.empty_delegation_request_count(), 1);
     peer.session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn timer_retry_after_later_weather_reading_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path());
+    let mut peer = Peer::new(&rt).await;
+
+    // 1. Timer delegation A settles cleanly.
+    peer.wire
+        .send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"Set a timer for three minutes."}"#,
+            r#"{"type":"session.delegation.created","delegation":{"id":"timer-A","request":"Set a timer for three minutes."}}"#,
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputTranscript(_)));
+    assert!(matches!(peer.next().await, InputSpeechEnded));
+    assert!(matches!(peer.next().await, InputDelegated));
+    peer.execute(
+        &rt,
+        json!({"action":"set","duration_secs":180}),
+        "Timer set for 3 minutes.",
+    )
+    .await;
+    assert_eq!(rt.ctx.timers.list().len(), 1);
+
+    // 2. Weather delegation B settles next and must NOT evict timer-A from dedupe history.
+    peer.wire
+        .send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"How warm is it outside?"}"#,
+            r#"{"type":"session.delegation.created","delegation":{"id":"weather-B","request":"How warm is it outside?"}}"#,
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputTranscript(_)));
+    assert!(matches!(peer.next().await, InputSpeechEnded));
+    assert!(matches!(peer.next().await, InputDelegated));
+    let ToolCall { call_id, name, .. } = peer.next().await else {
+        panic!("expected weather tool call");
+    };
+    assert_eq!(name, "weather");
+    peer.session
+        .send_tool_response(
+            &call_id,
+            &name,
+            json!({"available":true,"is_home":true,"temperature":22,"unit":"°C"}),
+        )
+        .await
+        .unwrap();
+    peer.reply("It's 22°C.").await;
+
+    // 3. Delayed provider retry of timer-A must be silently ignored, followed by a barrier.
+    peer.wire
+        .send(vec![
+            r#"{"type":"session.delegation.created","delegation":{"id":"timer-A","request":"Set a timer for three minutes."}}"#,
+            r#"{"type":"turn.done","turn":{"role":"user"}}"#,
+        ])
+        .await
+        .unwrap();
+    assert!(matches!(peer.next().await, InputTranscriptComplete(None)));
+    assert_eq!(rt.ctx.timers.list().len(), 1);
+    peer.session.close().await.unwrap();
+}

@@ -46,7 +46,7 @@ SOUND_INTRO_REASONS = frozenset((
 ))
 SOUND_INTRO_REPEAT_EXEMPT = frozenset(("a", "an", "the", "of", "and", "de", "של", "את", "и"))
 SOUND_INTRO_STAGE_DIRECTIONS = frozenset((
-    "silence", "silent", "quiet", "quietly", "shh", "shhh", "hush", "mute", "muted",
+    "silence", "silent", "quietly", "shh", "shhh", "hush", "muted",
     "שתיקה", "שקט", "בשקט", "הקשבה", "השתקה", "ששש",
     "тихо", "тишина", "молча", "молчание", "тсс",
 ))
@@ -61,7 +61,7 @@ SOUND_INTRO_ONOMATOPOEIA = frozenset((
 ))
 SOUND_INTRO_BANNED_SIGNOFFS = (
     "enjoy", "playing now", "is playing", "sound is playing", "hope this",
-    "listening", "תהנו", "מתנגן עכשיו", "שימו לב",
+    "listening", "תהנו", "מתנגן עכשיו",
 )
 
 
@@ -323,9 +323,14 @@ def self_test():
         check.assertFalse(valid_turn({k:v for k,v in wire.items() if k != metric}))
     for layer in ("issues", "projected_issues"):
         check.assertIn("tool_speech", grade(case, dict(good, tool_speech=True), "en")[layer])
+        check.assertIn("unexpected_device_prompt", grade(case, dict(good, device_prompt=True), "en", "gpt-live-1.1-codex")[layer])
+        check.assertIn("unexpected_device_prompt", grade(case, dict(good, device_prompt=True), "en", "grok-voice-latest")[layer])
         check.assertIn("bad_sound_intro", grade(case, dict(good, sound_intro_rejected=True), "en")[layer])
         check.assertIn("pre_play_speech_suppressed", grade(case, dict(good, pre_play_speech_suppressed=True), "en")[layer])
-        check.assertIn("stale_input_transcript_dropped", grade(case, dict(good, stale_input_transcript_dropped=1), "en")[layer])
+        # Stale/duplicate transcript drops are preserved as telemetry metrics without falsely failing benign deduped turns.
+        stale_graded = grade(case, dict(good, stale_input_transcript_dropped=1), "en")
+        check.assertEqual(stale_graded["stale_input_transcript_dropped"], 1)
+        check.assertEqual(stale_graded[layer], [])
     duck_case = dict(call="sounds", action=["play"], query="duck", reply="speech")
     for good_intro, lang in (("Here's a duck!", "en"), ("הנה ברווז!", "he"), ("Вот утка!", "ru")):
         check.assertEqual(spoken_target(duck_case, lang, words(good_intro)), "target_heard")
@@ -699,12 +704,12 @@ def grade(case, result, lang, model="gpt-live-1.1-codex"):
     spoken = result["voiced_ms"] >= 60 and result["peak"] > 0
     if result.get("tool_speech"):
         issues.append("tool_speech")
+    if result.get("device_prompt"):
+        issues.append("unexpected_device_prompt")
     if result.get("sound_intro_rejected"):
         issues.append("bad_sound_intro")
     if result.get("pre_play_speech_suppressed"):
         issues.append("pre_play_speech_suppressed")
-    if (result.get("stale_input_transcript_dropped") or 0) > 0:
-        issues.append("stale_input_transcript_dropped")
     if result.get("error"):
         issues.append("transport_error")
     interrupt = case["reply"] == "interrupted"
@@ -756,8 +761,6 @@ def grade(case, result, lang, model="gpt-live-1.1-codex"):
             if calls[0].get("sound_match") is not True:
                 issues.append("wrong_sound")
         if expected == "sounds":
-            if result.get("device_prompt"):
-                issues.append("unexpected_device_prompt")
             actions = case.get("action", [])
             wanted = "same" if "replay" in actions else "changed" if "different" in actions else None
             if wanted and calls[0].get("take") != wanted:

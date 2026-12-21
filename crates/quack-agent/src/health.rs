@@ -1806,12 +1806,27 @@ fn compute_rollup(
             blocked_speech_turns,
         ));
     }
-    if sound_intro_rejected_count >= 2 {
+    let sound_turns = traces
+        .iter()
+        .filter(|t| {
+            t.sound_intro_rejected
+                || t.pre_play_speech_suppressed
+                || t.tools
+                    .iter()
+                    .any(|tc| tc.tool == "sounds" || tc.tool.starts_with("sounds."))
+        })
+        .count()
+        .max(1) as u64;
+    let sound_intro_rejected_rate = sound_intro_rejected_count as f64 / sound_turns as f64;
+    if sound_intro_rejected_count >= 2 && sound_intro_rejected_rate >= 0.25 {
         hard_violations.push(make_violation(
             "sound_intro_rejected_repeated",
             "hard",
             sound_intro_rejected_count,
-            format!("{sound_intro_rejected_count} live Sound Pack introduction(s) failed content guard and were muted"),
+            format!(
+                "{sound_intro_rejected_count}/{sound_turns} live Sound Pack introduction(s) failed content guard ({:.0}%)",
+                sound_intro_rejected_rate * 100.0
+            ),
             sound_intro_rejected_turns,
         ));
     } else if sound_intro_rejected_count > 0 {
@@ -1823,12 +1838,16 @@ fn compute_rollup(
             sound_intro_rejected_turns,
         ));
     }
-    if pre_play_speech_suppressed_count >= 2 {
+    let pre_play_suppressed_rate = pre_play_speech_suppressed_count as f64 / sound_turns as f64;
+    if pre_play_speech_suppressed_count >= 2 && pre_play_suppressed_rate >= 0.25 {
         hard_violations.push(make_violation(
             "pre_play_speech_suppressed_repeated",
             "hard",
             pre_play_speech_suppressed_count,
-            format!("{pre_play_speech_suppressed_count} turn(s) suppressed repeated pre-play speech before sounds.play"),
+            format!(
+                "{pre_play_speech_suppressed_count}/{sound_turns} sound turn(s) suppressed repeated pre-play speech ({:.0}%)",
+                pre_play_suppressed_rate * 100.0
+            ),
             pre_play_suppressed_turns,
         ));
     } else if pre_play_speech_suppressed_count > 0 {
@@ -1836,16 +1855,20 @@ fn compute_rollup(
             "pre_play_speech_suppressed",
             "warn",
             pre_play_speech_suppressed_count,
-            format!("{pre_play_speech_suppressed_count} turn(s) suppressed pre-play speech before sounds.play"),
+            format!("{pre_play_speech_suppressed_count} turn(s) suppressed repeated pre-play speech before sounds.play"),
             pre_play_suppressed_turns,
         ));
     }
-    if stale_input_transcript_dropped_count >= 3 {
+    let stale_dropped_rate = stale_input_transcript_dropped_count as f64 / total_turns.max(1) as f64;
+    if stale_input_transcript_dropped_count >= 3 && stale_dropped_rate >= 0.25 {
         hard_violations.push(make_violation(
             "stale_input_transcript_dropped_high",
             "hard",
             stale_input_transcript_dropped_count,
-            format!("{stale_input_transcript_dropped_count} stale/duplicate input transcription(s) dropped"),
+            format!(
+                "{stale_input_transcript_dropped_count} stale/duplicate input transcription(s) dropped across {total_turns} turns ({:.0}%)",
+                stale_dropped_rate * 100.0
+            ),
             stale_input_dropped_turns,
         ));
     } else if stale_input_transcript_dropped_count > 0 {
@@ -2423,18 +2446,15 @@ fn invariant_spec_for_code(code: &str) -> Value {
         }),
         "sound_intro_rejected_repeated" => json!({
             "metric": "sound_intro_rejected_count",
-            "assertion": "sound_intro_rejected_count < 2",
-            "max_allowed": 1,
+            "assertion": "sound_intro_rejected_count < 2 || sound_intro_rejected_count / sound_turns < 0.25",
         }),
         "pre_play_speech_suppressed_repeated" => json!({
             "metric": "pre_play_speech_suppressed_count",
-            "assertion": "pre_play_speech_suppressed_count < 2",
-            "max_allowed": 1,
+            "assertion": "pre_play_speech_suppressed_count < 2 || pre_play_speech_suppressed_count / sound_turns < 0.25",
         }),
         "stale_input_transcript_dropped_high" => json!({
             "metric": "stale_input_transcript_dropped_count",
-            "assertion": "stale_input_transcript_dropped_count < 3",
-            "max_allowed": 2,
+            "assertion": "stale_input_transcript_dropped_count < 3 || stale_input_transcript_dropped_count / total_turns < 0.25",
         }),
         "repeated_unprompted_reply" => json!({
             "metric": "repeated_unprompted_reply_count",
@@ -3804,7 +3824,34 @@ mod tests {
         assert_eq!(warn_card.pre_play_speech_suppressed_count, 1);
         assert_eq!(warn_card.stale_input_transcript_dropped_count, 2);
 
-        // Sustained field failures (matching live kitchen hardware traces) fail hard.
+        // Busy 24h window with low rate (<25%) stays a warning rather than false-paging.
+        let mut busy_turns = Vec::new();
+        for i in 0..20u64 {
+            let mut b = classed_turn(100 + i, TranscriptClass::En);
+            b.trace.tools.push(crate::trace::ToolTraceEntry {
+                tool: "sounds".into(),
+                principal: "family_voice".into(),
+                action_summary: None,
+                status: Some("playing".into()),
+                started_ms: 100,
+                duration_ms: 40,
+                ok: true,
+            });
+            if i < 2 {
+                b.trace.sound_intro_rejected = true;
+                b.trace.sound_intro_reject_reason = Some("deadline_expired".into());
+                b.trace.pre_play_speech_suppressed = true;
+            }
+            if i < 3 {
+                b.trace.stale_input_transcript_dropped = 1;
+            }
+            busy_turns.push(b.finish("ok"));
+        }
+        let busy_card = evaluate_health_window(&busy_turns, &[], None, 1.0);
+        assert_eq!(busy_card.status, "warn");
+        assert!(busy_card.hard_violations.is_empty());
+
+        // Sustained field failures (>=25% ratio and count floor) fail hard.
         let mut t1 = classed_turn(10, TranscriptClass::He);
         t1.trace.sound_intro_rejected = true;
         t1.trace.sound_intro_reject_reason = Some("multi_sentence".into());

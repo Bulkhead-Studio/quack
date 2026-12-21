@@ -4544,7 +4544,8 @@ duration_ms = 100
         assert!(!sink.prompts.lock().unwrap().is_empty());
         assert_eq!(svc.take_display_frame().pending_sfx, ["win"]);
 
-        // Play through Sound Memory without any duplicate host turns.
+        // Play through Sound Memory without any duplicate host turns or TTS prompts.
+        let prompts_before_memory = sink.prompts.lock().unwrap().len();
         let mem_snap = svc
             .open_builtin_or_pack(BUILTIN_SOUND_MEMORY_ID, "en", None)
             .unwrap();
@@ -4580,7 +4581,7 @@ duration_ms = 100
             matched_pairs.insert(pid.clone());
         }
         assert!(svc.snapshot().completed);
-        assert!(!sink.prompts.lock().unwrap().is_empty());
+        assert_eq!(sink.prompts.lock().unwrap().len(), prompts_before_memory);
         assert!(svc.take_display_frame().pending_sfx[0].starts_with("sound:"));
 
         // Story branching.

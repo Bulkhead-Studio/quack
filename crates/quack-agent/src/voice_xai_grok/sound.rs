@@ -62,12 +62,10 @@ fn is_stage_direction_token(token: &str) -> bool {
         token,
         "silence"
             | "silent"
-            | "quiet"
             | "quietly"
             | "shh"
             | "shhh"
             | "hush"
-            | "mute"
             | "muted"
             | "שתיקה"
             | "שקט"
@@ -158,7 +156,6 @@ fn has_banned_signoff_phrase(lower: &str) -> bool {
         "listening",
         "תהנו",
         "מתנגן עכשיו",
-        "שימו לב",
     ];
     PHRASES.iter().any(|pat| lower.contains(pat))
 }
@@ -236,6 +233,9 @@ pub fn validate_intro_caption(
         sentence_terminators + usize::from(sentence_terminators > 0 && alnum_since_terminator);
     if total_sentences > 1 {
         return Err(IntroRejectReason::MultiSentence);
+    }
+    if trimmed.contains(['[', ']', '(', ')']) {
+        return Err(IntroRejectReason::StageDirection);
     }
     let lower = trimmed.to_lowercase();
     if has_banned_signoff_phrase(&lower) {
@@ -531,6 +531,8 @@ mod tests {
             (Some("he"), "הקול של הטיל הקשבה", 4, "stage_direction"),
             (Some("ru"), "Вот пингвин тихо", 4, "stage_direction"),
             (Some("en"), "Here's a car silence", 4, "stage_direction"),
+            (Some("en"), "Duck [quiet]", 4, "stage_direction"),
+            (Some("en"), "Duck [mute]", 4, "stage_direction"),
             (Some("en"), "Here's a cow, moo!", 4, "onomatopoeia"),
             (Some("en"), "Moo moo moo", 4, "onomatopoeia"),
             (Some("he"), "הנה פרה מו", 4, "onomatopoeia"),
@@ -592,7 +594,10 @@ mod tests {
             (Some("en"), "Listen... a lion!"),
             (Some("en"), "Here's the sound of a cow"),
             (Some("en"), "Here's a sonic boom!"),
+            (Some("en"), "Here's a mute swan!"),
+            (Some("en"), "Here's a quiet owl!"),
             (Some("he"), "הנה הנמר שלנו!"),
+            (Some("he"), "שימו לב, הנה פרה!"),
             (Some("he"), "הנה סאונד של מכונית!"),
             (Some("he"), "הקשיבו לנמר!"),
             (Some("ru"), "Послушай, как рычит тигр!"),

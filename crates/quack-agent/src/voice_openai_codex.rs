@@ -2121,7 +2121,17 @@ async fn run_webrtc_pump(
     // A recovered action can settle before its native channel arrives.
     // This is only the exact, already spoken result, never request evidence.
     let mut pending_receipt: Option<String> = None;
-    let mut last_device_delegation_id = None;
+    const MAX_RECENT_DEVICE_DELEGATION_IDS: usize = 16;
+    let mut recent_device_delegation_ids: VecDeque<String> = VecDeque::new();
+    let remember_device_delegation_id = |ring: &mut VecDeque<String>, id: String| {
+        if ring.iter().any(|old| old == &id) {
+            return;
+        }
+        if ring.len() >= MAX_RECENT_DEVICE_DELEGATION_IDS {
+            ring.pop_front();
+        }
+        ring.push_back(id);
+    };
     let mut settled_input = local_reply::SettledInput::default();
     let mut delegated_turn_saw_user_done = false;
     let mut last_sounds_tool_at: Option<Instant> = None;
@@ -2954,8 +2964,12 @@ async fn run_webrtc_pump(
                                         parse_delegation_event(&parsed)
                                     {
                                         // Replaying a completed handoff must not apply its action
-                                        // twice. A fresh request can use exactly the same words.
-                                        if last_device_delegation_id.as_ref() == Some(&del_id) {
+                                        // twice, even if another turn settled in between. A fresh
+                                        // request can use a new ID with the same words.
+                                        if recent_device_delegation_ids
+                                            .iter()
+                                            .any(|old| old == &del_id)
+                                        {
                                             log::info!(event = "codex_late_delegation_deduped",
                                                 wire_type = ev_type;
                                                 "Ignored a repeated handoff for a completed device answer");
@@ -3104,7 +3118,10 @@ async fn run_webrtc_pump(
                                             }
                                             // The device answered before the handoff had an ID;
                                             // remember it so any provider retry stays silent.
-                                            last_device_delegation_id = Some(del_id);
+                                            remember_device_delegation_id(
+                                                &mut recent_device_delegation_ids,
+                                                del_id,
+                                            );
                                             last_delegated_was_recovery = false;
                                             log::info!(
                                                 event = "codex_late_delegation_deduped",
@@ -4393,8 +4410,11 @@ async fn run_webrtc_pump(
             if epoch != interrupt_epoch.load(Ordering::Acquire) {
                 continue 'pump;
             }
-            if id.is_some() {
-                last_device_delegation_id = id.clone();
+            if let Some(ref del_id) = id {
+                remember_device_delegation_id(
+                    &mut recent_device_delegation_ids,
+                    del_id.clone(),
+                );
             }
             pending_speak_after_muted_turn = schedule_speech(
                 id,
