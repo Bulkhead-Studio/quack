@@ -118,12 +118,18 @@ impl Playout {
     }
 }
 
+use std::collections::VecDeque;
+
+const MAX_SEALED_INTERVALS: usize = 16;
+const MAX_OBSERVED_INTERVALS: usize = 16;
+
 /// Transcript intervals and finalized user turns share the provider's monotonic
 /// session timeline. Only suppress deltas wholly contained in a sealed interval.
 /// Untimed packets still use the bridge's existing correction and echo checks.
 #[derive(Default)]
 pub(super) struct InputTimeline {
-    sealed: Option<(u64, u64)>,
+    sealed: VecDeque<(u64, u64)>,
+    observed: Vec<(u64, u64)>,
 }
 
 impl InputTimeline {
@@ -133,19 +139,75 @@ impl InputTimeline {
         (start < end).then_some((start, end))
     }
 
+    fn push_sealed(&mut self, interval: (u64, u64)) {
+        if self.sealed.len() >= MAX_SEALED_INTERVALS {
+            self.sealed.pop_front();
+        }
+        self.sealed.push_back(interval);
+    }
+
+    pub fn observe(&mut self, value: &serde_json::Value) {
+        let Some((start, end)) = Self::interval(value).or_else(|| Self::interval(&value["item"]))
+        else {
+            return;
+        };
+        // Merge ONLY overlapping/adjacent observations so disjoint spans (e.g. speech
+        // 100..500 + punctuation 890..900) never bridge and seal an unobserved gap (550..880).
+        if let Some(slot) = self
+            .observed
+            .iter_mut()
+            .find(|&&mut (s, e)| start <= e && end >= s)
+        {
+            slot.0 = slot.0.min(start);
+            slot.1 = slot.1.max(end);
+        } else {
+            if self.observed.len() >= MAX_OBSERVED_INTERVALS {
+                self.observed.remove(0);
+            }
+            self.observed.push((start, end));
+        }
+    }
+
+    pub fn clear_observed(&mut self) {
+        self.observed.clear();
+    }
+
     pub fn seal(&mut self, value: &serde_json::Value) {
         if let Some(interval) = Self::interval(value) {
-            self.sealed = Some(interval);
+            self.push_sealed(interval);
+            self.observed.clear();
+        }
+    }
+
+    /// Seal only the observed user-transcript ranges on a native delegation or direct close.
+    /// Never extend into unobserved future timestamps or bridge gaps between disjoint deltas,
+    /// so delayed correction or withdrawal deltas remain eligible.
+    pub fn seal_delegated(&mut self) {
+        for (start, end) in std::mem::take(&mut self.observed) {
+            if start < end {
+                self.push_sealed((start, end));
+            }
         }
     }
 
     pub fn covered(&self, value: &serde_json::Value) -> bool {
-        let Some((start, end)) = self.sealed else {
+        let Some((a, b)) = Self::interval(value).or_else(|| Self::interval(&value["item"])) else {
+            return false;
+        };
+        self.sealed
+            .iter()
+            .any(|&(start, end)| a >= start && b <= end)
+    }
+
+    /// Returns `true` when `value` carries a provider audio interval strictly at or after the
+    /// latest sealed turn end, proving it is a fresh utterance rather than a lexical echo.
+    pub fn is_fresh_after_sealed(&self, value: &serde_json::Value) -> bool {
+        let Some(max_end) = self.sealed.iter().map(|&(_, end)| end).max() else {
             return false;
         };
         Self::interval(value)
             .or_else(|| Self::interval(&value["item"]))
-            .is_some_and(|(a, b)| a >= start && b <= end)
+            .is_some_and(|(a, _)| a >= max_end)
     }
 }
 
@@ -198,5 +260,29 @@ mod tests {
         );
         let cap = now + POST_EOS_RESPONSE_TIMEOUT;
         assert_eq!(reply.packet(cap), Some(cap));
+    }
+
+    #[test]
+    fn multi_turn_sealed_intervals_stay_covered_and_disjoint_repeats_are_fresh() {
+        let mut input = InputTimeline::default();
+        input.observe(&json!({"start_ms": 500, "end_ms": 1400}));
+        // Disjoint trailing punctuation at 1850..1900 must NOT bridge and seal the 1450..1800 gap!
+        input.observe(&json!({"start_ms": 1850, "end_ms": 1900}));
+        input.seal_delegated();
+        assert!(!input.covered(&json!({"start_ms": 1450, "end_ms": 1800})));
+        assert!(input.covered(&json!({"start_ms": 500, "end_ms": 1400})));
+        assert!(input.covered(&json!({"start_ms": 1850, "end_ms": 1900})));
+        // Turn B is strictly after Turn A's sealed end -> fresh repeat!
+        let turn_b = json!({"start_ms": 2000, "end_ms": 2800});
+        assert!(!input.covered(&turn_b));
+        assert!(input.is_fresh_after_sealed(&turn_b));
+        input.observe(&turn_b);
+        input.seal_delegated();
+        // Late fragment from Turn A MUST remain covered even after Turn B sealed!
+        assert!(input.covered(&json!({"start_ms": 800, "end_ms": 1200})));
+        assert!(input.covered(&json!({"start_ms": 2100, "end_ms": 2700})));
+        // Turn C starting after Turn B is fresh again.
+        assert!(input.is_fresh_after_sealed(&json!({"start_ms": 3000, "end_ms": 3400})));
+        assert!(!input.is_fresh_after_sealed(&json!({"start_ms": 2500, "end_ms": 3100})));
     }
 }

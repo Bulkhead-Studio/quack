@@ -544,7 +544,9 @@ impl SpikeCapture {
     }
 
     fn saw_input_speech(&self) -> bool {
-        self.input_speech_started_ms.is_some() || self.end_of_speech_ms.is_some()
+        self.input_speech_started_ms.is_some()
+            || self.end_of_speech_ms.is_some()
+            || self.first_input_text_ms.is_some()
     }
 
     fn interrupt_due(&self, now_ms: u64) -> bool {
@@ -1554,9 +1556,15 @@ pub async fn replay(
     };
     // build_prod_facade_spike_config owns only a fresh directory, never user state.
     std::fs::create_dir(out_dir).map_err(|_| "need_new_output_directory")?;
-    let (system_instruction, tools) =
+    let (mut system_instruction, tools) =
         crate::voice_openai_codex::build_prod_facade_spike_config(out_dir)
             .map_err(|_| "fixture_setup_failed")?;
+    if model == DEFAULT_CODEX_LIVE_MODEL
+        && let Some(frame) = &game
+    {
+        system_instruction.push_str("\n\n# Screen Context\n");
+        system_instruction.push_str(&choice::context(frame));
+    }
     let cfg = VoiceSessionConfig {
         model: model.into(),
         voice: voice.into(),
@@ -1593,7 +1601,9 @@ pub async fn replay(
         .await
         .map_err(|_| "connect_timeout")??;
     let connect_ms = start.elapsed().as_millis() as u64;
-    if let Some(frame) = &game {
+    if model != DEFAULT_CODEX_LIVE_MODEL
+        && let Some(frame) = &game
+    {
         let sent = tokio::time::timeout(
             Duration::from_secs(3),
             session.send_silent_context(&choice::context(frame)),
@@ -1699,11 +1709,18 @@ pub async fn replay(
             break;
         }
     }
+    let attested_model = session.attested_model();
     let closed = matches!(
         tokio::time::timeout(Duration::from_secs(3), session.close()).await,
         Ok(Ok(()))
     );
-    Ok(json!({"model":model,"connect_ms":connect_ms,"closed":closed,"turns":turns}))
+    Ok(json!({
+        "model": model,
+        "attested_model": attested_model,
+        "connect_ms": connect_ms,
+        "closed": closed,
+        "turns": turns
+    }))
 }
 
 #[cfg(test)]
@@ -1733,6 +1750,13 @@ mod spike_tests {
         };
         let mut subject = String::new();
         let sender = async {
+            // Seed a prior completed session delegation ID (matching Turn 2+ on GA `/live/sessions`,
+            // where `session.commentary.append` requires a server-issued `delegation_id`).
+            wire.send(vec![
+                r#"{"type":"session.delegation.created","delegation":{"id":"prior","type":"delegation","target":"client"}}"#,
+            ])
+            .await
+            .unwrap();
             tokio::time::sleep(Duration::from_millis(420)).await;
             wire.send(vec![
                 r#"{"type":"session.input_transcript.delta","delta":"What time is it?"}"#,
@@ -1743,7 +1767,10 @@ mod spike_tests {
                 .await
                 .expect("timed out waiting for speakable reading")
                 .expect("context channel closed");
-            assert_eq!(spoken["channel"], "speakable");
+            assert!(
+                crate::voice_openai_codex::tests::is_ga_complete(&spoken),
+                "expected GA [COMPLETE] commentary, got {spoken}"
+            );
             for _ in 0..5 {
                 audio.send(()).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(20)).await;

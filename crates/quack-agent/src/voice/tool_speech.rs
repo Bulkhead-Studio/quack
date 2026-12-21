@@ -73,6 +73,8 @@ const MARKERS: &[&str] = &[
     "conversation.item.create",
     "input_audio_buffer",
     "delegation.context.append",
+    "session.commentary.append",
+    "session.instructions.append",
     "tool call:",
     "tool name:",
     "function call:",

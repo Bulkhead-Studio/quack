@@ -386,27 +386,50 @@ impl LocalHandoff {
         tools: &[Value],
         request: &str,
         explicit_request: bool,
+        ga_delegated: bool,
         input: &super::PendingUserTranscript,
         last_word_at: Option<std::time::Instant>,
     ) -> (Self, FirstStep) {
         let admitted = (explicit_request || input.explicit_final).then_some(request);
         let (mut handoff, mut first) = Self::begin(focus, tools, admitted);
+        // GA `/live/sessions` (`gpt-live-1.2-codex`) emits ID-only `session.delegation.created`
+        // with `offset_ms` and never sends `turn.done(user)`. Admit canonical timer/lookup
+        // handoffs here while still enforcing the `REVISION_WAIT_MS` correction hold below so a
+        // withdrawal or revision cancels cleanly before any tool executes.
+        if ga_delegated && !explicit_request && !input.explicit_final {
+            if handoff.timer.is_none()
+                && !crate::voice::spoken::veto_countdown(&input.text)
+                && let Some(turn) = focus.delegate(request, tools)
+            {
+                first.native_or_final = Some(turn.step.clone());
+                handoff.timer = Some(turn);
+            }
+            if handoff.question.is_none() {
+                handoff.question = Question::parse(&normalize_utterance_key(request));
+            }
+        }
         // The provider may delegate and never send a final. A complete
         // matching speech stream can confirm a replay, never a new subject.
-        let agreed = input.streaming() && explicit_request && sound.agrees(request, &input.text);
+        let agreed = input.streaming()
+            && (explicit_request || ga_delegated)
+            && sound.agrees(request, &input.text);
         let proposal = if input.streaming() && !agreed {
             None
         } else {
-            admitted
+            admitted.or_else(|| (ga_delegated && agreed).then_some(request))
         };
         let previous = sound.clone();
         first = first.with_sound(sound, proposal, tools);
         if agreed && first.native_or_final.is_some() && handoff.timer.is_none() {
             handoff.sound = Some(previous);
         }
-        if input.streaming() && (timer::is_command(request) || handoff.sound.is_some()) {
+        if input.streaming()
+            && (timer::is_command(request)
+                || handoff.sound.is_some()
+                || (ga_delegated && crate::voice::spoken::may_be_revised(request)))
+        {
             let full_wait = std::time::Duration::from_millis(crate::voice::spoken::REVISION_WAIT_MS);
-            let remaining = if first.native_or_final.is_some() {
+            let remaining = if first.native_or_final.is_some() || ga_delegated {
                 match last_word_at {
                     Some(at) => full_wait.saturating_sub(at.elapsed()),
                     None => full_wait,
@@ -431,6 +454,20 @@ impl LocalHandoff {
             || self.timer.is_some()
             || self.sound.is_some()
             || self.pending.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
+    pub fn has_pending_revision(&self) -> bool {
+        self.pending.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// Ensure a replanned GA handoff keeps a revision window open even on fragmented
+    /// mid-correction speech (e.g. `"no,"` before `"make it four minutes"`).
+    pub fn arm_revision_hold(&mut self, first: &mut FirstStep, wait: std::time::Duration) {
+        if !self.has_pending_revision() && !wait.is_zero() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.pending = Some(tx);
+            first.revision = Some((rx, wait));
+        }
     }
 
     pub fn revised(&self, request: &str, text: &str) -> bool {
@@ -1253,6 +1290,7 @@ fn native_revision_wait_anchors_to_last_word_at() {
         &tools,
         request,
         true,
+        false,
         &input,
         Some(stale_word_at),
     );
@@ -1270,6 +1308,7 @@ fn native_revision_wait_anchors_to_last_word_at() {
         &tools,
         request,
         true,
+        false,
         &input,
         Some(recent_word_at),
     );
@@ -1288,6 +1327,7 @@ fn native_revision_wait_anchors_to_last_word_at() {
         &tools,
         request,
         true,
+        false,
         &input,
         None,
     );
@@ -1304,6 +1344,7 @@ fn native_revision_wait_anchors_to_last_word_at() {
         &mut sound_focus,
         &tools,
         request,
+        false,
         false,
         &input,
         Some(stale_word_at),

@@ -24,7 +24,7 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 log = { version = "0.4", features = ["kv_std"] }
 # Pure-Rust WebRTC (ICE/DTLS/SRTP/SCTP via rust-crypto, zero OpenSSL/aws-lc) + Opus codec
-# for Sign in with ChatGPT (`gpt-live-1.1-codex`) full-duplex voice alongside Gemini Live.
+# for Sign in with ChatGPT (`gpt-live-1.2-codex`) full-duplex voice alongside Gemini Live.
 opus-pure = "0.2.6"
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }

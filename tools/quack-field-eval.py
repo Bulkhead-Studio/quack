@@ -24,13 +24,15 @@ import tempfile
 # Exact wire IDs from voice*.rs. Never pass arbitrary trace strings to a process or report.
 SPIKES = {
     "grok-voice-latest": "xai-voice-spike",
-    "gpt-live-1.1-codex": "codex-voice-spike",
+    "gpt-live-1.2-codex": "codex-voice-spike",
     **{prefix + model: "live-spike" for prefix in ("", "models/") for model in (
         "gemini-4-live", "gemini-3.8-live", "gemini-3.1-flash-live-preview",
         "gemini-2.5-flash-native-audio", "gemini-2.5-flash-native-audio-latest",
         "gemini-2.5-flash-native-audio-preview-12-2025", "gemini-live-2.5-flash-native-audio",
     )},
 }
+# Retired model IDs kept only for historical trace attribution (never executed as live spikes).
+HISTORICAL_MODELS = frozenset(("gpt-live-1.1-codex",))
 NON_SPEECH = {"touch", "timer", "alarm", "system", "companion", "proactive", "agent_turn"}
 SOUNDS = {"sounds.play", "sounds.replay", "sounds.different"}
 LAUNCH = SOUNDS | {"sounds.create", "canvas.show", "canvas.close", "youtube.play", "music.play"}
@@ -85,7 +87,7 @@ def traces(raw):
 
 
 HOUSEHOLD_SCRIPTS = {"en", "he", "ru"}
-DIALOGUE_MODELS = {"grok-voice-latest", "gpt-live-1.1-codex"}
+DIALOGUE_MODELS = {"grok-voice-latest", "gpt-live-1.2-codex"}
 SLOW_REPLY_MS = 2200  # Same response budget as the spoken dialogue fixtures.
 
 
@@ -538,7 +540,11 @@ def summarize(raw, seconds, now):
         if not 0 <= (now - start).total_seconds() <= seconds:
             continue
         model, sha = t.get("voice_model_id"), t.get("git_sha")
-        model = model if isinstance(model, str) and model in SPIKES else None
+        model = (
+            model
+            if isinstance(model, str) and (model in SPIKES or model in HISTORICAL_MODELS)
+            else None
+        )
         valid_sha = isinstance(sha, str) and re.fullmatch("[a-fA-F0-9]{7,40}|[a-fA-F0-9]{64}", sha)
         sha = sha.lower() if valid_sha else None
         group = groups.setdefault((model, sha), dict(
@@ -570,7 +576,11 @@ def summarize(raw, seconds, now):
                 choices[model] = options
     rows = list(groups.values())
     anonymous = [g for g in rows if g["voice_model_id"] is None]
-    models = {g["voice_model_id"] for g in rows if g["voice_model_id"] and g["affected_turns"]}
+    models = {
+        g["voice_model_id"]
+        for g in rows
+        if g["voice_model_id"] in SPIKES and g["affected_turns"]
+    }
     return dict(turns=sum(g["turns"] for g in rows), affected_turns=sum(g["affected_turns"] for g in rows),
                 unattributed_turns=sum(g["turns"] for g in anonymous),
                 unattributed_affected_turns=sum(g["affected_turns"] for g in anonymous),
@@ -626,7 +636,11 @@ def spike_result(model, process):
         samples = stats.get("sample_count") if isinstance(stats, dict) else None
         if type(samples) is not int or "errors" not in report:
             return "invalid_report"
-        ok = report.get("connected") is True and samples > 0
+        attested_ok = (
+            model != "gpt-live-1.2-codex"
+            or report.get("model_source") == "server_attested"
+        )
+        ok = report.get("connected") is True and samples > 0 and attested_ok
     return "passed" if ok else "failed"
 
 
@@ -763,7 +777,7 @@ def self_test():
     check.assertEqual(family["quality"]["sound_followups_corrected"], 1)
     check.assertEqual(len(family["incidents"]), 5)
     check.assertNotIn("PRIVATE", json.dumps(family))
-    xai, codex, gemini = "grok-voice-latest", "gpt-live-1.1-codex", "models/gemini-4-live"
+    xai, codex, gemini = "grok-voice-latest", "gpt-live-1.2-codex", "models/gemini-4-live"
     clean = "models/gemini-3.8-live"
     base = dict(started_at="2026-01-02T01:00:00+02:00", status="ok", git_sha="ccc7dac",
                 scrubbed_summary="PRIVATE")
@@ -1088,6 +1102,12 @@ def self_test():
     check.assertNotIn("PRIVATE", json.dumps(report))
     check.assertEqual(spike_result(gemini, result(1, "GEMINI_API_KEY not set")), "missing_credentials")
     check.assertEqual(spike_result(codex, passed), "invalid_report")
+    codex_unattested = result(model=codex, model_source="request", connected=True, errors=[],
+                              audio_stats={"sample_count": 16})
+    codex_attested = result(model=codex, model_source="server_attested", connected=True, errors=[],
+                            audio_stats={"sample_count": 16})
+    check.assertEqual(spike_result(codex, codex_unattested), "failed")
+    check.assertEqual(spike_result(codex, codex_attested), "passed")
     check.assertEqual(spike_result(xai, result()), "invalid_report")
     check.assertEqual(spike_result(xai, result(1, "HTTP 403 quota exceeded")), "failed")
     check.assertEqual(spike_result(gemini, result(1, "HTTP 429 RESOURCE_EXHAUSTED rate limit")), "failed")

@@ -30,6 +30,17 @@ impl Peer {
         Self { session, wire, replies }
     }
 
+    async fn with_prior_delegation(rt: &QuackRuntime) -> Self {
+        let peer = Self::new(rt).await;
+        peer.wire
+            .send(vec![
+                r#"{"type":"session.delegation.created","delegation":{"id":"prior","type":"delegation","target":"client"}}"#,
+            ])
+            .await
+            .unwrap();
+        peer
+    }
+
     async fn next(&self) -> VoiceEvent {
         next_loopback_event(&self.session).await
     }
@@ -51,8 +62,8 @@ impl Peer {
 
     async fn reply(&mut self, expected: &str) {
         let reply = next_context(&mut self.replies).await;
-        assert_eq!(reply["channel"], "speakable");
-        assert!(reply["content"][0]["text"] == expected, "unexpected timer reply");
+        assert!(is_ga_complete(&reply), "expected GA complete reply, got {reply}");
+        assert!(ga_complete_text(&reply) == expected, "unexpected timer reply: {reply}");
         self.wire.send(vec![r#"{"type":"turn.done","turn":{"role":"assistant"}}"#]).await.unwrap();
         // A retry, extra tool, or early completion also fails the next turn.
         assert!(matches!(self.next().await, TurnComplete));
@@ -102,7 +113,7 @@ async fn loopback_verified_timer_without_a_final_cannot_replay_in_the_next_sound
         .send_tool_response(&id, "timer", result.output)
         .await
         .unwrap();
-    assert_eq!(next_context(&mut peer.replies).await["channel"], "speakable");
+    assert!(is_ga_complete(&next_context(&mut peer.replies).await));
     let original = rt.ctx.timers.list().pop().unwrap();
     assert_eq!(original.duration_secs, 240);
 
@@ -144,8 +155,8 @@ async fn loopback_verified_timer_without_a_final_cannot_replay_in_the_next_sound
         .await
         .unwrap();
     let frame = next_context(&mut peer.replies).await;
-    assert_eq!(frame["channel"], "speakable");
-    assert_eq!(frame["content"][0]["text"], "הנה כלב.");
+    assert!(is_ga_complete(&frame));
+    assert_eq!(ga_complete_text(&frame), "הנה כלב.");
     assert_eq!(peer.session.take_reasoning_activity().unwrap().requests, 0);
     assert!(matches!(rt.ctx.timers.list().as_slice(), [same] if same.id == original.id));
     peer.session.close().await.unwrap();
@@ -189,7 +200,7 @@ async fn loopback_timer_lifecycle_uses_one_real_call_per_finalized_turn() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime(dir.path());
-        let mut peer = Peer::new(&rt).await;
+        let mut peer = Peer::with_prior_delegation(&rt).await;
         let store = &rt.ctx.timers;
         // Leave a gap so a fabricated first ID cannot pass the replay.
         store.cancel(&store.set(60, None).unwrap().id).unwrap();
@@ -232,7 +243,7 @@ async fn loopback_timer_focus_cannot_cross_sessions_interrupts_or_ambiguous_list
     assert!(matches!(peer.next().await, InputSpeechEnded));
     assert!(matches!(peer.next().await, InputDelegated));
     peer.execute(&rt, json!({"action":"set","duration_secs":300}), "Timer set for 5 minutes.").await;
-    let mut other = Peer::new(&rt).await;
+    let mut other = Peer::with_prior_delegation(&rt).await;
     other.hear(vec![user!("Cancel that timer.")]).await;
     other.reply("Which timer?").await;
     other.session.close().await.unwrap();
@@ -272,7 +283,7 @@ async fn loopback_timer_focus_cannot_cross_sessions_interrupts_or_ambiguous_list
 async fn loopback_timer_recovery_does_not_repeat_a_paraphrased_native_handoff() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(dir.path());
-    let mut peer = Peer::new(&rt).await;
+    let mut peer = Peer::with_prior_delegation(&rt).await;
     peer.hear(vec![user!("Set a timer for three minutes, no make it four minutes.")]).await;
     peer.execute(&rt, json!({"action":"set","duration_secs":240}), "Timer set for 4 minutes.").await;
     // The peer can delegate its uncorrected version *after* the local answer.
@@ -293,7 +304,7 @@ async fn loopback_timer_recovery_does_not_repeat_a_paraphrased_native_handoff() 
 async fn loopback_timer_failure_does_not_retry_or_retarget_the_other_timer() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(dir.path());
-    let mut peer = Peer::new(&rt).await;
+    let mut peer = Peer::with_prior_delegation(&rt).await;
     let store = &rt.ctx.timers;
     let first = store.set(260, Some("tea".into())).unwrap();
     peer.hear(vec![user!("How many timers do I have?")]).await;
@@ -359,8 +370,9 @@ async fn loopback_timer_id_only_handoff_waits_for_explicit_pending_final() {
     let created = rt.ctx.timers.set(420, None).unwrap();
     peer.session.send_tool_response(&id, "timer", json!({"timer":created})).await.unwrap();
     let reply = next_context(&mut peer.replies).await;
-    assert_eq!(reply["delegation_item_id"], "partial");
-    assert_eq!(reply["content"][0]["text"], "Timer set for 7 minutes.");
+    assert!(is_ga_complete(&reply));
+    assert_eq!(reply["delegation_id"], "partial");
+    assert_eq!(ga_complete_text(&reply), "Timer set for 7 minutes.");
     peer.session.close().await.unwrap();
 }
 
@@ -369,7 +381,7 @@ async fn loopback_timer_provisional_native_control_yields_to_withdrawal() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(dir.path());
     rt.ctx.timers.set(180, None).unwrap();
-    let mut peer = Peer::new(&rt).await;
+    let mut peer = Peer::with_prior_delegation(&rt).await;
     peer.hear(vec![user!("List timers.")]).await;
     peer.execute(&rt, json!({"action":"list"}), "You have one timer.").await;
     peer.wire
@@ -395,7 +407,7 @@ async fn loopback_timer_unsettled_silent_or_misnamed_receipts_do_not_bind() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(dir.path());
     let original = rt.ctx.timers.set(120, None).unwrap();
-    let mut peer = Peer::new(&rt).await;
+    let mut peer = Peer::with_prior_delegation(&rt).await;
     for mode in ["cancelled", "silent", "misnamed"] {
         peer.hear(vec![user!("How many timers do I have?")]).await;
         let (id, _) = peer.call(json!({"action":"list"})).await;
@@ -425,7 +437,7 @@ async fn loopback_timer_unsettled_silent_or_misnamed_receipts_do_not_bind() {
 async fn loopback_timer_native_cannot_erase_a_label_or_execute_a_game_cue() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(dir.path());
-    let mut peer = Peer::new(&rt).await;
+    let mut peer = Peer::with_prior_delegation(&rt).await;
     rt.ctx.timers.set(180, None).unwrap();
     peer.hear(vec![user!("List timers.")]).await;
     peer.execute(&rt, json!({"action":"list"}), "You have one timer.").await;
@@ -531,7 +543,7 @@ async fn a_settled_timer_cannot_run_again_inside_a_delegated_question() {
             .send_tool_response(&id, "timer", timer.output)
             .await
             .unwrap();
-        assert_eq!(next_context(&mut peer.replies).await["channel"], "speakable");
+        assert!(is_ga_complete(&next_context(&mut peer.replies).await));
         peer.wire
             .send(vec![r#"{"type":"turn.done","turn":{"role":"assistant"}}"#])
             .await
@@ -574,8 +586,8 @@ async fn a_settled_timer_cannot_run_again_inside_a_delegated_question() {
             .await
             .unwrap();
         let spoken = next_context(&mut peer.replies).await;
-        assert_eq!(spoken["channel"], "speakable");
-        assert_eq!(spoken["content"][0]["text"], response.replace("°C", unit));
+        assert!(is_ga_complete(&spoken));
+        assert_eq!(ga_complete_text(&spoken), response.replace("°C", unit));
         peer.wire
             .send(vec![
                 combined,

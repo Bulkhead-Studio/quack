@@ -802,6 +802,15 @@ pub trait VoiceSession: Send + Sync {
     }
 
     fn backend_name(&self) -> &'static str;
+    /// Server-attested live model identifier reported during session handshake when available.
+    fn attested_model(&self) -> Option<String> {
+        None
+    }
+    /// Whether `send_text()` can currently initiate unsolicited proactive speech on this session
+    /// (e.g. GA ChatGPT Live requires a prior server `delegation_id` before accepting commentary).
+    fn can_send_proactive_text(&self) -> bool {
+        true
+    }
     /// True when the provider transcribes user audio separately from response generation.
     /// These sessions can receive generated replies even when the room contained no words.
     fn requires_transcribed_input(&self) -> bool {

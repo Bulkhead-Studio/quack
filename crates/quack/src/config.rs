@@ -164,7 +164,7 @@ pub struct QuackCfg {
     #[serde(default)]
     pub room: String,
     /// Multi-provider live voice routing (`[quack.voice]`): Gemini Live + Sign in with ChatGPT
-    /// (`gpt-live-1.1-codex`) with automatic quota/auth fallback.
+    /// (`gpt-live-1.2-codex`) with automatic quota/auth fallback.
     #[serde(default)]
     pub voice: QuackVoiceCfg,
 }
@@ -176,7 +176,7 @@ pub struct QuackVoiceCfg {
     /// Use `"auto"` for automatic failover or pin `"local_realtime"`, `"local_modular"`,
     /// `"xai_grok"`, `"openai_codex"` or `"gemini"`.
     pub provider: String,
-    /// ChatGPT Live model ID (default `"gpt-live-1.1-codex"`).
+    /// ChatGPT Live model ID (default `"gpt-live-1.2-codex"`).
     pub codex_model: String,
     /// Delegated Codex `/responses` brain model ID for tool execution (default `"gpt-6.2-sol"`).
     pub codex_brain_model: String,

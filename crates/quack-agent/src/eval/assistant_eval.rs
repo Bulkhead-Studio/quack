@@ -198,9 +198,13 @@ fn grok_and_gpt_live_declarations_cover_all_21_families_and_gate_conditional_dom
     });
     assert_eq!(
         chatgpt_session["delegation"],
-        json!({ "type": "client", "ack_filler": false })
+        json!({ "type": "client" })
     );
-    let inst = chatgpt_session["instructions"].as_str().unwrap_or("");
+    assert_eq!(chatgpt_session["speech_eagerness"], "medium");
+    assert_eq!(chatgpt_session["input"][0]["role"], "developer");
+    let inst = chatgpt_session["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
     assert!(inst.contains("spoken_languages: en, he, ru"));
     assert!(!inst.contains("ISO-639-1 code in `lang`"));
 

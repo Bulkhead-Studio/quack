@@ -96,6 +96,16 @@ impl Peer {
             audio,
         };
         assert!(matches!(peer.next().await, SessionReady));
+        // Seed a prior closed server delegation ID for Handoff::Absent so GA
+        // `session.commentary.append` can exercise the real latest-delegation-ID reuse path.
+        if matches!(handoff, Handoff::Absent) {
+            peer.wire
+                .send(vec![
+                    r#"{"type":"session.delegation.created","delegation":{"id":"prior","type":"delegation","target":"client"}}"#,
+                ])
+                .await
+                .unwrap();
+        }
         peer.wire.send(vec![delta, MUTED, user]).await.unwrap();
         assert!(matches!(peer.next().await, InputTranscript(_)));
         assert!(matches!(peer.next().await, InputSpeechEnded));
@@ -122,23 +132,23 @@ impl Peer {
             .unwrap();
         // The command FIFO proves the pump consumed the receipt and is still
         // waiting for the muted close before sending any speakable text.
-        peer.session.send_silent_context("settled").await.unwrap();
-        assert_eq!(
-            next_context(&mut peer.context).await["channel"],
-            "commentary"
-        );
+        if !matches!(handoff, Handoff::AfterReceipt) {
+            peer.session.send_silent_context("settled").await.unwrap();
+            assert!(is_ga_status(&next_context(&mut peer.context).await));
+        }
         if matches!(handoff, Handoff::AfterReceipt) {
+            peer.session.send_silent_context("settled").await.unwrap();
             peer.barrier(vec![native]).await;
+            assert!(is_ga_status(&next_context(&mut peer.context).await));
         }
         peer.wire.send(vec![MUTED_CLOSE]).await.unwrap();
         let frame = next_context(&mut peer.context).await;
-        assert_eq!(frame["channel"], "speakable");
-        assert_eq!(frame["content"][0]["text"], speech);
+        assert!(is_ga_complete(&frame), "expected GA complete frame, got {frame}");
+        assert_eq!(ga_complete_text(&frame), speech);
         if matches!(handoff, Handoff::Absent) {
-            assert_eq!(frame["type"], "session.context.append");
+            assert_eq!(frame["delegation_id"], "prior");
         } else {
-            assert_eq!(frame["type"], "delegation.context.append");
-            assert_eq!(frame["delegation_item_id"], "native");
+            assert_eq!(frame["delegation_id"], "native");
         }
         peer
     }
@@ -165,10 +175,7 @@ impl Peer {
         assert!(matches!(self.next().await, TurnComplete));
         self.barrier(vec![MUTED, CLOSE]).await;
         self.session.send_silent_context("finished").await.unwrap();
-        assert_eq!(
-            next_context(&mut self.context).await["channel"],
-            "commentary"
-        );
+        assert!(is_ga_status(&next_context(&mut self.context).await));
         self.session.close().await.unwrap();
     }
 }
@@ -376,7 +383,7 @@ async fn completed_music_cannot_replay_when_the_provider_merges_a_following_paus
         }
     }
     assert_eq!(actions, ["play", "pause"]);
-    assert_eq!(next_context(&mut context).await["channel"], "commentary");
+    assert!(is_ga_status(&next_context(&mut context).await));
     session.close().await.unwrap();
 }
 
@@ -443,7 +450,7 @@ async fn streamed_sound_followup_and_matching_native_handoff_use_the_confirmed_t
             )
             .await
             .unwrap();
-        assert_eq!(next_context(&mut replies).await["channel"], "speakable");
+        assert!(is_ga_complete(&next_context(&mut replies).await));
         let mut frames = vec![delta, delegate];
         if lang == "revised" {
             frames.push(r#"{"type":"turn.done","turn":{"role":"user","transcript":"What time is it?"}}"#);
@@ -482,7 +489,7 @@ async fn streamed_sound_followup_and_matching_native_handoff_use_the_confirmed_t
             )
             .await
             .unwrap();
-        assert_eq!(next_context(&mut replies).await["channel"], "speakable");
+        assert!(is_ga_complete(&next_context(&mut replies).await));
         // The provider repeats its handoff after playback. No new user words.
         wire.send(vec![delegate, BARRIER]).await.unwrap();
         let marker = next().await;
@@ -593,8 +600,8 @@ async fn local_readings_speak_via_live_voice_without_reasoning_round() {
             .await
             .unwrap();
         let frame = next_context(&mut replies).await;
-        assert_eq!(frame["channel"], "speakable");
-        assert_eq!(frame["content"][0]["text"], text);
+        assert!(is_ga_complete(&frame));
+        assert_eq!(ga_complete_text(&frame), text);
         assert_eq!(session.take_reasoning_activity().unwrap().requests, 0);
     }
     wire.send(ask!("How hot is it outside?", "g"))
@@ -617,8 +624,8 @@ async fn local_readings_speak_via_live_voice_without_reasoning_round() {
         .await
         .unwrap();
     let frame = next_context(&mut replies).await;
-    assert_eq!(frame["channel"], "speakable");
-    assert_eq!(frame["content"][0]["text"], "It's 78°F.");
+    assert!(is_ga_complete(&frame));
+    assert_eq!(ga_complete_text(&frame), "It's 78°F.");
     session.close().await.unwrap();
 }
 
@@ -703,8 +710,8 @@ async fn lookup_follows_the_speaker_through_corrections_and_late_handoffs() {
         .await
         .unwrap();
     let frame = next_context(&mut replies).await;
-    assert_eq!(frame["channel"], "speakable");
-    assert_eq!(frame["content"][0]["text"], "It's 14:39.");
+    assert!(is_ga_complete(&frame));
+    assert_eq!(ga_complete_text(&frame), "It's 14:39.");
     s.close().await.unwrap();
 
     // A late translation after a recovered answer has no new speech.
@@ -737,8 +744,8 @@ async fn lookup_follows_the_speaker_through_corrections_and_late_handoffs() {
                 .unwrap();
             wire.send(vec![label, MUTED_CLOSE, BARRIER]).await.unwrap();
             let frame = next_context(&mut replies).await;
-            assert_eq!(frame["channel"], "speakable");
-            assert_eq!(frame["content"][0]["text"], "It's 14:39.");
+            assert!(is_ga_complete(&frame));
+            assert_eq!(ga_complete_text(&frame), "It's 14:39.");
             let next = next_loopback_event(&s).await;
             assert!(
                 matches!(next, InputTranscriptComplete(None)),
@@ -807,11 +814,13 @@ async fn local_endpoint_answers_only_a_settled_reading_once() {
         };
         assert_eq!(name, tool);
         s.send_tool_response(&call_id, &name, result).await.unwrap();
+        // A late user final and handoff claim the pre-computed answer on GA (supplying the
+        // server `delegation_id`), release it immediately, and never re-run the tool.
+        wire.send(vec![late, handoff]).await.unwrap();
         let frame = next_context(&mut context).await;
-        assert_eq!(frame["channel"], "speakable");
-        assert_eq!(frame["content"][0]["text"], caption);
-        // A late user final and retried handoff must stay silent and never re-run the tool.
-        wire.send(vec![late, handoff, MUTED_CLOSE, handoff, BARRIER])
+        assert!(is_ga_complete(&frame));
+        assert_eq!(ga_complete_text(&frame), caption);
+        wire.send(vec![MUTED_CLOSE, handoff, BARRIER])
             .await
             .unwrap();
         assert!(matches!(next().await, InputTranscriptComplete(Some(_))));
@@ -983,8 +992,8 @@ async fn local_endpoint_failure_waits_for_the_provider_without_asking_for_more_t
             .await
             .unwrap();
         let frame = next_context(&mut context).await;
-        assert_eq!(frame["channel"], "speakable");
-        assert_eq!(frame["content"][0]["text"], "It's 12:00.");
+        assert!(is_ga_complete(&frame));
+        assert_eq!(ga_complete_text(&frame), "It's 12:00.");
         s.close().await.unwrap();
     }
 }
@@ -1087,6 +1096,11 @@ async fn muted_undelegated_downlink_filler_does_not_cancel_local_lookup() {
     let (s, wire, mut context, audio) = codex_data_channel("offline".into(), tools).await;
     let next = || next_loopback_event(&s);
     assert!(matches!(next().await, SessionReady));
+    wire.send(vec![
+        r#"{"type":"session.delegation.created","delegation":{"id":"prior","type":"delegation","target":"client"}}"#,
+    ])
+    .await
+    .unwrap();
 
     for (words, tool, result, caption, late) in [
         (
@@ -1131,8 +1145,8 @@ async fn muted_undelegated_downlink_filler_does_not_cancel_local_lookup() {
             .await
             .unwrap();
         let frame = next_context(&mut context).await;
-        assert_eq!(frame["channel"], "speakable");
-        assert_eq!(frame["content"][0]["text"], caption);
+        assert!(is_ga_complete(&frame));
+        assert_eq!(ga_complete_text(&frame), caption);
         assert!(matches!(next().await, InputTranscriptComplete(Some(_))));
         assert!(matches!(next().await, InputTranscriptComplete(None)));
         assert!(matches!(next().await, TurnComplete));

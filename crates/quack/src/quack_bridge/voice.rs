@@ -4466,7 +4466,8 @@ impl QuackApplianceController {
                         && !turn_complete_pending;
                 let select_now = Instant::now();
                 let stray_fence_still_active = post_tool_stray_fence.is_active(select_now);
-                let inbox_ready = turn_idle && !stray_fence_still_active;
+                let inbox_ready =
+                    turn_idle && !stray_fence_still_active && session.can_send_proactive_text();
                 let waiting_on_stray_fence =
                     screen_sync_ready_except_fence || (has_pending_inbox && turn_idle);
                 let stray_fence_sync_deadline = waiting_on_stray_fence

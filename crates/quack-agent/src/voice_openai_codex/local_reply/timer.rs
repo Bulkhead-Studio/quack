@@ -245,7 +245,7 @@ fn verified_set(data: &Value, seconds: u64) -> Option<Focus> {
     Some(Focus::One(Target::from_timer(&stored)?))
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub enum Focus {
     #[default]
     Unknown,
@@ -253,6 +253,7 @@ pub enum Focus {
     Multiple,
 }
 
+#[derive(Clone)]
 pub struct Target {
     id: String,
     created_at: chrono::DateTime<chrono::Utc>,

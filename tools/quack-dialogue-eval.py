@@ -30,7 +30,7 @@ SPEC = ROOT / "eval/dialogue.json"
 CREDITS = ROOT / "eval/dialogue-credits.json"
 INTERACTIONS = ROOT / "eval/dialogue-interactions.json"
 CHOICES = ROOT / "eval/dialogue-choices.json"
-MODELS = ("grok-voice-latest", "gpt-live-1.1-codex")
+MODELS = ("grok-voice-latest", "gpt-live-1.2-codex")
 RATE = 16000
 SCRIPTS = frozenset(("en", "he", "ru", "empty", "mixed", "out_of_household"))
 TURN_ERRORS = frozenset(("response_timeout", "turn_timeout", "pcm_send_failed", "connection_closed",
@@ -323,7 +323,7 @@ def self_test():
         check.assertFalse(valid_turn({k:v for k,v in wire.items() if k != metric}))
     for layer in ("issues", "projected_issues"):
         check.assertIn("tool_speech", grade(case, dict(good, tool_speech=True), "en")[layer])
-        check.assertIn("unexpected_device_prompt", grade(case, dict(good, device_prompt=True), "en", "gpt-live-1.1-codex")[layer])
+        check.assertIn("unexpected_device_prompt", grade(case, dict(good, device_prompt=True), "en", "gpt-live-1.2-codex")[layer])
         check.assertIn("unexpected_device_prompt", grade(case, dict(good, device_prompt=True), "en", "grok-voice-latest")[layer])
         check.assertIn("bad_sound_intro", grade(case, dict(good, sound_intro_rejected=True), "en")[layer])
         check.assertIn("pre_play_speech_suppressed", grade(case, dict(good, pre_play_speech_suppressed=True), "en")[layer])
@@ -406,7 +406,7 @@ def self_test():
         check.assertIn("wrong_sound", grade(sound, conflict, "en")[metric])
     conflict["calls"][0].update(sound_match=True, effective_query_match=True, take="initial")
     for layer in ("issues", "projected_issues"):
-        for model_name in ("gpt-live-1.1-codex", "grok-voice-latest"):
+        for model_name in ("gpt-live-1.2-codex", "grok-voice-latest"):
             check.assertEqual(grade(sound, conflict, "en", model_name)[layer], [])
             check.assertIn("unexpected_device_prompt", grade(
                 sound, dict(conflict, device_prompt=True), "en", model_name)[layer])
@@ -695,7 +695,7 @@ def grade_choice(case, result):
                 response_ms=ms, projected_response_ms=ms)
 
 
-def grade(case, result, lang, model="gpt-live-1.1-codex"):
+def grade(case, result, lang, model="gpt-live-1.2-codex"):
     if case["reply"] == "choice":
         return grade_choice(case, result)
     issues = []
@@ -1043,7 +1043,10 @@ def run_scene(bundle, files, model, cli, state, turns, checker=None):
         if result.returncode or error:
             return {"error":"connection_failed"}
         reported = report.get("turns")
-        if (report.get("model") != model or report.get("closed") is not True or
+        if (report.get("model") != model
+                or (model == "gpt-live-1.2-codex" and report.get("attested_model") != model)
+                or (report.get("attested_model") is not None and report.get("attested_model") != model)
+                or report.get("closed") is not True or
                 type(report.get("connect_ms")) is not int or not 0 <= report["connect_ms"] <= 36000 or
                 not isinstance(reported, list) or not 0 < len(reported) <= len(feed) or
                 not all(valid_turn(turn) for turn in reported)):
