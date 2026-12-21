@@ -26,6 +26,15 @@ const MEDIA_BARGE_IN_GRACE_MS: u32 = 650;
 /// Pre-roll frames buffered during `MediaPlaying` VAD confirmation (16 x 20 ms = 320 ms) so
 /// the user's interrupting opening words reach Gemini Live cleanly once `LocalBargeIn` fires.
 const MEDIA_BARGE_IN_PREROLL_FRAMES: usize = 16;
+/// Pre-AGC2 quiet-room RMS floor (dBFS) for Sound Pack `MediaBargeInGuard`.
+/// WHY: `ambient_noise_floor_dbfs` is measured on pre-AGC2 `wake_samples`, whereas `frame.samples`
+/// carries up to +24 dB of AGC2 gain. Requiring real pre-AGC2 speech energy (`>= floor + 8 dB`
+/// and `>= -38 dBFS`) prevents `-44 dBFS` residual echo or distant room murmurs boosted by AGC2
+/// from cutting off Sound Packs mid-play and jumping prematurely into `Listening`.
+const MEDIA_BARGE_IN_PRE_AGC_FLOOR_DBFS: f32 = -38.0;
+const MEDIA_BARGE_IN_PRE_AGC_MARGIN_DB: f32 = 8.0;
+const MEDIA_BARGE_IN_PRE_AGC_MIN_MS: u32 = 160;
+const MEDIA_BARGE_IN_PRE_AGC_GAP_MS: u32 = 60;
 /// Hangover window (ms) keeping [`WakeVadGate`] open after observed human speech so a
 /// `microWakeWord` sliding window completing ~240 ms after a voiceless final plosive (`/k/`)
 /// still clears the gate without depending on trailing silence frames.
@@ -825,6 +834,9 @@ struct MediaBargeInGuard {
     armed_epoch: u64,
     elapsed_ms: u32,
     fired: bool,
+    seeded_ambient_floor_dbfs: f32,
+    pre_agc_speech_ms: u32,
+    pre_agc_gap_ms: u32,
     preroll: VecDeque<CaptureFrame>,
 }
 
@@ -835,6 +847,9 @@ impl MediaBargeInGuard {
             armed_epoch: 0,
             elapsed_ms: 0,
             fired: false,
+            seeded_ambient_floor_dbfs: -55.0,
+            pre_agc_speech_ms: 0,
+            pre_agc_gap_ms: 0,
             preroll: VecDeque::with_capacity(MEDIA_BARGE_IN_PREROLL_FRAMES + 1),
         }
     }
@@ -847,18 +862,21 @@ impl MediaBargeInGuard {
         self.armed_epoch = 0;
         self.elapsed_ms = 0;
         self.fired = false;
+        self.pre_agc_speech_ms = 0;
+        self.pre_agc_gap_ms = 0;
     }
 
     /// Evaluates one post-AEC3 capture frame while `MicMode::Wake` with a nonzero `epoch`.
     ///
     /// Re-arms cleanly whenever `epoch` changes (including back-to-back Sound Packs), seeding
-    /// the private `RoomVad` from the wake gate's fresh live ambient room noise floor so noisy
-    /// kitchens (`-34 dBFS`) never start cold at `-55 dBFS`, and routing audio through
-    /// `RoomVad::feed_media_barge_in`.
+    /// both the private `RoomVad` and the pre-AGC2 SNR gate from `WakeVadGate`'s live ambient
+    /// floor so noisy kitchens (`-34 dBFS`) and AGC2-boosted residual echo (`-44 dBFS` pre-AGC)
+    /// can never cut off Sound Packs mid-play.
     fn feed(
         &mut self,
         epoch: u64,
         frame: &CaptureFrame,
+        pre_agc_rms_dbfs: f32,
         ambient_noise_floor_dbfs: f32,
     ) -> Option<(f32, u32, Vec<CaptureFrame>)> {
         if epoch == 0 {
@@ -872,6 +890,13 @@ impl MediaBargeInGuard {
             self.armed_epoch = epoch;
             self.elapsed_ms = 0;
             self.fired = false;
+            self.seeded_ambient_floor_dbfs = if ambient_noise_floor_dbfs.is_finite() {
+                ambient_noise_floor_dbfs.clamp(-65.0, -30.0)
+            } else {
+                -55.0
+            };
+            self.pre_agc_speech_ms = 0;
+            self.pre_agc_gap_ms = 0;
         }
         if self.fired {
             return None;
@@ -885,8 +910,19 @@ impl MediaBargeInGuard {
         while self.preroll.len() > MEDIA_BARGE_IN_PREROLL_FRAMES {
             self.preroll.pop_front();
         }
+        let pre_agc_gate = (self.seeded_ambient_floor_dbfs + MEDIA_BARGE_IN_PRE_AGC_MARGIN_DB)
+            .max(MEDIA_BARGE_IN_PRE_AGC_FLOOR_DBFS);
+        if pre_agc_rms_dbfs.is_finite() && pre_agc_rms_dbfs >= pre_agc_gate {
+            self.pre_agc_speech_ms = self.pre_agc_speech_ms.saturating_add(frame_ms);
+            self.pre_agc_gap_ms = 0;
+        } else {
+            self.pre_agc_gap_ms = self.pre_agc_gap_ms.saturating_add(frame_ms);
+            if self.pre_agc_gap_ms > MEDIA_BARGE_IN_PRE_AGC_GAP_MS {
+                self.pre_agc_speech_ms = 0;
+            }
+        }
         let update = self.vad.feed_media_barge_in(&frame.samples);
-        if update.barge_in_triggered {
+        if update.barge_in_triggered && self.pre_agc_speech_ms >= MEDIA_BARGE_IN_PRE_AGC_MIN_MS {
             self.fired = true;
             let preroll: Vec<CaptureFrame> = self.preroll.drain(..).collect();
             self.vad.reset();
@@ -1012,7 +1048,7 @@ pub fn spawn(
                         .or_else(|| mic.ambient_noise_floor_dbfs())
                         .unwrap_or_else(|| wake_vad.noise_floor_dbfs());
                     if let Some((peak_prob, sustained_ms, preroll)) =
-                        barge_in.feed(barge_epoch, &frame, ambient_floor)
+                        barge_in.feed(barge_epoch, &frame, frame.level.rms_dbfs, ambient_floor)
                     {
                         barge_in.disarm();
                         mic.set_local_barge_in(false);
@@ -1640,6 +1676,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     }
                     MicMode::Enroll | MicMode::Off => false,
                 };
+                let any_media_playing = external_media_playing || local_barge_active;
                 let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
                 let mut spatial_log_ctx = WakeSpatialLogCtx {
                     tdoa_samples: wake_tdoa_samples,
@@ -1648,7 +1685,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     pre_agc_rms_dbfs,
                     noise_floor_dbfs: noise_floor_dbfs as f64,
                     speech_gate: spatial_speech_active,
-                    media_playing: external_media_playing,
+                    media_playing: any_media_playing,
                 };
                 if spatial_speech_active != last_spatial_speech {
                     last_spatial_speech = spatial_speech_active;
@@ -1667,7 +1704,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         if !stop_was_on {
                             sm.soft_reset();
                         }
-                        sm.set_media_playing(external_media_playing);
+                        sm.set_media_playing(any_media_playing);
                         sm.set_speech_active(wake_vad_open);
                         match sm.feed_with_taps(&frame.samples, &wake_samples) {
                             Ok(Some(det)) if !wake_vad_open => {
@@ -1700,7 +1737,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             }
                             Ok(Some(det))
                                 if !stop_word_passes_media_gate(
-                                    external_media_playing,
+                                    any_media_playing,
                                     wake_level.rms_dbfs,
                                     noise_floor_dbfs,
                                     det.score,
@@ -1795,7 +1832,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             .or_else(|| mic.ambient_noise_floor_dbfs())
                             .unwrap_or_else(|| wake_vad.noise_floor_dbfs());
                         if let Some((peak_prob, sustained_ms, preroll)) =
-                            barge_in.feed(barge_epoch, &frame, ambient_floor)
+                            barge_in.feed(barge_epoch, &frame, wake_level.rms_dbfs, ambient_floor)
                         {
                             barge_in.disarm();
                             mic.set_local_barge_in(false);
@@ -4301,6 +4338,9 @@ mod tests {
             armed_epoch: 0,
             elapsed_ms: 0,
             fired: false,
+            seeded_ambient_floor_dbfs: -55.0,
+            pre_agc_speech_ms: 0,
+            pre_agc_gap_ms: 0,
             preroll: VecDeque::with_capacity(MEDIA_BARGE_IN_PREROLL_FRAMES + 1),
         };
         let silence = CaptureFrame {
@@ -4313,7 +4353,7 @@ mod tests {
         for i in 0..32u64 {
             let mut f = silence.clone();
             f.index = i;
-            assert!(guard.feed(1, &f, -34.0).is_none());
+            assert!(guard.feed(1, &f, f.level.rms_dbfs, -34.0).is_none());
             assert!(guard.preroll.is_empty(), "preroll must not accumulate during 650 ms grace");
         }
         assert!(
@@ -4328,7 +4368,7 @@ mod tests {
         for i in 32..60u64 {
             let mut f = silence.clone();
             f.index = i;
-            assert!(guard.feed(1, &f, -55.0).is_none());
+            assert!(guard.feed(1, &f, f.level.rms_dbfs, -55.0).is_none());
         }
         assert!(
             (guard.vad.noise_floor_dbfs() - -34.0).abs() < 0.01,
@@ -4340,7 +4380,7 @@ mod tests {
         // and seeds the new live ambient floor without requiring an intermediate disarm frame.
         let mut f = silence.clone();
         f.index = 60;
-        assert!(guard.feed(2, &f, -48.0).is_none());
+        assert!(guard.feed(2, &f, f.level.rms_dbfs, -48.0).is_none());
         assert_eq!(guard.armed_epoch, 2);
         assert_eq!(guard.elapsed_ms, 20);
         assert!(guard.preroll.is_empty());
@@ -4390,12 +4430,12 @@ mod tests {
             wake_vad.noise_floor_dbfs()
         );
         // Arm Sound Pack #1 (epoch 3) and Sound Pack #2 (epoch 4) across AEC3 squelch.
-        assert!(guard.feed(3, &silence, wake_vad.noise_floor_dbfs()).is_none());
+        assert!(guard.feed(3, &silence, silence.level.rms_dbfs, wake_vad.noise_floor_dbfs()).is_none());
         assert!((guard.vad.noise_floor_dbfs() - idle_kitchen_floor).abs() < 0.05);
         for _ in 0..40 {
             let _ = wake_vad.feed_with_playback(&silence.samples, false, true);
         }
-        assert!(guard.feed(4, &silence, wake_vad.noise_floor_dbfs()).is_none());
+        assert!(guard.feed(4, &silence, silence.level.rms_dbfs, wake_vad.noise_floor_dbfs()).is_none());
         assert!(
             (guard.vad.noise_floor_dbfs() - idle_kitchen_floor).abs() < 0.05,
             "back-to-back Sound Pack epoch 4 must keep frozen kitchen floor, got {:.2}",
@@ -4409,6 +4449,73 @@ mod tests {
             wake_vad.noise_floor_dbfs() <= -52.0,
             "returning to quiet idle Wake must adapt floor back down, got {:.2}",
             wake_vad.noise_floor_dbfs()
+        );
+    }
+
+    #[test]
+    fn media_barge_in_guard_rejects_agc_boosted_low_pre_agc_residual_and_passes_real_near_speech() {
+        let speech = load_speech_fixture();
+        let active_start = speech
+            .windows(audio::FRAME_SAMPLES)
+            .position(|w| audio::Level::of(w).rms_dbfs > -24.0)
+            .unwrap();
+        let speech_frames: Vec<CaptureFrame> = speech[active_start..]
+            .chunks_exact(audio::FRAME_SAMPLES)
+            .take(50) // 1.0 s of active speech
+            .enumerate()
+            .map(|(i, c)| CaptureFrame {
+                samples: c.to_vec().into(),
+                index: i as u64,
+                level: audio::Level::of(c),
+            })
+            .collect();
+        let silence = CaptureFrame {
+            level: audio::Level::of(&[0i16; audio::FRAME_SAMPLES]),
+            samples: vec![0i16; audio::FRAME_SAMPLES].into(),
+            index: 0,
+        };
+
+        // 1. Live field regression: -44.1 dBFS pre-AGC residual in a -34.5 dBFS room
+        //    (or -41.1 dBFS in a -43.7 dBFS room), even when AGC2 lifts post-AGC `frame.samples`
+        //    into clear -18 dBFS speech, must NEVER cut a Sound Pack mid-play.
+        for (epoch, pre_agc, floor) in [
+            (10u64, -44.1f32, -34.5f32),
+            (11u64, -41.1f32, -43.7f32),
+            (12u64, -47.6f32, -60.3f32),
+        ] {
+            let mut guard = MediaBargeInGuard::new();
+            for i in 0..34u64 {
+                let mut f = silence.clone();
+                f.index = i;
+                assert!(guard.feed(epoch, &f, -60.0, floor).is_none());
+            }
+            for f in &speech_frames {
+                assert!(
+                    guard.feed(epoch, f, pre_agc, floor).is_none(),
+                    "low pre-AGC residual ({pre_agc} dBFS vs floor {floor} dBFS) must never trigger MediaBargeInGuard"
+                );
+            }
+        }
+
+        // 2. Real deliberate near-field speech (-22 dBFS pre-AGC in a -34.5 dBFS room = +12.5 dB
+        //    SNR, above both floor+8dB and -38dBFS) MUST still interrupt cleanly past grace.
+        let mut guard = MediaBargeInGuard::new();
+        for i in 0..34u64 {
+            let mut f = silence.clone();
+            f.index = i;
+            assert!(guard.feed(20, &f, -34.5, -34.5).is_none());
+        }
+        let mut fired_dur = None;
+        for f in &speech_frames {
+            if let Some((_, dur_ms, _)) = guard.feed(20, f, -22.0, -34.5) {
+                fired_dur = Some(dur_ms);
+                break;
+            }
+        }
+        let dur_ms = fired_dur.expect("real near-field speech (-22 dBFS pre-AGC) must trigger MediaBargeInGuard");
+        assert!(
+            dur_ms >= 224,
+            "media barge-in must require >= 7/8 Silero support windows (>= 224 ms) plus sustained pre-AGC speech, got {dur_ms} ms"
         );
     }
 }

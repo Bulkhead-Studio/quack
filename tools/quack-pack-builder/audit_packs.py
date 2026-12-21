@@ -737,11 +737,22 @@ def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
         env_cv = 0.0
     spec = _compute_spectral_dsp(samples, sr)
 
+    body_start = int(n * 0.20)
+    body_end = max(body_start + 1, int(n * 0.80))
+    body_slice = samples[body_start:body_end]
+    body_rms = math.sqrt(sum(s * s for s in body_slice) / max(len(body_slice), 1))
+    end_180_n = max(1, min(n, int(sr * 0.18)))
+    end_slice = samples[n - end_180_n :]
+    end_180_rms = math.sqrt(sum(s * s for s in end_slice) / max(len(end_slice), 1))
+    end_180ms_ratio = round(end_180_rms / max(body_rms, 1.0), 3) if body_rms > 0 else 0.0
+
     issues: list[str] = []
     if first_2ms_peak >= 300:
         issues.append(f"start click ({first_2ms_peak} counts >= 300)")
-    if duration_ms < 650 or duration_ms > 4580:
-        issues.append(f"duration outside Nest-grade 0.65-4.58s range ({duration_ms} ms)")
+    if duration_ms < 1950 or duration_ms > 3850:
+        issues.append(f"duration outside unified 1.95-3.85s range ({duration_ms} ms)")
+    if duration_ms >= 3300 and end_180ms_ratio >= 0.50:
+        issues.append(f"abrupt_ending_cut (end_180ms_ratio={end_180ms_ratio:.2f} >= 0.50 at {duration_ms} ms)")
     if active_ratio < 0.35:
         issues.append(f"too much silence (active_ratio={active_ratio:.2f} < 0.35)")
     if peak < 1800 or rms_dbfs < -42.0:

@@ -65,6 +65,14 @@ CLAP_MODEL_ID = "laion/larger_clap_general"
 AESTHETICS_MODEL_ID = "facebook/audiobox-aesthetics"
 FEATURE_CACHE_VERSION = "v1"
 
+# Unified Nest-grade Sound Pack duration bounds (2.0-3.6 s mastering target + Opus framing tolerance).
+PACK_MIN_DURATION_MS = 1950
+PACK_MAX_DURATION_MS = 3850
+# Clips near the upper cap whose final 180 ms still sit >= 0.50x body RMS were abruptly chopped
+# mid-phrase/mid-note instead of fading out smoothly (~0.19x for a 420 ms Hann fade-out).
+PACK_ABRUPT_END_MIN_MS = 3300
+PACK_ABRUPT_END_MAX_RATIO = 0.50
+
 # Packs whose authentic sound is legitimately broadband/steady noise or low drone.
 AMBIENT_NOISE_EXEMPT_IDS = frozenset(
     {
@@ -193,7 +201,69 @@ MUSIC_TONAL_EXEMPT_IDS = frozenset(
         "telephone",
         "whistle",
         "wind_chimes",
+        "unicorn",
+        "fairy",
+        "magic",
+        "wizard",
     }
+)
+
+# Cross-domain AudioSet AST contradiction allowlists (catch semantic mismatches like
+# `robot` -> Chainsaw/Blender, `beluga_whale` -> Moo, `orca` -> Wolf Howl, `sailboat` -> Tick-tock).
+POWER_TOOL_AST_LABELS = frozenset({"Chainsaw", "Power tool", "Sawing", "Drill", "Lawn mower", "Blender"})
+POWER_TOOL_EXEMPT_IDS = frozenset(
+    {
+        "chainsaw", "drill", "saw", "lawnmower", "blender", "wood_chipper",
+        "vacuum_cleaner", "hair_dryer", "dishwasher", "washing_machine",
+        "oscillating_fan", "coffee_maker", "bulldozer", "tractor",
+    }
+)
+EXPLOSION_AST_LABELS = frozenset({"Explosion", "Gunshot, gunfire", "Machine gun", "Artillery fire", "Eruption"})
+EXPLOSION_EXEMPT_IDS = frozenset(
+    {
+        "fireworks", "thunder", "volcano", "rocket", "dragon", "cannon",
+        "drums", "timpani", "gong", "cymbal", "t_rex", "dinosaur", "monster",
+        "spaceship", "alien", "door_slam", "snare_drum",
+    }
+)
+BOVINE_AST_LABELS = frozenset({"Moo", "Cattle, bovinae"})
+BOVINE_EXEMPT_IDS = frozenset(
+    {
+        "cow", "bull", "calf", "ox", "buffalo", "water_buffalo", "yak", "bison",
+        "moose", "elk", "deer", "reindeer", "camel", "hippopotamus", "rhinoceros",
+        "dinosaur", "t_rex", "triceratops", "stegosaurus", "mammoth", "monster",
+        "bullfrog", "polar_bear", "bear", "alligator", "crocodile", "lion", "tiger",
+    }
+)
+CANID_AST_LABELS = frozenset({"Dog", "Bark", "Bow-wow", "Canidae, dogs, wolves", "Howl"})
+CANID_EXEMPT_IDS = frozenset(
+    {
+        "dog", "puppy", "wolf", "coyote", "fox", "jackal", "hyena", "dingo",
+        "seal", "sea_lion", "walrus", "prairie_dog", "baboon", "monkey",
+        "bear", "polar_bear", "wind", "blizzard", "ghost", "haunted_house",
+        "yeti", "country_night", "humpback_whale", "whale",
+    }
+)
+EQUID_AST_LABELS = frozenset({"Neigh, whinny", "Horse"})
+EQUID_EXEMPT_IDS = frozenset({"horse", "pony", "donkey", "mule", "zebra", "unicorn"})
+HAIR_DRYER_VACUUM_AST_LABELS = frozenset({"Hair dryer", "Vacuum cleaner"})
+HAIR_DRYER_VACUUM_EXEMPT_IDS = frozenset(
+    {
+        "hair_dryer", "vacuum_cleaner", "blender", "oscillating_fan",
+        "white_noise", "pink_noise", "brown_noise", "wind", "blizzard",
+        "waterfall", "jet", "airplane", "rocket", "dishwasher", "washing_machine",
+        "rain", "heavy_rain", "ocean_waves", "river", "steam_train", "kettle",
+    }
+)
+CLOCK_AST_LABELS = frozenset({"Tick-tock", "Alarm clock"})
+CLOCK_EXEMPT_IDS = frozenset(
+    {"ticking_clock", "alarm_clock", "cuckoo_clock", "clock", "grandfather_clock", "metronome"}
+)
+ROAD_VEHICLE_AST_LABELS = frozenset(
+    {"Car", "Car passing by", "Truck", "Motorcycle", "Traffic noise, roadway noise"}
+)
+SONGBIRD_PACK_IDS = frozenset(
+    {"robin", "sparrow", "blue_jay", "cardinal", "nightingale", "canary", "budgie", "cockatiel", "bird"}
 )
 
 # AudioSet 527-class groupings shared across Sound Pack QA and Household/Wake triage.
@@ -622,12 +692,28 @@ def analyze_pcm16_dsp(
 
     spec = compute_spectral_features(samples, sample_rate=sample_rate)
 
+    # Measure ending smoothness: final 180 ms RMS relative to body RMS (20%-80% span).
+    body_start = int(n * 0.20)
+    body_end = max(body_start + 1, int(n * 0.80))
+    body_slice = samples[body_start:body_end]
+    body_rms = math.sqrt(sum(s * s for s in body_slice) / max(len(body_slice), 1))
+    end_180_n = max(1, min(n, int(sample_rate * 0.18)))
+    end_slice = samples[n - end_180_n :]
+    end_180_rms = math.sqrt(sum(s * s for s in end_slice) / max(len(end_slice), 1))
+    end_180ms_ratio = round(end_180_rms / max(body_rms, 1.0), 3) if body_rms > 0 else 0.0
+
     issues: list[str] = []
     if enforce_pack_bounds:
         if first_2ms_peak >= 300:
             issues.append(f"start_click (first_2ms_peak={first_2ms_peak} >= 300)")
-        if duration_ms < 650 or duration_ms > 4580:
-            issues.append(f"duration_out_of_bounds ({duration_ms} ms not in 650..4580)")
+        if duration_ms < PACK_MIN_DURATION_MS or duration_ms > PACK_MAX_DURATION_MS:
+            issues.append(
+                f"duration_out_of_bounds ({duration_ms} ms not in {PACK_MIN_DURATION_MS}..{PACK_MAX_DURATION_MS})"
+            )
+        if duration_ms >= PACK_ABRUPT_END_MIN_MS and end_180ms_ratio >= PACK_ABRUPT_END_MAX_RATIO:
+            issues.append(
+                f"abrupt_ending_cut (end_180ms_ratio={end_180ms_ratio:.2f} >= {PACK_ABRUPT_END_MAX_RATIO:.2f} at {duration_ms} ms)"
+            )
         if active_ratio < 0.35:
             issues.append(f"mostly_silent (active_ratio={active_ratio:.2f} < 0.35)")
         if peak < 1800 or rms_dbfs < -42.0:
@@ -657,6 +743,7 @@ def analyze_pcm16_dsp(
         "rms_dbfs": rms_dbfs,
         "active_ratio": active_ratio,
         "env_cv": env_cv,
+        "end_180ms_ratio": end_180ms_ratio,
         **spec,
         "dsp_ok": not issues,
         "dsp_issues": issues,
@@ -1151,6 +1238,187 @@ def _is_music_pack(cid: str, cat_entry: dict[str, Any]) -> bool:
     return cat_entry.get("category") == "instruments" or cid in MUSIC_TONAL_EXEMPT_IDS
 
 
+def evaluate_semantic_rules(
+    *,
+    cid: str,
+    cat_entry: dict[str, Any],
+    ast: dict[str, Any],
+    target_sim: float,
+    target_rank: int,
+    catalog_size: int,
+    best_match_id: str,
+    best_match_sim: float,
+    best_match_category: str,
+    best_foil: str,
+    best_foil_sim: float,
+    foil_margin: float,
+) -> tuple[list[str], list[str]]:
+    """Shared Layer 3 (AudioSet AST + cross-domain contradictions) + Layer 4 (CLAP) rules.
+
+    Single source of truth used by both `audit_sound_packs` and `LocalPackAudioJudge`
+    so live builder QA and offline library audits enforce identical precision gates.
+    """
+    reject_reasons: list[str] = []
+    warn_reasons: list[str] = []
+
+    own_cat = str(cat_entry.get("category") or "").strip().lower()
+    is_ambient = cid in AMBIENT_NOISE_EXEMPT_IDS
+    is_bird = _is_bird_exempt(cid, cat_entry)
+    is_music = _is_music_pack(cid, cat_entry)
+    is_human_vocal = cid in HUMAN_VOCAL_EXEMPT_IDS
+
+    ast_groups = ast.get("groups") or {}
+    top_tags = ast.get("top_tags") or []
+    top_ast_label = str(top_tags[0]["label"]) if top_tags else ""
+    top_ast_prob = float(top_tags[0]["prob"]) if top_tags else 0.0
+    top_probs = {str(t.get("label") or ""): float(t.get("prob") or 0.0) for t in top_tags}
+
+    # --- Layer 3a: Closed-set contamination (speech, burp, music, bird, static) ---
+    speech_p = max(ast_groups.get("adult_speech", 0.0), ast_groups.get("child_speech", 0.0))
+    music_p = ast_groups.get("media_tv_music", 0.0)
+    bird_p = ast_groups.get("bird_vocal", 0.0)
+    noise_p = ast_groups.get("noise_static", 0.0)
+
+    if (not is_human_vocal) and speech_p >= 0.40:
+        reject_reasons.append(f"audioset_unwanted_speech (p={speech_p:.2f}, top={top_ast_label})")
+    elif (not is_human_vocal) and speech_p >= 0.25:
+        warn_reasons.append(f"audioset_possible_speech (p={speech_p:.2f})")
+
+    burp_p = top_probs.get("Burping, eructation", 0.0)
+    if (not is_human_vocal) and burp_p >= 0.25:
+        reject_reasons.append(f"audioset_human_imitation_burp (p={burp_p:.2f}, top={top_ast_label})")
+
+    if (not is_music) and music_p >= 0.35:
+        reject_reasons.append(f"audioset_unwanted_music_or_synth (p={music_p:.2f}, top={top_ast_label})")
+    elif (not is_music) and music_p >= 0.22:
+        warn_reasons.append(f"audioset_possible_music_or_synth (p={music_p:.2f})")
+
+    if (not is_bird) and (
+        bird_p >= 0.35 or (top_ast_label in AUDIOSET_GROUPS["bird_vocal"] and top_ast_prob >= 0.07)
+    ):
+        reject_reasons.append(f"audioset_bird_mismatch (bird_p={bird_p:.2f}, top={top_ast_label})")
+
+    if (not is_ambient) and noise_p >= 0.28:
+        reject_reasons.append(f"audioset_noise_static (p={noise_p:.2f}, top={top_ast_label})")
+
+    # --- Layer 3b: Cross-domain AudioSet AST contradictions ---
+    power_tool_p = max((top_probs.get(lbl, 0.0) for lbl in POWER_TOOL_AST_LABELS), default=0.0)
+    if (
+        cid not in POWER_TOOL_EXEMPT_IDS
+        and own_cat != "vehicles"
+        and (power_tool_p >= 0.30 or (power_tool_p >= 0.16 and target_rank > 5))
+    ):
+        reject_reasons.append(
+            f"audioset_power_tool_mismatch (p={power_tool_p:.2f}, top={top_ast_label})"
+        )
+
+    explosion_p = max((top_probs.get(lbl, 0.0) for lbl in EXPLOSION_AST_LABELS), default=0.0)
+    if cid not in EXPLOSION_EXEMPT_IDS and explosion_p >= 0.35:
+        reject_reasons.append(
+            f"audioset_explosion_mismatch (p={explosion_p:.2f}, top={top_ast_label})"
+        )
+
+    bovine_p = max((top_probs.get(lbl, 0.0) for lbl in BOVINE_AST_LABELS), default=0.0)
+    if cid not in BOVINE_EXEMPT_IDS and bovine_p >= 0.55:
+        reject_reasons.append(
+            f"audioset_bovine_mismatch (p={bovine_p:.2f}, top={top_ast_label})"
+        )
+
+    canid_p = max((top_probs.get(lbl, 0.0) for lbl in CANID_AST_LABELS), default=0.0)
+    if cid not in CANID_EXEMPT_IDS and ("dog" not in cid) and canid_p >= 0.50:
+        reject_reasons.append(
+            f"audioset_canid_mismatch (p={canid_p:.2f}, top={top_ast_label})"
+        )
+
+    equid_p = max((top_probs.get(lbl, 0.0) for lbl in EQUID_AST_LABELS), default=0.0)
+    if cid not in EQUID_EXEMPT_IDS and equid_p >= 0.55:
+        reject_reasons.append(
+            f"audioset_equid_mismatch (p={equid_p:.2f}, top={top_ast_label})"
+        )
+
+    hd_vac_p = max((top_probs.get(lbl, 0.0) for lbl in HAIR_DRYER_VACUUM_AST_LABELS), default=0.0)
+    if cid not in HAIR_DRYER_VACUUM_EXEMPT_IDS and own_cat != "vehicles" and hd_vac_p >= 0.45:
+        reject_reasons.append(
+            f"audioset_hair_dryer_vacuum_mismatch (p={hd_vac_p:.2f}, top={top_ast_label})"
+        )
+
+    clock_p = max((top_probs.get(lbl, 0.0) for lbl in CLOCK_AST_LABELS), default=0.0)
+    if cid not in CLOCK_EXEMPT_IDS and clock_p >= 0.18 and target_rank > 5:
+        reject_reasons.append(
+            f"audioset_clock_mismatch (p={clock_p:.2f}, top={top_ast_label})"
+        )
+
+    road_veh_p = max((top_probs.get(lbl, 0.0) for lbl in ROAD_VEHICLE_AST_LABELS), default=0.0)
+    if own_cat in ("nature", "animals", "instruments", "fantasy") and road_veh_p >= 0.35:
+        reject_reasons.append(
+            f"audioset_road_vehicle_mismatch (p={road_veh_p:.2f}, top={top_ast_label})"
+        )
+
+    if (
+        cid in ("bat", "rain", "heavy_rain")
+        and bird_p >= 0.30
+        and best_match_id in SONGBIRD_PACK_IDS
+    ):
+        reject_reasons.append(
+            f"audioset_bird_intrusion (bird_p={bird_p:.2f}, clap={best_match_id})"
+        )
+
+    # --- Layer 4: Unprimed CLAP retrieval + cross-category + foil margin ---
+    # Fantasy creature roars/vocalizations (dinosaur/monster/dragon/yeti) share the exact acoustic
+    # manifold of real mammal roars (bear/elephant/deer/buffalo); do not treat creature<->animal
+    # overlap as a hard cross-category mismatch (severe rank>25 mismatches still trip below).
+    fantasy_creature_ids = frozenset(
+        {"dinosaur", "t_rex", "velociraptor", "monster", "dragon", "yeti", "mammoth", "unicorn"}
+    )
+    adjacent_creature_overlap = (
+        (own_cat == "animals" and best_match_id in fantasy_creature_ids)
+        or (cid in fantasy_creature_ids and best_match_category == "animals")
+    )
+    ambient_neighbor_ok = (
+        best_match_id in AMBIENT_CLAP_NEIGHBORS.get(cid, frozenset()) and target_sim >= 0.14
+    )
+    sim_gap = best_match_sim - target_sim
+    cross_cat = (
+        bool(best_match_category)
+        and bool(own_cat)
+        and (best_match_category != own_cat)
+        and not adjacent_creature_overlap
+    )
+    # Never let raw target_sim bypass a severe rank collapse (>30) with large margin gap.
+    strong_absolute_match = (
+        (target_sim >= 0.38 and foil_margin >= 0.15 and not (target_rank > 30 and sim_gap >= 0.10))
+        or ambient_neighbor_ok
+    )
+
+    if target_sim < 0.12:
+        reject_reasons.append(
+            f"clap_very_low_subject_match (sim={target_sim:.3f}, best={best_match_id}:{best_match_sim:.3f})"
+        )
+    elif (not ambient_neighbor_ok) and cross_cat and target_rank > 15 and sim_gap >= 0.10:
+        reject_reasons.append(
+            f"clap_cross_category_mismatch (rank={target_rank}/{catalog_size}, sim={target_sim:.3f} vs best={best_match_id}[{best_match_category}]:{best_match_sim:.3f})"
+        )
+    elif (not strong_absolute_match) and target_rank > 25 and sim_gap >= 0.08:
+        reject_reasons.append(
+            f"clap_wrong_subject (rank={target_rank}/{catalog_size}, sim={target_sim:.3f} vs best={best_match_id}:{best_match_sim:.3f})"
+        )
+    elif (not strong_absolute_match) and target_rank > 10 and sim_gap >= 0.05:
+        warn_reasons.append(
+            f"clap_weak_rank (rank={target_rank}/{catalog_size}, sim={target_sim:.3f} vs best={best_match_id}:{best_match_sim:.3f})"
+        )
+
+    if foil_margin <= -0.04 and best_foil_sim >= 0.14:
+        reject_reasons.append(
+            f"clap_defect_foil_wins ({best_foil}={best_foil_sim:.3f} > target={target_sim:.3f})"
+        )
+    elif foil_margin <= 0.0 and best_foil_sim >= 0.14:
+        warn_reasons.append(
+            f"clap_defect_foil_close ({best_foil}={best_foil_sim:.3f} vs target={target_sim:.3f})"
+        )
+
+    return reject_reasons, warn_reasons
+
+
 def audit_sound_packs(
     packs_dir: Path,
     catalog_path: Path,
@@ -1409,60 +1677,24 @@ def audit_sound_packs(
             elif pq < 4.75 or (pq < 5.05 and cu < 4.30):
                 warn_reasons.append(f"aesthetics_borderline (PQ={pq:.2f}, CU={cu:.2f}, CE={ce:.2f})")
 
-        # Layer 3 rules (AudioSet AST closed-set contamination)
-        speech_p = max(ast_groups.get("adult_speech", 0.0), ast_groups.get("child_speech", 0.0))
-        music_p = ast_groups.get("media_tv_music", 0.0)
-        bird_p = ast_groups.get("bird_vocal", 0.0)
-        noise_p = ast_groups.get("noise_static", 0.0)
-        top_ast_label = ast["top_tags"][0]["label"] if ast["top_tags"] else ""
-
-        if (not is_human_vocal) and speech_p >= 0.40:
-            reject_reasons.append(f"audioset_unwanted_speech (p={speech_p:.2f}, top={top_ast_label})")
-        elif (not is_human_vocal) and speech_p >= 0.25:
-            warn_reasons.append(f"audioset_possible_speech (p={speech_p:.2f})")
-
-        burp_p = max(
-            (float(t["prob"]) for t in ast["top_tags"] if t.get("label") == "Burping, eructation"),
-            default=0.0,
+        # Layer 3 + Layer 4 rules (shared single-source semantic & cross-domain validator)
+        best_match_category = str(catalog_map.get(best_match_id, {}).get("category") or "").strip().lower()
+        sem_rejs, sem_warns = evaluate_semantic_rules(
+            cid=cid,
+            cat_entry=cat_entry,
+            ast=ast,
+            target_sim=target_sim,
+            target_rank=target_rank,
+            catalog_size=len(all_cids),
+            best_match_id=best_match_id,
+            best_match_sim=best_match_sim,
+            best_match_category=best_match_category,
+            best_foil=best_foil,
+            best_foil_sim=best_foil_sim,
+            foil_margin=foil_margin,
         )
-        if (not is_human_vocal) and burp_p >= 0.25:
-            reject_reasons.append(f"audioset_human_imitation_burp (p={burp_p:.2f}, top={top_ast_label})")
-
-        if (not is_music) and music_p >= 0.35:
-            reject_reasons.append(f"audioset_unwanted_music_or_synth (p={music_p:.2f}, top={top_ast_label})")
-        elif (not is_music) and music_p >= 0.22:
-            warn_reasons.append(f"audioset_possible_music_or_synth (p={music_p:.2f})")
-
-        if (not is_bird) and (
-            bird_p >= 0.35 or (top_ast_label in AUDIOSET_GROUPS["bird_vocal"] and ast["top_tags"][0]["prob"] >= 0.07)
-        ):
-            reject_reasons.append(f"audioset_bird_mismatch (bird_p={bird_p:.2f}, top={top_ast_label})")
-
-        if (not is_ambient) and noise_p >= 0.28:
-            reject_reasons.append(f"audioset_noise_static (p={noise_p:.2f}, top={top_ast_label})")
-
-        # Layer 4 rules (Unprimed CLAP retrieval + foil margin)
-        ambient_neighbor_ok = best_match_id in AMBIENT_CLAP_NEIGHBORS.get(cid, frozenset()) and target_sim >= 0.14
-        strong_absolute_match = (target_sim >= 0.38 and foil_margin >= 0.15) or ambient_neighbor_ok
-        if target_sim < 0.12:
-            reject_reasons.append(f"clap_very_low_subject_match (sim={target_sim:.3f}, best={best_match_id}:{best_match_sim:.3f})")
-        elif (not strong_absolute_match) and target_rank > 25 and (best_match_sim - target_sim) >= 0.08:
-            reject_reasons.append(
-                f"clap_wrong_subject (rank={target_rank}/{len(all_cids)}, sim={target_sim:.3f} vs best={best_match_id}:{best_match_sim:.3f})"
-            )
-        elif (not strong_absolute_match) and target_rank > 10 and (best_match_sim - target_sim) >= 0.05:
-            warn_reasons.append(
-                f"clap_weak_rank (rank={target_rank}/{len(all_cids)}, sim={target_sim:.3f} vs best={best_match_id}:{best_match_sim:.3f})"
-            )
-
-        if foil_margin <= -0.04 and best_foil_sim >= 0.14:
-            reject_reasons.append(
-                f"clap_defect_foil_wins ({best_foil}={best_foil_sim:.3f} > target={target_sim:.3f})"
-            )
-        elif foil_margin <= 0.0 and best_foil_sim >= 0.14:
-            warn_reasons.append(
-                f"clap_defect_foil_close ({best_foil}={best_foil_sim:.3f} vs target={target_sim:.3f})"
-            )
+        reject_reasons.extend(sem_rejs)
+        warn_reasons.extend(sem_warns)
 
         if reject_reasons:
             verdict = "reject"
@@ -1490,6 +1722,7 @@ def audit_sound_packs(
                     "first_2ms_peak": dsp["first_2ms_peak"],
                     "active_ratio": dsp["active_ratio"],
                     "env_cv": dsp["env_cv"],
+                    "end_180ms_ratio": dsp["end_180ms_ratio"],
                     "spectral_flatness_med": dsp["spectral_flatness_med"],
                     "spectral_flatness_p90": dsp["spectral_flatness_p90"],
                     "spectral_centroid_hz": dsp["spectral_centroid_hz"],
@@ -1709,33 +1942,7 @@ class LocalPackAudioJudge:
                 reject_reasons.append("within_batch_exact_duplicate")
             seen_shas_in_batch.add(sha)
 
-            speech_p = max(ast_groups.get("adult_speech", 0.0), ast_groups.get("child_speech", 0.0))
-            music_p = ast_groups.get("media_tv_music", 0.0)
-            bird_p = ast_groups.get("bird_vocal", 0.0)
-            noise_p = ast_groups.get("noise_static", 0.0)
             top_ast_label = ast["top_tags"][0]["label"] if ast["top_tags"] else ""
-            top_ast_prob = ast["top_tags"][0]["prob"] if ast["top_tags"] else 0.0
-
-            if (not is_human_vocal) and speech_p >= 0.40:
-                reject_reasons.append(f"audioset_unwanted_speech (p={speech_p:.2f})")
-            elif (not is_human_vocal) and speech_p >= 0.25:
-                warn_reasons.append(f"audioset_possible_speech (p={speech_p:.2f})")
-            burp_p = max(
-                (float(t["prob"]) for t in ast["top_tags"] if t.get("label") == "Burping, eructation"),
-                default=0.0,
-            )
-            if (not is_human_vocal) and burp_p >= 0.25:
-                reject_reasons.append(f"audioset_human_imitation_burp (p={burp_p:.2f})")
-            if (not is_music) and music_p >= 0.35:
-                reject_reasons.append(f"audioset_unwanted_music_or_synth (p={music_p:.2f})")
-            elif (not is_music) and music_p >= 0.22:
-                warn_reasons.append(f"audioset_possible_music_or_synth (p={music_p:.2f})")
-            if (not is_bird) and (
-                bird_p >= 0.35 or (top_ast_label in AUDIOSET_GROUPS["bird_vocal"] and top_ast_prob >= 0.07)
-            ):
-                reject_reasons.append(f"audioset_bird_mismatch (bird_p={bird_p:.2f}, top={top_ast_label})")
-            if (not is_ambient) and noise_p >= 0.28:
-                reject_reasons.append(f"audioset_noise_static (p={noise_p:.2f})")
 
             p_sims = emb @ self._pack_centroid_mat.T
             own_col = self._cid_to_col.get(cid)
@@ -1751,6 +1958,7 @@ class LocalPackAudioJudge:
                 target_rank = 1
             best_match_id = self._all_cids[int(order[0])]
             best_match_sim = round(float(p_sims[int(order[0])]), 4)
+            best_match_category = str(self._catalog_map.get(best_match_id, {}).get("category") or "").strip().lower()
 
             f_sims = emb @ self._foil_mat.T
             applicable_foils: list[tuple[str, float]] = []
@@ -1770,19 +1978,22 @@ class LocalPackAudioJudge:
             best_foil, best_foil_sim = applicable_foils[0] if applicable_foils else ("none", -1.0)
             foil_margin = round(target_sim - best_foil_sim, 4)
 
-            ambient_neighbor_ok = best_match_id in AMBIENT_CLAP_NEIGHBORS.get(cid, frozenset()) and target_sim >= 0.14
-            strong_absolute_match = (target_sim >= 0.38 and foil_margin >= 0.15) or ambient_neighbor_ok
-            if target_sim < 0.12:
-                reject_reasons.append(f"clap_very_low_subject_match (sim={target_sim:.3f})")
-            elif (not strong_absolute_match) and target_rank > 25 and (best_match_sim - target_sim) >= 0.08:
-                reject_reasons.append(f"clap_wrong_subject (rank={target_rank}, sim={target_sim:.3f} vs {best_match_id}:{best_match_sim:.3f})")
-            elif (not strong_absolute_match) and target_rank > 10 and (best_match_sim - target_sim) >= 0.05:
-                warn_reasons.append(f"clap_weak_rank (rank={target_rank}, sim={target_sim:.3f})")
-
-            if foil_margin <= -0.04 and best_foil_sim >= 0.14:
-                reject_reasons.append(f"clap_defect_foil_wins ({best_foil}={best_foil_sim:.3f})")
-            elif foil_margin <= 0.0 and best_foil_sim >= 0.14:
-                warn_reasons.append(f"clap_defect_foil_close ({best_foil}={best_foil_sim:.3f})")
+            sem_rejs, sem_warns = evaluate_semantic_rules(
+                cid=cid,
+                cat_entry=cat_entry,
+                ast=ast,
+                target_sim=target_sim,
+                target_rank=target_rank,
+                catalog_size=len(self._all_cids),
+                best_match_id=best_match_id,
+                best_match_sim=best_match_sim,
+                best_match_category=best_match_category,
+                best_foil=best_foil,
+                best_foil_sim=best_foil_sim,
+                foil_margin=foil_margin,
+            )
+            reject_reasons.extend(sem_rejs)
+            warn_reasons.extend(sem_warns)
 
             if not reject_reasons and self._use_aesthetics:
                 abx_candidates.append((sha, pcm16, pcm48))
@@ -1824,12 +2035,12 @@ class LocalPackAudioJudge:
                 elif pq < 4.75 or (pq < 5.05 and cu < 4.30):
                     warn_reasons.append(f"aesthetics_borderline (PQ={pq:.2f}, CU={cu:.2f})")
 
-            # Admit clean takes; also allow borderline Aesthetics/rank `warn` when zero reject_reasons
-            # AND zero speech/music/foil contamination so real Freesound clips with rank 11..25 pass.
+            # Admit clean takes; allow mild Aesthetics borderline `warn` when zero reject_reasons
+            # and zero speech/music/foil/weak-rank (>15) contamination.
             hard_warn = any(
                 w.startswith(("audioset_possible_speech", "audioset_possible_music", "clap_defect_foil_close"))
                 for w in warn_reasons
-            )
+            ) or (item["target_rank"] > 15 and any(w.startswith("clap_weak_rank") for w in warn_reasons))
             if reject_reasons:
                 verdict = "reject"
             elif hard_warn:
@@ -2307,18 +2518,19 @@ def run_self_test() -> dict[str, Any]:
     """Deterministic offline negative-control suite proving every Layer 1 & triage gate fails loudly."""
     t0 = time.perf_counter()
     sr = 16000
-    n = int(sr * 1.5)
+    n = int(sr * 2.5)
     rng = random.Random(42)
     checks: list[dict[str, Any]] = []
 
-    def _fade(vals: list[float]) -> list[float]:
+    def _fade(vals: list[float], fade_out_s: float = 0.25) -> list[float]:
         out = list(vals)
         fi = int(sr * 0.03)
-        fo = int(sr * 0.05)
+        fo = int(sr * fade_out_s)
         for i in range(min(fi, len(out))):
             out[i] *= (i / fi) ** 3
         for i in range(min(fo, len(out))):
-            out[len(out) - 1 - i] *= (i / fo)
+            t = i / max(fo, 1)
+            out[len(out) - 1 - i] *= math.sin(0.5 * math.pi * t) ** 2
         return out
 
     # 1. Negative control: pure white noise must fail broadband_noise_hiss on non-ambient pack
@@ -2460,6 +2672,79 @@ def run_self_test() -> dict[str, Any]:
                 "details": f"pruned={res_b['pruned_files']}, remaining_bytes={res_b['remaining_bytes']}, left={left}",
             }
         )
+
+    # 10. Unified duration bounds: <1950 ms and >3850 ms rejected
+    short_tone = _fade([0.3 * math.sin(2.0 * math.pi * 600.0 * i / sr) for i in range(int(sr * 1.2))])
+    st_short = analyze_pcm16_dsp(_synth_pcm16(short_tone), sample_rate=sr, enforce_pack_bounds=True, pack_id="triangle")
+    long_tone = _fade([0.3 * math.sin(2.0 * math.pi * 600.0 * i / sr) for i in range(int(sr * 4.5))], fade_out_s=0.42)
+    st_long = analyze_pcm16_dsp(_synth_pcm16(long_tone), sample_rate=sr, enforce_pack_bounds=True, pack_id="piano")
+    checks.append(
+        {
+            "id": "neg_non_unified_durations_rejected",
+            "passed": (not st_short["dsp_ok"])
+            and any("duration_out_of_bounds" in x for x in st_short["dsp_issues"])
+            and (not st_long["dsp_ok"])
+            and any("duration_out_of_bounds" in x for x in st_long["dsp_issues"]),
+            "details": f"short={st_short['dsp_issues']}, long={st_long['dsp_issues']}",
+        }
+    )
+
+    # 11. Abrupt 80 ms cut at 3.5 s cap rejected; smooth 420 ms musical fade-out passes
+    raw_35 = [0.3 * math.sin(2.0 * math.pi * 660.0 * i / sr) for i in range(int(sr * 3.5))]
+    st_abrupt = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(raw_35, fade_out_s=0.06)), sample_rate=sr, enforce_pack_bounds=True, pack_id="violin"
+    )
+    st_smooth = analyze_pcm16_dsp(
+        _synth_pcm16(_fade(raw_35, fade_out_s=0.42)), sample_rate=sr, enforce_pack_bounds=True, pack_id="violin"
+    )
+    checks.append(
+        {
+            "id": "abrupt_cut_rejected_and_smooth_musical_fade_passes",
+            "passed": (not st_abrupt["dsp_ok"])
+            and any("abrupt_ending_cut" in x for x in st_abrupt["dsp_issues"])
+            and st_smooth["dsp_ok"],
+            "details": f"abrupt_ratio={st_abrupt['end_180ms_ratio']}, smooth_ratio={st_smooth['end_180ms_ratio']}",
+        }
+    )
+
+    # 12. Cross-domain AST + CLAP semantic contradictions catch robot=chainsaw & beluga=cow
+    rej_robot, _ = evaluate_semantic_rules(
+        cid="robot",
+        cat_entry={"category": "fantasy", "tags": ["mythical"]},
+        ast={"groups": {}, "top_tags": [{"label": "Chainsaw", "prob": 0.45}, {"label": "Power tool", "prob": 0.08}]},
+        target_sim=0.27,
+        target_rank=20,
+        catalog_size=287,
+        best_match_id="blender",
+        best_match_sim=0.41,
+        best_match_category="everyday",
+        best_foil="foil_explosion_clip",
+        best_foil_sim=0.09,
+        foil_margin=0.18,
+    )
+    rej_beluga, _ = evaluate_semantic_rules(
+        cid="beluga_whale",
+        cat_entry={"category": "animals", "tags": ["ocean"]},
+        ast={"groups": {}, "top_tags": [{"label": "Cattle, bovinae", "prob": 0.91}, {"label": "Moo", "prob": 0.89}]},
+        target_sim=0.40,
+        target_rank=56,
+        catalog_size=287,
+        best_match_id="dinosaur",
+        best_match_sim=0.52,
+        best_match_category="fantasy",
+        best_foil="foil_speech",
+        best_foil_sim=0.10,
+        foil_margin=0.30,
+    )
+    checks.append(
+        {
+            "id": "neg_cross_domain_ast_and_clap_catch_robot_chainsaw_and_beluga_moo",
+            "passed": any("audioset_power_tool_mismatch" in r for r in rej_robot)
+            and any("clap_cross_category_mismatch" in r for r in rej_robot)
+            and any("audioset_bovine_mismatch" in r for r in rej_beluga),
+            "details": f"robot={rej_robot}, beluga={rej_beluga}",
+        }
+    )
 
     passed = sum(1 for c in checks if c["passed"])
     return {

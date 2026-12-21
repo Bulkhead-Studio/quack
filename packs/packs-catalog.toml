@@ -52,7 +52,7 @@ wikidata_qid = "Q146"
 titles = { en = "Cat", he = "חתול", ru = "Кот" }
 aliases = { en = ["cat", "kitty", "kitten", "kitty cat", "house cat"], he = ["חתול", "חתולה", "חתלתול", "חתלתולה", "מיצי"], ru = ["кот", "кошка", "котёнок", "котик", "кошечка", "киса", "киска"] }
 photo_queries = ["tabby cat", "orange tabby cat", "domestic cat portrait"]
-audio_queries = ["cat meow", "domestic cat meowing", "kitten meow sound"]
+audio_queries = ["domestic cat friendly repeated meowing purring calls", "cat meowing twice warmly", "kitten playful repeated meow sound"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -104,7 +104,7 @@ wikidata_qid = "Q6573"
 titles = { en = "Hamster", he = "אוגר", ru = "Хомяк" }
 aliases = { en = ["hamster"], he = ["אוגר", "אוגרת"], ru = ["хомяк", "хомячок"] }
 photo_queries = ["golden hamster close up", "syrian hamster"]
-audio_queries = ["hamster squeak", "hamster sound"]
+audio_queries = ["pet hamster repeated cute high-pitched squeaking chirps and nibbling", "hamster playful rapid squeaking and crunching"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -224,7 +224,7 @@ wikidata_qid = "Q787"
 titles = { en = "Pig", he = "חזיר", ru = "Свинья" }
 aliases = { en = ["pig", "piggy", "piggie", "piglet", "hog", "sow", "swine"], he = ["חזיר", "חזירה", "חזרזיר"], ru = ["свинья", "свинка", "поросёнок", "хрюшка"] }
 photo_queries = ["domestic pig", "piglet", "Sus scrofa domesticus"]
-audio_queries = ["pig oink", "pig grunt sound", "pig squeal farm"]
+audio_queries = ["farm pig repeated happy oinking and snorting grunts", "pig rhythmic oink oink grunting sound", "playful farm pig loud oinks and squeals"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -301,7 +301,7 @@ wikidata_qid = "Q41692"
 titles = { en = "Mule", he = "פרד", ru = "Мул" }
 aliases = { en = ["mule"], he = ["פרד", "פרדה"], ru = ["мул"] }
 photo_queries = ["mule animal pasture", "farm mule portrait"]
-audio_queries = ["mule bray", "donkey mule sound"]
+audio_queries = ["mule loud resonant braying hee-haw animal call", "donkey mule repeated rhythmic braying calls"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -327,7 +327,7 @@ wikidata_qid = "Q1501417"
 titles = { en = "Rooster", he = "תרנגול", ru = "Петух" }
 aliases = { en = ["rooster", "cockerel"], he = ["תרנגול"], ru = ["петух", "петушок"] }
 photo_queries = ["rooster cockerel", "rooster crowing", "red rooster farm"]
-audio_queries = ["rooster crow", "rooster crowing morning", "cockerel crow sound"]
+audio_queries = ["rooster full morning cock-a-doodle-doo crowing call", "farm rooster long clear crowing call", "cockerel full rhythmic crowing"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -493,7 +493,7 @@ wikidata_qid = "Q30197"
 titles = { en = "Snow Leopard", he = "נמר שלג", ru = "Снежный барс" }
 aliases = { en = ["snow leopard"], he = ["נמר שלג", "נמר השלג"], ru = ["снежный барс", "ирбис", "снежный леопард"] }
 photo_queries = ["snow leopard mountain rocks", "Panthera uncia"]
-audio_queries = ["snow leopard call", "snow leopard growl"]
+audio_queries = ["snow leopard wild big cat chuffing growl and low feline roar", "snow leopard raspy feline growling and snarling vocalization"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -547,7 +547,7 @@ wikidata_qid = "Q35255"
 titles = { en = "Puma", he = "פומה", ru = "Пума" }
 aliases = { en = ["puma", "cougar", "mountain lion"], he = ["פומה", "אריה הרים"], ru = ["пума", "кугуар"] }
 photo_queries = ["cougar mountain lion wildlife", "Puma concolor"]
-audio_queries = ["cougar scream", "puma growl"]
+audio_queries = ["mountain lion puma wild big cat deep snarling growl and scream", "cougar feline growling hiss and wild roar"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -589,7 +589,7 @@ wikidata_qid = "Q32789"
 titles = { en = "Zebra", he = "זברה", ru = "Зебра" }
 aliases = { en = ["zebra"], he = ["זברה"], ru = ["зебра"] }
 photo_queries = ["plains zebra savanna", "Equus quagga africa"]
-audio_queries = ["zebra bark", "zebra braying sound"]
+audio_queries = ["plains zebra rhythmic barking kwa-ha-ha braying calls", "zebra wild herd barking whoop calls in savanna"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -631,7 +631,7 @@ wikidata_qid = "Q178080"
 titles = { en = "Hyena", he = "צבוע", ru = "Гиена" }
 aliases = { en = ["hyena", "spotted hyena"], he = ["צבוע"], ru = ["гиена"] }
 photo_queries = ["spotted hyena savanna", "Crocuta crocuta"]
-audio_queries = ["hyena laugh", "spotted hyena whoop"]
+audio_queries = ["spotted hyena wild laughing whoop-whoop giggle calls in savanna", "spotted hyena repeated loud whooping wild animal calls"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -738,7 +738,7 @@ wikidata_qid = "Q185385"
 titles = { en = "Lemur", he = "למור", ru = "Лемур" }
 aliases = { en = ["lemur"], he = ["למור"], ru = ["лемур"] }
 photo_queries = ["ring tailed lemur madagascar", "Lemur catta"]
-audio_queries = ["ring tailed lemur call", "lemur sound"]
+audio_queries = ["ring-tailed lemur playful nasal purring grunts and barking vocalizations", "lemur troop rhythmic clicking grunts and mewing calls"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -847,7 +847,7 @@ wikidata_qid = "Q43138"
 titles = { en = "Sloth", he = "עצלן", ru = "Ленивец" }
 aliases = { en = ["sloth"], he = ["עצלן"], ru = ["ленивец"] }
 photo_queries = ["three toed sloth tree", "Bradypus variegatus"]
-audio_queries = ["sloth call", "sloth sound"]
+audio_queries = ["three-toed sloth high-pitched descending whistle call in rainforest", "sloth gentle descending melodic whistle vocalization"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1111,7 +1111,7 @@ wikidata_qid = "Q17592"
 titles = { en = "Ostrich", he = "יען", ru = "Страус" }
 aliases = { en = ["ostrich"], he = ["יען", "בת יענה"], ru = ["страус", "страусёнок"] }
 photo_queries = ["common ostrich savanna", "Struthio camelus"]
-audio_queries = ["ostrich boom", "ostrich call"]
+audio_queries = ["ostrich deep booming resonant bird calls and rhythmic drumming hiss", "ostrich wild bird rhythmic hissing and booming calls"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1271,7 +1271,7 @@ scientific_name = "Archilochus colubris"
 titles = { en = "Hummingbird", he = "יונק דבש", ru = "Колибри" }
 aliases = { en = ["hummingbird", "hummer"], he = ["יונק דבש", "קוליברי"], ru = ["колибри"] }
 photo_queries = ["ruby throated hummingbird flower", "hummingbird hovering wings", "anna hummingbird perched", "hummingbird nectar blossom"]
-audio_queries = ["hummingbird wing buzz", "hummingbird chirping", "hummingbird flight hum"]
+audio_queries = ["hummingbird rapid audible wing buzzing hum and tiny high-pitched chirps", "hummingbird close hovering wing trill buzz and chirping", "hummingbird hovering rapid wing hum"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1353,7 +1353,7 @@ wikidata_qid = "Q26843"
 titles = { en = "Orca", he = "אורקה", ru = "Косатка" }
 aliases = { en = ["orca", "killer whale"], he = ["אורקה", "קטלן", "לווייתן קטלן"], ru = ["косатка", "кит-убийца"] }
 photo_queries = ["orca killer whale ocean", "Orcinus orca swimming"]
-audio_queries = ["orca killer whale loud underwater high-pitched melodic whistles hydrophone immediately", "killer whale pod echolocation clicks and pulsed calls clear hydrophone", "orca whale crisp underwater vocalization calls and squeals"]
+audio_queries = ["orca killer whale underwater pulsed vocal calls and squealing clicks hydrophone", "killer whale pod echolocation clicks and pulsed harmonic calls hydrophone", "orca whale crisp underwater vocalization squeals and clicks"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1395,7 +1395,7 @@ wikidata_qid = "Q380778"
 titles = { en = "Sea Lion", he = "אריה ים", ru = "Морской лев" }
 aliases = { en = ["sea lion"], he = ["אריה ים"], ru = ["морской лев"] }
 photo_queries = ["california sea lion rocks", "Zalophus californianus"]
-audio_queries = ["sea lion bark", "california sea lions barking"]
+audio_queries = ["california sea lion loud repeated rhythmic barking arf-arf calls", "sea lion colony repeated barking on coastal rocks"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1409,7 +1409,7 @@ wikidata_qid = "Q40994"
 titles = { en = "Walrus", he = "ניבתן", ru = "Морж" }
 aliases = { en = ["walrus"], he = ["ניבתן", "סוס ים"], ru = ["морж", "моржик"] }
 photo_queries = ["walrus tusks ice beach", "Odobenus rosmarus"]
-audio_queries = ["walrus bellow", "walrus sound"]
+audio_queries = ["walrus loud resonant tusked marine mammal barking bellows and bell-like vocalizations", "walrus rhythmic barking grunts on arctic ice"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1436,7 +1436,7 @@ wikidata_qid = "Q132064"
 titles = { en = "Beluga Whale", he = "לבנתן", ru = "Белуха" }
 aliases = { en = ["beluga whale", "beluga", "white whale"], he = ["לבנתן", "בלוגה", "לווייתן לבן"], ru = ["белуха"] }
 photo_queries = ["beluga whale swimming", "Delphinapterus leucas"]
-audio_queries = ["submerged hydrophone recording of arctic beluga whale underwater echolocation clicks and marine whistles", "underwater ocean hydrophone beluga whale playful dolphin-like squeals and pulsed clicks", "underwater marine mammal beluga whale resonant submerged chirps and sonar clicks"]
+audio_queries = ["beluga whale underwater canary-like high chirps clicks and whistles hydrophone", "underwater ocean hydrophone beluga whale playful high squeals and pulsed clicks", "underwater marine mammal beluga whale bright chirps and sonar clicks"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -1449,7 +1449,7 @@ wikidata_qid = "Q7372"
 titles = { en = "Shark", he = "כריש", ru = "Акула" }
 aliases = { en = ["shark", "great white shark"], he = ["כריש", "כרישה"], ru = ["акула"] }
 photo_queries = ["great white shark underwater", "reef shark swimming ocean"]
-audio_queries = ["underwater ocean bubbles", "shark water splash", "ocean wave splash underwater"]
+audio_queries = ["dramatic ocean water splash and underwater swimming fin surge", "shark splashing ocean surface waves and underwater bubbles", "ocean wave splash underwater swimming"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -1461,7 +1461,7 @@ scientific_name = "Trichechus manatus"
 titles = { en = "Manatee", he = "תחש נהרות", ru = "Ламантин" }
 aliases = { en = ["manatee", "sea cow"], he = ["תחש נהרות", "פרת ים", "מנטי"], ru = ["ламантин", "морская корова"] }
 photo_queries = ["west indian manatee underwater", "Trichechus manatus swimming", "florida manatee spring water", "manatee underwater clear water"]
-audio_queries = ["manatee squeak chirp", "manatee underwater call", "manatee vocalization"]
+audio_queries = ["manatee underwater repeated gentle squeak and chirp vocalizations hydrophone", "sea cow manatee playful underwater chirping calls"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 # =============================================================================
@@ -1563,7 +1563,7 @@ wikidata_qid = "Q35517"
 titles = { en = "Moose", he = "אייל קורא", ru = "Лось" }
 aliases = { en = ["moose"], he = ["אייל קורא", "מוס"], ru = ["лось", "лосиха", "лосёнок"] }
 photo_queries = ["bull moose antlers lake", "Alces alces forest"]
-audio_queries = ["moose call", "moose grunt sound"]
+audio_queries = ["wild moose deep nasal grunting bull calls in forest", "bull moose rhythmic forest grunting and antler brush"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1591,7 +1591,7 @@ wikidata_qid = "Q121439"
 titles = { en = "Raccoon", he = "דביבון", ru = "Енот" }
 aliases = { en = ["raccoon", "racoon"], he = ["דביבון", "ראקון"], ru = ["енот", "енотик"] }
 photo_queries = ["raccoon forest tree", "Procyon lotor"]
-audio_queries = ["raccoon chatter", "raccoon sound"]
+audio_queries = ["raccoon playful chattering purring trills and chirping mammal vocalizations", "wild raccoon curious trilling chatter and soft growls"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1605,7 +1605,7 @@ wikidata_qid = "Q27066"
 titles = { en = "Badger", he = "גירית", ru = "Барсук" }
 aliases = { en = ["badger"], he = ["גירית"], ru = ["барсук", "барсучок"] }
 photo_queries = ["european badger woodland", "Meles meles"]
-audio_queries = ["european badger low guttural snarling growl and snort", "badger fierce defensive churring hiss and bark", "badger rhythmic snuffling grunt and growling vocalization"]
+audio_queries = ["european badger snuffling grunts and low raspy animal growl", "badger wild foraging snuffles and rhythmic huffing grunts", "badger rhythmic snuffling grunt and defensive growl"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1712,7 +1712,7 @@ scientific_name = "Didelphis virginiana"
 titles = { en = "Opossum", he = "אופוסום", ru = "Опоссум" }
 aliases = { en = ["opossum", "possum"], he = ["אופוסום"], ru = ["опоссум"] }
 photo_queries = ["virginia opossum branch", "Didelphis virginiana wildlife", "opossum walking grass", "opossum tree bark"]
-audio_queries = ["opossum hiss", "opossum clicking sound", "opossum growl"]
+audio_queries = ["opossum wild marsupial clicking teeth and low defensive hissing growl", "opossum rhythmic clicking smacking and raspy hiss vocalization"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 [[packs]]
@@ -1724,7 +1724,7 @@ scientific_name = "Erethizon dorsatum"
 titles = { en = "Porcupine", he = "דרבן", ru = "Дикобраз" }
 aliases = { en = ["porcupine"], he = ["דרבן", "דורבן"], ru = ["дикобраз"] }
 photo_queries = ["north american porcupine tree", "Erethizon dorsatum forest", "crested porcupine quills", "porcupine walking grass"]
-audio_queries = ["porcupine chatter", "porcupine squeak", "porcupine vocalization"]
+audio_queries = ["porcupine playful munching crunching and low whining mammal chatter", "north american porcupine cute soft whining grunts and chattering"]
 preferred_photo_sources = ["inat", "wikimedia", "openverse"]
 
 # =============================================================================
@@ -2300,7 +2300,7 @@ wikidata_qid = "Q2811"
 titles = { en = "Submarine", he = "צוללת", ru = "Подводная лодка" }
 aliases = { en = ["submarine", "sub", "sonar", "sonar ping", "submarine sonar"], he = ["צוללת", "סונאר", "פינג סונאר"], ru = ["подводная лодка", "подлодка", "субмарина", "сонар", "пинг сонара"] }
 photo_queries = ["submarine surfaced ocean", "naval submarine sea"]
-audio_queries = ["submarine sonar ping", "sonar ping underwater"]
+audio_queries = ["submarine repeated underwater active sonar ping echo", "deep sea submarine double sonar ping with ocean reverb"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2340,7 +2340,7 @@ starter = false
 titles = { en = "Tugboat", he = "גוררת", ru = "Буксир" }
 aliases = { en = ["tugboat", "tug boat", "harbor tug"], he = ["גוררת", "ספינת גרר"], ru = ["буксир", "буксирное судно"] }
 photo_queries = ["harbor tugboat water", "red tugboat port", "tugboat pushing ship sea", "tugboat bow ocean"]
-audio_queries = ["tugboat horn harbor", "tugboat diesel engine", "harbor tug whistle"]
+audio_queries = ["harbor tugboat deep double brass foghorn blast over water", "tugboat deep resonant marine horn and gentle engine chug", "harbor tug boat low whistle horn"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2350,7 +2350,7 @@ starter = false
 titles = { en = "Sailboat", he = "סירת מפרש", ru = "Парусник" }
 aliases = { en = ["sailboat", "sailing boat", "yacht", "sailing yacht"], he = ["סירת מפרש", "מפרשית", "יאכטה"], ru = ["парусник", "парусная лодка", "яхта"] }
 photo_queries = ["white sailboat ocean wind", "sailboat lake sunny", "sailing yacht sea horizon", "wooden sailboat harbor"]
-audio_queries = ["sailboat rigging wind", "sailing boat waves hull", "sailboat mast halyard"]
+audio_queries = ["sailboat flapping canvas sails in fresh ocean breeze and hull water lapping", "sailing boat cutting through ocean waves with breezy wind", "sailboat billowing sail wind and gentle water splash"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2722,7 +2722,7 @@ starter = false
 titles = { en = "Marimba", he = "מרימבה", ru = "Маримба" }
 aliases = { en = ["marimba"], he = ["מרימבה"], ru = ["маримба"] }
 photo_queries = ["concert wooden marimba bars", "marimba percussion resonator tubes", "rosewood marimba mallets", "orchestral marimba instrument"]
-audio_queries = ["marimba wooden melody", "marimba mallet arpeggio", "concert marimba solo"]
+audio_queries = ["concert marimba warm rhythmic wooden melody phrase", "marimba playful rolling wooden mallet arpeggio", "marimba solo melodic phrase"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2802,7 +2802,7 @@ starter = false
 titles = { en = "Cymbal", he = "מצילה", ru = "Тарелка" }
 aliases = { en = ["cymbal", "cymbals", "crash cymbal", "hi-hat"], he = ["מצילה", "מצילות"], ru = ["тарелка", "тарелки", "ударная тарелка"] }
 photo_queries = ["bronze crash cymbal stand", "orchestral pair brass cymbals", "ride cymbal drum kit close up", "hammered bronze cymbal"]
-audio_queries = ["crash cymbal hit", "orchestral cymbal swell", "brass cymbal ring"]
+audio_queries = ["orchestral crash cymbal sustained bright shimmering ring", "brass suspended cymbal swell and shimmering crash", "ride cymbal rhythmic shimmering pattern"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2812,7 +2812,7 @@ starter = false
 titles = { en = "Triangle", he = "משולש", ru = "Треугольник" }
 aliases = { en = ["triangle", "musical triangle", "percussion triangle"], he = ["משולש", "משולש מוסיקלי", "משולש מוזיקלי"], ru = ["треугольник", "музыкальный треугольник"] }
 photo_queries = ["steel musical triangle beater", "orchestral percussion triangle", "metal triangle instrument hanging", "percussion triangle close up"]
-audio_queries = ["orchestral steel triangle single bright crystalline strike ring", "musical triangle crisp metallic double ding and sustain", "percussion triangle clear shimmering rapid roll chime"]
+audio_queries = ["orchestral steel triangle repeated bright shimmering metallic rings and chimes", "musical triangle crisp metallic double ding and long shimmer sustain", "percussion triangle clear shimmering rapid roll chime"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -2882,7 +2882,7 @@ starter = false
 titles = { en = "Kalimba", he = "קלימבה", ru = "Калимба" }
 aliases = { en = ["kalimba", "thumb piano", "mbira"], he = ["קלימבה", "פסנתר אגודל", "מבירה"], ru = ["калимба", "мбира"] }
 photo_queries = ["wooden kalimba thumb piano", "mbira metal tines instrument", "kalimba acoustic wood", "thumb piano kalimba close up"]
-audio_queries = ["kalimba thumb piano melody", "kalimba gentle notes", "mbira kalimba pluck"]
+audio_queries = ["kalimba thumb piano gentle rhythmic melodic plucking phrase", "kalimba warm wooden plucked notes melody", "mbira kalimba rhythmic finger plucking tune"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 # =============================================================================
@@ -3153,7 +3153,7 @@ starter = false
 titles = { en = "Door Knock", he = "דפיקה בדלת", ru = "Стук в дверь" }
 aliases = { en = ["knock on door", "door knock", "knocking", "knock knock"], he = ["דפיקה בדלת", "נקישה בדלת", "טוק טוק"], ru = ["стук в дверь", "тук тук", "стучать в дверь"] }
 photo_queries = ["wooden front door brass knocker house", "hand knocking wooden front door", "classic home wooden door entrance"]
-audio_queries = ["wooden door knock three times", "knocking on wooden door sound", "door knock sound effect"]
+audio_queries = ["wooden door rhythmic four knocks waiting pause knock", "friendly knocking on solid wooden door twice", "wooden front door clear repeated knocking sound"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3212,7 +3212,7 @@ wikidata_qid = "Q11035"
 titles = { en = "Telephone", he = "טלפון", ru = "Телефон" }
 aliases = { en = ["telephone", "phone ringing", "telephone ring", "rotary phone", "landline"], he = ["טלפון", "צלצול טלפון", "טלפון מצלצל", "טלפון חוגה"], ru = ["телефон", "телефонный звонок", "звонок телефона", "телефон звонит"] }
 photo_queries = ["vintage rotary telephone desk", "classic red telephone"]
-audio_queries = ["rotary telephone ringing", "old phone ring"]
+audio_queries = ["classic rotary telephone double brass bell ringing", "vintage old telephone repeated ringing brring brring"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3272,7 +3272,7 @@ wikidata_qid = "Q204917"
 titles = { en = "Whistle", he = "משרוקית", ru = "Свисток" }
 aliases = { en = ["whistle", "referee whistle", "sports whistle", "whistling"], he = ["משרוקית", "שריקה", "משרוקית שופט"], ru = ["свисток", "свист", "судейский свисток"] }
 photo_queries = ["metal referee sports whistle", "brass whistle lanyard"]
-audio_queries = ["referee whistle blow", "sports pea whistle"]
+audio_queries = ["sports referee pea whistle repeated loud trilling blasts", "referee whistle long sustained rolling trill blow"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3284,7 +3284,7 @@ wikidata_qid = "Q101401"
 titles = { en = "Bell", he = "פעמון", ru = "Колокол" }
 aliases = { en = ["bell", "hand bell", "school bell", "ringing bell", "desk bell"], he = ["פעמון", "פעמון יד", "פעמון בית ספר", "צלצול פעמון"], ru = ["колокол", "колокольчик", "звон колокола", "школьный звонок", "ручной колокольчик"] }
 photo_queries = ["brass hand bell wood", "metal service desk bell"]
-audio_queries = ["brass hand bell chime", "desk bell ding"]
+audio_queries = ["brass hand bell repeated cheerful ringing chime", "ringing brass dinner bell sustained metallic chime"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3411,7 +3411,7 @@ starter = false
 titles = { en = "Coffee Maker", he = "מכונת קפה", ru = "Кофеварка" }
 aliases = { en = ["coffee maker", "espresso machine", "coffee machine", "percolator"], he = ["מכונת קפה", "מכונת אספרסו", "פרקולטור"], ru = ["кофеварка", "кофемашина", "эспрессо-машина"] }
 photo_queries = ["espresso coffee machine steaming", "drip coffee maker glass pot", "stainless espresso maker cup", "kitchen coffee maker brew"]
-audio_queries = ["coffee maker brewing drip", "espresso machine steam hiss", "coffee percolator bubbling"]
+audio_queries = ["drip coffee maker gurgling percolating brew and pouring hot coffee into mug", "coffee percolator rhythmic bubbling brew sound", "fresh brewed coffee dripping and pouring into ceramic cup"]
 preferred_photo_sources = ["wikimedia", "openverse"]
 
 [[packs]]
@@ -3547,7 +3547,7 @@ starter = false
 titles = { en = "Unicorn", he = "חד קרן", ru = "Единорог" }
 aliases = { en = ["unicorn", "magic unicorn"], he = ["חד קרן", "חד-קרן"], ru = ["единорог"] }
 photo_queries = ["radiant white unicorn with a spiraling pearlescent horn standing in a sunlit wildflower meadow with a soft rainbow", "majestic white unicorn with flowing mane trotting gracefully across a golden-hour enchanted forest clearing", "magical snow-white unicorn beside a sparkling sunlit woodland brook with soft bokeh"]
-audio_queries = ["magical sparkle chime harp", "fantasy fairy twinkle sound", "unicorn chime shimmer"]
+audio_queries = ["magical fantasy harp glissando sparkle chimes and shimmering fairy bells", "fantasy unicorn shimmering sparkle chime cascade", "magical glowing harp arpeggio and twinkling chimes"]
 preferred_photo_sources = ["gemini"]
 
 [[packs]]
@@ -3558,7 +3558,7 @@ starter = false
 titles = { en = "Robot", he = "רובוט", ru = "Робот" }
 aliases = { en = ["robot", "android", "bot", "mechanical robot"], he = ["רובוט"], ru = ["робот", "андроид"] }
 photo_queries = ["friendly sleek retro-futuristic robot with glowing warm eyes standing in a sunlit cozy workshop", "cheerful silver-and-amber helper robot waving gently in a bright warm living room", "charming polished companion robot standing on a sunlit wooden workbench with soft bokeh"]
-audio_queries = ["robot beep boop sound", "robotic servo motor whirr", "sci fi robot voice"]
+audio_queries = ["friendly retro sci-fi robot electronic beep boop chirps", "playful cute droid whistling electronic beeps and digital warble", "retro computer robot bleep bloop chime sequence", "sci-fi droid electronic twittering beeps and soft chime"]
 preferred_photo_sources = ["gemini"]
 
 [[packs]]

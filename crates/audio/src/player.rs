@@ -142,8 +142,8 @@ impl Clip {
         Duration::from_secs_f64(self.samples.len() as f64 / OUTPUT_RATE as f64)
     }
 
-    /// Cap a clip cleanly to at most `max_duration`, applying a smooth 80 ms half-Hann
-    /// fade-out at the boundary so truncated SFX clips never click or overrun Nest-grade limits.
+    /// Cap a clip cleanly to at most `max_duration`, applying a smooth 320 ms half-Hann
+    /// fade-out at the boundary so truncated SFX clips glide out cleanly without abrupt cuts.
     pub fn with_max_duration(self: &Arc<Clip>, max_duration: Duration) -> Arc<Clip> {
         let max_samples =
             ((OUTPUT_RATE as f64) * max_duration.as_secs_f64()).round().max(1.0) as usize;
@@ -151,7 +151,7 @@ impl Clip {
             return Arc::clone(self);
         }
         let mut samples = self.samples[..max_samples].to_vec();
-        let fade_out = ((OUTPUT_RATE as usize * 80) / 1000).min(samples.len());
+        let fade_out = ((OUTPUT_RATE as usize * 320) / 1000).min(samples.len() / 4).max(1);
         for (i, sample) in samples.iter_mut().rev().take(fade_out).enumerate() {
             *sample = (*sample as f32 * half_hann(i, fade_out)).round() as i16;
         }

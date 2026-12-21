@@ -967,9 +967,16 @@ _PRONUNCIATION_TITLE_RE = re.compile(
 )
 
 
+# Circuit breakers for exhausted external API quotas during long batch runs.
+_OPENVERSE_RATE_LIMITED = False
+
+
 def fetch_openverse_audio_candidates(
     pack: dict[str, Any], cache_dir: Path | None
 ) -> list[MediaCandidate]:
+    global _OPENVERSE_RATE_LIMITED
+    if _OPENVERSE_RATE_LIMITED:
+        return []
     out: list[MediaCandidate] = []
     seen: set[str] = set()
     category = pack.get("category", "")
@@ -995,6 +1002,16 @@ def fetch_openverse_audio_candidates(
             data = http_get_json(
                 f"https://api.openverse.org/v1/audio/?{params}", cache_dir=cache_dir
             )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                if not _OPENVERSE_RATE_LIMITED:
+                    _OPENVERSE_RATE_LIMITED = True
+                    print(
+                        "WARNING: Openverse audio API rate-limited (HTTP 429); continuing with Wikimedia/Freesound.",
+                        file=sys.stderr,
+                    )
+                break
+            continue
         except Exception:
             continue
         for item in data.get("results", []):
@@ -1063,11 +1080,34 @@ def fetch_wikimedia_audio_candidates(
 ) -> list[MediaCandidate]:
     out: list[MediaCandidate] = []
     seen: set[str] = set()
-    queries = list(pack.get("audio_queries") or [])
+    queries: list[str] = []
+    seen_q: set[str] = set()
+
+    def _add_q(q: str) -> None:
+        q = q.strip()
+        if q and q.lower() not in seen_q:
+            seen_q.add(q.lower())
+            queries.append(q)
+
+    title_en = str((pack.get("titles") or {}).get("en") or "").strip()
+    # Wikimedia search uses strict keyword AND-matching; always include concise 1-3 word queries
+    # ahead of verbose descriptive prompts so real CC0/CC-BY recordings are never starved.
+    if title_en:
+        _add_q(title_en)
+        _add_q(f"{title_en} sound")
+    for q in pack.get("audio_queries") or []:
+        if len(str(q).split()) <= 4:
+            _add_q(str(q))
     sci_name = str(pack.get("scientific_name") or "").strip()
-    if sci_name and sci_name not in queries:
-        queries.append(sci_name)
-    for q_idx, query in enumerate(queries):
+    if sci_name:
+        _add_q(sci_name)
+    for alias in ((pack.get("aliases") or {}).get("en") or [])[:2]:
+        if len(str(alias).split()) <= 3:
+            _add_q(str(alias))
+    for q in pack.get("audio_queries") or []:
+        _add_q(str(q))
+
+    for q_idx, query in enumerate(queries[:6]):
         params = urllib.parse.urlencode(
             {
                 "action": "query",
@@ -1099,7 +1139,7 @@ def fetch_wikimedia_audio_candidates(
             if not url or url in seen:
                 continue
             dur_s = float(ii.get("duration") or 0.0)
-            if dur_s > 0 and (dur_s < 0.7 or dur_s > 120.0):
+            if dur_s > 0 and (dur_s < 1.9 or dur_s > 120.0):
                 continue
             meta = ii.get("extmetadata") or {}
             lic_raw = str((meta.get("LicenseShortName") or {}).get("value") or "")
@@ -1233,6 +1273,7 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
             "first_2ms_peak": 0,
             "rms_dbfs": -120.0,
             "active_ratio": 0.0,
+            "end_180ms_ratio": 0.0,
         }
     samples = struct.unpack(f"<{n}h", pcm[: n * 2])
     first_2ms_n = min(n, int(sr * 0.002))  # 96 samples @ 48 kHz
@@ -1265,6 +1306,14 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
             env.append(0.0)
     mx = max(env) or 1.0
     env = [v / mx for v in env]
+    body_lo = int(n * 0.20)
+    body_hi = max(body_lo + 1, int(n * 0.80))
+    body_sq = sum(x * x for x in samples[body_lo:body_hi])
+    body_rms = math.sqrt(body_sq / max(body_hi - body_lo, 1))
+    end_180_n = min(n, int(sr * 0.180))
+    end_180_sq = sum(x * x for x in samples[n - end_180_n :])
+    end_180_rms = math.sqrt(end_180_sq / max(end_180_n, 1))
+    end_180ms_ratio = round(end_180_rms / max(body_rms, 1.0), 3) if body_rms > 1.0 else 0.0
     return {
         "samples": n,
         "duration_ms": int(round(n * 1000.0 / sr)),
@@ -1272,15 +1321,27 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
         "first_2ms_peak": first_2ms_peak,
         "rms_dbfs": rms_dbfs,
         "active_ratio": round(active_ratio, 3),
+        "end_180ms_ratio": end_180ms_ratio,
         "envelope": env,
     }
 
 
-def find_active_window(samples: tuple[int, ...], sr: int = 48000, max_sec: float = 4.5) -> tuple[int, int]:
-    """Trim leading/trailing silence using P75-floor gating and select the most energetic <=4.5 s window."""
+def find_active_window(
+    samples: tuple[int, ...],
+    sr: int = 48000,
+    max_sec: float = 3.6,
+    phrase_max_sec: float = 3.75,
+) -> tuple[int, int, bool]:
+    """Trim leading/trailing silence using P75-floor gating and select a clean unified <=3.6 s window.
+
+    Returns `(start_i, end_i, trimmed_tail)` where `trimmed_tail` is True when the active recording
+    extended past the cap (so `master_audio_take` applies a smooth 420 ms musical fade-out rather
+    than chopping mid-phrase/mid-note). Searches `[2.8 s, phrase_max_sec]` for a natural energy
+    valley so instruments and calls land cleanly on a phrase/breath boundary whenever possible.
+    """
     n = len(samples)
     if n < sr // 3:
-        return 0, n
+        return 0, n, False
     hop = sr // 20  # 50 ms frames
     energies = []
     for i in range(0, n, hop):
@@ -1289,10 +1350,10 @@ def find_active_window(samples: tuple[int, ...], sr: int = 48000, max_sec: float
             break
         energies.append(math.sqrt(sum(s * s for s in chunk) / len(chunk)))
     if not energies:
-        return 0, n
+        return 0, n, False
     peak_e = max(energies)
     if peak_e < 160.0:
-        return 0, 0
+        return 0, 0, False
 
     # P75-floor gating resists brief ignition clunks / hammer transients that would skew peak_e.
     sorted_e = sorted(energies)
@@ -1301,22 +1362,42 @@ def find_active_window(samples: tuple[int, ...], sr: int = 48000, max_sec: float
     first_idx = next((i for i, e in enumerate(energies) if e >= thresh), 0)
     last_idx = len(energies) - 1 - next((i for i, e in enumerate(reversed(energies)) if e >= thresh), 0)
     start_s = max(0.0, first_idx * 0.05 - 0.02)
-    end_s = min(n / sr, (last_idx + 1) * 0.05 + 0.06)
+    end_s = min(n / sr, (last_idx + 1) * 0.05 + 0.10)
 
-    cap_sec = min(max_sec, 4.5)
+    cap_sec = min(max_sec, 3.6)
+    trimmed_tail = False
     if end_s - start_s > cap_sec:
         win_frames = max(1, int(round(cap_sec / 0.05)))
+        first_sum = sum(energies[first_idx : first_idx + win_frames])
         best_i = first_idx
-        cur = sum(energies[first_idx : first_idx + win_frames])
+        cur = first_sum
         best_sum = cur
         for i in range(first_idx + 1, max(first_idx + 1, len(energies) - win_frames + 1)):
             cur += energies[i + win_frames - 1] - energies[i - 1]
             if cur > best_sum:
                 best_sum = cur
                 best_i = i
-        start_s = best_i * 0.05
-        end_s = min(n / sr, start_s + cap_sec)
-    return int(round(start_s * sr)), min(n, int(round(end_s * sr)))
+        # Preserve the opening of a musical riff/call if it already carries >= 80% of peak energy.
+        if first_sum >= best_sum * 0.80:
+            best_i = first_idx
+        start_s = max(0.0, best_i * 0.05 - 0.02)
+        raw_end_s = min(n / sr, start_s + cap_sec)
+        # Phrase-aware valley search in [start + 2.8 s, min(end_s, start + phrase_max_sec)].
+        win_med = sorted(energies[best_i : best_i + win_frames])[win_frames // 2]
+        search_lo = min(len(energies) - 1, int(round((start_s + 2.8) / 0.05)))
+        search_hi = min(len(energies), int(round(min(end_s, start_s + phrase_max_sec) / 0.05)))
+        valley_idx = None
+        valley_e = float("inf")
+        for idx in range(search_lo, search_hi):
+            if energies[idx] < valley_e:
+                valley_e = energies[idx]
+                valley_idx = idx
+        if valley_idx is not None and valley_e <= max(win_med * 0.35, thresh):
+            end_s = min(n / sr, (valley_idx + 1) * 0.05 + 0.05)
+        else:
+            end_s = raw_end_s
+            trimmed_tail = True
+    return int(round(start_s * sr)), min(n, int(round(end_s * sr))), trimmed_tail
 
 
 def master_audio_take(
@@ -1325,9 +1406,10 @@ def master_audio_take(
     audio_format: str,
     tmpdir: Path,
 ) -> tuple[bool, dict[str, Any], str]:
-    """Nest-grade deterministic DSP mastering: P75 silence trim, 0.65 s active floor, <=4.5 s cap,
-    -16 LUFS active loudness norm, -1.5 dBFS soft-knee limiter, 20 ms attack / 80 ms Hann fade-out,
-    active_ratio >= 0.70, and <300 counts in first 2 ms."""
+    """Unified Nest-grade deterministic DSP mastering: P75 silence trim, unified 2.0-3.75 s
+    phrase-aware window, -16 LUFS active loudness norm, -2.5 dBFS soft-knee limiter, 20 ms
+    cubic attack, adaptive 120 ms / 420 ms smooth Hann fade-out, active_ratio >= 0.35, and
+    <300 counts in first 2 ms."""
     if known_spoken(raw_bytes):
         return False, {}, "spoken recording"
     raw_path = tmpdir / "raw_input.audio"
@@ -1338,15 +1420,23 @@ def master_audio_take(
         return False, {}, f"ffmpeg decode failed: {e}"
 
     n_raw = len(pcm_raw) // 2
-    if n_raw < int(0.65 * 48000):
-        return False, {}, "audio too short (<0.65s)"
+    if n_raw < int(1.95 * 48000):
+        return False, {}, f"audio too short ({n_raw / 48000:.2f}s < 1.95s unified floor)"
     sr = 48000
     raw_samples = struct.unpack(f"<{n_raw}h", pcm_raw[: n_raw * 2])
 
-    start_i, end_i = find_active_window(raw_samples, sr=sr, max_sec=4.5)
+    start_i, end_i, trimmed_tail = find_active_window(raw_samples, sr=sr, max_sec=3.6, phrase_max_sec=3.75)
     active_len = end_i - start_i
-    if active_len < int(0.65 * sr):
-        return False, {}, f"audio active span too short ({active_len / sr:.2f}s < 0.65s)"
+    if active_len < int(1.95 * sr):
+        # If the full clip is >= 1.95 s (e.g. a crisp ring/hit with natural resonant decay tail),
+        # keep trailing decay up to 2.2 s instead of over-trimming the decay tail into a <1.95 s stub.
+        if n_raw >= int(1.95 * sr):
+            end_i = min(n_raw, start_i + int(2.2 * sr))
+            if end_i - start_i < int(1.95 * sr):
+                start_i = max(0, end_i - int(2.2 * sr))
+            active_len = end_i - start_i
+        if active_len < int(1.95 * sr):
+            return False, {}, f"audio active span too short ({active_len / sr:.2f}s < 1.95s)"
 
     seg = list(raw_samples[start_i:end_i])
     # 1. Remove DC offset.
@@ -1377,7 +1467,7 @@ def master_audio_take(
     ceiling = 10.0 ** (-2.5 / 20.0)
     gain = min(target_rms / active_rms, 12.0)  # cap noise boost at +21.6 dB
 
-    # Apply gain + soft-knee peak limiting at -1.5 dBFS ceiling.
+    # Apply gain + soft-knee peak limiting at -2.5 dBFS ceiling.
     knee = ceiling * 0.88
     scaled = []
     for x in floats:
@@ -1390,18 +1480,33 @@ def master_audio_take(
             y = math.copysign(min(ay, ceiling), y)
         scaled.append(y)
 
-    # 3. Never pad short clips with artificial trailing silence; hard-cap at 4.5 s.
-    max_len = int(4.5 * sr)
+    # 3. Hard-cap at 3.75 s (unified Nest-grade target 2.0-3.6 s + 150 ms phrase completion margin).
+    max_len = int(3.75 * sr)
     if len(scaled) > max_len:
         scaled = scaled[:max_len]
+        trimmed_tail = True
 
-    # 4. Apply 20 ms cubic/raised-sine attack + 80 ms Hann fade-out (with 3 ms zero guard retry).
-    for attempt in range(2):
+    # Measure tail energy to decide between smooth 420 ms musical fade-out and 120 ms natural tail fade.
+    body_s = scaled[int(len(scaled) * 0.20) : max(int(len(scaled) * 0.80), 1)]
+    tail_300_s = scaled[max(0, len(scaled) - int(0.30 * sr)) :]
+    tail_180_s = scaled[max(0, len(scaled) - int(0.18 * sr)) :]
+    body_rms_f = math.sqrt(sum(v * v for v in body_s) / max(len(body_s), 1))
+    tail_rms_f = max(
+        math.sqrt(sum(v * v for v in tail_300_s) / max(len(tail_300_s), 1)),
+        math.sqrt(sum(v * v for v in tail_180_s) / max(len(tail_180_s), 1)),
+    )
+    needs_musical_fade = trimmed_tail or (body_rms_f > 1e-4 and (tail_rms_f / body_rms_f) >= 0.25)
+    fade_out_sec = 0.420 if needs_musical_fade else 0.120
+
+    # 4. Apply 20 ms cubic attack + adaptive Hann fade-out (with 3 ms zero guard, Opus peak backoff, & smooth-tail retry).
+    peak_scale = 1.0
+    for attempt in range(3):
         lead_zeros = 0 if attempt == 0 else int(0.003 * sr)
         fade_in_n = int((0.020 if attempt == 0 else 0.028) * sr)
-        fade_out_n = int(0.080 * sr)
+        cur_fade_out_sec = fade_out_sec if attempt == 0 else max(fade_out_sec, 0.480 if attempt == 1 else 0.650)
+        fade_out_n = min(int(cur_fade_out_sec * sr), len(scaled) // 3)
 
-        buf = ([0.0] * lead_zeros) + list(scaled)
+        buf = ([0.0] * lead_zeros) + [v * peak_scale for v in scaled]
         if len(buf) > max_len:
             buf = buf[:max_len]
 
@@ -1467,16 +1572,25 @@ def master_audio_take(
         decoded_pcm = decode_to_pcm16_48k(primary_path)
         stats = analyze_pcm16(decoded_pcm, sr=sr)
 
-        if stats["duration_ms"] < 650 or stats["duration_ms"] > 4580:
-            return False, {}, f"duration out of Nest-grade range ({stats['duration_ms']} ms)"
+        if stats["duration_ms"] < 1950 or stats["duration_ms"] > 3850:
+            return False, {}, f"duration out of unified 1950..3850ms range ({stats['duration_ms']} ms)"
         # 0.35 floor rejects dead-silence clips while allowing natural gaps between impulsive
         # sounds (dog barks, door knocks, hammer hits, owl hoots, clock ticks).
         if stats["active_ratio"] < 0.35:
             return False, {}, f"clip mostly silent (active_ratio={stats['active_ratio']:.2f} < 0.35)"
         if stats["peak"] > 31800:
+            if attempt < 2:
+                # Sharp percussion/crackle transients can ring +2..+3.5 dB through 64k libopus MDCT;
+                # step headroom down cleanly and re-encode instead of dropping a crisp take.
+                peak_scale *= 30000.0 / max(stats["peak"], 31801)
+                continue
             return False, {}, f"hard peak clipping after encode (peak={stats['peak']} > 31800)"
         if stats["peak"] < 1800 or stats["rms_dbfs"] < -42.0:
             return False, {}, f"output too quiet (peak={stats['peak']}, rms={stats['rms_dbfs']:.1f} dBFS)"
+        if stats["duration_ms"] >= 3300 and stats["end_180ms_ratio"] >= 0.48:
+            if attempt < 2:
+                continue
+            return False, {}, f"abrupt ending after fade-out (end_180ms_ratio={stats['end_180ms_ratio']:.2f})"
         if stats["first_2ms_peak"] < 300:
             if len(outputs) > 1:
                 sec_stats = analyze_pcm16(decode_to_pcm16_48k(outputs[1][1]), sr=sr)
@@ -1753,10 +1867,9 @@ def _generate_fal_sfx_audio(
     norm_cat = normalize_pack_category(category)
     cue = query_hint.strip() if query_hint.strip() else subject_en
     variations = (
-        "clear close-up",
-        "natural outdoor",
-        "loud distinct",
-        "short crisp",
+        ("clear close-up", "natural outdoor", "loud distinct", "complete sustained")
+        if norm_cat in ("animals", "nature", "scenes")
+        else ("clear close-up", "clean isolated", "bright distinct", "complete sustained")
     )
     var = variations[slot_idx % len(variations)]
     if norm_cat == "instruments":
@@ -1999,7 +2112,7 @@ def build_single_pack(
                     or "duration_ms" not in tk
                     or int(tk["first_2ms_peak_counts"]) >= 300
                     or not (1800 <= int(tk["peak_counts"]) <= 31800)
-                    or not (650 <= int(tk["duration_ms"]) <= 4580)
+                    or not (1950 <= int(tk["duration_ms"]) <= 3850)
                 ):
                     takes_ok = False
                     break
@@ -2125,7 +2238,12 @@ def build_single_pack(
                 src_file = src_pack_dir / rel
                 if not src_file.is_file():
                     continue
-                if not spoken_recording(tk, src_file) and at.get("verdict") == "pass" and at.get("dsp_ok", True):
+                keep_verdict = at.get("verdict") == "pass" or (
+                    audio_only_repair
+                    and at.get("verdict") == "warn"
+                    and not any("duplicate" in str(w) for w in (at.get("warn_reasons") or []))
+                )
+                if not spoken_recording(tk, src_file) and keep_verdict and at.get("dsp_ok", True):
                     ext = src_file.suffix or ".ogg"
                     tmp_name = f"takes/kept_{len(kept_takes) + 1}{ext}"
                     shutil.copy2(src_file, stage_dir / tmp_name)
@@ -2147,7 +2265,10 @@ def build_single_pack(
                             "author": str(tk.get("author", "")),
                             "license": str(tk.get("license", "")),
                             "title": str(tk.get("title", "")),
-                            "variation_note": str(at.get("variation_note", "")),
+                            "variation_note": str(
+                                at.get("variation_note")
+                                or (tk.get("labels") or {}).get("en", "")
+                            ),
                             "qa_score": int(at.get("subject_match") or 4)
                             + int(at.get("cleanliness") or 4),
                             "qa_distinct": bool(at.get("distinct", True)),
@@ -2848,6 +2969,231 @@ def generate_contact_sheet(out_root: Path, sheet_path: Path) -> int:
     return len(pack_dirs)
 
 
+def _patch_pack_toml_takes(pack_toml_path: Path, updates_by_file: dict[str, dict[str, Any]]) -> None:
+    """Surgically update DSP/size/hash fields inside matching `[[takes]]` blocks without touching photos or labels."""
+    raw = pack_toml_path.read_text(encoding="utf-8")
+    parts = raw.split("[[takes]]")
+    if len(parts) <= 1:
+        return
+    out_parts = [parts[0]]
+    for block in parts[1:]:
+        m = re.search(r'(?m)^file\s*=\s*"([^"]+)"\s*$', block)
+        rel_file = m.group(1) if m else ""
+        upd = updates_by_file.get(rel_file)
+        if upd:
+            for key, val in upd.items():
+                formatted = f'"{toml_escape(val)}"' if isinstance(val, str) else str(val)
+                pat = rf"(?m)^{re.escape(key)}\s*=.*$"
+                if re.search(pat, block):
+                    block = re.sub(pat, f"{key} = {formatted}", block, count=1)
+        out_parts.append(block)
+    tmp = pack_toml_path.with_suffix(".toml.tmp")
+    tmp.write_text("[[takes]]".join(out_parts), encoding="utf-8")
+    tmp.replace(pack_toml_path)
+
+
+def remaster_pack_durations(
+    out_root: Path,
+    *,
+    only_ids: set[str] | None = None,
+    workers: int = 4,
+) -> dict[str, Any]:
+    """Locally re-master over-long (>3850 ms) or abruptly cut (>=3300 ms, end_180ms_ratio >= 0.45) takes
+    into unified 2.0-3.6 s clips with smooth 420 ms Hann musical fade-outs at $0 API cost.
+
+    Preserves all photos, thumbnails, attribution, labels, and already-clean takes untouched.
+    """
+    pack_dirs = sorted(
+        p
+        for p in out_root.iterdir()
+        if p.is_dir()
+        and not p.name.startswith(".")
+        and (p / "pack.toml").is_file()
+        and (only_ids is None or p.name in only_ids)
+    )
+
+    def _remaster_one(pdir: Path) -> dict[str, Any]:
+        meta = tomllib.loads((pdir / "pack.toml").read_text(encoding="utf-8"))
+        cid = meta["canonical_id"]
+        remastered = 0
+        skipped: list[str] = []
+        updates: dict[str, dict[str, Any]] = {}
+        for tk in meta.get("takes", []):
+            rel = str(tk.get("file", ""))
+            tp = pdir / rel
+            if not tp.is_file():
+                continue
+            pcm = decode_to_pcm16_48k(tp)
+            st = analyze_pcm16(pcm, sr=48000)
+            dur = st["duration_ms"]
+            end_ratio = st["end_180ms_ratio"]
+            needs_fix = (dur > 3850) or (dur >= 3300 and end_ratio >= 0.45)
+            if not needs_fix:
+                continue
+            with tempfile.TemporaryDirectory(prefix=f"quack_rm_{cid}_") as td:
+                td_p = Path(td)
+                out_base = td_p / tp.stem
+                ok, new_st, msg = master_audio_take(tp.read_bytes(), out_base, "opus", td_p)
+                if not ok:
+                    skipped.append(f"{cid}/{rel}: {msg} (was {dur}ms, end_ratio={end_ratio:.2f})")
+                    continue
+                new_path = Path(new_st["primary_path"])
+                new_bytes = new_path.read_bytes()
+                tmp_dst = tp.with_suffix(".ogg.tmp")
+                tmp_dst.write_bytes(new_bytes)
+                tmp_dst.replace(tp)
+                updates[rel] = {
+                    "duration_ms": new_st["duration_ms"],
+                    "first_2ms_peak_counts": new_st["first_2ms_peak"],
+                    "peak_counts": new_st["peak"],
+                    "rms_dbfs": round(float(new_st["rms_dbfs"]), 2),
+                    "bytes": len(new_bytes),
+                    "sha256": hashlib.sha256(new_bytes).hexdigest(),
+                }
+                remastered += 1
+        if updates:
+            _patch_pack_toml_takes(pdir / "pack.toml", updates)
+        return {"cid": cid, "remastered": remastered, "skipped": skipped}
+
+    packs_touched = 0
+    takes_remastered = 0
+    all_skipped: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = [pool.submit(_remaster_one, pd) for pd in pack_dirs]
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res["remastered"] > 0:
+                packs_touched += 1
+                takes_remastered += res["remastered"]
+            all_skipped.extend(res["skipped"])
+    return {
+        "packs_scanned": len(pack_dirs),
+        "packs_touched": packs_touched,
+        "takes_remastered": takes_remastered,
+        "skipped": sorted(all_skipped),
+    }
+
+
+def prune_rejected_takes(
+    out_root: Path,
+    audit_report_path: Path,
+    *,
+    min_takes: int = 2,
+    only_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Prune `verdict == "reject"` takes from packs that already have >= `min_takes` non-rejected takes.
+
+    Renumbers remaining `takes/take_1.ogg..take_N.ogg` cleanly, updates `pack.toml` and `ATTRIBUTION.md`
+    atomically, and never touches photos, thumbnails, or packs with fewer than `min_takes` surviving takes.
+    """
+    doc = json.loads(audit_report_path.read_text(encoding="utf-8"))
+    by_id = {
+        str(p.get("canonical_id") or ""): p
+        for p in (doc.get("packs") or [])
+        if str(p.get("canonical_id") or "")
+    }
+    packs_pruned = 0
+    takes_removed = 0
+    skipped_under_min: list[str] = []
+
+    for cid, rep in sorted(by_id.items()):
+        if only_ids is not None and cid not in only_ids:
+            continue
+        pdir = out_root / cid
+        pack_toml = pdir / "pack.toml"
+        if not pack_toml.is_file():
+            continue
+        verdict_by_file = {
+            str(t.get("file") or ""): str(t.get("verdict") or "pass")
+            for t in (rep.get("takes") or [])
+        }
+        raw_toml = pack_toml.read_text(encoding="utf-8")
+        parts = raw_toml.split("[[takes]]")
+        if len(parts) <= 1:
+            continue
+        header = parts[0]
+        blocks = parts[1:]
+        keep_blocks: list[tuple[str, str]] = []
+        drop_files: list[str] = []
+        for blk in blocks:
+            m = re.search(r'(?m)^file\s*=\s*"([^"]+)"\s*$', blk)
+            rel = m.group(1) if m else ""
+            if verdict_by_file.get(rel) == "reject":
+                drop_files.append(rel)
+            else:
+                keep_blocks.append((rel, blk))
+        if not drop_files:
+            continue
+        if len(keep_blocks) < min_takes:
+            skipped_under_min.append(cid)
+            continue
+
+        # Stage renumbering cleanly inside takes/ via temp names so swaps never collide.
+        new_blocks: list[str] = []
+        old_to_new: dict[str, str] = {}
+        staged_moves: list[tuple[Path, Path]] = []
+        for idx, (old_rel, blk) in enumerate(keep_blocks, start=1):
+            src = pdir / old_rel
+            ext = src.suffix or ".ogg"
+            new_rel = f"takes/take_{idx}{ext}"
+            old_to_new[old_rel] = new_rel
+            if src.is_file():
+                tmp_stage = pdir / f"takes/.prune_tmp_{idx}{ext}"
+                src.replace(tmp_stage)
+                staged_moves.append((tmp_stage, pdir / new_rel))
+            upd_blk = re.sub(
+                r'(?m)^id\s*=.*$',
+                f'id = "{toml_escape(cid)}-take-{idx}"',
+                blk,
+                count=1,
+            )
+            upd_blk = re.sub(
+                r'(?m)^file\s*=.*$',
+                f'file = "{new_rel}"',
+                upd_blk,
+                count=1,
+            )
+            new_blocks.append(upd_blk)
+
+        for drop_rel in drop_files:
+            dp = pdir / drop_rel
+            if dp.is_file():
+                dp.unlink()
+        for tmp_stage, dst in staged_moves:
+            tmp_stage.replace(dst)
+
+        tmp_toml = pack_toml.with_suffix(".toml.tmp")
+        tmp_toml.write_text(header + "[[takes]]" + "[[takes]]".join(new_blocks), encoding="utf-8")
+        tmp_toml.replace(pack_toml)
+
+        # Keep ATTRIBUTION.md synchronized with surviving takes.
+        attr_path = pdir / "ATTRIBUTION.md"
+        if attr_path.is_file():
+            attr_lines = attr_path.read_text(encoding="utf-8").splitlines()
+            new_attr: list[str] = []
+            for ln in attr_lines:
+                dropped_hit = any(f"`{dr}`" in ln for dr in drop_files)
+                if dropped_hit:
+                    continue
+                for old_rel, new_rel in old_to_new.items():
+                    if f"`{old_rel}`" in ln:
+                        ln = ln.replace(f"`{old_rel}`", f"`{new_rel}`")
+                        break
+                new_attr.append(ln)
+            tmp_attr = attr_path.with_suffix(".md.tmp")
+            tmp_attr.write_text("\n".join(new_attr) + "\n", encoding="utf-8")
+            tmp_attr.replace(attr_path)
+
+        packs_pruned += 1
+        takes_removed += len(drop_files)
+
+    return {
+        "packs_pruned": packs_pruned,
+        "takes_removed": takes_removed,
+        "skipped_under_min": skipped_under_min,
+    }
+
+
 def run_qa_audit(out_root: Path) -> dict[str, Any]:
     pack_dirs = sorted(
         p for p in out_root.iterdir() if p.is_dir() and not p.name.startswith(".") and (p / "pack.toml").is_file()
@@ -2916,8 +3262,12 @@ def run_qa_audit(out_root: Path) -> dict[str, Any]:
                 failures.append(f"{cid}: {tk['file']} silent/quiet peak {st['peak']} rms {st['rms_dbfs']:.1f}")
             if st["active_ratio"] < 0.35:
                 failures.append(f"{cid}: {tk['file']} low active_ratio {st['active_ratio']:.2f} < 0.35")
-            if not (650 <= st["duration_ms"] <= 4580):
-                failures.append(f"{cid}: {tk['file']} duration {st['duration_ms']}ms out of Nest-grade 650..=4580ms bounds")
+            if not (1950 <= st["duration_ms"] <= 3850):
+                failures.append(f"{cid}: {tk['file']} duration {st['duration_ms']}ms out of unified 1950..=3850ms bounds")
+            if st["duration_ms"] >= 3300 and st["end_180ms_ratio"] >= 0.50:
+                failures.append(
+                    f"{cid}: {tk['file']} abrupt ending cut (end_180ms_ratio={st['end_180ms_ratio']:.2f} at {st['duration_ms']}ms)"
+                )
 
     return {
         "packs": len(pack_dirs),
@@ -3004,6 +3354,16 @@ def main() -> int:
         action="store_true",
         help="Generate photorealistic dual-orientation fallback photos via gemini-nano-banana-2.1 (or QUACK_GEMINI_IMAGE_MODEL) when stock photos fail --ai-qa",
     )
+    parser.add_argument(
+        "--remaster-durations",
+        action="store_true",
+        help="Locally re-master over-long (>3850 ms) or abruptly cut takes into unified 2.0-3.6 s clips with smooth 420 ms fade-outs ($0 API cost)",
+    )
+    parser.add_argument(
+        "--prune-rejected-takes",
+        action="store_true",
+        help="With --repair-from-audit, prune rejected takes from packs that already have >= --min-takes surviving clean takes ($0 API cost)",
+    )
     parser.add_argument("--contact-sheet", action="store_true", help="Generate packs-contact-sheet.png")
     parser.add_argument("--qa-report", action="store_true", help="Run full decoded PCM & WebP QA audit")
     args = parser.parse_args()
@@ -3019,6 +3379,37 @@ def main() -> int:
     print(f"Catalog OK: {len(packs_all)} canonical entities, zero alias collisions.")
     if args.validate_catalog:
         return 0
+
+    if args.prune_rejected_takes:
+        if args.repair_from_audit is None:
+            print("ERROR: --prune-rejected-takes requires --repair-from-audit <report.json>", file=sys.stderr)
+            return 2
+        only_ids = {x.strip() for x in args.ids.split(",") if x.strip()} if args.ids else None
+        ps = prune_rejected_takes(
+            args.out,
+            args.repair_from_audit,
+            min_takes=args.min_takes,
+            only_ids=only_ids,
+        )
+        print(
+            f"Prune rejected takes done: packs_pruned={ps['packs_pruned']}, "
+            f"takes_removed={ps['takes_removed']}, skipped_under_min={len(ps['skipped_under_min'])}"
+        )
+        if not args.qa_report and not args.contact_sheet:
+            return 0
+
+    if args.remaster_durations:
+        only_ids = {x.strip() for x in args.ids.split(",") if x.strip()} if args.ids else None
+        summary = remaster_pack_durations(args.out, only_ids=only_ids, workers=args.workers)
+        print(
+            f"Remaster durations done: scanned={summary['packs_scanned']} packs, "
+            f"touched={summary['packs_touched']} packs, remastered={summary['takes_remastered']} takes, "
+            f"skipped={len(summary['skipped'])}"
+        )
+        for s in summary["skipped"]:
+            print(f"  SKIP: {s}", file=sys.stderr)
+        if not args.qa_report and not args.contact_sheet:
+            return 0
 
     target_photos = args.photos if args.photos > 0 else int(catalog.get("default_photos_per_pack", 4))
     target_takes = args.takes if args.takes > 0 else int(catalog.get("default_takes_per_pack", 4))
