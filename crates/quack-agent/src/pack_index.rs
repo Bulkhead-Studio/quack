@@ -249,6 +249,9 @@ pub struct PackSearchHit {
     pub category: String,
     pub qualifier: Option<String>,
     pub variant_labels: Vec<String>,
+    /// Original photo label explicitly requested for playback, never inferred from tags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_variant: Option<String>,
     pub duration_ms: u64,
     pub play_count: u64,
     pub created_at_unix: u64,
@@ -1381,17 +1384,24 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
         let subject = subject.trim();
         if !subject.is_empty() {
             for phrase in [format!("{subject} {q}"), format!("{q} {subject}")] {
-                if let Some(hit) = self.resolve_for_play_for_lang(&phrase, None, lang)? {
+                if let Some(hit) = self.resolve_for_play_for_lang(&phrase, None, lang)?
+                    && hit.matched_variant.is_none()
+                {
                     return Ok(Some(hit));
                 }
             }
         }
-        self.resolve_for_play_for_lang(q, None, lang)
+        // A qualifier alone may name a pack (chicken/rooster), but never a
+        // photo on an unrelated pack (cat/Golden Retriever).
+        Ok(self
+            .resolve_for_play_for_lang(q, None, lang)?
+            .filter(|hit| hit.matched_variant.is_none()))
     }
 
     /// Strict exact subject resolution for `sounds.play(subject, qualifier?)`.
     ///
-    /// Matches ONLY exact `canonical_id`, normalized exact `subject`, normalized exact `title`,
+    /// Matches an exact photo label alone or paired with its pack, exact `canonical_id`,
+    /// normalized exact `subject`, normalized exact `title`,
     /// or exact whole-token/whole-phrase alias in `aliases_en`/`aliases_he`/`aliases_ru`
     /// (with Hebrew ktiv male/haser & optional `ה-` prefix normalization and Russian `ё↔е`
     /// normalization). NEVER matches broad descriptive `tags` (e.g. `"big cat"` on `"lion"`)
@@ -1430,7 +1440,7 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
         let records = self.list_all_records()?;
         let preferred_lang = lang.map(crate::state::normalize_lang_tag);
 
-        let mut best: Option<(u8, bool, u64, PackRecord)> = None;
+        let mut best: Option<(u8, PackSearchHit)> = None;
         for rec in records {
             let rec_qual_norm = if rec.qualifier.trim().is_empty() {
                 None
@@ -1438,78 +1448,98 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
                 Some(normalize_exact_phrase(&rec.qualifier))
             };
 
-            // Qualifier matching rules:
-            // - If caller requested a qualifier, require matching qualifier (never silently play plain pack).
-            // - If caller did NOT request a qualifier, allow unqualified packs, or a qualified pack
-            //   only when `query_norm` itself equals the pack's full canonical_id / subject+qualifier.
-            let full_subj_qual = rec_qual_norm
-                .as_deref()
-                .map(|rq| format!("{} {rq}", normalize_exact_phrase(&rec.subject)));
-            let matched_full_with_qual = full_subj_qual
-                .as_deref()
-                .is_some_and(|f| exact_phrase_eq(&query_norm, f))
-                || (!query_slug.is_empty() && rec.canonical_id == query_slug);
-
-            if let Some(ref want_q) = qual {
-                let Some(ref rq) = rec_qual_norm else {
-                    continue;
-                };
-                if !qualifier_matches(want_q, rq) {
-                    continue;
-                }
-            } else if rec_qual_norm.is_some() && !matched_full_with_qual {
+            // A qualified pack still needs its own qualifier or full name.
+            // An unqualified pack must satisfy a requested qualifier with a photo.
+            if qual.is_some() && rec_qual_norm.is_none() && rec.variant_labels.is_empty() {
                 continue;
             }
-
-            // Rank: 0 = canonical_id/subject exact, 1 = preferred-lang alias exact, 2 = any-lang alias/title exact
-            let mut rank: Option<u8> = None;
-            if (!query_slug.is_empty() && rec.canonical_id == query_slug)
-                || exact_phrase_eq(&query_norm, &normalize_exact_phrase(&rec.subject))
-                || matched_full_with_qual
-            {
-                rank = Some(0);
-            } else {
-                // Check preferred language aliases first, then other language aliases, then title.
-                // NEVER inspect `rec.tags`!
-                let lang_buckets: [(&str, &str); 3] = [
-                    ("en", &rec.aliases_en),
-                    ("he", &rec.aliases_he),
-                    ("ru", &rec.aliases_ru),
-                ];
-                let multiword_subject = rec.subject.split_whitespace().count() > 1;
-                for (bucket_lang, raw_aliases) in lang_buckets {
-                    if alias_field_exact_match(raw_aliases, &query_norm, multiword_subject) {
-                        let r = if preferred_lang.as_deref() == Some(bucket_lang) {
-                            1
-                        } else {
-                            2
-                        };
-                        rank = Some(rank.map_or(r, |prev| prev.min(r)));
-                    }
+            let mut rank = pack_name_rank(&rec, &query_norm, &query_slug, preferred_lang.as_deref());
+            let mut matched_variant = None;
+            if let Some(rq) = rec_qual_norm.as_deref() {
+                if qual.as_deref().is_some_and(|want| !qualifier_matches(want, rq)) {
+                    continue;
                 }
-                if rank.is_none() && exact_phrase_eq(&query_norm, &normalize_exact_phrase(&rec.title)) {
-                    rank = Some(2);
+                let full = format!("{} {rq}", normalize_exact_phrase(&rec.subject));
+                if rec.canonical_id == query_slug || exact_phrase_eq(&query_norm, &full) {
+                    rank = Some(0);
+                } else if qual.is_none() {
+                    continue;
                 }
+            } else if let Some(want) = qual.as_deref() {
+                if rank.is_none() || want.is_empty() {
+                    continue;
+                }
+                matched_variant = variant_labels(&rec.variant_labels)
+                    .find(|label| normalize_exact_phrase(label) == want);
+                if matched_variant.is_none() {
+                    continue;
+                }
+            } else if let Some(label) = subject_variant(&rec, &query_norm) {
+                // Dedicated pack names and aliases outrank a photo in another pack.
+                rank.get_or_insert(3);
+                matched_variant = Some(label);
             }
 
             if let Some(r) = rank {
-                let local_cached = rec.local_path.is_some();
-                let played = rec.last_played_at;
-                let better = match &best {
-                    None => true,
-                    Some((br, blocal, bplayed, _)) => {
-                        (r, !local_cached, std::cmp::Reverse(played))
-                            < (*br, !*blocal, std::cmp::Reverse(*bplayed))
-                    }
-                };
-                if better {
-                    best = Some((r, local_cached, played, rec));
+                let score = (r, rec.local_path.is_none(), std::cmp::Reverse(rec.last_played_at));
+                if best.as_ref().is_none_or(|(br, hit)| {
+                    score < (*br, !hit.local_cached, std::cmp::Reverse(hit.last_played_at))
+                }) {
+                    let matched_variant = matched_variant.map(str::to_owned);
+                    let mut hit = record_to_hit(rec);
+                    hit.matched_variant = matched_variant;
+                    best = Some((r, hit));
                 }
             }
         }
 
-        Ok(best.map(|(_, _, _, rec)| record_to_hit(rec)))
+        Ok(best.map(|(_, hit)| hit))
     }
+}
+
+/// 0 = canonical ID or subject, 1 = preferred language alias, 2 = other alias or title.
+/// Never use descriptive tags as a pack identity.
+fn pack_name_rank(rec: &PackRecord, query: &str, slug: &str, lang: Option<&str>) -> Option<u8> {
+    if (!slug.is_empty() && rec.canonical_id == slug)
+        || exact_phrase_eq(query, &normalize_exact_phrase(&rec.subject))
+    {
+        return Some(0);
+    }
+    let multiword = rec.subject.split_whitespace().count() > 1;
+    [
+        ("en", &rec.aliases_en),
+        ("he", &rec.aliases_he),
+        ("ru", &rec.aliases_ru),
+    ]
+    .into_iter()
+    .filter(|(_, aliases)| alias_field_exact_match(aliases, query, multiword))
+    .map(|(code, _)| if lang == Some(code) { 1 } else { 2 })
+    .min()
+    .or_else(|| exact_phrase_eq(query, &normalize_exact_phrase(&rec.title)).then_some(2))
+}
+
+/// Consume a whole label and, if present, a whole name of this same pack.
+fn subject_variant<'a>(rec: &'a PackRecord, query: &str) -> Option<&'a str> {
+    variant_labels(&rec.variant_labels).find(|label| {
+        let label = normalize_exact_phrase(label);
+        if label.is_empty() {
+            return false;
+        }
+        if query == label {
+            return true;
+        }
+        let base = query
+            .strip_prefix(&label)
+            .and_then(|s| s.strip_prefix(' '))
+            .or_else(|| query.strip_suffix(&label).and_then(|s| s.strip_suffix(' ')));
+        base.is_some_and(|base| {
+            pack_name_rank(rec, base, &crate::state::normalize_subject(base), None).is_some()
+        })
+    })
+}
+
+fn variant_labels(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split([',', ';']).map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn pack_dir_has_real_media(packs_dir: &Path, rec: &PackRecord) -> bool {
@@ -1810,13 +1840,7 @@ fn ensure_v3_columns(conn: &Connection) -> Result<(), String> {
 }
 
 fn record_to_hit(r: PackRecord) -> PackSearchHit {
-    let variant_labels: Vec<String> = r
-        .variant_labels
-        .split([',', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
+    let variant_labels = variant_labels(&r.variant_labels).map(String::from).collect();
     PackSearchHit {
         canonical_id: r.canonical_id,
         subject: r.subject,
@@ -1828,6 +1852,7 @@ fn record_to_hit(r: PackRecord) -> PackSearchHit {
         },
         qualifier: (!r.qualifier.is_empty()).then_some(r.qualifier),
         variant_labels,
+        matched_variant: None,
         duration_ms: r.duration_ms,
         play_count: r.play_count,
         created_at_unix: r.created_at_unix,
@@ -2007,6 +2032,75 @@ mod tests {
         let hit = idx.search("underwater", 5).unwrap().matches.remove(0);
         assert!(!hit.local_cached);
         assert!(hit.archived);
+    }
+
+    #[test]
+    fn play_matches_whole_photo_labels_only_on_the_requested_pack() {
+        let idx = PackIndex::open_in_memory().unwrap();
+        let (aliases_en, aliases_he, aliases_ru) = multilingual_aliases_for("dog");
+        idx.upsert(&PackRecord {
+            canonical_id: "dog".into(),
+            subject: "dog".into(),
+            title: "Dog".into(),
+            aliases_en,
+            aliases_he,
+            aliases_ru,
+            tags: "poodle".into(),
+            variant_labels: "Border Collie, Golden Retriever, Yellow Labrador, Golden Retriever; גולדן רטריבר; Чёрный терьер".into(),
+            local_path: Some("packs/dog".into()),
+            ..Default::default()
+        }).unwrap();
+        for (subject, qualifier, label) in [
+            ("golden retriever", None, "Golden Retriever"),
+            ("dog", Some("GOLDEN-RETRIEVER"), "Golden Retriever"),
+            ("golden retriever dog", None, "Golden Retriever"),
+            ("dog golden retriever", None, "Golden Retriever"),
+            ("הכלב", Some("golden retriever"), "Golden Retriever"),
+            ("כלב golden retriever", None, "Golden Retriever"),
+            ("golden retriever собака", None, "Golden Retriever"),
+            ("собака", Some("черный терьер"), "Чёрный терьер"),
+            ("גולדן רטריבר", None, "גולדן רטריבר"),
+        ] {
+            let hit = idx.resolve_for_play_for_lang(subject, qualifier, Some("he")).unwrap().unwrap();
+            assert_eq!(hit.canonical_id, "dog");
+            assert_eq!(hit.matched_variant.as_deref(), Some(label));
+            assert!(hit.qualifier.is_none());
+        }
+        assert!(idx.resolve_for_play("dog", None).unwrap().unwrap().matched_variant.is_none());
+
+        for id in ["tiger", "bear"] {
+            idx.upsert(&PackRecord {
+                canonical_id: id.into(),
+                subject: id.into(),
+                local_path: Some(format!("packs/{id}")),
+                ..Default::default()
+            }).unwrap();
+        }
+        for (subject, qualifier) in [
+            ("dog", Some("poodle")),
+            ("dog", Some("retriever")),
+            ("dog", Some("golden retriever puppy")),
+            ("lion", Some("golden retriever")),
+            ("poodle", None),
+            ("collie golden", None),
+            ("golden retriever gate", None),
+            ("tiger gate", None),
+            ("sea lion", None),
+            ("teddy bear", None),
+        ] {
+            assert!(idx.resolve_sound_request(subject, qualifier, None).unwrap().is_none(),
+                "unexpected hit for {subject} {qualifier:?}");
+        }
+
+        idx.upsert(&PackRecord {
+            canonical_id: "golden-retriever".into(),
+            subject: "golden retriever".into(),
+            local_path: Some("packs/golden-retriever".into()),
+            ..Default::default()
+        }).unwrap();
+        let exact = idx.resolve_for_play("golden retriever", None).unwrap().unwrap();
+        assert_eq!(exact.canonical_id, "golden-retriever");
+        assert!(exact.matched_variant.is_none());
     }
 
     #[test]

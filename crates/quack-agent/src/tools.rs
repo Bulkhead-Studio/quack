@@ -42,7 +42,7 @@ use crate::family_link::{
 };
 use crate::jobs::{JobRegistry, JobStatus};
 use crate::music::{MusicConfig, MusicService, MusicTransportAction};
-use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for};
+use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for, normalize_exact_phrase};
 use crate::youtube::YouTubeService;
 use crate::policy::{CallerPrincipal, Gate, QuackToolContext, SafetyConfig, build_policy_manager};
 use crate::prompt::{HouseholdMemory, PromptAssembler, PromptContextSnapshot};
@@ -3384,6 +3384,64 @@ impl FunctionToolSchemaExt for FunctionTool {
     }
 }
 
+fn variant_image_indices(entry: &SoundPackEntry, label: &str) -> Vec<usize> {
+    let want = normalize_exact_phrase(label);
+    entry
+        .images
+        .iter()
+        .enumerate()
+        .filter_map(|(i, img)| {
+            let have = img.variant_label.as_deref()?;
+            (!want.is_empty() && !img.path.trim().is_empty() && normalize_exact_phrase(have) == want)
+                .then_some(i)
+        })
+        .collect()
+}
+
+// Keep untrusted photo metadata out of spoken titles unless it is a short noun phrase.
+fn spoken_variant_label(label: &str) -> bool {
+    label.chars().count() <= 32
+        && label.split_whitespace().count() <= 4
+        && label.chars().any(char::is_alphabetic)
+        && label.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '’' | '׳'))
+        && !crate::voice::tool_speech::ToolSpeech::rejects_complete(label)
+}
+
+fn catalog_sound_request<'a>(
+    sounds: &SoundsCatalog,
+    subject: &'a str,
+    qualifier: Option<&'a str>,
+) -> Option<(SoundPackEntry, Option<&'a str>)> {
+    let Some(q) = qualifier else {
+        return sounds.find_pack_by_variant_label(subject)
+            .map(|(entry, _)| (entry, Some(subject)))
+            .or_else(|| sounds.find_pack(subject, None).map(|entry| (entry, None)));
+    };
+    let entry = sounds.find_pack(subject, Some(q))?;
+    let want = normalize_exact_phrase(q);
+    if want.is_empty() {
+        return None;
+    }
+    if entry.qualifier.as_deref().is_some_and(|v| normalize_exact_phrase(v) == want) {
+        return Some((entry, None));
+    }
+    let base = normalize_exact_phrase(subject);
+    let forward = format!("{base} {want}");
+    let reverse = format!("{want} {base}");
+    let names: Vec<_> = [&entry.id, &entry.subject, &entry.title]
+        .into_iter()
+        .chain(entry.titles.values())
+        .map(|name| normalize_exact_phrase(name))
+        .collect();
+    if names.contains(&want) || names.contains(&forward) || names.contains(&reverse) {
+        return Some((entry, None));
+    }
+    if names.contains(&base) && !variant_image_indices(&entry, q).is_empty() {
+        return Some((entry, Some(q)));
+    }
+    None
+}
+
 fn parse_focus_mode(value: &Value) -> AdkResult<FocusMode> {
     value.as_str().and_then(FocusMode::from_str_loose)
         .ok_or_else(|| tool_err("Focus mode must be off, do_not_disturb, or sleep"))
@@ -4977,7 +5035,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .get("subject")
                         .and_then(Value::as_str)
                         .ok_or_else(|| tool_err("sounds.play requires subject"))?;
-                    let qualifier = args.get("qualifier").and_then(Value::as_str);
+                    let qualifier = args.get("qualifier").and_then(Value::as_str)
+                        .map(str::trim).filter(|q| !q.is_empty());
                     let ambient_bed = args
                         .get("ambient_bed")
                         .and_then(Value::as_str)
@@ -5035,6 +5094,71 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let presentation_id = c.sessions.begin_presentation();
                     let now_ts = Utc::now().timestamp().max(0) as u64;
 
+                    let play_entry = |entry: SoundPackEntry, variant: Option<&str>, rehydrated: bool|
+                        -> Result<Value, String> {
+                        // Keep the full gallery so the path, crop, provenance and image index
+                        // all describe the same catalog photo. A stale label is not a bad pack.
+                        let indices = variant.map(|label| {
+                            let mut indices = variant_image_indices(&entry, label);
+                            indices.retain(|&i| {
+                                let path = Path::new(&entry.images[i].path);
+                                (!strict_disk && !path.is_absolute()) || path.is_file()
+                            });
+                            indices
+                        });
+                        if indices.as_ref().is_some_and(Vec::is_empty) {
+                            log::warn!(event = "sounds_variant_photo_missing"; "no matching photo");
+                            return Ok(json!({
+                                "status": "cache_miss", "cache_hit": false, "rehydrated": rehydrated,
+                                "reason": "variant_photo_missing", "canonical_id": entry.id,
+                                "reply_lang": lang, "presentation_id": presentation_id,
+                            }));
+                        }
+                        let result = c.commit_sound_over_youtube_opt(true, || {
+                            // Read the previous image under the same lock as the commit so
+                            // concurrent repeats advance once each, including wraparound.
+                            let forced = indices.as_ref().map(|matches| {
+                                c.sounds.active().filter(|p| p.pack_id == entry.id)
+                                    .and_then(|p| matches.iter().copied().find(|&i| i > p.image_index))
+                                    .unwrap_or(matches[0])
+                            });
+                            c.sounds.play_pack_entry_with_image_if(
+                                presentation_id, entry, &lang, &parent_surface, strict_disk, forced,
+                                || !rehydrated || (c.sessions.current_presentation_id() == presentation_id
+                                    && !c.media_stop_requested.load(Ordering::Acquire)),
+                            )
+                        })?;
+                        let Some(mut pres) = result else {
+                            return Ok(json!({
+                                "status": "superseded", "cache_hit": false, "rehydrated": true,
+                                "regenerated": false, "reply_lang": lang,
+                            }));
+                        };
+                        attach_ambient_bed(&c, &mut pres);
+                        if !rehydrated {
+                            let _ = c.pack_index.mark_played(&pres.pack_id, now_ts);
+                        }
+                        let mut receipt = json!({
+                            "status": "playing", "cache_hit": !rehydrated, "rehydrated": rehydrated,
+                            "regenerated": false, "reply_lang": lang, "ambient_bed": pres.ambient_bed,
+                        });
+                        if variant.is_some() && let Some(label) = pres.variant_label.as_deref() {
+                            log::info!(event = "sounds_variant_matched", image_index = pres.image_index;
+                                "selected requested sound photo");
+                            receipt["variant_matched"] = json!(true);
+                            receipt["matched_variant"] = json!(label);
+                            receipt["variant"] = json!(label);
+                            // The voice bridge derives its lead-in from titles[reply_lang].
+                            // Project only the receipt, preserving localized library titles.
+                            if spoken_variant_label(label) {
+                                pres.title = label.to_owned();
+                                pres.titles.insert(lang.clone(), label.to_owned());
+                            }
+                        }
+                        receipt["presentation"] = json!(pres);
+                        Ok(receipt)
+                    };
+
                     let index_hit = c.pack_index
                         .resolve_sound_request(subject, qualifier, Some(&lang))
                         .map_err(tool_err)?;
@@ -5054,28 +5178,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             });
 
                             if let Some(entry) = entry {
-                                match c.commit_sound_over_youtube(true, || {
-                                    c.sounds.play_pack_entry_with_options(
-                                        presentation_id,
-                                        entry,
-                                        &lang,
-                                        &parent_surface,
-                                        strict_disk,
-                                    )
-                                }) {
-                                    Ok(mut pres) => {
-                                        attach_ambient_bed(&c, &mut pres);
-                                        let _ = c.pack_index.mark_played(&hit.canonical_id, now_ts);
-                                        return Ok(json!({
-                                            "status": "playing",
-                                            "cache_hit": true,
-                                            "rehydrated": false,
-                                            "regenerated": false,
-                                            "reply_lang": lang,
-                                            "ambient_bed": pres.ambient_bed,
-                                            "presentation": pres,
-                                        }));
-                                    }
+                                match play_entry(entry, hit.matched_variant.as_deref(), false) {
+                                    Ok(receipt) => return Ok(receipt),
                                     Err(_) => {
                                         // Stale/phantom entry missing media on disk — purge and fall through to cache_miss!
                                         c.sounds.remove_pack(&hit.canonical_id);
@@ -5099,45 +5203,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         .sounds
                                         .get_pack(&manifest.id)
                                         .or_else(|| SoundPackEntry::from_pack_dir(&dest).ok());
-                                    if let Some(entry) = entry {
-                                        let check_rehydrate_owner = || {
-                                            c.sessions.current_presentation_id() == presentation_id
-                                                && !c.media_stop_requested.load(Ordering::Acquire)
-                                        };
-                                        match c.commit_sound_over_youtube_opt(true, || {
-                                            c.sounds.play_pack_entry_with_image_if(
-                                                presentation_id,
-                                                entry,
-                                                &lang,
-                                                &parent_surface,
-                                                strict_disk,
-                                                None,
-                                                check_rehydrate_owner,
-                                            )
-                                        }) {
-                                            Ok(Some(mut pres)) => {
-                                                attach_ambient_bed(&c, &mut pres);
-                                                return Ok(json!({
-                                                    "status": "playing",
-                                                    "cache_hit": false,
-                                                    "rehydrated": true,
-                                                    "regenerated": false,
-                                                    "reply_lang": lang,
-                                                    "ambient_bed": pres.ambient_bed,
-                                                    "presentation": pres,
-                                                }));
-                                            }
-                                            Ok(None) => {
-                                                return Ok(json!({
-                                                    "status": "superseded",
-                                                    "cache_hit": false,
-                                                    "rehydrated": true,
-                                                    "regenerated": false,
-                                                    "reply_lang": lang,
-                                                }));
-                                            }
-                                            Err(_) => {}
-                                        }
+                                    if let Some(entry) = entry
+                                        && let Ok(receipt) = play_entry(entry, hit.matched_variant.as_deref(), true)
+                                    {
+                                        return Ok(receipt);
                                     }
                                     return Ok(json!({
                                         "status": "cache_miss",
@@ -5188,62 +5257,14 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }
                     }
 
-                    // 1b. Exact `variant_label` photo jump (e.g. "golden retriever" -> dog pack photo index).
-                    if qualifier.is_none()
-                        && let Some((entry, img_idx)) = c.sounds.find_pack_by_variant_label(subject)
-                    {
+                    // Catalog-only entries may not yet be indexed. Never accept
+                    // find_pack's bare-subject fallback for an unknown qualifier.
+                    if let Some((entry, variant)) = catalog_sound_request(&c.sounds, subject, qualifier) {
                         let pack_id = entry.id.clone();
-                        if let Ok(mut pres) = c.commit_sound_over_youtube(true, || {
-                            c.sounds.play_pack_entry_with_image(
-                                presentation_id,
-                                entry,
-                                &lang,
-                                &parent_surface,
-                                strict_disk,
-                                Some(img_idx),
-                            )
-                        }) {
-                            attach_ambient_bed(&c, &mut pres);
-                            let _ = c.pack_index.mark_played(&pack_id, now_ts);
-                            return Ok(json!({
-                                "status": "playing",
-                                "cache_hit": true,
-                                "variant_matched": true,
-                                "rehydrated": false,
-                                "regenerated": false,
-                                "reply_lang": lang,
-                                "ambient_bed": pres.ambient_bed,
-                                "presentation": pres,
-                            }));
+                        if let Ok(receipt) = play_entry(entry, variant, false) {
+                            return Ok(receipt);
                         }
-                    }
-
-                    // 2. Fallback to direct in-memory catalog exact lookup (strict disk check enforced when active).
-                    if let Some(pack) = c.sounds.find_pack(subject, qualifier) {
-                        let pack_id = pack.id.clone();
-                        if let Ok(mut pres) = c.commit_sound_over_youtube(true, || {
-                            c.sounds.play_pack_entry_with_options(
-                                presentation_id,
-                                pack.clone(),
-                                &lang,
-                                &parent_surface,
-                                strict_disk,
-                            )
-                        }) {
-                            attach_ambient_bed(&c, &mut pres);
-                            let _ = c.pack_index.mark_played(&pack_id, now_ts);
-                            return Ok(json!({
-                                "status": "playing",
-                                "cache_hit": true,
-                                "rehydrated": false,
-                                "regenerated": false,
-                                "reply_lang": lang,
-                                "ambient_bed": pres.ambient_bed,
-                                "presentation": pres,
-                            }));
-                        } else {
-                            c.sounds.remove_pack(&pack.id);
-                        }
+                        c.sounds.remove_pack(&pack_id);
                     }
 
                     // 3. Model-first disambiguation via <2 ms SQLite FTS5:
@@ -5413,7 +5434,7 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             "type": "object",
             "properties": {
                 "subject": { "type": "string", "description": "Animal, vehicle, or object (e.g. duck, cat, dump truck)." },
-                "qualifier": { "type": "string", "description": "Optional variation (e.g. in a cave, underwater)." },
+                "qualifier": { "type": "string", "description": "Optional exact breed or variation (e.g. Golden Retriever for dog, in a cave, underwater)." },
                 "lang": { "type": "string", "description": "Optional language tag for localized display title (e.g. en, he, ru)." },
                 "ambient_bed": { "type": "string", "description": "Optional continuous ambient soundscape layered under the sound at -10 dB (e.g. rain, ocean, fireplace, brown_noise)." },
                 "parent_surface": { "type": "string", "description": "Origin surface to restore on sounds.close (e.g. sounds, clock)." },
@@ -16725,6 +16746,112 @@ mod tests {
         let np_after_ap = rt.ctx.music.now_playing();
         assert!(np_after_ap.playing);
         assert_eq!(np_after_ap.title, "AirPlay Takeover");
+    }
+
+    #[tokio::test]
+    async fn sounds_play_cycles_requested_photos_and_never_drops_a_missing_breed() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+        let labels = ["Border Collie", "Golden Retriever", "Yellow Labrador", "Golden Retriever"];
+        rt.ctx.sounds.register_pack(SoundPackEntry {
+            id: "dog".into(),
+            subject: "dog".into(),
+            title: "Dog".into(),
+            titles: BTreeMap::from([("en".into(), "Dog".into()), ("he".into(), "כלב".into())]),
+            visual_path: "packs/dog/photo_1.webp".into(),
+            images: labels.iter().enumerate().map(|(i, label)| {
+                let id = format!("photo_{}", i + 1);
+                crate::state::SoundImage {
+                    variant_label: Some((*label).into()),
+                    ..crate::state::SoundImage::new(id.clone(), format!("packs/dog/{id}.webp"))
+                }
+            }).collect(),
+            takes: vec![crate::state::SoundTake::new("bark", "packs/dog/bark.wav")],
+            ..Default::default()
+        });
+        rt.ctx.pack_index.upsert(&PackRecord {
+            canonical_id: "dog".into(),
+            subject: "dog".into(),
+            title: "Dog".into(),
+            aliases_he: "כלב".into(),
+            aliases_ru: "собака".into(),
+            variant_labels: labels.join(", "),
+            local_path: Some("packs/dog".into()),
+            ..Default::default()
+        }).unwrap();
+
+        for (mut args, index) in [
+            (json!({"subject":"golden retriever"}), 1),
+            (json!({"subject":"golden retriever"}), 3),
+            (json!({"subject":"dog","qualifier":"golden retriever"}), 1),
+            (json!({"subject":"dog","qualifier":"golden retriever"}), 3),
+            (json!({"subject":"dog golden retriever"}), 1),
+            (json!({"subject":"golden retriever dog"}), 3),
+            (json!({"subject":"כלב","qualifier":"Golden Retriever"}), 1),
+            (json!({"subject":"собака","qualifier":"Golden Retriever"}), 3),
+        ] {
+            args["lang"] = json!("he");
+            let res = rt.invoke(CallerPrincipal::FamilyVoice, "sounds.play", args).await;
+            assert!(res.ok, "{:?}", res.output);
+            assert_eq!(res.output["status"], "playing");
+            assert_eq!(res.output["cache_hit"], true);
+            assert_eq!(res.output["variant_matched"], true);
+            assert_eq!(res.output["matched_variant"], "Golden Retriever");
+            assert_eq!(res.output["variant"], "Golden Retriever");
+            let pres = &res.output["presentation"];
+            assert_eq!(pres["pack_id"], "dog");
+            assert_eq!(pres["image_index"], index);
+            assert_eq!(pres["image_count"], 4);
+            assert_eq!(pres["variant_label"], "Golden Retriever");
+            assert_eq!(pres["titles"]["he"], "Golden Retriever");
+            assert_eq!(crate::voice::extract_sound_lead_in_response("sounds.play", &res.output)
+                .as_deref(), Some("הנה Golden Retriever."));
+            let active = rt.ctx.sounds.active().unwrap();
+            assert_eq!(active.visual_path, format!("packs/dog/photo_{}.webp", index + 1));
+            assert_eq!(active.title, "כלב");
+        }
+
+        let previous = rt.ctx.sounds.active().unwrap().presentation_id;
+        for id in ["tiger", "bear"] {
+            rt.ctx.sounds.register_pack(SoundPackEntry {
+                id: id.into(), subject: id.into(), title: id.into(),
+                ..Default::default()
+            });
+            rt.ctx.pack_index.upsert(&PackRecord {
+                canonical_id: id.into(), subject: id.into(),
+                local_path: Some(format!("packs/{id}")),
+                ..Default::default()
+            }).unwrap();
+        }
+        for args in [
+            json!({"subject":"dog","qualifier":"poodle"}),
+            json!({"subject":"dog","qualifier":"golden"}),
+            json!({"subject":"lion","qualifier":"golden retriever"}),
+            json!({"subject":"poodle"}),
+            json!({"subject":"tiger gate"}),
+            json!({"subject":"sea lion"}),
+            json!({"subject":"teddy bear"}),
+        ] {
+            let res = rt.invoke(CallerPrincipal::FamilyVoice, "sounds.play", args).await;
+            assert!(res.ok, "{:?}", res.output);
+            assert!(matches!(res.output["status"].as_str(), Some("cache_miss" | "non_sound_subject")),
+                "{:?}", res.output);
+            assert_eq!(rt.ctx.sounds.active().unwrap().presentation_id, previous);
+        }
+
+        let mut stale = rt.ctx.sounds.get_pack("dog").unwrap();
+        stale.images.truncate(1);
+        rt.ctx.sounds.register_pack(stale);
+        let miss = rt.invoke(CallerPrincipal::FamilyVoice, "sounds.play",
+            json!({"subject":"golden retriever"})).await;
+        assert_eq!(miss.output["status"], "cache_miss");
+        assert_eq!(rt.ctx.sounds.active().unwrap().presentation_id, previous);
+        assert!(rt.ctx.pack_index.get("dog").unwrap().is_some());
+        let generic = rt.invoke(CallerPrincipal::FamilyVoice, "sounds.play",
+            json!({"subject":"dog", "lang":"en"})).await;
+        assert_eq!(generic.output["status"], "playing");
+        assert!(generic.output.get("variant_matched").is_none());
+        assert_eq!(generic.output["presentation"]["title"], "Dog");
     }
 
     #[tokio::test]
