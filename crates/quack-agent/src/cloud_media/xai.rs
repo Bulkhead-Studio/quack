@@ -260,7 +260,7 @@ impl VisualProvider for Images {
             bytes,
             extension: "jpg".into(),
             generated: true,
-            provenance: format!("xai-images:{MODEL}"),
+            provenance: crate::policy::GeneratedVisualSource::Xai.format_provenance(MODEL),
         })
     }
 }

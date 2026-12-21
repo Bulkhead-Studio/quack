@@ -730,7 +730,8 @@ impl HttpVisualProvider {
                     extension: "jpg".to_string(),
                     bytes,
                     generated: true,
-                    provenance: format!("openai-images:{model}"),
+                    provenance: crate::policy::GeneratedVisualSource::OpenAi
+                        .format_provenance(model),
                 })
             }
         }
@@ -1035,7 +1036,7 @@ impl HttpVisualProvider {
                 extension: "jpg".into(),
                 bytes,
                 generated: true,
-                provenance: format!("gemini-image:{model}"),
+                provenance: crate::policy::GeneratedVisualSource::Gemini.format_provenance(model),
             });
         }
     }

@@ -30,23 +30,19 @@ impl ImageProviderChoice {
 }
 
 pub(super) fn generator_service(name: &str) -> Option<&'static str> {
-    match name {
-        "gemini-image" | "gemini-image-fallback" => Some("gemini"),
-        "openai-images" => Some("openai-images"),
-        "xai-images" => Some("xai-images"),
-        _ => None,
+    if name == "gemini-image-fallback" {
+        return Some(crate::policy::GeneratedVisualSource::Gemini.service_id());
     }
+    crate::policy::GeneratedVisualSource::from_provenance_tag(name).map(|s| s.service_id())
 }
 
 pub(crate) fn generated_service(asset: &VisualAsset) -> Option<&'static str> {
     let (name, model) = asset.provenance.split_once(':')?;
-    if !asset.generated
-        || !matches!(name, "gemini-image" | "openai-images" | "xai-images")
-        || validate_model_segment(model).ok()? != model
-    {
+    let source = crate::policy::GeneratedVisualSource::from_provenance_tag(name)?;
+    if !asset.generated || validate_model_segment(model).ok()? != model {
         return None;
     }
-    generator_service(name)
+    Some(source.service_id())
 }
 
 /// A full endpoint override may name the primary model. Always route each fallback and

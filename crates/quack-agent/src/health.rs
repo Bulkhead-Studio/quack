@@ -196,6 +196,12 @@ pub struct HealthShaRollup {
     pub repeated_unprompted_reply_count: u64,
     #[serde(default)]
     pub tool_speech_blocked_count: u64,
+    #[serde(default)]
+    pub sound_intro_rejected_count: u64,
+    #[serde(default)]
+    pub pre_play_speech_suppressed_count: u64,
+    #[serde(default)]
+    pub stale_input_transcript_dropped_count: u64,
     pub out_of_household_asr_count: u64,
     pub empty_said_reply_count: u64,
     pub voice_sound_overlap_count: u64,
@@ -270,6 +276,12 @@ pub struct HealthScorecard {
     pub repeated_unprompted_reply_count: u64,
     #[serde(default)]
     pub tool_speech_blocked_count: u64,
+    #[serde(default)]
+    pub sound_intro_rejected_count: u64,
+    #[serde(default)]
+    pub pre_play_speech_suppressed_count: u64,
+    #[serde(default)]
+    pub stale_input_transcript_dropped_count: u64,
     pub out_of_household_asr_count: u64,
     pub empty_said_reply_count: u64,
     pub voice_sound_overlap_count: u64,
@@ -515,7 +527,21 @@ pub fn detect_duplicate_tts_phrase(output: &str) -> bool {
     }
 
     // 2. Flat word-stream repetition (catches missing punctuation between duplicated phrases).
-    let words = normalize_text_words(trimmed);
+    //    Track clause indices so adjacent 2-word repeats across a sentence boundary
+    //    (e.g. `"...in your calendar. Your calendar isn't linked..."`) do not false-positive,
+    //    while intra-clause duplicates (`"הנה ברווז הנה ברווז"`) and cross-clause stutters
+    //    (`"הנה כלב! כלב הנה כלב!"`, `n >= 3`) remain caught.
+    let mut words = Vec::new();
+    let mut word_clauses = Vec::new();
+    for (clause_idx, seg) in trimmed
+        .split(['.', '!', '?', ';', '\n', '…', '—', ':'])
+        .enumerate()
+    {
+        for w in normalize_text_words(seg) {
+            words.push(w);
+            word_clauses.push(clause_idx);
+        }
+    }
     if words.len() < 4 {
         return false;
     }
@@ -528,8 +554,12 @@ pub fn detect_duplicate_tts_phrase(output: &str) -> bool {
             if chars < 5 || is_natural_idiom_phrase(phrase) {
                 continue;
             }
-            // Adjacent repetition (`gap == 0`).
-            if words[i + n..i + 2 * n] == *phrase {
+            // Adjacent repetition (`gap == 0`): for short bigrams (`n == 2`), require both
+            // occurrences to fall inside the same clause so natural sentence-boundary
+            // anadiplosis does not trigger a false positive.
+            if words[i + n..i + 2 * n] == *phrase
+                && (n >= 3 || word_clauses[i] == word_clauses[i + 2 * n - 1])
+            {
                 return true;
             }
             // Near-adjacent repetition separated by 1 inserted stutter word (`gap == 1`):
@@ -1371,6 +1401,9 @@ fn compute_rollup(
     let mut duplicate_tts_count: u64 = 0;
     let mut repeated_unprompted_reply_count = 0;
     let mut tool_speech_blocked_count = 0;
+    let mut sound_intro_rejected_count = 0u64;
+    let mut pre_play_speech_suppressed_count = 0u64;
+    let mut stale_input_transcript_dropped_count = 0u64;
     let mut out_of_household_asr_count: u64 = 0;
     let mut empty_said_reply_count: u64 = 0;
     let mut voice_sound_overlap_count: u64 = 0;
@@ -1401,6 +1434,9 @@ fn compute_rollup(
     let mut duplicate_tts_turns = SampleTurns::default();
     let mut repeated_reply_turns = SampleTurns::default();
     let mut blocked_speech_turns = SampleTurns::default();
+    let mut sound_intro_rejected_turns = SampleTurns::default();
+    let mut pre_play_suppressed_turns = SampleTurns::default();
+    let mut stale_input_dropped_turns = SampleTurns::default();
     let mut ooh_asr_turns = SampleTurns::default();
     let mut empty_said_turns = SampleTurns::default();
     let mut overlap_turns = SampleTurns::default();
@@ -1459,6 +1495,19 @@ fn compute_rollup(
         if trace.tool_speech_blocked {
             tool_speech_blocked_count += 1;
             blocked_speech_turns.push(trace);
+        }
+        if trace.sound_intro_rejected {
+            sound_intro_rejected_count += 1;
+            sound_intro_rejected_turns.push(trace);
+        }
+        if trace.pre_play_speech_suppressed {
+            pre_play_speech_suppressed_count += 1;
+            pre_play_suppressed_turns.push(trace);
+        }
+        if trace.stale_input_transcript_dropped > 0 {
+            stale_input_transcript_dropped_count = stale_input_transcript_dropped_count
+                .saturating_add(u64::from(trace.stale_input_transcript_dropped));
+            stale_input_dropped_turns.push(trace);
         }
         if trace.repeated_unprompted_reply {
             repeated_unprompted_reply_count += 1;
@@ -1755,6 +1804,57 @@ fn compute_rollup(
             tool_speech_blocked_count,
             format!("{tool_speech_blocked_count} turn(s) contained tool syntax in provider speech"),
             blocked_speech_turns,
+        ));
+    }
+    if sound_intro_rejected_count >= 2 {
+        hard_violations.push(make_violation(
+            "sound_intro_rejected_repeated",
+            "hard",
+            sound_intro_rejected_count,
+            format!("{sound_intro_rejected_count} live Sound Pack introduction(s) failed content guard and were muted"),
+            sound_intro_rejected_turns,
+        ));
+    } else if sound_intro_rejected_count > 0 {
+        warnings.push(make_violation(
+            "sound_intro_rejected",
+            "warn",
+            sound_intro_rejected_count,
+            format!("{sound_intro_rejected_count} live Sound Pack introduction(s) failed content guard and were muted cleanly"),
+            sound_intro_rejected_turns,
+        ));
+    }
+    if pre_play_speech_suppressed_count >= 2 {
+        hard_violations.push(make_violation(
+            "pre_play_speech_suppressed_repeated",
+            "hard",
+            pre_play_speech_suppressed_count,
+            format!("{pre_play_speech_suppressed_count} turn(s) suppressed repeated pre-play speech before sounds.play"),
+            pre_play_suppressed_turns,
+        ));
+    } else if pre_play_speech_suppressed_count > 0 {
+        warnings.push(make_violation(
+            "pre_play_speech_suppressed",
+            "warn",
+            pre_play_speech_suppressed_count,
+            format!("{pre_play_speech_suppressed_count} turn(s) suppressed pre-play speech before sounds.play"),
+            pre_play_suppressed_turns,
+        ));
+    }
+    if stale_input_transcript_dropped_count >= 3 {
+        hard_violations.push(make_violation(
+            "stale_input_transcript_dropped_high",
+            "hard",
+            stale_input_transcript_dropped_count,
+            format!("{stale_input_transcript_dropped_count} stale/duplicate input transcription(s) dropped"),
+            stale_input_dropped_turns,
+        ));
+    } else if stale_input_transcript_dropped_count > 0 {
+        warnings.push(make_violation(
+            "stale_input_transcript_dropped",
+            "warn",
+            stale_input_transcript_dropped_count,
+            format!("{stale_input_transcript_dropped_count} stale/duplicate input transcription(s) dropped"),
+            stale_input_dropped_turns,
         ));
     }
     if repeated_unprompted_reply_count > 0 {
@@ -2099,6 +2199,9 @@ fn compute_rollup(
         duplicate_tts_count,
         repeated_unprompted_reply_count,
         tool_speech_blocked_count,
+        sound_intro_rejected_count,
+        pre_play_speech_suppressed_count,
+        stale_input_transcript_dropped_count,
         out_of_household_asr_count,
         empty_said_reply_count,
         voice_sound_overlap_count,
@@ -2218,6 +2321,9 @@ pub fn evaluate_health_window(
         duplicate_tts_count: overall.duplicate_tts_count,
         repeated_unprompted_reply_count: overall.repeated_unprompted_reply_count,
         tool_speech_blocked_count: overall.tool_speech_blocked_count,
+        sound_intro_rejected_count: overall.sound_intro_rejected_count,
+        pre_play_speech_suppressed_count: overall.pre_play_speech_suppressed_count,
+        stale_input_transcript_dropped_count: overall.stale_input_transcript_dropped_count,
         out_of_household_asr_count: overall.out_of_household_asr_count,
         empty_said_reply_count: overall.empty_said_reply_count,
         voice_sound_overlap_count: overall.voice_sound_overlap_count,
@@ -2314,6 +2420,21 @@ fn invariant_spec_for_code(code: &str) -> Value {
         "tool_speech_blocked" => json!({
             "metric": "tool_speech_blocked_count",
             "assertion": "tool_speech_blocked_count == 0",
+        }),
+        "sound_intro_rejected_repeated" => json!({
+            "metric": "sound_intro_rejected_count",
+            "assertion": "sound_intro_rejected_count < 2",
+            "max_allowed": 1,
+        }),
+        "pre_play_speech_suppressed_repeated" => json!({
+            "metric": "pre_play_speech_suppressed_count",
+            "assertion": "pre_play_speech_suppressed_count < 2",
+            "max_allowed": 1,
+        }),
+        "stale_input_transcript_dropped_high" => json!({
+            "metric": "stale_input_transcript_dropped_count",
+            "assertion": "stale_input_transcript_dropped_count < 3",
+            "max_allowed": 2,
         }),
         "repeated_unprompted_reply" => json!({
             "metric": "repeated_unprompted_reply_count",
@@ -3487,6 +3608,8 @@ mod tests {
         for natural in [
             "Got it! I got it set for 5 minutes.",
             "Good night! Have a good night.",
+            "I couldn't find any train departure in your calendar. Your calendar isn't linked either, so I can't check it for you.",
+            "The train leaves from platform two. Platform two is downstairs.",
         ] {
             assert!(
                 !detect_duplicate_tts_phrase(natural),
@@ -3496,6 +3619,7 @@ mod tests {
         for duplicate in [
             "הנה ברווז! הנה ברווז!",
             "הנה כלב! כלב הנה כלב!",
+            "Your calendar your calendar isn't linked.",
             "Turning on the kitchen light! Turning on the kitchen light now.",
             "Set a five minute timer. I set a five minute timer for you.",
         ] {
@@ -3663,5 +3787,45 @@ mod tests {
         assert_eq!(card.sound_pack_local_vad_barge_in_count, 1);
         assert_eq!(card.by_input_language["he"].sound_pack_local_vad_barge_in_count, 1);
         assert_eq!(card.by_input_language["en"].sound_pack_local_vad_barge_in_count, 0);
+    }
+
+    #[test]
+    fn sound_intro_rejections_pre_play_leaks_and_stale_asr_drops_graduate_from_warn_to_hard_fail() {
+        // Single transient event stays a warning.
+        let mut single = classed_turn(1, TranscriptClass::He);
+        single.trace.sound_intro_rejected = true;
+        single.trace.sound_intro_reject_reason = Some("stage_direction".into());
+        single.trace.pre_play_speech_suppressed = true;
+        single.trace.stale_input_transcript_dropped = 2;
+        let warn_card = evaluate_health_window(&[single.finish("ok")], &[], None, 1.0);
+        assert_eq!(warn_card.status, "warn");
+        assert!(warn_card.hard_violations.is_empty());
+        assert_eq!(warn_card.sound_intro_rejected_count, 1);
+        assert_eq!(warn_card.pre_play_speech_suppressed_count, 1);
+        assert_eq!(warn_card.stale_input_transcript_dropped_count, 2);
+
+        // Sustained field failures (matching live kitchen hardware traces) fail hard.
+        let mut t1 = classed_turn(10, TranscriptClass::He);
+        t1.trace.sound_intro_rejected = true;
+        t1.trace.sound_intro_reject_reason = Some("multi_sentence".into());
+        t1.trace.pre_play_speech_suppressed = true;
+        t1.trace.stale_input_transcript_dropped = 2;
+
+        let mut t2 = classed_turn(11, TranscriptClass::Ru);
+        t2.trace.sound_intro_rejected = true;
+        t2.trace.sound_intro_reject_reason = Some("stage_direction".into());
+        t2.trace.pre_play_speech_suppressed = true;
+        t2.trace.stale_input_transcript_dropped = 1;
+
+        let fail_card = evaluate_health_window(&[t1.finish("ok"), t2.finish("ok")], &[], None, 1.0);
+        assert_eq!(fail_card.status, "fail");
+        let hard_codes: Vec<&str> = fail_card
+            .hard_violations
+            .iter()
+            .map(|v| v.code.as_str())
+            .collect();
+        assert!(hard_codes.contains(&"sound_intro_rejected_repeated"), "{hard_codes:?}");
+        assert!(hard_codes.contains(&"pre_play_speech_suppressed_repeated"), "{hard_codes:?}");
+        assert!(hard_codes.contains(&"stale_input_transcript_dropped_high"), "{hard_codes:?}");
     }
 }

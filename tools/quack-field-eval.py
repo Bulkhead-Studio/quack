@@ -326,21 +326,24 @@ def issues(t):
                 "audio_chunks_post_tool", "voice_sound_overlap_ms", "mic_open_during_sound_ms",
                 "first_audio_ms", "tool_call_ms", "tool_done_ms", "tool_buffer_wait_ms", "barge_in_ms", "end_of_speech_ms",
                 "local_vad_eos_ms", "server_vad_eos_ms", "eos_drag_ms", "ws_ready_ms", "recognition_wait_ms",
-                "local_lookup_ms"):
+                "local_lookup_ms", "stale_input_transcript_dropped"):
         value = t.get(key)
         if value is not None and (type(value) is not int or not 0 <= value < 2**64):
             raise ValueError
     for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "wedged_resume_triggered",
                 "saw_input_transcript", "unrecognized_reply_blocked", "device_prompt", "tool_speech_blocked",
+                "sound_intro_rejected", "pre_play_speech_suppressed",
                 "sound_pack_barge_in", "home_retry_blocked", "sound_followup_corrected"):
         if type(t.get(key, False)) is not bool:
             raise ValueError
     c["pcm_dropped_total"] = t.get("dropped_pcm_frames", 0)
     c["premature_turn_complete"] = t.get("premature_turn_complete_count", 0)
+    c["stale_input_transcript_dropped"] = t.get("stale_input_transcript_dropped", 0)
     for key in ("voice_sound_overlap", "mic_open_during_sound"):
         if t.get(key + "_ms"):
             c[key] = 1
-    for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "tool_speech_blocked"):
+    for key in ("local_barge_in_retracted", "repeated_unprompted_reply", "duplicate_tts_phrase", "tool_speech_blocked",
+                "sound_intro_rejected", "pre_play_speech_suppressed"):
         if t.get(key):
             c[key] = 1
     if t.get("wedged_resume_triggered") or "wedged" in (t.get("resume_fallback_reason") or "").lower():
@@ -462,7 +465,8 @@ def choose_scene(turn, counters):
         return 5, f"kitchen-{lang}"
     if "music.play" in tools:
         return 4, f"music-{lang}"
-    if tools & SOUNDS or counters.keys() & {"duplicate_tts_phrase", "voice_sound_overlap"}:
+    if tools & SOUNDS or counters.keys() & {"duplicate_tts_phrase", "voice_sound_overlap",
+                                           "sound_intro_rejected", "pre_play_speech_suppressed"}:
         return 4, f"sounds-{lang}"
     if "reply_language_mismatch" in counters:
         previous = {"he":"en", "ru":"he", "en":"ru"}
@@ -1037,6 +1041,17 @@ def self_test():
     check.assertEqual(issues(dict(spoken, tools=[dict(sound, status="ambiguous-miss")])), {})
     check.assertEqual(issues(dict(spoken, tools=[dict(tool="clock.now", ok=True)])),
                       {"query_pre_post_speech": 1})
+    intro_bad = dict(base, sound_intro_rejected=True, pre_play_speech_suppressed=True,
+                     stale_input_transcript_dropped=2)
+    check.assertEqual(issues(intro_bad), {
+        "sound_intro_rejected": 1, "pre_play_speech_suppressed": 1, "stale_input_transcript_dropped": 2,
+    })
+    check.assertEqual(choose_scene(dict(intro_bad, input_transcript_class="he"), issues(intro_bad)),
+                      (4, "sounds-he"))
+    with check.assertRaises(ValueError):
+        issues(dict(base, sound_intro_rejected="PRIVATE"))
+    with check.assertRaises(ValueError):
+        issues(dict(base, stale_input_transcript_dropped=-1))
     early = dict(base, voice_model_id=clean, status="interrupted", first_audio_ms=100,
                  barge_in_source="local_vad", barge_in_ms=2099)
     for n, expected in ((2, 0), (3, 3)):

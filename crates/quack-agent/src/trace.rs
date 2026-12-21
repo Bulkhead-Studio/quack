@@ -339,6 +339,18 @@ pub struct TurnTrace {
     /// Detected function-call syntax in the spoken channel. No tools or text retained.
     #[serde(default)]
     pub tool_speech_blocked: bool,
+    /// Live Sound Pack introduction rejected by deterministic caption/bounds guard.
+    #[serde(default)]
+    pub sound_intro_rejected: bool,
+    /// Closed zero-PII reason tag when `sound_intro_rejected` is true (never stores text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_intro_reject_reason: Option<String>,
+    /// Pre-play speech emitted after `sounds` lookup before `sounds.play` was suppressed.
+    #[serde(default)]
+    pub pre_play_speech_suppressed: bool,
+    /// Count of stale/duplicate input transcriptions dropped during this turn.
+    #[serde(default)]
+    pub stale_input_transcript_dropped: u16,
     /// A repeated home command was stopped before a second dispatch. No entity ID is stored.
     #[serde(default)]
     pub home_retry_blocked: bool,
@@ -618,6 +630,10 @@ impl ActiveTurnTimer {
                 recognition_wait_ms: None,
                 unrecognized_reply_blocked: false,
                 tool_speech_blocked: false,
+                sound_intro_rejected: false,
+                sound_intro_reject_reason: None,
+                pre_play_speech_suppressed: false,
+                stale_input_transcript_dropped: 0,
                 home_retry_blocked: false,
                 sound_followup_corrected: false,
                 room_response_filter: None,

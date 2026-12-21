@@ -2953,6 +2953,20 @@ impl QuackApplianceController {
                             .map_or(wait_ms, |prev| prev.max(wait_ms)),
                     );
                 }
+                if let Some(reason) = session.take_sound_intro_rejection() {
+                    timer.trace.sound_intro_rejected = true;
+                    timer.trace.sound_intro_reject_reason = Some(reason.to_string());
+                }
+                if session.take_pre_play_speech_suppressed() {
+                    timer.trace.pre_play_speech_suppressed = true;
+                }
+                let stale_drops = session.take_stale_input_transcript_dropped();
+                if stale_drops > 0 {
+                    timer.trace.stale_input_transcript_dropped = timer
+                        .trace
+                        .stale_input_transcript_dropped
+                        .saturating_add(stale_drops);
+                }
                 usage.add(&std::mem::take(step));
                 if !usage.is_empty() {
                     let taken = std::mem::take(usage);

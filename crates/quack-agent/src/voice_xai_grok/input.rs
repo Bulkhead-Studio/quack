@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 const MAX_TRACKED_INPUT_ITEMS: usize = 64;
 const MAX_ITEM_BYTES: usize = 256;
+/// Bound incremental ASR completion revisions delivered for the same active `item_id`.
+const MAX_DELIVERED_REVISIONS: u8 = 8;
 /// Grace window after `speech_stopped`/`committed` when no provider response output has arrived.
 const EARLY_FINAL_FALLBACK_DELAY: Duration = Duration::from_millis(1500);
 /// Short post-endpoint grace for genuine ASR revisions when provider response output already
@@ -39,6 +41,8 @@ struct Input {
     response_output_at: Option<Instant>,
     fallback_at: Option<Instant>,
     delivered: bool,
+    delivered_text: Option<String>,
+    revisions: u8,
     completed: bool,
     required: Evidence,
 }
@@ -220,12 +224,14 @@ impl GrokInputAsrState {
         let text = active.early_final.take()?;
         active.provisional = false;
         active.delivered = true;
+        active.delivered_text = Some(text.clone());
         Some(text)
     }
 
-    pub(super) fn finish_transcription(&mut self, _text: &str) {
+    pub(super) fn finish_transcription(&mut self, text: &str) {
         if let Some(active) = self.active.as_mut() {
             active.delivered = true;
+            active.delivered_text = Some(text.trim().to_owned());
             active.provisional = false;
             active.fallback_at = None;
             active.early_final = None;
@@ -368,10 +374,25 @@ impl GrokInputAsrState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn accept_transcription_completed(
         &mut self,
         id: Option<&str>,
     ) -> Result<(), RejectedFinal> {
+        self.accept_transcription_completed_text(id, "").map(|_| ())
+    }
+
+    /// Accept a `conversation.item.input_audio_transcription.completed` event.
+    /// Returns `Ok(false)` on first delivery, or `Ok(true)` when the provider emits a
+    /// strict progressive extension of the already-delivered transcript for the exact same
+    /// active `item_id` before the turn completes (e.g. `"And what sound does"` ->
+    /// `"And what sound does a bus make?"`). Identical duplicates, unrelated replacements
+    /// (`"Play a song"` -> `"Set a timer"`), post-turn repeats, and other items stay rejected.
+    pub(super) fn accept_transcription_completed_text(
+        &mut self,
+        id: Option<&str>,
+        text: &str,
+    ) -> Result<bool, RejectedFinal> {
         if self.after_interrupt.is_some() {
             return Err(RejectedFinal::Interrupted);
         }
@@ -390,6 +411,22 @@ impl GrokInputAsrState {
             return Err(RejectedFinal::OtherItem);
         }
         if active.delivered {
+            let trimmed = text.trim();
+            let same_named_item = id.is_some() && active.id.as_deref() == id;
+            let can_revise = same_named_item
+                && !active.completed
+                && !matches!(self.response, Response::Interrupted)
+                && active.revisions < MAX_DELIVERED_REVISIONS
+                && !trimmed.is_empty()
+                && active
+                    .delivered_text
+                    .as_deref()
+                    .is_some_and(|prev| is_same_item_transcript_extension(prev, trimmed));
+            if can_revise {
+                active.revisions = active.revisions.saturating_add(1);
+                active.transcribed = true;
+                return Ok(true);
+            }
             return Err(RejectedFinal::Delivered);
         }
         if active.transcribed && active.completed && !active.provisional {
@@ -406,7 +443,49 @@ impl GrokInputAsrState {
             _ => {}
         }
         active.transcribed = true;
-        Ok(())
+        Ok(false)
+    }
+}
+
+fn normalized_asr_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ('\u{0591}'..='\u{05C7}').contains(&ch) {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// True only when `next` strictly extends `prev` (appending words and/or completing a
+/// truncated final word) on the same provider `item_id`. Rejects identical duplicates,
+/// shrinkages, punctuation-only repeats, and disjoint commands.
+fn is_same_item_transcript_extension(prev: &str, next: &str) -> bool {
+    let prev_words = normalized_asr_words(prev);
+    let next_words = normalized_asr_words(next);
+    if prev_words.is_empty() || next_words.len() < prev_words.len() || next_words == prev_words {
+        return false;
+    }
+    let last_idx = prev_words.len() - 1;
+    if next_words[..last_idx] != prev_words[..last_idx] {
+        return false;
+    }
+    if next_words.len() > prev_words.len() {
+        next_words[last_idx].starts_with(&prev_words[last_idx])
+    } else {
+        next_words[last_idx].starts_with(&prev_words[last_idx])
+            && next_words[last_idx].len() > prev_words[last_idx].len()
     }
 }
 
@@ -715,5 +794,62 @@ mod tests {
         assert!(upd.boundary_at(Some("t4"), None, false, base + Duration::from_millis(20)));
         assert!(upd.fallback_at().is_none());
         assert!(upd.take_early_final().is_none());
+    }
+
+    #[test]
+    fn same_item_progressive_extensions_are_accepted_while_duplicates_and_disjoint_commands_stay_rejected() {
+        let mut s = GrokInputAsrState::default();
+        assert!(s.on_speech_started(Some("item_1"), false, false));
+        assert!(s.on_speech_stopped(Some("item_1")));
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("item_1"), "And what sound does"),
+            Ok(false)
+        );
+        s.finish_transcription("And what sound does");
+
+        // Identical or punctuation-only repeat stays rejected as Delivered.
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("item_1"), "And what sound does."),
+            Err(RejectedFinal::Delivered)
+        );
+        // Unrelated command on the same item_id stays rejected as Delivered.
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("item_1"), "Set a timer for five minutes"),
+            Err(RejectedFinal::Delivered)
+        );
+        // Other item_id stays rejected as OtherItem.
+        assert_eq!(
+            s.accept_transcription_completed_text(
+                Some("item_2"),
+                "And what sound does a bus make?"
+            ),
+            Err(RejectedFinal::OtherItem)
+        );
+
+        // Strict progressive extension on the same item_id is accepted before response.done.
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("item_1"), "And what sound does a tr"),
+            Ok(true)
+        );
+        s.finish_transcription("And what sound does a tr");
+        assert_eq!(
+            s.accept_transcription_completed_text(
+                Some("item_1"),
+                "And what sound does a tractor make?"
+            ),
+            Ok(true)
+        );
+        s.finish_transcription("And what sound does a tractor make?");
+
+        // Once the terminal response completes, late extensions are rejected.
+        s.on_response_created();
+        s.on_response_done(false, true);
+        assert_eq!(
+            s.accept_transcription_completed_text(
+                Some("item_1"),
+                "And what sound does a tractor make please?"
+            ),
+            Err(RejectedFinal::Delivered)
+        );
     }
 }

@@ -1532,6 +1532,49 @@ pub fn redact_live_context_text(raw: &str, max_chars: usize) -> String {
     sanitize_text(&scrubbed, max_chars)
 }
 
+/// Single source of truth for non-personal cloud-generated Sound Pack visual provenance tags.
+/// Every generated image provider MUST build its provenance string via
+/// [`GeneratedVisualSource::format_provenance`], and [`is_trusted_non_personal_visual_provenance`]
+/// automatically trusts every variant in [`GeneratedVisualSource::ALL`] so adding a new image
+/// provider cannot compile without declaring its remix provenance trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeneratedVisualSource {
+    Gemini,
+    OpenAi,
+    Xai,
+}
+
+impl GeneratedVisualSource {
+    pub const ALL: &'static [Self] = &[Self::Gemini, Self::OpenAi, Self::Xai];
+
+    pub const fn provenance_tag(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini-image",
+            Self::OpenAi => "openai-images",
+            Self::Xai => "xai-images",
+        }
+    }
+
+    pub const fn service_id(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::OpenAi => "openai-images",
+            Self::Xai => "xai-images",
+        }
+    }
+
+    pub fn from_provenance_tag(tag: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|source| source.provenance_tag() == tag)
+    }
+
+    pub fn format_provenance(self, model: &str) -> String {
+        format!("{}:{model}", self.provenance_tag())
+    }
+}
+
 /// Fail-closed check for trusted non-personal Sound Pack image provenance.
 ///
 /// Missing/empty provenance, personal/camera/upload/iCloud provenance, or unknown labels are
@@ -1560,6 +1603,15 @@ pub fn is_trusted_non_personal_visual_provenance(provenance: Option<&str>) -> bo
             return false;
         }
     }
+    if GeneratedVisualSource::ALL.iter().any(|source| {
+        let tag = source.provenance_tag();
+        low == tag
+            || low.starts_with(&format!("{tag}:"))
+            || low.starts_with(&format!("{tag}-"))
+            || low.starts_with(&format!("{tag}_"))
+    }) {
+        return true;
+    }
     [
         "gemini",
         "fixture",
@@ -1570,6 +1622,7 @@ pub fn is_trusted_non_personal_visual_provenance(provenance: Option<&str>) -> bo
         "unsplash",
         "pixabay",
         "openai",
+        "xai",
         "fal",
         "elevenlabs",
         "curated",
@@ -3054,8 +3107,22 @@ mod tests {
         std::fs::write(&ok_img, b"fakejpg").unwrap();
         std::fs::write(&personal_img, b"personaljpg").unwrap();
 
-        // Legitimate stock/generated sound pack passes (including openverse).
+        // Every typed GeneratedVisualSource variant must automatically pass remix provenance validation.
+        for source in GeneratedVisualSource::ALL {
+            let prov = source.format_provenance("model-v1");
+            assert!(
+                validate_remix_reference_path(&packs, &ok_img, Some(&prov)).is_ok(),
+                "GeneratedVisualSource::{source:?} ({prov}) must pass remix provenance lock"
+            );
+            assert_eq!(
+                GeneratedVisualSource::from_provenance_tag(source.provenance_tag()),
+                Some(*source)
+            );
+        }
+        // Legitimate stock/generated sound pack passes (including openverse and xai-images).
         assert!(validate_remix_reference_path(&packs, &ok_img, Some("gemini-image:v2")).is_ok());
+        assert!(validate_remix_reference_path(&packs, &ok_img, Some("xai-images:grok-imagine-image-2.0")).is_ok());
+        assert!(validate_remix_reference_path(&packs, &ok_img, Some("openai-images:gpt-image-1")).is_ok());
         assert!(validate_remix_reference_path(&packs, &ok_img, Some("wikimedia")).is_ok());
         assert!(validate_remix_reference_path(&packs, &ok_img, Some("openverse")).is_ok());
         assert!(is_non_personal_screen_surface_allowed("sounds", false));

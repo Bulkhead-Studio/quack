@@ -39,6 +39,47 @@ TURN_ERRORS = frozenset(("response_timeout", "turn_timeout", "pcm_send_failed", 
                          "provider_go_away", "transcript_limit", "skipped_depleted", "rate_limited",
                          "fixture_setup_failed", "interrupt_failed"))
 RECORDINGS = ("requested", "wrong_title", "wrong_artist", "wrong_version", "no_match")
+SOUND_INTRO_REASONS = frozenset((
+    "empty", "too_long", "multi_sentence", "repeated_word", "stage_direction",
+    "onomatopoeia", "signoff", "script_drift", "tool_speech",
+    "bounds_or_duplicate_part", "deadline_expired", "empty_or_odd_pcm", "incomplete_status",
+))
+SOUND_INTRO_REPEAT_EXEMPT = frozenset(("a", "an", "the", "of", "and", "de", "של", "את", "и"))
+SOUND_INTRO_STAGE_DIRECTIONS = frozenset((
+    "silence", "silent", "quiet", "quietly", "shh", "shhh", "hush", "mute", "muted",
+    "שתיקה", "שקט", "בשקט", "הקשבה", "השתקה", "ששש",
+    "тихо", "тишина", "молча", "молчание", "тсс",
+))
+SOUND_INTRO_ONOMATOPOEIA = frozenset((
+    "moo", "mooo", "moooo", "woof", "ruff", "arf", "meow", "mew", "oink", "bawk",
+    "baa", "baaa", "neigh", "hee", "haw", "rawr", "ribbit", "bzzz", "vroom", "toot",
+    "choo", "ooh", "aah", "ding", "dong",
+    "מו", "מוו", "מווו", "הב", "האו", "מיאו", "קוקוריקו", "גע", "אוינק",
+    "בהה", "ממה", "בזז", "ורום", "טוט", "דינג", "דונג", "קווה",
+    "му", "муу", "гав", "мяу", "хрю", "кукареку", "кря", "бе", "бее", "мее",
+    "иго", "ква", "жж", "жжж", "динь", "дон", "врум",
+))
+SOUND_INTRO_BANNED_SIGNOFFS = (
+    "enjoy", "playing now", "is playing", "sound is playing", "hope this",
+    "listening", "תהנו", "מתנגן עכשיו", "שימו לב",
+)
+
+
+def sound_intro_audio_valid(tokens):
+    """Audit rendered Sound Pack intro audio independently of provider captions."""
+    if not 1 <= len(tokens) <= 6:
+        return False
+    joined = " ".join(tokens)
+    if any(phrase in joined for phrase in SOUND_INTRO_BANNED_SIGNOFFS):
+        return False
+    counts = Counter()
+    for tok in tokens:
+        if tok in SOUND_INTRO_STAGE_DIRECTIONS or tok in SOUND_INTRO_ONOMATOPOEIA:
+            return False
+        counts[tok] += 1
+        if counts[tok] >= 3 or (counts[tok] >= 2 and tok not in SOUND_INTRO_REPEAT_EXEMPT):
+            return False
+    return True
 
 
 def summarize_call(call):
@@ -180,9 +221,16 @@ def spoken_target(case, lang, tokens):
     elif case.get("call") == "timer" and case.get("duration_secs") in (180, 240):
         options = (("3", "three", "שלוש", "לשלוש", "три") if case["duration_secs"] == 180
                    else ("4", "four", "ארבע", "לארבע", "четыре"))
-    elif case.get("call") == "sounds" and case.get("action") == ["play"]:
-        options = {"duck": ("duck", "ברווז", "утка"), "cat": ("cat", "חתול", "кошка", "кот"),
-                   "dog": ("dog", "כלב", "собака")}.get(case.get("query"), ())
+    elif case.get("call") == "sounds":
+        if not tokens:
+            return "no_recognition"
+        if not sound_intro_audio_valid(tokens):
+            return "bad_sound_intro_audio"
+        if case.get("action") == ["play"]:
+            options = {"duck": ("duck", "ברווז", "утка"), "cat": ("cat", "חתול", "кошка", "кот"),
+                       "dog": ("dog", "כלב", "собака")}.get(case.get("query"), ())
+        else:
+            return "target_heard"
     else:
         return "unscored"
     if not tokens:
@@ -275,6 +323,33 @@ def self_test():
         check.assertFalse(valid_turn({k:v for k,v in wire.items() if k != metric}))
     for layer in ("issues", "projected_issues"):
         check.assertIn("tool_speech", grade(case, dict(good, tool_speech=True), "en")[layer])
+        check.assertIn("bad_sound_intro", grade(case, dict(good, sound_intro_rejected=True), "en")[layer])
+        check.assertIn("pre_play_speech_suppressed", grade(case, dict(good, pre_play_speech_suppressed=True), "en")[layer])
+        check.assertIn("stale_input_transcript_dropped", grade(case, dict(good, stale_input_transcript_dropped=1), "en")[layer])
+    duck_case = dict(call="sounds", action=["play"], query="duck", reply="speech")
+    for good_intro, lang in (("Here's a duck!", "en"), ("הנה ברווז!", "he"), ("Вот утка!", "ru")):
+        check.assertEqual(spoken_target(duck_case, lang, words(good_intro)), "target_heard")
+    for bad_intro, lang in (
+        ("Here's a duck. Quack quack!", "en"),
+        ("Here's a duck. Silence.", "en"),
+        ("Here's a duck enjoy listening", "en"),
+        ("הנה ברווז שתיקה", "he"),
+        ("Вот утка тихо", "ru"),
+        ("Here's a duck moo", "en"),
+    ):
+        verdict = spoken_target(duck_case, lang, words(bad_intro))
+        check.assertEqual(verdict, "bad_sound_intro_audio", bad_intro)
+        check.assertIn("bad_sound_intro_audio", grade(duck_case, dict(good, checked_audio=verdict), lang)["issues"])
+    check.assertEqual(spoken_target(dict(call="sounds", action=["replay"], reply="speech"), "he", words("הנה שוב שתיקה")),
+                      "bad_sound_intro_audio")
+    check.assertEqual(spoken_target(dict(call="sounds", action=["replay"], reply="speech"), "he", words("הנה שוב")),
+                      "target_heard")
+    check.assertTrue(valid_turn(dict(wire, sound_intro_rejected=True, sound_intro_reject_reason="multi_sentence",
+                                     pre_play_speech_suppressed=True, stale_input_transcript_dropped=1)))
+    check.assertFalse(valid_turn(dict(wire, sound_intro_rejected="PRIVATE")))
+    check.assertFalse(valid_turn(dict(wire, sound_intro_reject_reason="PRIVATE")))
+    check.assertFalse(valid_turn(dict(wire, pre_play_speech_suppressed="PRIVATE")))
+    check.assertFalse(valid_turn(dict(wire, stale_input_transcript_dropped=-1)))
     check.assertEqual(grade(case, good, "en")["actions"][0]["duration_secs"], 180)
     second = dict(good["calls"][0], deduplicated=True)
     duplicate = grade(case, dict(good, calls=[*good["calls"], second], timer_state="running"), "en")
@@ -521,7 +596,12 @@ def valid_turn(turn):
         return False
     if any(type(turn.get(key)) is not bool for key in ("complete", "quiet", "held_back", "tool_speech", "device_prompt")):
         return False
-    for name in ("input_words", "input_finals", "last_input_text_ms"):
+    for key in ("sound_intro_rejected", "pre_play_speech_suppressed"):
+        if turn.get(key) is not None and type(turn[key]) is not bool:
+            return False
+    if turn.get("sound_intro_reject_reason") not in SOUND_INTRO_REASONS | {None}:
+        return False
+    for name in ("input_words", "input_finals", "last_input_text_ms", "stale_input_transcript_dropped"):
         if turn.get(name) is not None and (type(turn[name]) is not int or not 0 <= turn[name] <= 65536):
             return False
     for name in ("native_ms", "local_lookup_ms"):
@@ -619,6 +699,12 @@ def grade(case, result, lang, model="gpt-live-1.1-codex"):
     spoken = result["voiced_ms"] >= 60 and result["peak"] > 0
     if result.get("tool_speech"):
         issues.append("tool_speech")
+    if result.get("sound_intro_rejected"):
+        issues.append("bad_sound_intro")
+    if result.get("pre_play_speech_suppressed"):
+        issues.append("pre_play_speech_suppressed")
+    if (result.get("stale_input_transcript_dropped") or 0) > 0:
+        issues.append("stale_input_transcript_dropped")
     if result.get("error"):
         issues.append("transport_error")
     interrupt = case["reply"] == "interrupted"
@@ -687,7 +773,10 @@ def grade(case, result, lang, model="gpt-live-1.1-codex"):
             if calls[0].get("raw_selection") != "requested":
                 issues.append("wrong_recording")
     if case["reply"] == "speech":
-        if result.get("checked_audio") not in (None, "unscored", "target_heard"):
+        checked = result.get("checked_audio")
+        if checked == "bad_sound_intro_audio":
+            issues.append("bad_sound_intro_audio")
+        elif checked not in (None, "unscored", "target_heard"):
             issues.append("spoken_target_unverified")
         if not spoken or result["first_voiced_ms"] is None:
             issues.append("no_speech")
@@ -784,6 +873,11 @@ def grade(case, result, lang, model="gpt-live-1.1-codex"):
                 timer_changed=result.get("timer_changed"),
                 actions=[summarize_call(c) for c in calls], input_words=result.get("input_words"),
                 input_finals=result.get("input_finals"), device_prompt=result.get("device_prompt") is True,
+                sound_intro_rejected=result.get("sound_intro_rejected") is True,
+                sound_intro_reject_reason=(result.get("sound_intro_reject_reason")
+                                           if result.get("sound_intro_reject_reason") in SOUND_INTRO_REASONS else None),
+                pre_play_speech_suppressed=result.get("pre_play_speech_suppressed") is True,
+                stale_input_transcript_dropped=result.get("stale_input_transcript_dropped", 0),
                 last_text_ms=result["last_input_text_ms"] - start if result.get("last_input_text_ms") is not None else None,
                 admission=result["admission"], held_back=result["held_back"], selection=selection,
                 projected_issues=projected, projected_response_ms=ready,

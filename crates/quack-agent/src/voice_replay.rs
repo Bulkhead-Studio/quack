@@ -1684,6 +1684,14 @@ pub async fn replay(
         });
         report["local_lookup_ms"] = json!(capture.local_lookup_ms);
         report["timer_changed"] = json!(timers_before != timers.list());
+        let sound_intro_reject = session.take_sound_intro_rejection();
+        report["sound_intro_rejected"] = Value::Bool(sound_intro_reject.is_some());
+        if let Some(reason) = sound_intro_reject {
+            report["sound_intro_reject_reason"] = json!(reason);
+        }
+        report["pre_play_speech_suppressed"] = Value::Bool(session.take_pre_play_speech_suppressed());
+        report["stale_input_transcript_dropped"] =
+            json!(session.take_stale_input_transcript_dropped());
         capture.tool_speech.finish();
         report["tool_speech"] = Value::Bool(capture.tool_speech.blocked());
         turns.push(report);

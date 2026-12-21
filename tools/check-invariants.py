@@ -1776,6 +1776,144 @@ def check_voice_error_ws_reset_before_tls(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_no_voice_prompt_stage_direction_leak(root: pathlib.Path) -> list[str]:
+    """Forbid literal silence/stage-direction phrases inside active Sound Pack intro prompts.
+
+    Realtime voice models vocalize phrases like `"then stay silent"` or `"stop immediately"`
+    as a second spoken sentence (`"שתיקה."` / `"Тихо."`).
+    """
+    errs: list[str] = []
+    banned = (
+        ("then stay silent", "stage-direction phrase `then stay silent`"),
+        ("stay silent", "stage-direction phrase `stay silent`"),
+        ("stop immediately", "stage-direction phrase `stop immediately`"),
+        ("שתיקה", "Hebrew silence token `שתיקה`"),
+        ("тихо", "Russian silence token `тихо`"),
+    )
+
+    prompt_rs = root / "crates" / "quack-agent" / "src" / "prompt.rs"
+    if prompt_rs.is_file():
+        src = _read_rust_prod_code(prompt_rs)
+        const_m = re.search(
+            r'pub\s+const\s+DEFAULT_VOICE_RULES_MD\s*:\s*&str\s*=\s*(.*?);\s*\n',
+            src,
+            re.DOTALL,
+        )
+        if const_m:
+            block = const_m.group(1)
+            for line in block.splitlines():
+                if "Call `sounds`" in line or '`status:' in line or 'status: \\"playing\\"' in line:
+                    low = line.lower()
+                    for tok, label in banned:
+                        if tok in low:
+                            errs.append(
+                                f"crates/quack-agent/src/prompt.rs:{_line_of(src, const_m.start())}: "
+                                f"DEFAULT_VOICE_RULES_MD sound intro rule contains {label}; use positive single-phrase guidance instead"
+                            )
+
+    grok_rs = root / "crates" / "quack-agent" / "src" / "voice_xai_grok.rs"
+    if grok_rs.is_file():
+        src = _read_rust_prod_code(grok_rs)
+        fn_m = re.search(r"\bpub\s+fn\s+build_grok_voice_instructions\b[^{]*\{", src, re.DOTALL)
+        if fn_m:
+            extracted = _extract_rust_brace_block(src, fn_m.end() - 1)
+            if extracted:
+                body, _ = extracted
+                low = body.lower()
+                for tok, label in banned:
+                    if tok in low:
+                        errs.append(
+                            f"crates/quack-agent/src/voice_xai_grok.rs:{_line_of(src, fn_m.start())}: "
+                            f"build_grok_voice_instructions contains {label}; use positive single-phrase guidance instead"
+                        )
+
+    receipt_rs = root / "crates" / "quack-agent" / "src" / "voice_xai_grok" / "receipt.rs"
+    if receipt_rs.is_file():
+        src = _read_rust_prod_code(receipt_rs)
+        fn_m = re.search(r"\bfn\s+scoped_sound_intro_language_cue\b[^{]*\{", src, re.DOTALL)
+        if fn_m:
+            extracted = _extract_rust_brace_block(src, fn_m.end() - 1)
+            if extracted:
+                body, _ = extracted
+                low = body.lower()
+                for tok, label in banned:
+                    if tok in low:
+                        errs.append(
+                            f"crates/quack-agent/src/voice_xai_grok/receipt.rs:{_line_of(src, fn_m.start())}: "
+                            f"scoped_sound_intro_language_cue contains {label}"
+                        )
+    return errs
+
+
+def check_visual_provenance_allowlist_sync(root: pathlib.Path) -> list[str]:
+    """Ensure generated visual providers use typed GeneratedVisualSource and catalog tags match policy.rs."""
+    errs: list[str] = []
+    policy_rs = root / "crates" / "quack-agent" / "src" / "policy.rs"
+    if not policy_rs.is_file():
+        return errs
+    policy_src = _read_rust_prod_code(policy_rs)
+    fn_m = re.search(
+        r"\bpub\s+fn\s+is_trusted_non_personal_visual_provenance\b[^{]*\{",
+        policy_src,
+        re.DOTALL,
+    )
+    if not fn_m:
+        errs.append("crates/quack-agent/src/policy.rs: missing `is_trusted_non_personal_visual_provenance`")
+        return errs
+    extracted = _extract_rust_brace_block(policy_src, fn_m.end() - 1)
+    if not extracted:
+        return errs
+    body, _ = extracted
+    if "GeneratedVisualSource::ALL" not in body:
+        errs.append(
+            "crates/quack-agent/src/policy.rs: `is_trusted_non_personal_visual_provenance` must trust "
+            "`GeneratedVisualSource::ALL` so new generated image providers cannot drift out of sync"
+        )
+    # Extract the final allowlist array (the slice passed to `.iter().any(|prefix| ...)`).
+    arr_m = re.search(r"\[([^\]]+)\]\s*\.iter\(\)\s*\.any\(\s*\|prefix\|", body, re.DOTALL)
+    if not arr_m:
+        errs.append("crates/quack-agent/src/policy.rs: cannot locate visual provenance allowlist array")
+        return errs
+    allowlist = re.findall(r'"([a-z0-9_-]+)"', arr_m.group(1))
+
+    media_files: list[pathlib.Path] = []
+    cm_rs = root / "crates" / "quack-agent" / "src" / "cloud_media.rs"
+    if cm_rs.is_file():
+        media_files.append(cm_rs)
+    cm_dir = root / "crates" / "quack-agent" / "src" / "cloud_media"
+    if cm_dir.is_dir():
+        for p in sorted(cm_dir.glob("*.rs")):
+            if not p.name.endswith("_tests.rs") and p.name != "tests.rs":
+                media_files.append(p)
+
+    prov_re = re.compile(
+        r'provenance\s*:\s*(?:sanitize_media_provenance\(\s*&)?format!\(\s*"([a-z0-9-]+):'
+    )
+    for path in media_files:
+        src = _read_rust_prod_code(path)
+        rel = path.relative_to(root).as_posix()
+        for m in prov_re.finditer(src):
+            tag = m.group(1)
+            if tag.endswith("-image") or tag.endswith("-images"):
+                errs.append(
+                    f"{rel}:{_line_of(src, m.start())}: generated visual provenance `{tag}:` must use "
+                    "`crate::policy::GeneratedVisualSource::*::format_provenance(...)` instead of a raw string"
+                )
+                continue
+            if tag not in ("wikimedia-commons", "inaturalist"):
+                continue
+            accepted = any(
+                tag == p or tag.startswith(f"{p}-") or tag.startswith(f"{p}_")
+                for p in allowlist
+            )
+            if not accepted:
+                errs.append(
+                    f"{rel}:{_line_of(src, m.start())}: visual provenance prefix `{tag}:` is missing from "
+                    "`policy.rs::is_trusted_non_personal_visual_provenance` (breaks `sounds.remix`)"
+                )
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -1814,6 +1952,8 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("airplay_hls_v4l2_and_video_player_cache", check_airplay_hls_v4l2_and_video_player_cache),
     ("video_player_no_realtime_cond_wait", check_video_player_no_realtime_cond_wait),
     ("voice_error_ws_reset_before_tls", check_voice_error_ws_reset_before_tls),
+    ("no_voice_prompt_stage_direction_leak", check_no_voice_prompt_stage_direction_leak),
+    ("visual_provenance_allowlist_sync", check_visual_provenance_allowlist_sync),
 ]
 
 
@@ -2704,6 +2844,49 @@ def run_self_test() -> int:
                 '}\n',
             ),
         ),
+        (
+            "voice_prompt_clean_positive_intro",
+            check_no_voice_prompt_stage_direction_leak,
+            lambda r: (
+                _write_file(
+                    r / "crates/quack-agent/src/prompt.rs",
+                    'pub const DEFAULT_VOICE_RULES_MD: &str = "\\\n'
+                    '- Call `sounds` ONLY when asked. On `status: \\"playing\\"`, say one 2-5 word phrase; the device plays the real recording next.\\n\\\n'
+                    '- Use `music`; stay silent after playback actions.\\n";\n',
+                ),
+                _write_file(
+                    r / "crates/quack-agent/src/voice_xai_grok.rs",
+                    'pub fn build_grok_voice_instructions(base: &str) -> String {\n'
+                    '    format!("Say one brief 2-5 word phrase naming subject. {base}")\n'
+                    '}\n',
+                ),
+                _write_file(
+                    r / "crates/quack-agent/src/voice_xai_grok/receipt.rs",
+                    'fn scoped_sound_intro_language_cue(lang: Option<&str>) -> Option<&\'static str> {\n'
+                    '    let _ = lang;\n'
+                    '    Some("Say one short phrase.")\n'
+                    '}\n',
+                ),
+            ),
+        ),
+        (
+            "visual_provenance_allowlist_synced",
+            check_visual_provenance_allowlist_sync,
+            lambda r: (
+                _write_file(
+                    r / "crates/quack-agent/src/policy.rs",
+                    'pub fn is_trusted_non_personal_visual_provenance(p: Option<&str>) -> bool {\n'
+                    '    let low = p.unwrap_or("").to_lowercase();\n'
+                    '    if GeneratedVisualSource::ALL.iter().any(|s| low.starts_with(s.provenance_tag())) { return true; }\n'
+                    '    ["wikimedia", "inaturalist"].iter().any(|prefix| low.starts_with(&format!("{prefix}-")))\n'
+                    '}\n',
+                ),
+                _write_file(
+                    r / "crates/quack-agent/src/cloud_media/xai.rs",
+                    'struct A { provenance: String }\nfn f() -> A { A { provenance: crate::policy::GeneratedVisualSource::Xai.format_provenance("v2") } }\n',
+                ),
+            ),
+        ),
     ]
 
     for name, declaration in [
@@ -2755,6 +2938,58 @@ def run_self_test() -> int:
             check_no_embedded_tts_library,
             lambda r: _write_file(r / "crates/quack-agent/assets/spoken/clips.bin", "fake"),
             "retired local TTS clip library",
+        ),
+        (
+            "voice_prompt_stage_direction_leak_rules",
+            check_no_voice_prompt_stage_direction_leak,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/prompt.rs",
+                'pub const DEFAULT_VOICE_RULES_MD: &str = "\\\n'
+                '- Call `sounds` ONLY when asked. On `status: \\"playing\\"`, give an intro, then stay silent.\\n";\n',
+            ),
+            "stage-direction phrase `then stay silent`",
+        ),
+        (
+            "voice_prompt_stage_direction_leak_grok",
+            check_no_voice_prompt_stage_direction_leak,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/voice_xai_grok.rs",
+                'pub fn build_grok_voice_instructions(base: &str) -> String {\n'
+                '    format!("Give an intro then stop immediately. {base}")\n'
+                '}\n',
+            ),
+            "stage-direction phrase `stop immediately`",
+        ),
+        (
+            "visual_provenance_raw_generated_string_forbidden",
+            check_visual_provenance_allowlist_sync,
+            lambda r: (
+                _write_file(
+                    r / "crates/quack-agent/src/policy.rs",
+                    'pub fn is_trusted_non_personal_visual_provenance(p: Option<&str>) -> bool {\n'
+                    '    let low = p.unwrap_or("").to_lowercase();\n'
+                    '    if GeneratedVisualSource::ALL.iter().any(|s| low.starts_with(s.provenance_tag())) { return true; }\n'
+                    '    ["wikimedia"].iter().any(|prefix| low.starts_with(&format!("{prefix}-")))\n'
+                    '}\n',
+                ),
+                _write_file(
+                    r / "crates/quack-agent/src/cloud_media/xai.rs",
+                    'struct A { provenance: String }\nfn f() -> A { A { provenance: format!("xai-images:v2") } }\n',
+                ),
+            ),
+            "must use `crate::policy::GeneratedVisualSource::*::format_provenance(...)`",
+        ),
+        (
+            "visual_provenance_missing_typed_all_check",
+            check_visual_provenance_allowlist_sync,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                'pub fn is_trusted_non_personal_visual_provenance(p: Option<&str>) -> bool {\n'
+                '    let low = p.unwrap_or("").to_lowercase();\n'
+                '    ["gemini"].iter().any(|prefix| low.starts_with(&format!("{prefix}-")))\n'
+                '}\n',
+            ),
+            "must trust `GeneratedVisualSource::ALL`",
         ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:

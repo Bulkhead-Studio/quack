@@ -26,6 +26,20 @@ fn scoped_spoken_language_cue(lang: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Dedicated single-phrase cue for Sound Pack introductions: avoids irrelevant
+/// "numbers and times" phrasing and never mentions silence or stage directions.
+fn scoped_sound_intro_language_cue(lang: Option<&str>) -> Option<&'static str> {
+    let norm = lang
+        .map(crate::state::normalize_lang_tag)
+        .unwrap_or_default();
+    match norm.as_str() {
+        "he" => Some("אמור משפט קצר אחד של 2 עד 5 מילים בעברית בלבד."),
+        "ru" => Some("Скажи одну короткую фразу из 2–5 слов только по-русски."),
+        "en" => Some("Say one short 2-to-5 word phrase in English only."),
+        _ => None,
+    }
+}
+
 /// Sanitize a Sound Pack display title or variant label before exposing it to Grok.
 /// Enforces a tight noun-phrase allowlist (short length, <= 4 words, letters/digits/spaces/
 /// hyphens/apostrophes only, zero sentence punctuation, zero Unicode bidi/format chars, and
@@ -120,7 +134,7 @@ fn sound_intro_receipt(name: &str, data: &Value) -> Option<(String, Option<Strin
     {
         payload["variant"] = json!(variant);
     }
-    if let Some(cue) = scoped_spoken_language_cue(lang.as_deref()) {
+    if let Some(cue) = scoped_sound_intro_language_cue(lang.as_deref()) {
         payload["spoken_language"] = json!(cue);
     }
     Some((payload.to_string(), lang))
@@ -274,7 +288,10 @@ mod tests {
         assert_eq!(value["status"], "playing");
         assert_eq!(value["reply_lang"], "he");
         assert_eq!(value["subject"], "טיגריס");
-        assert!(value["spoken_language"].as_str().unwrap().contains("לתוצאה הזו"));
+        let cue = value["spoken_language"].as_str().unwrap();
+        assert!(cue.contains("בעברית"));
+        assert!(!cue.contains("שעות"));
+        assert!(!cue.contains("שתיקה"));
         assert!(!wire.contains("visual_path"));
         assert!(!wire.contains("clock_now"));
         assert!(value.get("presentation_id").is_none());

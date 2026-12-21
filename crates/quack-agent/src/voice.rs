@@ -784,6 +784,23 @@ pub trait VoiceSession: Send + Sync {
         None
     }
 
+    /// Drain the zero-PII rejection reason if a live Sound Pack introduction was blocked
+    /// during the finished turn (e.g. `"multi_sentence"`, `"onomatopoeia"`, `"stage_direction"`).
+    fn take_sound_intro_rejection(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Drain whether pre-play speech emitted before `sounds.play` (e.g. after `sounds.search`)
+    /// was suppressed during the finished turn.
+    fn take_pre_play_speech_suppressed(&self) -> bool {
+        false
+    }
+
+    /// Drain the count of dropped stale/duplicate input transcriptions during the finished turn.
+    fn take_stale_input_transcript_dropped(&self) -> u16 {
+        0
+    }
+
     fn backend_name(&self) -> &'static str;
     /// True when the provider transcribes user audio separately from response generation.
     /// These sessions can receive generated replies even when the room contained no words.

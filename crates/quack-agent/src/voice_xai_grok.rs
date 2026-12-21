@@ -203,7 +203,7 @@ GROK VOICE STYLE & TOOL DISCIPLINE:
 - Launching `canvas_show` automatically stops active music or media; never pair `media_stop` with `canvas_show`.
 - For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
 - Avoid sign-offs and filler such as \"Enjoy!\", \"תהנו!\" or \"שימו לב!\".
-- When a `sounds` result has a playing status, give one brief, warm, natural spoken introduction (about 2–6 words) in `reply_lang` right before the device plays the recording—naming `subject` naturally (and `variant` if present) and varying your phrasing rather than repeating a fixed script—then stop immediately so the recording plays next. Never imitate the sound, describe the picture, repeat the tool call, or speak JSON or tool details.";
+- For any requested sound, call `sounds(action=\"play\")` silently first with English `subject` (use `sounds(action=\"search\")` only for open browsing). When a `sounds` result has a playing status, say one brief, warm, natural 2–5 word phrase in `reply_lang` naming `subject` (and `variant` if present), varying your phrasing rather than repeating a fixed script, as a single phrase with no second sentence, no sign-off, and no sound imitation—the device plays the real recording next. Never describe the picture, repeat the tool call, or speak JSON or tool details.";
     let trimmed = base_instruction.trim();
     format!("{}\n\n{grok_discipline}\n\n{trimmed}", crate::prompt::LIVE_TURN_RULES)
 }
@@ -473,6 +473,87 @@ type WsSource = futures_util::stream::SplitStream<WsStream>;
 
 const MAX_RETIRED_RESPONSE_IDS: usize = 32;
 const MAX_RESPONSE_ID_BYTES: usize = 256;
+const PRE_PLAY_HOLD_MAX_WAIT: Duration = Duration::from_millis(1_500);
+
+fn is_sound_tool_name(name: &str) -> bool {
+    name == "sounds" || name.starts_with("sounds.")
+}
+
+fn is_sound_search_response(name: &str, resp_val: &Value) -> bool {
+    if name == "sounds.search" {
+        return true;
+    }
+    if name == "sounds" {
+        let status = resp_val.get("status").and_then(Value::as_str).unwrap_or("");
+        let is_playing = matches!(status, "playing" | "replaying" | "playing_alternate");
+        return !is_playing
+            && (resp_val.get("results").is_some()
+                || resp_val.get("matches").is_some()
+                || resp_val.get("candidates").is_some());
+    }
+    false
+}
+
+/// Bounded pre-play speech hold armed right after a non-playing `sounds` lookup (`search` /
+/// `candidates`) response. If Grok speaks before invoking `sounds(action="play")` in the same
+/// response (e.g. `"Вот пингвин."` + `sounds.play`), the held pre-play speech is dropped on
+/// `response.done` so only the post-play `sound::Introduction` speaks. Pure browse replies
+/// flush cleanly on `response.done` or at `PRE_PLAY_HOLD_MAX_WAIT`.
+#[derive(Debug)]
+struct PrePlaySpeechHold {
+    deadline: Instant,
+    events: Vec<VoiceEvent>,
+    pcm_bytes: usize,
+    transcript_chars: usize,
+}
+
+impl PrePlaySpeechHold {
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + PRE_PLAY_HOLD_MAX_WAIT,
+            events: Vec::new(),
+            pcm_bytes: 0,
+            transcript_chars: 0,
+        }
+    }
+
+    fn had_speech(&self) -> bool {
+        self.pcm_bytes > 0 || self.transcript_chars > 0
+    }
+
+    fn push(&mut self, ev: VoiceEvent) -> Result<(), Vec<VoiceEvent>> {
+        let now = Instant::now();
+        match &ev {
+            VoiceEvent::AudioPcm24k(pcm) => {
+                if now >= self.deadline || self.pcm_bytes + pcm.len() > sound::MAX_PCM_BYTES {
+                    let mut out = std::mem::take(&mut self.events);
+                    out.push(ev);
+                    return Err(out);
+                }
+                self.pcm_bytes += pcm.len();
+                self.events.push(ev);
+            }
+            VoiceEvent::OutputTranscript(text) => {
+                if now >= self.deadline {
+                    let mut out = std::mem::take(&mut self.events);
+                    out.push(ev);
+                    return Err(out);
+                }
+                self.transcript_chars += text.chars().count();
+                self.events.push(ev);
+            }
+            VoiceEvent::ToolSpeechBlocked => {
+                self.events.push(ev);
+            }
+            _ => {
+                let mut out = std::mem::take(&mut self.events);
+                out.push(ev);
+                return Err(out);
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 enum ResponseLifecycle {
@@ -510,6 +591,11 @@ struct GrokToolBatchState {
     last_tool_buffer_wait_ms: Option<u64>,
     continuation: Option<ToolReplyPlan>,
     sound: Option<sound::Introduction>,
+    arm_pre_play_hold: bool,
+    pre_play_hold: Option<PrePlaySpeechHold>,
+    last_sound_intro_reject_reason: Option<&'static str>,
+    pre_play_speech_suppressed: bool,
+    stale_input_transcript_dropped: u16,
 }
 
 impl GrokToolBatchState {
@@ -590,6 +676,7 @@ impl GrokToolBatchState {
     fn rollback_response_create(&mut self, prev: ResponseLifecycle, prev_anon: u8) {
         if matches!(self.lifecycle, ResponseLifecycle::PendingCreate) {
             self.sound = None;
+            self.pre_play_hold = None;
             self.lifecycle = prev;
             self.pending_retired_anon_dones = prev_anon;
         }
@@ -660,6 +747,8 @@ impl GrokToolBatchState {
     fn on_barge_in(&mut self) {
         self.interrupt_epoch = self.interrupt_epoch.wrapping_add(1);
         self.sound = None;
+        self.arm_pre_play_hold = false;
+        self.pre_play_hold = None;
         self.clear_batch_buffers();
         self.lifecycle = match std::mem::take(&mut self.lifecycle) {
             ResponseLifecycle::Idle => ResponseLifecycle::Idle,
@@ -1313,7 +1402,9 @@ impl GrokRealtimeVoiceSession {
                 return Ok(());
             };
             batch.sound = sound_intro.map(sound::Introduction::new);
-            if batch.sound.is_some() {
+            let arm_hold = std::mem::take(&mut batch.arm_pre_play_hold);
+            batch.pre_play_hold = (batch.sound.is_none() && arm_hold).then(PrePlaySpeechHold::new);
+            if batch.sound.is_some() || batch.pre_play_hold.is_some() {
                 self.pending_notify.notify_one();
             }
             previous
@@ -1633,6 +1724,22 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             .take()
     }
 
+    fn take_sound_intro_rejection(&self) -> Option<&'static str> {
+        self.tool_batch
+            .lock()
+            .unwrap()
+            .last_sound_intro_reject_reason
+            .take()
+    }
+
+    fn take_pre_play_speech_suppressed(&self) -> bool {
+        std::mem::take(&mut self.tool_batch.lock().unwrap().pre_play_speech_suppressed)
+    }
+
+    fn take_stale_input_transcript_dropped(&self) -> u16 {
+        std::mem::take(&mut self.tool_batch.lock().unwrap().stale_input_transcript_dropped)
+    }
+
     fn backend_name(&self) -> &'static str {
         "xai-grok-realtime-ws"
     }
@@ -1907,6 +2014,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             return Ok(());
         }
         let mut ready = None;
+        let mut saw_sound_search = false;
         for (call_id, name, resp_val) in responses {
             {
                 let batch = self.tool_batch.lock().unwrap();
@@ -1915,14 +2023,17 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                 }
             }
             let silent = crate::voice::is_silent_tool_response_payload(&resp_val);
+            if !silent && is_sound_search_response(&name, &resp_val) {
+                saw_sound_search = true;
+            }
             let (frame, plan) =
                 receipt::function_call_output_frame(&call_id, &name, resp_val, silent);
             self.send_json(&frame).await?;
-            ready = self
-                .tool_batch
-                .lock()
-                .unwrap()
-                .record_responses(&[call_id], plan);
+            let mut batch = self.tool_batch.lock().unwrap();
+            if saw_sound_search && matches!(plan, ToolReplyPlan::Continue) {
+                batch.arm_pre_play_hold = true;
+            }
+            ready = batch.record_responses(&[call_id], plan);
         }
         self.continue_reply(ready).await
     }
@@ -1996,7 +2107,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                 return Ok(Some(ev));
             }
             let now = Instant::now();
-            let wait_until = {
+            let (wait_until, flushed_pre_play) = {
                 let mut batch = self.tool_batch.lock().unwrap();
                 let mut asr = self.input_asr.lock().unwrap();
                 if asr.fallback_at().is_some_and(|at| at <= now)
@@ -2005,9 +2116,10 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                     return Ok(Some(VoiceEvent::InputTranscriptComplete(Some(text))));
                 }
                 let wait = asr.fallback_at().map_or(deadline, |at| deadline.min(at));
-                if let Some(intro) = &batch.sound {
+                let wait = if let Some(intro) = &batch.sound {
                     if now >= intro.deadline() {
                         // Retire all late output, even if the server omitted response.done.
+                        batch.last_sound_intro_reject_reason = Some("deadline_expired");
                         batch.on_barge_in();
                         asr.on_response_done(false, true);
                         self.assistant_speaking.store(false, Ordering::Release);
@@ -2018,8 +2130,47 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                     wait.min(intro.deadline())
                 } else {
                     wait
+                };
+                if let Some(hold_deadline) = batch.pre_play_hold.as_ref().map(|h| h.deadline) {
+                    if now >= hold_deadline {
+                        let hold = batch.pre_play_hold.take().unwrap();
+                        let has_buffered_sound_call = batch.buffered_tool_calls.iter().any(|ev| {
+                            matches!(ev, VoiceEvent::ToolCall { name, .. } if is_sound_tool_name(name))
+                        });
+                        if has_buffered_sound_call {
+                            if hold.had_speech() {
+                                batch.pre_play_speech_suppressed = true;
+                                self.assistant_speaking.store(false, Ordering::Release);
+                                log::info!(
+                                    event = "xai_grok_pre_play_speech_suppressed",
+                                    dropped_pcm_bytes = hold.pcm_bytes as u64,
+                                    dropped_transcript_chars = hold.transcript_chars as u64;
+                                    "Suppressed pre-play Grok speech emitted before sounds tool call"
+                                );
+                            }
+                            (wait, None)
+                        } else if !hold.events.is_empty() {
+                            (wait, Some(hold.events))
+                        } else {
+                            (wait, None)
+                        }
+                    } else {
+                        (wait.min(hold_deadline), None)
+                    }
+                } else {
+                    (wait, None)
                 }
             };
+            if let Some(flushed) = flushed_pre_play {
+                let mut iter = flushed.into_iter();
+                if let Some(first) = iter.next() {
+                    let mut q = self.pending_events.lock().await;
+                    for rest in iter {
+                        q.push_back(rest);
+                    }
+                    return Ok(Some(first));
+                }
+            }
             let rem = wait_until.saturating_duration_since(now);
             if rem.is_zero() {
                 return Err("xai-grok next_event timed out".to_string());
@@ -2187,23 +2338,46 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         == Some("conversation.item.input_audio_transcription.completed")
                         && !raw_events.is_empty()
                     {
+                        let transcript_text = raw_events.iter().find_map(|ev| match ev {
+                            VoiceEvent::InputTranscript(t) => Some(t.clone()),
+                            _ => None,
+                        });
                         let mut batch = self.tool_batch.lock().unwrap();
                         let mut asr = self.input_asr.lock().unwrap();
-                        if let Err(reason) = asr.accept_transcription_completed(item_id) {
-                            log::info!(
-                                event = "xai_grok_stale_input_transcript_dropped",
-                                reason: ? = reason,
-                                has_item_id = item_id.is_some();
-                                "dropped superseded or late Grok input transcription"
-                            );
-                            continue;
-                        }
-                        batch.on_new_turn_boundary();
-                        if let Some(VoiceEvent::InputTranscript(text)) = raw_events.first() {
-                            if asr.partial(item_id, text, true) {
-                                return Ok(Some(VoiceEvent::InputTranscriptSnapshot(text.clone())));
+                        match asr.accept_transcription_completed_text(
+                            item_id,
+                            transcript_text.as_deref().unwrap_or(""),
+                        ) {
+                            Err(reason) => {
+                                batch.stale_input_transcript_dropped =
+                                    batch.stale_input_transcript_dropped.saturating_add(1);
+                                log::info!(
+                                    event = "xai_grok_stale_input_transcript_dropped",
+                                    reason: ? = reason,
+                                    has_item_id = item_id.is_some();
+                                    "dropped superseded or late Grok input transcription"
+                                );
+                                continue;
                             }
-                            asr.finish_transcription(text);
+                            Ok(true) => {
+                                batch.on_new_turn_boundary();
+                                if let Some(ref text) = transcript_text {
+                                    asr.finish_transcription(text);
+                                }
+                                raw_events =
+                                    vec![VoiceEvent::InputTranscriptComplete(transcript_text)];
+                            }
+                            Ok(false) => {
+                                batch.on_new_turn_boundary();
+                                if let Some(VoiceEvent::InputTranscript(text)) = raw_events.first() {
+                                    if asr.partial(item_id, text, true) {
+                                        return Ok(Some(VoiceEvent::InputTranscriptSnapshot(
+                                            text.clone(),
+                                        )));
+                                    }
+                                    asr.finish_transcription(text);
+                                }
+                            }
                         }
                     }
                     let mut events = Vec::with_capacity(raw_events.len() + 1);
@@ -2217,7 +2391,57 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             if let Some(pass_through) =
                                 batch.record_or_buffer_tool_call(ev, response_id)
                             {
-                                events.push(pass_through);
+                                if batch.sound.is_none()
+                                    && matches!(
+                                        pass_through,
+                                        VoiceEvent::AudioPcm24k(_)
+                                            | VoiceEvent::OutputTranscript(_)
+                                            | VoiceEvent::ToolSpeechBlocked
+                                    )
+                                    && batch.pre_play_hold.is_some()
+                                {
+                                    let has_buffered_sound_call =
+                                        batch.buffered_tool_calls.iter().any(|b| {
+                                            matches!(b, VoiceEvent::ToolCall { name, .. } if is_sound_tool_name(name))
+                                        });
+                                    let push_res = batch
+                                        .pre_play_hold
+                                        .as_mut()
+                                        .unwrap()
+                                        .push(pass_through);
+                                    if let Err(flushed) = push_res {
+                                        let dropped = batch.pre_play_hold.take();
+                                        if has_buffered_sound_call {
+                                            if dropped.as_ref().is_some_and(PrePlaySpeechHold::had_speech)
+                                                || flushed.iter().any(|e| {
+                                                    matches!(
+                                                        e,
+                                                        VoiceEvent::AudioPcm24k(_)
+                                                            | VoiceEvent::OutputTranscript(_)
+                                                    )
+                                                })
+                                            {
+                                                batch.pre_play_speech_suppressed = true;
+                                                self.assistant_speaking
+                                                    .store(false, Ordering::Release);
+                                                log::info!(
+                                                    event = "xai_grok_pre_play_speech_suppressed",
+                                                    dropped_pcm_bytes = dropped
+                                                        .as_ref()
+                                                        .map_or(0u64, |h| h.pcm_bytes as u64),
+                                                    dropped_transcript_chars = dropped
+                                                        .as_ref()
+                                                        .map_or(0u64, |h| h.transcript_chars as u64);
+                                                    "Suppressed pre-play Grok speech emitted before sounds tool call"
+                                                );
+                                            }
+                                        } else {
+                                            events.extend(flushed);
+                                        }
+                                    }
+                                } else {
+                                    events.push(pass_through);
+                                }
                             } else if is_audio && batch.is_aborted() {
                                 self.assistant_speaking.store(false, Ordering::Release);
                             }
@@ -2242,6 +2466,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                                 || !events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete));
                         let (
                             flushed_calls,
+                            released_pre_play,
                             ready,
                             was_aborted,
                             was_locally_aborted,
@@ -2249,31 +2474,65 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             let mut batch = self.tool_batch.lock().unwrap();
                             let mut asr = self.input_asr.lock().unwrap();
                             let locally_aborted = batch.is_aborted();
+                            let held_pre_play = batch.pre_play_hold.take();
                             if let Some(intro) = batch.sound.take() {
                                 batch.remember_retired_id(response_id);
                                 if !locally_aborted && let Some(frame) = &parsed {
                                     // The tool already succeeded. A failed introduction
                                     // must release the recording and keep the session open.
                                     events.clear();
-                                    let _ = intro.finish(frame, &mut events);
+                                    let settlement = intro.finish(frame, &mut events);
+                                    if let Some(reason) = settlement.reject_reason {
+                                        batch.last_sound_intro_reject_reason = Some(reason);
+                                    }
                                     aborted = false;
                                     is_tool_subturn = false;
                                 }
                             }
                             let (flushed, ready, was_aborted) = batch.on_response_done(aborted);
-                            if flushed.iter().any(|event| matches!(
-                                event, VoiceEvent::ToolCall { name, .. } if name == "sounds" || name.starts_with("sounds.")
-                            )) {
+                            let has_sound_tool = flushed.iter().any(|event| {
+                                matches!(
+                                    event,
+                                    VoiceEvent::ToolCall { name, .. } if is_sound_tool_name(name)
+                                )
+                            });
+                            if has_sound_tool {
                                 batch.remember_retired_id(response_id);
                             }
+                            let released_pre_play = if locally_aborted || was_aborted {
+                                Vec::new()
+                            } else if let Some(hold) = held_pre_play {
+                                if has_sound_tool {
+                                    if hold.had_speech() {
+                                        batch.pre_play_speech_suppressed = true;
+                                        self.assistant_speaking.store(false, Ordering::Release);
+                                        log::info!(
+                                            event = "xai_grok_pre_play_speech_suppressed",
+                                            dropped_pcm_bytes = hold.pcm_bytes as u64,
+                                            dropped_transcript_chars = hold.transcript_chars as u64;
+                                            "Suppressed pre-play Grok speech emitted before sounds tool call"
+                                        );
+                                    }
+                                    Vec::new()
+                                } else {
+                                    hold.events
+                                }
+                            } else {
+                                Vec::new()
+                            };
                             asr.on_response_done(was_aborted, !was_aborted && !is_tool_subturn);
-                            (flushed, ready, was_aborted, locally_aborted)
+                            (flushed, released_pre_play, ready, was_aborted, locally_aborted)
                         };
                         if was_locally_aborted {
                             events.clear();
                         } else if was_aborted && !matches!(status, Some("incomplete" | "cancelled"))
                         {
                             events.retain(|e| !matches!(e, VoiceEvent::TurnComplete));
+                        }
+                        if !released_pre_play.is_empty() {
+                            let mut combined = released_pre_play;
+                            combined.extend(events);
+                            events = combined;
                         }
                         if !flushed_calls.is_empty() {
                             let mut combined = flushed_calls;
@@ -5714,5 +5973,254 @@ mod tests {
             frames[0]["item"]["content"][0]["text"],
             "authorized-screen-update"
         );
+    }
+
+    #[tokio::test]
+    async fn grok_suppresses_pre_play_speech_after_sound_search_and_preserves_browse_replies() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            let pre_play_pcm = BASE64_STANDARD.encode([9u8, 9, 9, 9]);
+            let intro_pcm = BASE64_STANDARD.encode([1u8, 2, 3, 4]);
+            let browse_pcm = BASE64_STANDARD.encode([5u8, 6, 7, 8]);
+
+            // Turn 1: Grok calls sounds(action="search") first.
+            send_grok_frames(&mut ws, &[
+                json!({"type":"input_audio_buffer.speech_started","item_id":"u1"}),
+                json!({"type":"input_audio_buffer.speech_stopped","item_id":"u1"}),
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"u1","transcript":"Какой звук"}),
+                // Progressive extension on the same item_id must be delivered, not dropped.
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"u1","transcript":"Какой звук издает пингвин?"}),
+                json!({"type":"response.created","response":{"id":"r1"}}),
+                json!({
+                    "type":"response.function_call_arguments.done",
+                    "response_id":"r1",
+                    "call_id":"fc_search_1",
+                    "name":"sounds",
+                    "arguments":"{\"action\":\"search\",\"query\":\"penguin\"}"
+                }),
+                json!({"type":"response.done","response":{"id":"r1","status":"completed","output":[{"type":"function_call"}]}}),
+            ]).await;
+
+            // Expect search tool output + response.create.
+            let _ = ws.next().await.unwrap().unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+
+            // Response 2: Grok speaks pre-play filler ("Вот пингвин.") AND calls sounds(action="play")
+            // in the same response. Pre-play speech MUST be suppressed!
+            send_grok_frames(&mut ws, &[
+                json!({"type":"response.created","response":{"id":"r2"}}),
+                json!({"type":"response.output_audio.delta","response_id":"r2","delta":pre_play_pcm}),
+                json!({"type":"response.output_audio_transcript.delta","response_id":"r2","delta":"Вот пингвин."}),
+                json!({
+                    "type":"response.function_call_arguments.done",
+                    "response_id":"r2",
+                    "call_id":"fc_play_1",
+                    "name":"sounds",
+                    "arguments":"{\"action\":\"play\",\"subject\":\"penguin\",\"lang\":\"ru\"}"
+                }),
+                json!({"type":"response.done","response":{"id":"r2","status":"completed","output":[{"type":"function_call"}]}}),
+            ]).await;
+
+            // Expect play tool output + response.create for bounded SoundLeadIn.
+            let _ = ws.next().await.unwrap().unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+
+            // Response 3: Clean single-phrase Russian introduction passes.
+            send_grok_frames(&mut ws, &[
+                json!({"type":"response.created","response":{"id":"r3"}}),
+                json!({"type":"response.output_audio.delta","response_id":"r3","delta":intro_pcm}),
+                json!({"type":"response.output_audio_transcript.delta","response_id":"r3","delta":"Вот пингвин!"}),
+                json!({"type":"response.done","response":{"id":"r3","status":"completed","output":[{"content":[{"type":"output_audio","transcript":"Вот пингвин!"}]}]}}),
+            ]).await;
+
+            // Turn 2: Pure browse search (NO sounds.play follows) MUST flush normally!
+            send_grok_frames(&mut ws, &[
+                json!({"type":"input_audio_buffer.speech_started","item_id":"u2"}),
+                json!({"type":"input_audio_buffer.speech_stopped","item_id":"u2"}),
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"u2","transcript":"What animal sounds do you have?"}),
+                json!({"type":"response.created","response":{"id":"r4"}}),
+                json!({
+                    "type":"response.function_call_arguments.done",
+                    "response_id":"r4",
+                    "call_id":"fc_search_2",
+                    "name":"sounds",
+                    "arguments":"{\"action\":\"search\",\"query\":\"animal\"}"
+                }),
+                json!({"type":"response.done","response":{"id":"r4","status":"completed","output":[{"type":"function_call"}]}}),
+            ]).await;
+
+            let _ = ws.next().await.unwrap().unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+
+            send_grok_frames(&mut ws, &[
+                json!({"type":"response.created","response":{"id":"r5"}}),
+                json!({"type":"response.output_audio.delta","response_id":"r5","delta":browse_pcm}),
+                json!({"type":"response.output_audio_transcript.delta","response_id":"r5","delta":"I have cow, duck, and lion."}),
+                json!({"type":"response.done","response":{"id":"r5","status":"completed","output":[{"content":[{"type":"output_audio","transcript":"I have cow, duck, and lion."}]}]}}),
+            ]).await;
+
+            // Turn 3: Bad multi-sentence stage-direction sound intro is muted and surfaces reject_reason.
+            send_grok_frames(&mut ws, &[
+                json!({"type":"input_audio_buffer.speech_started","item_id":"u3"}),
+                json!({"type":"input_audio_buffer.speech_stopped","item_id":"u3"}),
+                json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"u3","transcript":"איזה קול עושה מכונית?"}),
+                json!({"type":"response.created","response":{"id":"r6"}}),
+                json!({
+                    "type":"response.function_call_arguments.done",
+                    "response_id":"r6",
+                    "call_id":"fc_play_3",
+                    "name":"sounds",
+                    "arguments":"{\"action\":\"play\",\"subject\":\"car\",\"lang\":\"he\"}"
+                }),
+                json!({"type":"response.done","response":{"id":"r6","status":"completed","output":[{"type":"function_call"}]}}),
+            ]).await;
+
+            let _ = ws.next().await.unwrap().unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+
+            send_grok_frames(&mut ws, &[
+                json!({"type":"response.created","response":{"id":"r7"}}),
+                json!({"type":"response.output_audio.delta","response_id":"r7","delta":intro_pcm}),
+                json!({"type":"response.output_audio_transcript.delta","response_id":"r7","delta":"הנה סאונד של מכונית. שתיקה."}),
+                json!({"type":"response.done","response":{"id":"r7","status":"completed","output":[{"content":[{"type":"output_audio","transcript":"הנה סאונד של מכונית. שתיקה."}]}]}}),
+            ]).await;
+
+            let _ = ws.next().await;
+        });
+
+        let session = connect_grok_loopback(addr).await;
+
+        // Turn 1: progressive ASR revision arrives without drop, then sounds.search.
+        let mut saw_finals = Vec::new();
+        loop {
+            match next_ev(&session).await {
+                VoiceEvent::InputTranscriptComplete(Some(t)) => saw_finals.push(t),
+                VoiceEvent::ToolCall { call_id, name, .. } => {
+                    assert_eq!(call_id, "fc_search_1");
+                    assert_eq!(name, "sounds");
+                    session
+                        .send_tool_response(
+                            &call_id,
+                            &name,
+                            json!({"ok": true, "results": [{"slug": "penguin", "title": "Penguin"}]}),
+                        )
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            saw_finals,
+            ["Какой звук", "Какой звук издает пингвин?"]
+        );
+        assert_eq!(session.take_stale_input_transcript_dropped(), 0);
+
+        // Next event MUST be sounds.play directly — zero leaked pre-play AudioPcm24k/OutputTranscript!
+        match next_ev(&session).await {
+            VoiceEvent::ToolCall { call_id, name, .. } => {
+                assert_eq!(call_id, "fc_play_1");
+                assert_eq!(name, "sounds");
+                assert!(session.take_pre_play_speech_suppressed());
+                session
+                    .send_tool_response(
+                        &call_id,
+                        &name,
+                        json!({
+                            "ok": true,
+                            "status": "playing",
+                            "reply_lang": "ru",
+                            "presentation": {
+                                "playing": true,
+                                "presentation_id": 7,
+                                "title": "Пингвин",
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+            other => panic!("pre-play speech leaked before sounds.play: {other:?}"),
+        }
+
+        // Clean post-play intro arrives once with [1, 2, 3, 4].
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::OutputTranscript(ref t) if t == "Вот пингвин!"
+        ));
+        assert!(matches!(
+            next_ev(&session).await,
+            VoiceEvent::AudioPcm24k(ref b) if b == &[1, 2, 3, 4]
+        ));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+        assert_eq!(session.take_sound_intro_rejection(), None);
+
+        // Turn 2: pure browse reply flushes cleanly.
+        loop {
+            if let VoiceEvent::ToolCall { call_id, name, .. } = next_ev(&session).await {
+                assert_eq!(call_id, "fc_search_2");
+                session
+                    .send_tool_response(
+                        &call_id,
+                        &name,
+                        json!({"ok": true, "results": [{"slug": "cow"}, {"slug": "duck"}]}),
+                    )
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        let mut browse_text = String::new();
+        let mut browse_pcm = Vec::new();
+        loop {
+            match next_ev(&session).await {
+                VoiceEvent::AudioPcm24k(b) => browse_pcm.extend(b),
+                VoiceEvent::OutputTranscript(t) => browse_text.push_str(&t),
+                VoiceEvent::TurnComplete => break,
+                _ => {}
+            }
+        }
+        assert_eq!(browse_text, "I have cow, duck, and lion.");
+        assert_eq!(browse_pcm, [5, 6, 7, 8]);
+        assert!(!session.take_pre_play_speech_suppressed());
+
+        // Turn 3: bad stage-direction intro is muted cleanly and reports reject_reason.
+        loop {
+            if let VoiceEvent::ToolCall { call_id, name, .. } = next_ev(&session).await {
+                assert_eq!(call_id, "fc_play_3");
+                session
+                    .send_tool_response(
+                        &call_id,
+                        &name,
+                        json!({
+                            "ok": true,
+                            "status": "playing",
+                            "reply_lang": "he",
+                            "presentation": {
+                                "playing": true,
+                                "presentation_id": 8,
+                                "title": "מכונית",
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert!(
+            matches!(next_ev(&session).await, VoiceEvent::TurnComplete),
+            "bad intro must mute silently and emit only TurnComplete"
+        );
+        assert_eq!(session.take_sound_intro_rejection(), Some("multi_sentence"));
+
+        session.close().await.unwrap();
+        server.await.unwrap();
     }
 }
