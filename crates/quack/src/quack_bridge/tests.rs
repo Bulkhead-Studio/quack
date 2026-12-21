@@ -1465,6 +1465,7 @@ mod voice_canvas_tests {
         flush_count: std::sync::atomic::AtomicUsize,
         send_pcm_delay_ms: std::sync::atomic::AtomicU64,
         flush_delay_ms: std::sync::atomic::AtomicU64,
+        requires_transcribed_input: AtomicBool,
         closed: AtomicBool,
     }
 
@@ -1482,8 +1483,13 @@ mod voice_canvas_tests {
                 flush_count: std::sync::atomic::AtomicUsize::new(0),
                 send_pcm_delay_ms: std::sync::atomic::AtomicU64::new(0),
                 flush_delay_ms: std::sync::atomic::AtomicU64::new(0),
+                requires_transcribed_input: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
             }
+        }
+
+        fn set_requires_transcribed_input(&self, value: bool) {
+            self.requires_transcribed_input.store(value, Ordering::Release);
         }
 
         fn set_send_pcm_delay_ms(&self, ms: u64) {
@@ -1545,6 +1551,9 @@ mod voice_canvas_tests {
     impl VoiceSession for RecordingMockVoiceSession {
         fn backend_name(&self) -> &'static str {
             "recording-mock"
+        }
+        fn requires_transcribed_input(&self) -> bool {
+            self.requires_transcribed_input.load(Ordering::Acquire)
         }
         async fn send_pcm16_16k(&self, pcm: &[u8]) -> Result<(), String> {
             let delay_ms = self.send_pcm_delay_ms.load(Ordering::Acquire);
@@ -2375,6 +2384,7 @@ mod voice_canvas_tests {
         let (core_tx_a, _core_rx_a) = std::sync::mpsc::channel();
         let (ui_tx_a, _ui_rx_a) = std::sync::mpsc::channel();
         let session_a = Arc::new(RecordingMockVoiceSession::new());
+        session_a.set_requires_transcribed_input(true);
         controller.inject_qa_voice(session_a.clone());
         let handle_a = controller
             .start_live_voice_turn(audio.player(), core_tx_a, ui_tx_a, Some("he".into()))

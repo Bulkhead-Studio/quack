@@ -100,7 +100,11 @@ CORE_LIB_AGENT_MODULES: tuple[str, ...] = (
     "voice_modular::",
     "youtube::",
 )
-CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = ("mixer::tests::", "capture::tests::echo_windows_")
+CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = (
+    "mixer::tests::",
+    "capture::tests::echo_windows_",
+    "player::tests::clip_with_max_duration_",
+)
 ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitchen_replay_",
                        "quack_bridge::voice::capture_tests::household_replay::",
                        "quack_bridge::voice::capture_tests::playback_tail_barge_in_vad_",
@@ -121,11 +125,19 @@ FAMILY_CASES = {
         _HOUSEHOLD + "paired_interrupt_retires_buffered_speech_and_tools_without_releasing_them_on_new_words",
         _HOUSEHOLD + "tool_protocol_never_enters_the_mixer_or_captions_and_the_next_answer_survives",
         "voice_openai_codex::tests::ownership::user_final_cannot_repeat_the_already_streamed_reply",
+        "voice_openai_codex::tests::ga_live_direct_reply_finalizes_within_bridge_deadline_and_recovers_after_barge_in",
         "voice::spoken::tests::spoken_stories_do_not_launch_the_subject_of_the_story",
         "tools::tests::conversation_end_clears_resume_token_clock_now_and_sounds_v2_tools",
     ),
     "listening": (
         "core::tests::listening_gate_marks_local_vad_eos_after_100ms_before_350ms_server_vad",
+        "core::tests::listening_gate_evidence_aware_post_speech_hold_fast_gates_noise_and_preserves_soft_tails",
+        "quack_bridge::tests::voice_canvas_tests::cold_connect_defers_local_eos_commit_and_cancels_when_server_vad_ends_or_speech_resumes",
+        "quack_bridge::tests::voice_canvas_tests::cold_connect_noise_revokes_eos_flushes_sub_batch_tail_and_clears_stale_backlog_eos",
+        "wake_thread::tests::media_barge_in_guard_seeds_kitchen_floor_enforces_650ms_grace_and_freezes_playback_floor",
+        "wake_thread::tests::media_barge_in_guard_rejects_agc_boosted_low_pre_agc_residual_and_passes_real_near_speech",
+        "voice_xai_grok::tests::grok_cold_connect_burst_slices_into_40ms_append_frames_preserving_bytes",
+        "voice_xai_grok::input::tests::same_item_progressive_extensions_are_accepted_while_duplicates_and_disjoint_commands_stay_rejected",
         _HOUSEHOLD + "unrecognized_followup_expires_without_cutting_off_the_previous_answer",
         _HOUSEHOLD + "post_sound_vad_without_transcript_blocks_four_repeated_turns_and_closes_bounded",
         _HOUSEHOLD + "post_sound_adjacent_double_talk_discards_aside_and_serves_following_command",
@@ -137,12 +149,24 @@ FAMILY_CASES = {
         _HOUSEHOLD + "spoken_sound_followups_preserve_same_take_and_switch_different_take_in_en_he_ru",
         _HOUSEHOLD + "post_sound_genuine_one_word_followups_succeed_in_en_he_ru",
         _HOUSEHOLD + "spoken_sound_correction_wins_before_an_early_call_claims_the_speaker",
+        _CAPTURE + "shape_tool_response_for_voice_strips_sound_take_subtitle_and_unrequested_variant_label",
+        "quack_bridge::media::tests::sound_pack_cap_preserves_a_natural_tail_and_bounds_long_clips",
+        "quack_bridge::media::tests::only_the_drained_voice_presentation_gets_the_short_gap",
+        "voice::spoken::tests::sound_questions_require_one_unqualified_known_subject",
+        "voice_openai_codex::tests::ga_sound_lead_in_closes_in_300ms_despite_continuous_trailing_silent_opus_packets",
         "voice_openai_codex::tests::ownership::loopback_recovered_sound_late_caption_does_not_require_another_close",
         "voice_openai_codex::tests::ownership::streamed_sound_followup_and_matching_native_handoff_use_the_confirmed_take",
         "voice_replay::catalog::repeat_must_preserve_the_take_and_different_must_change_it",
         "voice_replay::catalog::qualify_the_sound_that_would_play_even_when_the_subject_looks_correct",
+        "pack_index::tests::play_matches_whole_photo_labels_only_on_the_requested_pack",
+        "tools::tests::sounds_play_cycles_requested_photos_and_never_drops_a_missing_breed",
+        "tools::tests::sounds_remix_with_variant_subject_selects_matching_breed_photo",
+        "sounds_pipeline::tests::sounds_create_for_variant_label_never_collides_onto_parent_pack",
+        "cloud_media::tests::normalize_audio_to_nest_pcm16_wav_enforces_4_5s_cap_preserves_tractor_and_decodes_opus",
+        "prompt::tests::default_voice_rules_use_wire_names_and_forbid_imitating_sounds",
     ),
     "games": (
+        "quack_bridge::canvas_ui::tests::guess_the_sound_plays_clue_and_replay_during_live_listening_voice_session",
         _HOUSEHOLD + "game_spoken_choice_commits_during_draining_followup_reply_in_en_he_ru",
         _HOUSEHOLD + "game_speech_commits_only_the_visible_answer_in_en_he_ru",
         _HOUSEHOLD + "game_spoken_answer_cannot_spill_onto_a_new_question_after_touch",
@@ -166,6 +190,7 @@ FAMILY_CASES = {
         "voice_replay::catalog::timer_set_retries_ignore_label_case_and_whitespace_but_keep_word_boundaries",
         "trace::tests::timer_receipts_compare_effects_without_persisting_labels_or_ids",
         "health::tests::timer_incident_exports_only_comparisons_for_separate_creations",
+        "voice_openai_codex::tests::ga_provisional_timer_correction_and_silent_replay_dedup_work_without_turn_done",
     ),
     "everyday-requests": (
         _HOUSEHOLD + "local_endpoint_can_read_the_clock_without_granting_other_actions",
@@ -196,6 +221,7 @@ FAMILY_CASES = {
     ),
     "privacy": (
         "policy::tests::family_voice_allowlist_denies_sensitive_tools",
+        "policy::tests::validate_remix_reference_path_enforces_pack_dir_and_non_personal_provenance",
         "voice_memory::tests::plays_and_variety_never_disclose_personal_subset_without_phone_approval",
         "voice_memory::tests::guest_cannot_select_someone_elses_notebook_and_plays_do_not_train_favorites",
         "tools::tests::diagnostics_keep_timing_and_exclude_household_content",
@@ -212,7 +238,7 @@ FAMILY_CASES = {
 }
 VOICE_REGRESSIONS = {
     suite: tuple(name for cases in FAMILY_CASES.values() for name in cases
-                 if name.startswith((_CAPTURE, "core::tests::")) == room)
+                 if name.startswith((_CAPTURE, "core::tests::", "quack_bridge::", "wake_thread::")) == room)
     for suite, room in (("quack-agent-core-lib", False), ("room-voice-replays", True))
 }
 CORE_LIB_AGENT_MODULES += tuple(name for name in VOICE_REGRESSIONS["quack-agent-core-lib"]
