@@ -140,11 +140,38 @@ pub fn story_effect(name: &str, args: &Value, heard: &str) -> bool {
     }
 }
 
+/// Exact spoken aliases for unqualified stock subjects. Never stem arbitrary
+/// nouns or search pack titles here: a variant needs the backend's resolver.
+pub(crate) fn local_sound_subject(noun: &str) -> Option<&'static str> {
+    match noun {
+        "גיטרה" | "גיטרות" | "guitar" | "guitars" | "гитара" | "гитары" => Some("guitar"),
+        "תוף" | "תופים" | "drum" | "drums" | "барабан" | "барабаны" => Some("drums"),
+        "כלבים" | "dogs" => Some("dog"),
+        "חתולים" | "חתולות" | "cats" => Some("cat"),
+        "פרות" | "cows" => Some("cow"),
+        "ברווזים" | "ducks" => Some("duck"),
+        "תרנגולים" | "roosters" | "cockerels" => Some("rooster"),
+        "תרנגולות" | "hens" | "chickens" => Some("chicken"),
+        "turkeys" => Some("turkey"),
+        "סוסים" | "horses" => Some("horse"),
+        "כבשים" => Some("sheep"),
+        "חזירים" | "pigs" => Some("pig"),
+        "אריות" | "lions" => Some("lion"),
+        "פילים" | "elephants" => Some("elephant"),
+        "צפרדעים" | "frogs" => Some("frog"),
+        "ינשופים" | "owls" => Some("owl"),
+        "זאבים" | "wolves" => Some("wolf"),
+        "דובים" | "bears" => Some("bear"),
+        "קופים" | "monkeys" => Some("monkey"),
+        _ => crate::sounds_pipeline::builtin_sound_subject(noun),
+    }
+}
+
 /// Only complete sound questions about known local subjects qualify. New sounds,
 /// remixes, comparisons and imaginary animals stay on the creative path.
 fn sound(key: &str) -> Option<Value> {
     let (noun, lang) = sound_request(key)?;
-    let subject = crate::sounds_pipeline::builtin_sound_subject(noun)?;
+    let subject = local_sound_subject(noun)?;
     Some(json!({"action":"play","subject":subject,"lang":lang}))
 }
 
@@ -152,6 +179,8 @@ fn sound_request(key: &str) -> Option<(&str, &'static str)> {
     let words: Vec<_> = key.split_whitespace().collect();
     let (noun, lang) = match words.as_slice() {
         ["what", "does", "a" | "an" | "the", noun, "sound", "like"]
+        | ["how", "does", "a" | "an" | "the", noun, "sound"]
+        | ["what", "do", noun, "sound", "like"]
         | [
             "what",
             "sound" | "noise",
@@ -162,8 +191,9 @@ fn sound_request(key: &str) -> Option<(&str, &'static str)> {
         ]
         | ["play", "a" | "an" | "the", noun, "sound"]
         | ["play", "the", "sound", "of", "a" | "an" | "the", noun] => (*noun, "en"),
-        ["איזה", "קול" | "צליל", "עושה", noun]
-        | ["איך", "עושה" | "נשמע" | "נשמעת", noun]
+        ["איזה" | "ואיזה", "קול" | "צליל", "עושה", noun]
+        | ["איך" | "ואיך", "עושה" | "נשמע" | "נשמעת" | "נשמעים" | "נשמעות", noun]
+        | ["מה" | "ומה", "הקול" | "הצליל", "של", noun]
         | ["תשמיע" | "השמע", "קול" | "צליל", "של", noun]
         | ["תשמיע" | "השמע", "לי", "קול" | "צליל", "של", noun] => (*noun, "he"),
         [
@@ -320,7 +350,7 @@ fn corrected_sound(lang: &str, correction: &str, elliptical: bool) -> Option<Sou
         _ if sound_request(&rest).is_some() => rest,
         _ if !elliptical => return None,
         ("en", [det @ ("a" | "an" | "the"), noun]) => {
-            crate::sounds_pipeline::builtin_sound_subject(noun)?;
+            local_sound_subject(noun)?;
             format!("play {det} {noun} sound")
         }
         ("en", _) => format!("play {rest}"),
@@ -406,9 +436,7 @@ pub(crate) fn sound_followup(
                 }
                 _ => return None,
             };
-            if crate::sounds_pipeline::builtin_sound_subject(noun)?
-                != crate::sounds_pipeline::builtin_sound_subject(active_subject?)?
-            {
+            if local_sound_subject(noun)? != local_sound_subject(active_subject?)? {
                 return None;
             }
             ("different", lang)
@@ -717,6 +745,56 @@ mod tests {
 
     fn reconcile(name: &str, args: &mut Value, heard: &str) -> Decision {
         super::reconcile(name, args, heard, None)
+    }
+
+    #[test]
+    fn sound_questions_require_one_unqualified_known_subject() {
+        for (request, subject, lang) in [
+            ("איזה צליל עושה פרה", "cow", "he"),
+            ("איך נשמע כלב", "dog", "he"),
+            ("ואיך נשמע כלב?", "dog", "he"),
+            ("איך נשמעת גיטרה", "guitar", "he"),
+            ("ואיך נשמעת גיטרה?", "guitar", "he"),
+            ("איך נשמעים תופים?", "drums", "he"),
+            ("ואיך נשמעים תופים", "drums", "he"),
+            ("איך נשמעות פרות?", "cow", "he"),
+            ("ואיך נשמעות גיטרות?", "guitar", "he"),
+            ("מה הקול של כלב?", "dog", "he"),
+            ("מה הצליל של גיטרה?", "guitar", "he"),
+            ("ומה הצליל של תופים?", "drums", "he"),
+            ("How does a guitar sound?", "guitar", "en"),
+            ("How does an elephant sound?", "elephant", "en"),
+            ("What do drums sound like?", "drums", "en"),
+            ("What do dogs sound like?", "dog", "en"),
+            ("What do wolves sound like?", "wolf", "en"),
+            ("Как звучит гитара?", "guitar", "ru"),
+        ] {
+            assert_eq!(
+                final_sound(request),
+                Some(json!({"action":"play", "subject":subject, "lang":lang})),
+                "{request}"
+            );
+        }
+        for request in [
+            "Play a cat sound and a cow sound",
+            "איך נשמעת גיטרה ותופים?",
+            "ואיך נשמעים תופים וגם כלב?",
+            "לא איך נשמעת גיטרה",
+            "איך לא נשמע כלב?",
+            "לא תשמיע קול של כלב",
+            "אפשר לשמוע גולדן רטריבר נובח",
+            "איך נשמע גולדן רטריבר?",
+            "איך נשמעת גיטרה חשמלית?",
+            "מה הקול של כלב במערה?",
+            "How does a dog sound in a cave?",
+            "What do cats and dogs sound like?",
+            "How does a digit sound?",
+            "מה הצליל של ספרה?",
+            "איך נשמעת ספרה?",
+            "“ואיך נשמעים תופים?”",
+        ] {
+            assert!(final_sound(request).is_none(), "{request}");
+        }
     }
 
     #[test]

@@ -6,6 +6,9 @@
 
 use super::*;
 
+/// Leave room for 5.5 s mastered tails. Longer recordings fade at the cap.
+const SOUND_PACK_HARD_MAX_DURATION: Duration = Duration::from_millis(6_000);
+
 #[derive(Debug)]
 pub(super) enum SoundPlaybackPhase {
     Idle,
@@ -2279,9 +2282,6 @@ impl QuackUiDriver {
                 image_loading,
             };
             self.controller.tokio_handle().spawn_blocking(move || {
-                // Hard Nest-grade runtime SFX safety cap (4.8 s smooth fade-out) so even
-                // legacy/unmastered files on disk can never overrun the speaker for 20-30 s.
-                const SOUND_PACK_HARD_MAX_DURATION: Duration = Duration::from_millis(4_800);
                 let clip = super::recording::load(Path::new(&active.audio_path))
                     .map(|c| c.with_max_duration(SOUND_PACK_HARD_MAX_DURATION))
                     .map_err(|err| log::warn!("Sound Pack audio could not be loaded: {err}"))
@@ -2336,7 +2336,7 @@ impl QuackUiDriver {
                 return;
             }
         }
-        self.play_sound_when_quiet(active);
+        self.play_sound_when_quiet(active, Instant::now());
         // Multi-layer MixBus Audio Director: duck continuous ambient bed on AudioRail::Media
         // by -10 dB (0.3162) via the orthogonal `media_duck_gain` multiplier while foreground
         // Sound Pack SFX plays on AudioRail::Earcon, preserving volume/sleep-fade rail gains.
@@ -2357,7 +2357,7 @@ impl QuackUiDriver {
         }
     }
 
-    fn play_sound_when_quiet(&mut self, active: Option<u64>) {
+    fn play_sound_when_quiet(&mut self, active: Option<u64>, now: Instant) {
         if active != self.sound.presentation_id {
             return;
         }
@@ -2414,8 +2414,9 @@ impl QuackUiDriver {
                 }
             }
             SoundPlaybackPhase::WaitingForQuiet { quiet_since, .. } => {
-                let quiet_at = quiet_since.get_or_insert_with(Instant::now);
-                if quiet_at.elapsed() >= Duration::from_millis(150) {
+                // Only the matching voice boundary confirms the lead-in has drained.
+                let gap = Duration::from_millis(if voice_sound { 60 } else { 150 });
+                if now.saturating_duration_since(*quiet_since.get_or_insert(now)) >= gap {
                     if voice_sound
                         && self
                             .controller
@@ -2858,6 +2859,61 @@ fn make_qa_youtube_thumb(video_id: &str) -> slint::SharedPixelBuffer<slint::Rgba
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_pack_cap_preserves_a_natural_tail_and_bounds_long_clips() {
+        let natural = Clip::silence(5_500);
+        assert!(Arc::ptr_eq(
+            &natural,
+            &natural.with_max_duration(SOUND_PACK_HARD_MAX_DURATION)
+        ));
+        let limited = Clip::silence(6_500).with_max_duration(SOUND_PACK_HARD_MAX_DURATION);
+        assert_eq!(limited.duration(), Duration::from_secs(6));
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn only_the_drained_voice_presentation_gets_the_short_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+        let runtime = QuackRuntimeConfig::new(dir.path().to_path_buf());
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(runtime)).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let mut driver =
+            QuackUiDriver::new(Arc::clone(&controller), Player::headless(48_000), core_tx);
+        let active = Some(42);
+        driver.sound.presentation_id = active;
+        let now = Instant::now();
+        for (boundary, gap_ms) in [(0, 150), (41, 150), (42, 60)] {
+            driver.sound.phase = SoundPlaybackPhase::WaitingForQuiet {
+                clip: Clip::silence(500),
+                quiet_since: None,
+            };
+            controller.voice_speaking.store(true, Ordering::Release);
+            driver.play_sound_when_quiet(active, now - Duration::from_secs(1));
+            assert!(driver.sound.active_source().is_none());
+            controller
+                .voice_sound_boundary
+                .store(boundary, Ordering::Release);
+            controller
+                .voice_speaking
+                .store(boundary == 42, Ordering::Release);
+            driver.play_sound_when_quiet(active, now);
+            driver.play_sound_when_quiet(active, now + Duration::from_millis(gap_ms - 1));
+            assert!(driver.sound.active_source().is_none());
+            driver.play_sound_when_quiet(active, now + Duration::from_millis(gap_ms));
+            assert!(matches!(driver.sound.phase,
+                SoundPlaybackPhase::Playing { in_voice, .. } if in_voice == (boundary == 42)));
+            assert_eq!(
+                controller.voice_sound_boundary.load(Ordering::Acquire),
+                if boundary == 42 { 0 } else { boundary }
+            );
+            driver.sound.stop_active(&driver.player);
+        }
+    }
 
     #[test]
     fn resync_local_sound_packs_hot_discovers_background_synced_packs() {

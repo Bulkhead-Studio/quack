@@ -521,7 +521,7 @@ impl SoundFocus {
         self.subject = presentation["pack_id"]
             .as_str()
             .or_else(|| presentation["subject"].as_str())
-            .and_then(crate::sounds_pipeline::builtin_sound_subject);
+            .and_then(crate::voice::spoken::local_sound_subject);
     }
 
     pub fn observe(&mut self, request: &str) {
@@ -651,6 +651,9 @@ mod tests {
             focus.observe(request);
             assert!(focus.take(Some("again"), &tools).is_none());
         }
+        focus.confirmed(&json!({"pack_id":"guitar"}));
+        let alternate = focus.take(Some("אותה גיטרה אבל גרסה אחרת"), &tools).unwrap();
+        assert_eq!(alternate.function_calls[0].arguments, json!({"action":"different","lang":"he"}));
         focus.confirmed(&json!({"pack_id":"cat"}));
         assert!(focus.take(None, &tools).is_none());
         focus.confirmed(&json!({"pack_id":"cat"}));
@@ -740,6 +743,21 @@ mod tests {
                 json!({"action":"play","subject":"frog","lang":"he"}),
             ),
             (
+                "איך נשמעת גיטרה",
+                "sounds",
+                json!({"action":"play","subject":"guitar","lang":"he"}),
+            ),
+            (
+                "ואיך נשמעים תופים",
+                "sounds",
+                json!({"action":"play","subject":"drums","lang":"he"}),
+            ),
+            (
+                "איך נשמע כלב",
+                "sounds",
+                json!({"action":"play","subject":"dog","lang":"he"}),
+            ),
+            (
                 "Как говорит корова?",
                 "sounds",
                 json!({"action":"play","subject":"cow","lang":"ru"}),
@@ -796,6 +814,12 @@ mod tests {
             "Play Paper by Pine, no, play Snow by Lake",
             "Play Paper by Pine without the drums",
             "Tell me a joke about a dog sound",
+            "לא תשמיע קול של כלב",
+            "איך נשמעת גיטרה ותופים?",
+            "אפשר לשמוע גולדן רטריבר נובח",
+            "ואיך נשמעים תופים במערה?",
+            "איך נשמעת ספרה?",
+            "How does a digit sound?",
             "What does a horse sound like in a cave?",
             "Play a cat sound, sorry, a dog sound in a cave.",
             "Play a cat sound and a dog sound.",
