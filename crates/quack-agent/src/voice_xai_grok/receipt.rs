@@ -131,6 +131,9 @@ fn sound_intro_receipt(name: &str, data: &Value) -> Option<(String, Option<Strin
             .get("variant_label")
             .and_then(Value::as_str)
             .and_then(safe_sound_label)
+        && lang
+            .as_deref()
+            .is_none_or(|l| crate::voice::spoken_variant_label_for_lang(&variant, l))
     {
         payload["variant"] = json!(variant);
     }

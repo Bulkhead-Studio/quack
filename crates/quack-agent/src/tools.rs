@@ -3398,13 +3398,22 @@ fn variant_image_indices(entry: &SoundPackEntry, label: &str) -> Vec<usize> {
         .collect()
 }
 
-// Keep untrusted photo metadata out of spoken titles unless it is a short noun phrase.
-fn spoken_variant_label(label: &str) -> bool {
-    label.chars().count() <= 32
-        && label.split_whitespace().count() <= 4
-        && label.chars().any(char::is_alphabetic)
-        && label.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '’' | '׳'))
-        && !crate::voice::tool_speech::ToolSpeech::rejects_complete(label)
+fn live_variant_labels_csv(entry: &SoundPackEntry, strict_disk: bool) -> String {
+    let mut seen = Vec::new();
+    for img in &entry.images {
+        let Some(lbl) = img.variant_label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let path = Path::new(&img.path);
+        if img.path.trim().is_empty() || ((strict_disk || path.is_absolute()) && !path.is_file()) {
+            continue;
+        }
+        if !seen.iter().any(|s: &String| s.eq_ignore_ascii_case(lbl)) {
+            seen.push(lbl.to_string());
+        }
+    }
+    seen.join(", ")
 }
 
 fn catalog_sound_request<'a>(
@@ -3413,9 +3422,15 @@ fn catalog_sound_request<'a>(
     qualifier: Option<&'a str>,
 ) -> Option<(SoundPackEntry, Option<&'a str>)> {
     let Some(q) = qualifier else {
-        return sounds.find_pack_by_variant_label(subject)
-            .map(|(entry, _)| (entry, Some(subject)))
-            .or_else(|| sounds.find_pack(subject, None).map(|entry| (entry, None)));
+        // Dedicated pack names and aliases always outrank a photo variant inside another pack.
+        return sounds
+            .find_pack(subject, None)
+            .map(|entry| (entry, None))
+            .or_else(|| {
+                sounds
+                    .find_pack_by_variant_label(subject)
+                    .map(|(entry, _)| (entry, Some(subject)))
+            });
     };
     let entry = sounds.find_pack(subject, Some(q))?;
     let want = normalize_exact_phrase(q);
@@ -5094,8 +5109,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     let presentation_id = c.sessions.begin_presentation();
                     let now_ts = Utc::now().timestamp().max(0) as u64;
 
+                    enum PlayEntryOutcome {
+                        Played(Value),
+                        VariantPhotoMissing { pack_id: String, live_labels: String },
+                    }
                     let play_entry = |entry: SoundPackEntry, variant: Option<&str>, rehydrated: bool|
-                        -> Result<Value, String> {
+                        -> Result<PlayEntryOutcome, String> {
                         // Keep the full gallery so the path, crop, provenance and image index
                         // all describe the same catalog photo. A stale label is not a bad pack.
                         let indices = variant.map(|label| {
@@ -5108,11 +5127,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         });
                         if indices.as_ref().is_some_and(Vec::is_empty) {
                             log::warn!(event = "sounds_variant_photo_missing"; "no matching photo");
-                            return Ok(json!({
-                                "status": "cache_miss", "cache_hit": false, "rehydrated": rehydrated,
-                                "reason": "variant_photo_missing", "canonical_id": entry.id,
-                                "reply_lang": lang, "presentation_id": presentation_id,
-                            }));
+                            return Ok(PlayEntryOutcome::VariantPhotoMissing {
+                                pack_id: entry.id.clone(),
+                                live_labels: live_variant_labels_csv(&entry, strict_disk),
+                            });
                         }
                         let result = c.commit_sound_over_youtube_opt(true, || {
                             // Read the previous image under the same lock as the commit so
@@ -5129,10 +5147,10 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             )
                         })?;
                         let Some(mut pres) = result else {
-                            return Ok(json!({
+                            return Ok(PlayEntryOutcome::Played(json!({
                                 "status": "superseded", "cache_hit": false, "rehydrated": true,
                                 "regenerated": false, "reply_lang": lang,
-                            }));
+                            })));
                         };
                         attach_ambient_bed(&c, &mut pres);
                         if !rehydrated {
@@ -5148,21 +5166,27 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             receipt["variant_matched"] = json!(true);
                             receipt["matched_variant"] = json!(label);
                             receipt["variant"] = json!(label);
-                            // The voice bridge derives its lead-in from titles[reply_lang].
-                            // Project only the receipt, preserving localized library titles.
-                            if spoken_variant_label(label) {
-                                pres.title = label.to_owned();
-                                pres.titles.insert(lang.clone(), label.to_owned());
+                            // Keep `pres.title` and `pres.titles` as the localized pack subject
+                            // (so Grok receipts preserve localized subjects and never suffer
+                            // cross-script drift), emitting `lead_in` only when script-safe.
+                            if crate::voice::spoken_variant_label_for_lang(label, &lang) {
+                                receipt["lead_in"] = json!(crate::voice::format_sound_lead_in(
+                                    label,
+                                    Some(&lang)
+                                ));
                             }
                         }
                         receipt["presentation"] = json!(pres);
-                        Ok(receipt)
+                        Ok(PlayEntryOutcome::Played(receipt))
                     };
 
-                    let index_hit = c.pack_index
-                        .resolve_sound_request(subject, qualifier, Some(&lang))
-                        .map_err(tool_err)?;
-                    if let Some(hit) = index_hit {
+                    for _ in 0..8 {
+                        let index_hit = c.pack_index
+                            .resolve_sound_request(subject, qualifier, Some(&lang))
+                            .map_err(tool_err)?;
+                        let Some(hit) = index_hit else {
+                            break;
+                        };
                         if hit.local_cached {
                             // Prefer registered catalog entry, else load ONLY if real files exist on disk!
                             let entry = c.sounds.get_pack(&hit.canonical_id).or_else(|| {
@@ -5179,16 +5203,24 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
 
                             if let Some(entry) = entry {
                                 match play_entry(entry, hit.matched_variant.as_deref(), false) {
-                                    Ok(receipt) => return Ok(receipt),
+                                    Ok(PlayEntryOutcome::Played(receipt)) => return Ok(receipt),
+                                    Ok(PlayEntryOutcome::VariantPhotoMissing { pack_id, live_labels }) => {
+                                        // Heal stale index labels from disk truth and retry so sibling
+                                        // packs or full cache_miss/candidates/auto_create can run cleanly.
+                                        let _ = c.pack_index.set_variant_labels(&pack_id, &live_labels);
+                                        continue;
+                                    }
                                     Err(_) => {
                                         // Stale/phantom entry missing media on disk — purge and fall through to cache_miss!
                                         c.sounds.remove_pack(&hit.canonical_id);
                                         let _ = c.pack_index.delete(&hit.canonical_id);
+                                        break;
                                     }
                                 }
                             } else {
                                 // Phantom DB row not backed by real disk files — purge instead of fabricating bytes!
                                 let _ = c.pack_index.delete(&hit.canonical_id);
+                                break;
                             }
                         } else if hit.archived {
                             // Evicted from local 112 MiB hot cache (`local_path IS NULL`).
@@ -5203,10 +5235,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                         .sounds
                                         .get_pack(&manifest.id)
                                         .or_else(|| SoundPackEntry::from_pack_dir(&dest).ok());
-                                    if let Some(entry) = entry
-                                        && let Ok(receipt) = play_entry(entry, hit.matched_variant.as_deref(), true)
-                                    {
-                                        return Ok(receipt);
+                                    if let Some(entry) = entry {
+                                        match play_entry(entry, hit.matched_variant.as_deref(), true) {
+                                            Ok(PlayEntryOutcome::Played(receipt)) => return Ok(receipt),
+                                            Ok(PlayEntryOutcome::VariantPhotoMissing { pack_id, live_labels }) => {
+                                                let _ = c.pack_index.set_variant_labels(&pack_id, &live_labels);
+                                                continue;
+                                            }
+                                            Err(_) => {}
+                                        }
                                     }
                                     return Ok(json!({
                                         "status": "cache_miss",
@@ -5261,10 +5298,13 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     // find_pack's bare-subject fallback for an unknown qualifier.
                     if let Some((entry, variant)) = catalog_sound_request(&c.sounds, subject, qualifier) {
                         let pack_id = entry.id.clone();
-                        if let Ok(receipt) = play_entry(entry, variant, false) {
-                            return Ok(receipt);
+                        match play_entry(entry, variant, false) {
+                            Ok(PlayEntryOutcome::Played(receipt)) => return Ok(receipt),
+                            Ok(PlayEntryOutcome::VariantPhotoMissing { .. }) => {}
+                            Err(_) => {
+                                c.sounds.remove_pack(&pack_id);
+                            }
                         }
-                        c.sounds.remove_pack(&pack_id);
                     }
 
                     // 3. Model-first disambiguation via <2 ms SQLite FTS5:
@@ -6270,10 +6310,12 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .filter(|s| !s.is_empty());
 
                     let (pack, ref_image_idx, parent_surface) = if let Some(subj) = subject_arg {
+                        let mut matched_variant: Option<String> = None;
                         let resolved = if let Ok(Some(hit)) = c
                             .pack_index
                             .resolve_for_play_for_lang(subj, None, Some(&lang))
                         {
+                            matched_variant = hit.matched_variant;
                             c.sounds.get_pack(&hit.canonical_id).or_else(|| {
                                 hit.local_path
                                     .as_deref()
@@ -6282,16 +6324,44 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         } else {
                             None
                         }
-                        .or_else(|| c.sounds.find_pack(subj, None));
+                        .or_else(|| {
+                            c.sounds.find_pack(subj, None).or_else(|| {
+                                c.sounds.find_pack_by_variant_label(subj).map(|(entry, _)| {
+                                    matched_variant = Some(subj.to_string());
+                                    entry
+                                })
+                            })
+                        });
                         let pack = resolved.ok_or_else(|| {
                             tool_err(format!("no installed sound pack matching '{subj}' to remix"))
                         })?;
-                        let active_parent = c
-                            .sounds
-                            .active()
-                            .map(|p| p.parent_surface)
+                        let active = c.sounds.active();
+                        let active_parent = active
+                            .as_ref()
+                            .map(|p| p.parent_surface.clone())
                             .unwrap_or_else(|| "clock".to_string());
-                        (pack, 0usize, active_parent)
+                        let strict_disk = c.strict_disk_packs();
+                        let ref_idx = if let Some(label) = matched_variant.as_deref() {
+                            let mut indices = variant_image_indices(&pack, label);
+                            indices.retain(|&i| {
+                                let path = Path::new(&pack.images[i].path);
+                                (!strict_disk && !path.is_absolute()) || path.is_file()
+                            });
+                            if indices.is_empty() {
+                                return Err(tool_err(format!(
+                                    "no installed photo matching variant '{label}' in sound pack '{}' to remix",
+                                    pack.id
+                                )));
+                            }
+                            active
+                                .as_ref()
+                                .filter(|p| p.pack_id == pack.id && indices.contains(&p.image_index))
+                                .map(|p| p.image_index)
+                                .unwrap_or(indices[0])
+                        } else {
+                            0usize
+                        };
+                        (pack, ref_idx, active_parent)
                     } else if let Some(active) = c.sounds.active() {
                         let pack = c.sounds.get_pack(&active.pack_id).or_else(|| {
                             SoundPackEntry::from_pack_dir(
@@ -16803,13 +16873,47 @@ mod tests {
             assert_eq!(pres["image_index"], index);
             assert_eq!(pres["image_count"], 4);
             assert_eq!(pres["variant_label"], "Golden Retriever");
-            assert_eq!(pres["titles"]["he"], "Golden Retriever");
+            // Keep localized pack subject intact on presentation for Grok receipts while
+            // emitting the script-safe variant lead-in for Codex/spoken handoffs.
+            assert_eq!(pres["titles"]["he"], "כלב");
+            assert_eq!(pres["title"], "כלב");
             assert_eq!(crate::voice::extract_sound_lead_in_response("sounds.play", &res.output)
                 .as_deref(), Some("הנה Golden Retriever."));
             let active = rt.ctx.sounds.active().unwrap();
             assert_eq!(active.visual_path, format!("packs/dog/photo_{}.webp", index + 1));
             assert_eq!(active.title, "כלב");
         }
+
+        // Cross-script guard: English turn matching a Hebrew variant label must keep an English
+        // lead-in and never inject Hebrew into an English intro (zero Grok ScriptDrift).
+        let mut dog_with_he_label = rt.ctx.sounds.get_pack("dog").unwrap();
+        dog_with_he_label.images.push(crate::state::SoundImage {
+            variant_label: Some("גולדן רטריבר".into()),
+            ..crate::state::SoundImage::new("photo_5", "packs/dog/photo_5.webp")
+        });
+        rt.ctx.sounds.register_pack(dog_with_he_label);
+        rt.ctx
+            .pack_index
+            .set_variant_labels(
+                "dog",
+                "Border Collie, Golden Retriever, Yellow Labrador, גולדן רטריבר",
+            )
+            .unwrap();
+        let en_he_var = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({"subject": "גולדן רטריבר", "lang": "en"}),
+            )
+            .await;
+        assert!(en_he_var.ok, "{:?}", en_he_var.output);
+        assert_eq!(en_he_var.output["status"], "playing");
+        assert!(en_he_var.output.get("lead_in").is_none());
+        assert_eq!(
+            crate::voice::extract_sound_lead_in_response("sounds.play", &en_he_var.output)
+                .as_deref(),
+            Some("Here's a dog.")
+        );
 
         let previous = rt.ctx.sounds.active().unwrap().presentation_id;
         for id in ["tiger", "bear"] {
@@ -16839,19 +16943,149 @@ mod tests {
             assert_eq!(rt.ctx.sounds.active().unwrap().presentation_id, previous);
         }
 
+        // Stale variant label on Pack A ("dog") heals SQLite index and falls back to live sibling
+        // Pack B ("canine"), or to rich cache_miss with candidates/hint when no sibling matches.
         let mut stale = rt.ctx.sounds.get_pack("dog").unwrap();
         stale.images.truncate(1);
         rt.ctx.sounds.register_pack(stale);
-        let miss = rt.invoke(CallerPrincipal::FamilyVoice, "sounds.play",
-            json!({"subject":"golden retriever"})).await;
-        assert_eq!(miss.output["status"], "cache_miss");
-        assert_eq!(rt.ctx.sounds.active().unwrap().presentation_id, previous);
+        rt.ctx.sounds.register_pack(SoundPackEntry {
+            id: "canine".into(),
+            subject: "canine".into(),
+            title: "Canine".into(),
+            visual_path: "packs/canine/photo_1.webp".into(),
+            images: vec![crate::state::SoundImage {
+                variant_label: Some("Golden Retriever".into()),
+                ..crate::state::SoundImage::new("photo_1", "packs/canine/photo_1.webp")
+            }],
+            takes: vec![crate::state::SoundTake::new("bark", "packs/canine/bark.wav")],
+            ..Default::default()
+        });
+        rt.ctx
+            .pack_index
+            .upsert(&PackRecord {
+                canonical_id: "canine".into(),
+                subject: "canine".into(),
+                title: "Canine".into(),
+                variant_labels: "Golden Retriever".into(),
+                local_path: Some("packs/canine".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let fallback_sibling = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({"subject": "golden retriever", "lang": "en"}),
+            )
+            .await;
+        assert!(fallback_sibling.ok, "{:?}", fallback_sibling.output);
+        assert_eq!(fallback_sibling.output["status"], "playing");
+        assert_eq!(fallback_sibling.output["presentation"]["pack_id"], "canine");
         assert!(rt.ctx.pack_index.get("dog").unwrap().is_some());
+
+        // Remove sibling's matching photo too -> heals canine and falls through to rich cache_miss
+        // (with candidates/hint) rather than a stripped early return.
+        let mut stale_canine = rt.ctx.sounds.get_pack("canine").unwrap();
+        stale_canine.images[0].variant_label = None;
+        rt.ctx.sounds.register_pack(stale_canine);
+        let prev_after_canine = rt.ctx.sounds.active().unwrap().presentation_id;
+        let miss = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({"subject": "golden retriever"}),
+            )
+            .await;
+        assert_eq!(miss.output["status"], "cache_miss");
+        assert!(miss.output.get("hint").is_some(), "expected rich cache_miss: {:?}", miss.output);
+        assert_eq!(rt.ctx.sounds.active().unwrap().presentation_id, prev_after_canine);
+        assert!(rt.ctx.pack_index.get("dog").unwrap().is_some());
+
+        // Dedicated catalog-only pack outranks a photo variant inside another catalog pack.
+        rt.ctx.sounds.register_pack(SoundPackEntry {
+            id: "border-collie".into(),
+            subject: "border collie".into(),
+            title: "Border Collie".into(),
+            visual_path: "packs/border-collie/photo_1.webp".into(),
+            images: vec![crate::state::SoundImage::new("p1", "packs/border-collie/photo_1.webp")],
+            takes: vec![crate::state::SoundTake::new("t1", "packs/border-collie/t1.wav")],
+            ..Default::default()
+        });
+        rt.ctx.pack_index.set_variant_labels("dog", "").unwrap();
+        let dedicated_cat = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.play",
+                json!({"subject": "border collie", "lang": "en"}),
+            )
+            .await;
+        assert_eq!(dedicated_cat.output["status"], "playing");
+        assert_eq!(dedicated_cat.output["presentation"]["pack_id"], "border-collie");
+        assert!(dedicated_cat.output.get("variant_matched").is_none());
+
         let generic = rt.invoke(CallerPrincipal::FamilyVoice, "sounds.play",
             json!({"subject":"dog", "lang":"en"})).await;
         assert_eq!(generic.output["status"], "playing");
         assert!(generic.output.get("variant_matched").is_none());
         assert_eq!(generic.output["presentation"]["title"], "Dog");
+    }
+
+    #[tokio::test]
+    async fn sounds_remix_with_variant_subject_selects_matching_breed_photo() {
+        let dir = tempdir().unwrap();
+        let packs_dir = dir.path().join("packs");
+        let dog_dir = packs_dir.join("dog");
+        std::fs::create_dir_all(&dog_dir).unwrap();
+        // Make index 0 (`collie.jpg`) un-decodable so remixing `"golden retriever"` can only
+        // succeed when it genuinely selects index 1 (`retriever.jpg`) rather than index 0.
+        let retriever_jpg =
+            crate::sounds_pipeline::encode_solid_jpeg(1280, 800, [220, 180, 90], 82).unwrap();
+        let bark_wav = crate::sounds_pipeline::encode_pcm16_wav(&[400i16; 16_000], 16_000, 1);
+        std::fs::write(dog_dir.join("collie.jpg"), b"not-a-valid-jpeg").unwrap();
+        std::fs::write(dog_dir.join("retriever.jpg"), &retriever_jpg).unwrap();
+        std::fs::write(dog_dir.join("bark.wav"), &bark_wav).unwrap();
+        std::fs::write(
+            dog_dir.join("pack.toml"),
+            "schema_version = 2\nid = \"dog\"\nsubject = \"dog\"\ntitle = \"Dog\"\ncategory = \"animals\"\n\
+             [[photos]]\nid = \"dog-collie\"\nfile = \"collie.jpg\"\nvariant_label = \"Border Collie\"\nsource = \"wikimedia\"\n\
+             [[photos]]\nid = \"dog-retriever\"\nfile = \"retriever.jpg\"\nvariant_label = \"Golden Retriever\"\nsource = \"wikimedia\"\n\
+             [[takes]]\nid = \"dog-bark\"\npath = \"bark.wav\"\nduration_ms = 1000\n",
+        )
+        .unwrap();
+
+        let mut cfg = QuackRuntimeConfig::new(dir.path());
+        cfg.packs_dir = Some(packs_dir.clone());
+        let rt = QuackRuntime::new(cfg).unwrap();
+        let entry = SoundPackEntry::from_pack_dir(&dog_dir).unwrap();
+        rt.ctx.sounds.register_pack(entry);
+        let _ = rt.ctx.pack_index.sync_disk_packs(&packs_dir, &rt.ctx.sounds);
+
+        let remix_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "subject": "golden retriever", "instruction": "wearing sunglasses" }),
+            )
+            .await;
+        assert!(remix_res.ok, "{:?}", remix_res.output);
+        assert_eq!(remix_res.output["status"], "remixed");
+        assert_eq!(remix_res.output["pack_id"], "dog");
+        // Reference image was index 1 (Golden Retriever, warm gold), not index 0 (dark Border Collie).
+        let updated_toml = std::fs::read_to_string(dog_dir.join("pack.toml")).unwrap();
+        assert!(updated_toml.contains("wearing sunglasses"), "{updated_toml}");
+        // Stale variant label with no installed photo must fail instead of silently remixing index 0.
+        rt.ctx
+            .pack_index
+            .set_variant_labels("dog", "Border Collie, Golden Retriever, Poodle")
+            .unwrap();
+        let stale_err = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "sounds.remix",
+                json!({ "subject": "poodle", "instruction": "wearing sunglasses" }),
+            )
+            .await;
+        assert!(!stale_err.ok, "stale variant remix must fail cleanly: {:?}", stale_err.output);
     }
 
     #[tokio::test]

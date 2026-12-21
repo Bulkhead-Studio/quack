@@ -762,7 +762,7 @@ def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
     late_spike_ratio = 0.0
     if rms > 1.0:
         win_100 = max(1, int(round(sr * 0.10)))
-        for off_ms in range(600, 180, -20):
+        for off_ms in range(600, 80, -20):
             lo = max(0, n - int(round(sr * off_ms / 1000.0)))
             hi = min(n, lo + win_100)
             if hi > lo:
@@ -785,13 +785,20 @@ def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
                 break
 
     issues: list[str] = []
+    cid = pack_id.strip().lower()
+    smooth_ambient_fade = (
+        cid in AMBIENT_NOISE_EXEMPT_IDS
+        and end_180ms_ratio < 0.35
+        and end_200_ratio < 0.35
+        and quiet_tail_ms >= 80
+    )
     if first_2ms_peak >= 300:
         issues.append(f"start click ({first_2ms_peak} counts >= 300)")
     if duration_ms < 1950 or duration_ms > 5500:
         issues.append(f"duration outside unified 1.95-5.50s range ({duration_ms} ms)")
-    if duration_ms >= 2200 and end_180ms_ratio >= 0.50:
+    if duration_ms >= 1950 and end_180ms_ratio >= 0.50:
         issues.append(f"abrupt_ending_cut (end_180ms_ratio={end_180ms_ratio:.2f} >= 0.50 at {duration_ms} ms)")
-    if duration_ms >= 1950 and rms > 1.0:
+    if duration_ms >= 1950 and rms > 1.0 and not smooth_ambient_fade:
         if quiet_tail_ms < 170 and prefade_ratio >= 0.70:
             issues.append(
                 f"abrupt_prefade_cut (prefade_ratio={prefade_ratio:.2f} >= 0.70, quiet_tail={quiet_tail_ms} ms < 170 ms)"
@@ -810,7 +817,6 @@ def analyze_audio_dsp(path: Path, pack_id: str = "") -> dict[str, Any]:
         issues.append(f"too quiet (peak={peak}, rms={rms_dbfs} dBFS)")
     if peak > 31800:
         issues.append(f"hard peak clipping (peak={peak} > 31800)")
-    cid = pack_id.strip().lower()
     if cid and cid not in SUB_BASS_EXEMPT_IDS and spec["speaker_band_ratio"] < 0.20:
         issues.append(
             f"sub_bass_inaudible_on_small_speaker (220-8000Hz ratio={spec['speaker_band_ratio']:.2f}, "
@@ -1821,12 +1827,32 @@ def run_self_test() -> int:
             fade_out_s=0.78,
             power=2.5,
         )
+        w_short_eof = Path(td) / "short_eof_burst.wav"
+        _write_wav(
+            w_short_eof,
+            [
+                (0.35 if (i < int(sr * 1.20) or i >= int(sr * 1.90)) else 0.0)
+                * math.sin(2.0 * math.pi * 520.0 * i / sr)
+                for i in range(int(sr * 2.00))
+            ],
+            fade_out_s=0.0,
+            power=2.0,
+        )
+        rain_rng = random.Random(42)
+        rain_vals = [0.22 * rain_rng.uniform(-1.0, 1.0) for _ in range(int(sr * 3.6))]
+        w_rain_smooth = Path(td) / "rain_smooth.wav"
+        w_rain_chop = Path(td) / "rain_chop.wav"
+        _write_wav(w_rain_smooth, rain_vals, fade_out_s=0.42, power=2.0)
+        _write_wav(w_rain_chop, rain_vals, fade_out_s=0.0, power=2.0)
         st_gc = analyze_audio_dsp(w_guitar_chop, pack_id="guitar")
         st_dc = analyze_audio_dsp(w_drums_chop, pack_id="drums")
         st_cc = analyze_audio_dsp(w_cow_chop, pack_id="cow")
         st_dogc = analyze_audio_dsp(w_dog_chop, pack_id="dog")
         st_dogn = analyze_audio_dsp(w_dog_nat, pack_id="dog")
         st_sl = analyze_audio_dsp(w_smooth_long, pack_id="guitar")
+        st_seof = analyze_audio_dsp(w_short_eof, pack_id="dog")
+        st_rs = analyze_audio_dsp(w_rain_smooth, pack_id="rain")
+        st_rc = analyze_audio_dsp(w_rain_chop, pack_id="rain")
         checks.append(
             (
                 "dsp_prefade_cutoff_catches_chops_and_passes_natural_endings",
@@ -1838,10 +1864,17 @@ def run_self_test() -> int:
                 and any("abrupt_prefade_cut" in x for x in st_cc["dsp_issues"])
                 and (not st_dogc["dsp_ok"])
                 and any("abrupt_prefade_cut" in x for x in st_dogc["dsp_issues"])
+                and (not st_seof["dsp_ok"])
+                and any("abrupt_ending_cut" in x for x in st_seof["dsp_issues"])
+                and st_seof["late_spike_ratio"] >= 1.20
                 and st_dogn["dsp_ok"]
-                and st_sl["dsp_ok"],
+                and st_sl["dsp_ok"]
+                and st_rs["dsp_ok"]
+                and (not st_rc["dsp_ok"]),
                 f"guitar={st_gc['dsp_issues']}, drums={st_dc['dsp_issues']}, cow={st_cc['dsp_issues']}, "
-                f"dog_chop={st_dogc['dsp_issues']}, dog_nat_ok={st_dogn['dsp_ok']}, smooth_long_ok={st_sl['dsp_ok']}",
+                f"dog_chop={st_dogc['dsp_issues']}, short_eof={st_seof['dsp_issues']}, "
+                f"dog_nat_ok={st_dogn['dsp_ok']}, smooth_long_ok={st_sl['dsp_ok']}, "
+                f"rain_smooth_ok={st_rs['dsp_ok']}, rain_chop_ok={st_rc['dsp_ok']}",
             )
         )
 
@@ -1881,6 +1914,128 @@ def run_self_test() -> int:
             and (not any("lion" in o.lower() or "bear" in o.lower() for o in yt_opts))
             and sp_gated["takes"][0]["verdict"] == "pass",
             f"sp_opts={sp_opts}, yt_opts={yt_opts}, verdict={sp_gated['takes'][0]['verdict']}",
+        )
+    )
+
+    # 6. Remastering SSRF/redirect URL guard, provenance/license fail-closed checks, and empty PCM safety.
+    import build_packs as bp
+
+    bad_urls = [
+        "https://evil.example/?freesound.org/s/123/",
+        "https://freesound.org.evil.example/s/123/",
+        "http://freesound.org/s/123/",
+        "https://127.0.0.1/s/123/",
+        "https://localhost/s/123/",
+        "https://printer." + "local/s/123/",
+        "https://router.home.arpa/s/123/",
+        "https://user:pass@freesound.org/s/123/",
+        "https://freesound.org:8443/s/123/",
+    ]
+    ssrf_blocked = True
+    for bad_u in bad_urls:
+        try:
+            bp._validate_remote_url(bad_u, allowed_hosts=bp.REMASTER_SOURCE_HOSTS)
+            ssrf_blocked = False
+        except ValueError:
+            pass
+    # Redirect handler must reject hop to non-allowlisted / loopback target.
+    redir_handler = bp._ValidatedRedirectHandler(allowed_hosts=bp.REMASTER_SOURCE_HOSTS)
+    redir_req = urllib.request.Request("https://freesound.org/s/123/")
+    redir_blocked = False
+    try:
+        redir_handler.redirect_request(redir_req, None, 302, "Found", {}, "https://127.0.0.1/internal")
+    except ValueError:
+        redir_blocked = True
+    # Freesound HTML parser rejects sidebar wrong-ID previews, blocked IDs, CC-BY-NC, and spoken titles,
+    # while accepting exact-ID CC0 previews.
+    fs_wrong_id = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        'https://cdn.freesound.org/previews/999/999999_1-hq.ogg',
+        "123456",
+        "https://freesound.org/people/u/sounds/123456/",
+    )
+    fs_nc = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><a href="https://creativecommons.org/licenses/by-nc/4.0/">NC</a>'
+        'https://cdn.freesound.org/previews/123/123456_1-hq.ogg',
+        "123456",
+        "https://freesound.org/people/u/sounds/123456/",
+    )
+    fs_blocked_id = bp._parse_freesound_html_candidate(
+        '<title>Sheep</title><a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        'https://cdn.freesound.org/previews/171/171151_1-hq.ogg',
+        "171151",
+        "https://freesound.org/people/u/sounds/171151/",
+    )
+    fs_ok = bp._parse_freesound_html_candidate(
+        '<title>Dog bark</title><a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0</a>'
+        'https://cdn.freesound.org/previews/999/999999_1-lq.ogg '
+        'https://cdn.freesound.org/previews/123/123456_7-lq.ogg',
+        "123456",
+        "https://freesound.org/people/u/sounds/123456/",
+    )
+    # Wikimedia imageinfo parser rejects CC-BY-NC & spoken pronunciation entries, accepts open audio.
+    wm_nc = bp._parse_wikimedia_imageinfo_candidate(
+        {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Dog.ogg",
+                        "imageinfo": [
+                            {
+                                "url": "https://upload.wikimedia.org/wikipedia/commons/a/a1/Dog.ogg",
+                                "extmetadata": {"LicenseShortName": {"value": "CC BY-NC 4.0"}},
+                            }
+                        ],
+                    }
+                }
+            }
+        },
+        "https://commons.wikimedia.org/wiki/File:Dog.ogg",
+    )
+    wm_ok = bp._parse_wikimedia_imageinfo_candidate(
+        {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Dog_bark.ogg",
+                        "imageinfo": [
+                            {
+                                "url": "https://upload.wikimedia.org/wikipedia/commons/a/a1/Dog_bark.ogg",
+                                "extmetadata": {
+                                    "LicenseShortName": {"value": "CC BY 4.0"},
+                                    "Artist": {"value": "Field Recordist"},
+                                },
+                            }
+                        ],
+                    }
+                }
+            }
+        },
+        "https://commons.wikimedia.org/wiki/File:Dog_bark.ogg",
+    )
+    empty_st = bp.analyze_pcm16(b"")
+    checks.append(
+        (
+            "remaster_ssrf_provenance_license_and_empty_pcm_safety",
+            ssrf_blocked
+            and redir_blocked
+            and fs_wrong_id is None
+            and fs_nc is None
+            and fs_blocked_id is None
+            and fs_ok == {
+                "url": "https://cdn.freesound.org/previews/123/123456_7-hq.ogg",
+                "license": "CC0-1.0",
+            }
+            and wm_nc is None
+            and wm_ok == {
+                "url": "https://upload.wikimedia.org/wikipedia/commons/a/a1/Dog_bark.ogg",
+                "license": "CC-BY-4.0",
+                "author": "Field Recordist",
+            }
+            and empty_st["abrupt_prefade_cut"] is False
+            and empty_st["prefade_ratio"] == 0.0
+            and empty_st["quiet_tail_ms"] == 0,
+            f"ssrf={ssrf_blocked}, redir={redir_blocked}, fs_ok={fs_ok}, wm_ok={wm_ok}, empty_cut={empty_st['abrupt_prefade_cut']}",
         )
     )
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import ipaddress
 import json
 import math
 import os
@@ -39,7 +40,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
+try:
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
+except ImportError:  # pragma: no cover - optional for audio-only & self-test imports
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    ImageFilter = None  # type: ignore[assignment]
+    ImageFont = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
+    ImageStat = None  # type: ignore[assignment]
 
 from sound_source import known_spoken, spoken_recording
 
@@ -339,7 +348,106 @@ HOST_MIN_INTERVAL = {
     "api.inaturalist.org": 0.35,
     "inaturalist-open-data.s3.amazonaws.com": 0.15,
     "freesound.org": 0.45,
+    "cdn.freesound.org": 0.35,
 }
+
+AMBIENT_NOISE_EXEMPT_IDS = frozenset(
+    {
+        "white_noise",
+        "pink_noise",
+        "brown_noise",
+        "rain",
+        "heavy_rain",
+        "ocean_waves",
+        "waterfall",
+        "wind",
+        "blizzard",
+        "river",
+        "babbling_brook",
+        "crackling_fire",
+        "oscillating_fan",
+        "baby_shusher",
+        "vacuum_cleaner",
+        "dishwasher",
+        "washing_machine",
+        "kettle",
+        "coffee_maker",
+        "blender",
+        "forest",
+        "country_night",
+        "volcano",
+        "thunder",
+        "jet",
+        "rocket",
+        "airplane",
+        "helicopter",
+        "chainsaw",
+        "lawnmower",
+        "drill",
+        "saw",
+        "fireworks",
+    }
+)
+
+REMASTER_SOURCE_HOSTS = frozenset({"freesound.org", "www.freesound.org", "commons.wikimedia.org"})
+REMASTER_DOWNLOAD_HOSTS = frozenset({"cdn.freesound.org", "upload.wikimedia.org"})
+
+
+def _validate_remote_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str] | None = None,
+) -> urllib.parse.SplitResult:
+    """Enforce strict HTTPS authority validation (zero SSRF, zero non-HTTPS/IP/local targets)."""
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    if parsed.scheme != "https":
+        raise ValueError(f"refusing non-HTTPS URL scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("refusing URL with embedded userinfo")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError("URL missing hostname")
+    if parsed.port not in (None, 443):
+        raise ValueError(f"refusing non-443 HTTPS port: {parsed.port}")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"refusing IP literal host: {host}")
+    if (
+        host == "localhost"
+        or host.endswith((".local", ".internal", ".localhost", ".lan", ".home.arpa"))
+    ):
+        raise ValueError(f"refusing local/internal host: {host}")
+    if allowed_hosts is not None and host not in allowed_hosts:
+        raise ValueError(f"host {host!r} not in allowlist {sorted(allowed_hosts)}")
+    return parsed
+
+
+class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(
+        self,
+        *,
+        allowed_hosts: frozenset[str] | None = None,
+        max_redirects: int = 5,
+    ) -> None:
+        super().__init__()
+        self._allowed_hosts = allowed_hosts
+        self._max_redirects = max_redirects
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        hops = int(getattr(req, "_quack_redirect_hops", 0))
+        if hops >= self._max_redirects:
+            raise urllib.error.HTTPError(
+                newurl, code, f"too many redirects (>{self._max_redirects})", headers, fp
+            )
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_remote_url(resolved, allowed_hosts=self._allowed_hosts)
+        next_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if next_req is not None:
+            setattr(next_req, "_quack_redirect_hops", hops + 1)
+        return next_req
 
 
 def _rate_limit(url: str) -> None:
@@ -363,7 +471,9 @@ def http_get_bytes(
     max_bytes: int = 25 * 1024 * 1024,
     retries: int = 3,
     extra_headers: dict[str, str] | None = None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> bytes:
+    _validate_remote_url(url, allowed_hosts=allowed_hosts)
     cache_path = None
     if cache_dir is not None:
         h = hashlib.sha256(url.encode("utf-8")).hexdigest()
@@ -375,12 +485,16 @@ def http_get_bytes(
     if extra_headers:
         headers.update(extra_headers)
 
+    opener = urllib.request.build_opener(
+        _ValidatedRedirectHandler(allowed_hosts=allowed_hosts, max_redirects=5)
+    )
     last_err: Exception | None = None
     for attempt in range(retries):
         _rate_limit(url)
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
+                _validate_remote_url(resp.geturl(), allowed_hosts=allowed_hosts)
                 cl = resp.headers.get("Content-Length")
                 if cl and cl.isdigit() and int(cl) > max_bytes:
                     raise ValueError(f"response too large: {cl} bytes")
@@ -421,8 +535,15 @@ def http_get_json(
     cache_dir: Path | None = None,
     timeout: int = 20,
     extra_headers: dict[str, str] | None = None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    raw = http_get_bytes(url, cache_dir=cache_dir, timeout=timeout, extra_headers=extra_headers)
+    raw = http_get_bytes(
+        url,
+        cache_dir=cache_dir,
+        timeout=timeout,
+        extra_headers=extra_headers,
+        allowed_hosts=allowed_hosts,
+    )
     return json.loads(raw.decode("utf-8"))
 
 
@@ -1263,7 +1384,7 @@ def write_pcm16_wav(path: Path, samples: list[int], sr: int = 48000) -> None:
         wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
 
 
-def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
+def analyze_pcm16(pcm: bytes, sr: int = 48000, *, pack_id: str = "") -> dict[str, Any]:
     n = len(pcm) // 2
     if n == 0:
         return {
@@ -1274,6 +1395,14 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
             "rms_dbfs": -120.0,
             "active_ratio": 0.0,
             "end_180ms_ratio": 0.0,
+            "prefade_ratio": 0.0,
+            "late_spike_ratio": 0.0,
+            "end_400_200_ratio": 0.0,
+            "end_200_ratio": 0.0,
+            "quiet_tail_ms": 0,
+            "abrupt_prefade_cut": False,
+            "abrupt_prefade_reason": "",
+            "envelope": [0.0] * 16,
         }
     samples = struct.unpack(f"<{n}h", pcm[: n * 2])
     first_2ms_n = min(n, int(sr * 0.002))  # 96 samples @ 48 kHz
@@ -1331,7 +1460,7 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
     late_spike_ratio = 0.0
     if rms > 1.0:
         win_100 = max(1, int(round(sr * 0.10)))
-        for off_ms in range(600, 180, -20):
+        for off_ms in range(600, 80, -20):
             lo = max(0, n - int(round(sr * off_ms / 1000.0)))
             hi = min(n, lo + win_100)
             if hi > lo:
@@ -1354,8 +1483,15 @@ def analyze_pcm16(pcm: bytes, sr: int = 48000) -> dict[str, Any]:
                 break
 
     duration_ms = int(round(n * 1000.0 / sr))
+    cid = pack_id.strip().lower()
+    smooth_ambient_fade = (
+        cid in AMBIENT_NOISE_EXEMPT_IDS
+        and end_180ms_ratio < 0.35
+        and end_200_ratio < 0.35
+        and quiet_tail_ms >= 80
+    )
     abrupt_prefade_reason = ""
-    if duration_ms >= 1950 and rms > 1.0:
+    if duration_ms >= 1950 and rms > 1.0 and not smooth_ambient_fade:
         if quiet_tail_ms < 170 and prefade_ratio >= 0.70:
             abrupt_prefade_reason = (
                 f"abrupt_prefade_cut (prefade_ratio={prefade_ratio:.2f} >= 0.70, quiet_tail={quiet_tail_ms} ms < 170 ms)"
@@ -1532,6 +1668,8 @@ def master_audio_take(
     out_base: Path,
     audio_format: str,
     tmpdir: Path,
+    *,
+    pack_id: str = "",
 ) -> tuple[bool, dict[str, Any], str]:
     """Unified Nest-grade deterministic DSP mastering: P75 silence trim, unified 2.0-5.2 s
     phrase-aware window, -16 LUFS active loudness norm, -2.5 dBFS soft-knee limiter, 20 ms
@@ -1707,7 +1845,7 @@ def master_audio_take(
         # Verify ACTUAL encoded output file(s) via PCM decode.
         primary_fmt, primary_path = outputs[0]
         decoded_pcm = decode_to_pcm16_48k(primary_path)
-        stats = analyze_pcm16(decoded_pcm, sr=sr)
+        stats = analyze_pcm16(decoded_pcm, sr=sr, pack_id=pack_id)
 
         if stats["duration_ms"] < 1950 or stats["duration_ms"] > 5500:
             return False, {}, f"duration out of unified 1950..5500ms range ({stats['duration_ms']} ms)"
@@ -1724,7 +1862,7 @@ def master_audio_take(
             return False, {}, f"hard peak clipping after encode (peak={stats['peak']} > 31800)"
         if stats["peak"] < 1800 or stats["rms_dbfs"] < -42.0:
             return False, {}, f"output too quiet (peak={stats['peak']}, rms={stats['rms_dbfs']:.1f} dBFS)"
-        if (stats["duration_ms"] >= 2200 and stats["end_180ms_ratio"] >= 0.48) or stats["abrupt_prefade_cut"]:
+        if (stats["duration_ms"] >= 1950 and stats["end_180ms_ratio"] >= 0.48) or stats.get("abrupt_prefade_cut", False):
             if attempt < 2:
                 continue
             reason_tail = stats["abrupt_prefade_reason"] or f"end_180ms_ratio={stats['end_180ms_ratio']:.2f}"
@@ -2680,7 +2818,9 @@ def build_single_pack(
                     raw = http_get_bytes(cand.url, cache_dir=cache_dir, timeout=10, max_bytes=20 * 1024 * 1024)
                     cidx = len(new_take_pool) + 1
                     out_base = stage_dir / "takes" / f"cand_{cidx}"
-                    ok, stats, _reason = master_audio_take(raw, out_base, audio_format, tmp_path)
+                    ok, stats, _reason = master_audio_take(
+                        raw, out_base, audio_format, tmp_path, pack_id=cid
+                    )
                     if not ok:
                         for ext in (".ogg", ".wav"):
                             p = out_base.with_suffix(ext)
@@ -2799,7 +2939,9 @@ def build_single_pack(
                             cache_dir=cache_dir,
                         )
                         out_base = stage_dir / "takes" / f"cand_fal_{fi + 1}"
-                        ok, stats, _reason = master_audio_take(raw_fal, out_base, audio_format, ftmp)
+                        ok, stats, _reason = master_audio_take(
+                            raw_fal, out_base, audio_format, ftmp, pack_id=cid
+                        )
                         if not ok:
                             for ext in (".ogg", ".wav"):
                                 p = out_base.with_suffix(ext)
@@ -3130,40 +3272,164 @@ def _patch_pack_toml_takes(pack_toml_path: Path, updates_by_file: dict[str, dict
     tmp.replace(pack_toml_path)
 
 
-def _resolve_original_source_audio_url(source_url: str) -> str | None:
-    """Resolve an open-licensed Freesound or Wikimedia Commons landing page to its raw audio URL ($0)."""
+def _parse_freesound_html_candidate(html: str, sound_id: str, source_url: str) -> dict[str, str] | None:
+    """Validate Freesound sound-page provenance, open license, and exact-ID preview URL."""
+    if spoken_recording({"id": int(sound_id), "source_url": source_url}):
+        return None
+    # Reject if no CC license link is found OR if any CC link on the sound page is non-open (NC/ND/sampling+).
+    lic_matches = re.findall(
+        r"https?://creativecommons\.org/(?:publicdomain/zero/[\d.]+|licenses/[a-z0-9+-]+/[\d.]+)/?",
+        html,
+        re.IGNORECASE,
+    )
+    if not lic_matches:
+        return None
+    lic_norm = ""
+    for raw_lic_url in lic_matches:
+        lic_url = raw_lic_url.lower()
+        if "/publicdomain/zero/" in lic_url:
+            cur_norm = "CC0-1.0"
+        elif re.search(r"/licenses/by/([0-9.]+)?", lic_url) and "nc" not in lic_url and "nd" not in lic_url:
+            ver_m = re.search(r"/licenses/by/([0-9.]+)", lic_url)
+            cur_norm = f"CC-BY-{ver_m.group(1) if ver_m else '4.0'}"
+        elif re.search(r"/licenses/by-sa/([0-9.]+)?", lic_url) and "nc" not in lic_url and "nd" not in lic_url:
+            ver_m = re.search(r"/licenses/by-sa/([0-9.]+)", lic_url)
+            cur_norm = f"CC-BY-SA-{ver_m.group(1) if ver_m else '4.0'}"
+        else:
+            return None
+        if not is_open_license(cur_norm):
+            return None
+        if not lic_norm:
+            lic_norm = cur_norm
+
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+    desc_m = re.search(
+        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)["\']',
+        html,
+        re.IGNORECASE,
+    )
+    title_txt = strip_html(title_m.group(1)) if title_m else ""
+    desc_txt = strip_html(desc_m.group(1)) if desc_m else ""
+    if spoken_recording({"id": int(sound_id), "name": title_txt, "description": desc_txt, "source_url": source_url}):
+        return None
+    if has_bad_audio_keyword(f"{title_txt} {desc_txt}", BAD_AUDIO_KEYWORDS):
+        return None
+
+    # Require exact matching Freesound sound_id in preview filename so sidebar/related previews
+    # on the same HTML page can NEVER substitute the manifest recording.
+    exact_pat = rf'https://cdn\.freesound\.org/previews/\d+/{re.escape(sound_id)}_\d+-(?:hq|lq)\.ogg'
+    matches = re.findall(exact_pat, html)
+    if not matches:
+        return None
+    chosen = next((u for u in matches if u.endswith("-hq.ogg")), matches[0].replace("-lq.ogg", "-hq.ogg"))
+    _validate_remote_url(chosen, allowed_hosts=REMASTER_DOWNLOAD_HOSTS)
+    return {"url": chosen, "license": lic_norm}
+
+
+def _parse_wikimedia_imageinfo_candidate(data: dict[str, Any], source_url: str) -> dict[str, str] | None:
+    """Validate Wikimedia Commons imageinfo URL, speech/imitation filters, and open license."""
+    for page in (data.get("query") or {}).get("pages", {}).values():
+        title = str(page.get("title") or "")
+        infos = page.get("imageinfo") or []
+        if not infos:
+            continue
+        ii = infos[0]
+        if spoken_recording(page) or spoken_recording(ii) or spoken_recording({"title": title, "source_url": source_url}):
+            return None
+        dl_url = str(ii.get("url") or "").strip()
+        if not dl_url:
+            continue
+        _validate_remote_url(dl_url, allowed_hosts=REMASTER_DOWNLOAD_HOSTS)
+        meta = ii.get("extmetadata") or {}
+        lic_raw = str((meta.get("LicenseShortName") or {}).get("value") or "")
+        if not is_open_license(lic_raw):
+            return None
+        desc = strip_html(str((meta.get("ImageDescription") or {}).get("value") or ""))
+        cats = strip_html(str((meta.get("Categories") or {}).get("value") or ""))
+        if has_bad_audio_keyword(f"{title} {desc} {cats}", BAD_AUDIO_KEYWORDS):
+            return None
+        author = strip_html(str((meta.get("Artist") or {}).get("value") or ""))
+        author = re.sub(r"\s+", " ", author)[:120]
+        out: dict[str, str] = {"url": dl_url, "license": normalize_license(lic_raw)}
+        if author:
+            out["author"] = author
+        return out
+    return None
+
+
+def _resolve_verified_original_source(source_url: str) -> dict[str, str] | None:
+    """Resolve and verify an open-licensed Freesound or Wikimedia Commons source URL ($0)."""
     url = (source_url or "").strip()
     if not url or url.startswith("generated:"):
         return None
     try:
-        if "freesound.org/" in url:
-            html = http_get_bytes(url.rstrip("/") + "/", timeout=15).decode("utf-8", errors="replace")
-            m_lq = re.search(r'https://cdn\.freesound\.org/previews/[^"\'<> ]+-lq\.ogg', html)
-            if m_lq:
-                return m_lq.group(0).replace("-lq.ogg", "-hq.ogg")
-            m_ogg = re.search(r'https://cdn\.freesound\.org/previews/[^"\'<> ]+\.ogg', html)
-            if m_ogg:
-                return m_ogg.group(0)
-            return None
-        if "commons.wikimedia.org" in url:
-            if "curid=" in url:
-                m_id = re.search(r"curid=(\d+)", url)
-                if not m_id:
+        parsed = _validate_remote_url(url, allowed_hosts=REMASTER_SOURCE_HOSTS)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if host in ("freesound.org", "www.freesound.org"):
+            m_id = re.fullmatch(r"/(?:people/[^/]+/sounds|sounds|s)/(\d+)/?", parsed.path)
+            if not m_id:
+                return None
+            sound_id = m_id.group(1)
+            if spoken_recording({"id": int(sound_id), "source_url": url}):
+                return None
+            api_key = os.environ.get("FREESOUND_API_KEY", "").strip()
+            if api_key:
+                api_url = (
+                    f"https://freesound.org/apiv2/sounds/{sound_id}/"
+                    "?fields=id,name,username,license,duration,url,previews,tags,description"
+                )
+                item = http_get_json(
+                    api_url,
+                    timeout=15,
+                    extra_headers={"Authorization": f"Token {api_key}"},
+                    allowed_hosts=frozenset({"freesound.org"}),
+                )
+                if str(item.get("id") or "") != sound_id or spoken_recording(item):
                     return None
+                lic = str(item.get("license") or "")
+                if not is_open_license(lic):
+                    return None
+                title = str(item.get("name") or "")
+                desc = str(item.get("description") or "")
+                tags = " ".join(str(t) for t in (item.get("tags") or []))
+                if has_bad_audio_keyword(f"{title} {desc} {tags}", BAD_AUDIO_KEYWORDS):
+                    return None
+                previews = item.get("previews") or {}
+                dl_url = str(previews.get("preview-hq-ogg") or previews.get("preview-hq-mp3") or "")
+                if not dl_url or f"/{sound_id}_" not in dl_url:
+                    return None
+                _validate_remote_url(dl_url, allowed_hosts=REMASTER_DOWNLOAD_HOSTS)
+                out = {"url": dl_url, "license": normalize_license(lic)}
+                author = str(item.get("username") or "").strip()[:120]
+                if author:
+                    out["author"] = author
+                return out
+            canonical_page = f"https://freesound.org/s/{sound_id}/"
+            html = http_get_bytes(
+                canonical_page,
+                timeout=15,
+                allowed_hosts=frozenset({"freesound.org", "www.freesound.org"}),
+            ).decode("utf-8", errors="replace")
+            return _parse_freesound_html_candidate(html, sound_id, url)
+        if host == "commons.wikimedia.org":
+            query_params = urllib.parse.parse_qs(parsed.query)
+            if "curid" in query_params and query_params["curid"] and query_params["curid"][0].isdigit():
                 api = (
                     "https://commons.wikimedia.org/w/api.php?"
                     + urllib.parse.urlencode(
                         {
                             "action": "query",
-                            "pageids": m_id.group(1),
+                            "pageids": query_params["curid"][0],
                             "prop": "imageinfo",
-                            "iiprop": "url",
+                            "iiprop": "url|extmetadata",
                             "format": "json",
                         }
                     )
                 )
-            elif "/wiki/" in url:
-                title = urllib.parse.unquote(url.split("/wiki/", 1)[1])
+            elif parsed.path.startswith("/wiki/"):
+                title = urllib.parse.unquote(parsed.path[len("/wiki/") :])
+                if not title:
+                    return None
                 api = (
                     "https://commons.wikimedia.org/w/api.php?"
                     + urllib.parse.urlencode(
@@ -3171,21 +3437,28 @@ def _resolve_original_source_audio_url(source_url: str) -> str | None:
                             "action": "query",
                             "titles": title,
                             "prop": "imageinfo",
-                            "iiprop": "url",
+                            "iiprop": "url|extmetadata",
                             "format": "json",
                         }
                     )
                 )
             else:
                 return None
-            data = http_get_json(api, timeout=15)
-            for page in (data.get("query") or {}).get("pages", {}).values():
-                ii = (page.get("imageinfo") or [{}])[0]
-                if ii.get("url"):
-                    return str(ii["url"])
+            data = http_get_json(
+                api,
+                timeout=15,
+                allowed_hosts=frozenset({"commons.wikimedia.org"}),
+            )
+            return _parse_wikimedia_imageinfo_candidate(data, url)
     except Exception:
         return None
     return None
+
+
+def _resolve_original_source_audio_url(source_url: str) -> str | None:
+    """Resolve and verify an open-licensed Freesound or Wikimedia Commons audio URL ($0)."""
+    resolved = _resolve_verified_original_source(source_url)
+    return resolved["url"] if resolved else None
 
 
 def remaster_pack_durations(
@@ -3224,10 +3497,14 @@ def remaster_pack_durations(
             if not tp.is_file():
                 continue
             pcm = decode_to_pcm16_48k(tp)
-            st = analyze_pcm16(pcm, sr=48000)
+            st = analyze_pcm16(pcm, sr=48000, pack_id=cid)
             dur = st["duration_ms"]
             end_ratio = st["end_180ms_ratio"]
-            needs_fix = (dur > 5500) or (dur >= 2200 and end_ratio >= 0.48) or st["abrupt_prefade_cut"]
+            needs_fix = (
+                (dur > 5500)
+                or (dur >= 1950 and end_ratio >= 0.48)
+                or st.get("abrupt_prefade_cut", False)
+            )
             if not needs_fix:
                 continue
             with tempfile.TemporaryDirectory(prefix=f"quack_rm_{cid}_") as td:
@@ -3237,22 +3514,34 @@ def remaster_pack_durations(
                 new_st: dict[str, Any] = {}
                 msg = ""
                 used_source = False
+                verified_src: dict[str, str] | None = None
 
                 if fetch_originals:
-                    dl_url = _resolve_original_source_audio_url(str(tk.get("source_url", "")))
-                    if dl_url:
+                    verified_src = _resolve_verified_original_source(str(tk.get("source_url", "")))
+                    if verified_src:
                         try:
-                            raw_orig = http_get_bytes(dl_url, timeout=15, max_bytes=20 * 1024 * 1024)
-                            ok, new_st, msg = master_audio_take(raw_orig, out_base, "opus", td_p)
-                            used_source = ok
+                            raw_orig = http_get_bytes(
+                                verified_src["url"],
+                                timeout=15,
+                                max_bytes=20 * 1024 * 1024,
+                                allowed_hosts=REMASTER_DOWNLOAD_HOSTS,
+                            )
+                            if not known_spoken(raw_orig):
+                                ok, new_st, msg = master_audio_take(
+                                    raw_orig, out_base, "opus", td_p, pack_id=cid
+                                )
+                                used_source = ok
                         except Exception:
                             ok = False
 
                 if not ok:
-                    ok, new_st, msg = master_audio_take(tp.read_bytes(), out_base, "opus", td_p)
+                    verified_src = None
+                    ok, new_st, msg = master_audio_take(
+                        tp.read_bytes(), out_base, "opus", td_p, pack_id=cid
+                    )
                 if not ok:
                     skipped.append(
-                        f"{cid}/{rel}: {msg} (was {dur}ms, pf={st['prefade_ratio']:.2f}, qt={st['quiet_tail_ms']}ms)"
+                        f"{cid}/{rel}: {msg} (was {dur}ms, pf={st.get('prefade_ratio', 0.0):.2f}, qt={st.get('quiet_tail_ms', 0)}ms)"
                     )
                     continue
                 new_path = Path(new_st["primary_path"])
@@ -3260,7 +3549,7 @@ def remaster_pack_durations(
                 tmp_dst = tp.with_suffix(".ogg.tmp")
                 tmp_dst.write_bytes(new_bytes)
                 tmp_dst.replace(tp)
-                updates[rel] = {
+                upd: dict[str, Any] = {
                     "duration_ms": new_st["duration_ms"],
                     "first_2ms_peak_counts": new_st["first_2ms_peak"],
                     "peak_counts": new_st["peak"],
@@ -3268,6 +3557,12 @@ def remaster_pack_durations(
                     "bytes": len(new_bytes),
                     "sha256": hashlib.sha256(new_bytes).hexdigest(),
                 }
+                if verified_src:
+                    if verified_src.get("license"):
+                        upd["license"] = verified_src["license"]
+                    if verified_src.get("author"):
+                        upd["author"] = verified_src["author"]
+                updates[rel] = upd
                 remastered += 1
                 if used_source:
                     from_source += 1
@@ -3475,7 +3770,7 @@ def run_qa_audit(out_root: Path) -> dict[str, Any]:
                 failures.append(f"{cid}: spoken recording in audio take")
                 continue
             pcm = decode_to_pcm16_48k(tp)
-            st = analyze_pcm16(pcm, sr=48000)
+            st = analyze_pcm16(pcm, sr=48000, pack_id=cid)
             worst_first_2ms = max(worst_first_2ms, st["first_2ms_peak"])
             if st["first_2ms_peak"] >= 300:
                 failures.append(f"{cid}: {tk['file']} first 2ms peak {st['first_2ms_peak']} >= 300")
@@ -3487,12 +3782,12 @@ def run_qa_audit(out_root: Path) -> dict[str, Any]:
                 failures.append(f"{cid}: {tk['file']} low active_ratio {st['active_ratio']:.2f} < 0.35")
             if not (1950 <= st["duration_ms"] <= 5500):
                 failures.append(f"{cid}: {tk['file']} duration {st['duration_ms']}ms out of unified 1950..=5500ms bounds")
-            if st["duration_ms"] >= 2200 and st["end_180ms_ratio"] >= 0.50:
+            if st["duration_ms"] >= 1950 and st["end_180ms_ratio"] >= 0.50:
                 failures.append(
                     f"{cid}: {tk['file']} abrupt ending cut (end_180ms_ratio={st['end_180ms_ratio']:.2f} at {st['duration_ms']}ms)"
                 )
-            if st["abrupt_prefade_cut"]:
-                failures.append(f"{cid}: {tk['file']} {st['abrupt_prefade_reason']}")
+            if st.get("abrupt_prefade_cut", False):
+                failures.append(f"{cid}: {tk['file']} {st.get('abrupt_prefade_reason', 'abrupt_prefade_cut')}")
 
     return {
         "packs": len(pack_dirs),

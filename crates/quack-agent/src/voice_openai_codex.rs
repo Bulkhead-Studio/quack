@@ -115,6 +115,14 @@ OR a sound follow-up (e.g. \"what about a dog\", \"again\", \"another one\", \"�
 you MUST call `sounds` (`action=\"play\"`/`\"replay\"`/`\"different\"`) immediately. \
 If no declared Quack tool applies, reply with one brief warm spoken sentence in the user's language.]";
 
+/// Classification of a decoded WebRTC Opus downlink frame by [`WebRtcDownlinkSilenceGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownlinkFrameKind {
+    Silent,
+    Hang,
+    Voiced,
+}
+
 /// Gates continuous WebRTC Opus downlink frames so idle silence never triggers premature
 /// `listening -> speaking` flips, mid-turn PCM24k zero-dropout aborts, or phantom follow-up audio.
 #[derive(Debug, Default, Clone, Copy)]
@@ -123,21 +131,27 @@ pub struct WebRtcDownlinkSilenceGate {
 }
 
 impl WebRtcDownlinkSilenceGate {
-    /// Returns `true` when `samples` contains active speech or falls within the short
-    /// post-speech hang window; returns `false` for continuous idle WebRTC silence.
-    pub fn should_emit(&mut self, samples: &[i16]) -> bool {
+    /// Classifies `samples` as active speech (`Voiced`), post-speech hang silence (`Hang`),
+    /// or idle silence (`Silent`).
+    pub fn classify(&mut self, samples: &[i16]) -> DownlinkFrameKind {
         let has_energy = samples
             .iter()
             .any(|&s| s.saturating_abs() > WEBRTC_DOWNLINK_SILENCE_PEAK);
         if has_energy {
             self.hang_frames = WEBRTC_DOWNLINK_HANG_FRAMES;
-            true
+            DownlinkFrameKind::Voiced
         } else if self.hang_frames > 0 {
             self.hang_frames -= 1;
-            true
+            DownlinkFrameKind::Hang
         } else {
-            false
+            DownlinkFrameKind::Silent
         }
+    }
+
+    /// Returns `true` when `samples` contains active speech or falls within the short
+    /// post-speech hang window; returns `false` for continuous idle WebRTC silence.
+    pub fn should_emit(&mut self, samples: &[i16]) -> bool {
+        self.classify(samples) != DownlinkFrameKind::Silent
     }
 
     /// Clear hang window immediately on assistant `turn.done` or local barge-in interrupt.
@@ -4146,8 +4160,12 @@ async fn run_webrtc_pump(
                             && let Ok(n_samples) =
                                 decoder.decode_s16(&md.data, OPUS_DECODE_MAX_SAMPLES_24K, &mut dec_samples)
                             && n_samples > 0
-                            && assistant_stream.silence_gate.should_emit(&dec_samples[..n_samples])
                         {
+                            let frame_kind =
+                                assistant_stream.silence_gate.classify(&dec_samples[..n_samples]);
+                            if frame_kind == DownlinkFrameKind::Silent {
+                                continue;
+                            }
                             last_downlink_audio_at = Some(Instant::now());
                             // Capture epoch BEFORE checking downlink_gate (paired with interrupt()'s
                             // store(gate, Release) -> fetch_add(epoch, AcqRel)) so stale RTP can
@@ -4171,7 +4189,13 @@ async fn run_webrtc_pump(
                             if !assistant_turn_closed_since_user && !can_hold_followup {
                                 let now = Instant::now();
                                 assistant_turn_open = true;
-                                assistant_stream.audio_at = Some(now);
+                                // Continuous 20 ms silent hang frames must not push back the
+                                // 300 ms Sound Pack lead-in quiet close to 700 ms.
+                                if !assistant_stream.sound_lead_in
+                                    || frame_kind == DownlinkFrameKind::Voiced
+                                {
+                                    assistant_stream.audio_at = Some(now);
+                                }
                                 if !suppress_undelegated_downlink
                                     && active_delegation.is_none()
                                     && !delegated_last_user_turn
@@ -4550,6 +4574,8 @@ async fn run_webrtc_pump(
             && last_seen_interrupt_epoch == interrupt_epoch.load(Ordering::Acquire)
             && let Some((wire_del_id, spoken, _)) = pending_speak_after_muted_turn.take()
         {
+            let forced_over_open_muted_turn =
+                assistant_turn_open || suppressed_direct_audio_in_turn;
             downlink_gate.store(DownlinkGateState::Open as u8, Ordering::Release);
             assistant_turn_open = false;
             assistant_turn_closed_since_user = false;
@@ -4566,6 +4592,12 @@ async fn run_webrtc_pump(
                 &spoken,
                 &mut assistant_stream,
             );
+            // If an old muted direct reply was still transmitting past the 1.5 s fallback wait,
+            // fall back to the conversational quiet close so stale voiced Opus packets cannot
+            // trip the 300 ms Sound Pack lead-in close before the new lead-in TTS begins.
+            if forced_over_open_muted_turn {
+                assistant_stream.sound_lead_in = false;
+            }
             if playout.is_none() && !turn_complete_emitted_since_last_user && active_delegation.is_none() {
                 if wire_del_id.is_none() && last_vendor_delegation_id.is_none() {
                     if matches!(
@@ -7524,18 +7556,18 @@ You are Quack.\n\n\
             .unwrap_or("")
     }
 
-    pub(crate) async fn codex_data_channel(
+    pub(crate) async fn codex_data_channel_frames(
         base_url: String,
         tools: Vec<ToolDefinition>,
     ) -> (
         OpenAiCodexLiveSession,
         mpsc::Sender<Vec<&'static str>>,
         mpsc::Receiver<Value>,
-        mpsc::Sender<()>,
+        mpsc::Sender<bool>,
     ) {
         let (wire_tx, mut wire_rx) = mpsc::channel::<Vec<&'static str>>(16);
         let (commentary_tx, commentary_rx) = mpsc::channel::<Value>(32);
-        let (audio_tx, mut audio_rx) = mpsc::channel::<()>(16);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<bool>(64);
         let cfg = VoiceSessionConfig {
             model: DEFAULT_CODEX_LIVE_MODEL.into(),
             system_instruction: "Test parallel batch.".into(),
@@ -7573,6 +7605,7 @@ You are Quack.\n\n\
                     let tone: [i16; 480] = std::array::from_fn(|i| {
                         (8_000.0 * (i as f32 * std::f32::consts::TAU / 60.0).sin()) as i16
                     });
+                    let silence: [i16; 480] = [0i16; 480];
                     loop {
                         let next_timeout = loop {
                             match rtc.poll_output() {
@@ -7612,11 +7645,12 @@ You are Quack.\n\n\
                         let wait = next_timeout.saturating_duration_since(Instant::now());
                         tokio::select! {
                             biased;
-                            Some(()) = audio_rx.recv() => {
+                            Some(voiced) = audio_rx.recv() => {
                                 let writer = rtc.writer(audio_mid.expect("audio negotiated")).unwrap();
                                 let pt = writer.payload_params().find(|p| p.spec().codec == Codec::Opus).unwrap().pt();
                                 let mut packet = vec![0u8; MAX_PACKET_BYTES];
-                                let n = encoder.encode_s16(&tone, tone.len(), &mut packet).unwrap();
+                                let pcm = if voiced { &tone } else { &silence };
+                                let n = encoder.encode_s16(pcm, pcm.len(), &mut packet).unwrap();
                                 packet.truncate(n);
                                 let mt = MediaTime::new(ticks, Frequency::FORTY_EIGHT_KHZ);
                                 ticks += OPUS_RTP_TICKS_PER_20MS;
@@ -7650,6 +7684,28 @@ You are Quack.\n\n\
         .await
         .unwrap();
 
+        (session, wire_tx, commentary_rx, audio_tx)
+    }
+
+    pub(crate) async fn codex_data_channel(
+        base_url: String,
+        tools: Vec<ToolDefinition>,
+    ) -> (
+        OpenAiCodexLiveSession,
+        mpsc::Sender<Vec<&'static str>>,
+        mpsc::Receiver<Value>,
+        mpsc::Sender<()>,
+    ) {
+        let (session, wire_tx, commentary_rx, frame_tx) =
+            codex_data_channel_frames(base_url, tools).await;
+        let (audio_tx, mut audio_rx) = mpsc::channel::<()>(16);
+        tokio::spawn(async move {
+            while audio_rx.recv().await.is_some() {
+                if frame_tx.send(true).await.is_err() {
+                    break;
+                }
+            }
+        });
         (session, wire_tx, commentary_rx, audio_tx)
     }
 
@@ -8325,9 +8381,10 @@ You are Quack.\n\n\
         assert!(!gate.should_emit(&zeros));
 
         // Explicit reset (turn.done / barge-in) closes the gate immediately.
-        assert!(gate.should_emit(&speech));
+        assert_eq!(gate.classify(&speech), DownlinkFrameKind::Voiced);
+        assert_eq!(gate.classify(&zeros), DownlinkFrameKind::Hang);
         gate.reset();
-        assert!(!gate.should_emit(&zeros));
+        assert_eq!(gate.classify(&zeros), DownlinkFrameKind::Silent);
     }
 
     #[test]
@@ -10584,6 +10641,80 @@ You are Quack.\n\n\
                 );
             }
         }
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ga_sound_lead_in_closes_in_300ms_despite_continuous_trailing_silent_opus_packets() {
+        use VoiceEvent::*;
+        let sounds = ToolDefinition::new("sounds").with_parameters(json!({
+            "type":"object", "properties":{
+                "action":{"type":"string"}, "subject":{"type":"string"}, "lang":{"type":"string"}
+            }
+        }));
+        let (session, wire, mut context, frames) =
+            codex_data_channel_frames("offline".into(), vec![sounds]).await;
+        assert!(matches!(next_loopback_event(&session).await, SessionReady));
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"ואיך נשמעים תופים"}"#,
+            r#"{"type":"session.delegation.created","offset_ms":1600,"delegation":{"id":"drums_s","type":"delegation","target":"client"}}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next_loopback_event(&session).await, InputTranscript(_)));
+        assert!(matches!(next_loopback_event(&session).await, InputSpeechEnded));
+        assert!(matches!(next_loopback_event(&session).await, InputDelegated));
+        assert!(matches!(next_loopback_event(&session).await, InputTranscriptComplete(_)));
+        let ToolCall { call_id, name, .. } = next_loopback_event(&session).await else {
+            panic!("missing local sound call");
+        };
+        session
+            .send_tool_response(
+                &call_id,
+                &name,
+                json!({
+                    "status":"playing", "lead_in":"הנה תופים.",
+                    "presentation":{"playing":true,"presentation_id":1,"pack_id":"drums"}
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ga_complete_text(&next_context(&mut context).await),
+            "הנה תופים."
+        );
+        wire.send(vec![
+            r#"{"type":"session.output_transcript.delta","delta":"הנה תופים."}"#,
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(next_loopback_event(&session).await, OutputTranscript(_)));
+
+        // Emit one voiced packet followed by continuous 20 ms silent Opus packets for 500 ms.
+        let voiced_sent = Instant::now();
+        frames.send(true).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, AudioPcm24k(_)));
+        let silence_feeder = tokio::spawn(async move {
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if frames.send(false).await.is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
+            match next_loopback_event(&session).await {
+                AudioPcm24k(_) => continue,
+                TurnComplete => break,
+                other => panic!("unexpected event before TurnComplete: {other:?}"),
+            }
+        }
+        let elapsed = voiced_sent.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(270) && elapsed < Duration::from_millis(550),
+            "trailing silent hang packets must not push 300 ms sound_lead_in close to 700 ms: {elapsed:?}"
+        );
+        silence_feeder.abort();
         session.close().await.unwrap();
     }
 

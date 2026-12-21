@@ -499,7 +499,7 @@ impl PackIndex {
                 duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE packs.duration_ms END,
                 play_count = MAX(packs.play_count, excluded.play_count),
                 created_at_unix = CASE WHEN packs.created_at_unix > 0 THEN packs.created_at_unix ELSE excluded.created_at_unix END,
-                variant_labels = CASE WHEN excluded.variant_labels != '' THEN excluded.variant_labels ELSE packs.variant_labels END,
+                variant_labels = excluded.variant_labels,
                 generated = excluded.generated,
                 pinned = excluded.pinned,
                 size_bytes = excluded.size_bytes,
@@ -590,6 +590,22 @@ impl PackIndex {
             rec.tags = format!("{label}, {}", rec.tags);
         }
         self.upsert(&rec)
+    }
+
+    /// Replace `variant_labels` on an existing row from authoritative disk truth without
+    /// clobbering concurrent `play_count`, `pinned`, or `last_played_at` fields.
+    pub fn set_variant_labels(
+        &self,
+        canonical_id: &str,
+        variant_labels: &str,
+    ) -> Result<(), String> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "UPDATE packs SET variant_labels = ?2 WHERE canonical_id = ?1",
+            params![canonical_id, sanitize_text(variant_labels, 512)],
+        )
+        .map_err(|e| format!("set variant labels for '{canonical_id}': {e}"))?;
+        Ok(())
     }
 
     pub fn get(&self, canonical_id: &str) -> Result<Option<PackRecord>, String> {
@@ -1378,7 +1394,7 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
         let Some(q) = qualifier.map(str::trim).filter(|q| !q.is_empty()) else {
             return Ok(found);
         };
-        if found.is_some() {
+        if found.as_ref().is_some_and(|hit| hit.matched_variant.is_none()) {
             return Ok(found);
         }
         let subject = subject.trim();
@@ -1391,11 +1407,15 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
                 }
             }
         }
-        // A qualifier alone may name a pack (chicken/rooster), but never a
-        // photo on an unrelated pack (cat/Golden Retriever).
-        Ok(self
+        // A qualifier alone may name a dedicated pack (chicken/rooster, dog/golden-retriever),
+        // outranking a photo variant inside another pack, but never a photo on an unrelated pack.
+        if let Some(hit) = self
             .resolve_for_play_for_lang(q, None, lang)?
-            .filter(|hit| hit.matched_variant.is_none()))
+            .filter(|hit| hit.matched_variant.is_none())
+        {
+            return Ok(Some(hit));
+        }
+        Ok(found)
     }
 
     /// Strict exact subject resolution for `sounds.play(subject, qualifier?)`.
@@ -1474,9 +1494,12 @@ fn edit_distance_le_one(a: &str, b: &str) -> bool {
                 if matched_variant.is_none() {
                     continue;
                 }
-            } else if let Some(label) = subject_variant(&rec, &query_norm) {
-                // Dedicated pack names and aliases outrank a photo in another pack.
-                rank.get_or_insert(3);
+            } else if rank.is_none()
+                && let Some(label) = subject_variant(&rec, &query_norm)
+            {
+                // Dedicated pack names and aliases outrank a photo in another pack, and a pack
+                // matched directly by name/alias/title must never lock onto a self-named photo.
+                rank = Some(3);
                 matched_variant = Some(label);
             }
 
@@ -2101,6 +2124,50 @@ mod tests {
         let exact = idx.resolve_for_play("golden retriever", None).unwrap().unwrap();
         assert_eq!(exact.canonical_id, "golden-retriever");
         assert!(exact.matched_variant.is_none());
+        // Dedicated pack also outranks a photo variant inside another pack on (subject, qualifier).
+        let qualified_dedicated = idx
+            .resolve_sound_request("dog", Some("golden retriever"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(qualified_dedicated.canonical_id, "golden-retriever");
+        assert!(qualified_dedicated.matched_variant.is_none());
+
+        // Self-named photo labels (e.g. `electric_guitar` photo labeled "Electric Guitar") must
+        // NEVER set `matched_variant` when the pack already matched by name/alias/title.
+        idx.upsert(&PackRecord {
+            canonical_id: "electric_guitar".into(),
+            subject: "electric guitar".into(),
+            title: "Electric Guitar".into(),
+            aliases_en: "electric guitar".into(),
+            aliases_he: "גיטרה חשמלית".into(),
+            variant_labels: "Electric Guitar, Stratocaster".into(),
+            local_path: Some("packs/electric_guitar".into()),
+            ..Default::default()
+        }).unwrap();
+        let eg_direct = idx.resolve_for_play("electric guitar", None).unwrap().unwrap();
+        assert_eq!(eg_direct.canonical_id, "electric_guitar");
+        assert!(eg_direct.matched_variant.is_none());
+        let eg_promoted = idx
+            .resolve_sound_request("guitar", Some("electric"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(eg_promoted.canonical_id, "electric_guitar");
+        assert!(eg_promoted.matched_variant.is_none());
+
+        // Clearing `variant_labels` via `upsert` or `set_variant_labels` removes stale labels.
+        idx.upsert(&PackRecord {
+            canonical_id: "electric_guitar".into(),
+            subject: "electric guitar".into(),
+            title: "Electric Guitar".into(),
+            aliases_en: "electric guitar".into(),
+            aliases_he: "גיטרה חשמלית".into(),
+            variant_labels: String::new(),
+            local_path: Some("packs/electric_guitar".into()),
+            ..Default::default()
+        }).unwrap();
+        assert!(idx.resolve_for_play("Stratocaster", None).unwrap().is_none());
+        idx.set_variant_labels("dog", "").unwrap();
+        assert!(idx.resolve_for_play("Border Collie", None).unwrap().is_none());
     }
 
     #[test]

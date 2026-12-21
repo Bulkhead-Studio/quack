@@ -1072,6 +1072,38 @@ pub fn format_sound_lead_in(title: &str, lang: Option<&str>) -> String {
     }
 }
 
+/// Accept untrusted photo variant labels in spoken intros/lead-ins only when they are a short
+/// noun phrase compatible with the target turn script (never injecting Hebrew/Cyrillic into an
+/// English intro where `validate_intro_caption` rejects non-Latin `ScriptDrift`).
+pub fn spoken_variant_label_for_lang(label: &str, lang: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 32
+        || trimmed.split_whitespace().count() > 4
+        || !trimmed.chars().any(char::is_alphabetic)
+        || !trimmed
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '’' | '׳'))
+        || crate::voice::tool_speech::ToolSpeech::rejects_complete(trimmed)
+    {
+        return false;
+    }
+    let base_lang = lang
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    if base_lang == "en"
+        && (!trimmed.chars().any(|c| c.is_ascii_alphabetic())
+            || trimmed.chars().any(|c| {
+                ('\u{0590}'..='\u{05FF}').contains(&c) || ('\u{0400}'..='\u{04FF}').contains(&c)
+            }))
+    {
+        return false;
+    }
+    true
+}
+
 /// Extract a verified Sound Pack spoken lead-in when a `sounds` tool response actually started a
 /// Sound Pack presentation (`status: "playing" | "replaying" | "playing_alternate"` with explicit
 /// `presentation.playing == true` and a non-zero `presentation.presentation_id`). Never matches

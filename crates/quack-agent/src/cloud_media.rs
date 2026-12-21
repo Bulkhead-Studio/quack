@@ -59,7 +59,7 @@ pub const MAX_AUDIO_BODY_BYTES: usize = 6 * 1024 * 1024; // 6 MiB
 /// Hard Nest-Hub-grade SFX duration bounds enforced during audio mastering.
 pub const NEST_SFX_MIN_ACTIVE_SECS: f32 = 0.65;
 pub const NEST_SFX_DEFAULT_TARGET_SECS: f32 = 3.2;
-pub const NEST_SFX_MAX_SECS: f32 = 4.5;
+pub const NEST_SFX_MAX_SECS: f32 = 5.2;
 pub const DEFAULT_WIKIMEDIA_API_ENDPOINT: &str = "https://commons.wikimedia.org/w/api.php";
 pub const DEFAULT_INATURALIST_TAXA_ENDPOINT: &str = "https://api.inaturalist.org/v1/taxa";
 pub const DEFAULT_OPENVERSE_AUDIO_ENDPOINT: &str = "https://api.openverse.org/v1/audio/";
@@ -2434,7 +2434,7 @@ fn normalize_audio_cancellable(
     let end_sample = (((last_active + 1) * hop) + (sample_rate as usize * 15 / 100)).min(mono.len());
     let mut trimmed = mono[start_sample..end_sample].to_vec();
 
-    // Enforce Nest-grade hard maximum duration (`<= 4.5 s`, or requested `target_duration_secs`).
+    // Enforce Nest-grade hard maximum duration (`<= 5.2 s`, or requested `target_duration_secs`).
     let max_secs = target_duration_secs
         .unwrap_or(NEST_SFX_MAX_SECS)
         .clamp(1.5, NEST_SFX_MAX_SECS);
@@ -2570,9 +2570,9 @@ fn normalize_audio_cancellable(
         ));
     }
     let mastered_ms = ((pcm16.len() as f64) * 1000.0 / (sample_rate as f64)).round() as u64;
-    if !(650..=4550).contains(&mastered_ms) {
+    if !(650..=5500).contains(&mastered_ms) {
         return Err(format!(
-            "mastered audio duration outside Nest-grade 650-4550ms bounds ({mastered_ms} ms)"
+            "mastered audio duration outside Nest-grade 650-5500ms bounds ({mastered_ms} ms)"
         ));
     }
     let mastered_peak = pcm16.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
@@ -5157,16 +5157,19 @@ mod tests {
     fn normalize_audio_to_nest_pcm16_wav_enforces_4_5s_cap_preserves_tractor_and_decodes_opus() {
         use crate::sounds_pipeline::validate_wav_bytes;
 
-        // 1. 12-second continuous WAV is trimmed to <= 4.5s and click-free.
+        // 1. 12-second continuous WAV is trimmed to <= 5.2s and click-free.
         let sr = 24_000u32;
         let samples_12s: Vec<i16> = (0..(sr as usize * 12))
             .map(|i| ((i as f32 * 0.06).sin() * 14_000.0) as i16)
             .collect();
         let long_wav = encode_pcm16_wav(&samples_12s, sr, 1);
-        let mastered = normalize_audio_to_nest_pcm16_wav(long_wav, None).unwrap();
+        let mastered = normalize_audio_to_nest_pcm16_wav(long_wav.clone(), None).unwrap();
         let info = validate_wav_bytes(&mastered).unwrap();
-        assert!(info.duration_ms <= 4_550, "expected <= 4.5s, got {} ms", info.duration_ms);
-        assert!(info.duration_ms >= 4_400, "expected ~4.5s window, got {} ms", info.duration_ms);
+        assert!(info.duration_ms <= 5_250, "expected <= 5.2s, got {} ms", info.duration_ms);
+        assert!(info.duration_ms >= 5_100, "expected ~5.2s window, got {} ms", info.duration_ms);
+        let mastered_52 = normalize_audio_to_nest_pcm16_wav(long_wav, Some(5.2)).unwrap();
+        let info_52 = validate_wav_bytes(&mastered_52).unwrap();
+        assert!(info_52.duration_ms >= 5_100 && info_52.duration_ms <= 5_250, "got {} ms", info_52.duration_ms);
 
         // 2. Tractor regression: 40 ms loud ignition clunk (0.95) followed by 3.0 s steady 0.14 rumble
         // must NOT get sliced down to a 0.35 s click!
@@ -5182,7 +5185,7 @@ mod tests {
         let tractor_master = normalize_audio_to_nest_pcm16_wav(tractor_wav, None).unwrap();
         let t_info = validate_wav_bytes(&tractor_master).unwrap();
         assert!(
-            t_info.duration_ms >= 2_800 && t_info.duration_ms <= 4_550,
+            t_info.duration_ms >= 2_800 && t_info.duration_ms <= 5_500,
             "tractor rumble must survive ignition transient (got {} ms)",
             t_info.duration_ms
         );

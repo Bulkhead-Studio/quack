@@ -24,7 +24,7 @@ pub(super) fn check(bytes: &[u8]) -> Result<(), SoundCreateFailure> {
     use SoundCreateFailure::{AudioDecodeFailed, AudioReviewUnavailable, AudioSpeechDetected};
     validate_audio_bytes(bytes).map_err(|_| AudioDecodeFailed)?;
     let samples = audio::Clip::decode_for_speech(bytes).map_err(|_| AudioDecodeFailed)?;
-    if samples.is_empty() || samples.len() > 16_000 * 5 {
+    if samples.is_empty() || samples.len() > 16_000 * 6 {
         return Err(AudioDecodeFailed);
     }
     // Require strong evidence over 192 of 320 ms. Consonants and stops
@@ -75,5 +75,17 @@ mod tests {
             check(b"not a recording"),
             Err(SoundCreateFailure::AudioDecodeFailed)
         );
+        // Valid 5.4 s non-speech sound passes aligned 6.0 s screening ceiling; > 6.0 s is rejected.
+        let sr = 16_000u32;
+        let tone_5400: Vec<i16> = (0..(sr as usize * 54 / 10))
+            .map(|i| ((i as f32 * 0.12).sin() * 6_000.0) as i16)
+            .collect();
+        let wav_5400 = quack_agent::sounds_pipeline::encode_pcm16_wav(&tone_5400, sr, 1);
+        assert_eq!(check(&wav_5400), Ok(()));
+        let tone_6200: Vec<i16> = (0..(sr as usize * 62 / 10))
+            .map(|i| ((i as f32 * 0.12).sin() * 6_000.0) as i16)
+            .collect();
+        let wav_6200 = quack_agent::sounds_pipeline::encode_pcm16_wav(&tone_6200, sr, 1);
+        assert_eq!(check(&wav_6200), Err(SoundCreateFailure::AudioDecodeFailed));
     }
 }

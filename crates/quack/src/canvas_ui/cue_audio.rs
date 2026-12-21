@@ -29,7 +29,7 @@ pub(crate) const CLUE_MAX_WAIT: Duration = Duration::from_secs(30);
 /// Host speech that interrupts a clue replays it after the turn, at most this many times.
 pub(crate) const CLUE_MAX_RESTARTS: u8 = 2;
 /// Same hard cap as Sound Pack presentations.
-pub(crate) const CLUE_MAX_DURATION: Duration = Duration::from_millis(4_800);
+pub(crate) const CLUE_MAX_DURATION: Duration = Duration::from_millis(6_000);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Cue {

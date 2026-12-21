@@ -1271,13 +1271,18 @@ impl SoundsPipeline {
 
         // Check if an already-installed pack matches exact (subject, qualifier) or if the
         // qualifier itself is a canonical pack/alias (e.g. ("chicken", Some("rooster")) -> "rooster").
-        // Never strip a real scene/variation qualifier (e.g. "in a cave") during sounds.create!
-        if let Ok(Some(hit)) = self.pack_index.resolve_for_play(trimmed_sub, trimmed_qual) {
+        // Never collapse a photo-variant hit (e.g. "Golden Retriever" on "dog") or strip a real
+        // scene/variation qualifier (e.g. "in a cave") during sounds.create!
+        if let Ok(Some(hit)) = self.pack_index.resolve_for_play(trimmed_sub, trimmed_qual)
+            && hit.matched_variant.is_none()
+        {
             let q = hit.qualifier.filter(|s| !s.trim().is_empty());
             return (hit.subject, q);
         }
         if let Some(q) = trimmed_qual {
-            if let Ok(Some(hit)) = self.pack_index.resolve_for_play(q, None) {
+            if let Ok(Some(hit)) = self.pack_index.resolve_for_play(q, None)
+                && hit.matched_variant.is_none()
+            {
                 let hq = hit.qualifier.filter(|s| !s.trim().is_empty());
                 return (hit.subject, hq);
             }
@@ -5666,6 +5671,55 @@ mod tests {
             )
             .expect_err("add_take=true must not bypass non_sound_subject when no pack exists");
         assert!(add_take_err.contains("non_sound_subject"), "{add_take_err}");
+    }
+
+    #[tokio::test]
+    async fn sounds_create_for_variant_label_never_collides_onto_parent_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(SoundsCatalog::empty());
+        let pack_index = Arc::new(PackIndex::open_in_memory().unwrap());
+        pack_index
+            .upsert(&crate::pack_index::PackRecord {
+                canonical_id: "dog".into(),
+                subject: "dog".into(),
+                title: "Dog".into(),
+                variant_labels: "Border Collie, Golden Retriever".into(),
+                local_path: Some("packs/dog".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let pipeline = Arc::new(
+            SoundsPipeline::new(
+                dir.path().join("packs"),
+                None,
+                PackBudget::default(),
+                Arc::new(FixtureVisualProvider::default()),
+                Arc::new(FixtureAudioProvider::default()),
+                catalog,
+                pack_index,
+                Arc::new(SessionManager::default()),
+                Arc::new(JobRegistry::new()),
+            )
+            .unwrap(),
+        );
+        let (j_breed, _) = pipeline.enqueue_create("Golden Retriever", None, false).unwrap();
+        assert_eq!(j_breed.subject, "Golden Retriever");
+        assert_eq!(j_breed.qualifier, None);
+        assert_eq!(j_breed.dedupe_key, "golden-retriever");
+
+        let (j_qual, _) = pipeline
+            .enqueue_create("dog", Some("Golden Retriever"), false)
+            .unwrap();
+        assert_eq!(j_qual.subject, "dog");
+        assert_eq!(j_qual.qualifier.as_deref(), Some("Golden Retriever"));
+        assert_eq!(j_qual.dedupe_key, "dog::golden-retriever");
+
+        let (j_cross, _) = pipeline
+            .enqueue_create("cat", Some("Golden Retriever"), false)
+            .unwrap();
+        assert_eq!(j_cross.subject, "cat");
+        assert_eq!(j_cross.qualifier.as_deref(), Some("Golden Retriever"));
+        assert_eq!(j_cross.dedupe_key, "cat::golden-retriever");
     }
 }
 

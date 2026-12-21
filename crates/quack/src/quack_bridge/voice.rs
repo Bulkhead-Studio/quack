@@ -546,23 +546,34 @@ fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
                 {
                     localized_sound_title = Some(matched.to_string());
                 }
-                let localized_title = pres
-                    .get("titles")
-                    .and_then(Value::as_object)
-                    .and_then(|titles| {
-                        titles
-                            .get(reply_lang.as_str())
-                            .or_else(|| titles.get(base_lang.as_str()))
-                            .or_else(|| titles.get("en"))
-                            .and_then(Value::as_str)
-                    })
-                    .or_else(|| pres.get("title").and_then(Value::as_str))
-                    .or_else(|| pres.get("subject").and_then(Value::as_str))
-                    .or_else(|| pres.get("pack_id").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?;
+                let lead_in_subject = if variant_matched
+                    && let Some(v) = pres
+                        .get("variant_label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| {
+                            quack_agent::voice::spoken_variant_label_for_lang(v, &reply_lang)
+                        })
+                {
+                    Some(v)
+                } else {
+                    pres.get("titles")
+                        .and_then(Value::as_object)
+                        .and_then(|titles| {
+                            titles
+                                .get(reply_lang.as_str())
+                                .or_else(|| titles.get(base_lang.as_str()))
+                                .or_else(|| titles.get("en"))
+                                .and_then(Value::as_str)
+                        })
+                        .or_else(|| pres.get("title").and_then(Value::as_str))
+                        .or_else(|| pres.get("subject").and_then(Value::as_str))
+                        .or_else(|| pres.get("pack_id").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                }?;
                 Some(quack_agent::voice::format_sound_lead_in(
-                    localized_title,
+                    lead_in_subject,
                     Some(reply_lang.as_str()),
                 ))
             })
@@ -15477,16 +15488,51 @@ mod capture_tests {
             );
         }
 
-        // Explicitly matched breed/variant keeps `variant_label` while still stripping `subtitle`.
+        // Explicitly matched breed/variant keeps `variant_label` while preserving localized
+        // `presentation.title` for Grok receipts and setting a script-safe `lead_in`.
         let mut explicit = raw;
         explicit["variant_matched"] = json!(true);
+        explicit["reply_lang"] = json!("he");
+        explicit["presentation"]["titles"] = json!({"en": "Tractor", "he": "טרקטור"});
         let shaped_explicit = shape_tool_response_for_voice("sounds.play", explicit);
         let pres_explicit = shaped_explicit["presentation"].as_object().unwrap();
         assert_eq!(
             pres_explicit.get("variant_label").and_then(Value::as_str),
             Some("John Deere")
         );
+        assert_eq!(
+            pres_explicit.get("title").and_then(Value::as_str),
+            Some("טרקטור")
+        );
+        assert_eq!(
+            shaped_explicit.get("lead_in").and_then(Value::as_str),
+            Some("הנה John Deere.")
+        );
         assert!(!pres_explicit.contains_key("subtitle"));
+
+        // Non-Latin variant label on an English turn must never produce Hebrew inside an English lead-in.
+        let mut en_he_variant = json!({
+            "status": "playing",
+            "reply_lang": "en",
+            "variant_matched": true,
+            "presentation": {
+                "playing": true,
+                "presentation_id": 8,
+                "pack_id": "dog",
+                "title": "Dog",
+                "titles": {"en": "Dog", "he": "כלב"},
+                "variant_label": "גולדן רטריבר",
+            }
+        });
+        let shaped_en_he = shape_tool_response_for_voice("sounds.play", en_he_variant.take());
+        assert_eq!(
+            shaped_en_he.get("lead_in").and_then(Value::as_str),
+            Some("Here's a dog.")
+        );
+        assert_eq!(
+            shaped_en_he["presentation"].get("title").and_then(Value::as_str),
+            Some("Dog")
+        );
     }
 
     #[cfg(feature = "qa")]
