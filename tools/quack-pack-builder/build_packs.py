@@ -3316,14 +3316,17 @@ def _normalize_cc_license_url(raw_lic_url: str) -> str | None:
         return None
     if parsed.username is not None or parsed.password is not None:
         return None
-    if parsed.port not in (None, 80, 443):
+    expected_port = 80 if parsed.scheme == "http" else 443
+    if parsed.port not in (None, expected_port):
+        return None
+    if parsed.query or parsed.fragment:
         return None
     path = parsed.path.lower()
-    if re.fullmatch(r"/publicdomain/zero/[0-9.]+/?", path):
+    if re.fullmatch(r"/publicdomain/zero/1\.0/?", path):
         cur_norm = "CC0-1.0"
-    elif m_by := re.fullmatch(r"/licenses/by/([0-9.]+)/?", path):
+    elif m_by := re.fullmatch(r"/licenses/by/(1\.0|2\.0|2\.5|3\.0|4\.0)/?", path):
         cur_norm = f"CC-BY-{m_by.group(1)}"
-    elif m_bysa := re.fullmatch(r"/licenses/by-sa/([0-9.]+)/?", path):
+    elif m_bysa := re.fullmatch(r"/licenses/by-sa/(1\.0|2\.0|2\.5|3\.0|4\.0)/?", path):
         cur_norm = f"CC-BY-SA-{m_bysa.group(1)}"
     else:
         return None
