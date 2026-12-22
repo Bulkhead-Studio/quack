@@ -4523,12 +4523,78 @@ struct QrSessionHandle {
 
 const MAX_LAST_HIDDEN_BATCHES: usize = 20;
 
+// The peer re-encodes the JPEG, so only the original managed filename survives
+// across albums and cache eviction. Keep per-album GUIDs for sync and revocation.
+fn managed_photo_sha(album_id: &str, local_path: Option<&str>) -> Option<String> {
+    if !album_id.starts_with("companion_") && !album_id.starts_with("linked_") {
+        return None;
+    }
+    let sha = Path::new(local_path?).file_name()?.to_str()?.strip_suffix(".jpg")?;
+    (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| sha.to_ascii_lowercase())
+}
+
+struct RotationCandidates {
+    photos: Vec<(i64, ScheduledPhotoCandidate)>,
+    managed: HashMap<String, String>,
+}
+
+impl RotationCandidates {
+    // Prefer a ready companion copy. If its original and cache are both gone,
+    // even an uncached peer copy can still hydrate from the linked folder.
+    fn preference(photo: &ScheduledPhotoCandidate) -> u8 {
+        let companion = photo.album_id.starts_with("companion_");
+        let ready = !photo.asset_path.as_os_str().is_empty();
+        match (companion, ready) {
+            (true, true) => 3,
+            (false, true) => 2,
+            (false, false) => 1,
+            (true, false) => 0,
+        }
+    }
+
+    fn select(&mut self, albums: &[String]) {
+        let selected: HashSet<_> = albums.iter().collect();
+        let mut by_sha = HashMap::<&str, usize>::new();
+        let mut distinct: Vec<(i64, ScheduledPhotoCandidate)> = Vec::new();
+        let mut duplicates = 0usize;
+        for (shown, photo) in self.photos.drain(..) {
+            if !selected.is_empty() && !selected.contains(&photo.album_id) {
+                continue;
+            }
+            if let Some(sha) = self.managed.get(&photo.guid) {
+                if let Some(&index) = by_sha.get(sha.as_str()) {
+                    let (last_shown, current) = &mut distinct[index];
+                    *last_shown = (*last_shown).max(shown);
+                    if Self::preference(&photo) > Self::preference(current) {
+                        *current = photo;
+                    }
+                    duplicates += 1;
+                    continue;
+                }
+                by_sha.insert(sha, distinct.len());
+            }
+            distinct.push((shown, photo));
+        }
+        if duplicates > 0 {
+            tracing::info!(
+                event = "screensaver_rotation_deduplicated",
+                duplicates,
+                distinct = distinct.len(),
+                "grouped matching managed photos for playback"
+            );
+        }
+        self.photos = distinct;
+    }
+}
+
 struct PlaybackState {
     active: bool,
     paused: bool,
     style_override: Option<String>,
     selected_albums: Vec<String>,
     scheduler: PhotoScheduler,
+    managed: HashMap<String, String>,
     last_hidden_stack: Vec<Vec<String>>,
 }
 
@@ -4618,7 +4684,8 @@ impl ScreensaverService {
              );
              CREATE TABLE IF NOT EXISTS hidden_guids (
                  guid TEXT PRIMARY KEY,
-                 hidden_at_epoch INTEGER NOT NULL
+                 hidden_at_epoch INTEGER NOT NULL,
+                 source_sha256 TEXT
              );
              CREATE TABLE IF NOT EXISTS hidden_people (
                  person_key TEXT PRIMARY KEY,
@@ -4663,6 +4730,20 @@ impl ScreensaverService {
             }
         }
 
+        // WHY: a rollback must still recognize every original GUID. Add the shared
+        // identity alongside it so a hide can also survive removal of that album.
+        let has_source: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hidden_guids') WHERE name='source_sha256')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| ScreensaverError::Storage(format!("inspect hidden photos: {e}")))?;
+        if !has_source {
+            conn.execute("ALTER TABLE hidden_guids ADD COLUMN source_sha256 TEXT", [])
+                .map_err(|e| ScreensaverError::Storage(format!("migrate hidden photos: {e}")))?;
+        }
+
         let albums_file = state_dir.join("screensaver-albums.json");
         let dynamic_albums = load_dynamic_albums(&albums_file)?;
         let demo_sources = if demo_fixtures {
@@ -4695,6 +4776,7 @@ impl ScreensaverService {
                 style_override: None,
                 selected_albums,
                 scheduler: PhotoScheduler::new(),
+                managed: HashMap::new(),
                 last_hidden_stack: Vec::new(),
             }),
             qr_session: Mutex::new(None),
@@ -5522,26 +5604,34 @@ impl ScreensaverService {
         Ok(out)
     }
 
-    fn load_candidates_and_hidden(
+    fn load_rotation_candidates(
         &self,
-    ) -> Result<(Vec<ScheduledPhotoCandidate>, HashSet<String>), ScreensaverError> {
+        cached_only: bool,
+    ) -> Result<RotationCandidates, ScreensaverError> {
         let enabled_ids: HashSet<String> = self
             .all_sources()
             .into_iter()
             .filter(|s| s.enabled())
             .map(|s| s.id().to_string())
             .collect();
+        let dirty = cached_only.then(|| self.dirty_shown.lock().unwrap().clone());
         let db = self.db.lock().unwrap();
         let mut hidden = HashSet::new();
+        let mut hidden_sources = HashSet::new();
         {
             let mut stmt = db
-                .prepare("SELECT guid FROM hidden_guids")
+                .prepare("SELECT guid, source_sha256 FROM hidden_guids")
                 .map_err(|e| ScreensaverError::Storage(format!("read hidden guids: {e}")))?;
             let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
                 .map_err(|e| ScreensaverError::Storage(format!("map hidden guids: {e}")))?;
-            for g in rows.flatten() {
-                hidden.insert(g);
+            for row in rows {
+                let (guid, source) = row
+                    .map_err(|e| ScreensaverError::Storage(format!("read hidden photo: {e}")))?;
+                if let Some(sha) = source {
+                    hidden_sources.insert(sha);
+                }
+                hidden.insert(guid);
             }
         }
 
@@ -5562,7 +5652,8 @@ impl ScreensaverService {
             .prepare(
                 "SELECT p.album_id, a.label, p.guid, p.caption, p.taken_at_epoch,
                         p.width, p.height, p.focal_x, p.focal_y, p.asset_sha256,
-                        p.location_label, p.people_json, p.local_path, p.focal_source
+                        p.location_label, p.people_json, p.local_path, p.focal_source,
+                        p.last_shown_epoch
                  FROM photos p
                  JOIN albums a ON a.album_id = p.album_id",
             )
@@ -5584,23 +5675,47 @@ impl ScreensaverService {
                     r.get::<_, String>(11)?,
                     r.get::<_, Option<String>>(12)?,
                     r.get::<_, String>(13)?,
+                    r.get::<_, i64>(14)?,
                 ))
             })
             .map_err(|e| ScreensaverError::Storage(format!("map photo candidates: {e}")))?;
 
-        let mut cands = Vec::new();
+        let mut photos = Vec::new();
+        let mut managed = HashMap::new();
         for row in rows.flatten() {
-            if !enabled_ids.contains(&row.0) {
+            let source = managed_photo_sha(&row.0, row.12.as_deref());
+            if hidden.contains(&row.2) {
+                // Upgrade a previous GUID-only hide while its album still exists.
+                if let Some(sha) = source
+                    && !hidden_sources.contains(&sha)
+                {
+                    db.execute(
+                        "UPDATE hidden_guids SET source_sha256 = ?1 WHERE guid = ?2",
+                        params![sha, row.2],
+                    )
+                    .map_err(|e| ScreensaverError::Storage(format!("upgrade hidden photo: {e}")))?;
+                    hidden_sources.insert(sha);
+                }
+                continue;
+            }
+            if !enabled_ids.contains(&row.0) || (cached_only && source.is_none() && row.9.is_none()) {
                 continue;
             }
             let raw_people = serde_json::from_str::<Vec<String>>(&row.11).unwrap_or_default();
             let people = sanitize_people_list(&raw_people);
+            // A peer may lack the person tag. Inspect both copies before selection.
             if !hidden_people.is_empty()
                 && people
                     .iter()
                     .any(|name| hidden_people.contains(&name.to_ascii_lowercase()))
             {
+                if let Some(sha) = source {
+                    hidden_sources.insert(sha);
+                }
                 continue;
+            }
+            if let Some(sha) = source {
+                managed.insert(row.2.clone(), sha);
             }
             let asset_path = row
                 .9
@@ -5611,16 +5726,20 @@ impl ScreensaverService {
                     // Companion-synced albums are already EXIF-stripped and downscaled on upload;
                     // read directly from `local_path` when evicted from the 64 MiB remote-album cache
                     // so manual swipes never block re-encoding JPEGs on CPU.
-                    row.0
-                        .starts_with("companion_")
+                    (!cached_only && row.0.starts_with("companion_"))
                         .then(|| row.12.as_deref().map(PathBuf::from))
                         .flatten()
                         .filter(|p| p.is_file())
                 })
                 .unwrap_or_default();
+            let shown = dirty
+                .as_ref()
+                .and_then(|d| d.get(&(row.0.clone(), row.2.clone())))
+                .copied()
+                .unwrap_or(row.14);
             let focal_source = sanitize_focal_source(Some(&row.13))
                 .unwrap_or_else(|| FOCAL_SOURCE_DEFAULT.to_string());
-            cands.push(ScheduledPhotoCandidate {
+            let photo = ScheduledPhotoCandidate {
                 album_id: row.0,
                 album_label: row.1,
                 guid: row.2,
@@ -5636,9 +5755,13 @@ impl ScreensaverService {
                 years_ago: None,
                 location_label: sanitize_coarse_location(&row.10),
                 people,
-            });
+            };
+            photos.push((shown, photo));
         }
-        Ok((cands, hidden))
+        if !hidden_sources.is_empty() {
+            photos.retain(|(_, p)| managed.get(&p.guid).is_none_or(|s| !hidden_sources.contains(s)));
+        }
+        Ok(RotationCandidates { photos, managed })
     }
 
     pub fn focal_coverage_summary(&self) -> FocalCoverageSummary {
@@ -5688,8 +5811,8 @@ impl ScreensaverService {
         on_this_day_priority: bool,
     ) -> Result<(), ScreensaverError> {
         *self.on_this_day_priority.lock().unwrap() = on_this_day_priority;
-        let (cands, hidden) = self.load_candidates_and_hidden()?;
-        if !cands.is_empty() {
+        let mut candidates = self.load_rotation_candidates(false)?;
+        if !candidates.photos.is_empty() {
             let cov = self.focal_coverage_summary();
             tracing::info!(
                 event = "screensaver_focal_coverage",
@@ -5704,11 +5827,12 @@ impl ScreensaverService {
             );
         }
         let mut pb = self.playback.lock().unwrap();
-        let selected = pb.selected_albums.clone();
+        candidates.select(&pb.selected_albums);
+        pb.managed = candidates.managed;
         pb.scheduler.rebuild_with_options(
-            cands,
-            &selected,
-            &hidden,
+            candidates.photos.into_iter().map(|(_, photo)| photo).collect(),
+            &[],
+            &HashSet::new(),
             album_mix,
             on_this_day_priority,
             None,
@@ -6341,12 +6465,12 @@ impl ScreensaverService {
         on_this_day_priority: bool,
     ) -> Result<(Vec<String>, Option<SlidePresentation>), ScreensaverError> {
         let norm_slot = slot.trim().to_ascii_lowercase();
-        let target_guids = {
+        let (target_guids, sources) = {
             let pb = self.playback.lock().unwrap();
             let Some(cur) = pb.scheduler.current_presentation() else {
                 return Ok((Vec::new(), None));
             };
-            match norm_slot.as_str() {
+            let targets = match norm_slot.as_str() {
                 "" | "primary" | "left" => vec![cur.primary.guid.clone()],
                 "secondary" | "right" => {
                     if let Some(sec) = &cur.secondary {
@@ -6369,7 +6493,9 @@ impl ScreensaverService {
                         "slot must be left, right, both, primary, or secondary (got '{other}')"
                     )));
                 }
-            }
+            };
+            let sources: Vec<_> = targets.iter().map(|g| pb.managed.get(g).cloned()).collect();
+            (targets, sources)
         };
         if target_guids.is_empty() {
             return Ok((Vec::new(), None));
@@ -6380,11 +6506,12 @@ impl ScreensaverService {
             let tx = db
                 .transaction()
                 .map_err(|e| ScreensaverError::Storage(format!("begin hide tx: {e}")))?;
-            for guid in &target_guids {
+            for (guid, source) in target_guids.iter().zip(sources) {
                 tx.execute(
-                    "INSERT INTO hidden_guids (guid, hidden_at_epoch) VALUES (?1, ?2)
-                     ON CONFLICT(guid) DO UPDATE SET hidden_at_epoch = excluded.hidden_at_epoch",
-                    params![guid, now],
+                    "INSERT INTO hidden_guids (guid, hidden_at_epoch, source_sha256) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(guid) DO UPDATE SET hidden_at_epoch = excluded.hidden_at_epoch,
+                                                     source_sha256 = excluded.source_sha256",
+                    params![guid, now, source],
                 )
                 .map_err(|e| ScreensaverError::Storage(format!("record hidden guid: {e}")))?;
             }
@@ -6418,7 +6545,7 @@ impl ScreensaverService {
             let mut pb = self.playback.lock().unwrap();
             pb.last_hidden_stack.pop()
         };
-        let to_restore: Vec<String> = match batch {
+        let keys: Vec<String> = match batch {
             Some(guids) if !guids.is_empty() => guids,
             _ => {
                 let db = self.db.lock().unwrap();
@@ -6433,34 +6560,56 @@ impl ScreensaverService {
                 .collect()
             }
         };
-        if to_restore.is_empty() {
+        if keys.is_empty() {
             return Ok((Vec::new(), None));
         }
+        let mut sources = Vec::with_capacity(keys.len());
         {
             let mut db = self.db.lock().unwrap();
             let tx = db
                 .transaction()
                 .map_err(|e| ScreensaverError::Storage(format!("begin unhide tx: {e}")))?;
-            for guid in &to_restore {
-                tx.execute("DELETE FROM hidden_guids WHERE guid = ?1", params![guid])
+            for key in &keys {
+                let source = tx
+                    .query_row(
+                        "DELETE FROM hidden_guids WHERE guid = ?1 RETURNING source_sha256",
+                        params![key],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
                     .map_err(|e| ScreensaverError::Storage(format!("delete hidden guid: {e}")))?;
+                sources.push(source.flatten());
             }
             tx.commit()
                 .map_err(|e| ScreensaverError::Storage(format!("commit unhide tx: {e}")))?;
         }
         self.rebuild_scheduler_with_on_this_day(album_mix, on_this_day_priority)?;
-        let slide = {
+        let (to_restore, slide) = {
             let mut pb = self.playback.lock().unwrap();
-            if pb.active {
+            let restored: Vec<_> = keys
+                .iter()
+                .zip(sources)
+                .map(|(guid, source)| {
+                    if let Some(sha) = source.as_ref()
+                        && let Some(photo) = pb.scheduler.pool.iter()
+                            .find(|p| pb.managed.get(&p.guid) == Some(sha))
+                    {
+                        return photo.guid.clone();
+                    }
+                    guid.to_string()
+                })
+                .collect();
+            let slide = if pb.active {
                 let style = pb
                     .style_override
                     .clone()
                     .unwrap_or_else(|| default_style.to_string());
                 pb.scheduler
-                    .present_guid(&to_restore[0], portrait_screen, &style)
+                    .present_guid(&restored[0], portrait_screen, &style)
             } else {
                 None
-            }
+            };
+            (restored, slide)
         };
         if let Some(ref s) = slide {
             self.mark_slide_shown(s);
@@ -6917,130 +7066,11 @@ impl ScreensaverService {
         default_style: &str,
         avoid_guid: Option<&str>,
     ) -> Option<SlidePresentation> {
-        let enabled_ids: HashSet<String> = self
-            .all_sources()
-            .into_iter()
-            .filter(|s| s.enabled())
-            .map(|s| s.id().to_string())
-            .collect();
-        let selected_set: HashSet<String> = self
-            .playback
-            .lock()
-            .unwrap()
-            .selected_albums
-            .iter()
-            .cloned()
-            .collect();
-
-        let dirty_snapshot: HashMap<(String, String), i64> =
-            self.dirty_shown.lock().unwrap().clone();
-
-        let mut cached_cands: Vec<(i64, ScheduledPhotoCandidate)> = {
-            let db = self.db.lock().unwrap();
-            let mut hidden = HashSet::new();
-            if let Ok(mut stmt) = db.prepare("SELECT guid FROM hidden_guids")
-                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-            {
-                for g in rows.flatten() {
-                    hidden.insert(g);
-                }
-            }
-            let mut hidden_people = HashSet::new();
-            if let Ok(mut stmt) = db.prepare("SELECT person_key FROM hidden_people")
-                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-            {
-                for k in rows.flatten() {
-                    hidden_people.insert(k.to_ascii_lowercase());
-                }
-            }
-
-            let Ok(mut stmt) = db.prepare(
-                "SELECT p.album_id, a.label, p.guid, p.caption, p.taken_at_epoch,
-                        p.width, p.height, p.focal_x, p.focal_y, p.asset_sha256, p.last_shown_epoch,
-                        p.location_label, p.people_json, p.focal_source
-                 FROM photos p
-                 JOIN albums a ON a.album_id = p.album_id
-                 WHERE p.asset_sha256 IS NOT NULL",
-            ) else {
-                return None;
-            };
-            let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, u32>(5)?,
-                    r.get::<_, u32>(6)?,
-                    r.get::<_, f32>(7)?,
-                    r.get::<_, f32>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                    r.get::<_, String>(13)?,
-                ))
-            }) else {
-                return None;
-            };
-
-            let mut out = Vec::new();
-            for row in rows.flatten() {
-                if !enabled_ids.contains(&row.0) || hidden.contains(&row.2) {
-                    continue;
-                }
-                if !selected_set.is_empty() && !selected_set.contains(&row.0) {
-                    continue;
-                }
-                let raw_people = serde_json::from_str::<Vec<String>>(&row.12).unwrap_or_default();
-                let people = sanitize_people_list(&raw_people);
-                if !hidden_people.is_empty()
-                    && people
-                        .iter()
-                        .any(|name| hidden_people.contains(&name.to_ascii_lowercase()))
-                {
-                    continue;
-                }
-                let asset_path = self.assets_dir.join(format!("{}.jpg", row.9));
-                if !asset_path.is_file() {
-                    continue;
-                }
-                let shown_ts = dirty_snapshot
-                    .get(&(row.0.clone(), row.2.clone()))
-                    .copied()
-                    .unwrap_or(row.10);
-                let otd_enabled = *self.on_this_day_priority.lock().unwrap();
-                let years_ago = if otd_enabled {
-                    compute_on_this_day_years_ago(row.4, today_ymd())
-                } else {
-                    None
-                };
-                let focal_source = sanitize_focal_source(Some(&row.13))
-                    .unwrap_or_else(|| FOCAL_SOURCE_DEFAULT.to_string());
-                out.push((
-                    shown_ts,
-                    ScheduledPhotoCandidate {
-                        album_id: row.0,
-                        album_label: row.1,
-                        guid: row.2,
-                        caption: sanitize_loaded_caption(row.3),
-                        taken_at_epoch: row.4,
-                        width: row.5,
-                        height: row.6,
-                        focal_x: sanitize_focal_coord(row.7).unwrap_or(0.5),
-                        focal_y: sanitize_focal_coord(row.8)
-                            .unwrap_or_else(|| default_focal_y_for_dimensions(row.5, row.6)),
-                        focal_source,
-                        asset_path,
-                        years_ago,
-                        location_label: sanitize_coarse_location(&row.11),
-                        people,
-                    },
-                ));
-            }
-            out
-        };
+        let mut candidates = self.load_rotation_candidates(true).ok()?;
+        candidates.select(&self.playback.lock().unwrap().selected_albums);
+        let mut cached_cands = candidates.photos;
+        // Include an evicted twin's shown timestamp in the group's LRU first.
+        cached_cands.retain(|(_, c)| !c.asset_path.as_os_str().is_empty());
 
         if cached_cands.is_empty() {
             return None;
@@ -7065,10 +7095,14 @@ impl ScreensaverService {
             .count()
             .max(1);
 
+        let on_this_day = self.on_this_day_priority();
         let pres = {
             let mut pb = self.playback.lock().unwrap();
             let pick = pb.scheduler.rng.gen_range(tied_count);
-            let cand = &cached_cands[pick].1;
+            let cand = &mut cached_cands[pick].1;
+            if on_this_day {
+                cand.years_ago = compute_on_this_day_years_ago(cand.taken_at_epoch, today_ymd());
+            }
             let primary = pb.scheduler.to_slide_photo(cand);
             SlidePresentation {
                 layout: "single".to_string(),
@@ -10161,6 +10195,217 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_photo_rotation_deduplicates_after_album_selection_and_survives_unlink() {
+        let dir = tempdir().unwrap();
+        let svc = ScreensaverService::new(
+            ScreensaverConfig::default(),
+            dir.path(),
+            &dir.path().join("cache"),
+            false,
+        )
+        .unwrap();
+        let mut identities = HashMap::new();
+        for (id, count, color) in [
+            ("linked_peer", 337, [50, 80, 140]),
+            ("companion_local", 116, [51, 79, 138]),
+        ] {
+            let folder = dir.path().join(id);
+            std::fs::create_dir(&folder).unwrap();
+            svc.ensure_companion_local_album(id, id, folder.clone())
+                .unwrap();
+            // The peer re-encodes the JPEG but keeps the original source filename.
+            let jpeg = make_test_jpeg(12, 8, color);
+            for i in 0..count {
+                let name = format!("{i:064x}.jpg");
+                std::fs::write(folder.join(&name), &jpeg).unwrap();
+                identities.insert(local_folder_photo_guid(id, &name, jpeg.len() as u64), i);
+            }
+        }
+        svc.set_cache_budget_bytes_override(2 * ESTIMATED_CACHED_PHOTO_BYTES);
+        let albums = svc.sync_all().await.unwrap();
+        assert!(albums.iter().all(|a| a.cached_count == 1));
+        let status = svc.status_json(&crate::state::DeviceSettings::default());
+        assert_eq!(status["photo_count"], 453);
+        assert_eq!(status["scheduler_pool_count"], 337);
+        let mut seen = HashSet::new();
+        let mut evicted_peer = None;
+        for _ in 0..337 {
+            let slide = svc.next_slide(false, "classic").unwrap();
+            let id = identities[&slide.primary.guid];
+            assert!(seen.insert(id), "same source appeared twice in a cycle");
+            if id < 116 {
+                assert_eq!(slide.primary.album_id, "companion_local");
+                assert!(slide.primary.asset_path.is_file());
+            } else if !slide.primary.asset_path.is_file() {
+                evicted_peer = Some(slide);
+            }
+        }
+        let evicted = evicted_peer.unwrap();
+        let expected = evicted.primary.guid.clone();
+        let hydrated = svc.hydrate_slide(evicted, false, "classic").await.unwrap();
+        assert_eq!(hydrated.primary.guid, expected);
+        assert!(hydrated.primary.asset_path.is_file());
+        for (album, count) in [("linked_peer", 337), ("companion_local", 116)] {
+            let slide = svc
+                .start(Some(album), None, false, "classic", "alternate")
+                .unwrap()
+                .unwrap();
+            assert_eq!(slide.primary.album_id, album);
+            assert_eq!(svc.playback.lock().unwrap().scheduler.pool_len(), count);
+        }
+        svc.set_selected_albums(
+            vec!["linked_peer".into(), "companion_local".into()],
+            "alternate",
+        )
+        .unwrap();
+        assert_eq!(svc.playback.lock().unwrap().scheduler.pool_len(), 337);
+        assert!(svc.remove_album("linked_peer").unwrap());
+        assert_eq!(svc.playback.lock().unwrap().scheduler.pool_len(), 116);
+        let remaining = svc.next_slide(false, "classic").unwrap();
+        assert_eq!(remaining.primary.album_id, "companion_local");
+        assert!(remaining.primary.asset_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn overlapping_direct_albums_keep_both_originals_and_each_unique_photo() {
+        let dir = tempdir().unwrap();
+        let svc = ScreensaverService::new(
+            ScreensaverConfig::default(),
+            dir.path(),
+            &dir.path().join("cache"),
+            false,
+        )
+        .unwrap();
+        let mut paths = Vec::new();
+        for (album, unique) in [("companion_first", 1), ("companion_second", 2)] {
+            let folder = dir.path().join(album);
+            std::fs::create_dir(&folder).unwrap();
+            for color in [0, unique] {
+                let jpeg = make_test_jpeg(12, 8, [color * 80, 40, 100]);
+                let path = folder.join(format!("{}.jpg", sha256_hex(&jpeg)));
+                std::fs::write(&path, &jpeg).unwrap();
+                paths.push((path, jpeg));
+            }
+            svc.ensure_companion_local_album(album, album, folder).unwrap();
+        }
+        svc.sync_all().await.unwrap();
+        let status = svc.status_json(&crate::state::DeviceSettings::default());
+        assert_eq!(status["photo_count"], 4);
+        assert_eq!(status["scheduler_pool_count"], 3);
+        for album in ["companion_first", "companion_second"] {
+            svc.set_selected_albums(vec![album.into()], "shuffle").unwrap();
+            let pb = svc.playback.lock().unwrap();
+            assert_eq!(pb.scheduler.pool_len(), 2);
+            assert!(pb.scheduler.pool.iter().all(|p| p.album_id == album));
+        }
+        for (path, original) in paths {
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_photo_hides_apply_to_selection_and_cached_fallback_across_unlink() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            ScreensaverService::new(
+                ScreensaverConfig::default(),
+                dir.path(),
+                &dir.path().join("cache"),
+                false,
+            )
+            .unwrap()
+        };
+        let svc = open();
+        // Start from the installed schema and exercise the real upgrade path.
+        svc.db.lock().unwrap()
+            .execute("ALTER TABLE hidden_guids DROP COLUMN source_sha256", [])
+            .unwrap();
+        drop(svc);
+        let svc = open();
+        let jpeg = make_test_jpeg(12, 8, [40, 72, 120]);
+        let name = format!("{}.jpg", sha256_hex(&jpeg));
+        for id in ["linked_peer", "companion_local", "ordinary"] {
+            let folder = dir.path().join(id);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join(&name), &jpeg).unwrap();
+            if id == "companion_local" {
+                std::fs::write(folder.join(format!("{name}.json")), r#"{"people":["Sam"]}"#).unwrap();
+            }
+            svc.ensure_companion_local_album(id, id, folder).unwrap();
+        }
+        svc.sync_all().await.unwrap();
+        assert_eq!(svc.playback.lock().unwrap().scheduler.pool_len(), 2);
+        svc.db.lock().unwrap()
+            .execute(
+                "UPDATE photos SET asset_sha256 = NULL, cached_bytes = 0 WHERE album_id = 'companion_local'",
+                [],
+            )
+            .unwrap();
+        let peer = svc
+            .start(Some("linked_peer"), None, false, "classic", "alternate")
+            .unwrap()
+            .unwrap()
+            .primary;
+        assert!(peer.asset_path.is_file());
+        svc.hide_person("Sam", false, "classic", "alternate", false)
+            .unwrap();
+        assert!(svc.next_slide(false, "classic").is_none());
+        assert!(svc.next_cached_fallback_slide(false, "classic", None).is_none());
+        assert!(svc.unhide_person("Sam", "alternate", false).unwrap());
+
+        let local = svc
+            .start(Some("companion_local"), None, false, "classic", "alternate")
+            .unwrap()
+            .unwrap()
+            .primary;
+        let (hidden, next) = svc.hide_current(false, "classic", "alternate").unwrap();
+        assert_eq!(hidden.as_deref(), Some(local.guid.as_str()));
+        // The previous binary reads only the GUID, including after a rollback.
+        let stored: String = svc.db.lock().unwrap()
+            .query_row("SELECT guid FROM hidden_guids", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, local.guid);
+        assert!(next.is_none());
+        assert_eq!(svc.hidden_count(), 1);
+        svc.set_selected_albums(vec![], "alternate").unwrap();
+        let ordinary = svc.next_slide(false, "classic").unwrap();
+        assert_eq!(ordinary.primary.album_id, "ordinary");
+        svc.set_selected_albums(vec!["linked_peer".into()], "alternate")
+            .unwrap();
+        assert!(svc.next_slide(false, "classic").is_none());
+        assert!(svc.next_cached_fallback_slide(false, "classic", None).is_none());
+        let (restored, slide) = svc
+            .unhide_last_with_on_this_day(false, "classic", "alternate", false)
+            .unwrap();
+        assert_eq!(restored, vec![peer.guid.clone()]);
+        assert_eq!(slide.unwrap().primary.guid, peer.guid);
+
+        // Existing installations have GUID-only hides. Preserve those on unlink too.
+        svc.db.lock().unwrap()
+            .execute(
+                "INSERT INTO hidden_guids (guid, hidden_at_epoch) VALUES (?1, ?2)",
+                params![local.guid, now_epoch()],
+            )
+            .unwrap();
+        svc.rebuild_scheduler("alternate").unwrap();
+        assert!(svc.next_slide(false, "classic").is_none());
+        assert!(svc.remove_album("companion_local").unwrap());
+        drop(svc);
+
+        let svc = open();
+        assert_eq!(svc.hidden_count(), 1);
+        assert!(svc.start(None, None, false, "classic", "alternate").unwrap().is_none());
+        assert!(svc.next_cached_fallback_slide(false, "classic", None).is_none());
+        let (restored, slide) = svc
+            .unhide_last_with_on_this_day(false, "classic", "alternate", false)
+            .unwrap();
+        assert_eq!(restored, vec![peer.guid.clone()]);
+        assert_eq!(slide.unwrap().primary.guid, peer.guid);
+        assert_eq!(svc.hidden_count(), 0);
+        let fallback = svc.next_cached_fallback_slide(false, "classic", None).unwrap();
+        assert_eq!(fallback.primary.guid, peer.guid);
+    }
+
+    #[tokio::test]
     async fn companion_evicted_photos_resolve_directly_from_local_path_without_reencode() {
         let dir = tempfile::tempdir().unwrap();
         let album_dir = dir.path().join("companion-photos").join("favorites-demo");
@@ -10215,7 +10460,7 @@ mod tests {
             "direct companion read must not re-encode or duplicate into assets_dir"
         );
 
-        // Case B: Fresh reload from SQLite after restart -> `load_candidates_and_hidden`
+        // Case B: Fresh reload from SQLite after restart -> `load_rotation_candidates`
         // points directly to `local_path` before `hydrate_slide` even runs.
         drop(svc);
         let cfg_reload = ScreensaverConfig {
