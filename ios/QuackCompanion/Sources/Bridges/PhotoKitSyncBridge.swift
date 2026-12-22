@@ -625,6 +625,12 @@ public actor PhotoKitSyncBridge {
         )
     }
 
+    static func uploadLimits(for album: LinkedAlbum) -> (concurrency: Int, timeout: TimeInterval) {
+        // The display holds its photo lock through indexing. Queued uploads can
+        // time out behind a single slow rescan before the receipt can be read.
+        album.preserveExistingPhotos ? (1, 90) : (3, 30)
+    }
+
     private func syncAlbumLocked(
         _ album: LinkedAlbum, unitId: String, repairManifest: SyncedAssetsManifest?,
         baseURL: URL,
@@ -700,8 +706,7 @@ public actor PhotoKitSyncBridge {
         var uploadedCount = 0
         var failedCount = 0
 
-        // Bounded concurrency (3 parallel workers) cuts album sync time ~2.5x while keeping memory flat.
-        let maxConcurrentUploads = 3
+        let limits = Self.uploadLimits(for: album)
         var nextUploadIdx = 0
         let uploadsToRun = plan.assetIdsToUpload
 
@@ -734,6 +739,7 @@ public actor PhotoKitSyncBridge {
                                 focal: prepared.focal,
                                 albumSlug: album.slug,
                                 albumLabel: album.label,
+                                timeout: limits.timeout,
                                 baseURL: baseURL,
                                 bearerToken: bearerToken
                             )
@@ -746,7 +752,7 @@ public actor PhotoKitSyncBridge {
                 }
             }
 
-            for _ in 0..<min(maxConcurrentUploads, uploadsToRun.count) {
+            for _ in 0..<min(limits.concurrency, uploadsToRun.count) {
                 enqueueNext()
             }
 
@@ -810,7 +816,7 @@ public actor PhotoKitSyncBridge {
                     }
                 }
 
-                for _ in 0..<min(maxConcurrentUploads, backfillIds.count) {
+                for _ in 0..<min(limits.concurrency, backfillIds.count) {
                     enqueueNextBackfill()
                 }
 
@@ -1025,12 +1031,14 @@ public actor PhotoKitSyncBridge {
         focal: PhotoFocalPoint?,
         albumSlug: String,
         albumLabel: String,
+        timeout: TimeInterval = 30,
         baseURL: URL,
         bearerToken: String
     ) async throws {
         let url = baseURL.appendingPathComponent("api/photos/upload")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = timeout
         request.httpBody = jpegData
 
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")

@@ -45,3 +45,16 @@ extension PhotoKitSyncBridgeTests {
         XCTAssertThrowsError(try check(recovered))
     }
 }
+
+extension PhotoKitSyncBridgeTests {
+    func testRecoveredUploadsWaitForSerialDisplayIndexing() {
+        let recovered = LinkedAlbum(id: "album", slug: "a", label: "A", preserveExistingPhotos: true)
+        let limits = PhotoKitSyncBridge.uploadLimits(for: recovered)
+        XCTAssertEqual(limits.concurrency, 1)
+        XCTAssertGreaterThanOrEqual(limits.timeout, 90)
+        XCTAssertLessThanOrEqual(limits.timeout, 120)
+        let regular = PhotoKitSyncBridge.uploadLimits(for: LinkedAlbum(id: "album", slug: "a", label: "A"))
+        XCTAssertEqual(regular.concurrency, 3)
+        XCTAssertEqual(regular.timeout, 30)
+    }
+}
