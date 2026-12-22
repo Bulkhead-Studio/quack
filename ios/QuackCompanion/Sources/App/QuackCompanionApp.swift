@@ -128,7 +128,9 @@ struct QuackCompanionApp: App {
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active, repairLaunch == nil {
                         repairLaunch = Task {
-                            await launch.run(on: coordinator)
+                            await PhotoRepairActivity.keepingAwake {
+                                await launch.run(on: coordinator)
+                            }
                             repairFinished = true
                         }
                     } else if phase == .background {

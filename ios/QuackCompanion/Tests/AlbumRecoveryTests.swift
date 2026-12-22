@@ -2,12 +2,24 @@
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
 import Foundation
+import UIKit
 import XCTest
 @testable import QuackCompanion
 @testable import QuackKit
 
 @MainActor
 final class AlbumRecoveryTests: XCTestCase {
+    func testBatchStaysAwakeBetweenAlbumsThenRestoresIdleTimer() async {
+        let previous = UIApplication.shared.isIdleTimerDisabled
+        defer { UIApplication.shared.isIdleTimerDisabled = previous }
+        UIApplication.shared.isIdleTimerDisabled = false
+        await PhotoRepairActivity.keepingAwake {
+            await PhotoRepairActivity.keepingAwake { await Task.yield() }
+            XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        }
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+    }
+
     func testSyncWithNoLinksDoesNotClaimARefreshAsPhoneSync() async {
         let unit = SavedUnit(id: DemoFlockData.kitchenUnitId, friendlyName: "Display",
                              lastKnownEndpointURLString: "http://192.0.2.20:8080/")
@@ -24,8 +36,12 @@ final class AlbumRecoveryTests: XCTestCase {
 
 extension AlbumRecoveryTests {
     func testRepairPersistsOnlyAfterLiveVerification() async throws {
+        let beforeTests = UIApplication.shared.isIdleTimerDisabled
+        defer { UIApplication.shared.isIdleTimerDisabled = beforeTests }
         for scenario in ["verified", "limited", "member", "wrong unit", "wrong album", "wrong assets",
                          "forgotten", "cancelled", "partial", "stale counter", "expired", "changed bytes"] {
+            let alreadyAwake = scenario == "partial"
+            UIApplication.shared.isIdleTimerDisabled = alreadyAwake
             let collection = PhotoAlbumInfo(id: "test-collection", title: "Test", category: "", assetCount: 3)
             let slug = LinkedAlbum.makeSlug(label: collection.title, identifier: collection.id)
             let unit = SavedUnit(id: DemoFlockData.kitchenUnitId, friendlyName: "Display",
@@ -61,6 +77,7 @@ extension AlbumRecoveryTests {
                 unitStore: store, apiClient: DemoQuackAPIClient(),
                 photoAuthorizationProvider: { scenario == "limited" ? .limited : .authorized },
                 photoAlbumSyncExecutor: { link, _, _, _, _ in
+                    XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled, "An active repair must not auto-lock")
                     syncs += 1
                     XCTAssertTrue(link.preserveExistingPhotos)
                     XCTAssertTrue(store.savedUnits[0].linkedAlbums.isEmpty || syncs > 1)
@@ -75,6 +92,7 @@ extension AlbumRecoveryTests {
                 }, linkedAlbumObserverHandler: { _ in }
             )
             await coordinator.repairAlbum(unitId: unit.id, albumId: album.id, reads: reads)
+            XCTAssertEqual(UIApplication.shared.isIdleTimerDisabled, alreadyAwake, scenario)
             let saved = UnitStore(defaults: defaults, tokenStore: tokens).savedUnits.first?.linkedAlbums.first
             XCTAssertEqual(saved != nil, scenario == "verified", scenario)
             XCTAssertEqual(coordinator.statusNotice != nil, scenario == "verified", scenario)

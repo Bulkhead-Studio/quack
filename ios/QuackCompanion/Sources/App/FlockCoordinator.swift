@@ -3046,6 +3046,29 @@ final class FlockCoordinator {
 
 // MARK: - Explicit Apple album repair
 
+/// Foreground repairs cancel on backgrounding. Keep the screen awake across
+/// overlapping repairs and between albums in one developer-approved batch.
+@MainActor
+enum PhotoRepairActivity {
+    private static var activeCount = 0
+    private static var previousIdleTimerDisabled = false
+
+    static func keepingAwake<T>(_ operation: @MainActor () async -> T) async -> T {
+        if activeCount == 0 {
+            previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        activeCount += 1
+        defer {
+            activeCount -= 1
+            if activeCount == 0 {
+                UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+            }
+        }
+        return await operation()
+    }
+}
+
 @MainActor
 struct AlbumRepairReads {
     var state: (URL, String) async throws -> CompanionStateResponse
@@ -3084,9 +3107,11 @@ extension FlockCoordinator {
             photoRepairs[unitId] = nil
             activeSyncByUnitId[unitId] = nil
         }
-        let result = await withTaskCancellationHandler {
-            await task.result
-        } onCancel: { task.cancel() }
+        let result = await PhotoRepairActivity.keepingAwake {
+            await withTaskCancellationHandler {
+                await task.result
+            } onCancel: { task.cancel() }
+        }
         switch result {
         case .success(let summary):
             statusNotice = "Album link restored. \(summary.totalInAlbum) iPhone photos verified."
