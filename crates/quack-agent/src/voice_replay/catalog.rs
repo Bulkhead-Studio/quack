@@ -180,9 +180,12 @@ impl Sounds {
         let index = PackIndex::open_in_memory()?;
         let takes = crate::state::SoundsCatalog::with_default_packs();
         for subject in [
-            "cat", "dog", "frog", "owl", "wolf", "whale", "chicken", "rooster",
+            "cat", "dog", "frog", "owl", "wolf", "whale", "chicken", "rooster", "cow",
         ] {
-            let (aliases_en, aliases_he, aliases_ru) = multilingual_aliases_for(subject);
+            let (aliases_en, aliases_he, aliases_ru) = match subject {
+                "cow" => ("cow".into(), "פרה".into(), "корова, коровы".into()),
+                _ => multilingual_aliases_for(subject),
+            };
             index.upsert(&PackRecord {
                 canonical_id: subject.into(),
                 subject: subject.into(),
@@ -260,6 +263,22 @@ impl Sounds {
         }
         args["subject"] = json!(id);
         Ok(())
+    }
+}
+
+#[test]
+fn cow_fixture_selects_localized_take_without_digit_alias() {
+    let sounds = Sounds::new().unwrap();
+    for (noun, lang) in [("cow", "en"), ("פרה", "he"), ("корова", "ru"), ("ספרה", "he")] {
+        let mut args = json!({"action":"play", "subject":noun, "lang":lang});
+        let mut record = json!({});
+        sounds.apply(&mut args, Some("cow"), &mut record).unwrap();
+        assert_eq!(record["sound_match"], noun != "ספרה");
+        if noun == "ספרה" {
+            assert!(args["subject"].is_null());
+        } else {
+            assert_ne!(sounds.select_take("play", args["subject"].as_str().unwrap()), "unknown");
+        }
     }
 }
 

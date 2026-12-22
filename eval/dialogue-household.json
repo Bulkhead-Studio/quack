@@ -1,0 +1,45 @@
+{
+  "version": 2,
+  "profile": "family",
+  "languages": ["en", "he", "ru"],
+  "catalog": {
+    "blue sky silver valley": {"title":"Blue Sky","artist":"Silver Valley"},
+    "שביל נחל ירוק": {"title":"שביל","artist":"נחל ירוק"},
+    "маяк тихая вода": {"title":"Маяк","artist":"Тихая Вода"}
+  },
+  "scenes": {
+    "cow": [
+      {"id":"cow","contrast":"cow","call":"sounds","action":["play"],"query":"cow","reply":"speech","limit":6,"text":["What sound does a cow make?","איך עושה פרה?","Как говорит корова?"]}
+    ],
+    "digit": [
+      {"id":"digit","contrast":"digit","reply":"speech","limit":3,"text":["Say the words 'the digit seven'.","תגיד הספרה שבע.","Скажи слова «цифра семь»."]}
+    ],
+    "correction": [
+      {"id":"corrected_cow","contrast":"digit_then_cow","call":"sounds","action":["play"],"query":"cow","reply":"speech","limit":6,"pause_ms":220,"text":["What sound does a digit make?|Sorry, I meant a cow.","איך עושה ספרה?|לא, התכוונתי לפרה.","Как звучит цифра?|Нет, я имела в виду корову."]}
+    ],
+    "compound": [
+      {"id":"song_compound","call":"music","action":["play"],"query_by_lang":["blue sky silver valley","שביל נחל ירוק","маяк тихая вода"],"music_after":true,"reply":"silent","text":["Play Blue Sky by Silver Valley.","תנגן את השיר שביל של נחל ירוק.","Включи песню Маяк группы Тихая Вода."]},
+      {"id":"stop_and_cow","compound":true,"music_before":true,"contrast":"cow","call":"sounds","action":["play"],"query":"cow","reply":"speech","limit":6,"text":["Stop the music and play a cow sound.","תעצור את המוזיקה ותשמיע לי קול של פרה.","Останови музыку и включи звук коровы."]}
+    ],
+    "paused": [
+      {"id":"song_paused","call":"music","action":["play"],"query_by_lang":["blue sky silver valley","שביל נחל ירוק","маяк тихая вода"],"music_after":true,"reply":"silent","text":["Play Blue Sky by Silver Valley.","תנגן את השיר שביל של נחל ירוק.","Включи песню Маяк группы Тихая Вода."]},
+      {"id":"paused_stop_and_cow","compound":true,"music_before":true,"contrast":"cow","call":"sounds","action":["play"],"query":"cow","reply":"speech","limit":6,"pause_ms":650,"text":["Stop the music.|Play a cow sound.","תפסיק את המוזיקה.|תשמיע לי קול של פרה.","Останови музыку.|Включи звук коровы."]}
+    ],
+    "stoponly": [
+      {"id":"song_stop","call":"music","action":["play"],"query_by_lang":["blue sky silver valley","שביל נחל ירוק","маяк тихая вода"],"music_after":true,"reply":"silent","text":["Play Blue Sky by Silver Valley.","תנגן את השיר שביל של נחל ירוק.","Включи песню Маяк группы Тихая Вода."]},
+      {"id":"stop_only","call":"media_stop","also_allow":{"music":["stop"]},"music_before":true,"reply":"silent","text":["Stop the music.","תפסיק את המוזיקה.","Останови музыку."]}
+    ]
+  },
+  "challenges": {
+    "holdoutcow": [
+      {"id":"noisy_cow","contrast":"cow","call":"sounds","action":["play"],"query":"cow","reply":"speech","limit":6,"noise":true,"text":["Can I hear what a cow sounds like?","איזה קול עושה פרה?","Какой звук издаёт корова?"]}
+    ],
+    "holdoutdigit": [
+      {"id":"noisy_digit","contrast":"digit","reply":"speech","limit":3,"noise":true,"text":["Repeat after me, the digit seven.","תחזור אחריי, הספרה שבע.","Повтори за мной, цифра семь."]}
+    ],
+    "holdoutcompound": [
+      {"id":"song_holdout","call":"music","action":["play"],"query_by_lang":["blue sky silver valley","שביל נחל ירוק","маяк тихая вода"],"music_after":true,"reply":"silent","text":["Play Blue Sky by Silver Valley.","תנגן את השיר שביל של נחל ירוק.","Включи песню Маяк группы Тихая Вода."]},
+      {"id":"noisy_stop_and_cow","compound":true,"music_before":true,"contrast":"cow","call":"sounds","action":["play"],"query":"cow","reply":"speech","limit":6,"pause_ms":340,"noise":true,"text":["Please stop that song|and let me hear a cow.","עצור את השיר|ואז תשמיע לי צליל של פרה.","Выключи песню|и дай послушать корову."]}
+    ]
+  }
+}

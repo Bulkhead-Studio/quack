@@ -15,6 +15,7 @@ import math
 import os
 import platform
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -118,6 +119,17 @@ ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitche
 _CAPTURE = "quack_bridge::voice::capture_tests::"
 _HOUSEHOLD = _CAPTURE + "household_replay::"
 FAMILY_CASES = {
+    "household": (
+        _CAPTURE + "household_contract_no_unannounced_sound",
+        _CAPTURE + "household_contract_announcement_timeout",
+        _CAPTURE + "household_contract_stop_music_then_cow",
+        _CAPTURE + "household_contract_cow_replaces_music",
+        _CAPTURE + "household_contract_stop_only",
+        _CAPTURE + "announced_sound_allows_pretranscript_replay_after_playback",
+        "voice_replay::catalog::cow_fixture_selects_localized_take_without_digit_alias",
+        "voice_replay::speech_scoring_measures_recognition_without_echoing_text_or_executing_commands",
+        "voice_replay::spike_tests::cow_receipts_and_projected_music_require_committed_actions",
+    ),
     "conversation": (
         _HOUSEHOLD + "short_followup_owns_the_mixer_even_when_released_at_turn_complete",
         _HOUSEHOLD + "a_delayed_drain_cannot_finish_the_next_speakers_stream",
@@ -1332,6 +1344,49 @@ def _fmt_percentile_summary(summary: object) -> str:
     return f"p50={float(p50):.1f}/p95={float(p95):.1f}/max={mx_s}ms (n={cnt})"
 
 
+OFFLINE_DUPLEX_SCENARIOS = {
+    "mid_sentence_barge_in_and_followup_cutoff_under_250ms",
+    "rapid_double_barge_in_epoch_fencing",
+    "short_transient_under_200ms_false_interruption_retract",
+    "web_search_grounding_and_multilingual_switch",
+}
+OFFLINE_DUPLEX_COUNTS = {
+    "wake_to_connect_ms": 4, "eos_to_first_tool_ms": 1, "eos_to_first_audio_ms": 1,
+    "barge_in_cutoff_ms": 3, "false_interrupt_retract_ms": 1, "overlap_ms": 4,
+}
+
+
+def _complete_offline_duplex(sc: dict) -> bool:
+    """Match the four scenarios and sample counts actually emitted by the offline Rust harness."""
+    try:
+        scenarios = sc["scenarios"]
+        if (sc["suite"] != "quack-duplex-scorecard" or sc["schema_version"] != 1 or sc["mode"] != "offline"
+                or sc["gates_passed"] is not True or sc["failed_gates"] != []
+                or len(scenarios) != len(OFFLINE_DUPLEX_SCENARIOS)
+                or {s["name"] for s in scenarios} != OFFLINE_DUPLEX_SCENARIOS
+                or any(s["passed"] is not True for s in scenarios)
+                or any(type(row[k]) is not int or row[k] for row in [sc, *scenarios]
+                       for k in ("self_barge_in_count", "hw_nonzero_samples"))
+                or any(s["overlap_ms"] != 0 for s in scenarios)):
+            return False
+        for key, minimum in OFFLINE_DUPLEX_COUNTS.items():
+            metric = sc[key]
+            samples = metric["samples_ms"]
+            if (type(metric["count"]) is not int or not minimum <= metric["count"] == len(samples)
+                    or not all(type(n) in (int, float) and math.isfinite(n) and n >= 0 for n in samples)
+                    or samples != sorted(samples)):
+                return False
+            for label, p in (("p50_ms", .5), ("p95_ms", .95), ("max_ms", 1)):
+                pos = (len(samples) - 1) * p
+                lo, hi = math.floor(pos), math.ceil(pos)
+                actual = samples[lo] + (samples[hi] - samples[lo]) * (pos - lo)
+                if type(metric[label]) not in (int, float) or not math.isclose(actual, metric[label]):
+                    return False
+        return True
+    except (TypeError, KeyError, OverflowError):
+        return False
+
+
 def _parse_duplex_scorecard_gate(
     gate_id: str,
     scorecard_path: Path,
@@ -1350,8 +1405,10 @@ def _parse_duplex_scorecard_gate(
             repro_cmd=repro_cmd,
         )
     try:
-        sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        sc = _materialize_json_tree(_loads_strict_json(scorecard_path.read_text(encoding="utf-8")))
+        if gate_id == "voice-duplex-scorecard" and not _complete_offline_duplex(sc):
+            raise ValueError("failed or incomplete offline scenarios or measurements")
+    except (OSError, ValueError, RecursionError) as exc:
         return GateResult(
             id=gate_id,
             status="fail",
@@ -3004,6 +3061,7 @@ def write_eval_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hard_failures": payload["hard_failures"],
         "checks": {g["id"]: g["status"] for g in payload["gates"]},
+        "voice_evidence": next((g.get("subchecks") for g in payload["gates"] if g["id"] == "voice-promotion"), None),
         "deltas_vs_baseline": payload["deltas_vs_baseline"],
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3153,7 +3211,7 @@ def _parse_core_lib_test_output(
     elif total_passed == 0:
         detail = f"0 passed (filter rot or empty test run; rc={returncode})"
     elif missing_prefixes:
-        detail = f"{total_passed} passed, {total_failed} failed; missing filters: {', '.join(missing_prefixes)}"
+        detail = f"{total_passed} passed, {total_failed} failed; failed or missing: {', '.join(missing_prefixes)}"
     else:
         detail = f"rc={returncode}: {total_passed} passed, {total_failed} failed ({_tail_line(output)})"
     return ok, total_passed, total_failed, missing_prefixes, detail
@@ -4797,6 +4855,72 @@ def evaluate_soak_health_report(
     return gate, hard_failures, soak_deltas
 
 
+def run_promotion_gate(root: Path | None, sha: str) -> GateResult:
+    """Validate pre-recorded benchmark results without credentials or network access."""
+    started = time.perf_counter()
+    repro = 'python3 tools/quack-eval.py --gate household --voice-evidence "$evidence" --json'
+    if root is None:
+        return GateResult("voice-promotion", "blocked", 0, "Missing paired dialogue runs (--voice-evidence)", repro)
+    checks = []
+    models = runpy.run_path(str(REPO_ROOT / "tools/quack-dialogue-eval.py"))["MODELS"]
+    reference = None
+    for model in models:
+        cmd = [sys.executable, "tools/quack-promotion-eval.py", "--json", "--git-sha", sha,
+               "--client", str(root / "quackctl"), "--model", model,
+               "--reference", str(root / model / "reference"), "--candidate", str(root / model / "candidate")]
+        try:
+            proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, timeout=90)
+            data = _materialize_json_tree(_loads_strict_json(proc.stdout.decode()))
+            if not isinstance(data.get("issues"), list) or not all(isinstance(s, str) for s in data["issues"]):
+                raise ValueError
+            passed = (proc.returncode == 0 and data["status"] == "pass" and data["model"] == model
+                      and data["issues"] == [] and data["candidate"]["pass_pow_k"] == 1)
+            if passed:
+                before, after = data["reference"], data["candidate"]
+                identity = before["git_sha"], before["client_sha256"], data["fixtures"]
+                if any(before[k] == after[k] for k in ("client_sha256", "git_sha")):
+                    data["issues"].append("calibration_only")
+                if reference is not None and reference != identity:
+                    data["issues"].append("inconsistent_reference_or_fixtures")
+                reference = identity
+                passed = not data["issues"]
+        except (AttributeError, KeyError, ValueError, TypeError, OSError, subprocess.TimeoutExpired):
+            passed, data = False, {"issues": ["unreadable_comparison"]}
+        checks.append(dict(id=model, status="pass" if passed else "fail",
+                           details=", ".join(data["issues"]) or ("paired trials passed" if passed else "invalid pair"),
+                           comparison=data))
+    ok = all(c["status"] == "pass" for c in checks)
+    return GateResult("voice-promotion", "pass" if ok else "fail", (time.perf_counter()-started)*1000,
+                      "Paired family dialogues on each household model", repro, subchecks=checks)
+
+
+def run_household_field_gate(unit: str, since: str) -> GateResult:
+    """Stream the grader to the unit. Raw history and traces never cross SSH."""
+    started = time.perf_counter()
+    repro = f"python3 tools/quack-eval.py --gate soak --unit {shlex.quote(unit)} --since {shlex.quote(since)} --json"
+    command = f"python3 -B - --household --state-dir /var/lib/quack --since {shlex.quote(since)} --json"
+    grader = REPO_ROOT / "tools/quack-field-eval.py"
+    expected = set(runpy.run_path(str(grader))["HOUSEHOLD_SIGNALS"])
+    try:
+        res = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", unit, command],
+                             input=grader.read_bytes(),
+                             capture_output=True, timeout=45)
+        report = _materialize_json_tree(_loads_strict_json(res.stdout.decode()))
+        signals = report["signals"]
+        if (res.returncode not in (0, 1) or type(report["turns"]) is not int or report["turns"] <= 0
+                or report["status"] not in ("clear", "fail", "blocked")
+                or not isinstance(signals, dict) or set(signals) != expected
+                or not all(type(n) is int and n >= 0 for n in signals.values())):
+            raise ValueError
+        passed = res.returncode == 0 and report["status"] == "clear" and not any(signals.values())
+        status = "pass" if passed else "blocked" if report["status"] == "blocked" else "fail"
+        details = f"{report['turns']} turns, " + (", ".join(f"{k}={v}" for k,v in signals.items() if v)
+                                                   or report["status"])
+    except (KeyError, OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        status, details = "blocked", "Missing or invalid on-device household evidence"
+    return GateResult("household-field", status, (time.perf_counter()-started)*1000, details, repro)
+
+
 def run_soak_gate(
     unit: str,
     *,
@@ -4809,7 +4933,7 @@ def run_soak_gate(
     repro = f"python3 tools/quack-eval.py --gate soak --unit {shlex.quote(unit)} --since {shlex.quote(since)} --json"
     remote_cmd = f"/opt/quack/quackctl health --since {shlex.quote(since)} --json"
     res = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", unit, remote_cmd],
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", unit, remote_cmd],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -4946,6 +5070,38 @@ def build_eval_scorecard_v2(
 def run_verdict_selftest(as_json: bool = False) -> int:
     from unittest.mock import patch
     t_st = time.perf_counter()
+
+    def metric(n):
+        return dict(count=n, samples_ms=[0.] * n, p50_ms=0, p95_ms=0, max_ms=0)
+
+    quiet = dict(self_barge_in_count=0, hw_nonzero_samples=0)
+    card = dict(**quiet, schema_version=1, suite="quack-duplex-scorecard", mode="offline",
+                gates_passed=True, failed_gates=[],
+                scenarios=[dict(**quiet, name=name, passed=True, overlap_ms=0)
+                           for name in sorted(OFFLINE_DUPLEX_SCENARIOS)],
+                **{key:metric(n) for key, n in OFFLINE_DUPLEX_COUNTS.items()})
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "duplex-scorecard.json"
+        for change in ({}, dict(scenarios=card["scenarios"][1:]), dict(barge_in_cutoff_ms=metric(0)),
+                       dict(eos_to_first_audio_ms=dict(metric(1), samples_ms=[5000.])), dict(mode="live")):
+            path.write_text(json.dumps(dict(card, **change)))
+            observed = _parse_duplex_scorecard_gate("voice-duplex-scorecard", path, run_rc=0,
+                                                    duration_ms=0, run_tail="", repro_cmd="")
+            if observed.status != ("fail" if change else "pass"):
+                raise AssertionError(f"duplex scorecard coverage: {observed}")
+
+    signals = dict.fromkeys(runpy.run_path(str(REPO_ROOT / "tools/quack-field-eval.py"))["HOUSEHOLD_SIGNALS"], 0)
+    for status, count, fields, expected in (
+        ("clear", 1, signals, "pass"), ("clear", 0, signals, "blocked"),
+        ("clear", 1, dict(signals, PRIVATE=1), "blocked"), ("blocked", 1, signals, "blocked"),
+        ("clear", 1, dict(signals, sound_missing_voice=1), "fail"),
+        ("fail", 1, dict(signals, compound_control_only=1), "fail"),
+    ):
+        response = json.dumps(dict(status=status, turns=count, signals=fields)).encode()
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], int(status != "clear"), response)):
+            field = run_household_field_gate("root@192.0.2.10", "6h")
+        if field.status != expected or "PRIVATE" in field.details:
+            raise AssertionError("incorrect household field verdict")
 
     # Exercise the actual shell selector without touching host daemons.
     with tempfile.TemporaryDirectory() as bindir:
@@ -6125,6 +6281,9 @@ esac""",
             "private-check", "brand-assets-check", "knowledge-stack",
         )]
         stack.enter_context(patch(__name__ + ".run_hygiene_gates", return_value=results))
+        missing_promotion = run_promotion_gate(None, "abcd" * 3)
+        promotion = GateResult("voice-promotion", "pass", 1, "", "")
+        compare_builds = stack.enter_context(patch(__name__ + ".run_promotion_gate", return_value=promotion))
         for runner, gid in [
             ("run_voice_bakeoff_selftest_gate", "voice-bakeoff-selftest"),
             ("run_quack_qa_selftest_gate", "quack-qa-selftest"),
@@ -6133,6 +6292,7 @@ esac""",
             ("run_voice_gate", "voice-eval"),
             ("run_voice_facade_ab_gate", "voice-facade-ab"),
             ("run_fast_voice_closed_loop_gate", "voice-fast-closed-loop"),
+            ("run_voice_duplex_scorecard_gate", "voice-duplex-scorecard"),
             ("run_quackctl_health_selfcheck_gate", "quackctl-health-selfcheck"),
             ("run_spatial_scorecard_gate", "spatial-acoustic-scorecard"),
             ("run_stop_tflite_recall_gate", "stop-tflite-0db-recall"),
@@ -6149,6 +6309,16 @@ esac""",
         rc, data = release_status()
         if rc or data.get("mode") != "offline" or data["status"] != "pass" or "stochastic_rates" in data:
             raise AssertionError("credential-free release must produce a deterministic receipt")
+        compare_builds.return_value = missing_promotion
+        rc, data = release_status()
+        if not rc or data["status"] == "pass" or data["checks"]["voice-promotion"] != "blocked":
+            raise AssertionError("missing provider evidence allowed promotion")
+        compare_builds.return_value = promotion
+        promotion.status = "fail"
+        rc, data = release_status()
+        if not rc or data["status"] != "fail" or data["checks"]["voice-promotion"] != "fail":
+            raise AssertionError("failed voice comparison allowed promotion")
+        promotion.status = "pass"
         os.environ["QUACK_VOICE_LIVE_EVAL"] = "1"
         if release_status()[0]:
             raise AssertionError("an inherited live opt-in must not change release behavior")
@@ -6228,9 +6398,9 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true", help="Test OS, voice, 3-gate baseline, stochastic pass^k, and soak verdicts")
     parser.add_argument(
         "--gate",
-        choices=["fast", "regressions", "audio", "release", "live", "soak"],
+        choices=["fast", "regressions", "household", "audio", "release", "live", "soak"],
         default=None,
-        help="Regressions replays household cases offline. Release combines fast and audio gates. Live runs optional Gemini V2 trials. Soak reads unit health.",
+        help="Household combines regressions, duplex and paired voice evidence. Release also requires fast and audio checks. Soak scores field data on the unit.",
     )
     parser.add_argument(
         "--scope",
@@ -6290,17 +6460,21 @@ def main() -> int:
         default=None,
         help="Output directory override for voice/audio/release artifacts",
     )
+    parser.add_argument("--voice-evidence", type=Path, metavar="DIR",
+                        help="Candidate quackctl plus <model>/{reference,candidate} dialogue reports")
     args = parser.parse_args()
     if args.self_test:
         return run_verdict_selftest(as_json=args.json)
 
     if args.gate and args.scope:
         parser.error("Choose a gate or a scope")
+    if args.voice_evidence and args.gate not in ("release", "household"):
+        parser.error("--voice-evidence requires --gate household or release")
     if args.write_receipt and args.gate != "release":
         parser.error("Only --gate release writes deployment receipts")
     if args.trials is not None and (args.gate != "live" or args.trials < 1):
         parser.error("--trials requires --gate live and a positive count")
-    if args.gate == "release":
+    if args.gate in ("release", "household", "regressions") or args.scope == "voice":
         # Child QA processes inherit the environment, including stale live opt-ins.
         for name in ("QUACK_VOICE_LIVE_EVAL", "QUACK_ALLOW_SPEAKER_AUDIO", "QUACK_CARGO_MOUNT_SECRETS"):
             os.environ.pop(name, None)
@@ -6341,7 +6515,7 @@ def main() -> int:
         hard_failures.append({"invariant": "baseline_contract", "details": baseline_err})
 
     def _voice_grader_checks() -> None:
-        for name in ("field", "dialogue", "room"):
+        for name in ("field", "dialogue", "room", "promotion"):
             cmd = [sys.executable, f"tools/quack-{name}-eval.py", "--self-test", "--json"]
             gates.append(run_simple_gate(f"{name}-eval-selftest", cmd, shlex.join(cmd)))
 
@@ -6367,11 +6541,14 @@ def main() -> int:
     effective_scope = args.scope or ("os" if args.gate is None else None)
     gate_label = args.gate or f"scope:{effective_scope}"
 
-    if args.gate == "regressions":
+    if args.gate in ("regressions", "household"):
         _voice_grader_checks()
         gates.append(run_core_lib_tests_gate(regressions_only=True))
+        if args.gate == "household":
+            gates.append(run_voice_duplex_scorecard_gate(require_runnable=True))
+            gates.append(run_promotion_gate(args.voice_evidence, git_sha))
         require_executed_gates(gates)
-        repro_cmd = "python3 tools/quack-eval.py --gate regressions --json"
+        repro_cmd = f"python3 tools/quack-eval.py --gate {args.gate} --json"
     elif args.gate == "fast":
         _run_gate_fast()
         require_executed_gates(gates)
@@ -6383,6 +6560,8 @@ def main() -> int:
     elif args.gate == "release":
         _run_gate_fast()
         _run_gate_audio()
+        gates.append(run_voice_duplex_scorecard_gate(require_runnable=True))
+        gates.append(run_promotion_gate(args.voice_evidence, git_sha))
         require_executed_gates(gates)
         repro_cmd = "python3 tools/quack-eval.py --gate release --json"
     elif args.gate == "live":
@@ -6405,6 +6584,7 @@ def main() -> int:
             baseline=baseline,
         )
         gates.append(soak_gate)
+        gates.append(run_household_field_gate(args.unit, args.since))
         hard_failures.extend(soak_hard)
         deltas_vs_baseline.update(soak_deltas)
         repro_cmd = f"python3 tools/quack-eval.py --gate soak --unit {shlex.quote(args.unit)} --since {shlex.quote(args.since)} --json"
@@ -6441,6 +6621,7 @@ def main() -> int:
 
         if effective_scope in ("voice", "all"):
             _voice_grader_checks()
+            gates.append(run_core_lib_tests_gate(regressions_only=True))
             gates.append(run_voice_bakeoff_selftest_gate())
             gates.append(run_quack_qa_selftest_gate())
             gates.append(run_wake_bench_selftest_gate())
@@ -6526,8 +6707,7 @@ def main() -> int:
         and failed == 0
         and blocked == 0
         and not hard_failures
-        and not (skipped > 0 and effective_scope == "voice-live")
-        and not (effective_scope == "voice-live" and nested_skipped > 0)
+        and not ((skipped or nested_skipped) and (effective_scope == "voice-live" or args.gate == "household"))
     )
     non_block_hard_failures = any(
         not (isinstance(f, dict) and f.get("invariant") == "live_eval_blocked") for f in hard_failures
@@ -6578,7 +6758,7 @@ def main() -> int:
                         )
         print("=" * 96)
         print(
-            f"Total ({total_ms:.1f}ms): {passed} passed, {skipped} skipped, {failed} failed, "
+            f"Total ({total_ms:.1f}ms): {passed} passed, {skipped} skipped, {blocked} blocked, {failed} failed, "
             f"hard_failures={len(hard_failures)} -> {scorecard['status'].upper()}"
         )
 

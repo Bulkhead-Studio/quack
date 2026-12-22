@@ -5439,9 +5439,8 @@ fn count_thinking_stalls_in_timeline(
 }
 
 #[test]
-fn closed_loop_sounds_replay_zero_audio_plays_without_stall() {
-    // Positive `sounds.replay` (`status = "replaying"`) followed by `TurnComplete` with ZERO
-    // Gemini TTS audio: must NOT stall in `Phase::Thinking` — replays Sound Pack immediately.
+fn closed_loop_sounds_replay_requires_announcement_and_bounded_recovery() {
+    // A missing provider intro must neither strand Thinking nor release an unannounced replay.
     let mut app = ClosedLoopAppliance::new(false);
     app.sound_fixture("duck");
     let rec = Arc::new(Mutex::new(ContinuousSessionRecorder::new()));
@@ -5461,6 +5460,8 @@ fn closed_loop_sounds_replay_zero_audio_plays_without_stall() {
         arguments: json!({"action": "play", "subject": "duck"}),
     });
     assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 1));
+    voice.push(VoiceEvent::OutputTranscript("Here's a duck.".into()));
+    voice.push(VoiceEvent::AudioPcm24k(synth_pure_voice_tone_24k_bytes(240, 8_000.0)));
     voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["sound_playing"] == true));
     assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
@@ -5468,7 +5469,8 @@ fn closed_loop_sounds_replay_zero_audio_plays_without_stall() {
     }));
     rec.lock().unwrap().end_turn();
 
-    // Now trigger `sounds.replay` + `TurnComplete` with ZERO Gemini TTS audio!
+    // Only the replay is missing provider audio. Discard the seed's voice and effect.
+    app.reset_window_metrics();
     monitor.reset_turn();
     rec.lock().unwrap().begin_turn();
     voice.push(VoiceEvent::InputTranscriptComplete(Some("Again".into())));
@@ -5480,10 +5482,21 @@ fn closed_loop_sounds_replay_zero_audio_plays_without_stall() {
     assert!(app.wait_offline(WAIT, Some(&monitor), |_| voice.responses().len() == 2));
     assert_eq!(voice.responses()[1].2["status"], "replaying");
     voice.push(VoiceEvent::TurnComplete);
-    assert!(
-        app.wait_offline(WAIT, Some(&monitor), |a| a.snap()["sound_playing"] == true),
-        "sounds.replay with zero Gemini audio did not play Sound Pack"
-    );
+    assert!(app.wait_offline(WAIT, Some(&monitor), |a| {
+        if a.snap()["sound_playing"] == true {
+            // Exclude the tick that started the clip itself.
+            let before = a.tap_48k.len().saturating_sub(OUTPUT_FRAME_48K);
+            let voiced = a.tap_48k[..before]
+                .chunks_exact(OUTPUT_FRAME_48K)
+                .filter(|pcm| rms_dbfs_i16(pcm) > -48.0)
+                .count();
+            assert!(voiced >= 3, "replay started with only {voiced} voiced 20 ms blocks");
+            return true;
+        }
+        a.controller.runtime().ctx.traces.recent(1).iter().any(|t| {
+            t.status != "ok" && t.tools.iter().any(|tool| tool.tool == "sounds.replay")
+        })
+    }), "no bounded replay outcome");
     assert!(
         app.wait_offline(WAIT, Some(&monitor), |a| {
             a.snap()["sound_playing"] == false && a.snap()["state"] == "listening"

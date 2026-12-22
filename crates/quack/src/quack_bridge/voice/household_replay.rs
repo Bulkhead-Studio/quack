@@ -2753,7 +2753,7 @@ fn draining_question_interrupt_keeps_answer_invitation_without_admitting_asides(
     }
 }
 
-fn multi_take_sound_controller() -> (tempfile::TempDir, Arc<QuackApplianceController>) {
+fn multi_take_sound_controller(with_music: bool) -> (tempfile::TempDir, Arc<QuackApplianceController>) {
     let dir = tempfile::tempdir().unwrap();
     let packs_dir = dir.path().join("packs");
     let write_pack = |id: &str, en: &str, he: &str, ru: &str, takes: &[(&str, i16)]| {
@@ -2782,13 +2782,219 @@ fn multi_take_sound_controller() -> (tempfile::TempDir, Arc<QuackApplianceContro
         &[("duck-take-1", 200), ("duck-take-2", 350)],
     );
     write_pack("cat", "Cat", "חתול", "Кошка", &[("cat-take-1", 250)]);
+    // Unique polarity distinguishes the cow from the other packs and the voice marker.
+    write_pack("cow", "Cow", "פרה", "Корова", &[("cow-take-1", -600)]);
 
     let mut cfg = crate::config::Config::default();
     cfg.paths.state_dir = dir.path().display().to_string();
     let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
     rt_cfg.packs_dir = Some(packs_dir);
+    rt_cfg.allow_media_fixtures = with_music;
     let controller = QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
     (dir, controller)
+}
+
+#[cfg(feature = "fbdev")]
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SoundRequest {
+    SilentComplete,
+    SilentTimeout,
+    StopThenCow,
+    CowReplacesMusic,
+    StopOnly,
+}
+
+/// Run the same compound request with two legal plans. A late sound after a bare
+/// stop must still be fenced. Only the provider is scripted, the UI driver owns
+/// the handoff and the silent mixer tap measures each side independently.
+#[cfg(feature = "fbdev")]
+pub(super) fn replay_sound_request(request: SoundRequest) {
+    use crate::ui::renderer::{Kind, prepare_fb};
+    use SoundRequest::*;
+
+    let silent = matches!(request, SilentComplete | SilentTimeout);
+    let (_dir, controller) = multi_take_sound_controller(!silent);
+    configure_household_locale(&controller);
+    let ctx = &controller.runtime().ctx;
+    if !silent {
+        let song = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "music.play",
+            json!({"provider":"youtube_music", "query":"Cozy Kitchen Jazz & Rain"}),
+        );
+        assert!(
+            song.ok && ctx.music.now_playing().playing,
+            "music fixture did not start"
+        );
+    }
+    let player = Player::headless(48_000);
+    player.set_silent_tap(true, 48_000 * 4);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let screen = &prepared.screen;
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx.clone(), ui_tx, Some("en".into()))
+        .unwrap();
+    let text = match request {
+        SilentComplete | SilentTimeout => "What sound does a cow make?",
+        StopThenCow | CowReplacesMusic => "Stop the music and play a cow sound.",
+        StopOnly => "Stop the music.",
+    };
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputSpeechEnded);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(text.into())));
+    let call = |id: &str, name: &str, arguments: Value| {
+        session.push_ok(VoiceEvent::ToolCall {
+            name: name.into(),
+            call_id: id.into(),
+            arguments,
+        });
+        assert!(
+            wait_until(DEADLINE, || session
+                .tool_responses
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(received, _, _)| received == id)),
+            "missing {id} response"
+        );
+    };
+    let stopped = || {
+        let music = ctx.music.now_playing();
+        assert!(!music.playing && !music.paused, "music must stay stopped");
+    };
+    if matches!(request, StopThenCow | StopOnly) {
+        call("stop", "media_stop", json!({}));
+        stopped();
+    }
+    // This exact same queued call is stale for StopOnly and required for StopThenCow.
+    call(
+        "cow",
+        "sounds",
+        json!({"action":"play", "subject":"cow", "lang":"en"}),
+    );
+    stopped();
+    if request == StopOnly {
+        assert!(
+            ctx.sounds.active().is_none(),
+            "stale cow was published after stop"
+        );
+    } else {
+        let active = ctx
+            .sounds
+            .active()
+            .expect("requested cow lost after media control");
+        assert_eq!(active.pack_id, "cow");
+        assert_eq!(active.take_id, "cow-take-1");
+        assert!(active.visual_path.ends_with("cow/visual.png"));
+        assert!(active.audio_path.ends_with("cow/cow-take-1.wav"));
+        assert_eq!(
+            session.tool_responses.lock().unwrap().last().unwrap().2["lead_in"],
+            "Here's a cow."
+        );
+        if !silent {
+            // Two 100 ms markers model a split provider utterance. Speech content
+            // is checked separately against the provider's synthetic dialogue.
+            session.push_ok(VoiceEvent::OutputTranscript("Here's a cow.".into()));
+            for _ in 0..2 {
+                let pcm = (0..2_400)
+                    .flat_map(|i| {
+                        let sample =
+                            (8_000.0 * (std::f32::consts::TAU * i as f32 / 60.0).sin()) as i16;
+                        sample.to_le_bytes()
+                    })
+                    .collect();
+                session.push_ok(VoiceEvent::AudioPcm24k(pcm));
+            }
+        }
+    }
+    if request != SilentTimeout {
+        session.push_ok(VoiceEvent::TurnComplete);
+    }
+    let mut driver = QuackUiDriver::new(controller.clone(), player.clone(), core_tx);
+    driver.sync_now(screen);
+    let mut starts = 0;
+    assert!(
+        wait_until(DEADLINE, || {
+            driver.poll(screen, crate::core::Phase::Speaking);
+            stopped();
+            for event in core_rx.try_iter() {
+                if let CoreEvent::QuackSoundStarted(_) = event {
+                    starts += 1;
+                    assert!(request != StopOnly, "a stale sound survived stop");
+                    let frames = player.tap_snapshot().nonzero_frames;
+                    assert!(
+                        frames >= 48 * 60,
+                        "sound released without an announcement ({frames} voice frames)"
+                    );
+                    let voice = player.tap_samples(0);
+                    assert!(
+                        voice.iter().any(|&s| s > 2) && voice.iter().any(|&s| s < -2),
+                        "Sound Pack PCM cannot stand in for the voice marker"
+                    );
+                    if !silent {
+                        assert!(
+                            (48 * 180..=48 * 210).contains(&frames),
+                            "intro truncated or repeated ({frames} frames)"
+                        );
+                    }
+                    assert!(screen.get_sounds_fullbleed());
+                    assert_eq!(screen.get_sounds_title().as_str(), "Cow");
+                    assert!(screen.get_sounds_image().size().width > 0);
+                    player.clear_tap();
+                }
+            }
+            assert!(
+                player
+                    .render_frames(MIXER_CHUNK_FRAMES, 2)
+                    .iter()
+                    .all(|&s| s == 0)
+            );
+            let active = ctx.sounds.active();
+            let traces = ctx.traces.recent(1);
+            if request == StopOnly {
+                assert!(active.is_none());
+                return !traces.is_empty();
+            }
+            if silent && active.is_none() && traces.first().is_some_and(|t| t.status != "ok") {
+                return true;
+            }
+            starts > 0 && active.is_some_and(|s| s.audio_stopped) && !traces.is_empty()
+        }),
+        "no settled sound outcome"
+    );
+    stopped();
+    assert_eq!(controller.voice_sound_boundary.load(Ordering::Acquire), 0);
+    if starts > 0 {
+        assert_eq!(starts, 1);
+        let pack = player.tap_samples(0);
+        let cow_frames = pack.iter().filter(|&&s| s < -2).count();
+        assert!(
+            (48 * 450..=48 * 500).contains(&cow_frames),
+            "wrong or truncated cow take ({cow_frames} frames)"
+        );
+        assert!(
+            !pack.iter().any(|&s| s > 2),
+            "foreign PCM overlapped the cow take"
+        );
+        let first = ctx.sounds.active().unwrap();
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Again".into())));
+        call("again", "sounds", json!({"action":"replay"}));
+        let replay = ctx.sounds.active().unwrap();
+        assert_ne!(replay.presentation_id, first.presentation_id);
+        assert_eq!(replay.take_id, first.take_id);
+        assert_eq!(
+            session.tool_responses.lock().unwrap().last().unwrap().2["status"],
+            "replaying"
+        );
+        stopped();
+    } else {
+        assert!(silent || request == StopOnly);
+    }
+    handle.cancel(&controller);
 }
 
 #[test]
@@ -2828,7 +3034,7 @@ fn spoken_sound_followups_preserve_same_take_and_switch_different_take_in_en_he_
             TranscriptClass::Ru,
         ),
     ] {
-        let (_dir, controller) = multi_take_sound_controller();
+        let (_dir, controller) = multi_take_sound_controller(false);
         configure_household_locale(&controller);
         let player = Player::headless(48_000);
         let (core_tx, _core_rx) = std::sync::mpsc::channel();

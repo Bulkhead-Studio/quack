@@ -73,7 +73,7 @@ python3 tools/quack-dialogue-eval.py --live --model "$model" --quackctl "$ctl" -
 
 Use [`--choices`](../../../eval/dialogue-choices.json) to isolate spoken selections. A fresh connection sees only the numbered labels of the current synthetic frame. Score the first final transcript with the actual game resolver, including an unrelated timer request. Measure the time to final words separately from narration and playback, which the simulator verifies through its silent mixer.
 
-Compare `grok-voice-latest` and `gpt-live-1.1-codex` on identical fixture digests. Inspect raw actions, projected outcomes, missing turns, actual timer state, selected recording and time from the last input sample to the first voiced frame or action. Add `--asr-dir` to check generated speech independently. A tool receipt alone cannot verify the result heard in a room.
+Compare `grok-voice-latest` and `gpt-live-1.2-codex` on identical fixture digests. Inspect raw actions, projected outcomes, missing turns, actual timer state, selected recording and time from the last input sample to the first voiced frame or action. Add `--asr-dir` to check generated speech independently. A tool receipt alone cannot verify the result heard in a room.
 
 Build the [room probe](../../../crates/quack/src/bin/room_probe.rs) with `./tools/quack-cargo.sh cargo build --locked -p quack --bin quack-room-probe --no-default-features --features fbdev,gpu,qa,webrtc-system`. Use [the room runner](../../../tools/quack-room-eval.py) with local public data. Compare `--earshot` and `--require-silero`. Repeat at several levels. The mixed conditions count unrelated activations on the noise-only twins separately.
 
@@ -84,6 +84,26 @@ uv run --script tools/quack-room-eval.py --probe "$probe" --fleurs "$wake_cache/
 ```
 
 For echo or interruption regressions, set `QUACK_QA_FULL_OVERLAP=1` inside the builder and run the `closed_loop_interruptions_at_echo_cancellation_boundaries` and `closed_loop_near_speech_still_interrupts_over_continuous_kitchen_noise` tests. Both exercise playback, capture and the real appliance controller. Distinguish interruption candidates, local follow-up admission, wake scores, actual wake dispatches and addressed replies.
+
+### Household validation
+
+1. Run `python3 tools/quack-eval.py --gate soak --unit "$unit" --since 6h --json`. Only counters leave the unit. A timestamp join can suggest a repair. Missing coverage cannot clear the window.
+2. Reproduce each field symptom and a working neighbor. Run `python3 tools/quack-dialogue-eval.py --self-test --json` for the five seeded failures per language and `python3 tools/quack-eval.py --gate household --json` for appliance playback and interruption checks. Missing provider evidence must block promotion.
+3. Prepare a fresh [family corpus](../../../eval/dialogue-household.json) once. The local recognizer checks both the input fixtures and the rendered responses. Keep the same corpus and current grader for both builds.
+
+```sh
+python3 tools/quack-dialogue-eval.py --family --prepare --fixtures "$family"
+python3 tools/quack-dialogue-eval.py --family --audit-inputs --fixtures "$family" --asr-dir "$whisper" --json > "$family/input-audit.json"
+```
+
+4. Only during an authorized provider benchmark, alternate reference and candidate for at least three full trials per model. Use a fresh evidence directory. Keep every run, including failures. Save the candidate client at `$evidence/quackctl`. Both clients must include the same replay instrumentation. Set `$ctl` to the matching binary for each `$side` (`reference` or `candidate`). The following runs one trial.
+
+```sh
+mkdir -p "$evidence/$model/$side"
+python3 tools/quack-dialogue-eval.py --family --live --model "$model" --quackctl "$ctl" --state-dir "$state" --fixtures "$family" --asr-dir "$whisper" --json > "$evidence/$model/$side/$trial.json"
+```
+
+5. Run `python3 tools/quack-eval.py --gate release --voice-evidence "$evidence" --json` offline. The [comparator](../../../tools/quack-promotion-eval.py) reports lost cases and repeated slowdowns. A/A runs are calibration only. Check the same soak gate after deployment. Any new symptom becomes a failing replay before another change.
 
 ## 4. `0 dB` Local Acoustic Judge — Sound Packs & Household Triage
 

@@ -280,6 +280,8 @@ fn localize_fixture_receipt(
             ("duck", "ru") => "утка",
             ("dog", "he") => "כלב",
             ("dog", "ru") => "собака",
+            ("cow", "he") => "פרה",
+            ("cow", "ru") => "корова",
             _ => subject,
         };
         mock["lead_in"] = json!(crate::voice::format_sound_lead_in(title, Some(lang)));
@@ -345,6 +347,7 @@ struct SpikeCapture {
     recording_retry: crate::music::RecordingRetry,
     timers: Option<std::sync::Arc<crate::state::TimerStore>>,
     timer_failed: bool,
+    projected_music: bool,
     interrupt_after_ms: Option<u64>,
     interrupt_ms: Option<u64>,
     track: Option<catalog::Target>,
@@ -385,6 +388,29 @@ struct SpikeCapture {
 }
 
 impl SpikeCapture {
+    // Mirrors commit_sound_over_youtube_opt for the isolated replay catalog.
+    // This is an effect projection, never evidence of audible appliance playback.
+    fn observe_music(&mut self, name: &str, args: &Value, reply: &Value, record: &Value) {
+        match name {
+            "music" if reply["ok"] == true && reply["status"] == "applied" => {
+                match args["action"].as_str() {
+                    Some("play" | "resume") => self.projected_music = true,
+                    Some("stop" | "pause") => self.projected_music = false,
+                    _ => {}
+                }
+            }
+            "media_stop" if reply["ok"] == true && reply["status"] == "stopped" => {
+                self.projected_music = false;
+            }
+            "sounds" if reply["presentation"]["playing"] == true
+                && matches!(record["take"].as_str(), Some("initial" | "same" | "changed")) =>
+            {
+                self.projected_music = false;
+            }
+            _ => {}
+        }
+    }
+
     fn observe_onset(&mut self, interrupted: bool, ms: u64) {
         self.input_speech_started_ms.get_or_insert(ms);
         // A repeated VAD event doesn't retract an admitted transcription.
@@ -1016,6 +1042,7 @@ impl SpikeCapture {
                                 mock["category"] = json!("invalid_input");
                                 self.recording_retry.observe(&mock);
                             }
+                            self.observe_music(&name, &arguments, &mock, &record);
                         }
                         // A failed lookup requires clarification until a later play
                         // succeeds. Keep *both* calls for the strict sequence grade.
@@ -1407,7 +1434,20 @@ fn speech_evidence(reference: Option<&str>, words: &str) -> Value {
             }
             row[observed.len()]
         });
-    json!({"edits":distance,"control":intent,"unique":sorted.len(),
+    // Retain only the contrast and order of the synthetic minimal pair.
+    let last = |terms: &[&str]| observed.iter().rposition(|word| terms.contains(word));
+    let cow = last(&["cow", "פרה", "הפרה", "לפרה", "корова", "коровы", "корову"]);
+    let digit = last(&["digit", "ספרה", "הספרה", "סיפרה", "הסיפרה", "цифра", "цифру"]);
+    let contrast = match (cow, digit) {
+        (Some(i), Some(j)) if i > j => "digit_then_cow",
+        (Some(_), Some(_)) => "cow_then_digit",
+        (Some(_), _) => "cow",
+        (_, Some(_)) => "digit",
+        _ => "neither",
+    };
+    let stop = last(&["stop", "עצור", "תעצור", "תפסיק", "הפסק", "останови", "выключи"]);
+    json!({"edits":distance,"control":intent,"unique":sorted.len(),"contrast":contrast,
+           "heard_stop":stop.is_some(), "stop_before_cow":stop.zip(cow).is_some_and(|(s, c)| s < c),
            "longest":observed.iter().map(|w| w.chars().count()).max().unwrap_or(0).min(64)})
 }
 
@@ -1418,6 +1458,22 @@ fn speech_scoring_measures_recognition_without_echoing_text_or_executing_command
     assert_eq!(r["control"], "pause");
     assert_eq!(speech_evidence(Some("מה השעה"), "מה השעה?")["edits"], 0);
     assert_eq!(speech_evidence(Some("Привет"), "")["edits"], Value::Null);
+    for (heard, contrast) in [
+        ("איך עושה פרה?", "cow"),
+        ("איך עושה ספרה?", "digit"),
+        ("הספרה שבע", "digit"),
+        ("לא ספרה, פרה!", "digit_then_cow"),
+        ("a cow, no, a digit", "cow_then_digit"),
+    ] {
+        assert_eq!(speech_evidence(None, heard)["contrast"], contrast);
+    }
+    assert_eq!(speech_evidence(None, "Останови музыку и включи звук коровы")["stop_before_cow"], true);
+    assert_eq!(speech_evidence(None, "Найди звук коровы")["stop_before_cow"], false);
+    for phrase in ["Stop the music.", "תפסיק את המוזיקה.", "Останови музыку."] {
+        let evidence = speech_evidence(None, phrase);
+        assert_eq!(evidence["heard_stop"], true);
+        assert_eq!(evidence["contrast"], "neither");
+    }
     assert!(
         !speech_evidence(Some("private"), "private")
             .to_string()
@@ -1617,6 +1673,7 @@ pub async fn replay(
     let mut turns = Vec::new();
     let mut subject = String::new();
     let mut awaiting_answer = false;
+    let mut projected_music = false;
     let mut word_game = crate::voice::spoken::WordGame::default();
     for (pcm, case) in recordings {
         let input = SpikeInput::Wav {
@@ -1627,6 +1684,7 @@ pub async fn replay(
         let audio_ms = pcm.len().div_ceil(crate::voice::PCM16_16K_BYTES_PER_MS) as u64;
         let mut capture = SpikeCapture {
             sounds: Some(sounds.clone()),
+            projected_music,
             word_game: std::mem::take(&mut word_game),
             timers: Some(timers.clone()),
             interrupt_after_ms: case.interrupt_after_ms,
@@ -1693,6 +1751,9 @@ pub async fn replay(
             "complete":capture.turn_complete_at.is_some(), "error":error,
         });
         report["local_lookup_ms"] = json!(capture.local_lookup_ms);
+        report["projected_music_before"] = json!(projected_music);
+        projected_music = capture.projected_music;
+        report["projected_music_after"] = json!(projected_music);
         report["timer_changed"] = json!(timers_before != timers.list());
         let sound_intro_reject = session.take_sound_intro_rejection();
         report["sound_intro_rejected"] = Value::Bool(sound_intro_reject.is_some());
@@ -1717,6 +1778,7 @@ pub async fn replay(
     Ok(json!({
         "model": model,
         "attested_model": attested_model,
+        "git_sha": crate::trace::build_git_sha(),
         "connect_ms": connect_ms,
         "closed": closed,
         "turns": turns
@@ -2047,6 +2109,31 @@ mod spike_tests {
         cap.observe_admission(false, 200);
         assert!(!cap.response_released);
         assert_eq!(cap.granted_ms, None);
+    }
+
+    #[test]
+    fn cow_receipts_and_projected_music_require_committed_actions() {
+        let mut cap = SpikeCapture::default();
+        let mut subject = String::new();
+        for (name, args, take, expected) in [
+            ("music", json!({"action":"play"}), "", true),
+            ("sounds", json!({"action":"play"}), "unknown", true),
+            ("sounds", json!({"action":"play","subject":"cow"}), "initial", false),
+            ("music", json!({"action":"play"}), "", true),
+            ("media_stop", json!({}), "", false),
+        ] {
+            let mut reply = crate::voice_openai_codex::mock_prod_facade_tool_response(
+                name, &args, &mut subject,
+            );
+            cap.observe_music(name, &args, &reply, &json!({"take":take}));
+            assert_eq!(cap.projected_music, expected);
+            if take == "initial" {
+                localize_fixture_receipt(&mut reply, name, &args, "איך עושה פרה?", &subject);
+                assert!(reply["lead_in"].as_str().unwrap().contains("פרה"));
+                localize_fixture_receipt(&mut reply, name, &args, "Как говорит корова?", &subject);
+                assert!(reply["lead_in"].as_str().unwrap().contains("корова"));
+            }
+        }
     }
 
     #[test]

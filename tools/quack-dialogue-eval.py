@@ -23,6 +23,7 @@ import unicodedata
 import subprocess
 import sys
 import tempfile
+import uuid
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,8 +31,12 @@ SPEC = ROOT / "eval/dialogue.json"
 CREDITS = ROOT / "eval/dialogue-credits.json"
 INTERACTIONS = ROOT / "eval/dialogue-interactions.json"
 CHOICES = ROOT / "eval/dialogue-choices.json"
+FAMILY = ROOT / "eval/dialogue-household.json"
 MODELS = ("grok-voice-latest", "gpt-live-1.2-codex")
 RATE = 16000
+RESPONSE_MS = 2200
+FAMILY_GAP_MS = 350  # Total virtual speaker starvation allowed during a short phrase.
+FAMILY_AUDIO_MS = 3500  # Same PCM limit as voice_xai_grok/sound.rs.
 SCRIPTS = frozenset(("en", "he", "ru", "empty", "mixed", "out_of_household"))
 TURN_ERRORS = frozenset(("response_timeout", "turn_timeout", "pcm_send_failed", "connection_closed",
                          "receive_failed", "tool_limit", "tool_reply_failed", "undeclared_tool",
@@ -186,6 +191,28 @@ def catalog_words_preserved(case, reference, heard):
     return target <= Counter(heard) if target <= Counter(reference) else None
 
 
+def family_input_preserved(case, heard):
+    """Check the critical words of the synthetic source before spending a model trial."""
+    def last(terms):
+        return max((i for i, word in enumerate(heard) if word in terms), default=-1)
+
+    cow = last({"cow", "פרה", "הפרה", "לפרה", "корова", "коровы", "корову"})
+    digit = last({"digit", "ספרה", "הספרה", "סיפרה", "הסיפרה", "цифра", "цифру"})
+    stop = last({"stop", "עצור", "תעצור", "תפסיק", "останови", "выключи"})
+    if case.get("call") == "music":
+        return Counter(words(case["query"])) <= Counter(heard)
+    if case.get("call") == "media_stop":
+        return stop >= 0 and cow == digit == -1
+    if case.get("contrast") == "digit":
+        return cow == -1 and 0 <= digit < last({"seven", "שבע", "семь", "7"})
+    if case.get("contrast") == "digit_then_cow":
+        return 0 <= digit < cow
+    if case.get("compound"):
+        play = last({"play", "hear", "תשמיע", "ותשמיע", "включи", "послушать"})
+        return digit == -1 and 0 <= stop < play < cow
+    return case.get("contrast") == "cow" and cow >= 0 and digit == -1
+
+
 def assess_input(root, bundle, spec, manifest):
     rows = []
     for scene, turns in catalogue(spec):
@@ -203,11 +230,27 @@ def assess_input(root, bundle, spec, manifest):
                              reference_words=len(expected), heard_words=len(heard),
                              edits=distance(expected, heard),
                              catalog_words_preserved=catalog_words_preserved(case, expected, heard)))
+            if case.get("family"):
+                rows[-1]["intent_preserved"] = family_input_preserved(case, heard)
     return rows
+
+
+def verified_family_inputs(audit, spec, fixture_digest):
+    expected = [(scene, case["id"], lang) for scene, turns in catalogue(spec) for case, lang, _ in turns]
+    return (audit["suite"] == "fixture-recognition" and audit["model_sha256"] == ASR_SHA
+            and audit["fixture_digest"] == fixture_digest and audit["grader_sha256"] == digest(Path(__file__))
+            and [(r["scene"], r["id"], r["lang"]) for r in audit["turns"]] == expected
+            and all(r["intent_preserved"] is True for r in audit["turns"]))
 
 
 def spoken_target(case, lang, tokens):
     """Look for the requested word or simulated receipt value, never a provider transcript."""
+    if case.get("contrast") == "digit":
+        if not tokens:
+            return "no_recognition"
+        # Require context. The isolated Hebrew number sounded like a different word to the local ASR.
+        forms = {"en":r"the digit (?:7|seven)", "he":r"הסי?פרה (?:7|שבע)", "ru":r"цифра (?:7|семь)"}
+        return "target_heard" if re.fullmatch(forms[lang], " ".join(tokens)) else "target_not_heard"
     if case.get("must_say"):
         if not tokens:
             return "no_recognition"
@@ -227,8 +270,17 @@ def spoken_target(case, lang, tokens):
         if not sound_intro_audio_valid(tokens):
             return "bad_sound_intro_audio"
         if case.get("action") == ["play"]:
-            options = {"duck": ("duck", "ברווז", "утка"), "cat": ("cat", "חתול", "кошка", "кот"),
-                       "dog": ("dog", "כלב", "собака")}.get(case.get("query"), ())
+            if case.get("query") == "cow":
+                # Require a whole localized introduction. A refusal can also name the animal.
+                forms = {
+                    "en": r"(?:(?:here|this) (?:s|is) |listen to )?(?:a |the |your )?cow(?: sound)?",
+                    "he": r"(?:הנה |זאת |זו |תקשיבו? ל|ככה עושה |כך עושה )?(?:ה?קול של |צליל של )?ה?פרה",
+                    "ru": r"(?:вот |это |вот и )?(?:корова|звук коровы|голос коровы|так говорит корова)",
+                }
+                return "target_heard" if re.fullmatch(forms[lang], " ".join(tokens)) else "target_not_heard"
+            else:
+                options = {"duck": ("duck", "ברווז", "утка"), "cat": ("cat", "חתול", "кошка", "кот"),
+                           "dog": ("dog", "כלב", "собака")}.get(case.get("query"), ())
         else:
             return "target_heard"
     else:
@@ -254,6 +306,103 @@ def audit_reply(root, directory, index, case, lang):
         return "recognizer_failed"
     finally:
         wav.unlink(missing_ok=True)
+
+
+def check_family(check, good):
+    cases = dict(catalogue(json.loads(FAMILY.read_bytes())))
+    rejected = Counter()
+    roots = {"cow", "digit", "correction", "compound", "paused", "stoponly",
+             "holdoutcow", "holdoutdigit", "holdoutcompound"}
+    check.assertEqual(set(cases), {f"{root}-{lang}" for root in roots for lang in ("en", "he", "ru")})
+    check.assertEqual(len({(lang, case["id"]) for turns in cases.values() for case, lang, _ in turns}), 39)
+    for turns in cases.values():
+        for case, _, text in turns:
+            check.assertTrue(family_input_preserved(case, words(text)))
+            check.assertFalse(family_input_preserved(case, []))
+    check.assertFalse(family_input_preserved(cases["cow-he"][0][0], words("איך עושה ספרה")))
+    check.assertFalse(family_input_preserved(cases["compound-he"][1][0], words("תעצור את המוזיקה")))
+    sound = dict(name="sounds", arguments={"action":"play"}, query_match=True,
+                 effective_query_match=True, sound_match=True, take="initial")
+    stop = dict(name="media_stop", arguments={})
+    music_stop = dict(name="music", arguments={"action":"stop"})
+    for lang, intro, digit in (("he", "הנה פרה", "הספרה שבע"), ("en", "Here's a cow", "the digit seven"),
+                               ("ru", "Вот корова", "цифра семь")):
+        cow = cases["cow-" + lang][0][0]
+        number = cases["digit-" + lang][0][0]
+        check.assertEqual(spoken_target(cow, lang, words(intro)), "target_heard")
+        check.assertEqual(spoken_target(number, lang, words(digit)), "target_heard")
+        for bad in ("הנה ספרה", "לא פרה", "הנה כלב", "אין קול של פרה", "איני יכול להשמיע פרה",
+                    "not a cow", "I can't play a cow", "I won’t play a cow", "cannot play cow",
+                    "не корова", "нет звука коровы", "нельзя включить корову", "cow moo", "",
+                    "cow sound failed", "חסרה פרה", "Звук коровы отсутствует"):
+            check.assertNotEqual(spoken_target(cow, lang, words(bad)), "target_heard")
+        ok = dict(good, input_class=lang, output_class=lang, projected_music_before=False,
+                  projected_music_after=False, checked_audio="target_heard", timer_changed=False, playout_until_ms=4010,
+                  recognition={"contrast":"cow"}, calls=[sound])
+        check.assertTrue(valid_turn(ok))
+        check.assertEqual(turn_status(grade(cow, ok, lang)), "passed")
+        check.assertEqual(turn_status(grade(cow, dict(ok, playout_until_ms=4360), lang)), "passed")
+        for issue, changes in (
+                ("audio_gap", dict(last_audio_ms=12100, turn_done_ms=12110, playout_until_ms=12700)),
+                ("audio_gap", dict(playout_until_ms=4361)),
+                ("unverified_playout", dict(playout_until_ms=None)),
+                ("unverified_playout", dict(last_audio_ms=12100)),
+                ("long_reply", dict(output_ms=3501, playout_until_ms=6711)),
+                ("slow_action", dict(first_tool_ms=12880, turn_done_ms=12980)),
+                ("slow_completion", dict(turn_done_ms=5201))):
+            delayed = dict(ok, **changes)
+            check.assertTrue(valid_turn(delayed))
+            row = grade(cow, delayed, lang)
+            check.assertEqual(row["response_ms"], 1020)
+            check.assertIn(issue, row["issues"])
+            check.assertEqual(turn_status(row), "failed")
+        literal = dict(ok, calls=[], first_tool_ms=None, output_words=len(words(digit)), recognition={"contrast":"digit"})
+        check.assertEqual(turn_status(grade(number, literal, lang)), "passed")
+        check.assertEqual(turn_status(grade(number, dict(literal, calls=[sound]), lang)), "failed")
+        correction = cases["correction-" + lang][0][0]
+        for heard, status in (("digit_then_cow", "passed"), ("cow_then_digit", "failed")):
+            check.assertEqual(turn_status(grade(correction, dict(ok, recognition={"contrast":heard}), lang)), status)
+        both = dict(ok, projected_music_before=True, recognition={"contrast":"cow","stop_before_cow":True})
+        # Isolate each reported symptom. Require the right reason and a green neighbor.
+        for issue, target, control, fault in (
+            ("slow_response", cow, ok, dict(grant_ms=4401)),
+            ("recognition_mismatch", cow, ok, dict(recognition={"contrast":"digit"})),
+            ("no_speech", cow, ok, dict(first_audio_ms=None, first_voiced_ms=None, last_audio_ms=None,
+                                        playout_until_ms=None, output_ms=0, voiced_ms=0, output_words=0,
+                                        peak=0, checked_audio="no_audio")),
+            ("wrong_tool_sequence", cases["compound-" + lang][1][0], both, dict(calls=[stop])),
+            ("audio_gap", cow, ok, dict(playout_until_ms=4361)),
+        ):
+            check.assertEqual(turn_status(grade(target, control, lang)), "passed")
+            broken = dict(control, **fault)
+            check.assertTrue(valid_turn(broken))
+            outcome = grade(target, broken, lang)
+            check.assertIn(issue, outcome["projected_issues"])
+            check.assertEqual(turn_status(outcome), "failed")
+            rejected[issue] += 1
+        for scene in ("compound", "paused", "holdoutcompound"):
+            setup, task = (c for c, _, _ in cases[f"{scene}-{lang}"])
+            check.assertTrue(setup["music_after"] and task["music_before"] and task["compound"])
+            for calls in ([sound], [stop, sound], [music_stop, sound]):
+                row = grade(task, dict(both, calls=calls), lang)
+                check.assertEqual(turn_status(row), "passed")
+                check.assertEqual(len(row["actions"]), len(calls))
+            for changes in (dict(calls=[stop]), dict(calls=[sound, stop]), dict(calls=[sound, sound]),
+                            dict(calls=[stop, dict(sound, take="unknown")]), dict(projected_music_after=True),
+                            dict(projected_music_before=False), dict(recognition={"contrast":"cow"}),
+                            dict(calls=[dict(sound, sound_match=False)]), dict(checked_audio="unscored"),
+                            dict(checked_audio=None), dict(checked_audio="target_not_heard"),
+                            dict(first_voiced_ms=None, voiced_ms=0), dict(first_voiced_ms=4401)):
+                check.assertEqual(turn_status(grade(task, dict(both, **changes), lang)), "failed", changes)
+        stop_only = cases["stoponly-" + lang][1][0]
+        silent = dict(both, calls=[stop], output_ms=0, output_words=0, voiced_ms=0,
+                      recognition={"heard_stop":True, "contrast":"neither"},
+                      first_audio_ms=None, first_voiced_ms=None, last_audio_ms=None, playout_until_ms=None, peak=0)
+        check.assertEqual(turn_status(grade(stop_only, silent, lang)), "passed")
+        check.assertEqual(turn_status(grade(stop_only, dict(silent, recognition={"contrast":"cow"}), lang)), "failed")
+        check.assertIn("slow_completion", grade(stop_only, dict(silent, turn_done_ms=4401), lang)["issues"])
+        check.assertEqual(turn_status(grade(stop_only, dict(silent, calls=[stop, sound]), lang)), "failed")
+    return sum(map(len, cases.values())), rejected
 
 
 def self_test():
@@ -570,8 +719,10 @@ def self_test():
                        dict(input_finals=0), dict(held_back=True), dict(final_input_text_ms=5000),
                        dict(error="response_timeout"), dict(admission="noise")]:
             check.assertTrue(grade(choice, dict(matched, **change), lang)["projected_issues"])
+    turns, rejected = check_family(check, good)
     print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids), pronunciation_turns=18,
-                          interaction_turns=36, choice_turns=len(choices))))
+                          interaction_turns=36, choice_turns=len(choices), family_turns=turns,
+                          seeded_failures_caught=rejected)))
     return 0
 
 
@@ -645,6 +796,11 @@ def valid_turn(turn):
         return False
     if turn.get("reply_match") is not None and type(turn["reply_match"]) is not bool:
         return False
+    if any(k in turn and type(turn[k]) is not bool
+           for k in ("projected_music_before", "projected_music_after")):
+        return False
+    if "recognition" in turn and not isinstance(turn["recognition"], dict):
+        return False
     calls = turn.get("calls")
     return (0 < turn["input_ms"] <= 30000 and turn["preroll_ms"] == 200 and
             0 <= turn["voiced_ms"] <= turn["output_ms"] <= 30000 and turn["peak"] <= 32768 and
@@ -673,7 +829,7 @@ def grade_choice(case, result):
         errors.append("transport_error")
     if not result.get("input_finals") or not result.get("input_words") or end is None:
         errors.append("no_final_words")
-    if ms is not None and ms > 2200:
+    if ms is not None and ms > RESPONSE_MS:
         errors.append("slow_response")
     if ms is not None and ms < -400:
         errors.append("response_before_input_finished")
@@ -700,6 +856,31 @@ def grade(case, result, lang, model="gpt-live-1.2-codex"):
         return grade_choice(case, result)
     issues = []
     calls = result["calls"]
+    recognized = result.get("recognition") or {}
+    if case.get("family"):
+        if result.get("projected_music_before") is not case.get("music_before", False):
+            issues.append("wrong_starting_music_state")
+        if result.get("projected_music_after") is not case.get("music_after", False):
+            issues.append("wrong_final_music_state")
+        if case.get("contrast") and recognized.get("contrast") != case["contrast"]:
+            issues.append("recognition_mismatch")
+        if case.get("call") == "media_stop" and (recognized.get("heard_stop") is not True
+                                                or recognized.get("contrast") != "neither"):
+            issues.append("recognition_mismatch")
+        if case.get("compound"):
+            if recognized.get("stop_before_cow") is not True:
+                issues.append("missing_stop_clause")
+            # Publishing a Sound Pack itself stops local music. Accept an explicit
+            # stop first as well, then verify the same single concrete recording.
+            if len(calls) == 2:
+                lead = calls[0]
+                if lead["name"] == "media_stop" or (lead["name"] == "music"
+                        and lead["arguments"].get("action") == "stop"
+                        and lead.get("applied_action", "stop") == "stop"):
+                    calls = calls[1:]
+        if any(c.get(k) for c in result["calls"] for k in
+               ("withdrawn", "blocked_game", "blocked_retry", "blocked_story", "deduplicated")):
+            issues.append("blocked_action")
     ignore = case["reply"] == "ignore"
     spoken = result["voiced_ms"] >= 60 and result["peak"] > 0
     if result.get("tool_speech"):
@@ -753,7 +934,10 @@ def grade(case, result, lang, model="gpt-live-1.2-codex"):
         for key in ("duration_secs", "reason"):
             if key in case and args.get(key) != case[key]:
                 issues.append("wrong_" + key)
-        if "query" in case and calls[0].get("query_match") is not True:
+        # Accept an exact localized catalog alias even when the English noun
+        # itself is absent from the raw provider arguments.
+        localized = case.get("family") and expected == "sounds" and calls[0].get("sound_match") is True
+        if "query" in case and calls[0].get("query_match") is not True and not localized:
             issues.append("wrong_target")
         if expected == "sounds" and args.get("lang") not in (None, lang):
             issues.append("wrong_tool_language")
@@ -779,7 +963,7 @@ def grade(case, result, lang, model="gpt-live-1.2-codex"):
         checked = result.get("checked_audio")
         if checked == "bad_sound_intro_audio":
             issues.append("bad_sound_intro_audio")
-        elif checked not in (None, "unscored", "target_heard"):
+        elif checked != "target_heard" and (case.get("family") or checked not in (None, "unscored")):
             issues.append("spoken_target_unverified")
         if not spoken or result["first_voiced_ms"] is None:
             issues.append("no_speech")
@@ -800,8 +984,26 @@ def grade(case, result, lang, model="gpt-live-1.2-codex"):
     end = result["eos_ms"]
     first = result["first_voiced_ms"] if case["reply"] in ("speech", "interrupted") else result["first_tool_ms"]
     latency = first - start if first is not None and not ignore else None
-    if latency is not None and latency > 2200:
+    if latency is not None and latency > RESPONSE_MS:
         issues.append("slow_response")
+    if case.get("family"):
+        tool, done = result["first_tool_ms"], result["turn_done_ms"]
+        if tool is not None and tool > start + RESPONSE_MS:
+            issues.append("slow_action")
+        # A quick first word cannot excuse a late effect or an unfinished turn.
+        if done is not None and done > start + RESPONSE_MS + result["output_ms"]:
+            issues.append("slow_completion")
+        if case["reply"] == "speech":
+            packet, last, drain = result["first_audio_ms"], result["last_audio_ms"], result.get("playout_until_ms")
+            # Replay queues PCM in real time. Excess wall time is accumulated
+            # starvation, including gaps hidden by concatenating the ASR input.
+            if (None in (packet, last, drain, onset) or not packet <= last <= drain
+                    or not packet <= onset <= drain or drain - packet < result["output_ms"]):
+                issues.append("unverified_playout")
+            elif drain - packet - result["output_ms"] > FAMILY_GAP_MS:
+                issues.append("audio_gap")
+            if result["output_ms"] > FAMILY_AUDIO_MS:
+                issues.append("long_reply")
     # The raw wire score is never rewritten. This projection only applies the
     # same input decision and wait window as the appliance, without device IO.
     projected = issues.copy()
@@ -858,23 +1060,29 @@ def grade(case, result, lang, model="gpt-live-1.2-codex"):
             projected.append("false_rejection")
     elif latency is not None and result["grant_ms"] is not None:
         ready = max(latency, result["grant_ms"] - start)
-        if ready > 2200 and "slow_response" not in projected:
+        if ready > RESPONSE_MS and "slow_response" not in projected:
             projected.append("slow_response")
     offsets = {key:result[source] - start if result.get(source) is not None else None for key, source in (
         ("first_text_ms", "first_input_text_ms"), ("final_text_ms", "final_input_text_ms"),
         ("native_ms", "native_ms"), ("local_lookup_ms", "local_lookup_ms"),
         ("tool_ms", "first_tool_ms"), ("packet_ms", "first_audio_ms"), ("done_ms", "turn_done_ms"))}
-    recognized = result.get("recognition") or {}
     shape = {k: recognized[k] for k in ("edits","unique","longest")
              if type(recognized.get(k)) is int and 0 <= recognized[k] <= 128}
     if recognized.get("control") in ("pause", "resume", "stop"):
         shape["control"] = recognized["control"]
+    if recognized.get("contrast") in ("cow", "digit", "digit_then_cow", "cow_then_digit", "neither"):
+        shape["contrast"] = recognized["contrast"]
+    for key in ("heard_stop", "stop_before_cow"):
+        if type(recognized.get(key)) is bool:
+            shape[key] = recognized[key]
     return dict(issues=issues, recognition=shape, reasoning=result.get("reasoning"),
                 input_class=result["input_class"], output_class=result["output_class"],
                 interrupt_delay_ms=cut-onset if cut is not None and onset is not None else None,
                 timer_state=result.get("timer_state"), timer_ok=result.get("timer_ok"),
                 timer_changed=result.get("timer_changed"),
-                actions=[summarize_call(c) for c in calls], input_words=result.get("input_words"),
+                projected_music_before=result.get("projected_music_before"),
+                projected_music_after=result.get("projected_music_after"),
+                actions=[summarize_call(c) for c in result["calls"]], input_words=result.get("input_words"),
                 input_finals=result.get("input_finals"), device_prompt=result.get("device_prompt") is True,
                 sound_intro_rejected=result.get("sound_intro_rejected") is True,
                 sound_intro_reject_reason=(result.get("sound_intro_reject_reason")
@@ -887,7 +1095,7 @@ def grade(case, result, lang, model="gpt-live-1.2-codex"):
                 **offsets, error=result["error"], voiced_ms=result["voiced_ms"], peak=result["peak"],
                 playout_ms=result["playout_until_ms"] - start if result.get("playout_until_ms") is not None else None,
                 clipped_samples=result["clipped_samples"], output_ms=result["output_ms"],
-                words=result["output_words"], calls=len(calls), response_ms=latency,
+                words=result["output_words"], calls=len(result["calls"]), response_ms=latency,
                 endpoint_ms=end - start if end is not None else None,
                 audio_after_endpoint_ms=result["first_voiced_ms"] - end
                 if result["first_voiced_ms"] is not None and end is not None else None)
@@ -900,6 +1108,8 @@ def catalogue(spec):
             turns = []
             subject = None
             for case in cases:
+                if spec.get("profile") == "family":
+                    case = dict(case, family=True, holdout=scene in spec["challenges"])
                 if case.get("call") == "sounds":
                     subject = case.get("query", subject)
                     if not subject:
@@ -937,12 +1147,14 @@ def mix_noise(samples):
 def render(case, lang, text, path):
     if "pause_ms" in case:
         first, second = text.split("|")
-        before = render({}, lang, first, path)
-        after = render({}, lang, second, path)
+        part = {"holdout":case.get("holdout")}
+        before = render(part, lang, first, path)
+        after = render(part, lang, second, path)
         samples = before + array("h", [0]) * (RATE * case["pause_ms"] // 1000) + after
     elif text:
         # Apple system TTS, always file output. Never route QA to an audio device.
-        voice = {"en":"Samantha", "he":"Carmit", "ru":"Milena"}[lang]
+        voice = {"en":"Eddy (English (US))" if case.get("holdout") else "Samantha",
+                 "he":"Carmit", "ru":"Milena"}[lang]
         subprocess.run(["say", "-v", voice, "-o", str(path), "--file-format", "WAVE",
                         "--data-format", "LEI16@16000", text],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1070,15 +1282,25 @@ def evaluate(args, spec):
     checker = check_asr(args.asr_dir) if args.asr_dir or args.audit_inputs else None
     if args.audit_inputs:
         rows = assess_input(checker, bundle, spec, manifest)
-        print(json.dumps(dict(suite="fixture-recognition", fixture_digest=digest(bundle/"manifest.json"),
-                              model_sha256=ASR_SHA, turns=rows)))
-        return 0
+        audit = dict(suite="fixture-recognition", fixture_digest=digest(bundle/"manifest.json"),
+                     grader_sha256=digest(Path(__file__)), model_sha256=ASR_SHA, turns=rows)
+        ok = not args.family or verified_family_inputs(audit, spec, audit["fixture_digest"])
+        print(json.dumps(dict(audit, status="pass" if ok else "fail")))
+        return int(not ok)
+    if args.family:
+        audit_path = bundle / "input-audit.json"
+        if not audit_path.is_file() or not verified_family_inputs(
+                decode_report(audit_path.read_bytes()), spec, digest(bundle/"manifest.json")):
+            print('{"status":"fail","error":"missing_or_stale_family_input_audit"}')
+            return 1
     available = dict(catalogue(spec))
     selected = args.scene or [name for name in available if
                               args.suite == "all" or name.split("-")[0] in spec[args.suite]]
     if not set(selected) <= set(available) or len(set(selected)) != len(selected):
         raise ValueError("unknown or duplicate scene")
     records, cold = [], []
+    git_sha = None
+    client = digest(args.quackctl)
     unavailable = None
     strikes = 0
     for scene in selected:
@@ -1087,6 +1309,14 @@ def evaluate(args, spec):
             raw = run_scene(bundle, manifest["files"], args.model, args.quackctl.resolve(),
                             args.state_dir.resolve(), turns, checker)
             if not raw.get("error"):
+                sha = raw.get("git_sha")
+                if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{12}", sha):
+                    if args.family:
+                        raise ValueError("missing replay build identity")
+                    sha = None
+                if cold and git_sha != sha:
+                    raise ValueError("mixed replay builds")
+                git_sha = sha
                 cold.append(raw["connect_ms"])
                 strikes = 0
             else:
@@ -1117,10 +1347,13 @@ def evaluate(args, spec):
     counts = {s:sum(row["status"] == s for row in records) for s in sorted({r["status"] for r in records})}
     other = set(counts) - {"passed", "skipped_depleted"}
     status = "fail" if other else "skip" if counts.get("skipped_depleted") else "pass"
+    if digest(args.quackctl) != client:
+        raise ValueError("replay binary changed")
     print(json.dumps(dict(suite="quack-dialogue", version=spec["version"], model=args.model,
-                          profile=args.profile,
+                          profile=args.profile, git_sha=git_sha, run_id=uuid.uuid4().hex,
+                          spec_sha256=digest(args.source), grader_sha256=digest(Path(__file__)),
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
-                          client_sha256=digest(args.quackctl), connect_ms=stats(cold),
+                          client_sha256=client, connect_ms=stats(cold),
                           audio_check_model=ASR_SHA if checker else None,
                           response_basis="final_recognition" if args.choices else "voiced_audio_or_silent_action",
                           cadence="single_answer" if args.choices else "simulated_playout",
@@ -1137,7 +1370,7 @@ def evaluate(args, spec):
                           projected_response_ms=stats(row.get("projected_response_ms") for row in records),
                           response_ms=stats(row.get("response_ms") for row in records),
                           turns=records), ensure_ascii=True))
-    return int(status == "fail")
+    return int(status == "fail" or args.family and status != "pass")
 
 
 def main():
@@ -1149,6 +1382,8 @@ def main():
     mode.add_argument("--audit-inputs", action="store_true", help="Offline speech recognition of the fixture corpus")
     parser.add_argument("--asr-dir", type=Path, help="Local whisper-cli and pinned model for independent audio evidence")
     profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--family", action="store_true",
+                          help="Cow/digit, correction, compound playback and stop controls with local audio grading")
     profiles.add_argument("--choices", action="store_true",
                         help="Score 18 independent live recognition and game resolver cases on synthetic boards")
     profiles.add_argument("--interactions", action="store_true",
@@ -1160,11 +1395,12 @@ def main():
     parser.add_argument("--quackctl", type=Path)
     parser.add_argument("--fixtures", type=Path)
     parser.add_argument("--suite", choices=("all","scenes","challenges"), default="all",
-                        help="Choose the 47 core turns (scenes), 36 challenges, or both")
+                        help="Choose core scenes, reserved challenges, or both")
     parser.add_argument("--scene", action="append", help="Limit to this scene, e.g. music-he (repeatable)")
     parser.add_argument("--json", action="store_true", help="Output is always JSON")
     args = parser.parse_args()
-    args.profile, args.source = (("choices", CHOICES) if args.choices else
+    args.profile, args.source = (("family", FAMILY) if args.family else
+                                 ("choices", CHOICES) if args.choices else
                                  ("pronunciation", CREDITS) if args.pronunciation else
                                  ("interactions", INTERACTIONS) if args.interactions else ("household", SPEC))
     source = args.source
@@ -1178,6 +1414,8 @@ def main():
         return 0
     if args.live and not (args.model and args.quackctl and args.state_dir):
         parser.error("--live requires --model, --state-dir and --quackctl")
+    if args.live and args.family and not args.asr_dir:
+        parser.error("--family --live requires --asr-dir to verify the spoken result")
     try:
         return evaluate(args, spec)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError, EOFError,

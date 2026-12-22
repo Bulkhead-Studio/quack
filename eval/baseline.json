@@ -1,15 +1,15 @@
 {
   "schema_version": 2,
   "baseline_sha": "55ea2ae",
-  "updated_utc": "2026-12-18T17:36:41Z",
+  "updated_utc": "2026-12-22T08:16:07Z",
   "release_checks": [
     "docs-check", "invariants-check", "invariants-selftest", "spdx-check",
     "private-check", "brand-assets-check", "knowledge-stack",
-    "field-eval-selftest", "dialogue-eval-selftest", "room-eval-selftest",
+    "field-eval-selftest", "dialogue-eval-selftest", "room-eval-selftest", "promotion-eval-selftest",
     "voice-bakeoff-selftest", "quack-qa-selftest", "wake-bench-selftest",
     "core-lib-tests", "voice-eval", "voice-facade-ab", "voice-fast-closed-loop",
     "quackctl-health-selfcheck", "whisper-wake-bench", "spatial-acoustic-scorecard",
-    "stop-tflite-0db-recall", "monotonic-baseline-lock"
+    "stop-tflite-0db-recall", "voice-duplex-scorecard", "voice-promotion", "monotonic-baseline-lock"
   ],
   "hard_invariants": {
     "hw_nonzero_samples": 0,

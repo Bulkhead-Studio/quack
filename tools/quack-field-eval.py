@@ -4,7 +4,8 @@
 """Group TurnTrace failures by recorded voice model and build, offline by default.
 
 Pipe quackctl traces --last 2000 --json or voice-traces.jsonl into this command.
-Only --live runs synthetic, silent spikes. Exit 1 for live failures, 2 for bad input.
+--household runs locally on a unit, returning only aggregate structural signals.
+Only --live runs synthetic, silent spikes. Exit 1 for failures, 2 for bad input.
 """
 
 import argparse
@@ -35,6 +36,13 @@ SPIKES = {
 HISTORICAL_MODELS = frozenset(("gpt-live-1.1-codex",))
 NON_SPEECH = {"touch", "timer", "alarm", "system", "companion", "proactive", "agent_turn"}
 SOUNDS = {"sounds.play", "sounds.replay", "sounds.different"}
+HOUSEHOLD_SIGNALS = (
+    "slow_spoken_reply", "he_digit_cow_repair", "sound_missing_voice",
+    "compound_control_only", "compound_missing_play", "rewake_after_partial_action",
+    "sound_single_chunk", "sound_intro_rejected", "voice_sound_overlap",
+    "pcm_dropped_total", "connection_error", "duplicate_tts_phrase",
+    "duplicate_same_turn_tool", "unanswered_input", "slow_music_command",
+)
 LAUNCH = SOUNDS | {"sounds.create", "canvas.show", "canvas.close", "youtube.play", "music.play"}
 UNAPPLIED = {"superseded", "cancelled", "not_started", "already_applied", "already_in_progress"}
 QUERY = {
@@ -109,6 +117,14 @@ def slow_response(t, stop):
     # observations and count the turn once when either exceeds the budget.
     return any((latency(t, start, stop) or 0) > SLOW_REPLY_MS
                for start in ("local_vad_eos_ms", "server_vad_eos_ms"))
+
+
+def spoken_pack(t):
+    """Exclude intentional silence, games, cancellations and lookup misses."""
+    return (t["status"] == "ok" and t.get("trigger") in {"live", "followup", "barge_in"}
+            and not (t.get("canvas") or {}).get("game")
+            and any(a["ok"] and a["tool"] in SOUNDS and
+                    (a.get("status") or "").startswith(("play", "replay")) for a in t.get("tools", [])))
 
 
 def music_receipts(turns):
@@ -425,6 +441,11 @@ def issues(t):
     if failed_play_ends and video_starts and min(failed_play_ends) <= max(video_starts):
         c["music_error_then_video"] = 1
     c["duplicate_same_turn_tool"] = len(applied) - len(set(applied))
+    if spoken_pack(t):
+        if pre == post == 0 and "first_audio_ms" in t and audio is None:
+            c["sound_missing_voice"] = 1
+        elif pre is not None and post is not None and pre + post == 1:
+            c["sound_single_chunk"] = 1
     if t.get("voice_model_id") == "grok-voice-latest" and t.get("device_prompt") and "sounds.play" in applied:
         c["grok_sound_voice_switch"] = 1
     # A search can precede the requested music action. Only a singleton
@@ -531,7 +552,88 @@ def incidents(events):
                                                 c.get("evidence", {}).get("same_literal_label")))
 
 
-def summarize(raw, seconds, now):
+def repair_signals(events, history):
+    """Join only unambiguous end times. History session IDs are independent of trace IDs."""
+    ends = defaultdict(list)
+    for start, t, _ in events:
+        ms = t.get("total_ms")
+        if type(ms) is int and ms >= 0:
+            # History truncates finish time to seconds and may be written a tick later.
+            end = start.timestamp() + ms / 1000
+            for sec in {int(end), int(end + .1)}:
+                ends[sec].append(t)
+    matched = defaultdict(list)
+    for x in history:
+        if type(x["at"]) is not int or not isinstance(x["said"], str):
+            raise ValueError
+        choices = [t for t in ends.get(x["at"], ()) if x.get("turn_id") in (None, t.get("turn_id"))]
+        if len(choices) == 1:
+            matched[id(choices[0])].append(x)
+    # History stays in this process. Never put text, IDs or timestamps in the report.
+    joined = {k: re.sub(r"[\u0591-\u05c7]", "", xs[0]["said"].casefold())
+              for k, xs in matched.items() if len(xs) == 1}
+    digit = re.compile(r"\b[ולבהכמש]{0,3}סי?פרה\b")
+    cow = re.compile(r"\b[ולבהכמ]{0,2}פרה\b")
+    compound = re.compile(
+        r"\b(?:stop|pause|turn off)\b.{0,60}\b(?:music|song)\b.{0,40}\b(?:play|let me hear)\b\s+\w"
+        r"|(?:עצור|תעצור|תפסיק|כבה).{0,40}(?:מו[זס]יקה|שיר).{0,30}(?:תשמיע|השמע|נגן)"
+        r"|(?:останови|выключи).{0,40}(?:музык|песн)\w*.{0,30}(?:включи|проиграй|дай послушать)")
+    previous = None
+    for start, t, flags in sorted(events, key=lambda e: e[0]):
+        said = joined.get(id(t), "")
+        if t.get("trigger") in NON_SPEECH or not t.get("saw_input_transcript"):
+            previous = None
+            continue
+        # A control-only receipt cannot establish a requested new track or sound.
+        tools = {a["tool"] for a in t.get("tools", []) if a["ok"] and a.get("status") not in UNAPPLIED}
+        if t["status"] == "ok" and compound.search(said) and not spoken_pack(t):
+            wants_cow = cow.search(said) or re.search(r"\b(?:cow|коров[ауы])\b", said)
+            if wants_cow or not tools & {"music.play", "youtube.play"}:
+                control = tools & {"music.control", "media.stop"}
+                flags["compound_control_only" if control else "compound_missing_play"] = 1
+        if (t["status"] == "ok" and not t.get("tools") and not t.get("unrecognized_reply_blocked")
+                and "first_audio_ms" in t and t["first_audio_ms"] is None
+                and t.get("audio_chunks_pre_tool") == t.get("audio_chunks_post_tool") == 0
+                and t.get("output_transcript_class") == "empty"):
+            flags["unanswered_input"] = 1
+        if previous:
+            prior, p, before = previous
+            gap = (start - prior).total_seconds() - p["total_ms"] / 1000
+            if (-.1 <= gap <= 12 and t.get("voice_model_id") == p.get("voice_model_id")
+                    and t.get("git_sha") == p.get("git_sha") and spoken_pack(t)):
+                old = joined.get(id(p), "")
+                if (digit.search(old) and re.search("קול|צליל|עושה|נשמע", old)
+                        and cow.search(said) and digit.search(said) and re.search(r"\bלא\b", said)):
+                    before["he_digit_cow_repair"] = 1
+                if t.get("trigger") == "live" and before.keys() & {"compound_control_only", "compound_missing_play"}:
+                    before["rewake_after_partial_action"] = 1
+        previous = (start, t, flags) if type(t.get("total_ms")) is int else None
+    return set(joined)
+
+
+def household_quality(events, joined):
+    packs = [t for _, t, _ in events if spoken_pack(t)]
+    outcomes = Counter()
+    for t in packs:
+        pre, post = t.get("audio_chunks_pre_tool"), t.get("audio_chunks_post_tool")
+        if pre == post == 0 and "first_audio_ms" in t and t["first_audio_ms"] is None:
+            outcomes["missing_voice"] += 1
+        elif slow_response(t, "first_audio_ms"):
+            outcomes["late"] += 1
+        elif (pre is None or post is None or pre + post <= 1 or
+              latency(t, "local_vad_eos_ms") is None or t.get("sound_intro_rejected")):
+            outcomes["unverified"] += 1
+        else:
+            outcomes["timely_submission"] += 1
+    return dict(plays=len(packs), outcomes=outcomes,
+                joined_history=sum(id(t) in joined for _, t, _ in events),
+                unmatched_requests=sum(1 for _, t, _ in events if id(t) not in joined
+                                       and t["status"] == "ok" and t.get("saw_input_transcript")
+                                       and t.get("trigger") not in NON_SPEECH),
+                local_to_audio_ms=distribution(latency(t, "local_vad_eos_ms") for _, t, _ in events))
+
+
+def summarize(raw, seconds, now, history=None):
     groups = {}
     exhausted_search = 0
     evidence = defaultdict(list)
@@ -555,11 +657,14 @@ def summarize(raw, seconds, now):
                                 for tool in t.get("tools", []))
         evidence[model, sha].append((start, t, counts))
         group["turns"] += 1
-        group["counters"].update(counts)
 
     choices = {}
+    joined = repair_signals([e for batch in evidence.values() for e in batch], history) if history is not None else set()
     for (model, sha), events in evidence.items():
         group = groups[model, sha]
+        for _, _, flags in events:
+            group["counters"].update(flags)
+        group["household"] = household_quality(events, joined)
         group["quality"] = quality(events)
         # A quick interruption can be deliberate. health.rs warns at three per window.
         repeated = group["counters"]["sub2s_local_vad_barge_in"] >= 3
@@ -725,6 +830,75 @@ def read_input():
         return data.decode("utf-8")
     finally:
         signal.alarm(0)
+
+
+def household_report(raw, history, seconds, now):
+    if not isinstance(history, list) or now.utcoffset() is None:
+        raise ValueError
+    data = summarize(raw, seconds, now, history)
+    groups = data["groups"]
+    totals = sum((g["counters"] for g in groups), Counter())
+    signals = {key: totals[key] for key in HOUSEHOLD_SIGNALS}
+    joined = sum(g["household"]["joined_history"] for g in groups)
+    unverified = sum(g["household"]["outcomes"]["unverified"] + g["household"]["unmatched_requests"]
+                     for g in groups)
+    # A clear window is observational. Only controlled replay can validate intent and PCM.
+    unknown_build = any(not g["git_sha"] for g in groups)
+    status = ("fail" if any(signals.values()) else
+              "blocked" if not joined or unverified or unknown_build or data["unattributed_turns"] else "clear")
+    return dict(status=status, turns=data["turns"], signals=signals,
+                groups=[{k:g[k] for k in ("git_sha", "voice_model_id", "turns", "household", "counters")}
+                        for g in groups])
+
+
+def household_self_test(check, request, announced):
+    def turn(s, **values):
+        return dict(announced, started_at=f"2026-01-02T00:00:{s:02}Z", **values)
+
+    base = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    def grade(rows, *said):
+        history = [dict(at=int(base.timestamp()) + s, said=words) for s, words in said]
+        result = household_report(json.dumps(rows), history, 60, base.replace(second=59))
+        check.assertNotIn("PRIVATE", json.dumps(result))
+        return result
+
+    wrong = turn(0, tools=[], first_audio_ms=3201)
+    correction = turn(4, trigger="followup")
+    stop = turn(10, tools=[dict(tool="music.control", ok=True, status="ok")],
+                first_audio_ms=None, audio_chunks_post_tool=0)
+    wake = turn(16)
+    missed = dict(request, started_at="2026-01-02T00:00:25Z")
+    words = ((4, "איזה קול עושה הספרה"), (8, "פרה לא ספרה"),
+             (14, "Stop the music and play a cow sound"), (20, "PRIVATE"))
+    rows = [wrong, correction, stop, wake, missed]
+    result = grade(rows, *words)
+    check.assertEqual(result["status"], "fail")
+    check.assertEqual({k:v for k,v in result["signals"].items() if v},
+                      dict(slow_spoken_reply=1, he_digit_cow_repair=1, sound_missing_voice=1,
+                           compound_control_only=1, rewake_after_partial_action=1))
+    check.assertEqual(grade([], *words)["status"], "blocked")
+    check.assertEqual(grade([wake])["status"], "blocked")
+    check.assertEqual(grade([dict(wake, git_sha=None)], (20, "PRIVATE"))["status"], "blocked")
+    check.assertEqual(grade([stop, wake], (14, "Stop the music"), (20, "Play a cow sound"))["status"], "clear")
+    check.assertEqual(grade([wake], (20, "Stop the music and play a cow sound"))["status"], "clear")
+    check.assertEqual(grade([stop, wake], (15, words[2][1]), (20, "PRIVATE"))["status"], "blocked")
+    duplicate = dict(wake, duplicate_tts_phrase=True, tools=wake["tools"] * 2)
+    check.assertEqual(grade([duplicate], (20, "PRIVATE"))["status"], "fail")
+    quiet = dict(stop, tools=[], output_transcript_class="empty")
+    check.assertEqual(grade([quiet], (14, "PRIVATE"))["signals"]["unanswered_input"], 1)
+    for text in ("Please stop that song and let me hear a cow.",
+                 "עצור את השיר ואז תשמיע לי צליל של פרה.",
+                 "Выключи песню и дай послушать корову."):
+        for control in (stop, dict(stop, first_audio_ms=1800, audio_chunks_post_tool=30)):
+            check.assertEqual(grade([control], (14, text))["signals"]["compound_control_only"], 1)
+        for calls in ([], [dict(tool="music.play", ok=True)]):
+            check.assertEqual(grade([dict(stop, tools=calls)], (14, text))["signals"]["compound_missing_play"], 1)
+        check.assertEqual(grade([wake], (20, text))["status"], "clear")
+    for change in (((4, "מה הספרה שבע"), words[1]), (*words[:2], (4, "ambiguous")),
+                   (words[0], (8, "תשמיע שוב"))):
+        check.assertEqual(grade(rows, *change)["signals"]["he_digit_cow_repair"], 0)
+    for other in (turn(40), dict(wake, git_sha="bbbbbbbb"), dict(wake, trigger="followup")):
+        check.assertEqual(grade([stop, other], *words)["signals"]["rewake_after_partial_action"], 0)
 
 
 def self_test():
@@ -1050,6 +1224,23 @@ def self_test():
         check.assertEqual(dialogue_probe(xai, "essentials-en", "stub", "profile", "corpus"), "failed")
     spoken = dict(base, audio_chunks_pre_tool=2, audio_chunks_post_tool=1)
     sound = dict(tool="sounds.play", ok=True, status="playing")
+    request = dict(base, voice_model_id=codex, session_id=12, trigger="live",
+                   input_transcript_class="he", saw_input_transcript=True, total_ms=4000,
+                   audio_chunks_pre_tool=0, audio_chunks_post_tool=0, first_audio_ms=None,
+                   local_vad_eos_ms=1000, tools=[sound])
+    check.assertEqual(issues(request), {"sound_missing_voice": 1})
+    for mode in ("touch", "companion"):
+        check.assertFalse(issues(dict(request, trigger=mode)))
+    check.assertFalse(issues(dict(request, status="interrupted")))
+    check.assertFalse(issues(dict(request, tools=[dict(sound, status="cache-miss")])))
+    check.assertFalse(issues(dict(request, canvas={"game":True})))
+    check.assertEqual(issues(dict(request, first_audio_ms=1800, audio_chunks_post_tool=1)),
+                      {"sound_single_chunk": 1})
+    announced = dict(request, first_audio_ms=1800, audio_chunks_post_tool=50)
+    check.assertFalse(issues(announced))
+    check.assertEqual(issues(dict(announced, first_audio_ms=3201)), {"slow_spoken_reply":1})
+    check.assertFalse(issues(dict(announced, first_audio_ms=3200)))
+    household_self_test(check, request, announced)
     check.assertEqual(issues(dict(spoken, tools=[sound, sound])),
                       {"pre_post_duplicate_audio": 1, "duplicate_same_turn_tool": 1})
     check.assertEqual(issues(dict(spoken, tools=[dict(sound, status="ambiguous-miss")])), {})
@@ -1130,11 +1321,30 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="probe each affected model once, silently")
     mode.add_argument("--self-test", action="store_true", help="run offline synthetic checks")
+    mode.add_argument("--household", action="store_true",
+                      help="read local traces and history in memory, emit aggregate signals only")
+    parser.add_argument("--until", help="end of --household window, ISO 8601 with UTC offset")
     parser.add_argument("--quackctl", metavar="PATH")
     parser.add_argument("--state-dir", metavar="DIR", help="local OAuth state for Codex and xAI")
     parser.add_argument("--dialogue-fixtures", metavar="DIR",
                         help="replace Grok/GPT smoke probes with one affected synthetic scene each")
     args = parser.parse_args()
+    if args.until and not args.household:
+        parser.error("--until requires --household")
+    if args.household:
+        if not args.state_dir or args.quackctl or args.dialogue_fixtures:
+            parser.error("--household requires only --state-dir for local input")
+        try:
+            now = datetime.fromisoformat(args.until.replace("Z", "+00:00")) if args.until else datetime.now(timezone.utc)
+            root = Path(args.state_dir)
+            raw = (root / "voice-traces.jsonl").read_text(encoding="utf8")
+            history = json.loads((root / "conversations.json").read_bytes(), object_pairs_hook=unique_object)
+            result = household_report(raw, history, args.since, now)
+        except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError, RecursionError):
+            print('{"status":"blocked","error":"invalid_household_input"}')
+            return 2
+        print(json.dumps(result, indent=None if args.json else 2, sort_keys=True))
+        return int(result["status"] != "clear")
     if args.live:
         if not args.quackctl or not args.state_dir:
             parser.error("--live requires --quackctl PATH and --state-dir DIR")
