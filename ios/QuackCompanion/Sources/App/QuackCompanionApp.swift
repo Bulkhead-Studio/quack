@@ -86,6 +86,11 @@ struct QuackCompanionApp: App {
     @State private var workspaceTabOverride: DisplayWorkspaceTab?
     @State private var workspaceRouteToken: Int = 0
     @State private var showLicensesSheet = false
+    #if DEBUG
+    @State private var repairLaunch: Task<Void, Never>?
+    @State private var repairFinished = false
+    @State private var showHome = false
+    #endif
     private let demoConfig: DemoLaunchConfig
 
     init() {
@@ -109,50 +114,39 @@ struct QuackCompanionApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootAppView(
-                coordinator: coordinator,
-                voiceController: voiceController,
-                selectedTab: $selectedTab,
-                demoConfig: demoConfig,
-                workspaceTabOverride: $workspaceTabOverride,
-                workspaceRouteToken: workspaceRouteToken,
-                onSyncHome: {
-                    voiceController.updateFlockContext(from: coordinator)
-                    Task { await voiceController.syncFromHomeIfPaired() }
-                },
-                onOpenLicenses: { showLicensesSheet = true },
-                onToggleDemoMode: toggleDemoMode
-            )
-            .environment(\.quackPalette, activePalette)
-            .environment(\.quackStill, activePalette.id == .night || reduceMotion)
-            .preferredColorScheme(activePalette.id.isLight ? .light : .dark)
-            .tint(activePalette.id.isLight ? activePalette.panelAccent.color : activePalette.butter.color)
-            .onOpenURL { url in
-                handleIncomingURL(url)
-            }
-            .onChange(of: QuackVoiceLaunchBridge.shared.pending?.id, initial: true) {
-                guard let request = QuackVoiceLaunchBridge.shared.take() else { return }
-                openVoice(trigger: request.trigger, prompt: request.prompt)
-            }
-            .onChange(of: selectedTab, initial: true) { _, tab in
-                if tab == .talk {
-                    voiceController.updateFlockContext(from: coordinator)
-                    Task {
-                        await voiceController.syncFromHomeIfPaired()
-                        if demoConfig.enabled && demoConfig.screen == "voice" && voiceController.phase == .idle {
-                            await voiceController.startTurn(trigger: "tap")
-                        }
+            #if DEBUG
+            if let launch = PhotoRepairLaunch.requested, !showHome, !coordinator.isDemoMode {
+                VStack(spacing: 16) {
+                    if repairFinished {
+                        Text("Album check finished")
+                        Button("Open Quack") { showHome = true }
+                    } else {
+                        ProgressView("Verifying iPhone albums…")
+                        Button("Cancel") { repairLaunch?.cancel() }
                     }
                 }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    if phase == .active, repairLaunch == nil {
+                        repairLaunch = Task {
+                            await launch.run(on: coordinator)
+                            repairFinished = true
+                        }
+                    } else if phase == .background {
+                        repairLaunch?.cancel()
+                    }
+                }
+            } else {
+                appContent
             }
-            .sheet(isPresented: $showLicensesSheet) {
-                OpenSourceLicensesView()
-                    .environment(\.quackPalette, activePalette)
-                    .environment(\.quackStill, activePalette.id == .night || reduceMotion)
-            }
+            #else
+            appContent
+            #endif
         }
         .onChange(of: scenePhase) { _, newPhase in
             guard !coordinator.isDemoMode else { return }
+            #if DEBUG
+            if PhotoRepairLaunch.requested != nil && !showHome { return }
+            #endif
             switch newPhase {
             case .active:
                 voiceController.ensureLiveActivityOnForeground()
@@ -186,6 +180,50 @@ struct QuackCompanionApp: App {
             default:
                 break
             }
+        }
+    }
+
+    private var appContent: some View {
+        RootAppView(
+            coordinator: coordinator,
+            voiceController: voiceController,
+            selectedTab: $selectedTab,
+            demoConfig: demoConfig,
+            workspaceTabOverride: $workspaceTabOverride,
+            workspaceRouteToken: workspaceRouteToken,
+            onSyncHome: {
+                voiceController.updateFlockContext(from: coordinator)
+                Task { await voiceController.syncFromHomeIfPaired() }
+            },
+            onOpenLicenses: { showLicensesSheet = true },
+            onToggleDemoMode: toggleDemoMode
+        )
+        .environment(\.quackPalette, activePalette)
+        .environment(\.quackStill, activePalette.id == .night || reduceMotion)
+        .preferredColorScheme(activePalette.id.isLight ? .light : .dark)
+        .tint(activePalette.id.isLight ? activePalette.panelAccent.color : activePalette.butter.color)
+        .onOpenURL { url in
+            handleIncomingURL(url)
+        }
+        .onChange(of: QuackVoiceLaunchBridge.shared.pending?.id, initial: true) {
+            guard let request = QuackVoiceLaunchBridge.shared.take() else { return }
+            openVoice(trigger: request.trigger, prompt: request.prompt)
+        }
+        .onChange(of: selectedTab, initial: true) { _, tab in
+            if tab == .talk {
+                voiceController.updateFlockContext(from: coordinator)
+                Task {
+                    await voiceController.syncFromHomeIfPaired()
+                    if demoConfig.enabled && demoConfig.screen == "voice" && voiceController.phase == .idle {
+                        await voiceController.startTurn(trigger: "tap")
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showLicensesSheet) {
+            OpenSourceLicensesView()
+                .environment(\.quackPalette, activePalette)
+                .environment(\.quackStill, activePalette.id == .night || reduceMotion)
         }
     }
 

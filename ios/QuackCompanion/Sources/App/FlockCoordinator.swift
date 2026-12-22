@@ -51,10 +51,14 @@ final class FlockCoordinator {
     private var discoveryDebounceTask: Task<Void, Never>?
     private var pathWakeupTask: Task<Void, Never>?
     private var didHydrateCache = false
+    private var photoRepairs: [String: Task<SyncSummary, Error>] = [:]
+    func isRepairingAlbums(for unitId: String) -> Bool { photoRepairs[unitId] != nil }
     @ObservationIgnored private var linkedAlbumAutoSync: LinkedAlbumAutoSyncCoordinator?
     @ObservationIgnored private var photoLibraryObserver: PhotoKitLinkedAlbumObserver?
     @ObservationIgnored private let photoAuthorizationProvider: @MainActor () -> PhotoLibraryAuthorizationState
-    @ObservationIgnored private let photoAlbumSyncExecutor: @MainActor (LinkedAlbum, String, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary
+    typealias PhotoAlbumExecutor = @MainActor (LinkedAlbum, String, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary
+    @ObservationIgnored private let photoAlbumSyncExecutor: PhotoAlbumExecutor
+    @ObservationIgnored private let repairSyncExecutor: PhotoAlbumExecutor?
     @ObservationIgnored private let linkedAlbumObserverHandler: (@MainActor (Set<String>) -> Void)?
 
     init(
@@ -65,15 +69,7 @@ final class FlockCoordinator {
         photoAuthorizationProvider: @escaping @MainActor () -> PhotoLibraryAuthorizationState = {
             PhotoKitSyncBridge.authorizationState()
         },
-        photoAlbumSyncExecutor: @escaping @MainActor (LinkedAlbum, String, URL, String, @escaping @Sendable (SyncProgress) -> Void) async throws -> SyncSummary = { album, unitId, baseURL, token, progressHandler in
-            try await PhotoKitSyncBridge.shared.syncAlbum(
-                album,
-                unitId: unitId,
-                baseURL: baseURL,
-                bearerToken: token,
-                progressHandler: progressHandler
-            )
-        },
+        photoAlbumSyncExecutor: PhotoAlbumExecutor? = nil,
         linkedAlbumObserverHandler: (@MainActor (Set<String>) -> Void)? = nil,
         photoChangeDebounceNanoseconds: UInt64 = 1_200_000_000,
         foregroundAntiBounceSeconds: TimeInterval = 3.0
@@ -85,7 +81,12 @@ final class FlockCoordinator {
         self.haDiscovery = HomeAssistantDiscovery()
         self.isDemoMode = isDemoMode
         self.photoAuthorizationProvider = photoAuthorizationProvider
-        self.photoAlbumSyncExecutor = photoAlbumSyncExecutor
+        self.repairSyncExecutor = photoAlbumSyncExecutor
+        self.photoAlbumSyncExecutor = photoAlbumSyncExecutor ?? { album, unitId, url, token, progress in
+            try await PhotoKitSyncBridge.shared.syncAlbum(
+                album, unitId: unitId, baseURL: url, bearerToken: token, progressHandler: progress
+            )
+        }
         self.linkedAlbumObserverHandler = linkedAlbumObserverHandler
         if !isDemoMode {
             let observer = PhotoKitLinkedAlbumObserver { [weak self] changedIds in
@@ -178,6 +179,7 @@ final class FlockCoordinator {
     }
 
     func stopConnectivity() {
+        for repair in photoRepairs.values { repair.cancel() }
         discoveryDebounceTask?.cancel()
         pathWakeupTask?.cancel()
         discovery.stop()
@@ -247,6 +249,7 @@ final class FlockCoordinator {
 
     /// Removes a saved display and clears all in-memory & cached state cleanly.
     func forgetUnit(id unitId: String) {
+        photoRepairs[unitId]?.cancel()
         unitStore.removeUnit(id: unitId)
         statesByUnitId.removeValue(forKey: unitId)
         eventsByUnitId.removeValue(forKey: unitId)
@@ -783,6 +786,7 @@ final class FlockCoordinator {
     }
 
     func toggleAlbumActive(unit: SavedUnit, albumId: String) async {
+        photoRepairs[unit.id]?.cancel()
         guard let ctx = connectionContext(for: unit),
               let saver = statesByUnitId[unit.id]?.screensaver else { return }
         var selected = saver.selectedAlbums.isEmpty
@@ -844,6 +848,7 @@ final class FlockCoordinator {
     }
 
     func removeAlbum(unit: SavedUnit, albumId: String) async {
+        photoRepairs[unit.id]?.cancel()
         guard let ctx = connectionContext(for: unit) else { return }
         do {
             _ = try await apiClient.invokeTool(
@@ -920,6 +925,7 @@ final class FlockCoordinator {
     }
 
     func linkAndSyncAppleAlbum(unit: SavedUnit, albumInfo: PhotoAlbumInfo) async {
+        photoRepairs[unit.id]?.cancel()
         let slug = LinkedAlbum.makeSlug(label: albumInfo.title, identifier: albumInfo.id)
         let hadAlbumBefore = statesByUnitId[unit.id]?.screensaver.albums.contains {
             $0.id == "companion_\(slug)" || $0.companionSlug == slug
@@ -956,7 +962,28 @@ final class FlockCoordinator {
             return
         }
 
-        guard let ctx = connectionContext(for: unit) else { return }
+        guard let saved = unitStore.savedUnits.first(where: { $0.id == unit.id }),
+              let ctx = connectionContext(for: saved) else { return }
+        if saved.linkedAlbums.contains(where: { $0.id == albumInfo.id && $0.preserveExistingPhotos }) {
+            statusNotice = "This album already has a restored link. Use Sync to add new photos."
+            return
+        }
+        if !saved.linkedAlbums.contains(where: { $0.id == albumInfo.id && $0.slug == slug }) {
+            do {
+                let existing = try await apiClient.fetchSyncedManifest(baseURL: ctx.baseURL, bearerToken: ctx.token, albumSlug: slug)
+                guard !Task.isCancelled, unitStore.token(for: saved.id) == ctx.token,
+                      unitStore.savedUnits.first(where: { $0.id == saved.id })?.linkedAlbums == saved.linkedAlbums
+                else { return }
+                guard !hadAlbumBefore, existing.assets.isEmpty, existing.slug == slug,
+                      existing.albumId == "companion_" + slug else {
+                    errorMessage = "This album is already on the display. Use Restore iPhone Link to verify it."
+                    return
+                }
+            } catch {
+                handleError(error, for: saved.id)
+                return
+            }
+        }
         let linked = LinkedAlbum(
             id: albumInfo.id,
             slug: slug,
@@ -1016,31 +1043,32 @@ final class FlockCoordinator {
     }
 
     func syncAllLinkedAppleAlbums(unit: SavedUnit) async {
+        clearMessages()
+        guard let saved = unitStore.savedUnits.first(where: { $0.id == unit.id }),
+              !saved.linkedAlbums.isEmpty else {
+            errorMessage = "No iPhone albums linked. Choose Album or restore a previous link."
+            return
+        }
         if isDemoMode {
             statusNotice = "Albums up to date on \(unit.friendlyName)."
             return
         }
-        guard let ctx = connectionContext(for: unit) else { return }
-        let saved = unitStore.savedUnits.first(where: { $0.id == unit.id }) ?? unit
-        guard !saved.linkedAlbums.isEmpty else {
-            if await runScreensaverCommand(unit: unit, tool: "screensaver.sync_now") {
-                let failedAlbums = (statesByUnitId[unit.id]?.screensaver.albums ?? [])
-                    .filter { $0.enabled && ($0.lastError?.isEmpty == false) }
-                if let firstErr = failedAlbums.first {
-                    errorMessage = "Album refresh error on \(firstErr.label): \(firstErr.lastError ?? "sync failed")"
-                } else {
-                    statusNotice = "Refreshed albums on \(unit.friendlyName)."
-                }
-            }
+        guard !isRepairingAlbums(for: saved.id),
+              let ctx = connectionContext(for: saved) else {
+            errorMessage = "Photo sync is unavailable right now."
             return
         }
         do {
             var totalUploaded = 0
             var totalFailed = 0
             for album in saved.linkedAlbums {
+                try Task.checkCancellation()
+                guard unitStore.savedUnits.first(where: { $0.id == saved.id })?.linkedAlbums.contains(album) == true,
+                      unitStore.token(for: saved.id) == ctx.token else { throw CancellationError() }
                 let syncKey = LinkedAlbumSyncKey(unitId: unit.id, albumId: album.id)
                 guard linkedAlbumAutoSync?.beginManualSync(for: syncKey) ?? true else {
-                    continue
+                    errorMessage = "Photo sync is already running."
+                    return
                 }
                 var albumSucceeded = false
                 defer { linkedAlbumAutoSync?.endManualSync(for: syncKey, succeeded: albumSucceeded) }
@@ -1067,6 +1095,9 @@ final class FlockCoordinator {
                         self?.activeSyncByUnitId[unit.id] = progress
                     }
                 }
+                try Task.checkCancellation()
+                guard unitStore.savedUnits.first(where: { $0.id == saved.id })?.linkedAlbums.contains(album) == true,
+                      unitStore.token(for: saved.id) == ctx.token else { throw CancellationError() }
                 if summary.failed == 0 {
                     albumSucceeded = true
                     unitStore.updateAlbumSyncStats(unitId: unit.id, albumId: album.id, syncedCount: summary.totalInAlbum)
@@ -3010,5 +3041,132 @@ final class FlockCoordinator {
         } catch {
             return .failure(.transport(error.localizedDescription))
         }
+    }
+}
+
+// MARK: - Explicit Apple album repair
+
+@MainActor
+struct AlbumRepairReads {
+    var state: (URL, String) async throws -> CompanionStateResponse
+    var manifest: (URL, String, String) async throws -> SyncedAssetsManifest
+    var collection: (AlbumSummary) async throws -> (LinkedAlbum, Set<String>)
+
+    static func live(_ client: any QuackAPIClientProtocol) -> Self {
+        Self(
+            state: { try await client.fetchState(baseURL: $0, bearerToken: $1) },
+            manifest: { try await client.fetchSyncedManifest(baseURL: $0, bearerToken: $1, albumSlug: $2) },
+            collection: { try await PhotoKitSyncBridge.shared.recoveryCollection(for: $0) }
+        )
+    }
+}
+
+enum AlbumRepairFailure: String, Error {
+    case permission, pairing, source, collection, evidence, receipt
+}
+
+extension FlockCoordinator {
+    @discardableResult
+    func repairAlbum(
+        unitId: String, albumId: String, approvedManifest: SyncedAssetsManifest? = nil,
+        reads: AlbumRepairReads? = nil
+    ) async -> Result<SyncSummary, Error> {
+        guard !isDemoMode, photoRepairs[unitId] == nil, !Task.isCancelled else {
+            return .failure(CancellationError())
+        }
+        clearMessages()
+        let task = Task {
+            try await runAlbumRepair(unitId: unitId, albumId: albumId, approvedManifest: approvedManifest,
+                                     reads: reads ?? .live(apiClient))
+        }
+        photoRepairs[unitId] = task
+        defer {
+            photoRepairs[unitId] = nil
+            activeSyncByUnitId[unitId] = nil
+        }
+        let result = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: { task.cancel() }
+        switch result {
+        case .success(let summary):
+            statusNotice = "Album link restored. \(summary.totalInAlbum) iPhone photos verified."
+        case .failure(let error):
+            if error is CancellationError { break }
+            handleError(error, for: unitId, surfaceError: false)
+            if error as? AlbumRepairFailure == .permission {
+                errorMessage = "Allow full Photos access in Settings to verify this album."
+            } else {
+                errorMessage = "Couldn’t verify the album on this iPhone and display. No link was saved."
+            }
+        }
+        return result
+    }
+
+    private func runAlbumRepair(
+        unitId: String, albumId: String, approvedManifest: SyncedAssetsManifest?, reads: AlbumRepairReads
+    ) async throws -> SyncSummary {
+        try Task.checkCancellation()
+        guard photoAuthorizationProvider() == .authorized else { throw AlbumRepairFailure.permission }
+        guard !authExpiredUnitIds.contains(unitId),
+              let unit = unitStore.savedUnits.first(where: { $0.id == unitId }),
+              let ctx = connectionContext(for: unit) else { throw AlbumRepairFailure.pairing }
+        let state = try await reads.state(ctx.baseURL, ctx.token)
+        guard let source = AlbumRecovery.source(in: state, unitId: unitId, albumId: albumId),
+              let slug = source.companionSlug else { throw AlbumRepairFailure.source }
+        try Task.checkCancellation()
+        let (candidate, localIds) = try await reads.collection(source)
+        let original = try await reads.manifest(ctx.baseURL, ctx.token, slug)
+        guard approvedManifest == nil || approvedManifest == original,
+              AlbumRecovery.verifies(candidate, manifest: original, localIds: localIds) else {
+            throw AlbumRepairFailure.evidence
+        }
+
+        func checkCurrent() throws {
+            try Task.checkCancellation()
+            guard photoAuthorizationProvider() == .authorized,
+                  !authExpiredUnitIds.contains(unitId), unitStore.token(for: unitId) == ctx.token,
+                  let current = unitStore.savedUnits.first(where: { $0.id == unitId }),
+                  current.homeId == unit.homeId,
+                  !current.linkedAlbums.contains(where: { $0.id == candidate.id || $0.slug == slug })
+            else { throw CancellationError() }
+        }
+        try checkCurrent()
+        let key = LinkedAlbumSyncKey(unitId: unitId, albumId: candidate.id)
+        guard linkedAlbumAutoSync?.beginManualSync(for: key) == true else { throw CancellationError() }
+        var succeeded = false
+        defer { linkedAlbumAutoSync?.endManualSync(for: key, succeeded: succeeded) }
+        let sync: PhotoAlbumExecutor = repairSyncExecutor ?? { album, unitId, url, token, progress in
+            try await PhotoKitSyncBridge.shared.syncAlbum(
+                album, unitId: unitId, baseURL: url, bearerToken: token, repairManifest: original,
+                progressHandler: progress
+            )
+        }
+        let summary = try await sync(candidate, unitId, ctx.baseURL, ctx.token) { [weak self] progress in
+            Task { @MainActor in
+                guard let self, self.photoRepairs[unitId]?.isCancelled == false else { return }
+                self.activeSyncByUnitId[unitId] = progress
+            }
+        }
+        try checkCurrent()
+        let receipt = try await reads.manifest(ctx.baseURL, ctx.token, slug)
+        let fresh = try await reads.state(ctx.baseURL, ctx.token)
+        let confirmed = Set(receipt.assets.map(\.assetId))
+        guard summary.failed == 0, summary.deleted == 0, summary.albumSlug == slug,
+              receipt.albumId == albumId, receipt.slug == slug,
+              !confirmed.contains(""), confirmed.count == receipt.assets.count,
+              localIds.isSubset(of: confirmed), AlbumRecovery.retains(original, in: receipt),
+              fresh.currentDevice.id == state.currentDevice.id,
+              let consumer = AlbumRecovery.source(in: fresh, unitId: unitId, albumId: albumId),
+              AlbumRecovery.consumerMatches(consumer, receipt: receipt), summary.totalInAlbum == confirmed.count
+        else { throw AlbumRepairFailure.receipt }
+        try checkCurrent()
+        var linked = candidate
+        linked.syncedCount = confirmed.count
+        linked.lastSyncedAt = Date()
+        unitStore.linkAlbum(linked, to: unitId)
+        statesByUnitId[unitId] = fresh
+        linkedAlbumAutoSync?.handleLinksChanged()
+        succeeded = true
+        return summary
     }
 }

@@ -86,3 +86,78 @@ public struct PhotoDeltaPlan: Equatable, Sendable {
         )
     }
 }
+
+/// One PhotoKit scan paired with the display manifest used to plan its uploads.
+/// Only confirmed replacements permit pruning. Limited scans and recovered links are additive.
+public struct LinkedAlbumDelta: Sendable {
+    public let plan: PhotoDeltaPlan
+    private let album: LinkedAlbum
+    private let localIds: Set<String>
+    private let initialIds: Set<String>
+    private let original: SyncedAssetsManifest
+    private let allowDeletions: Bool
+
+    public init(
+        album: LinkedAlbum,
+        localAssetIds: [String],
+        manifest: SyncedAssetsManifest,
+        allowDeletions: Bool
+    ) throws {
+        self.album = album
+        self.original = manifest
+        self.localIds = Set(localAssetIds)
+        self.initialIds = try Self.assetIds(in: manifest, for: album)
+        self.allowDeletions = allowDeletions && !album.preserveExistingPhotos
+        self.plan = PhotoDeltaPlan.compute(
+            localAssetIds: localAssetIds, remoteAssets: manifest.assets, allowDeletions: self.allowDeletions
+        )
+    }
+
+    private static func assetIds(in manifest: SyncedAssetsManifest, for album: LinkedAlbum) throws -> Set<String> {
+        let ids = Set(manifest.assets.map(\.assetId))
+        guard manifest.albumId == album.companionAlbumId, manifest.slug == album.slug,
+              ids.count == manifest.assets.count, !ids.contains("") else {
+            throw QuackAPIError.decodingFailed("invalid photo album manifest")
+        }
+        return ids
+    }
+
+    public func finish(
+        uploaded: Int,
+        readManifest: @Sendable () async throws -> SyncedAssetsManifest,
+        delete: @Sendable (_ assetId: String, _ deleted: Int) async throws -> Void
+    ) async throws -> SyncSummary {
+        try Task.checkCancellation()
+        var confirmed = initialIds
+        if uploaded > 0 {
+            let receipt = try await readManifest()
+            guard !album.preserveExistingPhotos || AlbumRecovery.retains(original, in: receipt) else {
+                throw QuackAPIError.conflict("Existing display photos changed during sync.")
+            }
+            confirmed = try Self.assetIds(in: receipt, for: album)
+            try Task.checkCancellation()
+        }
+        let failed = plan.assetIdsToUpload.count - uploaded
+        var deleted = 0
+        if failed == 0 {
+            let mismatch = QuackAPIError.conflict("The display's photos changed during sync. Try syncing again.")
+            guard localIds.isSubset(of: confirmed),
+                  !allowDeletions || confirmed.isSubset(of: initialIds.union(localIds)) else { throw mismatch }
+            for id in plan.assetIdsToDelete where confirmed.contains(id) {
+                try Task.checkCancellation()
+                try await delete(id, deleted)
+                try Task.checkCancellation()
+                deleted += 1
+            }
+            if deleted > 0 {
+                confirmed = try Self.assetIds(in: await readManifest(), for: album)
+            }
+            guard allowDeletions ? confirmed == localIds : localIds.isSubset(of: confirmed) else { throw mismatch }
+        }
+        try Task.checkCancellation()
+        return SyncSummary(
+            albumSlug: album.slug, albumLabel: album.label, uploaded: uploaded, deleted: deleted,
+            failed: failed, totalInAlbum: confirmed.count
+        )
+    }
+}

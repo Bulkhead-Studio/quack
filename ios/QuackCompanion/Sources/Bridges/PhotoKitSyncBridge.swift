@@ -206,6 +206,22 @@ public actor PhotoKitSyncBridge {
         self.session = URLSession(configuration: config)
     }
 
+    @MainActor
+    static func checkLink(_ album: LinkedAlbum, unitId: String, token: String, repairing: Bool,
+                          store: UnitStore = UnitStore()) throws {
+        try Task.checkCancellation()
+        guard let unit = store.savedUnits.first(where: { $0.id == unitId }),
+              store.token(for: unitId) == token else { throw CancellationError() }
+        let matching = unit.linkedAlbums.filter { $0.id == album.id || $0.slug == album.slug }
+        if repairing {
+            guard album.preserveExistingPhotos && matching.isEmpty else { throw CancellationError() }
+        } else {
+            guard matching.count == 1, let saved = matching.first,
+                  saved.id == album.id, saved.slug == album.slug,
+                  saved.preserveExistingPhotos == album.preserveExistingPhotos else { throw CancellationError() }
+        }
+    }
+
     // MARK: - Background Sync Registration & Scheduling
 
     @discardableResult
@@ -280,6 +296,7 @@ public actor PhotoKitSyncBridge {
                         break
                     }
                     do {
+                        try await checkLink(album, unitId: job.unit.id, token: job.token, repairing: false)
                         guard let summary = try await PhotoKitSyncBridge.shared.syncAlbumIfIdle(
                             album,
                             unitId: job.unit.id,
@@ -291,8 +308,9 @@ public actor PhotoKitSyncBridge {
                             continue
                         }
                         if summary.failed == 0 {
-                            await MainActor.run {
+                            try await MainActor.run {
                                 let store = UnitStore()
+                                try checkLink(album, unitId: job.unit.id, token: job.token, repairing: false, store: store)
                                 store.updateAlbumSyncStats(
                                     unitId: job.unit.id,
                                     albumId: album.id,
@@ -317,6 +335,15 @@ public actor PhotoKitSyncBridge {
     }
 
     // MARK: - Album Discovery (O(1) Key-Asset Index for 70k+ iCloud Libraries)
+
+    func recoveryCollection(for source: AlbumSummary) throws -> (LinkedAlbum, Set<String>) {
+        try Task.checkCancellation()
+        guard Self.authorizationState() == .authorized,
+              let candidate = AlbumRecovery.candidate(display: source, collections: Self.fetchAvailableAlbumsFast()),
+              case .accessible(let assets, true) = scanCollection(id: candidate.id)
+        else { throw AlbumRepairFailure.collection }
+        return (candidate, Set(assets.map(\.localIdentifier)))
+    }
 
     /// Silently pre-warms the album index if Photos permission is already granted (never prompts).
     public func prewarmAlbumsIfAuthorized() async {
@@ -559,6 +586,7 @@ public actor PhotoKitSyncBridge {
         unitId: String,
         baseURL: URL,
         bearerToken: String,
+        repairManifest: SyncedAssetsManifest? = nil,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary {
         let flightKey = LinkedAlbumSyncKey(unitId: unitId, albumId: album.id)
@@ -567,7 +595,7 @@ public actor PhotoKitSyncBridge {
         }
         defer { flightGate.release(key: flightKey, token: token) }
         return try await syncAlbumLocked(
-            album,
+            album, unitId: unitId, repairManifest: repairManifest,
             baseURL: baseURL,
             bearerToken: bearerToken,
             progressHandler: progressHandler
@@ -590,7 +618,7 @@ public actor PhotoKitSyncBridge {
         }
         defer { flightGate.release(key: flightKey, token: token) }
         return try await syncAlbumLocked(
-            album,
+            album, unitId: unitId, repairManifest: nil,
             baseURL: baseURL,
             bearerToken: bearerToken,
             progressHandler: progressHandler
@@ -598,11 +626,12 @@ public actor PhotoKitSyncBridge {
     }
 
     private func syncAlbumLocked(
-        _ album: LinkedAlbum,
+        _ album: LinkedAlbum, unitId: String, repairManifest: SyncedAssetsManifest?,
         baseURL: URL,
         bearerToken: String,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary {
+        try Task.checkCancellation()
         progressHandler(
             SyncProgress(
                 albumSlug: album.slug,
@@ -628,22 +657,38 @@ public actor PhotoKitSyncBridge {
             throw PhotoSyncError.albumUnavailable(album.label)
         }
 
-        let localById = Dictionary(uniqueKeysWithValues: localAssets.map { ($0.localIdentifier, $0) })
-
-        let remoteAssets = try await fetchSyncedAssets(
-            albumSlug: album.slug,
-            baseURL: baseURL,
-            bearerToken: bearerToken
-        )
-
-        let plan = PhotoDeltaPlan.compute(
+        try Task.checkCancellation()
+        let localById = Dictionary(localAssets.lazy.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+        let readManifest: @Sendable () async throws -> SyncedAssetsManifest = {
+            do {
+                return try await QuackAPIClient.shared.fetchSyncedManifest(
+                    baseURL: baseURL, bearerToken: bearerToken, albumSlug: album.slug
+                )
+            } catch QuackAPIError.unauthorized {
+                throw PhotoSyncError.unauthorized
+            }
+        }
+        let manifest = try await readManifest()
+        guard repairManifest == nil || repairManifest == manifest else { throw AlbumRepairFailure.evidence }
+        try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: repairManifest != nil)
+        if album.preserveExistingPhotos {
+            let state = try await QuackAPIClient.shared.fetchState(baseURL: baseURL, bearerToken: bearerToken)
+            guard Self.authorizationState() == .authorized,
+                  AlbumRecovery.source(in: state, unitId: unitId, albumId: album.companionAlbumId) != nil,
+                  AlbumRecovery.verifies(album, manifest: manifest, localIds: Set(localById.keys))
+            else { throw AlbumRepairFailure.evidence }
+        }
+        try Task.checkCancellation()
+        let delta = try LinkedAlbumDelta(
+            album: album,
             localAssetIds: localAssets.map(\.localIdentifier),
-            remoteAssets: remoteAssets,
+            manifest: manifest,
             allowDeletions: allowDeletions
         )
+        let plan = delta.plan
 
         let backfillIds: [String]
-        if plan.assetIdsToBackfillFocal.isEmpty {
+        if album.preserveExistingPhotos || plan.assetIdsToBackfillFocal.isEmpty {
             backfillIds = []
         } else {
             let supported = try await supportsFocalBackfill(baseURL: baseURL, bearerToken: bearerToken)
@@ -653,7 +698,6 @@ public actor PhotoKitSyncBridge {
         let totalWork = plan.assetIdsToUpload.count + backfillIds.count + plan.assetIdsToDelete.count
         var processed = 0
         var uploadedCount = 0
-        var deletedCount = 0
         var failedCount = 0
 
         // Bounded concurrency (3 parallel workers) cuts album sync time ~2.5x while keeping memory flat.
@@ -673,6 +717,14 @@ public actor PhotoKitSyncBridge {
                             async let placeTask = self.resolveCoarsePlace(latitude: asset.latitude, longitude: asset.longitude)
                             let prepared = try await photoTask
                             let place = await placeTask
+                            try Task.checkCancellation()
+                            if album.preserveExistingPhotos {
+                                let fresh = try await QuackAPIClient.shared.fetchState(baseURL: baseURL, bearerToken: bearerToken)
+                                guard Self.authorizationState() == .authorized,
+                                      AlbumRecovery.source(in: fresh, unitId: unitId, albumId: album.companionAlbumId) != nil
+                                else { throw CancellationError() }
+                            }
+                            try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: repairManifest != nil)
                             try await self.uploadJPEG(
                                 prepared.jpegData,
                                 assetId: asset.localIdentifier,
@@ -724,7 +776,7 @@ public actor PhotoKitSyncBridge {
                         current: processed,
                         total: totalWork,
                         uploaded: uploadedCount,
-                        deleted: deletedCount,
+                        deleted: 0,
                         failed: failedCount,
                         message: "Syncing \(album.label) (\(processed)/\(max(totalWork, 1)))…"
                     )
@@ -793,7 +845,7 @@ public actor PhotoKitSyncBridge {
                             current: processed,
                             total: totalWork,
                             uploaded: uploadedCount,
-                            deleted: deletedCount,
+                            deleted: 0,
                             failed: failedCount,
                             message: "Framing \(album.label) (\(processed)/\(max(totalWork, 1)))…"
                         )
@@ -814,63 +866,61 @@ public actor PhotoKitSyncBridge {
             }
         }
 
-        for staleId in plan.assetIdsToDelete {
-            if Task.isCancelled { break }
-            processed += 1
+        let summary = try await delta.finish(uploaded: uploadedCount, readManifest: readManifest) {
+            [processed, uploadedCount] staleId, deleted in
+            guard Self.authorizationState() == .authorized else {
+                throw PhotoSyncError.albumUnavailable(album.label)
+            }
             progressHandler(
                 SyncProgress(
                     albumSlug: album.slug,
                     albumLabel: album.label,
                     phase: "deleting",
-                    current: processed,
+                    current: processed + deleted + 1,
                     total: totalWork,
                     uploaded: uploadedCount,
-                    deleted: deletedCount,
-                    failed: failedCount,
+                    deleted: deleted,
+                    failed: 0,
                     message: "Removing deleted photos from \(album.label)…"
                 )
             )
-            do {
-                try await deleteRemoteAsset(
-                    assetId: staleId,
-                    albumSlug: album.slug,
-                    baseURL: baseURL,
-                    bearerToken: bearerToken
-                )
-                deletedCount += 1
-            } catch PhotoSyncError.unauthorized {
-                throw PhotoSyncError.unauthorized
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                failedCount += 1
-            }
+            try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: false)
+            try await self.deleteRemoteAsset(
+                assetId: staleId,
+                albumSlug: album.slug,
+                baseURL: baseURL,
+                bearerToken: bearerToken
+            )
         }
 
+        try Task.checkCancellation()
+        if album.preserveExistingPhotos, repairManifest == nil {
+            let receipt = try await readManifest()
+            let state = try await QuackAPIClient.shared.fetchState(baseURL: baseURL, bearerToken: bearerToken)
+            guard let source = AlbumRecovery.source(in: state, unitId: unitId, albumId: album.companionAlbumId),
+                  AlbumRecovery.retains(manifest, in: receipt),
+                  AlbumRecovery.consumerMatches(source, receipt: receipt),
+                  Set(localById.keys).isSubset(of: Set(receipt.assets.map(\.assetId))),
+                  receipt.assets.count == summary.totalInAlbum else { throw AlbumRepairFailure.receipt }
+        }
+        try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: repairManifest != nil)
         progressHandler(
             SyncProgress(
                 albumSlug: album.slug,
                 albumLabel: album.label,
                 phase: "done",
-                current: totalWork,
+                current: processed + summary.deleted,
                 total: totalWork,
-                uploaded: uploadedCount,
-                deleted: deletedCount,
-                failed: failedCount,
-                message: failedCount > 0
-                    ? "\(album.label): \(uploadedCount) synced, \(failedCount) failed."
+                uploaded: summary.uploaded,
+                deleted: summary.deleted,
+                failed: summary.failed,
+                message: summary.failed > 0
+                    ? "\(album.label): \(summary.uploaded) synced, \(summary.failed) failed."
                     : "\(album.label) up to date."
             )
         )
 
-        return SyncSummary(
-            albumSlug: album.slug,
-            albumLabel: album.label,
-            uploaded: uploadedCount,
-            deleted: deletedCount,
-            failed: failedCount,
-            totalInAlbum: localAssets.count
-        )
+        return summary
     }
 
     // MARK: - HTTP Sync API
@@ -966,23 +1016,6 @@ public actor PhotoKitSyncBridge {
         }
     }
 
-    private func fetchSyncedAssets(
-        albumSlug: String,
-        baseURL: URL,
-        bearerToken: String
-    ) async throws -> [PhotoManifestEntry] {
-        do {
-            let manifest = try await QuackAPIClient.shared.fetchSyncedManifest(
-                baseURL: baseURL,
-                bearerToken: bearerToken,
-                albumSlug: albumSlug
-            )
-            return manifest.assets
-        } catch QuackAPIError.unauthorized {
-            throw PhotoSyncError.unauthorized
-        }
-    }
-
     private func uploadJPEG(
         _ jpegData: Data,
         assetId: String,
@@ -1044,12 +1077,11 @@ public actor PhotoKitSyncBridge {
         }
     }
 
-    private func deleteRemoteAsset(
+    nonisolated static func deletionURL(
         assetId: String,
         albumSlug: String,
-        baseURL: URL,
-        bearerToken: String
-    ) async throws {
+        baseURL: URL
+    ) throws -> URL {
         guard var components = URLComponents(
             url: baseURL.appendingPathComponent("api/photos/upload"),
             resolvingAgainstBaseURL: false
@@ -1060,10 +1092,22 @@ public actor PhotoKitSyncBridge {
             URLQueryItem(name: "album", value: albumSlug),
             URLQueryItem(name: "asset_id", value: assetId)
         ]
+        // Rust's query decoder treats an unescaped '+' as a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let url = components.url else {
             throw PhotoSyncError.invalidEndpoint
         }
+        return url
+    }
 
+    private func deleteRemoteAsset(
+        assetId: String,
+        albumSlug: String,
+        baseURL: URL,
+        bearerToken: String
+    ) async throws {
+        try Task.checkCancellation()
+        let url = try Self.deletionURL(assetId: assetId, albumSlug: albumSlug, baseURL: baseURL)
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")

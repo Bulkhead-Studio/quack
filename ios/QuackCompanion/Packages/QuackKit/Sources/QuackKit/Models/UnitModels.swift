@@ -233,19 +233,35 @@ public struct LinkedAlbum: Codable, Identifiable, Hashable, Sendable {
     public let label: String
     public var lastSyncedAt: Date?
     public var syncedCount: Int
+    /// Recovered links may add photos but have no authority to revoke older uploads.
+    public let preserveExistingPhotos: Bool
 
     public init(
         id: String,
         slug: String,
         label: String,
         lastSyncedAt: Date? = nil,
-        syncedCount: Int = 0
+        syncedCount: Int = 0,
+        preserveExistingPhotos: Bool = false
     ) {
         self.id = id
         self.slug = slug
         self.label = label
         self.lastSyncedAt = lastSyncedAt
         self.syncedCount = syncedCount
+        self.preserveExistingPhotos = preserveExistingPhotos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            id: values.decode(String.self, forKey: .id),
+            slug: values.decode(String.self, forKey: .slug),
+            label: values.decode(String.self, forKey: .label),
+            lastSyncedAt: values.decodeIfPresent(Date.self, forKey: .lastSyncedAt),
+            syncedCount: values.decode(Int.self, forKey: .syncedCount),
+            preserveExistingPhotos: values.decodeIfPresent(Bool.self, forKey: .preserveExistingPhotos) ?? false
+        )
     }
 
     /// Backend album ID matching `companion_<slug>` in `crates/quack-agent/src/companion.rs`.

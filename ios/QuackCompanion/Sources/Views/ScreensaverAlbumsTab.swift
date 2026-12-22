@@ -15,6 +15,9 @@ struct ScreensaverAlbumsTab: View {
     var embedded: Bool = false
     var showFrameSettings: Bool = true
 
+    @State private var pendingRepair: AlbumSummary?
+    @State private var photoNotice: String?
+    @State private var repairTask: Task<Void, Never>?
     @State private var showAppleAlbumPicker = false
     @State private var showPhotoPicker = false
     @State private var showSharedLinkSheet = false
@@ -25,6 +28,10 @@ struct ScreensaverAlbumsTab: View {
 
     private var saver: ScreensaverStatusSnapshot {
         state?.screensaver ?? ScreensaverStatusSnapshot()
+    }
+
+    private var phoneLinks: [LinkedAlbum] {
+        coordinator.unitStore.savedUnits.first(where: { $0.id == unit.id })?.linkedAlbums ?? []
     }
 
     private var sharedFlockSlugs: Set<String> {
@@ -75,6 +82,23 @@ struct ScreensaverAlbumsTab: View {
             if !coordinator.isDemoMode {
                 await PhotoKitSyncBridge.shared.prewarmAlbumsIfAuthorized()
             }
+        }
+        .onDisappear { repairTask?.cancel() }
+        .confirmationDialog("Restore iPhone link?", isPresented: Binding(
+            get: { pendingRepair != nil },
+            set: { if !$0 { pendingRepair = nil } }
+        ), titleVisibility: .visible, presenting: pendingRepair) { album in
+            Button("Restore Link") {
+                photoNotice = nil
+                repairTask = Task {
+                    defer { repairTask = nil }
+                    await coordinator.repairAlbum(unitId: unit.id, albumId: album.id)
+                    photoNotice = coordinator.errorMessage ?? coordinator.statusNotice
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { album in
+            Text("If Photos matches “\(album.label)”, new photos will sync automatically to \(unit.friendlyName) and any displays already sharing it. Existing photos will stay.")
         }
         .sheet(isPresented: $showAppleAlbumPicker) {
             ApplePhotosAlbumPickerSheet(
@@ -283,14 +307,42 @@ struct ScreensaverAlbumsTab: View {
                             .foregroundStyle(palette.idleInk.color)
                     }
                     Spacer()
-                    Button {
-                        Task { await coordinator.syncAllLinkedAppleAlbums(unit: unit) }
-                    } label: {
-                        Label("Sync", systemImage: "arrow.triangle.2.circlepath")
-                            .font(QuackFont.caption())
-                            .foregroundStyle(palette.panelAccent.color)
+                    if coordinator.isRepairingAlbums(for: unit.id) {
+                        ProgressView()
+                        Button("Cancel") { repairTask?.cancel() }
+                    } else if !phoneLinks.isEmpty {
+                        Button {
+                            Task {
+                                await coordinator.syncAllLinkedAppleAlbums(unit: unit)
+                                photoNotice = coordinator.errorMessage ?? coordinator.statusNotice
+                            }
+                        } label: {
+                            Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                                .font(QuackFont.caption())
+                                .foregroundStyle(palette.panelAccent.color)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(activeSync != nil)
+                    } else if saver.albums.contains(where: { !$0.isCompanionUploaded }) {
+                        Button("Refresh Display") {
+                            Task {
+                                let ok = await coordinator.runScreensaverCommand(unit: unit, tool: "screensaver.sync_now")
+                                photoNotice = ok ? "Display refresh requested." : "Couldn’t refresh the display."
+                            }
+                        }
+                        .font(QuackFont.caption())
                     }
-                    .buttonStyle(.plain)
+                }
+
+                if phoneLinks.isEmpty {
+                    Text("No iPhone albums linked. Choose Album or restore a previous link.")
+                        .font(QuackFont.caption())
+                        .foregroundStyle(palette.idleInk.color)
+                }
+                if let photoNotice {
+                    Text(photoNotice)
+                        .font(QuackFont.caption())
+                        .foregroundStyle(palette.inkWhite.color)
                 }
 
                 HStack(spacing: 8) {
@@ -403,6 +455,21 @@ struct ScreensaverAlbumsTab: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Toggle Flock sharing for \(album.label)")
                 }
+            }
+
+            if let state, !coordinator.isDemoMode,
+               AlbumRecovery.source(in: state, unitId: unit.id, albumId: album.id) != nil,
+               !phoneLinks.contains(where: { $0.companionAlbumId == album.id }) {
+                Button {
+                    pendingRepair = album
+                } label: {
+                    Label("Restore iPhone Link", systemImage: "link.badge.plus")
+                        .font(QuackFont.caption())
+                        .foregroundStyle(palette.panelAccent.color)
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 32)
+                .disabled(activeSync != nil || coordinator.isRepairingAlbums(for: unit.id))
             }
 
             if let syncProgress {

@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+
+import Foundation
+import QuackKit
+import XCTest
+@testable import QuackCompanion
+
+final class PhotoKitSyncBridgeTests: XCTestCase {
+    func testDeletionPreservesOpaqueAssetIdentifier() throws {
+        let id = "asset+%2B/L0/001"
+        let url = try PhotoKitSyncBridge.deletionURL(
+            assetId: id, albumSlug: "family", baseURL: XCTUnwrap(URL(string: "https://quack.example"))
+        )
+        let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        // The display decodes form-style query items, including '+' as a space.
+        XCTAssertEqual(query.replacingOccurrences(of: "+", with: " ").removingPercentEncoding,
+                       "album=family&asset_id=\(id)")
+    }
+}
+
+extension PhotoKitSyncBridgeTests {
+    @MainActor
+    func testQueuedWorkChecksCurrentLinkAtDispatchAndBeforeWrites() async throws {
+        let unit = SavedUnit(id: "unit", friendlyName: "Display")
+        let tokens = InMemoryTokenStore(initial: [unit.id: "test"])
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let store = UnitStore(defaults: defaults, tokenStore: tokens, preloadUnits: [unit])
+        let recovered = LinkedAlbum(id: "album", slug: "a", label: "A", preserveExistingPhotos: true)
+        let regular = LinkedAlbum(id: "album", slug: "a", label: "A")
+        func check(_ album: LinkedAlbum, repairing: Bool = false) throws {
+            try PhotoKitSyncBridge.checkLink(album, unitId: unit.id, token: "test", repairing: repairing,
+                                             store: UnitStore(defaults: defaults, tokenStore: tokens))
+        }
+        store.linkAlbum(recovered, to: unit.id)
+        try check(recovered)
+        XCTAssertThrowsError(try check(regular))
+        XCTAssertThrowsError(try check(recovered, repairing: true))
+        store.removeAlbum(albumId: recovered.id, from: unit.id)
+        XCTAssertThrowsError(try check(recovered))
+        XCTAssertThrowsError(try check(regular, repairing: true))
+        try check(recovered, repairing: true)
+        store.removeUnit(id: unit.id)
+        XCTAssertThrowsError(try check(recovered, repairing: true))
+        XCTAssertThrowsError(try check(recovered))
+    }
+}
