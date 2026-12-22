@@ -435,13 +435,18 @@ impl Introduction {
     }
 
     /// Expect the device's own phrase, such as "Here's a cow." Another good sentence in the same
-    /// script will do. `None` when the phrase cannot be said.
+    /// script will do. `None` when the phrase cannot be said or mixes scripts ("הנה Cow.").
     pub(super) fn scripted(phrase: &str) -> Option<Self> {
         let words = extract_alnum_tokens(phrase);
-        let written_in = |low, high| phrase.chars().any(|c| (low..=high).contains(&c));
+        let has_he = phrase.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c));
+        let has_ru = phrase.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+        let has_lat = phrase.chars().any(|c| c.is_ascii_alphabetic());
+        if u8::from(has_he) + u8::from(has_ru) + u8::from(has_lat) > 1 {
+            return None;
+        }
         let lang = match () {
-            () if written_in('\u{0590}', '\u{05FF}') => "he",
-            () if written_in('\u{0400}', '\u{04FF}') => "ru",
+            () if has_he => "he",
+            () if has_ru => "ru",
             () => "en",
         };
         (!words.is_empty() && !ToolSpeech::rejects_complete(phrase)).then(|| Self {
@@ -845,8 +850,8 @@ mod tests {
             }
             assert!(intro.was_heard() && matches!(&events[0], VoiceEvent::OutputTranscript(t) if t == phrase));
         }
-        for unusable in ["", "...", "sounds.play({})"] {
-            assert!(Introduction::scripted(unusable).is_none());
+        for unusable in ["", "...", "sounds.play({})", "הנה Cow.", "Вот Cow.", "Here's פרה."] {
+            assert!(Introduction::scripted(unusable).is_none(), "{unusable}");
         }
     }
 
