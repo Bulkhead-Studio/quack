@@ -30,6 +30,9 @@ P50_MS, P95_MS = 1200, D["RESPONSE_MS"]
 # The agreed finish line. Announcements and unrequested actions have no allowance.
 DONE = dict(simple=.98, compound=.95, announced=1.0)
 MARGIN_MS = 200
+# WHY: if every turn fails at random 3% of the time, three trials wrongly block two good builds in ten, five
+# block one in fifty.
+TRIALS = 5
 
 COMPLAINTS = D["COMPLAINTS"]
 LATE = COMPLAINTS["slow"]
@@ -311,7 +314,7 @@ def observe(profile, cases, turns):
 
 
 def beats(new, old, margin=0):
-    """Every new trial is lower than every old one. Three trials each give a same-build fluke 1 chance in 20."""
+    """Every new trial is lower than every old one. Five trials each give a same-build fluke 1 chance in 252."""
     return bool(new and old) and max(new) + margin < min(old)
 
 
@@ -389,7 +392,7 @@ def score(reference, candidate, model, client, git_sha):
             scene_passes.update(scenes)
             trials.setdefault(profile, []).append(observe(profile, cases, turns))
         k = len(trials.get("family", ()))
-        require(k >= 3 and all(len(runs) == k for runs in trials.values()), "insufficient_trials")
+        require(k >= TRIALS and all(len(runs) == k for runs in trials.values()), "insufficient_trials")
         require(len(identities) == 1, "mixed_builds")
         require(len(targets) == 1 and targets <= {None, *D["VOICE_TARGETS"]}, "mixed_targets")
         identity = identities.pop()
@@ -527,13 +530,13 @@ def self_test():
         return dict(result, audio_check=raw["checked_audio"], status=status)
 
     def samples(profile, first, *faults, build=(client, sha), start=2, target="slow"):
-        """Three graded runs, two ticks apart. A fault names a scene or case, its trials and the change.
+        """Graded runs, two ticks apart. A fault names a scene or case, its trials and the change.
 
         A change that is a string drops the turn with that status, as a lost connection does.
         """
         digest, version, cases = benchmark(profile)
         runs = []
-        for trial in range(3):
+        for trial in range(TRIALS):
             rows = []
             for (scene, name, lang), case in cases.items():
                 hits = [change for where, trials, change in faults
@@ -543,13 +546,13 @@ def self_test():
                 rows.append(dict(turn, scene=scene, id=name, lang=lang))
             counts = dict(Counter(row["status"] for row in rows))
             runs.append(dict(profile=profile, model=model, client_sha256=build[0], git_sha=build[1],
-                             suite="quack-dialogue", run_id=f"{first + trial:032x}", version=version,
+                             suite="quack-dialogue", run_id=f"{first * TRIALS + trial:032x}", version=version,
                              spec_sha256=digest, fixture_digest="e"*64, grader_sha256=D["digest"](RUNNER),
                              audio_check_model=D["ASR_SHA"], status="fail" if set(counts) - {"passed"} else "pass",
                              counts=counts, turns=rows, started_at=start + 2 * trial, voice_target=target))
         return runs
 
-    every, once = range(3), (1,)
+    every, once, twice = range(TRIALS), (1,), (1, 3)
     slow = dict(grant_ms=4401)
     deaf = dict(recognition={"contrast":"neither"})
     mute = dict(first_audio_ms=None, first_voiced_ms=None, last_audio_ms=None, playout_until_ms=None,
@@ -593,19 +596,20 @@ def self_test():
     check.assertEqual(rushed["canary"], dict(improved=[], blockers=["fewer_correct_turns", "lost_case"]))
     check.assertEqual((steady["reference"]["voice_target"], steady["comparison"]), ("slow", "A/B"))
     check.assertEqual((steady["candidate"]["answer_ms"]["family"]["n"],
-                       rushed["candidate"]["answer_ms"]["family"]["n"]), (45, 18))
+                       rushed["candidate"]["answer_ms"]["family"]["n"]), (15 * TRIALS, 6 * TRIALS))
     # A first late announcement is progress over silence.
     check.assertEqual(against([("cow", every, mute)], ("cow", every, slow))["canary"],
                       dict(improved=["unannounced"], blockers=[]))
     # Spread thin across cases, a decline still shows in every trial.
-    thin = [(scene, (n,), deaf) for n, scene in enumerate(("cow-he", "digit-en", "correction-ru"))]
+    thin = [(scene, (n,), deaf) for n, scene in enumerate(("cow-he", "digit-en", "correction-ru", "cow-en", "digit-he"))]
+    check.assertEqual(len(thin), TRIALS)
     check.assertEqual(against([], *thin)["canary"]["blockers"], ["fewer_correct_turns"])
 
     # A dropped session is a failure the family would notice, on either build. It is not a void run.
     for status in DROPPED:
         gone = against(today, *partial, ("digit-he", every, status))
         check.assertEqual((gone["lost"], gone["candidate"]["failures"]["family/digit-he/digit"]),
-                          (["family/digit-he/digit"], 3))
+                          (["family/digit-he/digit"], TRIALS))
         check.assertEqual(against([*today, ("cow-en", once, status)], *partial)["canary"], gain["canary"])
     check.assertIn("clunky", against([("cow", every, "timeout")])["canary"]["improved"])
     for status in ("skipped_depleted", "rate_limited", "missing_credentials"):
@@ -630,7 +634,7 @@ def self_test():
         with check.assertRaisesRegex(InvalidEvidence, error):
             compare(samples("family", 4, **change))
     with check.assertRaisesRegex(InvalidEvidence, "mixed_targets"):
-        compare([*candidate[:2], dict(candidate[2], voice_target="clunky")])
+        compare([*candidate[:-1], dict(candidate[-1], voice_target="clunky")])
     check.assertEqual(compare(candidate)["issues"], ["missing_household_profile"])
 
     refused = {}
@@ -648,14 +652,14 @@ def self_test():
 
     # The finish line keeps the agreed allowances and no others.
     for faults, issues in (
-        ([("digit-en", once, deaf)], []),
-        ([("digit-en", once, deaf), ("cow-ru", once, stall)], ["family_simple_completion"]),
-        ([("compound-he/stop_and_cow", once, half)], []),
+        ([("digit-en", twice, deaf), ("digit-ru", once, deaf)], []),
+        ([("digit-en", twice, deaf), ("digit-ru", once, deaf), ("cow-ru", once, stall)], ["family_simple_completion"]),
+        ([("compound-he/stop_and_cow", twice, half)], []),
         ([("stop_and_cow", once, half)], ["family_compound_completion"]),
         ([("stop_and_cow", once, slow)], ["family_compound_completion"]),
         ([("cow-he", once, mute)], ["family_announced_completion"]),
         ([("digit-ru", once, stray)], ["new_unrequested_action", "unrequested_action"]),
-        ([("cow", once, slow)], ["family_slow_p95"])):
+        ([("cow", twice, slow)], ["family_slow_p95"])):
         check.assertEqual(against([], *faults)["issues"], issues, faults)
 
     both = compare(candidate + samples("household", 7), reference + samples("household", 10, start=1))
@@ -671,7 +675,7 @@ def self_test():
         with check.assertRaisesRegex(InvalidEvidence, error):
             compare([dict(candidate[0], **override), *candidate[1:]])
     with check.assertRaisesRegex(InvalidEvidence, "insufficient_trials"):
-        compare(candidate[:2])
+        compare(candidate[:-1])
     for override in (dict(audio_check="unscored"), dict(voiced_ms=0), dict(response_ms=None),
                      dict(recognition={"contrast":"digit"}), dict(actions=[], calls=0),
                      dict(output_ms=0), dict(peak=0), dict(words=0), dict(error="response_timeout"),

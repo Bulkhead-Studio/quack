@@ -106,7 +106,7 @@ python3 tools/quack-dialogue-eval.py --family --prepare --fixtures "$family"
 python3 tools/quack-dialogue-eval.py --family --audit-inputs --fixtures "$family" --asr-dir "$whisper" --json > "$family/input-audit.json"
 ```
 
-4. Declare the target first: `slow`, `misheard`, `unannounced`, `compound`, `clunky`, `wording`, `wrong` or `maintenance`. Only during an authorized provider benchmark, alternate reference and candidate for at least three full trials per model. The comparator rejects runs that did not take turns. Use a fresh evidence directory. Keep every run, including failures. Save the candidate client at `$evidence/quackctl`. Build the reference from a commit whose voice code matches `voice_reference` and whose `voice_replay` matches the candidate's. Set `$ctl` to the matching binary for each `$side` (`reference` or `candidate`). The following runs one trial. A finished build also needs the default corpus: repeat without `--family`.
+4. Declare the target first: `slow`, `misheard`, `unannounced`, `compound`, `clunky`, `wording`, `wrong` or `maintenance`. Only during an authorized provider benchmark, alternate reference and candidate for at least five full trials per model. The comparator rejects runs that did not take turns. Use a fresh evidence directory. Keep every run, including failures. Save the candidate client at `$evidence/quackctl`. Build the reference from a commit whose voice code matches `voice_reference` and whose `voice_replay` matches the candidate's. Set `$ctl` to the matching binary for each `$side` (`reference` or `candidate`). The following runs one trial. A finished build also needs the default corpus: repeat without `--family`.
 
 ```sh
 mkdir -p "$evidence/$model/$side"
