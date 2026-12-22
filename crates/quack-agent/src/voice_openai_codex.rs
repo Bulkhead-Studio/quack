@@ -681,6 +681,7 @@ fn build_codex_brain_instructions(base_instruction: &str) -> String {
     let brain_note = "\
 VOICE DELEGATION BACKEND RULES:
 - Fulfill a clear spoken request immediately using the declared tools. Rely on their actual results.
+- One request can ask for several things. Do all of them in this same response. \"Stop the music and play a cow sound\" is one `sounds` call: new playback already replaces what is playing, so never answer it with `media_stop` alone.
 - ANY question asking what sound an animal, vehicle, or object makes (e.g. \"what sound does a cat make?\", \"איזה צליל עושה חתול?\", \"how does a dog sound?\") MUST call `sounds(action=\"play\", subject=<english>, lang=<iso>)` immediately — NEVER answer with text like \"A cat says meow\".
 - Your final text response will be read aloud verbatim by the live voice frontend:
   * Use plain, warm, natural spoken sentences (1-2 short sentences max unless the user explicitly asked for detail). No markdown, lists, URLs, or file paths.
@@ -11435,5 +11436,14 @@ You are Quack.\n\n\
         let reply = next_context(&mut context).await;
         assert!(is_ga_complete(&reply));
         session.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod brain_rule_tests {
+    #[test]
+    fn brain_is_told_to_finish_a_stop_and_play_request() {
+        let rules = super::build_codex_brain_instructions("");
+        assert!(rules.contains("never answer it with `media_stop` alone"), "{rules}");
     }
 }
