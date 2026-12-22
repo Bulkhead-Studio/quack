@@ -1062,9 +1062,8 @@ final class FlockCoordinator {
             var totalUploaded = 0
             var totalFailed = 0
             for album in saved.linkedAlbums {
-                try Task.checkCancellation()
-                guard unitStore.savedUnits.first(where: { $0.id == saved.id })?.linkedAlbums.contains(album) == true,
-                      unitStore.token(for: saved.id) == ctx.token else { throw CancellationError() }
+                try PhotoKitSyncBridge.checkLink(album, unitId: saved.id, token: ctx.token,
+                                                 repairing: false, store: unitStore)
                 let syncKey = LinkedAlbumSyncKey(unitId: unit.id, albumId: album.id)
                 guard linkedAlbumAutoSync?.beginManualSync(for: syncKey) ?? true else {
                     errorMessage = "Photo sync is already running."
@@ -1095,9 +1094,8 @@ final class FlockCoordinator {
                         self?.activeSyncByUnitId[unit.id] = progress
                     }
                 }
-                try Task.checkCancellation()
-                guard unitStore.savedUnits.first(where: { $0.id == saved.id })?.linkedAlbums.contains(album) == true,
-                      unitStore.token(for: saved.id) == ctx.token else { throw CancellationError() }
+                try PhotoKitSyncBridge.checkLink(album, unitId: saved.id, token: ctx.token,
+                                                 repairing: false, store: unitStore)
                 if summary.failed == 0 {
                     albumSucceeded = true
                     unitStore.updateAlbumSyncStats(unitId: unit.id, albumId: album.id, syncedCount: summary.totalInAlbum)

@@ -34,6 +34,8 @@ extension PhotoKitSyncBridgeTests {
         }
         store.linkAlbum(recovered, to: unit.id)
         try check(recovered)
+        store.updateAlbumSyncStats(unitId: unit.id, albumId: recovered.id, syncedCount: 3)
+        try check(recovered)
         XCTAssertThrowsError(try check(regular))
         XCTAssertThrowsError(try check(recovered, repairing: true))
         store.removeAlbum(albumId: recovered.id, from: unit.id)
@@ -56,5 +58,18 @@ extension PhotoKitSyncBridgeTests {
         let regular = PhotoKitSyncBridge.uploadLimits(for: LinkedAlbum(id: "album", slug: "a", label: "A"))
         XCTAssertEqual(regular.concurrency, 3)
         XCTAssertEqual(regular.timeout, 30)
+    }
+}
+
+extension PhotoKitSyncBridgeTests {
+    func testForgottenUnitStopsBeforePhotoScan() async throws {
+        let album = LinkedAlbum(id: "album", slug: "a", label: "A")
+        let url = try XCTUnwrap(URL(string: "https://quack.example"))
+        do {
+            _ = try await PhotoKitSyncBridge().syncAlbum(
+                album, unitId: UUID().uuidString, baseURL: url, bearerToken: "test"
+            ) { _ in XCTFail("Forgotten unit started a photo scan") }
+            XCTFail("Forgotten unit was accepted")
+        } catch is CancellationError {}
     }
 }

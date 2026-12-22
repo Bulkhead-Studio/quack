@@ -63,7 +63,8 @@ public enum AlbumSyncFlightMode: Equatable, Sendable {
 }
 
 /// Atomic single-flight gate shared across foreground auto-sync, manual sync, and
-/// `BGProcessingTask` for the same `(display, album)` target.
+/// `BGProcessingTask`. Each display locks all photo manifests while indexing
+/// any album. Queue siblings on the phone before starting network timeouts.
 ///
 /// Uses token-checked synchronous `release(key:token:)` (safe inside `defer`) so an older
 /// cancelled flight can never clear a newer flight's ownership, and `.skipIfBusy` checks and
@@ -75,15 +76,15 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var activeTokenByKey: [LinkedAlbumSyncKey: UInt64] = [:]
-    private var waitersByKey: [LinkedAlbumSyncKey: [Waiter]] = [:]
+    private var activeTokenByUnit: [String: UInt64] = [:]
+    private var waitersByUnit: [String: [Waiter]] = [:]
     private var nextId: UInt64 = 0
 
     public init() {}
 
     public func isActive(key: LinkedAlbumSyncKey) -> Bool {
         lock.withLock {
-            activeTokenByKey[key] != nil
+            activeTokenByUnit[key.unitId] != nil
         }
     }
 
@@ -95,10 +96,10 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
 
     private func tryAcquireOrPrepareWait(key: LinkedAlbumSyncKey, mode: AlbumSyncFlightMode) -> AcquireAttempt {
         lock.withLock {
-            if activeTokenByKey[key] == nil {
+            if activeTokenByUnit[key.unitId] == nil {
                 nextId &+= 1
                 let token = nextId
-                activeTokenByKey[key] = token
+                activeTokenByUnit[key.unitId] = token
                 return .acquired(token)
             }
             if mode == .skipIfBusy {
@@ -118,10 +119,10 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
             if Task.isCancelled {
                 return false
             }
-            if activeTokenByKey[key] == nil {
+            if activeTokenByUnit[key.unitId] == nil {
                 return true
             }
-            waitersByKey[key, default: []].append(Waiter(id: waiterId, continuation: continuation))
+            waitersByUnit[key.unitId, default: []].append(Waiter(id: waiterId, continuation: continuation))
             return nil
         }
         if let immediate {
@@ -168,9 +169,9 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
     /// must not leave other waiters parked behind an unowned key.
     public func release(key: LinkedAlbumSyncKey, token: UInt64) {
         let waiters: [Waiter] = lock.withLock {
-            guard activeTokenByKey[key] == token else { return [] }
-            activeTokenByKey.removeValue(forKey: key)
-            return waitersByKey.removeValue(forKey: key) ?? []
+            guard activeTokenByUnit[key.unitId] == token else { return [] }
+            activeTokenByUnit.removeValue(forKey: key.unitId)
+            return waitersByUnit.removeValue(forKey: key.unitId) ?? []
         }
         for waiter in waiters {
             waiter.continuation.resume(returning: true)
@@ -179,12 +180,12 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
 
     private func cancelWaiter(key: LinkedAlbumSyncKey, waiterId: UInt64) {
         let cancelled: CheckedContinuation<Bool, Never>? = lock.withLock {
-            if var queue = waitersByKey[key], let idx = queue.firstIndex(where: { $0.id == waiterId }) {
+            if var queue = waitersByUnit[key.unitId], let idx = queue.firstIndex(where: { $0.id == waiterId }) {
                 let entry = queue.remove(at: idx)
                 if queue.isEmpty {
-                    waitersByKey.removeValue(forKey: key)
+                    waitersByUnit.removeValue(forKey: key.unitId)
                 } else {
-                    waitersByKey[key] = queue
+                    waitersByUnit[key.unitId] = queue
                 }
                 return entry.continuation
             }

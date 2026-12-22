@@ -579,7 +579,7 @@ public actor PhotoKitSyncBridge {
     // MARK: - Incremental Delta & Revocation Sync
 
     /// Foreground (auto or manual) incremental delta sync with atomic single-flight handoff:
-    /// waits for any cancelling or finishing prior flight on the same `(display, album)` target
+    /// waits for any cancelling or finishing prior flight on the same display
     /// before starting, guaranteeing zero overlapping uploads and token-checked release.
     public func syncAlbum(
         _ album: LinkedAlbum,
@@ -604,7 +604,7 @@ public actor PhotoKitSyncBridge {
 
     /// Background (`BGProcessingTask`) atomic single-flight entry: checks and claims ownership
     /// inside one lock turn and returns `nil` immediately if any foreground/manual/background
-    /// sync already owns `(display, album)`.
+    /// sync already owns the display’s photo lock.
     public func syncAlbumIfIdle(
         _ album: LinkedAlbum,
         unitId: String,
@@ -637,7 +637,8 @@ public actor PhotoKitSyncBridge {
         bearerToken: String,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary {
-        try Task.checkCancellation()
+        // This album may have been unlinked while another album held the display.
+        try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: repairManifest != nil)
         progressHandler(
             SyncProgress(
                 albumSlug: album.slug,
@@ -666,6 +667,7 @@ public actor PhotoKitSyncBridge {
         try Task.checkCancellation()
         let localById = Dictionary(localAssets.lazy.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
         let readManifest: @Sendable () async throws -> SyncedAssetsManifest = {
+            try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: repairManifest != nil)
             do {
                 return try await QuackAPIClient.shared.fetchSyncedManifest(
                     baseURL: baseURL, bearerToken: bearerToken, albumSlug: album.slug

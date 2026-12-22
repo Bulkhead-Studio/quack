@@ -448,11 +448,26 @@ struct LinkedAlbumAutoSyncTests {
         #expect(remote == ["first", "new"])
     }
 
+    @Test("Display indexing serializes different albums on one unit without blocking other displays")
+    func displayPhotoLock() async throws {
+        let gate = AlbumSyncFlightGate()
+        let album = LinkedAlbumSyncKey(unitId: "first", albumId: "a")
+        let sibling = LinkedAlbumSyncKey(unitId: "first", albumId: "b")
+        let other = LinkedAlbumSyncKey(unitId: "second", albumId: "a")
+        let token = try #require(await gate.acquire(key: album, mode: .waitForTurn))
+        #expect(await gate.acquire(key: sibling, mode: .skipIfBusy) == nil)
+        let independent = try #require(await gate.acquire(key: other, mode: .skipIfBusy))
+        gate.release(key: other, token: independent)
+        gate.release(key: album, token: token)
+        let next = try #require(await gate.acquire(key: sibling, mode: .skipIfBusy))
+        gate.release(key: sibling, token: next)
+    }
+
     @Test("AlbumSyncFlightGate enforces atomic skipIfBusy for background, serialized foreground handoff, and token-checked release")
     func flightGateAtomicSingleFlightAndCancellationHandoff() async {
         let gate = AlbumSyncFlightGate()
         let keyA = LinkedAlbumSyncKey(unitId: "display", albumId: "family")
-        let keyB = LinkedAlbumSyncKey(unitId: "display", albumId: "family")
+        let keyB = LinkedAlbumSyncKey(unitId: "display", albumId: "sibling")
         let other = LinkedAlbumSyncKey(unitId: "other", albumId: "family")
         #expect(keyA != other)
 
