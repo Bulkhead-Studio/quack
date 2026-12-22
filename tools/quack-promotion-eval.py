@@ -107,10 +107,11 @@ def voice_changes(repo, base, head=None):
 
 
 FUNCTION = re.compile(r"^([ \t]*)(?:pub(?:\([^)\n]*\))? )?(?:async )?fn (\w+)\b(?:[^\n]*(?:\{[^\n]*\}|;)$|.*?^\1\}$)", re.M | re.S)
+CONST_ITEM = re.compile(r"^([ \t]*)(?:pub(?:\([^)\n]*\))? )?(?:const|static) ([A-Z][A-Z0-9_]*)\b[^;]*;", re.M | re.S)
 
 
 def edited_proofs(repo, base, tests):
-    """Known-failing tests whose own code, or a test helper they reach, changed since `base`.
+    """Known-failing tests whose own code, or a test helper/constant they reach, changed since `base`.
 
     WHY: a fix is proven by the replay that failed before it. Relaxing that replay in the same change
     would prove nothing.
@@ -121,7 +122,7 @@ def edited_proofs(repo, base, tests):
         return done.stdout
 
     def helpers(rev):
-        """Test functions by file, then by name."""
+        """Test functions and constants by file, then by name."""
         spec = ["--", "crates/quack", "crates/quack-agent"]
         found = git("grep", "-lE", r"#\[(cfg\(test|cfg\(all\(test|test|tokio::test)", *([rev] if rev else []), *spec)
         names = sorted({line.split(":", 1)[-1] for line in found.splitlines() if line.endswith(".rs")}
@@ -139,10 +140,12 @@ def edited_proofs(repo, base, tests):
                 # A module's own functions are nested one level down.
                 for inner in FUNCTION.finditer(match[0][len(match[1]) + 1:]):
                     functions.setdefault(inner[2], inner[0])
+            for match in CONST_ITEM.finditer(text):
+                functions[match[2]] = functions.get(match[2], "") + match[0]
         return files
 
     def proof(files, test):
-        """Follow calls inside the file first, then to a helper that only one other file of its crate defines."""
+        """Follow calls and constants inside the file first, then in one other file of its crate."""
         name = test.rsplit("::", 1)[-1]
         queue = [(path, name) for path, functions in files.items() if name in functions]
         seen = {}
@@ -151,7 +154,8 @@ def edited_proofs(repo, base, tests):
             if (path, called) in seen:
                 continue
             seen[path, called] = body = files[path][called]
-            for word in set(re.findall(r"\b([a-z_]\w*)\s*\(", body)) - {called}:
+            refs = set(re.findall(r"\b([a-z_]\w*)\s*\(", body)) | set(re.findall(r"\b([A-Z][A-Z0-9_]{1,})\b", body))
+            for word in refs - {called}:
                 homes = [path] if word in files[path] else [
                     p for p, functions in files.items() if word in functions and p.split("/")[1] == path.split("/")[1]]
                 if len(homes) == 1:
@@ -283,11 +287,13 @@ def unrequested(case, turn):
 
 def observe(profile, cases, turns):
     """Reduce one validated run to the facts the verdict needs. Lateness is kept apart from behavior."""
-    run = dict(right=set(), harmed=set(), late=set(), answer_ms={}, wait_ms={"spoken": {}, "silent": {}},
+    run = dict(right=set(), harmed=set(), late=set(), dropped=set(), answer_ms={}, wait_ms={"spoken": {}, "silent": {}},
                failing=Counter(), done=Counter(), due=Counter())
     for ((scene, name, _), case), turn in zip(cases.items(), turns):
         key = f"{profile}/{scene}/{name}"
         dropped = turn["status"] in DROPPED
+        if dropped:
+            run["dropped"].add(key)
         codes = {"transport_error"} if dropped else set(turn["issues"]) | set(turn["projected_issues"])
         if "no_speech" in codes:
             # Silence has no playout, length or language. Count it once, as unannounced.
@@ -302,7 +308,11 @@ def observe(profile, cases, turns):
         run["done"][kind] += finished
         if case.get("call") == "sounds" and case["reply"] == "speech":
             run["due"]["announced"] += 1
-            run["done"]["announced"] += not codes & COMPLAINTS["unannounced"]
+            # A dropped/timed-out sound turn never announced anything and cannot beat a silent one.
+            if dropped:
+                run["failing"]["unannounced"] += 1
+            else:
+                run["done"]["announced"] += not codes & COMPLAINTS["unannounced"]
         for label, found in (("right", right), ("late", right and late), ("harmed", unrequested(case, turn))):
             if found:
                 run[label].add(key)
@@ -468,15 +478,23 @@ def score(reference, candidate, model, client, git_sha, retries=((), ())):
             blockers.add("slower")
         slower += [key for key in shared if beats([run["answer_ms"][key] for run in old],
                                                   [run["answer_ms"][key] for run in new], MARGIN_MS)]
-    # Later runs of one scene decide whether a case that looks lost really is. They never add one.
-    again, asked_at = {}, {}
+    # Later runs of one scene decide whether a case that looks lost really is. They never add one,
+    # never clear a loss via dropped reference runs, and still block on new unrequested actions.
+    again, asked_at, retry_harmed = {}, {}, set()
     for side, runs in zip(("old", "new"), retries):
         for report in runs:
+            require(report["voice_target"] == cand["voice_target"], "retry_wrong_target")
             profile, _, cases, facts = examine(report, ref_id if side == "old" else cand_id, whole=False)
             for scene, name, _ in cases:
                 key = f"{profile}/{scene}/{name}"
-                again.setdefault(key, {"old": [], "new": []})[side].append(key in facts["right"])
+                again.setdefault(key, {"old": [], "new": []})[side].append(
+                    (key in facts["right"], key in facts["dropped"]))
                 asked_at.setdefault(key, {"old": [], "new": []})[side].append(report["started_at"])
+                if side == "new" and key in facts["harmed"]:
+                    if key not in harmed:
+                        harmed.append(key)
+                    retry_harmed.add(key)
+                    cand["unrequested"] += 1
     cleared = []
     for key in list(lost):
         tries = again.get(key)
@@ -484,7 +502,10 @@ def score(reference, candidate, model, client, git_sha, retries=((), ())):
             continue
         require(len(tries["old"]) == len(tries["new"]) >= RETRIES, "insufficient_retries")
         require(took_turns(asked_at[key]["old"], asked_at[key]["new"]), "retries_did_not_alternate")
-        if (sum(tries["old"]) - sum(tries["new"])) / len(tries["old"]) < RETRIES_LOST / RETRIES:
+        old_valid = [ok for ok, dropped in tries["old"] if not dropped]
+        if (key not in retry_harmed and len(old_valid) >= RETRIES
+                and (sum(old_valid) / len(old_valid)
+                     - sum(ok for ok, _ in tries["new"]) / len(tries["new"])) < RETRIES_LOST / RETRIES):
             lost.remove(key)
             cleared.append(key)
     if lost:
@@ -659,11 +680,34 @@ def self_test():
         settled = again(retried(old_right, new_right), *shaken)
         check.assertEqual(settled[verdict], ["family/digit-he/digit"], (old_right, new_right))
         check.assertEqual("lost_case" in settled["canary"]["blockers"], verdict == "lost")
-    # Retries of a healthy case prove nothing, and too few or lopsided retries clear nothing.
+    # Retries of a healthy case prove nothing, and too few, lopsided, wrong-target, dropped, or harmful retries clear nothing.
     check.assertEqual(again(retried(10, 0), *partial)["lost"], [])
     for tries, error in ((retried(9, 9, tries=9), "insufficient_retries"), (retried(9, 9, start=99), "did_not_alternate")):
         with check.assertRaisesRegex(InvalidEvidence, error):
             again(tries, *shaken)
+    wrong_target_old, wrong_target_new = retried(9, 9)
+    with check.assertRaisesRegex(InvalidEvidence, "retry_wrong_target"):
+        again((wrong_target_old, [dict(wrong_target_new[0], voice_target="maintenance"), *wrong_target_new[1:]]), *shaken)
+    # Timeouts on reference cannot clear a lost case, and an unrequested action in retries blocks the canary.
+    dropped_old, failed_new = retried(2, 0)
+    for run in dropped_old[2:]:
+        run["turns"][0] = dict(scene="digit-he", id="digit", lang="he", status="timeout")
+        run["counts"], run["status"] = {"timeout": 1}, "fail"
+    settled_drop = again((dropped_old, failed_new), *shaken)
+    check.assertEqual(settled_drop["lost"], ["family/digit-he/digit"])
+    check.assertIn("lost_case", settled_drop["canary"]["blockers"])
+    harm_old, harm_new = retried(9, 9)
+    harm_case = benchmark("family")[2][("digit-he", "digit", "he")]
+    harm_new[-1]["turns"][0] = dict(graded_turn(harm_case, "he", stray), scene="digit-he", id="digit", lang="he")
+    harm_new[-1]["counts"], harm_new[-1]["status"] = {"failed": 1}, "fail"
+    settled_harm = again((harm_old, harm_new), *shaken)
+    check.assertEqual(settled_harm["lost"], ["family/digit-he/digit"])
+    check.assertEqual(settled_harm["harmed"], ["family/digit-he/digit"])
+    check.assertTrue({"lost_case", "new_unrequested_action"} <= set(settled_harm["canary"]["blockers"]))
+    # Replacing silent cow turns with timeouts is never an announcement improvement.
+    timed_out_cow = against([("cow-he", every, mute)], ("cow-he", every, "timeout"))
+    check.assertNotIn("unannounced", timed_out_cow["canary"]["improved"])
+    check.assertLess(timed_out_cow["candidate"]["completion"]["family"]["announced"], 1.0)
     # A first late announcement is progress over silence.
     check.assertEqual(against([("cow", every, mute)], ("cow", every, slow))["canary"],
                       dict(improved=["unannounced"], blockers=[]))
@@ -842,7 +886,7 @@ def self_test():
 
         # A replay proves a fix only if nobody relaxed it, or a helper it calls, in the same change.
         suite, lib = "crates/quack/tests/loop.rs", "crates/quack/src/quack_bridge/media.rs"
-        replay = ("#[test]\nfn announces_first() {\n    let app = boot();\n    assert!(spoken(&app));\n}\n"
+        replay = ("const WAIT_MS: u64 = 4_000;\n#[test]\nfn announces_first() {\n    let app = boot();\n    assert!(spoken(&app) && WAIT_MS > 0);\n}\n"
                   "fn spoken(app: &App) -> bool {\n    app.heard > 3\n}\n#[test]\nfn other() {\n    boot();\n}\n")
         unit = ("fn play() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn stops() {\n        check_silence();\n    }\n"
                 "    fn check_silence() {\n        assert!(quiet());\n    }\n}\n")
@@ -857,6 +901,7 @@ def self_test():
         check.assertEqual(edited_proofs(repo, recorded, proofs), [])
         for name, text, edited in (
             (suite, replay.replace("app.heard > 3", "true"), proofs[:1]),
+            (suite, replay.replace("4_000", "40_000"), proofs[:1]),
             (suite, replay.replace("    let app = boot();\n", "    return;\n    let app = boot();\n"), proofs[:1]),
             (suite, replay.replace("fn announces_first", "fn announces"), proofs[:1]),
             ("crates/quack/tests/common.rs", boot.replace("App::new()", "App::quiet()"), proofs[:1]),

@@ -5,7 +5,8 @@
 real Quack appliance (AEC3, Wake, Bridge, Sound Packs, Music, Timers, UI) -> 0 dB virtual speaker ->
 independent local Whisper grading.
 
-Never plays audio on a physical speaker. Never uploads household or private holdout audio.
+Never plays audio on a physical speaker. Never uploads real household recordings; synthetic
+holdout audio requires explicit `--allow-holdout-live` before reaching a live cloud provider.
 """
 
 from __future__ import annotations
@@ -758,8 +759,9 @@ def valid_announcement_tokens(subject: str, lang: str, tokens: list[str]) -> boo
     part = D["presented_part"](lang, tokens)
     if set(part) & D["NOT_AN_INTRO"][lang]:
         return False
+    title = HE_TITLES.get(subject) if lang == "he" else None
     return names_only_subject(subject, lang, part) or (
-        lang == "he" and D["sounds_like_here_is"](HE_TITLES[subject], tokens))
+        title is not None and D["sounds_like_here_is"](title, tokens))
 
 
 def _voice_intervals(events: list[dict], lo_ms: int, hi_ms: int) -> list[tuple[int, int]]:
@@ -1068,7 +1070,10 @@ def grade_run(spec_path: Path, fixtures_dir: Path, out_dir: Path, asr_dir: Path 
 
 def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str,
             packs_dir: Path, auth_state: Path | None, asr_dir: Path | None,
-            scene_filter: list[str] | None, parallel: int, redact: bool) -> dict:
+            scene_filter: list[str] | None, parallel: int, redact: bool,
+            allow_holdout_live: bool = False) -> dict:
+    if redact and provider != "stand_in" and not allow_holdout_live:
+        raise ValueError("refusing to send redacted holdout audio to a live cloud provider without --allow-holdout-live")
     spec, manifest = verify_manifest(spec_path, fixtures_dir)
     if provider != "stand_in":
         if parallel > 1:
@@ -1157,8 +1162,12 @@ def self_test() -> dict:
         ("horse", "he", "אינסוס", True),
         ("horse", "he", "הנה כוס", False),
         ("duck", "he", "הנה ברז", False),
+        ("violin", "he", "הנה כינור", False),
     ):
         tc.assertEqual(valid_announcement_tokens(subj, lang, D["words"](phrase)), ok, (subj, lang, phrase))
+    with tc.assertRaisesRegex(ValueError, "allow-holdout-live"):
+        run_lab(DEFAULT_SPEC, Path("/nonexistent"), Path("/nonexistent"), provider="openai_codex",
+                packs_dir=DEFAULT_PACKS, auth_state=None, asr_dir=None, scene_filter=None, parallel=1, redact=True)
     for phrases, lang, heard, ok in (
         (["seven", "7"], "en", "Seven. That's it.", True),
         (["seven", "7"], "en", "Here's a cow", False),
@@ -1332,6 +1341,8 @@ def main() -> int:
     ap.add_argument("--scene", action="append", help="Restrict --run to specific scene ID(s)")
     ap.add_argument("--parallel", type=int, default=2, help="Parallel scenes for stand_in (live forces 1)")
     ap.add_argument("--redact-holdout", action="store_true", help="Redact phrases/transcripts/voices for private holdout")
+    ap.add_argument("--allow-holdout-live", action="store_true",
+                    help="Explicit opt-in required to send synthetic holdout audio to live cloud providers")
     ap.add_argument("--json", action="store_true", help="Emit strict JSON")
     args = ap.parse_args()
 
@@ -1352,7 +1363,8 @@ def main() -> int:
             ap.error("--run requires --fixtures and --out")
         res = run_lab(args.spec, args.fixtures, args.out, provider=args.provider,
                       packs_dir=args.packs_dir, auth_state=args.auth_state, asr_dir=args.asr_dir,
-                      scene_filter=args.scene, parallel=args.parallel, redact=args.redact_holdout)
+                      scene_filter=args.scene, parallel=args.parallel, redact=args.redact_holdout,
+                      allow_holdout_live=args.allow_holdout_live)
     elif args.grade:
         if not args.fixtures or not args.out:
             ap.error("--grade requires --fixtures and --out")

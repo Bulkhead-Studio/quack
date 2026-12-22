@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import json.decoder
 import json.encoder
@@ -3127,10 +3128,15 @@ def compare_metrics_against_baseline(
     return deltas, regressions
 
 
-def write_eval_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
+def write_eval_receipt(
+    receipt_path: Path, payload: dict[str, Any], *, baseline_path: Path = DEFAULT_BASELINE_PATH
+) -> Path:
     """Write a SHA-stamped release eval receipt for deploy-unit01.sh verification."""
     if payload["gate"] != "release" or payload.get("stochastic_rates"):
         raise ValueError("Only an offline release can issue a deployment receipt")
+    if baseline_path.resolve() != DEFAULT_BASELINE_PATH.resolve():
+        raise ValueError("Deployment receipts require the canonical eval/baseline.json")
+    baseline_file_sha256 = hashlib.sha256(baseline_path.read_bytes()).hexdigest()
     receipt = {
         "schema_version": 4,
         "mode": "offline",
@@ -3138,6 +3144,7 @@ def write_eval_receipt(receipt_path: Path, payload: dict[str, Any]) -> Path:
         "status": payload["status"],
         "git_sha": payload["git_sha"],
         "baseline_sha": payload["baseline_sha"],
+        "baseline_file_sha256": baseline_file_sha256,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hard_failures": payload["hard_failures"],
         "checks": {g["id"]: g["status"] for g in payload["gates"]},
@@ -6057,13 +6064,35 @@ esac""",
             )
             return 1
 
-        # An optional evaluation can never replace a valid release receipt.
+        # An optional evaluation or substitute baseline can never produce a deployment receipt.
         try:
             write_eval_receipt(Path(btd) / "receipt.json", {"gate": "live"})
         except ValueError:
             pass
         else:
             raise AssertionError("live trial produced a release receipt")
+        fake_baseline = Path(btd) / "fake-baseline.json"
+        fake_baseline.write_text(DEFAULT_BASELINE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+        try:
+            write_eval_receipt(
+                Path(btd) / "receipt.json",
+                {"gate": "release", "status": "pass", "git_sha": "a" * 12, "baseline_sha": "55ea2ae",
+                 "hard_failures": [], "gates": [], "deltas_vs_baseline": {}},
+                baseline_path=fake_baseline,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("substitute baseline produced a release receipt")
+        good_receipt = write_eval_receipt(
+            Path(btd) / "good-receipt.json",
+            {"gate": "release", "status": "pass", "git_sha": "a" * 12, "baseline_sha": "55ea2ae",
+             "hard_failures": [], "gates": [], "deltas_vs_baseline": {}},
+        )
+        if json.loads(good_receipt.read_text(encoding="utf-8")).get("baseline_file_sha256") != hashlib.sha256(
+            DEFAULT_BASELINE_PATH.read_bytes()
+        ).hexdigest():
+            raise AssertionError("release receipt missing canonical baseline_file_sha256")
 
         # Preflight missing Gemini API key must fail fast with 0 subprocess calls
         calls_missing = 0
@@ -6846,6 +6875,8 @@ def main() -> int:
         parser.error("--voice-evidence and --voice-target require --gate household or release")
     if args.write_receipt and args.gate != "release":
         parser.error("Only --gate release writes deployment receipts")
+    if args.gate == "release" and args.baseline.resolve() != DEFAULT_BASELINE_PATH.resolve():
+        parser.error("--gate release requires the canonical eval/baseline.json")
     if args.trials is not None and (args.gate != "live" or args.trials < 1):
         parser.error("--trials requires --gate live and a positive count")
     if args.gate in ("release", "household", "regressions") or args.scope == "voice":
@@ -7118,7 +7149,7 @@ def main() -> int:
 
     receipt_target = args.write_receipt or (DEFAULT_RECEIPT_PATH if args.gate == "release" else None)
     if receipt_target is not None:
-        write_eval_receipt(receipt_target, scorecard)
+        write_eval_receipt(receipt_target, scorecard, baseline_path=args.baseline)
 
     if args.json:
         print(_dumps_strict_json(scorecard, indent=2))

@@ -339,11 +339,42 @@ pub(crate) struct InFlightTool {
     pub(crate) handle: tokio::task::JoinHandle<()>,
 }
 
-/// "Stop the music" leaves nothing to play. "Stop the music and play a cow" asks for both.
-/// Until the last word is in, assume only the stop.
+/// "Stop" or "Stop the music" leaves nothing to play. "Stop the music and play a cow" asks for
+/// both. Until the last word is in, assume only the stop.
 fn only_asks_to_stop(heard: &str, finalized: bool) -> bool {
-    use quack_agent::voice::spoken::{Transport, transport};
-    !finalized || heard.trim().is_empty() || transport(heard) == Some(Transport::Stop)
+    use quack_agent::voice::spoken::{Transport, key, transport};
+    if !finalized || heard.trim().is_empty() || transport(heard) == Some(Transport::Stop) {
+        return true;
+    }
+    let normalized = key(heard);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let mut slice = words.as_slice();
+    slice = match slice {
+        ["hey" | "ok" | "okay", "quack", rest @ ..]
+        | ["quack", rest @ ..]
+        | ["היי", "קוואק", rest @ ..]
+        | ["קוואק", rest @ ..]
+        | ["привет", "кряк", rest @ ..]
+        | ["кряк", rest @ ..] => rest,
+        _ => slice,
+    };
+    slice = match slice {
+        ["please" | "בבקשה" | "пожалуйста", rest @ ..] => rest,
+        _ => slice,
+    };
+    slice = match slice {
+        [rest @ .., "please" | "בבקשה" | "пожалуйста"] => rest,
+        _ => slice,
+    };
+    matches!(
+        slice,
+        ["stop" | "quiet" | "silence" | "enough" | "hush"]
+            | ["stop", "it" | "now" | "playing"]
+            | ["shut", "up"]
+            | ["עצור" | "תעצור" | "תפסיק" | "תפסיקי" | "די" | "שקט" | "מספיק"]
+            | ["תפסיק", "את", "זה"]
+            | ["стоп" | "хватит" | "тихо" | "останови" | "остановись" | "выключи" | "замолчи"]
+    )
 }
 
 fn is_superseded_by_media_stop(canonical_tool: &str, canonical_args: &Value) -> bool {
@@ -4233,6 +4264,9 @@ impl QuackApplianceController {
             // The words that introduce `pending_sound`, and the recording they were last asked for.
             let mut sound_introduction = String::new();
             let mut reintroduced_sound: Option<u64> = None;
+            // Tracks unblocked voice audio played in the current turn; cleared if `discard_tool_speech!`
+            // aborts rejected tool-syntax audio so aborted speech never authorizes a pending Sound Pack.
+            let mut sound_announced_audio = false;
             // WHY: ChatGPT streams speech in real time. When the model ends the conversation in the
             // middle of its own sentence, the rest is still on its way and is not a repetition.
             const SAME_REPLY_GAP: Duration = Duration::from_millis(300);
@@ -4363,6 +4397,7 @@ impl QuackApplianceController {
                         let pcm = $bytes;
                         if !pcm.is_empty() {
                             reply_audio_at = Some(Instant::now());
+                            sound_announced_audio = true;
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 abort_active_voice_playback(
                                     &mut audio_drain_task, &mut audio_drain_rx,
@@ -4410,6 +4445,7 @@ impl QuackApplianceController {
                                 &mut audio_drain_task, &mut audio_drain_rx, &mut audio_feeder, &stream_bg,
                             );
                         }
+                        sound_announced_audio = false;
                         if !answer.is_empty() {
                             answer.clear();
                             dialogue(DialogueUpdate::Answer(String::new()));
@@ -7550,6 +7586,7 @@ impl QuackApplianceController {
                             silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
                             finishing_reply = false;
+                            sound_announced_audio = false;
                             suppress_post_tool_chime_audio = false;
                             suppress_post_tool_noise_output = false;
                             post_tool_output_suppressed = false;
@@ -7725,7 +7762,7 @@ impl QuackApplianceController {
                             let mut unannounced = false;
                             if let Some(id) = pending_sound
                                 && in_flight_tools.is_empty()
-                                && timer.trace.first_audio_ms.is_none()
+                                && !sound_announced_audio
                             {
                                 if reintroduced_sound != Some(id)
                                     && !cancel_bg.load(Ordering::Acquire)
@@ -7946,6 +7983,7 @@ impl QuackApplianceController {
                             silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
                             finishing_reply = false;
+                            sound_announced_audio = false;
                             suppress_post_tool_action_audio = false;
                             let turn_had_action_launch =
                                 std::mem::take(&mut turn_had_clean_action_launch);
@@ -13292,6 +13330,26 @@ mod capture_tests {
     #[test]
     fn household_contract_cow_replaces_music() {
         household_replay::replay_sound_request(household_replay::SoundRequest::CowReplacesMusic);
+    }
+
+    #[test]
+    fn only_asks_to_stop_recognizes_bare_stop_and_allows_compound() {
+        for stop in [
+            "Stop", "Stop!", "Hey Quack, stop please", "stop playing", "quiet",
+            "Stop the music", "עצור", "תפסיק", "די", "תעצור את המוזיקה",
+            "Стоп", "Хватит", "Останови музыку", "",
+        ] {
+            assert!(only_asks_to_stop(stop, true), "expected stop-only: {stop:?}");
+        }
+        assert!(only_asks_to_stop("Stop the music and play a cow", false));
+        for compound in [
+            "Stop the music and play a cow",
+            "תעצור את המוזיקה ותשמיע לי קול של פרה",
+            "Останови музыку и включи звук коровы",
+            "Play a cow sound",
+        ] {
+            assert!(!only_asks_to_stop(compound, true), "expected compound/play: {compound:?}");
+        }
     }
 
     #[cfg(all(feature = "qa", feature = "fbdev"))]
