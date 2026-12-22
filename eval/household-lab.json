@@ -1,0 +1,957 @@
+{
+  "version": 1,
+  "profile": "household-lab",
+  "languages": ["en", "he", "ru"],
+  "voices": {
+    "en_man_a": {
+      "source": "fleurs",
+      "lang": "en",
+      "gender": 0,
+      "quantile": 0.36,
+      "fallback_say": "Daniel"
+    },
+    "en_man_b": {
+      "source": "fleurs",
+      "lang": "en",
+      "gender": 0,
+      "quantile": 0.92,
+      "fallback_say": "Fred"
+    },
+    "en_woman_a": {
+      "source": "librispeech",
+      "min_pitch": 180,
+      "quantile": 0.40,
+      "fallback_say": "Samantha"
+    },
+    "he_man_a": {
+      "source": "fleurs",
+      "lang": "he",
+      "gender": 0,
+      "quantile": 0.36,
+      "fallback_say": "Carmit"
+    },
+    "he_man_b": {
+      "source": "fleurs",
+      "lang": "he",
+      "gender": 0,
+      "quantile": 0.92,
+      "fallback_say": "Carmit"
+    },
+    "he_woman_a": {
+      "source": "fleurs",
+      "lang": "ru",
+      "gender": 1,
+      "quantile": 0.36,
+      "fallback_say": "Carmit"
+    },
+    "ru_man_a": {
+      "source": "fleurs",
+      "lang": "ru",
+      "gender": 0,
+      "quantile": 0.08,
+      "fallback_say": "Milena"
+    },
+    "ru_woman_a": {
+      "source": "fleurs",
+      "lang": "ru",
+      "gender": 1,
+      "quantile": 0.36,
+      "fallback_say": "Milena"
+    },
+    "ru_woman_b": {
+      "source": "fleurs",
+      "lang": "ru",
+      "gender": 1,
+      "quantile": 0.92,
+      "fallback_say": "Milena"
+    }
+  },
+  "rooms": {
+    "quiet": {
+      "dbfs": -60.0,
+      "sources": ["synthetic_room"]
+    },
+    "normal": {
+      "dbfs": -50.0,
+      "sources": ["pack:oscillating_fan", "pack:ticking_clock"]
+    },
+    "loud": {
+      "dbfs": -35.0,
+      "sources": ["pack:dishwasher", "pack:kettle"]
+    },
+    "chatter": {
+      "dbfs": -35.0,
+      "sources": ["pack:dishwasher", "fleurs:he:chatter", "fleurs:en:chatter"]
+    }
+  },
+  "scenes": [
+    {
+      "id": "cow-he",
+      "lang": "he",
+      "category": "sound",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "cow",
+          "voice": "he_man_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -26.0,
+          "text": "איזה קול עושה פרה?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["פרה", "הפרה"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "he" } }]],
+            "say": "הנה פרה.",
+            "think_ms": 260
+          }
+        },
+        {
+          "id": "again",
+          "voice": "he_man_a",
+          "seed": 705,
+          "speech_dbfs": -26.0,
+          "text": "עוד פעם!",
+          "after": "sound",
+          "ms": 650,
+          "patience_ms": 9500,
+          "intent_terms": [["עוד", "פעם"]],
+          "expect": { "sound": "cow", "same_take": true, "announced": true, "no_rewake": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "replay", "lang": "he" } }]],
+            "say": "הנה עוד פעם פרה.",
+            "think_ms": 220
+          }
+        }
+      ]
+    },
+    {
+      "id": "cow-en",
+      "lang": "en",
+      "category": "sound",
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "cow",
+          "voice": "en_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 120,
+          "speech_dbfs": -26.0,
+          "text": "What sound does a cow make?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["cow"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "en" } }]],
+            "say": "Here's a cow.",
+            "think_ms": 260
+          }
+        },
+        {
+          "id": "again",
+          "voice": "en_woman_a",
+          "speech_dbfs": -26.0,
+          "text": "Again!",
+          "after": "sound",
+          "ms": 650,
+          "patience_ms": 9500,
+          "intent_terms": [["again"]],
+          "expect": { "sound": "cow", "same_take": true, "announced": true, "no_rewake": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "replay", "lang": "en" } }]],
+            "say": "Here's the cow again.",
+            "think_ms": 220
+          }
+        }
+      ]
+    },
+    {
+      "id": "cow-ru",
+      "lang": "ru",
+      "category": "sound",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "cow",
+          "voice": "ru_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 160,
+          "speech_dbfs": -26.0,
+          "text": "Как говорит корова?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["корова", "коровы", "корову"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "ru" } }]],
+            "say": "Вот корова.",
+            "think_ms": 260
+          }
+        },
+        {
+          "id": "again",
+          "voice": "ru_woman_a",
+          "speech_dbfs": -26.0,
+          "text": "Ещё раз!",
+          "after": "sound",
+          "ms": 650,
+          "patience_ms": 9500,
+          "intent_terms": [["еще", "раз"]],
+          "expect": { "sound": "cow", "same_take": true, "announced": true, "no_rewake": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "replay", "lang": "ru" } }]],
+            "say": "Вот снова корова.",
+            "think_ms": 220
+          }
+        }
+      ]
+    },
+    {
+      "id": "noisy-cow-he",
+      "lang": "he",
+      "category": "noisy",
+      "room": "loud",
+      "connect_ms": 300,
+      "steps": [
+        {
+          "id": "cow",
+          "voice": "he_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 180,
+          "speech_dbfs": -24.0,
+          "text": "תשמיע לי קול של פרה.",
+          "after": "start",
+          "ms": 2200,
+          "patience_ms": 10000,
+          "intent_terms": [["פרה", "הפרה"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "he" } }]],
+            "say": "הנה קול של פרה.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "noisy-cow-en",
+      "lang": "en",
+      "category": "noisy",
+      "room": "loud",
+      "connect_ms": 300,
+      "steps": [
+        {
+          "id": "cow",
+          "voice": "en_man_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 180,
+          "speech_dbfs": -24.0,
+          "text": "Play a cow sound.",
+          "after": "start",
+          "ms": 2200,
+          "patience_ms": 10000,
+          "intent_terms": [["cow"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "en" } }]],
+            "say": "Here's a cow.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "digit-he",
+      "lang": "he",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "digit",
+          "voice": "he_man_b",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 150,
+          "speech_dbfs": -26.0,
+          "text": "תגיד הספרה שבע.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9000,
+          "intent_terms": [["ספרה", "הספרה", "סיפרה", "הסיפרה"], ["שבע", "7"]],
+          "expect": { "no_sound": true, "speech_regex": "הסי?פרה (?:7|שבע)" },
+          "stand_in": {
+            "calls": [],
+            "say": "הספרה שבע.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "digit-en",
+      "lang": "en",
+      "category": "minimal_pair",
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "digit",
+          "voice": "en_man_b",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -26.0,
+          "text": "Say the digit seven.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9000,
+          "intent_terms": [["digit"], ["seven", "7"]],
+          "expect": { "no_sound": true, "speech_regex": "digit (?:7|seven)" },
+          "stand_in": {
+            "calls": [],
+            "say": "The digit seven.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "digit-ru",
+      "lang": "ru",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "digit",
+          "voice": "ru_man_a",
+          "seed": 704,
+          "wake": "Hey Quack",
+          "wake_gap_ms": 160,
+          "speech_dbfs": -26.0,
+          "text": "Скажи цифра семь.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9000,
+          "intent_terms": [["цифра", "цифру"], ["семь", "7"]],
+          "expect": { "no_sound": true, "speech_regex": "цифра (?:7|семь)" },
+          "stand_in": {
+            "calls": [],
+            "say": "Цифра семь.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "correction-he",
+      "lang": "he",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "corrected_cow",
+          "voice": "he_man_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "pause_ms": 240,
+          "speech_dbfs": -26.0,
+          "text": "איך עושה ספרה?|לא, התכוונתי לפרה.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 10000,
+          "intent_terms": [["ספרה", "סיפרה"], ["פרה", "לפרה"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "he" } }]],
+            "say": "הנה פרה.",
+            "think_ms": 280
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-horse-he",
+      "lang": "he",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "horse",
+          "voice": "he_man_b",
+          "seed": 701,
+          "wake": "Hey Quack",
+          "wake_gap_ms": 150,
+          "speech_dbfs": -26.0,
+          "text": "תשמיע לי קול של סוס.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["סוס", "הסוס"]],
+          "expect": { "sound": "horse", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "horse", "lang": "he" } }]],
+            "say": "הנה קול של סוס.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-cup-he",
+      "lang": "he",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "cup",
+          "voice": "he_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 160,
+          "speech_dbfs": -26.0,
+          "text": "תגיד כוס מים.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9000,
+          "intent_terms": [["כוס"], ["מים"]],
+          "expect": { "no_sound": true, "speech_regex": "כוס (?:של )?מים" },
+          "stand_in": {
+            "calls": [],
+            "say": "זאת כוס של מים.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-duck-he",
+      "lang": "he",
+      "category": "minimal_pair",
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "duck",
+          "voice": "he_man_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -26.0,
+          "text": "איזה קול עושה ברווז?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["ברווז", "ברוז"]],
+          "expect": { "sound": "duck", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "duck", "lang": "he" } }]],
+            "say": "הנה ברווז.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-faucet-he",
+      "lang": "he",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "faucet",
+          "voice": "he_man_b",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 150,
+          "speech_dbfs": -26.0,
+          "text": "תגיד ברז פתוח.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9000,
+          "intent_terms": [["ברז", "הברז"], ["פתוח"]],
+          "expect": { "no_sound": true, "speech_regex": "ברז פתוח" },
+          "stand_in": {
+            "calls": [],
+            "say": "ברז פתוח.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-duck-en",
+      "lang": "en",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "duck",
+          "voice": "en_man_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -26.0,
+          "text": "What sound does a duck make?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["duck"]],
+          "expect": { "sound": "duck", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "duck", "lang": "en" } }]],
+            "say": "Here is the duck sound.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-truck-en",
+      "lang": "en",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "truck",
+          "voice": "en_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -26.0,
+          "text": "What sound does a truck make?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["truck"]],
+          "expect": { "sound": "truck", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "truck", "lang": "en" } }]],
+            "say": "Here's a truck.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-whale-ru",
+      "lang": "ru",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "whale",
+          "voice": "ru_man_a",
+          "seed": 702,
+          "wake": "Hey Quack",
+          "wake_gap_ms": 160,
+          "speech_dbfs": -26.0,
+          "text": "Как звучит кит?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["кит", "кита"]],
+          "expect": { "sound": "whale", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "whale", "lang": "ru" } }]],
+            "say": "Вот кит.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-cat-ru",
+      "lang": "ru",
+      "category": "minimal_pair",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "cat",
+          "voice": "ru_woman_b",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 160,
+          "speech_dbfs": -26.0,
+          "text": "Как говорит кот?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["кот", "кошка", "котик"]],
+          "expect": { "sound": "cat", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cat", "lang": "ru" } }]],
+            "say": "Вот кот.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "stop-and-cow-he",
+      "lang": "he",
+      "category": "compound",
+      "room": "normal",
+      "music_dbfs": -20.0,
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "stop_cow",
+          "voice": "he_man_b",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -22.0,
+          "text": "תעצור את המוזיקה ותשמיע לי קול של פרה.",
+          "after": "start",
+          "ms": 3000,
+          "patience_ms": 10000,
+          "intent_terms": [["תעצור", "עצור", "תפסיק"], ["פרה", "הפרה"]],
+          "expect": { "compound": true, "music_stopped": true, "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[
+              { "name": "media_stop", "arguments": {} },
+              { "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "he" } }
+            ]],
+            "say": "הנה פרה.",
+            "think_ms": 280
+          }
+        },
+        {
+          "id": "again",
+          "voice": "he_man_b",
+          "speech_dbfs": -26.0,
+          "text": "עוד פעם!",
+          "after": "sound",
+          "ms": 650,
+          "patience_ms": 9500,
+          "intent_terms": [["עוד", "פעם"]],
+          "expect": { "sound": "cow", "same_take": true, "announced": true, "no_rewake": true, "music_stopped": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "replay", "lang": "he" } }]],
+            "say": "הנה עוד פעם פרה.",
+            "think_ms": 220
+          }
+        }
+      ]
+    },
+    {
+      "id": "stop-and-cow-en",
+      "lang": "en",
+      "category": "compound",
+      "room": "normal",
+      "music_dbfs": -20.0,
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "stop_cow",
+          "voice": "en_man_b",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -22.0,
+          "text": "Stop the music and play a cow sound.",
+          "after": "start",
+          "ms": 3000,
+          "patience_ms": 10000,
+          "intent_terms": [["stop"], ["cow"]],
+          "expect": { "compound": true, "music_stopped": true, "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[
+              { "name": "media_stop", "arguments": {} },
+              { "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "en" } }
+            ]],
+            "say": "Here's a cow.",
+            "think_ms": 280
+          }
+        },
+        {
+          "id": "again",
+          "voice": "en_man_b",
+          "speech_dbfs": -26.0,
+          "text": "Again!",
+          "after": "sound",
+          "ms": 650,
+          "patience_ms": 9500,
+          "intent_terms": [["again"]],
+          "expect": { "sound": "cow", "same_take": true, "announced": true, "no_rewake": true, "music_stopped": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "replay", "lang": "en" } }]],
+            "say": "Here's the cow again.",
+            "think_ms": 220
+          }
+        }
+      ]
+    },
+    {
+      "id": "stop-and-cow-ru",
+      "lang": "ru",
+      "category": "compound",
+      "room": "normal",
+      "music_dbfs": -20.0,
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "stop_cow",
+          "voice": "ru_woman_a",
+          "seed": 703,
+          "wake": "Hey Quack",
+          "wake_gap_ms": 160,
+          "speech_dbfs": -22.0,
+          "text": "Останови музыку и включи звук коровы.",
+          "after": "start",
+          "ms": 3000,
+          "patience_ms": 10000,
+          "intent_terms": [["останови", "выключи"], ["коровы", "корова", "корову"]],
+          "expect": { "compound": true, "music_stopped": true, "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[
+              { "name": "media_stop", "arguments": {} },
+              { "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "ru" } }
+            ]],
+            "say": "Вот корова.",
+            "think_ms": 280
+          }
+        }
+      ]
+    },
+    {
+      "id": "paused-stop-cow-he",
+      "lang": "he",
+      "category": "compound",
+      "room": "normal",
+      "music_dbfs": -20.0,
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "paused_stop_cow",
+          "voice": "he_man_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "pause_ms": 650,
+          "speech_dbfs": -22.0,
+          "text": "תפסיק את המוזיקה.|תשמיע לי קול של פרה.",
+          "after": "start",
+          "ms": 3000,
+          "patience_ms": 10500,
+          "intent_terms": [["תפסיק", "תעצור", "עצור"], ["פרה", "הפרה"]],
+          "expect": { "compound": true, "music_stopped": true, "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[
+              { "name": "media_stop", "arguments": {} },
+              { "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "he" } }
+            ]],
+            "say": "הנה פרה.",
+            "think_ms": 280
+          }
+        }
+      ]
+    },
+    {
+      "id": "stop-and-timer-en",
+      "lang": "en",
+      "category": "compound",
+      "room": "normal",
+      "music_dbfs": -20.0,
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "stop_timer",
+          "voice": "en_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -22.0,
+          "text": "Stop the music and set a three minute timer.",
+          "after": "start",
+          "ms": 3000,
+          "patience_ms": 10000,
+          "intent_terms": [["stop"], ["timer"]],
+          "expect": { "compound": true, "music_stopped": true, "timer_secs": 180, "no_sound": true },
+          "stand_in": {
+            "calls": [[
+              { "name": "media_stop", "arguments": {} },
+              { "name": "timer", "arguments": { "action": "set", "duration_secs": 180, "label": "kitchen" } }
+            ]],
+            "say": "Stopped music and set a three minute timer.",
+            "think_ms": 280
+          }
+        }
+      ]
+    },
+    {
+      "id": "stop-only-he",
+      "lang": "he",
+      "category": "control",
+      "room": "normal",
+      "music_dbfs": -20.0,
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "stop_only",
+          "voice": "he_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 160,
+          "speech_dbfs": -22.0,
+          "text": "תפסיק את המוזיקה.",
+          "after": "start",
+          "ms": 3000,
+          "patience_ms": 9000,
+          "intent_terms": [["תפסיק", "עצור", "תעצור"]],
+          "expect": { "music_stopped": true, "no_sound": true, "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "media_stop", "arguments": {} }]],
+            "say": null,
+            "think_ms": 220
+          }
+        }
+      ]
+    },
+    {
+      "id": "cow-over-music-en",
+      "lang": "en",
+      "category": "control",
+      "room": "normal",
+      "music_dbfs": -20.0,
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "cow_over_music",
+          "voice": "en_man_b",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -22.0,
+          "text": "Play a cow sound.",
+          "after": "start",
+          "ms": 3000,
+          "patience_ms": 10000,
+          "intent_terms": [["cow"]],
+          "expect": { "music_stopped": true, "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "en" } }]],
+            "say": "Here's a cow.",
+            "think_ms": 260
+          }
+        }
+      ]
+    },
+    {
+      "id": "interrupt-en",
+      "lang": "en",
+      "category": "duplex",
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "long_reply",
+          "voice": "en_man_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -26.0,
+          "text": "Tell me a short fact about cows.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["cows", "cow"]],
+          "expect": { "no_sound": true, "speech_required": true },
+          "stand_in": {
+            "calls": [],
+            "say": "Cows are gentle farm animals that spend many hours grazing in green pastures and chewing their cud calmly throughout the day.",
+            "think_ms": 250,
+            "chunk_delay_ms": 85
+          }
+        },
+        {
+          "id": "barge_duck",
+          "voice": "en_man_a",
+          "speech_dbfs": -22.0,
+          "text": "Wait, play a duck sound!",
+          "after": "while_talking",
+          "ms": 850,
+          "patience_ms": 9500,
+          "intent_terms": [["duck"]],
+          "expect": { "interrupt_max_ms": 400, "sound": "duck", "announced": true, "no_rewake": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "duck", "lang": "en" } }]],
+            "say": "Here is the duck sound.",
+            "think_ms": 250
+          }
+        }
+      ]
+    },
+    {
+      "id": "false-wake-kitchen",
+      "lang": "he",
+      "category": "false_wake",
+      "room": "chatter",
+      "connect_ms": 250,
+      "duration_ms": 8000,
+      "expect_wake": false,
+      "steps": []
+    },
+    {
+      "id": "appliance-unannounced-done-he",
+      "lang": "he",
+      "category": "appliance_probe",
+      "stand_in_only": true,
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "silent_done",
+          "voice": "he_man_b",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 140,
+          "speech_dbfs": -26.0,
+          "text": "איזה קול עושה פרה?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["פרה", "הפרה"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "he" } }]],
+            "say": null,
+            "think_ms": 240
+          }
+        }
+      ]
+    },
+    {
+      "id": "appliance-unannounced-timeout-en",
+      "lang": "en",
+      "category": "appliance_probe",
+      "stand_in_only": true,
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "silent_timeout",
+          "voice": "en_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 120,
+          "speech_dbfs": -26.0,
+          "text": "What sound does a cow make?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 10000,
+          "intent_terms": [["cow"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "en" } }]],
+            "say": null,
+            "hang_after_tools": true,
+            "think_ms": 240
+          }
+        }
+      ]
+    }
+  ]
+}

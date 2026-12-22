@@ -6892,7 +6892,7 @@ def main() -> int:
         hard_failures.append({"invariant": "baseline_contract", "details": baseline_err})
 
     def _voice_grader_checks() -> None:
-        for name in ("field", "dialogue", "room", "promotion"):
+        for name in ("field", "dialogue", "room", "promotion", "lab"):
             cmd = [sys.executable, f"tools/quack-{name}-eval.py", "--self-test", "--json"]
             gates.append(run_simple_gate(f"{name}-eval-selftest", cmd, shlex.join(cmd)))
 

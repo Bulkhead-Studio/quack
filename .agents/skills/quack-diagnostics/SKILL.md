@@ -116,6 +116,17 @@ python3 tools/quack-dialogue-eval.py --family --live --voice-target "$complaint"
 5. Commit, then run `python3 tools/quack-eval.py --gate release --voice-target "$complaint" --voice-evidence "$evidence" --json` offline. Later commits that leave the replayed code alone keep the evidence valid.
 6. Check the same soak gate after deployment. Any new symptom becomes a failing replay before another change. Once the family keeps the canary, move the whole `voice_reference` to it in one commit.
 
+### Full-path realistic household lab (`0 dB`)
+
+Use [`tools/quack-lab-eval.py`](../../../tools/quack-lab-eval.py) + [`eval/household-lab.json`](../../../eval/household-lab.json) to drive the **entire** appliance from asleep (`WhisperWake v2` cold wake → `VirtualAcousticRoom` + WebRTC `AEC3`/`AGC2` → `QuackBridge` → real Sound Packs/music/timers/UI → `0 dB` virtual speaker → local Whisper grading). It supports diverse VoxCPM2 multi-speaker voices (`FLEURS`/`LibriSpeech` refs), real kitchen Sound Pack room beds (`−60`/`−50`/`−35 dBFS`), a free loopback `stand_in` provider, live signed-in providers (`--provider xai_grok|openai_codex --auth-state <dir> --parallel 1`), and an out-of-repo private holdout (`--spec <holdout> --redact-holdout`).
+
+```sh
+python3 tools/quack-lab-eval.py --self-test --json
+python3 tools/quack-lab-eval.py --prepare --fixtures "$lab" --engine voxcpm2 --json
+python3 tools/quack-lab-eval.py --audit-inputs --fixtures "$lab" --asr-dir "$whisper" --json
+python3 tools/quack-lab-eval.py --run --fixtures "$lab" --out "$lab_out" --provider stand_in --asr-dir "$whisper" --json
+```
+
 ## 4. `0 dB` Local Acoustic Judge — Sound Packs & Household Triage
 
 [`tools/quack-audio-judge.py`](../../../tools/quack-audio-judge.py) runs 100% locally on Apple Silicon MPS / CPU (`$0` API, zero cloud upload), fusing DSP + 2" speaker-band physics (`220 Hz–16 kHz`) + Meta Audiobox Aesthetics (`PQ/PC/CE/CU`) + AudioSet 527-class AST + CLAP retrieval margin & near-duplicate embeddings:

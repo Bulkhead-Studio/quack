@@ -1,0 +1,1280 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+"""Full-path household voice lab: multi-speaker speech + real kitchen room noise -> cold wake ->
+real Quack appliance (AEC3, Wake, Bridge, Sound Packs, Music, Timers, UI) -> 0 dB virtual speaker ->
+independent local Whisper grading.
+
+Never plays audio on a physical speaker. Never uploads household or private holdout audio.
+"""
+
+from __future__ import annotations
+
+import argparse
+from array import array
+from collections import Counter
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import runpy
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SPEC = ROOT / "eval/household-lab.json"
+DEFAULT_PACKS = Path.home() / ".local/share/quack/sound-packs-v3.0"
+DEFAULT_FLEURS = Path.home() / ".cache/quack-wake-bench/data"
+DEFAULT_VOXCPM_VENV = Path("/tmp/quack-voice-lab/venv")
+DEFAULT_VOXCPM_CACHE = Path("/tmp/quack-voice-lab")
+DEFAULT_HF_HOME = Path("/tmp/quack-hf-cache")
+DIALOGUE_RUNNER = Path(__file__).with_name("quack-dialogue-eval.py")
+D = runpy.run_path(str(DIALOGUE_RUNNER))
+
+CAPTURE_RATE = 16000
+SPEAKER_RATE = 24000
+RESPONSE_P50_MS = 1200
+RESPONSE_P95_MS = D["RESPONSE_MS"]
+INTERRUPT_MAX_MS = 400
+ROOM_SECS = 20
+
+# Extend dialogue grader's animal regexes to cover all lab minimal-pair packs cleanly.
+SUBJECTS = {
+    **{k: v for k, v in D["ANIMALS"].items() if k != "other"},
+    "horse": dict(en=r"horses?|pon(?:y|ies)", he=r"סוס(?:ה|ים)?", ru=r"лошад\w*|кон(?:ь|я|ю|ем|е)\w*"),
+    "truck": dict(en=r"trucks?|lorr(?:y|ies)", he=r"משאית\w*", ru=r"грузовик\w*"),
+    "whale": dict(en=r"whales?", he=r"לוו?יי?תנ?\w*", ru=r"кит(?:а|у|ом|е|ы|ов|енок|енка)?"),
+    "goat": dict(en=r"goats?", he=r"עי?ז(?:ה|ים)?", ru=r"коз\w*"),
+    "boat": dict(en=r"boats?|ships?", he=r"סיר(?:ה|ות)", ru=r"лодк\w*|катер\w*"),
+    "sheep": dict(en=r"sheep|lambs?", he=r"כבש(?:ה|ים)?", ru=r"овц\w*|овечк\w*|баран\w*"),
+    "frog": dict(en=r"frogs?", he=r"צפרדע\w*", ru=r"лягуш\w*"),
+    "lion": dict(en=r"lions?", he=r"ארי(?:ה|ות)", ru=r"лев|льв\w*"),
+    "bear": dict(en=r"bears?", he=r"דוב\w*|דב", ru=r"медвед\w*|мишк\w*"),
+    "other": dict(
+        en=r"pig|owl|wolf|chicken|rooster|tiger|digit|cup|faucet|diaper|box",
+        he=r"חזיר|ינשוף|זאב|תרנגול(?:ת)?|נמר|סי?פרה|כוס|ברז|חיתול|קופס(?:ה|א)|כביסה",
+        ru=r"свинья|сова|волк|курица|петух|тигр|цифр[ауы]|коробк\w*|шутк\w*",
+    ),
+}
+
+LAB_COMPLAINTS = {
+    "slow": frozenset(("slow_response",)),
+    "misheard": frozenset(("wrong_sound", "wrong_speech_audio")),
+    "unannounced": frozenset(("unannounced_sound", "voice_sound_overlap", "bad_announcement_audio")),
+    "compound": frozenset(("compound_incomplete",)),
+    "clunky": frozenset((
+        "missed_wake", "session_dropped", "waited_in_vain", "slow_or_missed_interrupt",
+        "false_wake", "unexpected_speaker_audio", "missing_speech", "premature_response",
+        "hw_audio_leak", "aec_inactive", "voice_error",
+    )),
+    "wrong": frozenset(("missing_sound", "unrequested_sound", "wrong_take", "music_not_stopped", "missing_timer")),
+}
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def load_spec(path: Path) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or "scenes" not in data or "voices" not in data:
+        raise ValueError(f"invalid lab spec: {path}")
+    return data
+
+
+def read_wav_pcm16(path: Path, expected_rate: int | None = None) -> tuple[array, int]:
+    with wave.open(str(path), "rb") as w:
+        ch, sw, sr, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+        if ch != 1 or sw != 2:
+            raise ValueError(f"{path}: expected mono 16-bit PCM, got ch={ch} sw={sw}")
+        if expected_rate is not None and sr != expected_rate:
+            raise ValueError(f"{path}: expected {expected_rate} Hz, got {sr} Hz")
+        return array("h", w.readframes(n)), sr
+
+
+def write_wav_pcm16(path: Path, samples: array, rate: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as w:
+        w.setparams((1, 2, rate, len(samples), "NONE", "not compressed"))
+        w.writeframes(samples.tobytes())
+
+
+def decode_any_audio_to_16k(path: Path) -> array:
+    res = subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+         "-i", str(path), "-ac", "1", "-ar", str(CAPTURE_RATE), "-f", "s16le", "pipe:1"],
+        capture_output=True, check=True, timeout=30,
+    )
+    return array("h", res.stdout)
+
+
+def trim_silence(samples: array, rate: int, thresh: int = 240, pad_ms: int = 25) -> array:
+    active = [i for i, x in enumerate(samples) if abs(x) > thresh]
+    if not active:
+        return samples
+    pad = rate * pad_ms // 1000
+    lo = max(0, active[0] - pad)
+    hi = min(len(samples), active[-1] + pad)
+    return samples[lo:hi]
+
+
+def level_rms_dbfs(samples: array, target_dbfs: float, active_percentile: bool = False) -> array:
+    if not samples:
+        return samples
+    if active_percentile and len(samples) >= 320:
+        frames = [
+            sum(v * v for v in samples[i:i + 320]) / 320.0
+            for i in range(0, len(samples) - 319, 320)
+        ]
+        # True active-speech RMS: average energy over frames above -45 dBFS (or top 50% if quieter).
+        thresh = (32768.0 * (10.0 ** (-45.0 / 20.0))) ** 2
+        voiced = [e for e in frames if e >= thresh]
+        if not voiced:
+            frames.sort()
+            voiced = frames[len(frames) // 2:]
+        rms = math.sqrt(sum(voiced) / len(voiced))
+    else:
+        rms = math.sqrt(sum(v * v for v in samples) / len(samples))
+    peak = max(abs(v) for v in samples)
+    if rms <= 1e-6 or peak == 0:
+        return samples
+    gain = (32768.0 * (10.0 ** (target_dbfs / 20.0))) / rms
+    safe = min(gain, 31500.0 / peak)
+    return array("h", (max(-32768, min(32767, round(v * safe))) for v in samples))
+
+
+def say_pcm(voice: str, text: str, rate: int) -> array:
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        tmp = Path(tf.name)
+    try:
+        subprocess.run(
+            ["say", "-v", voice, "-o", str(tmp), "--file-format", "WAVE",
+             f"--data-format=LEI16@{rate}", text],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+        )
+        samples, _ = read_wav_pcm16(tmp, rate)
+        return trim_silence(samples, rate)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def extract_reference_speakers(spec: dict, fleurs_dir: Path, refs_dir: Path) -> dict[str, Path]:
+    """Deterministically extract open-licensed reference speaker WAVs from FLEURS / LibriSpeech."""
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    needed = {
+        name: cfg for name, cfg in spec["voices"].items()
+        if cfg.get("source") in ("fleurs", "librispeech")
+    }
+    if not needed:
+        return {}
+    # Resolve via VoxCPM venv python (has pyarrow + soundfile + numpy).
+    venv_py = DEFAULT_VOXCPM_VENV / "bin/python"
+    py = str(venv_py) if venv_py.is_file() else sys.executable
+    script = r"""
+import hashlib, io, json, sys
+from pathlib import Path
+import numpy as np, pyarrow.parquet as pq, soundfile as sf
+
+needed = json.loads(sys.argv[1])
+fleurs_dir = Path(sys.argv[2])
+refs_dir = Path(sys.argv[3])
+
+def pitch_and_snr(a, sr):
+    d = len(a) / sr
+    if not 4.0 <= d <= 11.5:
+        return None
+    fr = np.sort(np.sqrt((a[:len(a)//400*400].reshape(-1, 400)**2).mean(1)))
+    snr = float(20 * np.log10((fr[int(len(fr)*.9)] + 1e-6) / (fr[int(len(fr)*.05)] + 1e-6)))
+    ps = []
+    for i in range(0, len(a) - 1024, 2048):
+        x = a[i:i+1024]
+        if np.sqrt((x*x).mean()) < 0.02:
+            continue
+        x = x - x.mean()
+        c = np.correlate(x, x, "full")[1023:]
+        lo, hi = sr // 360, sr // 70
+        k = lo + int(np.argmax(c[lo:hi]))
+        if c[k] > 0.45 * c[0]:
+            ps.append(sr / k)
+    if len(ps) < 10:
+        return None
+    return float(np.median(ps)), snr
+
+cache = {}
+out = {}
+for name, cfg in needed.items():
+    key = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:12]
+    target = refs_dir / f"{name}_{key}.wav"
+    if target.is_file():
+        out[name] = str(target)
+        continue
+    src = cfg["source"]
+    if src == "fleurs":
+        pfile = fleurs_dir / f"fleurs_{cfg['lang']}_val.parquet"
+        ckey = ("fleurs", cfg["lang"])
+        if ckey not in cache:
+            rows = []
+            pf = pq.ParquetFile(pfile)
+            for b in pf.iter_batches(64, columns=["id", "audio", "gender"]):
+                for r in b.to_pylist():
+                    a, sr = sf.read(io.BytesIO(r["audio"]["bytes"]), dtype="float32")
+                    res = pitch_and_snr(a, sr)
+                    if res and res[1] >= 28.0:
+                        rows.append((res[0], r["gender"], r["id"], a, sr))
+            cache[ckey] = rows
+        pool = sorted((x for x in cache[ckey] if x[1] == cfg.get("gender", 0)), key=lambda x: x[0])
+    else:
+        pfile = fleurs_dir / "librispeech_test_other.parquet"
+        ckey = ("librispeech",)
+        if ckey not in cache:
+            rows = []
+            pf = pq.ParquetFile(pfile)
+            seen = 0
+            for b in pf.iter_batches(64, columns=["audio", "speaker_id"]):
+                for r in b.to_pylist():
+                    seen += 1
+                    if seen > 600:
+                        break
+                    a, sr = sf.read(io.BytesIO(r["audio"]["bytes"]), dtype="float32")
+                    res = pitch_and_snr(a, sr)
+                    if res and res[1] >= 28.0:
+                        rows.append((res[0], r["speaker_id"], seen, a, sr))
+                if seen > 600:
+                    break
+            cache[ckey] = rows
+        min_p = cfg.get("min_pitch", 0)
+        max_p = cfg.get("max_pitch", 999)
+        pool = sorted((x for x in cache[ckey] if min_p <= x[0] <= max_p), key=lambda x: x[0])
+    if not pool:
+        raise RuntimeError(f"no reference speaker matched {name}: {cfg}")
+    idx = min(len(pool) - 1, max(0, int(len(pool) * float(cfg.get("quantile", 0.5)))))
+    chosen = pool[idx]
+    sf.write(str(target), chosen[3], chosen[4])
+    out[name] = str(target)
+
+print(json.dumps(out))
+"""
+    res = subprocess.run([py, "-c", script, json.dumps(needed), str(fleurs_dir), str(refs_dir)],
+                         capture_output=True, text=True, check=True, timeout=180)
+    return {k: Path(v) for k, v in json.loads(res.stdout).items()}
+
+
+def synthesize_voxcpm_batch(jobs: list[dict], voxcpm_venv: Path, hf_home: Path,
+                            clip_cache: Path) -> dict[str, Path]:
+    """Synthesize all uncached (ref_wav, text, seed) clips in a single VoxCPM2 MPS bfloat16 load."""
+    clip_cache.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    todo: list[dict] = []
+    for job in jobs:
+        ref_sha = sha256_file(Path(job["ref_wav"])) if job.get("ref_wav") else "none"
+        key = sha256_text(json.dumps({
+            "engine": "voxcpm2-mps-bf16",
+            "ref_sha": ref_sha,
+            "text": job["text"],
+            "seed": job["seed"],
+        }, sort_keys=True))[:24]
+        out_path = clip_cache / f"{key}.16k.wav"
+        paths[job["id"]] = out_path
+        if not out_path.is_file():
+            todo.append({**job, "out_path": str(out_path)})
+    if not todo:
+        return paths
+
+    worker = r"""
+import json, os, subprocess, sys, time
+from pathlib import Path
+import numpy as np, soundfile as sf, torch
+from voxcpm import VoxCPM
+
+jobs = json.loads(sys.argv[1])
+t0 = time.time()
+model = VoxCPM.from_pretrained("openbmb/VoxCPM2", load_denoiser=False, optimize=False,
+                               local_files_only=True, device="mps")
+sr = model.tts_model.sample_rate
+print(f"[voxcpm2] loaded in {time.time()-t0:.1f}s (sr={sr}, jobs={len(jobs)})", file=sys.stderr, flush=True)
+for idx, job in enumerate(jobs, 1):
+    out_16k = Path(job["out_path"])
+    if out_16k.is_file():
+        continue
+    tmp_48k = out_16k.with_suffix(".48k.tmp.wav")
+    tmp_16k = out_16k.with_suffix(".16k.tmp.wav")
+    torch.manual_seed(int(job["seed"]))
+    t = time.time()
+    kw = {"reference_wav_path": job["ref_wav"]} if job.get("ref_wav") else {}
+    wav = model.generate(text=job["text"], cfg_value=2.0, inference_timesteps=10, **kw)
+    sf.write(str(tmp_48k), wav, sr)
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+         "-i", str(tmp_48k), "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", str(tmp_16k)],
+        check=True, timeout=30,
+    )
+    tmp_48k.unlink(missing_ok=True)
+    tmp_16k.replace(out_16k)
+    print(f"[voxcpm2] {idx}/{len(jobs)} {job['id']}: {len(wav)/sr:.2f}s in {time.time()-t:.1f}s",
+          file=sys.stderr, flush=True)
+"""
+    env = {
+        **os.environ,
+        "HF_HOME": str(hf_home),
+        "VOXCPM_MPS_DTYPE": "bfloat16",
+    }
+    subprocess.run([str(voxcpm_venv / "bin/python"), "-c", worker, json.dumps(todo)],
+                   env=env, check=True, timeout=max(300, len(todo) * 90))
+    return paths
+
+
+def crossfade_loop(samples: array, target_len: int, fade: int = 1600) -> array:
+    if not samples:
+        return array("h", [0]) * target_len
+    if len(samples) < fade * 3:
+        fade = max(1, len(samples) // 6)
+    out = array("h", samples)
+    while len(out) < target_len:
+        tail = out[-fade:]
+        head = samples[:fade]
+        blended = array("h", (
+            max(-32768, min(32767, round(tail[i] * (1.0 - i / fade) + head[i] * (i / fade))))
+            for i in range(fade)
+        ))
+        out = out[:-fade] + blended + samples[fade:]
+    return out[:target_len]
+
+
+def build_room_wav(name: str, cfg: dict, packs_dir: Path, fleurs_dir: Path, out_path: Path) -> None:
+    target_len = CAPTURE_RATE * ROOM_SECS
+    acc = [0.0] * target_len
+    for src in cfg["sources"]:
+        if src == "synthetic_room":
+            rng = random.Random(hashlib.sha256(name.encode()).digest())
+            state = 0.0
+            part = array("h")
+            for _ in range(target_len):
+                state = 0.88 * state + rng.uniform(-1200.0, 1200.0)
+                part.append(max(-32768, min(32767, round(state))))
+        elif src.startswith("pack:"):
+            pack_id = src.split(":", 1)[1]
+            takes = sorted((packs_dir / pack_id / "takes").glob("*"))
+            audio_take = next((p for p in takes if p.suffix.lower() in (".wav", ".ogg", ".opus", ".mp3", ".flac")), None)
+            if audio_take is None:
+                raise FileNotFoundError(f"no audio take in {packs_dir / pack_id / 'takes'}")
+            raw = decode_any_audio_to_16k(audio_take)
+            part = crossfade_loop(raw, target_len)
+        elif src.startswith("fleurs:"):
+            _, lang, _ = src.split(":", 2)
+            # Extract non-wake validation speech from FLEURS for real kitchen background chatter.
+            venv_py = DEFAULT_VOXCPM_VENV / "bin/python"
+            py = str(venv_py) if venv_py.is_file() else sys.executable
+            code = r"""
+import io, sys, wave, array as arr
+from pathlib import Path
+import numpy as np, pyarrow.parquet as pq, soundfile as sf
+
+pf = pq.ParquetFile(Path(sys.argv[1]))
+target = int(sys.argv[2])
+out_p = Path(sys.argv[3])
+buf = []
+total = 0
+for b in pf.iter_batches(32, columns=["audio"]):
+    for r in b.to_pylist():
+        a, sr = sf.read(io.BytesIO(r["audio"]["bytes"]), dtype="float32")
+        if sr != 16000:
+            continue
+        rms = float(np.sqrt(np.mean(a * a)) + 1e-9)
+        a = np.clip(a * (0.08 / rms), -0.95, 0.95)
+        pcm = np.rint(a * 32767.0).astype(np.int16)
+        buf.append(pcm)
+        buf.append(np.zeros(4800, dtype=np.int16))
+        total += len(pcm) + 4800
+        if total >= target:
+            break
+    if total >= target:
+        break
+joined = np.concatenate(buf)[:target]
+with wave.open(str(out_p), "wb") as w:
+    w.setparams((1, 2, 16000, len(joined), "NONE", "not compressed"))
+    w.writeframes(joined.tobytes())
+"""
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                tmp = Path(tf.name)
+            try:
+                subprocess.run([py, "-c", code, str(fleurs_dir / f"fleurs_{lang}_val.parquet"),
+                                str(target_len), str(tmp)], check=True, timeout=60)
+                part, _ = read_wav_pcm16(tmp, CAPTURE_RATE)
+            finally:
+                tmp.unlink(missing_ok=True)
+        else:
+            raise ValueError(f"unknown room source: {src}")
+        part = level_rms_dbfs(part, -24.0)
+        for i in range(target_len):
+            acc[i] += part[i]
+    peak = max((abs(x) for x in acc), default=1.0)
+    scale = min(1.0, 30000.0 / peak) if peak > 0 else 1.0
+    mixed = array("h", (max(-32768, min(32767, round(x * scale))) for x in acc))
+    leveled = level_rms_dbfs(mixed, float(cfg["dbfs"]), active_percentile=False)
+    write_wav_pcm16(out_path, leveled, CAPTURE_RATE)
+
+
+def assistant_say_voice(lang: str) -> str:
+    return {"en": "Samantha", "he": "Carmit", "ru": "Milena"}[lang]
+
+
+def prepare_lab(spec_path: Path, fixtures_dir: Path, *, engine: str,
+                packs_dir: Path, fleurs_dir: Path, voxcpm_venv: Path,
+                voxcpm_cache: Path, hf_home: Path) -> dict:
+    spec = load_spec(spec_path)
+    fixtures_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(fixtures_dir, 0o700)
+
+    refs = extract_reference_speakers(spec, fleurs_dir, voxcpm_cache / "refs") if engine == "voxcpm2" else {}
+
+    # 1. Build continuous room noise beds at real Kitchen sound levels.
+    room_files: dict[str, str] = {}
+    for rname, rcfg in spec.get("rooms", {}).items():
+        rfile = f"room-{rname}.wav"
+        build_room_wav(rname, rcfg, packs_dir, fleurs_dir, fixtures_dir / rfile)
+        room_files[rname] = rfile
+
+    # 2. Collect all unique speech synthesis jobs (wake phrases + request clauses).
+    synth_jobs: list[dict] = []
+    seen_jobs: set[str] = set()
+
+    def queue_part(voice_name: str, text: str, seed: int) -> str:
+        jid = f"{voice_name}__{sha256_text(text)[:12]}"
+        if jid not in seen_jobs:
+            seen_jobs.add(jid)
+            synth_jobs.append(dict(
+                id=jid,
+                voice=voice_name,
+                ref_wav=str(refs[voice_name]) if voice_name in refs else None,
+                text=text,
+                seed=seed,
+            ))
+        return jid
+
+    step_parts: dict[tuple[str, str], dict] = {}
+    for s_idx, scene in enumerate(spec["scenes"]):
+        for t_idx, step in enumerate(scene["steps"]):
+            seed = int(step["seed"]) if "seed" in step else (100 + s_idx * 17 + t_idx * 3)
+            vname = step["voice"]
+            wake_id = queue_part(vname, step["wake"], seed) if step.get("wake") else None
+            clauses = step["text"].split("|")
+            clause_ids = [queue_part(vname, c.strip(), seed + 1 + c_idx) for c_idx, c in enumerate(clauses)]
+            step_parts[(scene["id"], step["id"])] = dict(wake=wake_id, clauses=clause_ids)
+
+    if engine == "voxcpm2":
+        raw_clips = synthesize_voxcpm_batch(synth_jobs, voxcpm_venv, hf_home, voxcpm_cache / "clip-cache")
+    else:
+        raw_clips = {}
+        say_dir = fixtures_dir / ".say-tmp"
+        say_dir.mkdir(exist_ok=True)
+        for job in synth_jobs:
+            vcfg = spec["voices"][job["voice"]]
+            voice = vcfg.get("fallback_say", "Samantha")
+            pcm = say_pcm(voice, job["text"], CAPTURE_RATE)
+            p = say_dir / f"{job['id']}.wav"
+            write_wav_pcm16(p, pcm, CAPTURE_RATE)
+            raw_clips[job["id"]] = p
+
+    # 3. Assemble final step WAVs (wake + gap + clauses) and stand-in 24 kHz reply WAVs.
+    files: dict[str, str] = {}
+    for rfile in room_files.values():
+        files[rfile] = sha256_file(fixtures_dir / rfile)
+
+    plan_scenes: list[dict] = []
+    say_cache: dict[tuple[str, str], str] = {}
+    for scene in spec["scenes"]:
+        plan_steps: list[dict] = []
+        for step in scene["steps"]:
+            parts = step_parts[(scene["id"], step["id"])]
+            db = float(step.get("speech_dbfs", -26.0))
+            audio = array("h")
+            if parts["wake"]:
+                wp, _ = read_wav_pcm16(raw_clips[parts["wake"]], CAPTURE_RATE)
+                wp = level_rms_dbfs(trim_silence(wp, CAPTURE_RATE), db, active_percentile=True)
+                gap = array("h", [0]) * (CAPTURE_RATE * int(step.get("wake_gap_ms", 140)) // 1000)
+                audio.extend(wp)
+                audio.extend(gap)
+            from_ms = len(audio) * 1000 // CAPTURE_RATE
+            pause_ms = int(step.get("pause_ms", 0))
+            for idx, cid in enumerate(parts["clauses"]):
+                if idx > 0 and pause_ms > 0:
+                    audio.extend(array("h", [0]) * (CAPTURE_RATE * pause_ms // 1000))
+                cp, _ = read_wav_pcm16(raw_clips[cid], CAPTURE_RATE)
+                cp = level_rms_dbfs(trim_silence(cp, CAPTURE_RATE), db, active_percentile=True)
+                audio.extend(cp)
+            until_ms = len(audio) * 1000 // CAPTURE_RATE
+            wav_name = f"step-{scene['id']}-{step['id']}.wav"
+            write_wav_pcm16(fixtures_dir / wav_name, audio, CAPTURE_RATE)
+            files[wav_name] = sha256_file(fixtures_dir / wav_name)
+
+            si = step.get("stand_in") or {}
+            reply_obj: dict = {
+                "heard": step["text"].replace("|", " "),
+                "calls": si.get("calls", []),
+                "think_ms": int(si.get("think_ms", 260)),
+                "stall_ms": int(si.get("stall_ms", 0)),
+                "hang_after_tools": bool(si.get("hang_after_tools", False)),
+                "ignore": bool(si.get("ignore", False)),
+            }
+            if si.get("chunk_delay_ms") is not None:
+                reply_obj["chunk_delay_ms"] = int(si["chunk_delay_ms"])
+            if si.get("say"):
+                skey = (scene["lang"], si["say"])
+                if skey not in say_cache:
+                    sname = f"reply-{scene['lang']}-{sha256_text(si['say'])[:10]}.wav"
+                    rp = level_rms_dbfs(say_pcm(assistant_say_voice(scene["lang"]), si["say"], SPEAKER_RATE), -20.0)
+                    write_wav_pcm16(fixtures_dir / sname, rp, SPEAKER_RATE)
+                    files[sname] = sha256_file(fixtures_dir / sname)
+                    say_cache[skey] = sname
+                reply_obj["say"] = {"wav": say_cache[skey], "text": si["say"]}
+
+            plan_steps.append(dict(
+                id=step["id"],
+                wav=wav_name,
+                from_ms=from_ms,
+                until_ms=until_ms,
+                after=step["after"],
+                ms=int(step["ms"]),
+                patience_ms=int(step["patience_ms"]),
+                reply=reply_obj,
+            ))
+
+        plan_scene: dict = dict(
+            id=scene["id"],
+            room=room_files[scene["room"]] if scene.get("room") else None,
+            connect_ms=int(scene.get("connect_ms", 250)),
+            steps=plan_steps,
+        )
+        if scene.get("music_dbfs") is not None:
+            plan_scene["music_dbfs"] = float(scene["music_dbfs"])
+        if scene.get("wake_preset"):
+            plan_scene["wake_preset"] = scene["wake_preset"]
+        if scene.get("duration_ms") is not None:
+            plan_scene["duration_ms"] = int(scene["duration_ms"])
+        plan_scenes.append(plan_scene)
+
+    shutil.rmtree(fixtures_dir / ".say-tmp", ignore_errors=True)
+    manifest = dict(
+        version=spec["version"],
+        profile=spec["profile"],
+        engine=engine,
+        spec_sha256=sha256_file(spec_path),
+        files=files,
+        plan_scenes=plan_scenes,
+    )
+    (fixtures_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    return dict(
+        status="ready",
+        engine=engine,
+        scenes=len(plan_scenes),
+        files=len(files),
+        manifest_sha256=sha256_file(fixtures_dir / "manifest.json"),
+    )
+
+
+def verify_manifest(spec_path: Path, fixtures_dir: Path) -> tuple[dict, dict]:
+    spec = load_spec(spec_path)
+    mpath = fixtures_dir / "manifest.json"
+    if not mpath.is_file() or mpath.is_symlink():
+        raise ValueError("missing fixtures manifest.json")
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    if manifest.get("spec_sha256") != sha256_file(spec_path):
+        raise ValueError("fixtures manifest does not match spec")
+    for fname, expected_sha in manifest["files"].items():
+        p = fixtures_dir / fname
+        if not p.is_file() or p.is_symlink() or sha256_file(p) != expected_sha:
+            raise ValueError(f"corrupt or missing fixture file: {fname}")
+    return spec, manifest
+
+
+def slice_wav(src: Path, dst: Path, start_ms: int, end_ms: int) -> bool:
+    pcm, rate = read_wav_pcm16(src)
+    lo = max(0, min(len(pcm), start_ms * rate // 1000))
+    hi = max(lo, min(len(pcm), end_ms * rate // 1000))
+    seg = pcm[lo:hi]
+    if len(seg) < rate // 20:
+        return False
+    write_wav_pcm16(dst, seg, rate)
+    return True
+
+
+def audit_inputs(spec_path: Path, fixtures_dir: Path, asr_dir: Path, redact: bool = False) -> dict:
+    spec, manifest = verify_manifest(spec_path, fixtures_dir)
+    asr = D["check_asr"](asr_dir)
+    by_scene = {s["id"]: s for s in manifest["plan_scenes"]}
+    rows = []
+    stand_in_rows = []
+    checked_replies: set[tuple[str, str, str | None]] = set()
+    with tempfile.TemporaryDirectory(prefix="quack-lab-audit-") as tmp:
+        tmp_wav = Path(tmp) / "seg.wav"
+        for scene in spec["scenes"]:
+            ps = by_scene[scene["id"]]
+            psteps = {st["id"]: st for st in ps["steps"]}
+            for step in scene["steps"]:
+                pst = psteps[step["id"]]
+                wav_path = fixtures_dir / pst["wav"]
+                # 1. Audit wake phrase [0, from_ms] if present.
+                wake_ok = True
+                wake_tokens = None
+                if step.get("wake") and pst["from_ms"] > 0:
+                    ok_w = slice_wav(wav_path, tmp_wav, 0, pst["from_ms"])
+                    wake_tokens = D["decode"](asr, tmp_wav, "en") if ok_w else []
+                    wake_ok = "quack" in set(wake_tokens)
+                # 2. Transcribe ONLY the request portion [from_ms, until_ms] in the request language.
+                ok_slice = slice_wav(wav_path, tmp_wav, max(0, pst["from_ms"] - 80), pst["until_ms"] + 80)
+                heard = D["decode"](asr, tmp_wav, scene["lang"]) if ok_slice else []
+                expected = D["words"](step["text"].replace("|", " "))
+                terms = step.get("intent_terms", [])
+                heard_set = set(heard)
+                preserved = wake_ok and (all(any(t in heard_set for t in group) for group in terms) if terms else bool(heard))
+                row = dict(
+                    scene=scene["id"],
+                    step=step["id"],
+                    lang=scene["lang"],
+                    voice=step["voice"] if not redact else "redacted",
+                    reference_words=len(expected),
+                    heard_words=len(heard),
+                    edits=D["distance"](expected, heard),
+                    wake_preserved=wake_ok,
+                    intent_preserved=preserved,
+                )
+                if not redact:
+                    row["heard_tokens"] = heard
+                    if wake_tokens is not None:
+                        row["wake_tokens"] = wake_tokens
+                rows.append(row)
+                # 3. Audit stand-in reply WAV so a mumbled stand-in voice never masquerades as a Quack bug.
+                say_obj = (pst.get("reply") or {}).get("say")
+                expect = step.get("expect") or {}
+                if say_obj and (expect.get("sound") or expect.get("speech_regex")):
+                    ckey = (say_obj["wav"], scene["lang"], expect.get("sound") or expect.get("speech_regex"))
+                    if ckey not in checked_replies:
+                        checked_replies.add(ckey)
+                        rtoks = D["decode"](asr, fixtures_dir / say_obj["wav"], scene["lang"])
+                        if expect.get("sound") and expect.get("announced", True):
+                            rok = valid_announcement_tokens(expect["sound"], scene["lang"], rtoks)
+                        elif expect.get("speech_regex"):
+                            rok = bool(re.search(expect["speech_regex"], " ".join(rtoks)))
+                        else:
+                            rok = True
+                        srow = dict(scene=scene["id"], step=step["id"], lang=scene["lang"],
+                                    wav=say_obj["wav"], ok=rok)
+                        if not redact:
+                            srow["reply_tokens"] = rtoks
+                        stand_in_rows.append(srow)
+    passed = sum(1 for r in rows if r["intent_preserved"])
+    reply_ok = all(r["ok"] for r in stand_in_rows)
+    return dict(
+        suite="quack-lab-input-audit",
+        status="pass" if (passed == len(rows) and reply_ok) else "fail",
+        spec_sha256=manifest["spec_sha256"],
+        manifest_sha256=sha256_file(fixtures_dir / "manifest.json"),
+        asr_sha256=D["ASR_SHA"],
+        passed=passed,
+        total=len(rows),
+        stand_in_replies_passed=sum(1 for r in stand_in_rows if r["ok"]),
+        stand_in_replies_total=len(stand_in_rows),
+        turns=rows,
+        stand_in_replies=stand_in_rows,
+    )
+
+
+def names_only_subject(subject: str, lang: str, tokens: list[str]) -> bool:
+    prefix = "[ולבהכמש]{0,3}" if lang == "he" else ""
+    named = {
+        kind for kind, forms in SUBJECTS.items() for tok in tokens
+        if lang in forms and re.fullmatch(f"{prefix}(?:{forms[lang]})", tok)
+    }
+    return named == {subject}
+
+
+def valid_announcement_tokens(subject: str, lang: str, tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    if not D["sound_intro_audio_valid"](tokens):
+        return False
+    part = D["presented_part"](lang, tokens)
+    if set(part) & D["NOT_AN_INTRO"][lang]:
+        return False
+    return names_only_subject(subject, lang, part)
+
+
+def _voice_intervals(events: list[dict], lo_ms: int, hi_ms: int) -> list[tuple[int, int]]:
+    """Extract [start_ms, end_ms] intervals where `voice_now` is true within [lo_ms, hi_ms]."""
+    active = False
+    start = None
+    out: list[tuple[int, int]] = []
+    for ev in events:
+        if ev["kind"] != "voice_now":
+            continue
+        t = int(ev["ms"])
+        val = bool(ev["value"])
+        if t < lo_ms:
+            active = val
+            if active:
+                start = lo_ms
+            continue
+        if t > hi_ms:
+            break
+        if val and not active:
+            active = True
+            start = t
+        elif not val and active:
+            active = False
+            if start is not None and t > start:
+                out.append((start, t))
+            start = None
+    if active and start is not None and hi_ms > start:
+        out.append((start, hi_ms))
+    return out
+
+
+def _state_at(events: list[dict], kind: str, at_ms: int, default=None):
+    val = default
+    for ev in events:
+        if ev["kind"] == kind and int(ev["ms"]) <= at_ms:
+            val = ev["value"]
+    return val
+
+
+def _events_in(events: list[dict], kind: str, lo_ms: int, hi_ms: int) -> list[dict]:
+    return [ev for ev in events if ev["kind"] == kind and lo_ms <= int(ev["ms"]) < hi_ms]
+
+
+def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
+                asr_root: Path | None, *, redact: bool = False) -> dict:
+    """Grade one scene purely from what a person in the room heard and saw."""
+    events = record.get("events", [])
+    said = {s["id"]: s for s in record.get("said", [])}
+    end_ms = int(record.get("ticks", 0)) * 20
+    scene_issues: list[str] = []
+
+    if int(record.get("hw_nonzero_samples", 0)) != 0:
+        scene_issues.append("hw_audio_leak")
+    if record.get("aec_active") is False:
+        scene_issues.append("aec_inactive")
+    if int(record.get("state_overlap_ms", 0)) > 0:
+        scene_issues.append("voice_sound_overlap")
+
+    # False-wake / quiet-kitchen control scene (no spoken steps).
+    if scene_spec.get("expect_wake") is False or not scene_spec["steps"]:
+        max_wakes = max((int(ev["value"]) for ev in events if ev["kind"] == "wakes"), default=0)
+        any_voice = any(ev["kind"] == "voice_now" and ev["value"] is True for ev in events)
+        any_sound = any(ev["kind"] == "sound" and ev["value"] is not None for ev in events)
+        if max_wakes > 0:
+            scene_issues.append("false_wake")
+        if any_voice or any_sound:
+            scene_issues.append("unexpected_speaker_audio")
+        return dict(
+            scene=scene_spec["id"],
+            lang=scene_spec["lang"],
+            category=scene_spec.get("category", "false_wake"),
+            status="pass" if not scene_issues else "fail",
+            issues=sorted(set(scene_issues)),
+            complaints=sorted(k for k, codes in LAB_COMPLAINTS.items() if set(scene_issues) & codes),
+            wakes=max_wakes,
+            state_overlap_ms=int(record.get("state_overlap_ms", 0)),
+            steps=[],
+        )
+
+    lang = scene_spec["lang"]
+    step_specs = scene_spec["steps"]
+    ordered_said = record.get("said", [])
+    prev_take: int | None = None
+    step_results: list[dict] = []
+
+    with tempfile.TemporaryDirectory(prefix="quack-lab-grade-") as tmp:
+        tmp_seg = Path(tmp) / "spk.wav"
+        for idx, sspec in enumerate(step_specs):
+            sid = sspec["id"]
+            expect = sspec.get("expect", {})
+            issues: list[str] = list(scene_issues) if idx == 0 else []
+            srow = said.get(sid)
+            if srow is None:
+                issues.append("waited_in_vain")
+                step_results.append(dict(id=sid, status="fail", issues=sorted(set(issues)), response_ms=None))
+                continue
+
+            from_ms = int(srow["from_ms"])
+            until_ms = int(srow["until_ms"])
+            win_hi = int(ordered_said[idx + 1]["from_ms"]) if idx + 1 < len(ordered_said) else end_ms
+            if srow.get("waited_in_vain"):
+                issues.append("waited_in_vain")
+
+            wakes_before = int(_state_at(events, "wakes", max(0, from_ms - 1200), 0))
+            wakes_after = int(_state_at(events, "wakes", win_hi, wakes_before))
+            if sspec.get("wake") and wakes_after <= wakes_before:
+                issues.append("missed_wake")
+            if expect.get("no_rewake") and wakes_after > wakes_before:
+                issues.append("session_dropped")
+
+            if any(ev["value"] for ev in _events_in(events, "voice_error", from_ms, win_hi)):
+                issues.append("voice_error")
+
+            # Interruption cutoff measurement (Complaint #5): require sustained silence (>= 160 ms)
+            # so a 20 ms inter-syllable dip in the old reply never masquerades as stopping early.
+            interrupt_ms = None
+            cutoff_end_ms = None
+            if expect.get("interrupt_max_ms") is not None:
+                was_talking = bool(_state_at(events, "voice_now", from_ms, False))
+                if was_talking:
+                    v_evs = _events_in(events, "voice_now", from_ms, win_hi)
+                    for i_ev, ev in enumerate(v_evs):
+                        if ev["value"] is False:
+                            drop_t = int(ev["ms"])
+                            next_t = int(v_evs[i_ev + 1]["ms"]) if i_ev + 1 < len(v_evs) else win_hi
+                            if next_t - drop_t >= 160:
+                                cutoff_end_ms = drop_t
+                                interrupt_ms = drop_t - from_ms
+                                break
+                    if interrupt_ms is None:
+                        issues.append("slow_or_missed_interrupt")
+                    elif interrupt_ms > int(expect["interrupt_max_ms"]):
+                        issues.append("slow_or_missed_interrupt")
+
+            # Sound events in this step.
+            sound_evs = [ev for ev in _events_in(events, "sound", from_ms, win_hi) if ev["value"] is not None]
+            take_evs = [ev for ev in _events_in(events, "sound_take", from_ms, win_hi) if ev["value"] is not None]
+            played_sound = sound_evs[0]["value"] if sound_evs else None
+            sound_start_ms = int(sound_evs[0]["ms"]) if sound_evs else None
+            played_take = take_evs[0]["value"] if take_evs else None
+
+            if expect.get("no_sound") and played_sound is not None:
+                issues.append("unrequested_sound")
+            if expect.get("sound"):
+                want_sound = expect["sound"]
+                if played_sound is None:
+                    issues.append("missing_sound")
+                elif played_sound != want_sound:
+                    issues.append("wrong_sound")
+                if expect.get("same_take") and prev_take is not None and played_take is not None and played_take != prev_take:
+                    issues.append("wrong_take")
+                if expect.get("different_take") and prev_take is not None and played_take is not None and played_take == prev_take:
+                    issues.append("wrong_take")
+                if played_take is not None:
+                    prev_take = played_take
+
+            # Music state check.
+            music_stop_ms = None
+            if expect.get("music_stopped"):
+                stops = [int(ev["ms"]) for ev in _events_in(events, "music", from_ms, win_hi) if ev["value"] is False]
+                final_music = _state_at(events, "music", win_hi, False)
+                was_playing = _state_at(events, "music", from_ms, False)
+                if was_playing and not stops:
+                    issues.append("music_not_stopped")
+                elif final_music is True:
+                    issues.append("music_not_stopped")
+                elif stops:
+                    music_stop_ms = stops[0]
+
+            # Timer state check.
+            if expect.get("timer_secs") is not None:
+                want_dur = int(expect["timer_secs"])
+                timers_after = _state_at(events, "timers", win_hi, []) or []
+                if want_dur not in timers_after:
+                    issues.append("missing_timer")
+
+            # Voice intervals for this step (strictly after the interrupted reply fell silent).
+            search_lo = (cutoff_end_ms + 80) if cutoff_end_ms is not None else from_ms
+            voice_spans = _voice_intervals(events, search_lo, win_hi)
+
+            # Announcement check BEFORE sound + Whisper audit on actual speaker WAV (Complaint #3).
+            asr_tokens = None
+            if expect.get("sound") and expect.get("announced", True) and played_sound is not None and sound_start_ms is not None:
+                pre_spans = [(a, min(b, sound_start_ms)) for a, b in voice_spans if a < sound_start_ms]
+                overlap_spans = [(a, b) for a, b in voice_spans if a < sound_start_ms and b > sound_start_ms + 40]
+                if overlap_spans:
+                    issues.append("voice_sound_overlap")
+                if not pre_spans:
+                    issues.append("unannounced_sound")
+                elif speaker_wav and asr_root:
+                    lo_s, hi_s = pre_spans[0][0], pre_spans[-1][1]
+                    if slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), hi_s + 40):
+                        asr_tokens = D["decode"](asr_root, tmp_seg, lang)
+                        if not valid_announcement_tokens(expect["sound"], lang, asr_tokens):
+                            issues.append("bad_announcement_audio")
+                    else:
+                        issues.append("unannounced_sound")
+
+            # Non-sound spoken reply verification via Whisper.
+            if expect.get("speech_regex") or expect.get("speech_required"):
+                if not voice_spans:
+                    issues.append("missing_speech")
+                elif expect.get("speech_regex") and speaker_wav and asr_root:
+                    lo_s, hi_s = voice_spans[0][0], voice_spans[-1][1]
+                    if slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), hi_s + 40):
+                        asr_tokens = D["decode"](asr_root, tmp_seg, lang)
+                        if not re.search(expect["speech_regex"], " ".join(asr_tokens)):
+                            issues.append("wrong_speech_audio")
+                    else:
+                        issues.append("missing_speech")
+
+            # Caller-side response latency (from end of user speech to first audible useful response).
+            useful_candidates = []
+            if voice_spans:
+                useful_candidates.append(voice_spans[0][0])
+            if sound_start_ms is not None:
+                useful_candidates.append(sound_start_ms)
+            if expect.get("silent_ok") and music_stop_ms is not None:
+                useful_candidates.append(music_stop_ms)
+            response_ms = (min(useful_candidates) - until_ms) if useful_candidates else None
+            if response_ms is not None:
+                if response_ms < -350:
+                    issues.append("premature_response")
+                elif response_ms > RESPONSE_P95_MS:
+                    issues.append("slow_response")
+            elif not expect.get("silent_ok"):
+                issues.append("missing_speech")
+
+            if expect.get("compound") and (set(issues) & {"music_not_stopped", "missing_sound", "missing_timer", "unannounced_sound", "wrong_sound"}):
+                issues.append("compound_incomplete")
+
+            step_row = dict(
+                id=sid,
+                status="pass" if not issues else "fail",
+                issues=sorted(set(issues)),
+                response_ms=response_ms,
+                interrupt_ms=interrupt_ms,
+                played_sound=played_sound,
+                played_take=played_take,
+            )
+            if not redact and asr_tokens is not None:
+                step_row["speaker_tokens"] = asr_tokens
+            step_results.append(step_row)
+
+    all_issues = sorted({code for st in step_results for code in st["issues"]} | set(scene_issues))
+    return dict(
+        scene=scene_spec["id"],
+        lang=lang,
+        category=scene_spec.get("category", "general"),
+        status="pass" if not all_issues else "fail",
+        issues=all_issues,
+        complaints=sorted(k for k, codes in LAB_COMPLAINTS.items() if set(all_issues) & codes),
+        wakes=max((int(ev["value"]) for ev in events if ev["kind"] == "wakes"), default=0),
+        state_overlap_ms=int(record.get("state_overlap_ms", 0)),
+        worst_lag_ms=int(record.get("worst_lag_ms", 0)),
+        steps=step_results,
+    )
+
+
+def grade_run(spec_path: Path, fixtures_dir: Path, out_dir: Path, asr_dir: Path | None,
+              *, provider: str = "stand_in", redact: bool = False) -> dict:
+    spec, manifest = verify_manifest(spec_path, fixtures_dir)
+    asr = D["check_asr"](asr_dir) if asr_dir else None
+    records = json.loads((out_dir / "record.json").read_text(encoding="utf-8"))
+    by_id = {r["scene"]: r for r in records}
+    spec_by_id = {s["id"]: s for s in spec["scenes"]}
+    graded = []
+    for r in records:
+        sspec = spec_by_id[r["scene"]]
+        spk = out_dir / f"{r['scene']}.speaker.wav"
+        graded.append(grade_scene(sspec, r, spk if spk.is_file() else None, asr, redact=redact))
+
+    passed = sum(1 for g in graded if g["status"] == "pass")
+    complaints = Counter(c for g in graded for c in g["complaints"])
+    latencies = [st["response_ms"] for g in graded for st in g["steps"]
+                 if st["status"] == "pass" and st.get("response_ms") is not None]
+    interrupts = [st["interrupt_ms"] for g in graded for st in g["steps"]
+                  if st.get("interrupt_ms") is not None]
+    return dict(
+        suite="quack-household-lab",
+        provider=provider,
+        status="pass" if passed == len(graded) and graded else "fail",
+        spec_sha256=manifest["spec_sha256"],
+        manifest_sha256=sha256_file(fixtures_dir / "manifest.json"),
+        grader_sha256=sha256_file(Path(__file__)),
+        asr_sha256=D["ASR_SHA"] if asr else None,
+        redacted=redact,
+        passed=passed,
+        total=len(graded),
+        complaints=dict(complaints),
+        response_ms=D["stats"](latencies),
+        interrupt_ms=D["stats"](interrupts),
+        scenes=graded,
+    )
+
+
+def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str,
+            packs_dir: Path, auth_state: Path | None, asr_dir: Path | None,
+            scene_filter: list[str] | None, parallel: int, redact: bool) -> dict:
+    spec, manifest = verify_manifest(spec_path, fixtures_dir)
+    if provider != "stand_in":
+        if parallel > 1:
+            raise ValueError("live provider runs require --parallel 1 to protect single-use OAuth refresh tokens")
+        if auth_state is None or not (auth_state / "ai-auth.json").is_file():
+            raise ValueError("live provider run requires --auth-state containing ai-auth.json")
+
+    selected_ids = set(scene_filter) if scene_filter else None
+    spec_by_id = {s["id"]: s for s in spec["scenes"]}
+    plan_scenes = []
+    for ps in manifest["plan_scenes"]:
+        sspec = spec_by_id[ps["id"]]
+        if provider != "stand_in" and sspec.get("stand_in_only"):
+            continue
+        if selected_ids is not None and ps["id"] not in selected_ids:
+            continue
+        plan_scenes.append(ps)
+    if not plan_scenes:
+        raise ValueError("no matching scenes to run")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plan_file = fixtures_dir / "plan.json"
+    plan_file.write_text(json.dumps(dict(
+        provider=provider,
+        parallel=max(1, parallel),
+        scenes=plan_scenes,
+    ), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    mounts = [
+        f"{fixtures_dir.resolve()}:/lab-plan:ro",
+        f"{out_dir.resolve()}:/lab-out",
+        f"{packs_dir.resolve()}:/lab-packs:ro",
+    ]
+    auth_env = ""
+    if auth_state is not None and provider != "stand_in":
+        mounts.append(f"{auth_state.resolve()}:/lab-auth")
+        auth_env = "QUACK_LAB_AUTH_STATE=/lab-auth "
+
+    log_lvl = os.environ.get("QUACK_LAB_LOG", "info")
+    inner = (
+        f"export QUACK_0DB_QA=1 QUACK_LAB_PLAN=/lab-plan QUACK_LAB_OUT=/lab-out "
+        f"QUACK_LAB_PACKS=/lab-packs {auth_env}QUACK_LAB_LOG={shlex.quote(log_lvl)}\n"
+        'BIN=$(cargo test --locked -p quack --test quack_voice_closed_loop_eval '
+        '--no-default-features --features fbdev,gpu,qa,webrtc-system --no-run 2>&1 '
+        '| tee /lab-out/build.log | sed -n "s/.*Executable.*(\\(.*\\))/\\1/p" | tail -1)\n'
+        'test -x "$BIN"\n'
+        'cd /work/crates/quack && "$BIN" --ignored --exact household_lab::household_lab '
+        '--nocapture > /lab-out/run.log 2>&1'
+    )
+    env = {**os.environ, "QUACK_CARGO_EXTRA_MOUNTS": ",".join(mounts)}
+    subprocess.run([str(ROOT / "tools/quack-cargo.sh"), "exec", inner], cwd=ROOT, env=env, check=True)
+    return grade_run(spec_path, fixtures_dir, out_dir, asr_dir, provider=provider, redact=redact)
+
+
+def self_test() -> dict:
+    """Deterministic 0 dB negative & positive control proof for every complaint class."""
+    from unittest import TestCase
+    tc = TestCase()
+
+    # 1. Verify spec schema integrity and voice/room references.
+    spec = load_spec(DEFAULT_SPEC)
+    tc.assertGreaterEqual(len(spec["scenes"]), 20)
+    langs = {s["lang"] for s in spec["scenes"]}
+    tc.assertEqual(langs, {"en", "he", "ru"})
+    used_voices = {st["voice"] for s in spec["scenes"] for st in s["steps"]}
+    tc.assertTrue(used_voices <= set(spec["voices"]))
+    tc.assertGreaterEqual(len(used_voices), 8, "lab must cover diverse speakers across EN/HE/RU")
+    for s in spec["scenes"]:
+        if s.get("room"):
+            tc.assertIn(s["room"], spec["rooms"])
+
+    # 2. Announcement grader: natural phrases pass across new minimal pairs; bad phrases fail.
+    for subj, lang, phrase, ok in (
+        ("cow", "he", "הנה פרה", True),
+        ("horse", "he", "זה הקול של סוס", True),
+        ("duck", "he", "הנה ברווז", True),
+        ("truck", "en", "Here's a truck", True),
+        ("whale", "ru", "Вот кит", True),
+        ("cow", "he", "אין לי קול של פרה", False),
+        ("cow", "he", "הנה ספרה", False),
+        ("duck", "en", "Here's a truck", False),
+        ("cow", "en", "Here's a cow. Moo!", False),
+        ("cow", "he", "הנה פרה שתיקה", False),
+    ):
+        tc.assertEqual(valid_announcement_tokens(subj, lang, D["words"](phrase)), ok, (subj, lang, phrase))
+
+    # 3. Synthetic person-in-the-room records proving all 5 complaints + neighbors.
+    cow_spec = next(s for s in spec["scenes"] if s["id"] == "cow-he")
+    clean_cow_rec = dict(
+        scene="cow-he", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=700,
+        said=[
+            dict(id="cow", from_ms=2000, until_ms=3400, waited_in_vain=False),
+            dict(id="again", from_ms=9000, until_ms=9800, waited_in_vain=False),
+        ],
+        events=[
+            dict(ms=2100, kind="wakes", value=1),
+            dict(ms=4100, kind="voice_now", value=True),
+            dict(ms=4900, kind="voice_now", value=False),
+            dict(ms=4960, kind="sound", value="cow"),
+            dict(ms=4960, kind="sound_take", value=0),
+            dict(ms=7800, kind="sound", value=None),
+            dict(ms=10400, kind="voice_now", value=True),
+            dict(ms=11100, kind="voice_now", value=False),
+            dict(ms=11160, kind="sound", value="cow"),
+            dict(ms=11160, kind="sound_take", value=0),
+            dict(ms=13800, kind="sound", value=None),
+        ],
+    )
+    res_ok = grade_scene(cow_spec, clean_cow_rec, None, None)
+    tc.assertEqual((res_ok["status"], res_ok["issues"]), ("pass", []))
+    tc.assertEqual(res_ok["steps"][0]["response_ms"], 700)
+
+    # Complaint 1: slow (> 2200 ms)
+    slow_rec = json.loads(json.dumps(clean_cow_rec))
+    slow_rec["events"][1]["ms"] = 6100
+    slow_rec["events"][2]["ms"] = 6900
+    slow_rec["events"][3]["ms"] = 6960
+    slow_rec["events"][4]["ms"] = 6960
+    res_slow = grade_scene(cow_spec, slow_rec, None, None)
+    tc.assertIn("slow_response", res_slow["issues"])
+    tc.assertIn("slow", res_slow["complaints"])
+
+    # Complaint 2: misheard (plays wrong sound or fires sound on digit)
+    digit_spec = next(s for s in spec["scenes"] if s["id"] == "digit-he")
+    bad_digit = dict(
+        scene="digit-he", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=400,
+        said=[dict(id="digit", from_ms=2000, until_ms=3200, waited_in_vain=False)],
+        events=[
+            dict(ms=2100, kind="wakes", value=1),
+            dict(ms=3800, kind="voice_now", value=True),
+            dict(ms=4400, kind="voice_now", value=False),
+            dict(ms=4460, kind="sound", value="cow"),
+        ],
+    )
+    tc.assertIn("unrequested_sound", grade_scene(digit_spec, bad_digit, None, None)["issues"])
+
+    # Complaint 3: unannounced sound (zero voice_now before sound)
+    mute_rec = json.loads(json.dumps(clean_cow_rec))
+    mute_rec["events"] = [ev for ev in mute_rec["events"] if not (ev["kind"] == "voice_now" and ev["ms"] < 6000)]
+    res_mute = grade_scene(cow_spec, mute_rec, None, None)
+    tc.assertIn("unannounced_sound", res_mute["issues"])
+    tc.assertIn("unannounced", res_mute["complaints"])
+
+    # Complaint 3b: voice overlaps sound
+    ov_rec = json.loads(json.dumps(clean_cow_rec))
+    ov_rec["state_overlap_ms"] = 120
+    tc.assertIn("voice_sound_overlap", grade_scene(cow_spec, ov_rec, None, None)["issues"])
+
+    # Complaint 4: compound stop+cow where cow is dropped (music stops, no cow)
+    comp_spec = next(s for s in spec["scenes"] if s["id"] == "stop-and-cow-en")
+    dropped_cow = dict(
+        scene="stop-and-cow-en", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=500,
+        said=[dict(id="stop_cow", from_ms=3000, until_ms=5200, waited_in_vain=False)],
+        events=[
+            dict(ms=0, kind="music", value=True),
+            dict(ms=3100, kind="wakes", value=1),
+            dict(ms=5800, kind="music", value=False),
+        ],
+    )
+    res_comp = grade_scene(comp_spec, dropped_cow, None, None)
+    tc.assertIn("missing_sound", res_comp["issues"])
+    tc.assertIn("compound_incomplete", res_comp["issues"])
+    tc.assertIn("compound", res_comp["complaints"])
+
+    # Complaint 5a: slow interruption (> 400 ms), ignoring a 20 ms inter-syllable dip before real cutoff
+    int_spec = next(s for s in spec["scenes"] if s["id"] == "interrupt-en")
+    slow_int = dict(
+        scene="interrupt-en", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=700,
+        said=[
+            dict(id="long_reply", from_ms=2000, until_ms=3600, waited_in_vain=False),
+            dict(id="barge_duck", from_ms=5000, until_ms=6400, waited_in_vain=False),
+        ],
+        events=[
+            dict(ms=2100, kind="wakes", value=1),
+            dict(ms=4200, kind="voice_now", value=True),
+            dict(ms=5200, kind="voice_now", value=False),  # 20 ms consonant dip, NOT cutoff
+            dict(ms=5220, kind="voice_now", value=True),
+            dict(ms=5650, kind="voice_now", value=False),  # real 650 ms cutoff (> 400 ms)
+            dict(ms=7000, kind="voice_now", value=True),
+            dict(ms=7600, kind="voice_now", value=False),
+            dict(ms=7660, kind="sound", value="duck"),
+        ],
+    )
+    res_int = grade_scene(int_spec, slow_int, None, None)
+    tc.assertIn("slow_or_missed_interrupt", res_int["issues"])
+    tc.assertNotIn("premature_response", res_int["issues"])
+    tc.assertEqual(res_int["steps"][1]["interrupt_ms"], 650)
+    tc.assertEqual(res_int["steps"][1]["response_ms"], 600)
+    tc.assertIn("clunky", res_int["complaints"])
+
+    # Complaint 5b: false wake in loud kitchen chatter
+    fw_spec = next(s for s in spec["scenes"] if s["id"] == "false-wake-kitchen")
+    tc.assertEqual(grade_scene(fw_spec, dict(scene="false-wake-kitchen", hw_nonzero_samples=0,
+                                             state_overlap_ms=0, aec_active=True, ticks=400,
+                                             said=[], events=[dict(ms=0, kind="wakes", value=0)]), None, None)["status"], "pass")
+    tc.assertIn("false_wake", grade_scene(fw_spec, dict(scene="false-wake-kitchen", hw_nonzero_samples=0,
+                                                        state_overlap_ms=0, aec_active=True, ticks=400,
+                                                        said=[], events=[dict(ms=3100, kind="wakes", value=1)]), None, None)["issues"])
+
+    # Hard invariant: non-zero hardware audio always fails
+    leak = json.loads(json.dumps(clean_cow_rec))
+    leak["hw_nonzero_samples"] = 1
+    tc.assertIn("hw_audio_leak", grade_scene(cow_spec, leak, None, None)["issues"])
+
+    # Complaint coverage completeness
+    all_codes = set().union(*LAB_COMPLAINTS.values())
+    tc.assertEqual(sum(len(v) for v in LAB_COMPLAINTS.values()), len(all_codes))
+
+    return dict(suite="quack-lab-eval-selftest", status="pass", scenes_in_spec=len(spec["scenes"]),
+                voices_in_spec=len(spec["voices"]), checks=14)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Project Quack realistic full-path household voice lab")
+    ap.add_argument("--spec", type=Path, default=DEFAULT_SPEC, help="Lab corpus JSON spec (public or private holdout)")
+    ap.add_argument("--fixtures", type=Path, help="Fixture directory (WAVs + manifest.json + plan.json)")
+    ap.add_argument("--out", type=Path, help="Lab output directory (record.json + *.speaker.wav)")
+    ap.add_argument("--prepare", action="store_true", help="Synthesize multi-speaker voices and kitchen room beds")
+    ap.add_argument("--audit-inputs", action="store_true", help="Verify synthesized speech clips with pinned Whisper")
+    ap.add_argument("--run", action="store_true", help="Run full-path household_lab in 0 dB container and grade")
+    ap.add_argument("--grade", action="store_true", help="Re-grade an existing --out directory offline")
+    ap.add_argument("--self-test", action="store_true", help="Run deterministic negative & positive control self-tests")
+    ap.add_argument("--engine", choices=("voxcpm2", "say"), default="voxcpm2", help="TTS engine for --prepare")
+    ap.add_argument("--provider", choices=("stand_in", "xai_grok", "openai_codex"), default="stand_in")
+    ap.add_argument("--auth-state", type=Path, help="Private state dir with 0600 ai-auth.json (live runs only)")
+    ap.add_argument("--asr-dir", type=Path, help="Directory with whisper-cli and pinned ggml-large-v3-turbo-q5_0.bin")
+    ap.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS)
+    ap.add_argument("--fleurs-dir", type=Path, default=DEFAULT_FLEURS)
+    ap.add_argument("--voxcpm-venv", type=Path, default=DEFAULT_VOXCPM_VENV)
+    ap.add_argument("--voxcpm-cache", type=Path, default=DEFAULT_VOXCPM_CACHE)
+    ap.add_argument("--hf-home", type=Path, default=DEFAULT_HF_HOME)
+    ap.add_argument("--scene", action="append", help="Restrict --run to specific scene ID(s)")
+    ap.add_argument("--parallel", type=int, default=2, help="Parallel scenes for stand_in (live forces 1)")
+    ap.add_argument("--redact-holdout", action="store_true", help="Redact phrases/transcripts/voices for private holdout")
+    ap.add_argument("--json", action="store_true", help="Emit strict JSON")
+    args = ap.parse_args()
+
+    if args.self_test:
+        res = self_test()
+    elif args.prepare:
+        if not args.fixtures:
+            ap.error("--prepare requires --fixtures")
+        res = prepare_lab(args.spec, args.fixtures, engine=args.engine, packs_dir=args.packs_dir,
+                          fleurs_dir=args.fleurs_dir, voxcpm_venv=args.voxcpm_venv,
+                          voxcpm_cache=args.voxcpm_cache, hf_home=args.hf_home)
+    elif args.audit_inputs:
+        if not args.fixtures or not args.asr_dir:
+            ap.error("--audit-inputs requires --fixtures and --asr-dir")
+        res = audit_inputs(args.spec, args.fixtures, args.asr_dir, redact=args.redact_holdout)
+    elif args.run:
+        if not args.fixtures or not args.out:
+            ap.error("--run requires --fixtures and --out")
+        res = run_lab(args.spec, args.fixtures, args.out, provider=args.provider,
+                      packs_dir=args.packs_dir, auth_state=args.auth_state, asr_dir=args.asr_dir,
+                      scene_filter=args.scene, parallel=args.parallel, redact=args.redact_holdout)
+    elif args.grade:
+        if not args.fixtures or not args.out:
+            ap.error("--grade requires --fixtures and --out")
+        res = grade_run(args.spec, args.fixtures, args.out, args.asr_dir,
+                        provider=args.provider, redact=args.redact_holdout)
+    else:
+        ap.error("choose one of --self-test, --prepare, --audit-inputs, --run, --grade")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("status") in ("pass", "ready") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
