@@ -14,7 +14,7 @@ Code, Rust types, tests, `brand/tokens.json`, `os/boards/*`, and `tools/check-in
 ./tools/quack-cargo.sh cargo test --locked -p quack-agent
 ./tools/quack-cargo.sh cargo test --locked -p quack --lib --no-default-features --features fbdev,gpu,qa,webrtc-system
 python3 tools/quack-eval.py --scope <os|voice|spatial|media|ui|all> --json
-python3 tools/quack-eval.py --gate household --voice-evidence "$evidence" --json
+python3 tools/quack-eval.py --gate household --voice-target "$complaint" --voice-evidence "$evidence" --json
 python3 tools/quack-eval.py --gate soak --unit "$unit" --since 6h --json
 uv run --script tools/quack-audio-judge.py packs|classify|ingest --json   # 0 dB local audio QA & baby/kitchen triage
 quackctl traces --last 10 --json && quackctl health --since 24h --json    # inspect TurnTrace / wake telemetry

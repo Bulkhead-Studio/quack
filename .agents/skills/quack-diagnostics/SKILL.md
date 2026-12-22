@@ -83,12 +83,22 @@ python3 tools/quack-room-eval.py --probe "$probe" --esc "$esc" --fixtures "$fixt
 uv run --script tools/quack-room-eval.py --probe "$probe" --fleurs "$wake_cache/data" --require-silero
 ```
 
-For echo or interruption regressions, set `QUACK_QA_FULL_OVERLAP=1` inside the builder and run the `closed_loop_interruptions_at_echo_cancellation_boundaries` and `closed_loop_near_speech_still_interrupts_over_continuous_kitchen_noise` tests. Both exercise playback, capture and the real appliance controller. Distinguish interruption candidates, local follow-up admission, wake scores, actual wake dispatches and addressed replies.
+The duplex scorecard interrupts a reply at every echo phase, in a quiet room and over kitchen noise. It times each one from the first interrupting frame and lists the phases where the person was talked over. It starts after the 650 ms in which the appliance ignores everyone. The `closed_loop_interruptions_at_echo_cancellation_boundaries` and `closed_loop_near_speech_still_interrupts_over_continuous_kitchen_noise` tests cover the rest of the exchange. Distinguish interruption candidates, local follow-up admission, wake scores, actual wake dispatches and addressed replies.
 
 ### Household validation
 
-1. Run `python3 tools/quack-eval.py --gate soak --unit "$unit" --since 6h --json`. Only counters leave the unit. A timestamp join can suggest a repair. Missing coverage cannot clear the window.
-2. Reproduce each field symptom and a working neighbor. Run `python3 tools/quack-dialogue-eval.py --self-test --json` for the five seeded failures per language and `python3 tools/quack-eval.py --gate household --json` for appliance playback and interruption checks. Missing provider evidence must block promotion.
+`voice_reference` in [the baseline](../../../eval/baseline.json) describes the build the family runs: its commit, the best and worst interruptions over repeated runs, and the tests it still fails. The [promotion policy](../../../tools/quack-promotion-eval.py) reads the diff from that commit and decides what a change must prove.
+
+| The change touches | A canary needs |
+|---|---|
+| No voice code | Nothing more. Known failures stay listed as `known`. |
+| Voice code a paired run cannot execute | A declared complaint whose known failure now passes, or `maintenance` |
+| Voice code a paired run executes | The same, plus paired runs on every model with no lost case, slowdown or new unrequested action. A paired gain also proves the complaint |
+
+`release` means finished: every agreed target on both corpora and no known failure left. The deployer gives a canary only to a display that accepts one and runs the build it was compared with.
+
+1. Run `python3 tools/quack-eval.py --gate soak --unit "$unit" --since 6h --json`. Only counters leave the unit. Corrections, repeated requests and half-done requests are leads to reproduce, not verdicts. Missing coverage cannot clear the window.
+2. Reproduce each field symptom and a working neighbor. Run `python3 tools/quack-eval.py --gate household --json` for appliance playback, interruptions and the current verdict. List a new failing test under `known_failures` only if it fails on every run of the household's voice code, and set `proofs_at` to the commit that holds it. The fix must leave that test and its helpers unchanged.
 3. Prepare a fresh [family corpus](../../../eval/dialogue-household.json) once. The local recognizer checks both the input fixtures and the rendered responses. Keep the same corpus and current grader for both builds.
 
 ```sh
@@ -96,14 +106,15 @@ python3 tools/quack-dialogue-eval.py --family --prepare --fixtures "$family"
 python3 tools/quack-dialogue-eval.py --family --audit-inputs --fixtures "$family" --asr-dir "$whisper" --json > "$family/input-audit.json"
 ```
 
-4. Only during an authorized provider benchmark, alternate reference and candidate for at least three full trials per model. Use a fresh evidence directory. Keep every run, including failures. Save the candidate client at `$evidence/quackctl`. Both clients must include the same replay instrumentation. Set `$ctl` to the matching binary for each `$side` (`reference` or `candidate`). The following runs one trial.
+4. Declare the target first: `slow`, `misheard`, `unannounced`, `compound`, `clunky`, `wording`, `wrong` or `maintenance`. Only during an authorized provider benchmark, alternate reference and candidate for at least three full trials per model. The comparator rejects runs that did not take turns. Use a fresh evidence directory. Keep every run, including failures. Save the candidate client at `$evidence/quackctl`. Build the reference from a commit whose voice code matches `voice_reference` and whose `voice_replay` matches the candidate's. Set `$ctl` to the matching binary for each `$side` (`reference` or `candidate`). The following runs one trial. A finished build also needs the default corpus: repeat without `--family`.
 
 ```sh
 mkdir -p "$evidence/$model/$side"
-python3 tools/quack-dialogue-eval.py --family --live --model "$model" --quackctl "$ctl" --state-dir "$state" --fixtures "$family" --asr-dir "$whisper" --json > "$evidence/$model/$side/$trial.json"
+python3 tools/quack-dialogue-eval.py --family --live --voice-target "$complaint" --model "$model" --quackctl "$ctl" --state-dir "$state" --fixtures "$family" --asr-dir "$whisper" --json > "$evidence/$model/$side/$trial.json"
 ```
 
-5. Run `python3 tools/quack-eval.py --gate release --voice-evidence "$evidence" --json` offline. The [comparator](../../../tools/quack-promotion-eval.py) reports lost cases and repeated slowdowns. A/A runs are calibration only. Check the same soak gate after deployment. Any new symptom becomes a failing replay before another change.
+5. Commit, then run `python3 tools/quack-eval.py --gate release --voice-target "$complaint" --voice-evidence "$evidence" --json` offline. Later commits that leave the replayed code alone keep the evidence valid.
+6. Check the same soak gate after deployment. Any new symptom becomes a failing replay before another change. Once the family keeps the canary, move the whole `voice_reference` to it in one commit.
 
 ## 4. `0 dB` Local Acoustic Judge — Sound Packs & Household Triage
 

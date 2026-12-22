@@ -1154,6 +1154,35 @@ def check_no_legacy_wake_and_eval_relics(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_unreplayed_backends(root: pathlib.Path) -> list[str]:
+    """A backend may skip the paid voice comparison only if no voice session names it, even through a re-export."""
+    policy, agent = root / "tools/quack-promotion-eval.py", root / "crates/quack-agent/src"
+    listed = re.search(r"^UNREPLAYED = \(([^)]*)\)", policy.read_text(encoding="utf-8"), re.M) if policy.is_file() else None
+    if listed is None:
+        return ["tools/quack-promotion-eval.py: missing the UNREPLAYED backend list"]
+    names = re.findall(r'"(\w+)"', listed[1])
+    test_module = re.compile(r"^#\[cfg\(test\)\]\n(?:pub )?mod \w+ \{\n.*?^\}\n", re.M | re.S)
+
+    def shipped(path: pathlib.Path) -> str:
+        return re.sub(r"//[^\n]*", "", test_module.sub("", path.read_text(encoding="utf-8")))
+
+    sources = {path.relative_to(root).as_posix(): shipped(path) for path in agent.rglob("*.rs")
+               if re.match(r"(?:voice|prompt)", path.relative_to(agent).as_posix()) and "/tests" not in path.as_posix()}
+    # The live prompt is assembled in tools.rs, which otherwise wires every backend together.
+    tools = agent / "tools.rs"
+    if tools.is_file() and (body := re.search(r"^    fn assemble_prompt\(.*?^    \}\n", shipped(tools), re.M | re.S)):
+        sources["crates/quack-agent/src/tools.rs assemble_prompt"] = body[0]
+    library = shipped(agent / "lib.rs") if (agent / "lib.rs").is_file() else ""
+    errs = []
+    for name in names:
+        exported = [item.strip().split(" as ")[-1] for group in re.findall(rf"pub use {name}::\{{([^}}]*)\}}", library, re.S)
+                    for item in group.split(",") if item.strip()] + re.findall(rf"pub use {name}::(\w+);", library)
+        used = rf"\b{name}(?:::|\.)|\buse [^;]*\b{name}\b" + "".join(rf"|\bcrate::{item}\b" for item in exported)
+        errs += [f"{path}: names `{name}`, so remove it from UNREPLAYED in tools/quack-promotion-eval.py"
+                 for path, text in sorted(sources.items()) if re.search(used, text)]
+    return errs
+
+
 def check_eval_baseline_contract(root: pathlib.Path) -> list[str]:
     """Verify git-tracked `eval/baseline.json` exists and parses cleanly with monotonic threshold fields."""
     errs: list[str] = []
@@ -1237,6 +1266,17 @@ def check_eval_baseline_contract(root: pathlib.Path) -> list[str]:
         kappa = stoch.get("judge_min_kappa")
         if type(kappa) not in (int, float) or not (0.80 <= float(kappa) <= 1.0):
             errs.append(f"eval/baseline.json: stochastic_thresholds.judge_min_kappa must be in [0.80, 1.0] (got {kappa!r})")
+
+    # What the household runs today. A stale test name would silently stop excusing or proving anything.
+    # tools/quack-eval.py checks the rest of the record when it loads it.
+    known = (data.get("voice_reference") or {}).get("known_failures")
+    if not isinstance(known, dict):
+        errs.append("eval/baseline.json: `voice_reference.known_failures` must be an object")
+    else:
+        tests = "".join(path.read_text(encoding="utf-8")
+                        for crate in ("quack", "quack-agent") for path in (root / "crates" / crate).rglob("*.rs"))
+        errs += [f"eval/baseline.json: known failure {name} is not a test in crates/quack or crates/quack-agent"
+                 for name in known if not re.search(rf"\bfn {re.escape(name.rsplit('::', 1)[-1])}\(", tests)]
 
     measured = data.get("measured_metrics")
     if not isinstance(measured, dict):
@@ -1941,6 +1981,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("no_legacy_characters_dir", check_no_legacy_characters_dir),
     ("no_embedded_tts_library", check_no_embedded_tts_library),
     ("eval_baseline_contract", check_eval_baseline_contract),
+    ("unreplayed_backends", check_unreplayed_backends),
     ("eval_harnesses_selftest", check_eval_harnesses_selftest),
     ("voice_facade_schema_cap", check_voice_facade_schema_cap),
     ("no_media_decoder_stderr_null", check_no_media_decoder_stderr_null),
@@ -2393,6 +2434,26 @@ def run_self_test() -> int:
             check_eval_baseline_contract,
             lambda _r: None,
             "missing git-tracked monotonic eval baseline",
+        ),
+        (
+            "unreplayed_backend_reached_through_a_reexport",
+            check_unreplayed_backends,
+            lambda r: (
+                _write_file(r / "tools/quack-promotion-eval.py", 'UNREPLAYED = ("health", "stock_packs")\n'),
+                _write_file(r / "crates/quack-agent/src/lib.rs", "pub use health::{Card, classify as reply_language};\n"),
+                _write_file(r / "crates/quack-agent/src/voice_replay.rs", "fn f() { crate::reply_language(); }\n"),
+            ),
+            "voice_replay.rs: names `health`",
+        ),
+        (
+            "eval_baseline_known_failure_names_no_test",
+            check_eval_baseline_contract,
+            lambda r: (
+                _write_file(r / "crates/quack/src/voice.rs", "fn announces_first() {}\n"),
+                _write_file(r / "eval/baseline.json", json.dumps({"voice_reference": {
+                    "known_failures": {"voice::announces_first": "unannounced", "voice::announces": "unannounced"}}})),
+            ),
+            "known failure voice::announces is not a test",
         ),
         (
             "eval_baseline_loose_faph_threshold",

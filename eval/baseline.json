@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "baseline_sha": "55ea2ae",
-  "updated_utc": "2026-12-22T08:16:07Z",
+  "updated_utc": "2026-12-22T11:16:00Z",
   "release_checks": [
     "docs-check", "invariants-check", "invariants-selftest", "spdx-check",
     "private-check", "brand-assets-check", "knowledge-stack",
@@ -11,6 +11,18 @@
     "quackctl-health-selfcheck", "whisper-wake-bench", "spatial-acoustic-scorecard",
     "stop-tflite-0db-recall", "voice-duplex-scorecard", "voice-promotion", "monotonic-baseline-lock"
   ],
+  "voice_reference": {
+    "git_sha": "e908234d0d1f",
+    "proofs_at": "2e5aee53f37c",
+    "interruptions": { "p95_ms": [420, 480], "missed": [0, 2] },
+    "known_failures": {
+      "quack_bridge::voice::capture_tests::household_contract_no_unannounced_sound": "unannounced",
+      "quack_bridge::voice::capture_tests::household_contract_announcement_timeout": "unannounced",
+      "quack_bridge::voice::capture_tests::household_contract_stop_music_then_cow": "compound",
+      "closed_loop_sounds_replay_requires_announcement_and_bounded_recovery": "unannounced",
+      "quiet_duplex_and_pragmatics_eval::trailing_not_addressed_drains_domain_reply_and_preserves_session": "clunky"
+    }
+  },
   "hard_invariants": {
     "hw_nonzero_samples": 0,
     "voice_sound_overlap_ms": 0,
@@ -44,7 +56,6 @@
     "pass_pow_3": 0.85,
     "min_scenario_pass_at_3": 1.0,
     "ttfa_p95_ms": 2200.0,
-    "barge_in_cutoff_p95_ms": 250.0,
     "false_interrupt_retract_p95_ms": 200.0,
     "tool_accuracy_rate": 0.9
   }

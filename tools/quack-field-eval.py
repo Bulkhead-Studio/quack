@@ -37,8 +37,8 @@ HISTORICAL_MODELS = frozenset(("gpt-live-1.1-codex",))
 NON_SPEECH = {"touch", "timer", "alarm", "system", "companion", "proactive", "agent_turn"}
 SOUNDS = {"sounds.play", "sounds.replay", "sounds.different"}
 HOUSEHOLD_SIGNALS = (
-    "slow_spoken_reply", "he_digit_cow_repair", "sound_missing_voice",
-    "compound_control_only", "compound_missing_play", "rewake_after_partial_action",
+    "slow_spoken_reply", "request_repair", "repeated_request", "sound_missing_voice",
+    "compound_incomplete", "rewake_after_partial_action",
     "sound_single_chunk", "sound_intro_rejected", "voice_sound_overlap",
     "pcm_dropped_total", "connection_error", "duplicate_tts_phrase",
     "duplicate_same_turn_tool", "unanswered_input", "slow_music_command",
@@ -552,6 +552,167 @@ def incidents(events):
                                                 c.get("evidence", {}).get("same_literal_label")))
 
 
+# What an utterance asks for, clause by clause, in the household's three languages. A clause runs from
+# one of these openings to the next, so "stop the song and set a timer" holds two requests.
+# Hebrew writes a final letter differently, so a feminine form is spelled out, never made optional.
+SOUND_ASKED = (r"what (?:does|sound)|how does|איך (?:עוש|נשמע)\w*|איזה קול"
+               r"|как (?:говорит|звучит|мычит|лает|мяукает|крякает)|что говорит")
+VOLUME = (r"turn (?:it|the \w+|this) (?:up|down)|louder|quieter|ת?(?:גביר|נמיך|חליש)י?"
+          r"|(?:по)?громче|(?:по)?тише")
+PUT_ON = (r"put on|play|hear|לשמוע|תשמיעי?|השמע|להשמיע|ת?נג(?:ן|ני)|לנגן|ת?שי(?:ם|מי)|לשים|הפעל|להפעיל|תפעילי?"
+          r"|включи(?:ть|те)?|постав(?:ь|ить|ьте)|проиграй|сыграй|послушать")
+SWITCH_OFF = (r"stop|pause|(?:turn|switch|shut)(?: \w+){0,3}? off|ת?עצורי?|ת?עצרי|לעצור|תפסיקי?|הפסיקי?|הפסק|ת?כב[הי]"
+              r"|לכבות|די|останови|стоп|выключи(?:ть|те)?|прекрати|хватит|погаси|потуши")
+OPENING = re.compile(rf"\b[וש]?(?:{SOUND_ASKED}|{VOLUME}|{SWITCH_OFF}|{PUT_ON}"
+                     r"|(?:turn|switch)(?: \w+){0,3}? on|set|start|wake me|what time|what(?: i|')?s the"
+                     r"|תדליקי?|הדלק|להדליק|תעירי?|להעיר|מה השעה|מה מזג|כמה מעלות"
+                     r"|засеки|зажги|разбуди|заведи|который час|сколько|какая)\b")
+MEDIA = (r"music|song|\bit\b|that|sound|video|radio|מו[זס]יקה|שיר|צליל|סאונד|רעש|סרטון|רדיו|\bזה\b"
+         r"|музык|песн|звук|видео|радио|\bэто\b")
+NOISE = r"sound|noise|קול |צליל|סאונד|רעש|звук|голос"
+PLEASE = r"please|now|it|already|quack|בבקשה|עכשיו|כבר|пожалуйста|уже|сейчас"
+STARTED = ("sounds.play", "sounds.replay", "sounds.different", "sounds.create", "sounds.ambient")
+PLAYED = ("music.play", "youtube.play", *STARTED)  # Starting something else also stops the music.
+# First match wins inside a clause. No tools means a spoken answer can satisfy it unobserved.
+ASKS = (
+    ("sound", rf"^[וש]?(?:{SOUND_ASKED})|^[וש]?(?:{PUT_ON}).*(?:{NOISE})", STARTED),
+    ("volume", rf"^[וש]?(?:{VOLUME})", ("speaker.volume", "music.control")),
+    ("timer", r"timer|טיימר|таймер|засеки", ("timer.", "music.sleep_timer")),
+    ("alarm", r"alarm|wake me|שעון מעורר|תעירי?|להעיר|будильник|разбуди", ("alarm.",)),
+    ("home", r"\blights?\b|\blamps?\b|\bfan\b|heater|boiler|\bה?אור(?:ות)?\b|מנור|מזגן|\bה?דוד\b|מאוורר"
+             r"|\bсвет|ламп|кондиционер", ("home.",)),
+    ("lookup", r"^ו?(?:what|מה|כמה|который|сколько|какая)", ()),
+    ("stop", rf"^[וש]?(?:{SWITCH_OFF})(?:\W+(?:{PLEASE}))?\W*$|^[וש]?(?:{SWITCH_OFF}).*?(?:{MEDIA})"
+             rf"|^(?:turn|switch|shut) (?:\w+ )*?(?:{MEDIA})(?: \w+)*? off",
+     ("media.stop", "music.control", "youtube.control", "youtube.close", "sounds.close", *PLAYED)),
+    ("music", rf"^[וש]?(?:{PUT_ON})", PLAYED),
+)
+# "I can't hear you" and "go play outside" hold a request word and ask for nothing.
+IDLE = re.compile(r"(?:n't|cannot|\bgo|\bאי אפשר|\bלא(?: \w+)?|\bне(?: \w+)?|невозможно|нельзя)\s+$")
+DRESSING = re.compile(r"^[וש]?(?:put on|ת?שי(?:ם|מי)|לשים|постав(?:ь|ить|ьте))\b")
+FILLER = frozenset("""
+    hey ok okay please now already come on quack so just can could you i said again
+    נו כבר בבקשה עכשיו קוואק הי היי אז אמרתי שוב ну уже пожалуйста сейчас квак эй же я сказал сказала наконец
+""".split())
+
+NOT = re.compile(r"\b(?:not|לא|не)\b|n't\b")
+# "No, a duck" corrects. "No fair", "לא רוצה" and "не хочу" only start with a negative.
+REFUSES = re.compile(r"^\W*(?:\w+\W+){0,2}?(?:(?:no|nope|לא)(?=\s*[,.!]|\s+(?:a|an|the|i|we)\b)|нет\b)")
+CORRECTS = re.compile(r"\bi (?:said|meant|asked|wanted)\b|\b(?:אמרתי|התכוונתי|ביקשתי|רציתי)\b"
+                      r"|\bя (?:сказал|просил|хотел|имел)а?\b")
+MEANS = re.compile(r"\b(?:i|we) mean(?:t)?\b|\bש?התכוו?(?:נתי|נו)\b|\bמתכוו?(?:ן|נת|נים)\b|\b(?:я|мы) (?:имел|имею)\w*")
+ASKED_FOR = re.compile(r"\b(?:i|we) (?:did(?:n't| not) )?(?:said|say|ask(?:ed)?|wanted)\b|\bש?(?:אמר|ביקש|רצי|שאל)(?:תי|נו)\b"
+                       r"|\bאני אומר(?:ת)?\b|\b(?:я|мы)(?: \w+){0,3} (?:сказал|говорю|говорил|просил|попросил|спросил|спрашивал|хотел)\w*")
+# Naming the mistake needs no other word of the request.
+BLAMES = re.compile(r"\byou (?:misheard|misunderstood|got (?:it|that) wrong)|^\W*wrong\b|\bטעית\b|\bלא הבנת\b"
+                    r"|\bне так понял|ослышал|^\W*неправильно\b|\bне та\b"
+                    r"|^\W*(?:(?:that's|it's|זה) )?(?:not|לא|не) (?:that|this|it|זה|זאת|то|та|тот|это)(?: one)?\W*$")
+SMALL_WORDS = frozenset("""
+    a an the this that it is are do does did can could you me my i we to of for in on at and or then now more again one
+    no not nope yes ok okay please thanks thank hey quack what how which who when some want said meant asked wanted
+    another different other else enough bye goodbye nothing never mind all done something about
+    stop pause play sound sounds noise song music hear make makes say says give tell let turn put set start
+    לא כן תודה בבקשה עוד פעם שוב עכשיו רגע את של לי לנו זה זאת מה איך איזה כמה עם על גם אני אתה או די
+    אחר אחרת אחרים מספיק ביי להתראות כלום משנה זהו משהו אחד אחת אמרתי התכוונתי ביקשתי רציתי
+    תשמיע תנגן נגן תשים שים תעצור עצור תפסיק קול צליל שיר מוזיקה עושה עושים
+    нет не да спасибо пожалуйста еще раз сейчас и а но или это как что какой мне нам я ты в на из у про
+    другой другую другое другие пока ничего все нибудь один одну одно сказал сказала просил просила хотел хотела
+    имел имела виду включи поставь останови выключи звук песня музыка говорит делает
+""".split())
+
+
+def variants(word):
+    """Hebrew attaches short prefixes, so 'the cow' and 'cow' are one word."""
+    return {word} | {word[n:] for n in (1, 2, 3) if len(word) - n >= 3 and not word[:n].strip("ולבהכמש")}
+
+
+def shared_start(a, b):
+    return next((n for n, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+
+def same_word(a, b):
+    """Allow a different ending, as in Russian cases and plurals. Fifteen and fifty differ by more."""
+    shared = shared_start(a, b)
+    return bool(variants(a) & variants(b)) or (3 <= shared >= min(len(a), len(b)) - 1
+                                               and max(len(a), len(b)) - shared <= 2)
+
+
+def sounds_alike(a, b):
+    """Different words one letter apart: digit and cow in Hebrew, goat and boat in English."""
+    def one_edit(x, y):
+        start = shared_start(x, y)
+        return max(len(x), len(y)) - start - shared_start(x[start:][::-1], y[start:][::-1]) == 1
+    return not same_word(a, b) and any(one_edit(x, y) for x in variants(a) for y in variants(b))
+
+
+def plain(text):
+    return re.sub(r"[\u0591-\u05c7]", "", text.casefold().replace("ё", "е").replace("’", "'"))
+
+
+def content(said):
+    """The words that carry the request. Digits are the point of a timer correction."""
+    return {w for w in re.findall(r"\d+|[^\W\d_]{3,}", said) if w not in SMALL_WORDS and not OPENING.fullmatch(w)}
+
+
+def same_request(a, b):
+    """The same words, once impatience and politeness are gone."""
+    a, b = ([w for w in re.findall(r"[^\W_]+", text) if w not in FILLER] for text in (a, b))
+    return bool(a) and a == b
+
+
+def undone(said, tools):
+    """Requests in this utterance, and the ones no successful tool of the turn delivered."""
+    openings = []
+    for m in OPENING.finditer(said):
+        # An opening right after another one is its title: "play Wake Me Up".
+        titled = openings and not said[openings[-1].end():m.start()].strip()
+        if not titled and not IDLE.search(said[:m.start()]):
+            openings.append(m)
+    asked, open_ = set(), set()
+    for n, m in enumerate(openings):
+        clause = said[m.start():openings[n + 1].start() if n + 1 < len(openings) else len(said)]
+        found = next((ask for ask in ASKS if re.search(ask[1], clause)), None)
+        if not found or n and found[0] == "music" and DRESSING.search(clause) and not re.search(MEDIA, clause):
+            continue  # "...and put on your shoes" is for a child.
+        asked.add(found[0])
+        if found[2] and not any(tool.startswith(found[2]) for tool in tools):
+            open_.add(found[0])
+    return asked, open_
+
+
+def corrected(before, answer, said):
+    """The family is fixing what Quack understood. Declining, answering its question or moving on is not a fix."""
+    if BLAMES.search(said):
+        return True
+    old, new, reply = content(before), content(said), content(answer)
+    fresh = {w for w in new if not any(same_word(w, x) for x in old)}
+    gone = {w for w in old if not any(same_word(w, x) for x in new)}
+    kept = new - fresh
+    claim = ASKED_FOR.search(said) or MEANS.search(said)
+    if claim and not new and NOT.search(said[:claim.end()]):
+        return True  # "That's not what I asked."
+    # "I said duck" is about the request. "I said sit down and eat" is not.
+    if new and CORRECTS.search(said) and (kept or len(fresh) <= 1 or MEANS.search(said)
+                                          or any(sounds_alike(x, w) for x in old for w in fresh)):
+        return True
+    asked, denies = answer.rstrip().endswith("?"), NOT.search(said)
+    # "No, a duck!" repeats a word of the request that Quack's answer left out.
+    if reply and not asked and (REFUSES.search(said) or denies) and any(
+            not any(same_word(w, x) for x in reply) for w in kept):
+        return True
+    if denies:
+        # "A cow, not a digit" puts the word Quack heard beside the one it should have heard.
+        words = [w for w in re.findall(r"[^\W_]+|[,.!?]", said) if w not in SMALL_WORDS or w in ("not", "לא", "не")]
+        denied = {after for word, after in zip(words, words[1:]) if word in ("not", "לא", "не")}
+        if (denied & kept or any(sounds_alike(x, w) for x in kept for w in fresh)
+                or fresh and any(same_word(w, x) for w in denied for x in old | reply)):
+            return True
+    if fresh and REFUSES.search(said):
+        # "No, the other song" answers "Which song?". It fixes a question about a word it then replaces.
+        return not asked or any(same_word(w, x) for w in gone for x in reply)
+    return len(fresh) == 1 and any(sounds_alike(x, w) for x in gone for w in fresh)
+
+
 def repair_signals(events, history):
     """Join only unambiguous end times. History session IDs are independent of trace IDs."""
     ends = defaultdict(list)
@@ -570,44 +731,38 @@ def repair_signals(events, history):
         if len(choices) == 1:
             matched[id(choices[0])].append(x)
     # History stays in this process. Never put text, IDs or timestamps in the report.
-    joined = {k: re.sub(r"[\u0591-\u05c7]", "", xs[0]["said"].casefold())
-              for k, xs in matched.items() if len(xs) == 1}
-    digit = re.compile(r"\b[ולבהכמש]{0,3}סי?פרה\b")
-    cow = re.compile(r"\b[ולבהכמ]{0,2}פרה\b")
-    compound = re.compile(
-        r"\b(?:stop|pause|turn off)\b.{0,60}\b(?:music|song)\b.{0,40}\b(?:play|let me hear)\b\s+\w"
-        r"|(?:עצור|תעצור|תפסיק|כבה).{0,40}(?:מו[זס]יקה|שיר).{0,30}(?:תשמיע|השמע|נגן)"
-        r"|(?:останови|выключи).{0,40}(?:музык|песн)\w*.{0,30}(?:включи|проиграй|дай послушать)")
+    joined = {k: plain(xs[0]["said"]) for k, xs in matched.items() if len(xs) == 1}
+    answers = {k: plain(str(xs[0].get("answer") or "")) for k, xs in matched.items() if len(xs) == 1}
     previous = None
     for start, t, flags in sorted(events, key=lambda e: e[0]):
         said = joined.get(id(t), "")
-        if t.get("trigger") in NON_SPEECH or not t.get("saw_input_transcript"):
+        if t.get("trigger") in NON_SPEECH or not t.get("saw_input_transcript") or (t.get("canvas") or {}).get("game"):
             previous = None
             continue
-        # A control-only receipt cannot establish a requested new track or sound.
+        # A refused or superseded call cannot establish that a request was carried out.
         tools = {a["tool"] for a in t.get("tools", []) if a["ok"] and a.get("status") not in UNAPPLIED}
-        if t["status"] == "ok" and compound.search(said) and not spoken_pack(t):
-            wants_cow = cow.search(said) or re.search(r"\b(?:cow|коров[ауы])\b", said)
-            if wants_cow or not tools & {"music.play", "youtube.play"}:
-                control = tools & {"music.control", "media.stop"}
-                flags["compound_control_only" if control else "compound_missing_play"] = 1
+        asked, open_ = undone(said, tools)
+        if t["status"] == "ok" and len(asked) > 1 and open_:
+            flags["compound_incomplete"] = 1
         if (t["status"] == "ok" and not t.get("tools") and not t.get("unrecognized_reply_blocked")
                 and "first_audio_ms" in t and t["first_audio_ms"] is None
                 and t.get("audio_chunks_pre_tool") == t.get("audio_chunks_post_tool") == 0
                 and t.get("output_transcript_class") == "empty"):
             flags["unanswered_input"] = 1
         if previous:
-            prior, p, before = previous
+            prior, p, before, dropped = previous
             gap = (start - prior).total_seconds() - p["total_ms"] / 1000
             if (-.1 <= gap <= 12 and t.get("voice_model_id") == p.get("voice_model_id")
-                    and t.get("git_sha") == p.get("git_sha") and spoken_pack(t)):
+                    and t.get("git_sha") == p.get("git_sha")):
                 old = joined.get(id(p), "")
-                if (digit.search(old) and re.search("קול|צליל|עושה|נשמע", old)
-                        and cow.search(said) and digit.search(said) and re.search(r"\bלא\b", said)):
-                    before["he_digit_cow_repair"] = 1
-                if t.get("trigger") == "live" and before.keys() & {"compound_control_only", "compound_missing_play"}:
+                if (old and said and "conversation.end" not in tools
+                        and corrected(old, answers.get(id(p), ""), said)):
+                    before["request_repair"] = 1
+                elif dropped and (content(old) and content(old) == content(said) or same_request(old, said)):
+                    before["repeated_request"] = 1
+                if t.get("trigger") == "live" and before["compound_incomplete"] and spoken_pack(t):
                     before["rewake_after_partial_action"] = 1
-        previous = (start, t, flags) if type(t.get("total_ms")) is int else None
+        previous = (start, t, flags, open_) if type(t.get("total_ms")) is int else None
     return set(joined)
 
 
@@ -851,6 +1006,48 @@ def household_report(raw, history, seconds, now):
                         for g in groups])
 
 
+# (what was said, tools that succeeded) per turn, four seconds apart. PLAY, HALT and TIMER are tool names.
+PLAY, HALT, TIMER = "sounds.play", "music.control", "timer.set"
+MISUNDERSTOOD = (
+    (("איזה קול עושה הספרה",), ("פרה לא ספרה", PLAY)), (("איזה קול עושה הספרה",), ("פרה!", PLAY)),
+    (("איזה קול עושה הספרה",), ("אמרתי פרה", PLAY)), (("איזה קול עושה הספרה",), ("לא, פרה", PLAY)),
+    (("איזה קול עושה הספרה",), ("תשמיע לי קול של פרה", PLAY)), (("תשמיע לי כלב", PLAY), ("לא כלב, חתול", PLAY)),
+    (("play a goat sound", PLAY), ("no I said a boat", PLAY)), (("what does a hat say",), ("cat", PLAY)),
+    (("как звучит цифра",), ("нет, я имела в виду корову", PLAY)),
+    (("איזה קול עושה הספרה",), ("זה לא קול של ספרה זה קול של פרה בבקשה", PLAY)),
+    (("איזה קול עושה הספרה",), ("לא לא אנחנו רוצים לשמוע עכשיו פרה גדולה ולא איזו ספרה", PLAY)),
+    (("включи звук кита", PLAY), ("не кита, а кота", PLAY)),
+)
+HALF_DONE = (
+    ("תפסיק את המוזיקה ותשמיע קול של פרה", HALT), ("די עם המוזיקה, תשמיע פרה", HALT),
+    ("תעצור את המוזיקה ותנגן שיר", HALT), ("תעצור את השיר ותשים טיימר לחמש דקות", HALT),
+    ("stop the song and set a timer for five minutes", HALT),
+    ("stop it and play a dog sound", HALT), ("turn off the lights and play some music", "home.set"),
+    ("pause the music and tell me what time it is",), ("выключи музыку и поставь таймер на пять минут", "media.stop"),
+    ("Please stop that song and let me hear a cow.", HALT), ("עצור את השיר ואז תשמיע לי צליל של פרה.", HALT),
+    ("Выключи песню и дай послушать корову.", HALT), ("Stop the music and play a cow sound", "music.play", "media.stop"),
+)
+RETRIED = ((("תשמיע לי קול של חתול",), ("תשמיע לי קול של חתול", PLAY)),
+           (("set a timer for ten minutes",), ("set a timer for ten minutes", TIMER)))
+# Ordinary household talk. Children repeat themselves, change animals and decline offers.
+ORDINARY = (
+    (("תשמיע פרה", PLAY), ("עוד פעם", "sounds.replay")), (("play a cow sound", PLAY), ("play a cow sound", PLAY)),
+    (("תשמיע פרה", PLAY), ("תשמיע כלב", PLAY)), (("what does a cow say", PLAY), ("what does a dog say", PLAY)),
+    (("как говорит корова", PLAY), ("включи корову", PLAY)), (("איך עושה פרה", PLAY), ("תשמיע את הפרה", PLAY)),
+    (("play a cow", PLAY), ("more cows", PLAY)), (("play a cow", PLAY), ("no",)),
+    (("תשמיע פרה", PLAY), ("לא תודה",)), (("stop the music and play a cow sound", "media.stop", PLAY),),
+    (("תפסיק את המוזיקה ותשמיע פרה", PLAY),), (("תעצור את המוזיקה", HALT),),
+    (("stop the song and set a timer for five minutes", "media.stop", TIMER),),
+    (("תנגן את השיר שביל של נחל ירוק", "music.play"),), (("play stop in the name of love", "music.play"),),
+    (("turn off the kitchen light and the hallway light", "home.set"),),
+    (("tell me a story about a duck and a fox",),),
+    (("tell me a story about a duck",), ("tell me a story about a duck",)),
+    (("מה הספרה אחרי שבע",), ("ומה הספרה אחרי שמונה",)),
+    (("what time is it", "clock.now"), ("what's the weather", "weather.get")),
+    (("תגביר קצת", "speaker.volume"), ("תנגן שיר", "music.play")),
+)
+
+
 def household_self_test(check, request, announced):
     def turn(s, **values):
         return dict(announced, started_at=f"2026-01-02T00:00:{s:02}Z", **values)
@@ -874,29 +1071,69 @@ def household_self_test(check, request, announced):
     result = grade(rows, *words)
     check.assertEqual(result["status"], "fail")
     check.assertEqual({k:v for k,v in result["signals"].items() if v},
-                      dict(slow_spoken_reply=1, he_digit_cow_repair=1, sound_missing_voice=1,
-                           compound_control_only=1, rewake_after_partial_action=1))
+                      dict(slow_spoken_reply=1, request_repair=1, sound_missing_voice=1,
+                           compound_incomplete=1, rewake_after_partial_action=1))
     check.assertEqual(grade([], *words)["status"], "blocked")
     check.assertEqual(grade([wake])["status"], "blocked")
     check.assertEqual(grade([dict(wake, git_sha=None)], (20, "PRIVATE"))["status"], "blocked")
     check.assertEqual(grade([stop, wake], (14, "Stop the music"), (20, "Play a cow sound"))["status"], "clear")
-    check.assertEqual(grade([wake], (20, "Stop the music and play a cow sound"))["status"], "clear")
     check.assertEqual(grade([stop, wake], (15, words[2][1]), (20, "PRIVATE"))["status"], "blocked")
     duplicate = dict(wake, duplicate_tts_phrase=True, tools=wake["tools"] * 2)
     check.assertEqual(grade([duplicate], (20, "PRIVATE"))["status"], "fail")
     quiet = dict(stop, tools=[], output_transcript_class="empty")
     check.assertEqual(grade([quiet], (14, "PRIVATE"))["signals"]["unanswered_input"], 1)
-    for text in ("Please stop that song and let me hear a cow.",
-                 "עצור את השיר ואז תשמיע לי צליל של פרה.",
-                 "Выключи песню и дай послушать корову."):
-        for control in (stop, dict(stop, first_audio_ms=1800, audio_chunks_post_tool=30)):
-            check.assertEqual(grade([control], (14, text))["signals"]["compound_control_only"], 1)
-        for calls in ([], [dict(tool="music.play", ok=True)]):
-            check.assertEqual(grade([dict(stop, tools=calls)], (14, text))["signals"]["compound_missing_play"], 1)
-        check.assertEqual(grade([wake], (20, text))["status"], "clear")
-    for change in (((4, "מה הספרה שבע"), words[1]), (*words[:2], (4, "ambiguous")),
-                   (words[0], (8, "תשמיע שוב"))):
-        check.assertEqual(grade(rows, *change)["signals"]["he_digit_cow_repair"], 0)
+
+    def talk(*turns, answer="", **last):
+        rows = [turn(4 * n, trigger="followup" if n else "live", turn_id=n + 1,
+                     tools=[dict(tool=name, ok=True, status="playing" if name in SOUNDS else "ok") for name in tools])
+                for n, (_, *tools) in enumerate(turns)]
+        rows[-1].update(last)
+        history = [dict(at=int(base.timestamp()) + 4 * n + 4, said=said, answer=answer)
+                   for n, (said, *_) in enumerate(turns)]
+        signals = household_report(json.dumps(rows), history, 60, base.replace(second=59))["signals"]
+        return {k for k in ("request_repair", "repeated_request", "compound_incomplete",
+                            "rewake_after_partial_action") if signals[k]}
+
+    for book, expected in ((MISUNDERSTOOD, {"request_repair"}), (RETRIED, {"repeated_request"}), (ORDINARY, set()),
+                           ([(one,) for one in HALF_DONE], {"compound_incomplete"})):
+        for turns in book:
+            check.assertEqual(talk(*turns), expected, turns)
+    # Phrases written by someone who had not read the rules. The mistake counts may only fall.
+    book = json.loads((Path(__file__).resolve().parents[1] / "eval/household-phrases.json").read_bytes())
+    mistakes = {name: Counter(missed=0, false_alarms=0) for name in ("corrections", "half_done", "repeated")}
+
+    def judge(name, flagged, expected):
+        mistakes[name]["missed" if expected else "false_alarms"] += flagged != expected
+
+    for before, answer, said, expected in book["corrections"]:
+        judge("corrections", corrected(plain(before), plain(answer), plain(said)), expected)
+    for said, tools, expected in book["half_done"]:
+        asked, open_ = undone(plain(said), set(tools))
+        judge("half_done", len(asked) > 1 and bool(open_), expected)
+    for (first, second), expected in book["repeated"]:
+        flags = talk((first[0], *first[2]), (second[0], *second[2]), answer=first[1])
+        judge("repeated", "repeated_request" in flags, expected)
+    check.assertEqual({name: dict(counts) for name, counts in mistakes.items()},
+                      {name: book["allowed_mistakes"][name] for name in mistakes})
+    # "No" can answer a question. It is a fix when the question held a word the family never said.
+    for before, answer, reply, expected in (
+        ("play the yellow song", "Which singer do you want?", "no, the live version", set()),
+        ("play the yellow song", "Playing the yellow song.", "no, the live version", {"request_repair"}),
+        ("מה עושה הספרה", "התכוונת לספרה שבע?", "לא, כבשה", {"request_repair"}),
+        ("play something by coldplay", "Which coldplay song?", "yellow", set()),
+        ("play a cow", "Here's a cow.", "no, a different one", set()),
+        ("play a goat for the baby", "Here's a goat.", "put the boat book near the bath", set())):
+        check.assertEqual(talk((before, PLAY), (reply, PLAY), answer=answer), expected, (before, answer, reply))
+    check.assertEqual(talk(MISUNDERSTOOD[3][0], ("לא, פרה", "conversation.end")), set())
+    # The same words stop counting across builds, models, games and pauses, or when nobody was heard.
+    fix = MISUNDERSTOOD[0]
+    for change in (dict(git_sha="bbbbbbbb"), dict(voice_model_id="grok-voice-latest"), dict(canvas=dict(game=True)),
+                   dict(started_at="2026-01-02T00:00:40Z"), dict(saw_input_transcript=False), dict(trigger="touch")):
+        check.assertEqual(talk(*fix, **change), set(), change)
+    # A call that was refused or superseded delivered nothing.
+    for change in (dict(ok=False), dict(status="superseded")):
+        calls = [dict(tool=HALT, ok=True, status="ok"), dict(dict(tool=PLAY, ok=True, status="playing"), **change)]
+        check.assertEqual(talk((HALF_DONE[0][0],), tools=calls), {"compound_incomplete"})
     for other in (turn(40), dict(wake, git_sha="bbbbbbbb"), dict(wake, trigger="followup")):
         check.assertEqual(grade([stop, other], *words)["signals"]["rewake_after_partial_action"], 0)
 

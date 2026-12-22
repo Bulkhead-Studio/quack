@@ -23,6 +23,7 @@ import unicodedata
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import wave
 
@@ -32,6 +33,7 @@ CREDITS = ROOT / "eval/dialogue-credits.json"
 INTERACTIONS = ROOT / "eval/dialogue-interactions.json"
 CHOICES = ROOT / "eval/dialogue-choices.json"
 FAMILY = ROOT / "eval/dialogue-household.json"
+PHRASES = ROOT / "eval/household-phrases.json"
 MODELS = ("grok-voice-latest", "gpt-live-1.2-codex")
 RATE = 16000
 RESPONSE_MS = 2200
@@ -44,6 +46,25 @@ TURN_ERRORS = frozenset(("response_timeout", "turn_timeout", "pcm_send_failed", 
                          "provider_go_away", "transcript_limit", "skipped_depleted", "rate_limited",
                          "fixture_setup_failed", "interrupt_failed"))
 RECORDINGS = ("requested", "wrong_title", "wrong_artist", "wrong_version", "no_match")
+# The household complaint behind each code grade() can emit. The promotion self-test rejects an unlisted code.
+COMPLAINTS = {
+    "slow": frozenset(("slow_response", "slow_action", "slow_completion")),
+    "misheard": frozenset(("recognition_mismatch", "missing_stop_clause", "no_final_words")),
+    "unannounced": frozenset(("no_speech", "spoken_target_unverified", "bad_sound_intro",
+                              "bad_sound_intro_audio", "pre_play_speech_suppressed")),
+    "clunky": frozenset(("audio_gap", "unverified_playout", "output_clipping", "incomplete", "transport_error",
+                         "extra_completion", "response_before_input_finished", "false_rejection",
+                         "missed_interrupt", "unexpected_interrupt")),
+    "wording": frozenset(("reply_language", "reply_length", "long_reply", "wrong_spoken_content",
+                          "unexpected_speech", "tool_speech", "unexpected_device_prompt")),
+    "wrong": frozenset(("wrong_tool_sequence", "wrong_action", "wrong_target", "wrong_sound", "wrong_take",
+                        "wrong_recording", "wrong_tool_language", "wrong_timer_state", "wrong_duration_secs",
+                        "wrong_reason", "wrong_game_move", "wrong_starting_music_state",
+                        "wrong_final_music_state", "unexpected_timer_change", "unrequested_tool",
+                        "repeated_tool", "blocked_action", "withdrawn", "timer_conflict")),
+}
+# What a voice change may claim. `compound` is any failure in a two-part request. `maintenance` claims nothing.
+VOICE_TARGETS = (*COMPLAINTS, "compound", "maintenance")
 SOUND_INTRO_REASONS = frozenset((
     "empty", "too_long", "multi_sentence", "repeated_word", "stage_direction",
     "onomatopoeia", "signoff", "script_drift", "tool_speech",
@@ -70,12 +91,57 @@ SOUND_INTRO_BANNED_SIGNOFFS = (
 )
 
 
+# Accept any natural phrase that names the animal. A fixed list of phrases failed good announcements.
+# INVARIANT: refusals and searching can also name it, and never pass.
+ANIMALS = {
+    "cow": dict(en=r"cows?", he=r"פר(?:ה|ות)", ru=r"коров\w*|буренк\w*"),
+    "duck": dict(en=r"duck(?:s|y|ies?|lings?)?", he=r"ברוו?ז\w*", ru=r"ут(?:к|ок|оч|ен|ят|ин)\w*"),
+    "cat": dict(en=r"cats?|kitt(?:y|ies|ens?)", he=r"חת(?:ול|לתול)\w*",
+                ru=r"кош(?:к|ек|еч|ач)\w*|кот(?:а|у|ы|ов|ик\w*|ен\w*|ят\w*)?|кис(?:а|у|к\w*)"),
+    "dog": dict(en=r"dog(?:s|gy|gies?)?|pup(?:s|py|pies)?", he=r"כלב\w*",
+                ru=r"соба[кч]\w*|п(?:ес|с)(?:а|у|ы|ик\w*)?|щен\w*"),
+    "other": dict(en=r"horse|sheep|goat|pig|frog|owl|wolf|whale|chicken|rooster|lion|tiger|digit",
+                  he=r"סוס|כבשה|עז|חזיר|צפרדע|ינשוף|זאב|לוויתן|תרנגול(?:ת)?|אריה|נמר|סי?פרה",
+                  ru=r"лошадь|овца|коза|свинья|лягушка|сова|волк|кит|курица|петух|лев|тигр|цифр[ауы]"),
+}
+HERE_IS = dict(en=r"\bhere (?:s|is|are|comes?)\b", he=r"\bהי?נה\b", ru=r"\bвот\b")
+NOT_AN_INTRO = {lang: frozenset(text.split()) for lang, text in dict(
+    en="no not t cannot cant dont wont couldnt didnt isnt unable sorry unavailable missing fail failed error without "
+       "instead did should shall would want mean meant which or maybe looking searching trying wait moment second loading",
+    he="לא אין איני אינני אינו אינה אי מצטער מצטערת סליחה חסר חסרה נכשל נכשלה תקלה שגיאה בלי במקום האם רוצה רוצים "
+       "התכוונת התכוונתם או אולי מחפש מחפשת רגע שנייה שניה מנסה טוען טוענת",
+    ru="не нет нельзя без извини извините прости простите отсутствует отсутствуют недоступен недоступна недоступно "
+       "ошибка сбой хочешь хотите или вместо имел имела имели ищу поищу найду подожди подождите минутку минуту "
+       "секунду секундочку пробую загружаю ли").items()}
+
+
+def presented_part(lang, tokens):
+    """Politeness can come before "here is", as in "No problem, here's a cow"."""
+    text = " ".join(tokens)
+    starts = [m.start() for m in re.finditer(HERE_IS[lang], text)]
+    return text[starts[-1]:].split() if starts else tokens
+
+
+def names_only(animal, lang, tokens):
+    """The phrase presents this animal and mentions no other."""
+    prefix = "[ולבהכמש]{0,3}" if lang == "he" else ""
+    named = {kind for kind, forms in ANIMALS.items() for token in tokens
+             if re.fullmatch(f"{prefix}(?:{forms[lang]})", token)}
+    return named == {animal}
+
+
 def sound_intro_audio_valid(tokens):
     """Audit rendered Sound Pack intro audio independently of provider captions."""
+    # "Here's" is one word. words() splits it, and the leftover "s" is no repetition either.
+    tokens = [tok for tok in tokens if tok not in ("s", "t", "d", "m", "ll", "re", "ve")]
     if not 1 <= len(tokens) <= 6:
         return False
     joined = " ".join(tokens)
     if any(phrase in joined for phrase in SOUND_INTRO_BANNED_SIGNOFFS):
+        return False
+    # A stretched "mooooo" is still an imitation.
+    stretched = {re.sub(r"(.)\1{2,}", r"\1" * n, tok) for tok in tokens for n in (1, 2) if re.search(r"(.)\1{2,}", tok)}
+    if stretched & SOUND_INTRO_ONOMATOPOEIA:
         return False
     counts = Counter()
     for tok in tokens:
@@ -269,20 +335,11 @@ def spoken_target(case, lang, tokens):
             return "no_recognition"
         if not sound_intro_audio_valid(tokens):
             return "bad_sound_intro_audio"
+        shown = presented_part(lang, tokens)
+        presented = not NOT_AN_INTRO[lang] & set(shown)
         if case.get("action") == ["play"]:
-            if case.get("query") == "cow":
-                # Require a whole localized introduction. A refusal can also name the animal.
-                forms = {
-                    "en": r"(?:(?:here|this) (?:s|is) |listen to )?(?:a |the |your )?cow(?: sound)?",
-                    "he": r"(?:הנה |זאת |זו |תקשיבו? ל|ככה עושה |כך עושה )?(?:ה?קול של |צליל של )?ה?פרה",
-                    "ru": r"(?:вот |это |вот и )?(?:корова|звук коровы|голос коровы|так говорит корова)",
-                }
-                return "target_heard" if re.fullmatch(forms[lang], " ".join(tokens)) else "target_not_heard"
-            else:
-                options = {"duck": ("duck", "ברווז", "утка"), "cat": ("cat", "חתול", "кошка", "кот"),
-                           "dog": ("dog", "כלב", "собака")}.get(case.get("query"), ())
-        else:
-            return "target_heard"
+            presented = presented and names_only(case["query"], lang, shown)
+        return "target_heard" if presented else "target_not_heard"
     else:
         return "unscored"
     if not tokens:
@@ -308,6 +365,29 @@ def audit_reply(root, directory, index, case, lang):
         wav.unlink(missing_ok=True)
 
 
+INTRO_CONTROLS = {
+    # The first rows mirror the appliance's own accepted introductions in voice_xai_grok/sound.rs.
+    "en": (("Here's a cow!", "Listen to this cow!", "Listen... a cow!", "Here's the sound of a cow", "Here comes a cow",
+            "A cow, coming up!", "Sure, here's a cow", "What does the cow say?", "I found a cow!",
+            "Music's off, here's a cow", "Can you hear the cow?", "A happy brown cow"),
+           ("", "Here's a dog", "Not a cow", "I can't play a cow", "I cant play a cow", "I won’t play a cow",
+            "Cannot play cow", "No cow sound", "Sorry, no cow", "Cow sound failed", "Cow unavailable",
+            "Did you mean a cow?", "Do you want a cow?", "Which cow?", "A cow or a dog?", "Looking for a cow",
+            "One moment, cow", "Here's a digit", "Here's a cow, moo!", "Cow cow cow", "Here's a cow and a horse",
+            "Would you like a cow?", "Here is the sound of a cow")),
+    "he": (("הנה פרה!", "הנה הפרה שלנו!", "שימו לב, הנה פרה!", "הנה סאונד של פרה!", "הקשיבו לפרה!", "זה הקול של פרה",
+            "ככה נשמעת פרה", "בבקשה, פרה", "עצרתי את המוזיקה, הנה פרה", "איך עושה פרה?"),
+           ("", "הנה ספרה", "הנה הספרה", "הנה כלב", "לא פרה", "אין קול של פרה", "איני יכול להשמיע פרה",
+            "אי אפשר להשמיע פרה", "מצטער, אין פרה", "חסרה פרה", "האם התכוונת לפרה", "רוצה פרה?", "פרה או כלב",
+            "מחפש פרה", "רגע, פרה", "הנה פרה מו", "הנה פרה שתיקה", "לא מצאתי פרה")),
+    "ru": (("Вот корова!", "Послушай, как мычит корова!", "Вот так говорит корова", "Слушай корову", "Это звук коровы",
+            "Музыка выключена, вот корова", "А вот и коровка!"),
+           ("", "Вот собака", "Вот цифра", "Не корова", "Нет звука коровы", "Нельзя включить корову",
+            "Звук коровы отсутствует", "Не могу включить корову", "Извини, корова недоступна", "Хочешь корову?",
+            "Корова или собака", "Ищу корову", "Секунду, корова", "Вот корова тихо", "Вы имели в виду корову?")),
+}
+
+
 def check_family(check, good):
     cases = dict(catalogue(json.loads(FAMILY.read_bytes())))
     rejected = Counter()
@@ -331,11 +411,9 @@ def check_family(check, good):
         number = cases["digit-" + lang][0][0]
         check.assertEqual(spoken_target(cow, lang, words(intro)), "target_heard")
         check.assertEqual(spoken_target(number, lang, words(digit)), "target_heard")
-        for bad in ("הנה ספרה", "לא פרה", "הנה כלב", "אין קול של פרה", "איני יכול להשמיע פרה",
-                    "not a cow", "I can't play a cow", "I won’t play a cow", "cannot play cow",
-                    "не корова", "нет звука коровы", "нельзя включить корову", "cow moo", "",
-                    "cow sound failed", "חסרה פרה", "Звук коровы отсутствует"):
-            check.assertNotEqual(spoken_target(cow, lang, words(bad)), "target_heard")
+        for phrases, expected in zip(INTRO_CONTROLS[lang], (True, False)):
+            for phrase in phrases:
+                check.assertIs(spoken_target(cow, lang, words(phrase)) == "target_heard", expected, phrase)
         ok = dict(good, input_class=lang, output_class=lang, projected_music_before=False,
                   projected_music_after=False, checked_audio="target_heard", timer_changed=False, playout_until_ms=4010,
                   recognition={"contrast":"cow"}, calls=[sound])
@@ -494,6 +572,10 @@ def self_test():
         verdict = spoken_target(duck_case, lang, words(bad_intro))
         check.assertEqual(verdict, "bad_sound_intro_audio", bad_intro)
         check.assertIn("bad_sound_intro_audio", grade(duck_case, dict(good, checked_audio=verdict), lang)["issues"])
+    for refusal in ("I can't play a duck", "Not a duck", "No duck sound", "Here's a duck and a dog"):
+        check.assertEqual(spoken_target(duck_case, "en", words(refusal)), "target_not_heard")
+    check.assertEqual(spoken_target(dict(call="sounds", action=["replay"]), "en", words("I can't play that again")),
+                      "target_not_heard")
     check.assertEqual(spoken_target(dict(call="sounds", action=["replay"], reply="speech"), "he", words("הנה שוב שתיקה")),
                       "bad_sound_intro_audio")
     check.assertEqual(spoken_target(dict(call="sounds", action=["replay"], reply="speech"), "he", words("הנה שוב")),
@@ -719,6 +801,12 @@ def self_test():
                        dict(input_finals=0), dict(held_back=True), dict(final_input_text_ms=5000),
                        dict(error="response_timeout"), dict(admission="noise")]:
             check.assertTrue(grade(choice, dict(matched, **change), lang)["projected_issues"])
+    # Phrases written by someone who had not read the rules. The mistake counts may only fall.
+    book, mistakes = json.loads(PHRASES.read_bytes()), Counter()
+    for lang, animal, phrase, accept in book["announcements"]:
+        heard = spoken_target(dict(call="sounds", action=["play"], query=animal), lang, words(phrase)) == "target_heard"
+        mistakes["accepted" if heard else "rejected"] += heard != accept
+    check.assertEqual({k: mistakes[k] for k in ("rejected", "accepted")}, book["allowed_mistakes"]["announcements"])
     turns, rejected = check_family(check, good)
     print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids), pronunciation_turns=18,
                           interaction_turns=36, choice_turns=len(choices), family_turns=turns,
@@ -1299,6 +1387,7 @@ def evaluate(args, spec):
     if not set(selected) <= set(available) or len(set(selected)) != len(selected):
         raise ValueError("unknown or duplicate scene")
     records, cold = [], []
+    started_at = int(time.time())
     git_sha = None
     client = digest(args.quackctl)
     unavailable = None
@@ -1351,6 +1440,7 @@ def evaluate(args, spec):
         raise ValueError("replay binary changed")
     print(json.dumps(dict(suite="quack-dialogue", version=spec["version"], model=args.model,
                           profile=args.profile, git_sha=git_sha, run_id=uuid.uuid4().hex,
+                          started_at=started_at, voice_target=args.voice_target,
                           spec_sha256=digest(args.source), grader_sha256=digest(Path(__file__)),
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
                           client_sha256=client, connect_ms=stats(cold),
@@ -1391,6 +1481,8 @@ def main():
     profiles.add_argument("--pronunciation", action="store_true",
                         help="Use the separate 18-turn code-switching and recording-credit test")
     parser.add_argument("--model", choices=MODELS)
+    parser.add_argument("--voice-target", choices=VOICE_TARGETS,
+                        help="What the measured change sets out to fix. Declare it before the first run")
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--quackctl", type=Path)
     parser.add_argument("--fixtures", type=Path)
