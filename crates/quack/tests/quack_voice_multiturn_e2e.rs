@@ -646,6 +646,7 @@ fn interrupting_an_active_effect_allows_followup_speech() {
     app.player.clear_tap();
     voice.push(tool("duck", "sounds_play", json!({"subject":"duck"})));
     assert!(app.wait(WAIT, |_| !voice.responses().is_empty()));
+    voice.push(tone(30.0, 120)); // "Here's a duck!"
     voice.push(VoiceEvent::TurnComplete);
     assert!(
         app.wait(WAIT, |a| tone_level(&a.player.tap_samples(480), 71.0)
@@ -1347,7 +1348,7 @@ fn sibling_cancel_during_drain_defers_screen_eye_until_pcm_drains() {
 }
 
 #[test]
-fn sibling_cancel_releases_silent_sound_without_turn_complete() {
+fn sibling_cancel_withdraws_a_sound_that_nobody_announces() {
     sound_batch_with_cancelled_sibling(SiblingCancel::Silent);
 }
 
@@ -1551,6 +1552,20 @@ fn sound_batch_with_cancelled_sibling(order: SiblingCancel) {
     }
     let _ = release_tx.send(());
 
+    if order == SiblingCancel::Silent {
+        // The provider gets its chance to speak. Then the turn ends without the recording.
+        assert!(app.wait(WAIT, |a| a.controller.runtime().ctx.sounds.active().is_none()));
+        assert!(cancel_at.elapsed() >= Duration::from_millis(1200), "gave up before the lead-in window");
+        assert!(app.wait(WAIT, |a| a.controller.runtime().ctx.traces.recent(1).iter().any(|t| {
+            t.status == "error" && t.error_kind.as_deref() == Some("sound_unannounced")
+        })));
+        app.settle(Duration::from_millis(400));
+        let heard = active_ranges(&app.player.tap_samples(48_000 * 8), 80.0, 4000.0);
+        assert!(heard.is_empty(), "an unannounced tractor was heard: {heard:?}");
+        voice.push(tool("t-end", "conversation_end", json!({ "reason": "done" })));
+        assert!(app.wait(WAIT, |_| voice.closed()));
+        return;
+    }
     assert!(
         app.wait(WAIT, |a| {
             a.snap()["sound_playing"] == true
@@ -1562,10 +1577,6 @@ fn sound_batch_with_cancelled_sibling(order: SiblingCancel) {
         voice.records()
     );
 
-    if order == SiblingCancel::Silent {
-        assert!(cancel_at.elapsed() >= Duration::from_millis(1200),
-            "silent pack released before the provider lead-in window");
-    }
     voice.push(tool("t-end", "conversation_end", json!({ "reason": "done" })));
     assert!(app.wait(WAIT, |_| voice.closed()));
 

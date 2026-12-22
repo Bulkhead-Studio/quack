@@ -879,6 +879,19 @@ impl RuntimeContext {
         )
     }
 
+    /// Take back one Sound Pack that will not play after all, and show where it was asked from.
+    /// A newer choice stays untouched.
+    pub fn withdraw_sound(&self, presentation_id: u64) -> bool {
+        let _surface_guard = self.sound_surface_lock.lock().unwrap();
+        if self.sounds.active().is_none_or(|sound| sound.presentation_id != presentation_id) {
+            return false;
+        }
+        let (_, parent) = self.sounds.close();
+        let _ = self.ambient.stop_if_owner(presentation_id);
+        let _ = self.settings.set_active_app(if parent == "sounds" { "sounds" } else { "clock" });
+        true
+    }
+
     /// Atomically fence presentations, stop active Sound Pack playback, and tear down any
     /// Sound Pack-owned ambient bed under `sound_surface_lock` (used by the offline Stop word).
     pub fn stop_sound_for_offline_stop_word(&self) {

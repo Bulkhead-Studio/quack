@@ -11128,6 +11128,12 @@ mod quiet_duplex_and_pragmatics_eval {
         }
     }
 
+    /// The provider names the sound and ends its turn. No recording plays before that.
+    fn introduce_sound(voice: &EvalVoiceSession) {
+        voice.push(VoiceEvent::AudioPcm24k(super::synth_pure_voice_tone_24k_bytes(120, 8_000.0)));
+        voice.push(VoiceEvent::TurnComplete);
+    }
+
     /// Full-duplex `0 dB` scripted voice transport that records raw uplink PCM16 bytes,
     /// tool responses, and transport close state.
     struct EvalVoiceSession {
@@ -11431,7 +11437,7 @@ mod quiet_duplex_and_pragmatics_eval {
             json!({ "action": "play", "subject": "duck", "lang": "en" }),
         ));
         assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
-        voice.push(VoiceEvent::TurnComplete);
+        introduce_sound(&voice);
         assert!(
             app.wait(WAIT, |a| a.snap()["sound_playing"] == true),
             "duck sound never started"
@@ -11610,7 +11616,7 @@ mod quiet_duplex_and_pragmatics_eval {
             json!({ "action": "play", "subject": "duck", "lang": "he" }),
         ));
         assert!(app.wait(WAIT, |_| voice.responses().len() == 1));
-        voice.push(VoiceEvent::TurnComplete);
+        introduce_sound(&voice);
         assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
         assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == false
             && a.snap()["state"] == "listening"));
@@ -11653,7 +11659,7 @@ mod quiet_duplex_and_pragmatics_eval {
         let (wire_name, replay_out) = &voice.responses()[1];
         assert_eq!(wire_name, "sounds");
         assert_eq!(replay_out["status"], "replaying");
-        voice.push(VoiceEvent::TurnComplete);
+        introduce_sound(voice);
 
         assert!(
             app.wait(WAIT, |a| a.snap()["sound_playing"] == true),
@@ -11741,7 +11747,7 @@ mod quiet_duplex_and_pragmatics_eval {
             app.controller.runtime().ctx.sessions.resume_token().as_deref(),
             Some("tok-mid-thread-en-he")
         );
-        voice.push(VoiceEvent::TurnComplete);
+        introduce_sound(&voice);
         assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == true));
         assert!(app.wait(WAIT, |a| a.snap()["sound_playing"] == false
             && a.snap()["state"] == "listening"));
@@ -11763,7 +11769,7 @@ mod quiet_duplex_and_pragmatics_eval {
             turn2_out["presentation"]["title"], "מטוס סילון",
             "expected Hebrew localized presentation title 'מטוס סילון': {turn2_out}"
         );
-        voice.push(VoiceEvent::TurnComplete);
+        introduce_sound(&voice);
         assert!(app.wait(WAIT, |a| {
             a.snap()["sound_playing"] == true && a.snap()["sounds_title"] == "מטוס סילון"
         }));

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Bounded live spoken introduction before a Sound Pack recording plays.
-//! Grok speaks naturally in the user's language (using guidance rather than a
-//! rigid script), while audio is held until `response.done` so an unexpected
-//! tool call, duplicate audio part, or spoken tool payload stays silent and the
-//! Sound Pack still releases cleanly.
+//! The spoken introduction before a Sound Pack recording plays.
+//! Grok speaks freely in the user's language, and three times in four it adds a sentence
+//! nobody asked for ("Here's a cow. Moo."). The first good sentence plays as it arrives.
+//! The rest is dropped, and the recording follows without waiting for `response.done`.
+//!
+//! INVARIANT: xAI sends the words of each sentence before its audio, and separates sentences
+//! with at least 320 ms of silence. Pauses inside a sentence stay under 130 ms.
 
 use crate::voice::{VoiceEvent, tool_speech::ToolSpeech};
 use serde_json::Value;
@@ -15,7 +17,6 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_PCM_BYTES: usize = 3_500 * 48;
 const MAX_CAPTION_BYTES: usize = 512;
 const MAX_INTRO_WORDS: usize = 6;
-// Safely below the bridge's `3_400 ms` Grok unintroduced-sound release deadline.
 const MAX_WAIT: Duration = Duration::from_millis(3_200);
 
 /// Closed, zero-PII set of deterministic rejection reasons for live Sound Pack introductions.
@@ -53,8 +54,13 @@ pub(super) struct IntroSettlement {
     pub reject_reason: Option<&'static str>,
 }
 
+/// The letters after an apostrophe count as words here: "Here's the cow's sound" has two "s".
 fn is_repeat_exempt_function_word(token: &str) -> bool {
-    matches!(token, "a" | "an" | "the" | "of" | "and" | "de" | "של" | "את" | "и")
+    matches!(
+        token,
+        "a" | "an" | "the" | "of" | "and" | "de" | "s" | "t" | "d" | "m" | "ll" | "re" | "ve"
+            | "של" | "את" | "и"
+    )
 }
 
 fn is_stage_direction_token(token: &str) -> bool {
@@ -181,11 +187,9 @@ fn extract_alnum_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// Deterministic content guard for agentic spoken Sound Pack intros:
-/// allows any natural single-phrase 1–6 word intro in the user's language while blocking
-/// multi-sentence tails (the primary carrier of `"Cow. Moo."`, `"הנה מכונית. שתיקה."`,
-/// `"Вот пингвин. Тихо."`, double nouns, and sign-offs), stage-direction leaks, vocal
-/// sound imitations, repeated tokens, and cross-script language drift.
+/// Judges one sentence of a spoken introduction: any natural phrase of up to six words in the
+/// user's language passes. Stage directions, imitations of the sound, repeated words, sign-offs
+/// and the wrong script do not.
 pub fn validate_intro_caption(
     caption: &str,
     expected_lang: Option<&str>,
@@ -217,7 +221,7 @@ pub fn validate_intro_caption(
             in_terminator = false;
             continue;
         }
-        let is_term = matches!(ch, '.' | '!' | '?' | ';' | ':' | '\n');
+        let is_term = matches!(ch, '.' | '!' | '?' | ';' | '\n');
         if is_term && !in_terminator {
             sentence_terminators += 1;
             in_terminator = true;
@@ -288,12 +292,114 @@ pub fn validate_intro_caption(
     Ok(())
 }
 
+/// Nothing here names a thing, as in the first half of "Sure! Here's a cow."
+fn is_filler(sentence: &str) -> bool {
+    extract_alnum_tokens(sentence).iter().all(|token| {
+        matches!(
+            token.as_str(),
+            "sure" | "ok" | "okay" | "yes" | "yeah" | "yep" | "alright" | "all" | "right" | "of"
+                | "course" | "got" | "it" | "great" | "cool" | "absolutely" | "no" | "problem"
+                | "done" | "listen" | "hear" | "to" | "this" | "one" | "hey" | "here" | "we" | "go"
+                | "you" | "are" | "בטח" | "בסדר" | "כמובן" | "אוקיי" | "אוקי" | "סבבה" | "כן"
+                | "טוב" | "מעולה" | "בשמחה" | "בוצע" | "הנה" | "זה" | "הקשיבו" | "הקשב"
+                | "הקשיבי" | "תקשיבו" | "שימו" | "לב" | "конечно" | "хорошо" | "да" | "ладно"
+                | "окей" | "отлично" | "готово" | "сейчас" | "пожалуйста" | "вот" | "слушай"
+                | "слушайте" | "послушай" | "послушайте" | "внимание"
+        )
+    })
+}
+
+/// Where the first complete sentence ends, including its punctuation. An ellipsis is a pause
+/// inside a sentence, as in "Listen... a lion!"
+fn sentence_end(text: &str) -> Option<usize> {
+    let mut worded = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if ch == '.' && chars.peek().is_some_and(|&(_, next)| next == '.') {
+            while chars.next_if(|&(_, next)| next == '.').is_some() {}
+        } else if worded && matches!(ch, '.' | '!' | '?' | ';' | '\n') {
+            let mut end = at + ch.len_utf8();
+            while let Some((at, ch)) = chars.next_if(|&(_, next)| matches!(next, '.' | '!' | '?')) {
+                end = at + ch.len_utf8();
+            }
+            return Some(end);
+        } else {
+            worded |= ch.is_alphanumeric();
+        }
+    }
+    None
+}
+
+fn has_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// 10 ms of 24 kHz mono PCM16.
+const BLOCK_BYTES: usize = 480;
+const SENTENCE_GAP_MS: u32 = 200;
+/// Mean square of -42 dBFS. The gaps measure about -67 dBFS and speech about -15.
+const QUIET_POWER: u64 = 67_600;
+
+/// Watches the audio for speech that resumes after the gap between two sentences.
+#[derive(Debug, Default)]
+struct Gap {
+    voiced_ms: u32,
+    quiet_ms: u32,
+}
+
+impl Gap {
+    /// The byte where a new sentence begins, if one does.
+    fn resumes_at(&mut self, pcm: &[u8]) -> Option<usize> {
+        for (index, block) in pcm.chunks(BLOCK_BYTES).enumerate() {
+            let samples = block.chunks_exact(2).map(|b| i64::from(i16::from_le_bytes([b[0], b[1]])));
+            let count = (block.len() / 2).max(1) as u64;
+            if samples.map(|s| (s * s) as u64).sum::<u64>() / count < QUIET_POWER {
+                self.quiet_ms += 10;
+            } else if self.quiet_ms >= SENTENCE_GAP_MS && self.voiced_ms >= 100 {
+                return Some(index * BLOCK_BYTES);
+            } else {
+                self.voiced_ms += 10;
+                self.quiet_ms = 0;
+            }
+        }
+        None
+    }
+
+    fn sentence_is_over(&self) -> bool {
+        self.voiced_ms >= 100 && self.quiet_ms >= SENTENCE_GAP_MS / 2
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// No sentence has been worth saying yet.
+    Waiting,
+    /// The accepted sentence is playing.
+    Speaking,
+    /// The announcement is over. Whatever else arrives is dropped.
+    Over,
+}
+
 #[derive(Debug)]
 pub(super) struct Introduction {
     started: Instant,
     expected_lang: Option<String>,
+    /// The device asked for exactly these words, so they need no other approval.
+    script: Option<Vec<String>>,
+    stage: Stage,
+    /// Words that belong to no judged sentence yet.
     caption: String,
-    pcm: Vec<u8>,
+    /// Audio that belongs to no accepted sentence yet.
+    held: Vec<u8>,
+    /// The accepted words, until their first audio leaves.
+    announcing: Option<String>,
+    spoken_bytes: usize,
+    gap: Gap,
+    /// More words followed the accepted sentence, so any audio after a gap is theirs.
+    more_words: bool,
+    /// Sentences not worth saying, and what was wrong with the first.
+    refused: u32,
+    refusal: Option<IntroRejectReason>,
     item_id: Option<String>,
     output_index: Option<u64>,
     content_index: Option<u64>,
@@ -310,8 +416,16 @@ impl Introduction {
         Self {
             started: Instant::now(),
             expected_lang,
+            script: None,
+            stage: Stage::Waiting,
             caption: String::new(),
-            pcm: Vec::new(),
+            held: Vec::new(),
+            announcing: None,
+            spoken_bytes: 0,
+            gap: Gap::default(),
+            more_words: false,
+            refused: 0,
+            refusal: None,
             item_id: None,
             output_index: None,
             content_index: None,
@@ -320,55 +434,185 @@ impl Introduction {
         }
     }
 
-    pub(super) fn deadline(&self) -> Instant {
-        self.started + MAX_WAIT
+    /// Expect the device's own phrase, such as "Here's a cow." Another good sentence in the same
+    /// script will do. `None` when the phrase cannot be said.
+    pub(super) fn scripted(phrase: &str) -> Option<Self> {
+        let words = extract_alnum_tokens(phrase);
+        let written_in = |low, high| phrase.chars().any(|c| (low..=high).contains(&c));
+        let lang = match () {
+            () if written_in('\u{0590}', '\u{05FF}') => "he",
+            () if written_in('\u{0400}', '\u{04FF}') => "ru",
+            () => "en",
+        };
+        (!words.is_empty() && !ToolSpeech::rejects_complete(phrase)).then(|| Self {
+            script: Some(words),
+            ..Self::new(Some(lang.into()))
+        })
     }
 
+    /// `None` once the announcement is over: its turn has already completed.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        (self.stage != Stage::Over).then(|| self.started + MAX_WAIT)
+    }
+
+    pub(super) fn was_heard(&self) -> bool {
+        self.spoken_bytes > 0
+    }
+
+    /// Replace the frame's speech with whatever may play now.
     pub(super) fn hold(&mut self, frame: &Value, events: &mut Vec<VoiceEvent>) {
+        let incoming = std::mem::take(events);
         let output = frame["output_index"].as_u64();
         let content = frame["content_index"].as_u64();
         let item = frame["item_id"].as_str();
-        match frame["type"].as_str() {
-            Some("response.output_item.done") => self.check_item(&frame["item"], output),
-            Some("response.content_part.done") => {
-                self.check_part(&frame["part"], item, output, content)
-            }
-            Some("response.audio_transcript.done" | "response.output_audio_transcript.done") => {
+        let kind = frame["type"].as_str().unwrap_or("");
+        match kind {
+            "response.output_item.done" => self.check_item(&frame["item"], output),
+            "response.content_part.done" => self.check_part(&frame["part"], item, output, content),
+            "response.audio_transcript.done" | "response.output_audio_transcript.done" => {
                 self.bind_audio(item, output, content);
                 if let Some(text) = frame["transcript"].as_str() {
                     self.check_final(text);
+                    self.judge(true, events);
                 }
             }
-            Some(
-                "response.audio.delta"
-                | "response.output_audio.delta"
-                | "response.audio_transcript.delta"
-                | "response.output_audio_transcript.delta",
-            ) => {
-                self.bind_audio(item, output, content);
-            }
+            "response.audio.delta"
+            | "response.output_audio.delta"
+            | "response.audio_transcript.delta"
+            | "response.output_audio_transcript.delta" => self.bind_audio(item, output, content),
             _ => {}
         }
-        events.retain(|event| {
+        if self.rejected && self.stage == Stage::Speaking {
+            // Another part has begun. The announcement was the first one.
+            self.held.clear();
+            self.end(events);
+        }
+        for event in incoming {
             match event {
-                VoiceEvent::AudioPcm24k(pcm) if self.pcm.len() + pcm.len() <= MAX_PCM_BYTES => {
-                    self.pcm.extend_from_slice(pcm);
-                }
-                VoiceEvent::OutputTranscript(text)
-                    if self.caption.len() + text.len() <= MAX_CAPTION_BYTES =>
-                {
-                    self.caption.push_str(text);
-                }
-                VoiceEvent::OutputTranscript(_) | VoiceEvent::AudioPcm24k(_) => {
-                    self.rejected = true
-                }
+                VoiceEvent::OutputTranscript(text) => self.hear(&text, events),
+                VoiceEvent::AudioPcm24k(pcm) => self.play(pcm, events),
                 VoiceEvent::ToolSpeechBlocked | VoiceEvent::ToolCall { .. } => {
-                    self.tool_speech = true
+                    self.tool_speech |= self.stage == Stage::Waiting;
                 }
-                _ => return true,
+                other => events.push(other),
             }
-            false
-        });
+        }
+        if matches!(kind, "response.audio.done" | "response.output_audio.done") {
+            self.judge(true, events);
+            self.end(events);
+        }
+    }
+
+    fn hear(&mut self, text: &str, events: &mut Vec<VoiceEvent>) {
+        match self.stage {
+            Stage::Over => {}
+            Stage::Speaking => {
+                self.more_words |= has_words(text);
+                if self.more_words && (!self.held.is_empty() || self.gap.sentence_is_over()) {
+                    self.held.clear();
+                    self.end(events);
+                }
+            }
+            Stage::Waiting if self.caption.len() + text.len() > MAX_CAPTION_BYTES => {
+                self.rejected = true;
+            }
+            Stage::Waiting => {
+                self.caption.push_str(text);
+                self.judge(false, events);
+            }
+        }
+    }
+
+    /// Accept the first sentence worth saying. `last` also judges words without a full stop.
+    fn judge(&mut self, last: bool, events: &mut Vec<VoiceEvent>) {
+        self.tool_speech |= self.stage == Stage::Waiting && ToolSpeech::rejects_complete(&self.caption);
+        while self.stage == Stage::Waiting && !self.rejected && !self.tool_speech && has_words(&self.caption) {
+            let Some(end) = sentence_end(&self.caption).or(last.then_some(self.caption.len())) else {
+                return;
+            };
+            let rest = self.caption.split_off(end);
+            let sentence = std::mem::replace(&mut self.caption, rest).trim().to_owned();
+            let requested = self.script.as_ref().is_some_and(|words| *words == extract_alnum_tokens(&sentence));
+            let verdict = validate_intro_caption(&sentence, self.expected_lang.as_deref());
+            if requested || verdict.is_ok() && !is_filler(&sentence) {
+                self.stage = Stage::Speaking;
+                self.announcing = Some(sentence);
+                self.more_words = has_words(&self.caption);
+                let mut held = std::mem::take(&mut self.held);
+                for _ in 0..self.refused {
+                    // A refused sentence takes its own audio with it. The next one may have begun.
+                    let next = Gap::default().resumes_at(&held);
+                    held = next.map(|at| held.split_off(at)).unwrap_or_default();
+                }
+                self.play(held, events);
+            } else {
+                self.refused += 1;
+                self.refusal.get_or_insert(verdict.err().unwrap_or(IntroRejectReason::Empty));
+                if self.held.is_empty() && has_words(&self.caption) {
+                    // Both sentences came before any audio. Nothing tells their audio apart.
+                    self.rejected = true;
+                }
+            }
+        }
+    }
+
+    fn play(&mut self, mut pcm: Vec<u8>, events: &mut Vec<VoiceEvent>) {
+        match self.stage {
+            Stage::Over => return,
+            Stage::Waiting => {
+                if self.held.len() + pcm.len() > MAX_PCM_BYTES {
+                    self.rejected = true;
+                } else {
+                    self.held.extend_from_slice(&pcm);
+                }
+                return;
+            }
+            Stage::Speaking if !self.held.is_empty() => {
+                self.held.extend_from_slice(&pcm);
+                return;
+            }
+            Stage::Speaking => {}
+        }
+        let mut finished = false;
+        if let Some(at) = self.gap.resumes_at(&pcm) {
+            let next = pcm.split_off(at);
+            finished = self.more_words;
+            if !finished {
+                self.held = next;
+            }
+        }
+        if self.spoken_bytes + pcm.len() > MAX_PCM_BYTES {
+            pcm.truncate((MAX_PCM_BYTES - self.spoken_bytes) & !1);
+            finished = true;
+        }
+        if !pcm.is_empty() {
+            self.spoken_bytes += pcm.len();
+            if let Some(words) = self.announcing.take() {
+                events.push(VoiceEvent::OutputTranscript(words));
+            }
+            events.push(VoiceEvent::AudioPcm24k(pcm));
+        }
+        if finished {
+            self.held.clear();
+            self.end(events);
+        }
+    }
+
+    /// The accepted sentence has played. The recording can follow.
+    fn end(&mut self, events: &mut Vec<VoiceEvent>) {
+        if self.stage != Stage::Speaking {
+            return;
+        }
+        if !self.held.is_empty() {
+            // A long pause inside the only sentence. Everything held is its ending.
+            let rest = std::mem::take(&mut self.held);
+            self.spoken_bytes += rest.len();
+            events.push(VoiceEvent::AudioPcm24k(rest));
+        }
+        if self.spoken_bytes > 0 {
+            self.stage = Stage::Over;
+            events.push(VoiceEvent::TurnComplete);
+        }
     }
 
     // The transcript, content part, output item and response may each repeat
@@ -387,7 +631,7 @@ impl Introduction {
     }
 
     fn check_item(&mut self, item: &Value, output: Option<u64>) {
-        self.tool_speech |= item["type"] == "function_call";
+        self.tool_speech |= self.stage == Stage::Waiting && item["type"] == "function_call";
         if let Some(parts) = item["content"].as_array() {
             for (index, part) in parts.iter().enumerate() {
                 self.check_part(part, item["id"].as_str(), output, Some(index as u64));
@@ -411,15 +655,19 @@ impl Introduction {
         }
     }
 
+    /// A final repeats words already judged, unless the deltas never came.
     fn check_final(&mut self, text: &str) {
+        if self.stage != Stage::Waiting || self.refused > 0 {
+            return;
+        }
         if text.len() > MAX_CAPTION_BYTES {
             self.rejected = true;
             return;
         }
-        self.tool_speech |= ToolSpeech::rejects_complete(text);
         self.caption = text.to_owned();
     }
 
+    /// Settle on `response.done`. Emits nothing when the announcement is already over.
     pub(super) fn finish(
         mut self,
         frame: &Value,
@@ -435,52 +683,48 @@ impl Introduction {
             None => "completed",
             _ => "unknown",
         };
-        self.tool_speech |= ToolSpeech::rejects_complete(&self.caption);
-        let caption_res = validate_intro_caption(&self.caption, self.expected_lang.as_deref());
-        let caption_valid = caption_res.is_ok();
-        let expired = Instant::now() >= self.deadline();
-        let pcm_invalid = self.pcm.is_empty() || self.pcm.len() % 2 != 0;
-        let reject_reason = if status != "completed" {
+        let expired = self.deadline().is_some_and(|at| Instant::now() >= at);
+        let odd_pcm = self.stage == Stage::Waiting && self.held.len() % 2 != 0;
+        if status == "completed" && !expired && !odd_pcm {
+            self.judge(true, events);
+        }
+        self.end(events);
+        let reject_reason = if self.stage == Stage::Over {
+            None
+        } else if status != "completed" {
             Some("incomplete_status")
         } else if self.tool_speech {
             Some("tool_speech")
         } else if self.rejected {
             Some("bounds_or_duplicate_part")
-        } else if let Err(reason) = caption_res {
-            Some(reason.as_str())
         } else if expired {
             Some("deadline_expired")
-        } else if pcm_invalid {
+        } else if let Some(reason) = self.refusal {
+            Some(reason.as_str())
+        } else if odd_pcm || self.stage == Stage::Speaking {
             Some("empty_or_odd_pcm")
         } else {
-            None
+            Some("empty")
         };
-        let caption_chars = self.caption.chars().count() as u64;
-        let pcm_bytes = self.pcm.len() as u64;
-        let elapsed_ms = self.started.elapsed().as_millis() as u64;
-        let release = reject_reason.is_none();
-        if release {
-            events.push(VoiceEvent::OutputTranscript(self.caption));
-            events.push(VoiceEvent::AudioPcm24k(self.pcm));
-        } else if self.tool_speech {
-            events.push(VoiceEvent::ToolSpeechBlocked);
+        if reject_reason.is_some() {
+            if self.tool_speech {
+                events.push(VoiceEvent::ToolSpeechBlocked);
+            }
+            events.push(VoiceEvent::TurnComplete);
         }
-        events.push(VoiceEvent::TurnComplete);
         log::info!(
             event = "xai_grok_sound_introduction",
             status = status,
-            released = release,
+            released = reject_reason.is_none(),
+            tail_dropped = self.more_words,
             tool_speech = self.tool_speech,
-            rejected = self.rejected,
-            caption_valid = caption_valid,
             reject_reason = reject_reason.unwrap_or("none"),
-            elapsed_ms = elapsed_ms,
-            caption_chars = caption_chars,
-            pcm_bytes = pcm_bytes;
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            pcm_bytes = self.spoken_bytes as u64;
             "Settled live Grok sound introduction"
         );
         IntroSettlement {
-            released: release,
+            released: reject_reason.is_none(),
             reject_reason,
         }
     }
@@ -491,140 +735,175 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Speech at a level that identifies its sentence, inside the silence xAI leaves around it.
+    fn sentence(level: i16, voiced_ms: usize) -> Vec<u8> {
+        [(0, 120), (level, voiced_ms), (0, 200)]
+            .into_iter()
+            .flat_map(|(level, ms)| std::iter::repeat_n(level, ms * 24))
+            .flat_map(i16::to_le_bytes)
+            .collect()
+    }
+
+    fn words(text: &str) -> (serde_json::Value, VoiceEvent) {
+        (json!({"type":"response.output_audio_transcript.delta","item_id":"i"}), VoiceEvent::OutputTranscript(text.into()))
+    }
+
+    fn audio(pcm: Vec<u8>) -> (serde_json::Value, VoiceEvent) {
+        (json!({"type":"response.output_audio.delta","item_id":"i"}), VoiceEvent::AudioPcm24k(pcm))
+    }
+
+    /// What the family hears, the words shown, whether the turn ended before `response.done`, and the verdict.
+    fn play(lang: Option<&str>, frames: Vec<(serde_json::Value, VoiceEvent)>) -> (Vec<i16>, String, bool, Option<&'static str>) {
+        let mut intro = Introduction::new(lang.map(str::to_owned));
+        let mut out = Vec::new();
+        for (frame, event) in frames {
+            let mut events = vec![event];
+            intro.hold(&frame, &mut events);
+            out.extend(events);
+        }
+        let early = out.iter().any(|e| matches!(e, VoiceEvent::TurnComplete));
+        let settled = intro.finish(&json!({"response":{"status":"completed"}}), &mut out);
+        assert_eq!(settled.released, settled.reject_reason.is_none());
+        assert_eq!(out.iter().filter(|e| matches!(e, VoiceEvent::TurnComplete)).count(), 1);
+        assert!(matches!(out.last(), Some(VoiceEvent::TurnComplete)), "speech after the end");
+        let (mut heard, mut shown) = (Vec::new(), String::new());
+        for event in &out {
+            match event {
+                VoiceEvent::AudioPcm24k(pcm) => {
+                    heard.extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+                }
+                VoiceEvent::OutputTranscript(text) => shown.push_str(text),
+                _ => {}
+            }
+        }
+        heard.retain(|s| *s != 0);
+        heard.dedup();
+        (heard, shown, early, settled.reject_reason)
+    }
+
     #[test]
-    fn live_introductions_allow_varied_natural_intros_and_reject_unsafe_or_unbounded_output() {
-        let done = json!({"response":{"status":"completed"}});
-        for (lang, caption, bytes, expected_reason) in [
-            (None, "", 4, "empty"),
-            (None, "   ", 4, "empty"),
+    fn the_first_good_sentence_plays_and_its_tail_does_not() {
+        // Live Grok answers of 2026-12-22, and the field failures of 2026-12-21.
+        for (lang, first, second) in [
+            ("en", "Here's a cow.", " Moo."),
+            ("en", "Here's a cow for you.", " Moo!"),
+            ("en", "Cow sound playing.", " Enjoy the moo."),
+            ("en", "Cow.", " Moo."),
+            ("en", "Here's a monkey.", " Ooh-ooh-ah-ah!"),
+            ("en", "A bus for you.", " Bus."),
+            ("en", "Here's a tractor.", " Tractor"),
+            ("en", "Here's the train.", " Enjoy listening."),
+            ("en", "Here's the cow's sound.", " Enjoy!"),
+            ("he", "הפרה משמיעה קול.", " ההקלטה ממשיכה לנגן."),
+            ("he", "הנה סאונד של מכונית.", " שתיקה."),
+            ("he", "הנה תופים.", " הקשיבו."),
+            ("ru", "Звук коровы.", " Готово."),
+            ("ru", "Вот пингвин.", "Пингвин. Тихо."),
+            ("ru", "Вот лев.", " Слушай!"),
+        ] {
+            let split = |pcm: Vec<u8>| pcm.chunks(23_472).map(|c| audio(c.to_vec())).collect::<Vec<_>>();
+            let mut frames = vec![words(first)];
+            frames.extend(split(sentence(3_000, 900)));
+            frames.push(words(second));
+            frames.extend(split(sentence(9_000, 400)));
+            assert_eq!(play(Some(lang), frames.clone()), (vec![3_000], first.into(), true, None), "{first}");
+            // The second sentence's audio can overtake its words.
+            let (text, first_audio) = (frames.remove(3), frames.remove(3));
+            frames.splice(3..3, [first_audio, text]);
+            assert_eq!(play(Some(lang), frames).0, [3_000], "{first}");
+            // A server that sends all the words first still ends at the gap.
+            let mut frames = vec![words(&format!("{first}{second}"))];
+            frames.extend(split([sentence(3_000, 900), sentence(9_000, 400)].concat()));
+            assert_eq!(play(Some(lang), frames), (vec![3_000], first.into(), true, None), "{first}");
+        }
+    }
+
+    #[test]
+    fn an_opening_that_names_nothing_makes_way_for_the_announcement() {
+        for (lang, opening, announcement) in [
+            ("en", "Sure!", " Here's a cow."), ("en", "Here we go!", " A cow!"), ("en", "Moo!", " Here's a cow."),
+            ("he", "בטח!", " הנה פרה."), ("ru", "Конечно!", " Вот корова."), ("ru", "Му-у!", " Вот корова."),
+        ] {
+            let frames = vec![words(opening), audio(sentence(9_000, 300)), words(announcement), audio(sentence(3_000, 700))];
+            let (heard, shown, _, reason) = play(Some(lang), frames);
+            assert_eq!((heard, shown.as_str(), reason), (vec![3_000], announcement.trim(), None));
+            let early = vec![words(opening), audio([sentence(9_000, 300), sentence(3_000, 700)].concat()), words(announcement)];
+            assert_eq!(play(Some(lang), early).0, [3_000], "{opening}");
+        }
+    }
+
+    #[test]
+    fn the_devices_own_phrase_needs_no_approval() {
+        for phrase in ["Here's a moo cow.", "Here's a Portuguese water dog puppy at the beach.", "Here's a cow."] {
+            assert!(phrase.contains("a cow") || validate_intro_caption(phrase, Some("en")).is_err());
+            let mut intro = Introduction::scripted(phrase).unwrap();
+            let mut events = Vec::new();
+            for (frame, event) in [words(phrase), audio(sentence(3_000, 700))] {
+                let mut now = vec![event];
+                intro.hold(&frame, &mut now);
+                events.extend(now);
+            }
+            assert!(intro.was_heard() && matches!(&events[0], VoiceEvent::OutputTranscript(t) if t == phrase));
+        }
+        for unusable in ["", "...", "sounds.play({})"] {
+            assert!(Introduction::scripted(unusable).is_none());
+        }
+    }
+
+    #[test]
+    fn a_single_sentence_is_never_cut() {
+        for (lang, text) in [
+            (Some("en"), "Listen to this tiger!"), (Some("en"), "Listen to the duck quack!"), (Some("en"), "Here's a cow!"),
+            (Some("en"), "Here's the sound of a cow"), (Some("en"), "Here's a sonic boom!"), (Some("en"), "Here's a mute swan!"),
+            (Some("en"), "Here's a quiet owl!"), (Some("he"), "הנה הנמר שלנו!"), (Some("he"), "שימו לב, הנה פרה!"),
+            (Some("he"), "הנה סאונד של מכונית!"), (Some("he"), "הקשיבו לנמר!"), (Some("ru"), "Послушай, как рычит тигр!"),
+            (Some("ru"), "Вот пингвин!"), (None, "Coming right up!"),
+        ] {
+            let frames = vec![words(text), audio(sentence(3_000, 900))];
+            let (heard, shown, _, reason) = play(lang, frames);
+            assert_eq!((heard, shown.as_str(), reason), (vec![3_000], text, None));
+            // Only the final carried the words.
+            let done = json!({"type":"response.output_audio_transcript.done","transcript":text});
+            let late = vec![audio(sentence(3_000, 900)), (done, VoiceEvent::SessionReady)];
+            assert_eq!(play(lang, late).1, text);
+        }
+        // A dramatic pause belongs to the sentence.
+        let pause = [sentence(3_000, 300), sentence(4_000, 500)].concat();
+        assert_eq!(play(Some("en"), vec![words("Listen... a lion!"), audio(pause)]).0, [3_000, 4_000]);
+    }
+
+    #[test]
+    fn nothing_worth_saying_stays_silent_and_says_why() {
+        for (lang, caption, pcm, reason) in [
+            (None, "", 9_600, "empty"),
+            (None, "   ", 9_600, "empty"),
             (None, "Listen to this duck!", 0, "empty_or_odd_pcm"),
-            (None, "Listen to this duck!", 3, "empty_or_odd_pcm"),
-            (
-                None,
-                "Listen to this duck!",
-                MAX_PCM_BYTES + 2,
-                "bounds_or_duplicate_part",
-            ),
-            // Real 2026-12-21 field failures: multi-sentence mimicry, stage directions,
-            // double nouns, banned sign-offs, rambling, and script drift.
-            (Some("en"), "Cow. Moo.", 4, "multi_sentence"),
-            (Some("en"), "Dog. Woof.", 4, "multi_sentence"),
-            (Some("en"), "Here's a cow! Moo, moo, moo!", 4, "multi_sentence"),
-            (Some("en"), "A chicken clucking. Cluck cluck!", 4, "multi_sentence"),
-            (Some("en"), "Here's a monkey. Ooh-ooh-ah-ah!", 4, "multi_sentence"),
-            (Some("en"), "Bicycle bell. Ring ring.", 4, "multi_sentence"),
-            (Some("en"), "Drums coming up. Boom boom.", 4, "multi_sentence"),
-            (Some("en"), "A bus for you. Bus.", 4, "multi_sentence"),
-            (Some("en"), "Taxi time. Taxi.", 4, "multi_sentence"),
-            (Some("en"), "Penguin coming up. Penguin.", 4, "multi_sentence"),
-            (Some("en"), "Here's a tractor. Tractor", 4, "multi_sentence"),
-            (Some("en"), "Here's the train. Enjoy listening.", 4, "multi_sentence"),
-            (Some("en"), "Car. Playing now.", 4, "multi_sentence"),
-            (Some("en"), "Sure! Here's a cow.", 4, "multi_sentence"),
-            (Some("he"), "הנה סאונד של מכונית. שתיקה.", 4, "multi_sentence"),
-            (Some("he"), "הקול של הטיל. הקשבה.", 4, "multi_sentence"),
-            (Some("he"), "הנה תופים. הקשיבו.", 4, "multi_sentence"),
-            (Some("ru"), "Вот пингвин.Пингвин. Тихо.", 4, "multi_sentence"),
-            (Some("ru"), "Вот лев. Слушай!", 4, "multi_sentence"),
-            // Single-sentence stage-direction leaks, onomatopoeia, repeats, and sign-offs.
-            (Some("he"), "הנה מכונית שתיקה", 4, "stage_direction"),
-            (Some("he"), "הקול של הטיל הקשבה", 4, "stage_direction"),
-            (Some("ru"), "Вот пингвин тихо", 4, "stage_direction"),
-            (Some("en"), "Here's a car silence", 4, "stage_direction"),
-            (Some("en"), "Duck [quiet]", 4, "stage_direction"),
-            (Some("en"), "Duck [mute]", 4, "stage_direction"),
-            (Some("en"), "Here's a cow, moo!", 4, "onomatopoeia"),
-            (Some("en"), "Moo moo moo", 4, "onomatopoeia"),
-            (Some("he"), "הנה פרה מו", 4, "onomatopoeia"),
-            (Some("ru"), "Вот собака гав", 4, "onomatopoeia"),
-            (Some("en"), "Bus bus!", 4, "repeated_word"),
-            (Some("en"), "Quack quack!", 4, "repeated_word"),
-            (Some("en"), "Cluck cluck!", 4, "repeated_word"),
-            (Some("en"), "Here's a train, enjoy listening", 4, "signoff"),
-            (
-                Some("en"),
-                "Here comes a very big loud brown farm cow sound right now",
-                4,
-                "too_long",
-            ),
-            (Some("ru"), "Here is a cow!", 4, "script_drift"),
-            (Some("he"), "Listen to this cow!", 4, "script_drift"),
-            (Some("en"), "הנה פרה!", 4, "script_drift"),
+            (None, "Listen to this duck!", MAX_PCM_BYTES + 2, "bounds_or_duplicate_part"),
+            (Some("he"), "הנה מכונית שתיקה", 9_600, "stage_direction"),
+            (Some("ru"), "Вот пингвин тихо", 9_600, "stage_direction"),
+            (Some("en"), "Duck [quiet]", 9_600, "stage_direction"),
+            (Some("en"), "Here's a cow, moo!", 9_600, "onomatopoeia"),
+            (Some("en"), "Moo moo moo", 9_600, "onomatopoeia"),
+            (Some("he"), "הנה פרה מו", 9_600, "onomatopoeia"),
+            (Some("ru"), "Вот собака гав", 9_600, "onomatopoeia"),
+            (Some("en"), "Quack quack!", 9_600, "repeated_word"),
+            (Some("en"), "Here's a train, enjoy listening", 9_600, "signoff"),
+            (Some("en"), "Here comes a very big loud brown farm cow sound right now", 9_600, "too_long"),
+            (Some("ru"), "Here is a cow!", 9_600, "script_drift"),
+            (Some("he"), "Listen to this cow!", 9_600, "script_drift"),
+            (Some("en"), "הנה פרה!", 9_600, "script_drift"),
+            (Some("en"), "Sure!", 9_600, "empty"),
         ] {
-            let mut intro = Introduction::new(lang.map(str::to_owned));
-            let mut events = vec![
-                VoiceEvent::AudioPcm24k(vec![1; bytes]),
-                VoiceEvent::OutputTranscript(caption.to_owned()),
-            ];
-            intro.hold(&json!({}), &mut events);
-            assert!(events.is_empty());
-            let settlement = intro.finish(&done, &mut events);
-            assert!(
-                !settlement.released,
-                "intro should be rejected: lang={lang:?} caption={caption:?} bytes={bytes}"
-            );
-            assert_eq!(
-                settlement.reject_reason,
-                Some(expected_reason),
-                "unexpected reject_reason for lang={lang:?} caption={caption:?}"
-            );
-            assert!(matches!(events.as_slice(), [VoiceEvent::TurnComplete]));
+            let frames = vec![audio(vec![90; pcm]), words(caption)];
+            let (heard, shown, early, refused) = play(lang, frames);
+            assert_eq!((heard, shown.as_str(), early, refused), (vec![], "", false, Some(reason)), "{caption}");
         }
-
-        // Tool syntax in a live intro must still be blocked and reported.
-        let mut bad = Introduction::new(Some("en".into()));
-        let mut bad_events = vec![
-            VoiceEvent::AudioPcm24k(vec![1, 2, 3, 4]),
-            VoiceEvent::OutputTranscript("Here's sounds.play({})".into()),
-        ];
-        bad.hold(&json!({}), &mut bad_events);
-        let bad_settlement = bad.finish(&done, &mut bad_events);
-        assert!(!bad_settlement.released);
-        assert_eq!(bad_settlement.reject_reason, Some("tool_speech"));
-        assert!(matches!(
-            bad_events.as_slice(),
-            [VoiceEvent::ToolSpeechBlocked, VoiceEvent::TurnComplete]
-        ));
-
-        // Natural, varied single-phrase agentic introductions in EN/HE/RU pass cleanly.
-        for (lang, natural) in [
-            (Some("en"), "Listen to this tiger!"),
-            (Some("en"), "Listen to the duck quack!"),
-            (Some("en"), "Here's a cow!"),
-            (Some("en"), "Listen... a lion!"),
-            (Some("en"), "Here's the sound of a cow"),
-            (Some("en"), "Here's a sonic boom!"),
-            (Some("en"), "Here's a mute swan!"),
-            (Some("en"), "Here's a quiet owl!"),
-            (Some("he"), "הנה הנמר שלנו!"),
-            (Some("he"), "שימו לב, הנה פרה!"),
-            (Some("he"), "הנה סאונד של מכונית!"),
-            (Some("he"), "הקשיבו לנמר!"),
-            (Some("ru"), "Послушай, как рычит тигр!"),
-            (Some("ru"), "Вот пингвин!"),
-            (None, "Coming right up!"),
-        ] {
-            let mut intro = Introduction::new(lang.map(str::to_owned));
-            let mut events = vec![
-                VoiceEvent::AudioPcm24k(vec![1, 2]),
-                VoiceEvent::OutputTranscript(natural.to_owned()),
-                VoiceEvent::AudioPcm24k(vec![3, 4]),
-            ];
-            intro.hold(&json!({}), &mut events);
-            let settlement = intro.finish(
-                &json!({"response":{"output":[{"content":[{"transcript":natural}]}]}}),
-                &mut events,
-            );
-            assert!(
-                settlement.released && settlement.reject_reason.is_none(),
-                "natural intro should pass: lang={lang:?} caption={natural:?} reason={:?}",
-                settlement.reject_reason
-            );
-            assert!(matches!(
-                events.as_slice(),
-                [VoiceEvent::OutputTranscript(text), VoiceEvent::AudioPcm24k(bytes), VoiceEvent::TurnComplete]
-                if text == natural && bytes == &[1, 2, 3, 4]
-            ));
-        }
+        let mut leaked = Introduction::new(Some("en".into()));
+        let mut events = vec![VoiceEvent::AudioPcm24k(vec![1; 480]), VoiceEvent::OutputTranscript("Here's sounds.play({})".into())];
+        leaked.hold(&json!({}), &mut events);
+        assert_eq!(leaked.finish(&json!({"response":{"status":"completed"}}), &mut events).reject_reason, Some("tool_speech"));
+        assert!(matches!(events.as_slice(), [VoiceEvent::ToolSpeechBlocked, VoiceEvent::TurnComplete]));
+        let cut = Introduction::new(Some("en".into())).finish(&json!({"response":{"status":"failed"}}), &mut Vec::new());
+        assert_eq!(cut.reject_reason, Some("incomplete_status"));
     }
 }

@@ -10,6 +10,7 @@
 //! encoded as RFC 6716 Opus over SRTP and decodes remote Opus audio straight to 24 kHz PCM16
 //! [`VoiceEvent::AudioPcm24k`] frames.
 
+mod lead_in;
 mod local_reply;
 mod playout;
 mod reasoning;
@@ -80,8 +81,6 @@ const ASSISTANT_TURN_DONE_DEFER: Duration = Duration::from_millis(250);
 /// Long enough to bridge 300–500 ms intra-sentence pauses and clear `WebRtcDownlinkSilenceGate`'s
 /// 400 ms hang window while closing turns crisply once speech ends.
 const ASSISTANT_STREAM_QUIET_CLOSE: Duration = Duration::from_millis(750);
-/// Only a verified Sound Pack introduction with voiced downlink audio gets this shorter tail.
-const ASSISTANT_SOUND_LEAD_IN_QUIET_CLOSE: Duration = Duration::from_millis(300);
 /// Quiet tail when only output captions (zero voiced Opus frames yet) arrived on an assistant turn.
 const ASSISTANT_CAPTION_ONLY_QUIET_CLOSE: Duration = Duration::from_millis(1_200);
 /// Extended caption-only quiet tail while waiting for the first Opus audio packet after sending
@@ -1497,7 +1496,7 @@ enum PumpCommand {
     LocalEndpoint(u64, Arc<VoiceFrameAuthorizer<'static>>),
     SendCommentary {
         delegation_id: Option<String>,
-        text: String,
+        speech: Commentary,
     },
     SendInstructions(String),
     ToolResponses(Vec<(String, String, Value)>),
@@ -1646,7 +1645,7 @@ struct AssistantStream {
     caption_at: Option<Instant>,
     audio_at: Option<Instant>,
     awaiting_audio_since: Option<Instant>,
-    sound_lead_in: bool,
+    lead_in: Option<lead_in::LeadIn>,
     silence_gate: WebRtcDownlinkSilenceGate,
 }
 
@@ -1655,24 +1654,33 @@ impl AssistantStream {
         // A muted predecessor's Opus hang frames cannot count as first audio.
         *self = Self {
             awaiting_audio_since: Some(now),
-            sound_lead_in: matches!(speech, Commentary::SoundLeadIn(_)),
+            lead_in: match speech {
+                Commentary::SoundLeadIn(phrase) => Some(lead_in::LeadIn::new(phrase)),
+                Commentary::Reply(_) => None,
+            },
             ..Self::default()
         };
     }
 
     fn clear_commentary(&mut self) {
         self.awaiting_audio_since = None;
-        self.sound_lead_in = false;
+        self.lead_in = None;
+    }
+
+    fn caption(&mut self, delta: &str, now: Instant) {
+        self.caption_at = Some(now);
+        if let Some(lead_in) = &mut self.lead_in {
+            lead_in.caption(delta, now);
+        }
     }
 
     fn quiet_deadline(&self) -> Option<Instant> {
+        if let Some(lead_in) = &self.lead_in {
+            return lead_in.over_at();
+        }
         let last = self.audio_at.max(self.caption_at)?;
         let tail = if self.audio_at.is_some() {
-            if self.sound_lead_in {
-                ASSISTANT_SOUND_LEAD_IN_QUIET_CLOSE
-            } else {
-                ASSISTANT_STREAM_QUIET_CLOSE
-            }
+            ASSISTANT_STREAM_QUIET_CLOSE
         } else if self.awaiting_audio_since.is_some() {
             ASSISTANT_COMMENTARY_CAPTION_QUIET_CLOSE
         } else {
@@ -3121,7 +3129,7 @@ async fn run_webrtc_pump(
                                             assistant_turn_open = true;
                                             assistant_turn_closed_since_user = false;
                                             pending_turn_complete_at = None;
-                                            assistant_stream.caption_at = Some(now);
+                                            assistant_stream.caption(delta, now);
                                             if !suppress_undelegated_downlink
                                                 && active_delegation.is_none()
                                                 && !delegated_last_user_turn
@@ -4187,16 +4195,22 @@ async fn run_webrtc_pump(
                                 // post-interrupt downlink PCM so we never re-enter Speaking.
                                 continue;
                             }
+                            let packet = &dec_samples[..n_samples];
+                            let introduction = match &mut assistant_stream.lead_in {
+                                Some(lead_in) if !suppress_undelegated_downlink => {
+                                    let heard = lead_in.hear(packet, Instant::now());
+                                    if heard.is_none() {
+                                        continue; // Only noise so far. The words are on their way.
+                                    }
+                                    heard
+                                }
+                                _ => None,
+                            };
+                            let packet = introduction.as_deref().unwrap_or(packet);
                             if !assistant_turn_closed_since_user && !can_hold_followup {
                                 let now = Instant::now();
                                 assistant_turn_open = true;
-                                // Continuous 20 ms silent hang frames must not push back the
-                                // 300 ms Sound Pack lead-in quiet close to 700 ms.
-                                if !assistant_stream.sound_lead_in
-                                    || frame_kind == DownlinkFrameKind::Voiced
-                                {
-                                    assistant_stream.audio_at = Some(now);
-                                }
+                                assistant_stream.audio_at = Some(now);
                                 if !suppress_undelegated_downlink
                                     && active_delegation.is_none()
                                     && !delegated_last_user_turn
@@ -4214,8 +4228,8 @@ async fn run_webrtc_pump(
                                 suppressed_direct_audio_in_turn = true;
                             } else {
                                 assistant_stream.awaiting_audio_since = None;
-                                let mut pcm_bytes = Vec::with_capacity(n_samples * 2);
-                                for &s in &dec_samples[..n_samples] {
+                                let mut pcm_bytes = Vec::with_capacity(packet.len() * 2);
+                                for &s in packet {
                                     pcm_bytes.extend_from_slice(&s.to_le_bytes());
                                 }
                                 if let Some(held) = &mut after_silent_action {
@@ -4398,7 +4412,7 @@ async fn run_webrtc_pump(
                 if now >= due
                     && last_seen_interrupt_epoch == interrupt_epoch.load(Ordering::Acquire)
                 {
-                    if assistant_stream.sound_lead_in && let Some(at) = assistant_stream.audio_at {
+                    if assistant_stream.lead_in.is_some() && let Some(at) = assistant_stream.audio_at {
                         log::info!(
                             event = "codex_sound_lead_in_quiet_close",
                             since_audio_ms = now.saturating_duration_since(at).as_millis() as u64;
@@ -4599,7 +4613,7 @@ async fn run_webrtc_pump(
             // fall back to the conversational quiet close so stale voiced Opus packets cannot
             // trip the 300 ms Sound Pack lead-in close before the new lead-in TTS begins.
             if forced_over_open_muted_turn {
-                assistant_stream.sound_lead_in = false;
+                assistant_stream.lead_in = None;
             }
             if playout.is_none() && !turn_complete_emitted_since_last_user && active_delegation.is_none() {
                 if wire_del_id.is_none() && last_vendor_delegation_id.is_none() {
@@ -5110,13 +5124,13 @@ async fn run_webrtc_pump(
                             }
                         }
                     }
-                    PumpCommand::SendCommentary { delegation_id, text } => {
+                    PumpCommand::SendCommentary { delegation_id, speech } => {
                         // Explicit app speech can start without a microphone transcript.
                         after_silent_action = None;
                         turn_complete_emitted_since_last_user = false;
                         pending_speak_after_muted_turn = schedule_speech(
                             delegation_id,
-                            Commentary::Reply(text),
+                            speech,
                             suppress_undelegated_downlink && assistant_turn_open,
                             last_vendor_delegation_id.is_some(),
                         );
@@ -6156,10 +6170,24 @@ impl VoiceSession for OpenAiCodexLiveSession {
         self.cmd_tx
             .send(PumpCommand::SendCommentary {
                 delegation_id: None,
-                text: text.to_string(),
+                speech: Commentary::Reply(text.to_string()),
             })
             .await
             .map_err(|_| "ChatGPT Live pump stopped".to_string())
+    }
+
+    async fn announce(&self, phrase: &str) -> Result<bool, String> {
+        if self.closed.load(Ordering::Acquire) || !self.can_send_proactive_text() {
+            return Ok(false);
+        }
+        self.cmd_tx
+            .send(PumpCommand::SendCommentary {
+                delegation_id: None,
+                speech: Commentary::SoundLeadIn(phrase.to_string()),
+            })
+            .await
+            .map_err(|_| "ChatGPT Live pump stopped".to_string())?;
+        Ok(true)
     }
 
     async fn send_silent_context(&self, text: &str) -> Result<(), String> {
@@ -7559,6 +7587,7 @@ You are Quack.\n\n\
             .unwrap_or("")
     }
 
+    /// A provider whose 20 ms audio packets have the peak level that the test asks for.
     pub(crate) async fn codex_data_channel_frames(
         base_url: String,
         tools: Vec<ToolDefinition>,
@@ -7566,11 +7595,11 @@ You are Quack.\n\n\
         OpenAiCodexLiveSession,
         mpsc::Sender<Vec<&'static str>>,
         mpsc::Receiver<Value>,
-        mpsc::Sender<bool>,
+        mpsc::Sender<i16>,
     ) {
         let (wire_tx, mut wire_rx) = mpsc::channel::<Vec<&'static str>>(16);
         let (commentary_tx, commentary_rx) = mpsc::channel::<Value>(32);
-        let (audio_tx, mut audio_rx) = mpsc::channel::<bool>(64);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<i16>(64);
         let cfg = VoiceSessionConfig {
             model: DEFAULT_CODEX_LIVE_MODEL.into(),
             system_instruction: "Test parallel batch.".into(),
@@ -7605,10 +7634,6 @@ You are Quack.\n\n\
                     let mut audio_mid = None;
                     let mut ticks = 0;
                     let mut encoder = OpusEncoder::new(24_000, 1, OpusApplication::Voip).unwrap();
-                    let tone: [i16; 480] = std::array::from_fn(|i| {
-                        (8_000.0 * (i as f32 * std::f32::consts::TAU / 60.0).sin()) as i16
-                    });
-                    let silence: [i16; 480] = [0i16; 480];
                     loop {
                         let next_timeout = loop {
                             match rtc.poll_output() {
@@ -7648,12 +7673,14 @@ You are Quack.\n\n\
                         let wait = next_timeout.saturating_duration_since(Instant::now());
                         tokio::select! {
                             biased;
-                            Some(voiced) = audio_rx.recv() => {
+                            Some(peak) = audio_rx.recv() => {
                                 let writer = rtc.writer(audio_mid.expect("audio negotiated")).unwrap();
                                 let pt = writer.payload_params().find(|p| p.spec().codec == Codec::Opus).unwrap().pt();
                                 let mut packet = vec![0u8; MAX_PACKET_BYTES];
-                                let pcm = if voiced { &tone } else { &silence };
-                                let n = encoder.encode_s16(pcm, pcm.len(), &mut packet).unwrap();
+                                let pcm: [i16; 480] = std::array::from_fn(|i| {
+                                    (f32::from(peak) * (i as f32 * std::f32::consts::TAU / 60.0).sin()) as i16
+                                });
+                                let n = encoder.encode_s16(&pcm, pcm.len(), &mut packet).unwrap();
                                 packet.truncate(n);
                                 let mt = MediaTime::new(ticks, Frequency::FORTY_EIGHT_KHZ);
                                 ticks += OPUS_RTP_TICKS_PER_20MS;
@@ -7704,7 +7731,7 @@ You are Quack.\n\n\
         let (audio_tx, mut audio_rx) = mpsc::channel::<()>(16);
         tokio::spawn(async move {
             while audio_rx.recv().await.is_some() {
-                if frame_tx.send(true).await.is_err() {
+                if frame_tx.send(8_000).await.is_err() {
                     break;
                 }
             }
@@ -10510,20 +10537,19 @@ You are Quack.\n\n\
             stream.start_commentary(&speech, now);
             assert!(!stream.silence_gate.should_emit(&[0]));
             assert_eq!(stream.quiet_deadline(), None);
-            stream.caption_at = Some(now);
+            stream.caption("הנה", now);
             assert_eq!(
                 stream.quiet_deadline(),
                 Some(now + Duration::from_millis(2_500))
             );
             let last = now + Duration::from_secs(2);
             stream.audio_at = Some(last);
+            for _ in 0..3 {
+                stream.lead_in.as_mut().and_then(|lead_in| lead_in.hear(&[4_000; 480], last));
+            }
             stream.awaiting_audio_since = None;
-            assert_eq!(
-                stream.quiet_deadline(),
-                Some(last + Duration::from_millis(tail_ms))
-            );
             let caption = last + Duration::from_millis(100);
-            stream.caption_at = Some(caption);
+            stream.caption(" פרה.", caption);
             assert_eq!(
                 stream.quiet_deadline(),
                 Some(caption + Duration::from_millis(tail_ms))
@@ -10624,7 +10650,10 @@ You are Quack.\n\n\
                 Err(e) if e.contains("next_event timed out")
             ));
             let sent = Instant::now();
-            audio.send(()).await.unwrap();
+            // An introduction needs three loud packets. One can be a click.
+            for _ in 0..if lead_in { 3 } else { 1 } {
+                audio.send(()).await.unwrap();
+            }
             assert!(matches!(
                 next_loopback_event(&session).await,
                 AudioPcm24k(_)
@@ -10695,12 +10724,14 @@ You are Quack.\n\n\
 
         // Emit one voiced packet followed by continuous 20 ms silent Opus packets for 500 ms.
         let voiced_sent = Instant::now();
-        frames.send(true).await.unwrap();
+        for _ in 0..3 {
+            frames.send(8_000).await.unwrap();
+        }
         assert!(matches!(next_loopback_event(&session).await, AudioPcm24k(_)));
         let silence_feeder = tokio::spawn(async move {
             for _ in 0..25 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                if frames.send(false).await.is_err() {
+                if frames.send(0).await.is_err() {
                     break;
                 }
             }
@@ -10718,6 +10749,68 @@ You are Quack.\n\n\
             "trailing silent hang packets must not push 300 ms sound_lead_in close to 700 ms: {elapsed:?}"
         );
         silence_feeder.abort();
+        session.close().await.unwrap();
+    }
+
+    /// Field failure of 2026-12-22: 40 ms of hiss counted as the announcement, so the cow played
+    /// unannounced. The hiss after the words then held back the next one for 700 ms.
+    #[tokio::test]
+    async fn ga_sound_lead_in_waits_through_hiss_for_the_words_and_ends_with_them() {
+        use VoiceEvent::*;
+        let sounds = ToolDefinition::new("sounds").with_parameters(json!({
+            "type":"object", "properties":{
+                "action":{"type":"string"}, "subject":{"type":"string"}, "lang":{"type":"string"}
+            }
+        }));
+        let (session, wire, mut context, frames) = codex_data_channel_frames("offline".into(), vec![sounds]).await;
+        wire.send(vec![
+            r#"{"type":"session.input_transcript.delta","delta":"What sound does a cow make?"}"#,
+            r#"{"type":"session.delegation.created","offset_ms":1600,"delegation":{"id":"cow","type":"delegation","target":"client"}}"#,
+        ])
+        .await
+        .unwrap();
+        let (call_id, name) = loop {
+            if let ToolCall { call_id, name, .. } = next_loopback_event(&session).await {
+                break (call_id, name);
+            }
+        };
+        let playing = json!({"status":"playing", "lead_in":"Here's a cow.",
+            "presentation":{"playing":true,"presentation_id":1,"pack_id":"cow"}});
+        session.send_tool_response(&call_id, &name, playing).await.unwrap();
+        assert_eq!(ga_complete_text(&next_context(&mut context).await), "Here's a cow.");
+
+        for peak in [60, 1_000, 150, 380, 90, 580] {
+            frames.send(peak).await.unwrap();
+        }
+        let waited = session.next_event(Duration::from_millis(900)).await;
+        assert!(matches!(waited, Err(ref e) if e.contains("timed out")), "hiss passed for the announcement: {waited:?}");
+        // The provider can also drop the phrase altogether. Asking again must reach it.
+        assert!(session.announce("Here's a cow.").await.unwrap());
+        assert_eq!(ga_complete_text(&next_context(&mut context).await), "Here's a cow.");
+
+        wire.send(vec![r#"{"type":"session.output_transcript.delta","delta":"Here's a cow."}"#]).await.unwrap();
+        assert!(matches!(next_loopback_event(&session).await, OutputTranscript(_)));
+        let speaking = tokio::spawn(async move {
+            for peak in std::iter::repeat_n(8_000, 12).chain(std::iter::repeat_n(250, 40)) {
+                if frames.send(peak).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let began = Instant::now();
+        let mut heard_ms = 0;
+        loop {
+            match next_loopback_event(&session).await {
+                AudioPcm24k(pcm) => heard_ms += pcm.len() / 48,
+                TurnComplete => break,
+                other => panic!("unexpected event during the introduction: {other:?}"),
+            }
+        }
+        assert!(heard_ms >= 240, "only {heard_ms} ms of the words arrived");
+        let after_words = began.elapsed().saturating_sub(Duration::from_millis(240));
+        assert!((200..520).contains(&after_words.as_millis()), "ended {after_words:?} after the words");
+        speaking.abort();
         session.close().await.unwrap();
     }
 

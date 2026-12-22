@@ -339,6 +339,13 @@ pub(crate) struct InFlightTool {
     pub(crate) handle: tokio::task::JoinHandle<()>,
 }
 
+/// "Stop the music" leaves nothing to play. "Stop the music and play a cow" asks for both.
+/// Until the last word is in, assume only the stop.
+fn only_asks_to_stop(heard: &str, finalized: bool) -> bool {
+    use quack_agent::voice::spoken::{Transport, transport};
+    !finalized || heard.trim().is_empty() || transport(heard) == Some(Transport::Stop)
+}
+
 fn is_superseded_by_media_stop(canonical_tool: &str, canonical_args: &Value) -> bool {
     match canonical_tool {
         "music.play"
@@ -471,6 +478,9 @@ fn deferred_not_addressed_response(already_replied: bool) -> Value {
         })
     }
 }
+
+/// How long the provider may take to start the words it was asked for a second time.
+const SOUND_REINTRODUCTION_WAIT: Duration = Duration::from_millis(2_000);
 
 fn domain_reply_already_spoken(
     in_flight_tools_empty: bool,
@@ -4220,6 +4230,14 @@ impl QuackApplianceController {
             let mut silent_ack_uttr_finalized = false;
             let mut pending_sound_release_deadline: Option<tokio::time::Instant> = None;
             let mut pending_sound_release_cap: Option<tokio::time::Instant> = None;
+            // The words that introduce `pending_sound`, and the recording they were last asked for.
+            let mut sound_introduction = String::new();
+            let mut reintroduced_sound: Option<u64> = None;
+            // WHY: ChatGPT streams speech in real time. When the model ends the conversation in the
+            // middle of its own sentence, the rest is still on its way and is not a repetition.
+            const SAME_REPLY_GAP: Duration = Duration::from_millis(300);
+            let mut reply_audio_at: Option<Instant> = None;
+            let mut finishing_reply = false;
             let mut sound_post_turn_fence = false;
             let mut post_tool_stray_fence = PostToolStrayTurnFence::default();
             let mut proactive_prompt_sent_in_turn = false;
@@ -4332,10 +4350,19 @@ impl QuackApplianceController {
                 // A short reply may be released only at TurnComplete. Claim the
                 // speaker at the same boundary for every source of approved PCM.
                 // A silent turn leaves the previous stream free to finish.
+                // A second telling of an answer the person has already heard is muted. The end of
+                // the first is not.
+                macro_rules! mute_repeated_reply {
+                    () => {{
+                        finishing_reply = reply_audio_at.is_some_and(|at| at.elapsed() < SAME_REPLY_GAP);
+                        suppress_post_tool_sound_audio = !finishing_reply;
+                    }};
+                }
                 macro_rules! play_reply_pcm {
                     ($bytes:expr) => {{
                         let pcm = $bytes;
                         if !pcm.is_empty() {
+                            reply_audio_at = Some(Instant::now());
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 abort_active_voice_playback(
                                     &mut audio_drain_task, &mut audio_drain_rx,
@@ -4522,7 +4549,7 @@ impl QuackApplianceController {
                                     pending_sound.is_some() || draining_sound.is_some(),
                                 );
                                 if already_replied {
-                                    suppress_post_tool_sound_audio = true;
+                                    mute_repeated_reply!();
                                 }
                                 for call in pending {
                                     send_response!(
@@ -5248,9 +5275,12 @@ impl QuackApplianceController {
                             }
                             if completed.res.tool == "media.stop" {
                                 media_stop_succeeded_turn = Some(provider_turn);
-                                for (superseded_id, superseded_tool) in
+                                let superseded = if only_asks_to_stop(&heard, finalized_input) {
                                     take_superseded_media_tools(&mut in_flight_tools)
-                                {
+                                } else {
+                                    Vec::new()
+                                };
+                                for (superseded_id, superseded_tool) in superseded {
                                     tool_loop_guard.cancel_pending_launch(
                                         &superseded_tool.canonical_tool,
                                         &superseded_tool.canonical_args,
@@ -5518,13 +5548,15 @@ impl QuackApplianceController {
                             };
                             set_tool_reply_language(&mut completed.res.output, lang);
                             let flush_immediately = completed.res.tool == "media.stop";
+                            let response =
+                                shape_tool_response_for_voice(&completed.res.tool, completed.res.output);
+                            if pending_sound.is_some() && presentation_id == pending_sound {
+                                sound_introduction = response["lead_in"].as_str().unwrap_or_default().to_owned();
+                            }
                             pending_tool_responses.push((
                                 completed.call_id,
                                 completed.wire_name,
-                                shape_tool_response_for_voice(
-                                    &completed.res.tool,
-                                    completed.res.output,
-                                ),
+                                response,
                             ));
                             finalize_tool_batch!(flush_immediately);
                         }
@@ -5547,7 +5579,7 @@ impl QuackApplianceController {
                                     pending_sound.is_some() || draining_sound.is_some(),
                                 );
                                 if already_replied {
-                                    suppress_post_tool_sound_audio = true;
+                                    mute_repeated_reply!();
                                 }
                                 if !cancel_bg.load(Ordering::Acquire)
                                     && runtime.ctx.sessions.is_turn_current(turn_id)
@@ -6291,6 +6323,14 @@ impl QuackApplianceController {
                                 && post_tool_stray_fence.is_active(Instant::now());
                             let unprompted_followup =
                                 should_suppress_unprompted_followup_output(evidence);
+                            if finishing_reply {
+                                mute_repeated_reply!();
+                                // Words after a finished sentence are a second telling, however soon.
+                                if answer.trim_end().ends_with(['.', '!', '?', '…']) {
+                                    finishing_reply = false;
+                                    suppress_post_tool_sound_audio = true;
+                                }
+                            }
                             let hard_suppressed = suppress_post_tool_sound_audio
                                 || suppress_post_tool_action_audio
                                 || suppress_post_tool_chime_audio
@@ -6461,6 +6501,9 @@ impl QuackApplianceController {
                                 && post_tool_stray_fence.is_active(Instant::now());
                             let unprompted_followup =
                                 should_suppress_unprompted_followup_output(evidence);
+                            if finishing_reply {
+                                mute_repeated_reply!();
+                            }
                             let hard_suppressed = suppress_post_tool_sound_audio
                                 || suppress_post_tool_action_audio
                                 || suppress_post_tool_chime_audio
@@ -6793,7 +6836,7 @@ impl QuackApplianceController {
                                     pending_sound.is_some() || draining_sound.is_some(),
                                 );
                                 if already_replied {
-                                    suppress_post_tool_sound_audio = true;
+                                    mute_repeated_reply!();
                                 }
                                 send_response!(
                                     &call_id,
@@ -6859,6 +6902,7 @@ impl QuackApplianceController {
                             }
                             if media_stop_succeeded_turn == Some(provider_turn)
                                 && is_superseded_by_media_stop(&canonical_tool, &canonical_args)
+                                && only_asks_to_stop(&heard, finalized_input)
                             {
                                 log::info!(
                                     event = "quack_voice_playback_superseded_by_media_stop",
@@ -7133,12 +7177,15 @@ impl QuackApplianceController {
                             let canonical_args_for_track = canonical_args.clone();
                             // Strict-DAG serialization for opposing `[media.stop, canvas.show]`
                             // and subsequent `[canvas.show, media.stop]` races:
-                            // - `canvas.show` waits on any earlier in-flight `media.stop` so an
-                            //   earlier sibling stop never finishes late and closes the new game.
+                            // - `canvas.show`, or a recording asked for in the same breath, waits on
+                            //   any earlier in-flight `media.stop` so an earlier sibling stop never
+                            //   finishes late and closes what the person asked for next.
                             // - A later legitimate (non-`same_batch_canvas`) `media.stop` waits on
                             //   any earlier in-flight `canvas.show` so a pending game launch never
                             //   commits after the stop and reopens Canvas.
-                            let wait_for_media_stop = if canonical_tool == "canvas.show" {
+                            let wait_for_media_stop = if canonical_tool == "canvas.show"
+                                || is_superseded_by_media_stop(&canonical_tool, &canonical_args)
+                            {
                                 media_stop_done_rx.clone()
                             } else {
                                 None
@@ -7502,6 +7549,7 @@ impl QuackApplianceController {
                             tool_completed_in_turn = false;
                             silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
+                            finishing_reply = false;
                             suppress_post_tool_chime_audio = false;
                             suppress_post_tool_noise_output = false;
                             post_tool_output_suppressed = false;
@@ -7672,6 +7720,39 @@ impl QuackApplianceController {
                             let meta_asr_suppressed_turn = opening_guard.suppressed && !speaking_notified;
                             opening_guard.reset();
                             consecutive_zero_pcm_bytes = 0;
+                            // INVARIANT: a recording never plays before someone has announced it. Ask
+                            // the provider once more in the exact words, then give the recording up.
+                            let mut unannounced = false;
+                            if let Some(id) = pending_sound
+                                && in_flight_tools.is_empty()
+                                && timer.trace.first_audio_ms.is_none()
+                            {
+                                if reintroduced_sound != Some(id)
+                                    && !cancel_bg.load(Ordering::Acquire)
+                                    && session.announce(&sound_introduction).await.unwrap_or(false)
+                                {
+                                    reintroduced_sound = Some(id);
+                                    let until = tokio::time::Instant::now() + SOUND_REINTRODUCTION_WAIT;
+                                    pending_sound_release_deadline = Some(until);
+                                    pending_sound_release_cap = Some(until + SOUND_REINTRODUCTION_WAIT);
+                                    log::warn!(
+                                        event = "quack_voice_sound_reintroduced",
+                                        turn_id = turn_id;
+                                        "The provider left a sound unannounced. Asked for the words once more"
+                                    );
+                                    continue;
+                                }
+                                unannounced = true;
+                                pending_sound = None;
+                                runtime.ctx.withdraw_sound(id);
+                                ui_dirty.mark();
+                                timer.trace.error_kind = Some("sound_unannounced".to_string());
+                                log::warn!(
+                                    event = "quack_voice_sound_unannounced",
+                                    turn_id = turn_id;
+                                    "Dropped a sound that nobody announced"
+                                );
+                            }
                             let turn_had_noise_misfire =
                                 std::mem::take(&mut suppress_post_tool_noise_output);
                             let turn_had_succeeded_domain_tool =
@@ -7804,6 +7885,8 @@ impl QuackApplianceController {
                             }
                             let turn_status = if turn_self_echo_suppressed {
                                 "self_echo"
+                            } else if unannounced {
+                                "error"
                             } else {
                                 "ok"
                             };
@@ -7862,6 +7945,7 @@ impl QuackApplianceController {
                             tool_completed_in_turn = false;
                             silent_tool_turn_complete_skipped = false;
                             suppress_post_tool_sound_audio = false;
+                            finishing_reply = false;
                             suppress_post_tool_action_audio = false;
                             let turn_had_action_launch =
                                 std::mem::take(&mut turn_had_clean_action_launch);

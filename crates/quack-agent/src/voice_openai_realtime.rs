@@ -1119,6 +1119,15 @@ impl VoiceSession for OpenAiRealtimeVoiceSession {
         true
     }
 
+    async fn announce(&self, phrase: &str) -> Result<bool, String> {
+        let Some(instructions) = crate::voice::say_exactly(phrase) else {
+            return Ok(false);
+        };
+        let response = json!({"instructions": instructions, "tool_choice": "none"});
+        self.send_json(&json!({"type": "response.create", "response": response})).await?;
+        Ok(true)
+    }
+
     async fn interrupt(&self) -> Result<(), String> {
         self.assistant_speaking.store(false, Ordering::Release);
         self.tool_call_in_response.store(false, Ordering::Release);

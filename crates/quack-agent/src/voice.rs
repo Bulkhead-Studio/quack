@@ -963,6 +963,11 @@ pub trait VoiceSession: Send + Sync {
     fn post_eos_response_timeout(&self) -> Duration {
         Duration::from_secs(8)
     }
+    /// Speak exactly this short phrase now, in the session's own voice. The bridge asks once when a
+    /// reply left a Sound Pack unannounced. `false` when this transport has no way to do it.
+    async fn announce(&self, _phrase: &str) -> Result<bool, String> {
+        Ok(false)
+    }
     async fn interrupt(&self) -> Result<(), String>;
     async fn next_event(&self, timeout: Duration) -> Result<Option<VoiceEvent>, String>;
     async fn close(&self) -> Result<(), String>;
@@ -984,6 +989,13 @@ pub fn is_silent_tool_response_payload(val: &Value) -> bool {
     val.get("instruction")
         .and_then(Value::as_str)
         .is_some_and(|s| s.to_ascii_lowercase().contains("stay silent"))
+}
+
+/// Ask a model for one phrase of the device's own. `None` when it must not be spoken.
+pub(crate) fn say_exactly(phrase: &str) -> Option<String> {
+    let phrase = phrase.trim();
+    (phrase.chars().any(char::is_alphabetic) && !tool_speech::ToolSpeech::rejects_complete(phrase))
+        .then(|| format!("Say exactly these words, then stop: {phrase}"))
 }
 
 /// Typed post-tool reply contract shared across every voice transport.
@@ -2675,6 +2687,14 @@ impl VoiceSession for TungsteniteGeminiLiveSession {
                     .iter()
                     .any(|id| !call_ids.iter().any(|c| *c == id.as_str()))
         })
+    }
+
+    async fn announce(&self, phrase: &str) -> Result<bool, String> {
+        let Some(request) = say_exactly(phrase) else {
+            return Ok(false);
+        };
+        self.send_text(&request).await?;
+        Ok(true)
     }
 
     async fn interrupt(&self) -> Result<(), String> {

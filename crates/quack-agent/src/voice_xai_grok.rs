@@ -568,6 +568,18 @@ impl PrePlaySpeechHold {
     }
 }
 
+fn continue_frame() -> Value {
+    json!({ "type": "response.create" })
+}
+
+/// One reply with its own instructions. The session's return with the next one.
+fn say_frame(phrase: &str) -> Value {
+    json!({"type": "response.create", "response": {
+        "instructions": crate::voice::say_exactly(phrase),
+        "tool_choice": "none",
+    }})
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 enum ResponseLifecycle {
     #[default]
@@ -1375,14 +1387,15 @@ impl GrokRealtimeVoiceSession {
         };
         match plan {
             ToolReplyPlan::Continue => {
-                return self.send_response_create(Some(epoch), None).await;
+                return self.send_response_create(continue_frame(), Some(epoch), None).await;
             }
             ToolReplyPlan::Silent => {}
             ToolReplyPlan::SoundLeadIn { text } => {
-                let expected_lang = (!text.trim().is_empty()).then_some(text);
-                return self
-                    .send_response_create(Some(epoch), Some(expected_lang))
-                    .await;
+                let (frame, intro) = match sound::Introduction::scripted(&text) {
+                    Some(intro) => (say_frame(&text), intro),
+                    None => (continue_frame(), sound::Introduction::new(None)),
+                };
+                return self.send_response_create(frame, Some(epoch), Some(intro)).await;
             }
         }
         let mut queue = self.pending_events.lock().await;
@@ -1397,22 +1410,24 @@ impl GrokRealtimeVoiceSession {
 
     async fn send_response_create(
         &self,
+        frame: Value,
         expected_epoch: Option<u64>,
-        sound_intro: Option<Option<String>>,
+        sound_intro: Option<sound::Introduction>,
     ) -> Result<(), String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("Grok Voice session is closed".into());
         }
         let mut sink = self.sink.lock().await;
-        self.send_response_create_locked(&mut sink, expected_epoch, sound_intro)
+        self.send_response_create_locked(&mut sink, frame, expected_epoch, sound_intro)
             .await
     }
 
     async fn send_response_create_locked(
         &self,
         sink: &mut WsSink,
+        frame: Value,
         expected_epoch: Option<u64>,
-        sound_intro: Option<Option<String>>,
+        sound_intro: Option<sound::Introduction>,
     ) -> Result<(), String> {
         let (prev_lifecycle, prev_anon) = {
             let mut batch = self.tool_batch.lock().unwrap();
@@ -1423,7 +1438,7 @@ impl GrokRealtimeVoiceSession {
                 );
                 return Ok(());
             };
-            batch.sound = sound_intro.map(sound::Introduction::new);
+            batch.sound = sound_intro;
             let arm_hold = std::mem::take(&mut batch.arm_pre_play_hold);
             batch.pre_play_hold = (batch.sound.is_none() && arm_hold).then(PrePlaySpeechHold::new);
             if batch.sound.is_some() || batch.pre_play_hold.is_some() {
@@ -1432,9 +1447,7 @@ impl GrokRealtimeVoiceSession {
             previous
         };
         let res = sink
-            .send(Message::Text(
-                json!({ "type": "response.create" }).to_string().into(),
-            ))
+            .send(Message::Text(frame.to_string().into()))
             .await
             .map_err(|e| format!("Grok WebSocket response.create error: {e}"));
         if res.is_err() {
@@ -1840,7 +1853,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             .unwrap()
             .can_commit_create_response();
         if should_create_response {
-            self.send_response_create(None, None).await?;
+            self.send_response_create(continue_frame(), None, None).await?;
         }
         Ok(())
     }
@@ -1963,7 +1976,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             .unwrap()
             .can_commit_create_response();
         if should_create_response {
-            self.send_response_create_locked(&mut sink, None, None).await?;
+            self.send_response_create_locked(&mut sink, continue_frame(), None, None).await?;
         }
         Ok(true)
     }
@@ -1978,7 +1991,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             },
         }))
         .await?;
-        self.send_response_create(None, None).await
+        self.send_response_create(continue_frame(), None, None).await
     }
 
     async fn send_silent_context(&self, text: &str) -> Result<(), String> {
@@ -2113,6 +2126,14 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         true
     }
 
+    async fn announce(&self, phrase: &str) -> Result<bool, String> {
+        let Some(intro) = sound::Introduction::scripted(phrase) else {
+            return Ok(false);
+        };
+        self.send_response_create(say_frame(phrase), None, Some(intro)).await?;
+        Ok(true)
+    }
+
     async fn interrupt(&self) -> Result<(), String> {
         let was_speaking = self.assistant_speaking.swap(false, Ordering::AcqRel);
         self.tool_call_in_response.store(false, Ordering::Release);
@@ -2168,10 +2189,14 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                     return Ok(Some(VoiceEvent::InputTranscriptComplete(Some(text))));
                 }
                 let wait = asr.fallback_at().map_or(deadline, |at| deadline.min(at));
-                let wait = if let Some(intro) = &batch.sound {
-                    if now >= intro.deadline() {
+                let intro = batch.sound.as_ref();
+                let heard = intro.is_some_and(sound::Introduction::was_heard);
+                let wait = if let Some(due) = intro.and_then(sound::Introduction::deadline) {
+                    if now >= due {
                         // Retire all late output, even if the server omitted response.done.
-                        batch.last_sound_intro_reject_reason = Some("deadline_expired");
+                        if !heard {
+                            batch.last_sound_intro_reject_reason = Some("deadline_expired");
+                        }
                         batch.on_barge_in();
                         asr.on_response_done(false, true);
                         self.assistant_speaking.store(false, Ordering::Release);
@@ -2179,7 +2204,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         log::info!(event = "xai_grok_sound_timeout"; "Expired live sound introduction");
                         return Ok(Some(VoiceEvent::TurnComplete));
                     }
-                    wait.min(intro.deadline())
+                    wait.min(due)
                 } else {
                     wait
                 };
@@ -4807,10 +4832,16 @@ mod tests {
             .unwrap()
             .into_text()
             .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&create_msg).unwrap(),
-            json!({"type":"response.create"})
-        );
+        let create: Value = serde_json::from_str(&create_msg).unwrap();
+        assert_eq!(create["type"], "response.create");
+        match expected_subject {
+            // An unsafe title never reaches the instructions.
+            None => assert!(create.get("response").is_none(), "{create}"),
+            Some(_) => assert_eq!(
+                create["response"]["instructions"],
+                format!("Say exactly these words, then stop: {}", crate::voice::format_sound_lead_in(title, Some(lang)))
+            ),
+        }
     }
 
     #[tokio::test]
@@ -4855,12 +4886,21 @@ mod tests {
                 ],
             )
             .await;
-            assert!(matches!(
-                next_ev(&session).await,
-                VoiceEvent::ToolSpeechBlocked
-            ));
-            assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+            // The announcement came first and was clean. Nothing after it is spoken or executed.
+            assert!(matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(text) if text == lead), "{id}");
+            assert!(matches!(next_ev(&session).await, VoiceEvent::AudioPcm24k(pcm) if pcm == [1, 0, 2, 0]), "{id}");
+            assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete), "{id}");
         }
+        submit_sound(&mut ws, &session, "spoken-tool", "playing", "en", "Duck", Some("Duck")).await;
+        send_grok_frames(&mut ws, &[
+            json!({"type":"response.created"}),
+            json!({"type":"response.audio.delta","delta":"AQACAA=="}),
+            json!({"type":"response.audio_transcript.delta","delta":"sounds.play({})"}),
+            json!({"type":"response.done","response":{"status":"completed"}}),
+        ])
+        .await;
+        assert!(matches!(next_ev(&session).await, VoiceEvent::ToolSpeechBlocked));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
         submit_sound(&mut ws, &session, "late", "playing", "en", "Duck", Some("Duck")).await;
         session.interrupt().await.unwrap();
         expect_client_types(&mut ws, &["response.cancel"]).await;
@@ -4921,7 +4961,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grok_sound_rejects_a_second_audio_item_or_part_even_with_identical_words() {
+    async fn grok_sound_speaks_once_when_a_second_item_or_part_repeats_the_words() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -4952,13 +4992,45 @@ mod tests {
                 json!({"type":"response.audio.delta","delta":"AQACAA==","item_id":"first","content_index":0}),
                 json!({"type":"response.audio_transcript.done","transcript":lead,"item_id":"first","content_index":0}),
                 second,
+                json!({"type":"response.audio.delta","delta":"AQACAA==","item_id":"second","content_index":1}),
                 json!({"type":"response.done","response":{"status":"completed"}}),
             ]).await;
-            assert!(
-                matches!(next_ev(&session).await, VoiceEvent::TurnComplete),
-                "{id}"
-            );
+            assert!(matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(text) if text == lead), "{id}");
+            assert!(matches!(next_ev(&session).await, VoiceEvent::AudioPcm24k(pcm) if pcm == [1, 0, 2, 0]), "{id}");
+            assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete), "{id}");
         }
+    }
+
+    #[tokio::test]
+    async fn grok_announces_the_devices_phrase_when_asked() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut ws, session) = tokio::join!(accept_grok_loopback(listener), connect_grok_loopback(addr));
+        submit_sound(&mut ws, &session, "silent", "playing", "he", "פרה", Some("פרה")).await;
+        send_grok_frames(&mut ws, &[
+            json!({"type":"response.created","response":{"id":"r1"}}),
+            json!({"type":"response.done","response":{"id":"r1","status":"completed"}}),
+        ])
+        .await;
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+        assert_eq!(session.take_sound_intro_rejection(), Some("empty"));
+
+        assert!(session.announce("הנה פרה.").await.unwrap());
+        let asked: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(asked["type"], "response.create");
+        assert_eq!(asked["response"]["tool_choice"], "none");
+        assert!(asked["response"]["instructions"].as_str().unwrap().ends_with("הנה פרה."));
+        send_grok_frames(&mut ws, &[
+            json!({"type":"response.created","response":{"id":"r2"}}),
+            json!({"type":"response.output_audio_transcript.delta","delta":"הנה פרה."}),
+            json!({"type":"response.output_audio.delta","delta":"AQACAA=="}),
+            json!({"type":"response.done","response":{"id":"r2","status":"completed"}}),
+        ])
+        .await;
+        assert!(matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(t) if t == "הנה פרה."));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::AudioPcm24k(pcm) if pcm == [1, 0, 2, 0]));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::TurnComplete));
+        assert!(!session.announce("sounds.play({})").await.unwrap(), "never speak tool syntax");
     }
 
     #[tokio::test]
@@ -4980,10 +5052,13 @@ mod tests {
             ],
         )
         .await;
+        assert!(matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(_)));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::AudioPcm24k(_)));
         assert!(matches!(
             session.next_event(Duration::from_secs(4)).await.unwrap(),
             Some(VoiceEvent::TurnComplete)
         ));
+        assert_eq!(session.take_sound_intro_rejection(), None, "it was heard");
         send_grok_frames(
             &mut ws,
             &[
@@ -6237,7 +6312,7 @@ mod tests {
                 json!({"type":"response.done","response":{"id":"r5","status":"completed","output":[{"content":[{"type":"output_audio","transcript":"I have cow, duck, and lion."}]}]}}),
             ]).await;
 
-            // Turn 3: Bad multi-sentence stage-direction sound intro is muted and surfaces reject_reason.
+            // Turn 3: a spoken stage direction is muted and surfaces its reject_reason.
             send_grok_frames(&mut ws, &[
                 json!({"type":"input_audio_buffer.speech_started","item_id":"u3"}),
                 json!({"type":"input_audio_buffer.speech_stopped","item_id":"u3"}),
@@ -6259,8 +6334,8 @@ mod tests {
             send_grok_frames(&mut ws, &[
                 json!({"type":"response.created","response":{"id":"r7"}}),
                 json!({"type":"response.output_audio.delta","response_id":"r7","delta":intro_pcm}),
-                json!({"type":"response.output_audio_transcript.delta","response_id":"r7","delta":"הנה סאונד של מכונית. שתיקה."}),
-                json!({"type":"response.done","response":{"id":"r7","status":"completed","output":[{"content":[{"type":"output_audio","transcript":"הנה סאונד של מכונית. שתיקה."}]}]}}),
+                json!({"type":"response.output_audio_transcript.delta","response_id":"r7","delta":"הנה מכונית שתיקה"}),
+                json!({"type":"response.done","response":{"id":"r7","status":"completed","output":[{"content":[{"type":"output_audio","transcript":"הנה מכונית שתיקה"}]}]}}),
             ]).await;
 
             let _ = ws.next().await;
@@ -6391,7 +6466,7 @@ mod tests {
             matches!(next_ev(&session).await, VoiceEvent::TurnComplete),
             "bad intro must mute silently and emit only TurnComplete"
         );
-        assert_eq!(session.take_sound_intro_rejection(), Some("multi_sentence"));
+        assert_eq!(session.take_sound_intro_rejection(), Some("stage_direction"));
 
         session.close().await.unwrap();
         server.await.unwrap();
