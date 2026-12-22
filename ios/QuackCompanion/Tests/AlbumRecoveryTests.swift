@@ -52,7 +52,7 @@ extension AlbumRecoveryTests {
             var state = DemoFlockData.makeState(for: scenario == "wrong unit" ? DemoFlockData.livingRoomUnitId : unit.id)
             state.currentDevice = CurrentDeviceIdentity(id: "owner", deviceName: "", role: scenario == "member" ? .member : .owner)
             let album = AlbumSummary(id: "companion_" + slug, label: "Test", kind: "local_folder",
-                                     photoCount: 3, cachedCount: 3)
+                                     photoCount: 3, cachedCount: 1)
             state.screensaver.albums = [album]
             state.screensaver.selectedAlbums = []
             let manifest = SyncedAssetsManifest(albumId: scenario == "wrong album" ? "companion_other" : album.id,

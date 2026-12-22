@@ -45,8 +45,9 @@ public enum AlbumRecovery {
                   files[asset.filename].map({ $0 == asset.sha256 }) ?? true else { return false }
             files[asset.filename] = asset.sha256
         }
+        // The display indexes every original but evicts cached derivatives to stay within budget.
         return source.id == receipt.albumId && source.photoCount == files.count &&
-            source.cachedCount == files.count && source.lastError?.isEmpty != false
+            (0...files.count).contains(source.cachedCount) && source.lastError?.isEmpty != false
     }
 
     public static func source(in state: CompanionStateResponse, unitId: String, albumId: String) -> AlbumSummary? {

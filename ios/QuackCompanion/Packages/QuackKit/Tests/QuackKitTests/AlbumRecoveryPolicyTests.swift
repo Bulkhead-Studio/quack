@@ -63,6 +63,14 @@ extension AlbumRecoveryPolicyTests {
             return PhotoManifestEntry(assetId: $0, filename: hash + ".jpg", sha256: hash, uploadedAt: 1)
         })
         #expect(AlbumRecovery.consumerMatches(display, receipt: receipt))
+        for cached in [0, 1, 2, -1, 3] {
+            let indexed = AlbumSummary(id: display.id, label: "Test", kind: "local_folder",
+                                       photoCount: 2, cachedCount: cached)
+            #expect(AlbumRecovery.consumerMatches(indexed, receipt: receipt) == (0...2).contains(cached))
+        }
+        let failed = AlbumSummary(id: display.id, label: "Test", kind: "local_folder",
+                                  photoCount: 2, cachedCount: 1, lastError: "Index unavailable")
+        #expect(!AlbumRecovery.consumerMatches(failed, receipt: receipt))
         let stale = AlbumSummary(id: display.id, label: "Test", kind: "local_folder", photoCount: 3, cachedCount: 3)
         #expect(!AlbumRecovery.consumerMatches(stale, receipt: receipt))
     }
