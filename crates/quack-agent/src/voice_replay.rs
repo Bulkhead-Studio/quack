@@ -1403,7 +1403,12 @@ fn connection_failure(kind: &'static str, detail: &str) -> &'static str {
     }
     match safe_failure(detail) {
         "provider_error" => kind,
-        reason => reason,
+        reason => {
+            // Too many conversations at once and a spent allowance need different answers. Only the
+            // operator's terminal gets the provider's words. The report keeps the code.
+            eprintln!("provider limit: {}", detail.replace(['\n', '\r'], " "));
+            reason
+        }
     }
 }
 
@@ -1779,6 +1784,8 @@ pub async fn replay(
         "model": model,
         "attested_model": attested_model,
         "git_sha": crate::trace::build_git_sha(),
+        // An unoptimized client is slower. The comparison refuses it.
+        "optimized": !cfg!(debug_assertions),
         "connect_ms": connect_ms,
         "closed": closed,
         "turns": turns

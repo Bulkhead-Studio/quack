@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 from array import array
 from collections import Counter
+import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -104,6 +106,10 @@ ANIMALS = {
                   he=r"סוס|כבשה|עז|חזיר|צפרדע|ינשוף|זאב|לוויתן|תרנגול(?:ת)?|אריה|נמר|סי?פרה",
                   ru=r"лошадь|овца|коза|свинья|лягушка|сова|волк|кит|курица|петух|лев|тигр|цифр[ауы]"),
 }
+# WHY: the recognizer spells two short Hebrew words in many ways. "הנה פרה" came back as "הנפרה" and "הינה פרא",
+# and a correct announcement failed. Compare what the ear hears: consonants, with the letters that sound alike merged.
+HE_TITLES = dict(cow="פרה", duck="ברווז", cat="חתול", dog="כלב")
+HE_SOUNDS = str.maketrans(dict.fromkeys("אהויע", "") | dict(zip("טקךםןץף", "תככמנצפ")))
 HERE_IS = dict(en=r"\bhere (?:s|is|are|comes?)\b", he=r"\bהי?נה\b", ru=r"\bвот\b")
 NOT_AN_INTRO = {lang: frozenset(text.split()) for lang, text in dict(
     en="no not t cannot cant dont wont couldnt didnt isnt unable sorry unavailable missing fail failed error without "
@@ -120,6 +126,16 @@ def presented_part(lang, tokens):
     text = " ".join(tokens)
     starts = [m.start() for m in re.finditer(HERE_IS[lang], text)]
     return text[starts[-1]:].split() if starts else tokens
+
+
+def by_ear(text):
+    """Hebrew consonants as they sound. Spelling, vowels and word breaks drop out."""
+    return text.replace(" ", "").replace("וו", "ב").translate(HE_SOUNDS)
+
+
+def sounds_like_here_is(title, tokens):
+    """The ear hears "הנה <title>", however it is spelled. No other word fits."""
+    return 1 <= len(tokens) <= 3 and by_ear("".join(tokens)) == by_ear("הנה" + title)
 
 
 def names_only(animal, lang, tokens):
@@ -338,7 +354,9 @@ def spoken_target(case, lang, tokens):
         shown = presented_part(lang, tokens)
         presented = not NOT_AN_INTRO[lang] & set(shown)
         if case.get("action") == ["play"]:
-            presented = presented and names_only(case["query"], lang, shown)
+            title = HE_TITLES.get(case["query"]) if lang == "he" else None
+            presented = presented and (names_only(case["query"], lang, shown)
+                                       or title is not None and sounds_like_here_is(title, tokens))
         return "target_heard" if presented else "target_not_heard"
     else:
         return "unscored"
@@ -801,6 +819,13 @@ def self_test():
                        dict(input_finals=0), dict(held_back=True), dict(final_input_text_ms=5000),
                        dict(error="response_timeout"), dict(admission="noise")]:
             check.assertTrue(grade(choice, dict(matched, **change), lang)["projected_issues"])
+    for heard, title, expected in (("הנפרה", "פרה", True), ("הינה פרא", "פרה", True), ("אינסוס", "סוס", True),
+                                   ("הנה ברווז", "ברווז", True), ("הנה ספרה", "פרה", False), ("הנה פרח", "פרה", False),
+                                   ("הנה ברז", "ברווז", False), ("הנה חלב", "כלב", False), ("הנה כוס", "סוס", False),
+                                   ("תודה רבה", "פרה", False), ("האו האו הנה כלב", "כלב", False)):
+        check.assertIs(sounds_like_here_is(title, words(heard)), expected, heard)
+    check.assertEqual(spoken_target(dict(call="sounds", action=["play"], query="cow"), "he", words("אין פרה")),
+                      "target_not_heard")
     # Phrases written by someone who had not read the rules. The mistake counts may only fall.
     book, mistakes = json.loads(PHRASES.read_bytes()), Counter()
     for lang, animal, phrase, accept in book["announcements"]:
@@ -1299,6 +1324,18 @@ def audit_replies(checker, directory, reported, turns):
             print(json.dumps(dict(index=index, audio_check=t["checked_audio"])), file=journal, flush=True)
 
 
+@contextlib.contextmanager
+def only_conversation(state, model):
+    """Hold the one live conversation that tests may have with a provider.
+
+    WHY: the household's displays share the account, and ChatGPT refuses a third conversation at once. Two
+    tests in parallel can cost the kitchen its own.
+    """
+    with open(state / f".live-{model}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def run_scene(bundle, files, model, cli, state, turns, checker=None):
     """A fresh session per scene. Reuse the same session for every turn inside it."""
     with tempfile.TemporaryDirectory(prefix="quack-dialogue-") as tmp:
@@ -1321,11 +1358,15 @@ def run_scene(bundle, files, model, cli, state, turns, checker=None):
         path.write_text(json.dumps(feed))
         env = {"PATH":"/usr/local/bin:/usr/bin:/bin", "QUACK_0DB_QA":"1", "TMPDIR":tmp}
         try:
-            result = subprocess.run([cli, "voice-replay", "--state-dir", state, "--model", model,
-                                     "--out-dir", directory/"result", "--cases", path,
-                                     *(["--write-fixture-replies"] if checker else [])],
-                                    env=env, capture_output=True, stdin=subprocess.DEVNULL, cwd=tmp,
-                                    timeout=40+len(turns)*51)
+            with only_conversation(state, model):
+                result = subprocess.run([cli, "voice-replay", "--state-dir", state, "--model", model,
+                                         "--out-dir", directory/"result", "--cases", path,
+                                         *(["--write-fixture-replies"] if checker else [])],
+                                        env=env, capture_output=True, stdin=subprocess.DEVNULL, cwd=tmp,
+                                        timeout=40+len(turns)*51)
+            for line in result.stderr.decode(errors="replace").splitlines():
+                if line.startswith("provider limit: "):
+                    print(line, file=sys.stderr, flush=True)  # Which limit it was, for the operator only.
             report = decode_report(result.stdout)
         except subprocess.TimeoutExpired:
             return {"error":"timeout"}
@@ -1392,6 +1433,7 @@ def evaluate(args, spec):
     client = digest(args.quackctl)
     unavailable = None
     strikes = 0
+    optimized = set()
     for scene in selected:
         turns = available[scene]
         if not unavailable:
@@ -1406,6 +1448,7 @@ def evaluate(args, spec):
                 if cold and git_sha != sha:
                     raise ValueError("mixed replay builds")
                 git_sha = sha
+                optimized.add(raw.get("optimized") is True)
                 cold.append(raw["connect_ms"])
                 strikes = 0
             else:
@@ -1443,7 +1486,7 @@ def evaluate(args, spec):
                           started_at=started_at, voice_target=args.voice_target,
                           spec_sha256=digest(args.source), grader_sha256=digest(Path(__file__)),
                           status=status, counts=counts, fixture_digest=digest(bundle/"manifest.json"),
-                          client_sha256=client, connect_ms=stats(cold),
+                          client_sha256=client, optimized=optimized == {True}, connect_ms=stats(cold),
                           audio_check_model=ASR_SHA if checker else None,
                           response_basis="final_recognition" if args.choices else "voiced_audio_or_silent_action",
                           cadence="single_answer" if args.choices else "simulated_playout",

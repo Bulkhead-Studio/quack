@@ -58,6 +58,9 @@ struct Step {
     after: Cue,
     ms: u64,
     patience_ms: u64,
+    /// The person taps the screen first, instead of saying the wake phrase.
+    #[serde(default)]
+    tap: bool,
     #[serde(default)]
     reply: Reply,
 }
@@ -86,6 +89,8 @@ struct Reply {
     /// Each round waits for the results of the one before.
     calls: Vec<Vec<Call>>,
     say: Option<Speech>,
+    /// What it says when the appliance asks for the introduction in so many words.
+    announce: Option<Speech>,
     think_ms: u64,
     /// Silence in the middle of the spoken reply.
     stall_ms: u64,
@@ -199,6 +204,7 @@ async fn converse(mut sock: tokio::net::TcpStream, room: Arc<Exchange>) {
     let mut onset: Option<u64> = None;
     let mut speaking: Option<tokio::task::JoinHandle<()>> = None;
     let (results, _) = tokio::sync::broadcast::channel::<()>(32);
+    let mut introduction: Option<Speech> = None;
     while let Some(message) = inbox.recv().await {
         let mut ended = false;
         match message["type"].as_str().unwrap_or("") {
@@ -243,6 +249,13 @@ async fn converse(mut sock: tokio::net::TcpStream, room: Arc<Exchange>) {
             "conversation.item.create" if message["item"]["type"] == "function_call_output" => {
                 room.note("tool_result", message["item"]["output"].clone());
             }
+            "response.create" if message["response"]["instructions"].is_string() => {
+                room.note("asked_to_say", message["response"]["instructions"].clone());
+                if let Some(speech) = introduction.clone() {
+                    let (room, to_client) = (Arc::clone(&room), to_client.clone());
+                    speaking = Some(tokio::spawn(async move { speak(&speech, 0, 40, &room, &to_client).await }));
+                }
+            }
             "response.create" => {
                 let _ = results.send(());
             }
@@ -261,6 +274,7 @@ async fn converse(mut sock: tokio::net::TcpStream, room: Arc<Exchange>) {
             let reply = room.due.lock().unwrap().pop_front();
             room.note("request_ended", json!(reply.is_some()));
             if let Some(reply) = reply {
+                introduction.clone_from(&reply.announce);
                 speaking = Some(tokio::spawn(answer(
                     reply,
                     Arc::clone(&room),
@@ -309,21 +323,30 @@ async fn answer(
         send(json!({"type": "response.created"}));
         std::future::pending::<()>().await;
     }
-    send(json!({"type": "response.created"}));
     if let Some(speech) = &reply.say {
-        send(json!({"type": "response.output_audio_transcript.delta", "delta": speech.text}));
-        let pcm = read_wav(&room.dir.join(&speech.wav), 24_000);
-        room.note("speaks", json!(speech.text));
-        let pace = reply.chunk_delay_ms.unwrap_or(40);
-        let chunks: Vec<_> = pcm.chunks(2_400).collect();
-        for (n, chunk) in chunks.iter().enumerate() {
-            if n == chunks.len() / 2 {
-                tokio::time::sleep(Duration::from_millis(reply.stall_ms)).await;
-            }
-            let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-            send(json!({"type": "response.output_audio.delta", "delta": base64_encode(&bytes)}));
-            tokio::time::sleep(Duration::from_millis(pace)).await;
+        speak(speech, reply.stall_ms, reply.chunk_delay_ms.unwrap_or(40), &room, &to_client).await;
+    } else {
+        send(json!({"type": "response.created"}));
+        send(json!({"type": "response.done", "response": {"status": "completed", "output": []}}));
+    }
+}
+
+async fn speak(speech: &Speech, stall_ms: u64, pace_ms: u64, room: &Exchange, to_client: &wire::UnboundedSender<Value>) {
+    let send = |message: Value| {
+        let _ = to_client.send(message);
+    };
+    send(json!({"type": "response.created"}));
+    send(json!({"type": "response.output_audio_transcript.delta", "delta": speech.text}));
+    let pcm = read_wav(&room.dir.join(&speech.wav), 24_000);
+    room.note("speaks", json!(speech.text));
+    let chunks: Vec<_> = pcm.chunks(2_400).collect();
+    for (n, chunk) in chunks.iter().enumerate() {
+        if n == chunks.len() / 2 {
+            tokio::time::sleep(Duration::from_millis(stall_ms)).await;
         }
+        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+        send(json!({"type": "response.output_audio.delta", "delta": base64_encode(&bytes)}));
+        tokio::time::sleep(Duration::from_millis(pace_ms)).await;
     }
     send(json!({"type": "response.done", "response": {"status": "completed", "output": []}}));
 }
@@ -454,17 +477,29 @@ fn stage_live_auth(auth_state: &Path, scratch_state: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn sync_rotated_auth(auth_state: &Path, scratch_state: &Path, before: &[u8]) {
-    use std::os::unix::fs::PermissionsExt;
-    let dst_scratch = scratch_state.join("ai-auth.json");
-    let Ok(after) = std::fs::read(&dst_scratch) else {
-        return;
-    };
-    if after != before {
-        let tmp = auth_state.join(".ai-auth.json.lab-tmp");
-        std::fs::write(&tmp, &after).expect("write rotated ai-auth.json");
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::rename(&tmp, auth_state.join("ai-auth.json")).expect("persist rotated ai-auth.json");
+/// Saves a renewed sign-in when the scene ends, even in a panic. The old one no longer works.
+struct RotatedAuth<'a> {
+    auth_state: &'a Path,
+    scratch_state: PathBuf,
+    before: Vec<u8>,
+}
+
+impl Drop for RotatedAuth<'_> {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(after) = std::fs::read(self.scratch_state.join("ai-auth.json")) else {
+            return;
+        };
+        if after == self.before {
+            return;
+        }
+        let tmp = self.auth_state.join(".ai-auth.json.lab-tmp");
+        let saved = std::fs::write(&tmp, &after)
+            .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)))
+            .and_then(|()| std::fs::rename(&tmp, self.auth_state.join("ai-auth.json")));
+        if let Err(error) = saved {
+            eprintln!("the renewed sign-in was not saved, sign in again: {error}");
+        }
     }
 }
 
@@ -482,7 +517,7 @@ fn install_packs(scratch: &Path) {
 
 fn run_scene(provider: &str, dir: &Path, out: &Path, auth_state: Option<&Path>, scene: &Scene) -> Value {
     let stand_in = (provider == "stand_in").then(|| StandIn::start(dir, scene.connect_ms));
-    let mut staged_auth: Option<(PathBuf, Vec<u8>)> = None;
+    let mut staged_auth: Option<RotatedAuth> = None;
     let mut app = ClosedLoopAppliance::new_with_runtime(true, |rt| {
         rt.allow_media_fixtures = true;
         let scratch = rt.data_dir.parent().expect("scratch directory").to_path_buf();
@@ -501,9 +536,11 @@ fn run_scene(provider: &str, dir: &Path, out: &Path, auth_state: Option<&Path>, 
         } else if let Some(auth_dir) = auth_state
             && let Some(bytes) = stage_live_auth(auth_dir, &state_dir)
         {
-            staged_auth = Some((state_dir, bytes));
+            staged_auth = Some(RotatedAuth { auth_state: auth_dir, scratch_state: state_dir, before: bytes });
         }
     });
+    // INVARIANT: declared after `app`, so that it drops while the scratch directory still exists.
+    let _renewed = staged_auth.take();
     let preference = if stand_in.is_some() { "local_realtime" } else { provider };
     app.controller
         .runtime()
@@ -571,6 +608,9 @@ fn run_scene(provider: &str, dir: &Path, out: &Path, auth_state: Option<&Path>, 
                     "waited_in_vain": !ready}));
                 asked_at = ms + step.until_ms;
                 (begun, over_at) = (false, None);
+                if step.tap {
+                    app.core_tx.send(CoreEvent::Ui(UiEvent::Talk)).unwrap();
+                }
                 if let Some(server) = &stand_in {
                     let mut reply = step.reply;
                     reply.span_ms = step.until_ms - step.from_ms;
@@ -616,9 +656,6 @@ fn run_scene(provider: &str, dir: &Path, out: &Path, auth_state: Option<&Path>, 
     app.stop_voice(None);
     drop(wake_tx);
     wake_worker.join().expect("join wake thread");
-    if let (Some(auth_dir), Some((scratch_state, before))) = (auth_state, staged_auth.as_ref()) {
-        sync_rotated_auth(auth_dir, scratch_state, before);
-    }
     assert_eq!(app.hw_nonzero_samples, 0, "the lab must stay silent");
 
     write_wav_pcm16_mono(&out.join(format!("{}.speaker.wav", scene.id)), &downsample_48k_to_24k_mono(&app.tap_48k), 24_000).unwrap();

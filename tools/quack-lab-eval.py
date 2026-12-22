@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from array import array
 from collections import Counter
+import contextlib
 import hashlib
 import io
 import json
@@ -28,15 +29,17 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SPEC = ROOT / "eval/household-lab.json"
 DEFAULT_PACKS = Path.home() / ".local/share/quack/sound-packs-v3.0"
 DEFAULT_FLEURS = Path.home() / ".cache/quack-wake-bench/data"
-DEFAULT_VOXCPM_VENV = Path("/tmp/quack-voice-lab/venv")
-DEFAULT_VOXCPM_CACHE = Path("/tmp/quack-voice-lab")
-DEFAULT_HF_HOME = Path("/tmp/quack-hf-cache")
+# Speech models and generated voices take several GB. Point this at a large disk.
+DEFAULT_VOXCPM_CACHE = Path(os.environ.get("QUACK_VOICE_LAB") or Path.home() / ".cache/quack-voice-lab")
+DEFAULT_VOXCPM_VENV = DEFAULT_VOXCPM_CACHE / "venv"
+DEFAULT_HF_HOME = Path(os.environ.get("HF_HOME") or DEFAULT_VOXCPM_CACHE / "huggingface")
 DIALOGUE_RUNNER = Path(__file__).with_name("quack-dialogue-eval.py")
 D = runpy.run_path(str(DIALOGUE_RUNNER))
 
@@ -46,6 +49,9 @@ RESPONSE_P50_MS = 1200
 RESPONSE_P95_MS = D["RESPONSE_MS"]
 INTERRUPT_MAX_MS = 400
 ROOM_SECS = 20
+TAP_GAP_MS = 400
+# A recording that ends this much early was cut off.
+CUT_SHORT_MS = 200
 
 # Extend dialogue grader's animal regexes to cover all lab minimal-pair packs cleanly.
 SUBJECTS = {
@@ -66,6 +72,9 @@ SUBJECTS = {
     ),
 }
 
+HE_TITLES = {**D["HE_TITLES"], **dict(horse="סוס", truck="משאית", whale="לווייתן", goat="עז", boat="סירה",
+                                   sheep="כבשה", frog="צפרדע", lion="אריה", bear="דוב")}
+
 LAB_COMPLAINTS = {
     "slow": frozenset(("slow_response",)),
     "misheard": frozenset(("wrong_sound", "wrong_speech_audio")),
@@ -74,7 +83,7 @@ LAB_COMPLAINTS = {
     "clunky": frozenset((
         "missed_wake", "session_dropped", "waited_in_vain", "slow_or_missed_interrupt",
         "false_wake", "unexpected_speaker_audio", "missing_speech", "premature_response",
-        "hw_audio_leak", "aec_inactive", "voice_error",
+        "hw_audio_leak", "aec_inactive", "voice_error", "sound_cut_short",
     )),
     "wrong": frozenset(("missing_sound", "unrequested_sound", "wrong_take", "music_not_stopped", "missing_timer")),
 }
@@ -119,6 +128,12 @@ def decode_any_audio_to_16k(path: Path) -> array:
         capture_output=True, check=True, timeout=30,
     )
     return array("h", res.stdout)
+
+
+def take_lengths(pack: Path) -> list[int]:
+    """How long each recording of a pack lasts, in the order the appliance numbers them."""
+    takes = tomllib.loads((pack / "pack.toml").read_text(encoding="utf-8"))["takes"]
+    return [int(take["duration_ms"]) for take in takes]
 
 
 def trim_silence(samples: array, rate: int, thresh: int = 240, pad_ms: int = 25) -> array:
@@ -507,6 +522,9 @@ def prepare_lab(spec_path: Path, fixtures_dir: Path, *, engine: str,
                 gap = array("h", [0]) * (CAPTURE_RATE * int(step.get("wake_gap_ms", 140)) // 1000)
                 audio.extend(wp)
                 audio.extend(gap)
+            if step.get("tap"):
+                # A hand leaves the screen before the person speaks.
+                audio.extend(array("h", [0]) * (CAPTURE_RATE * TAP_GAP_MS // 1000))
             from_ms = len(audio) * 1000 // CAPTURE_RATE
             pause_ms = int(step.get("pause_ms", 0))
             for idx, cid in enumerate(parts["clauses"]):
@@ -531,15 +549,17 @@ def prepare_lab(spec_path: Path, fixtures_dir: Path, *, engine: str,
             }
             if si.get("chunk_delay_ms") is not None:
                 reply_obj["chunk_delay_ms"] = int(si["chunk_delay_ms"])
-            if si.get("say"):
-                skey = (scene["lang"], si["say"])
+            for part in ("say", "announce"):
+                if not si.get(part):
+                    continue
+                skey = (scene["lang"], si[part])
                 if skey not in say_cache:
-                    sname = f"reply-{scene['lang']}-{sha256_text(si['say'])[:10]}.wav"
-                    rp = level_rms_dbfs(say_pcm(assistant_say_voice(scene["lang"]), si["say"], SPEAKER_RATE), -20.0)
+                    sname = f"reply-{scene['lang']}-{sha256_text(si[part])[:10]}.wav"
+                    rp = level_rms_dbfs(say_pcm(assistant_say_voice(scene["lang"]), si[part], SPEAKER_RATE), -20.0)
                     write_wav_pcm16(fixtures_dir / sname, rp, SPEAKER_RATE)
                     files[sname] = sha256_file(fixtures_dir / sname)
                     say_cache[skey] = sname
-                reply_obj["say"] = {"wav": say_cache[skey], "text": si["say"]}
+                reply_obj[part] = {"wav": say_cache[skey], "text": si[part]}
 
             plan_steps.append(dict(
                 id=step["id"],
@@ -549,6 +569,7 @@ def prepare_lab(spec_path: Path, fixtures_dir: Path, *, engine: str,
                 after=step["after"],
                 ms=int(step["ms"]),
                 patience_ms=int(step["patience_ms"]),
+                tap=bool(step.get("tap")),
                 reply=reply_obj,
             ))
 
@@ -567,7 +588,9 @@ def prepare_lab(spec_path: Path, fixtures_dir: Path, *, engine: str,
         plan_scenes.append(plan_scene)
 
     shutil.rmtree(fixtures_dir / ".say-tmp", ignore_errors=True)
+    wanted_sounds = {st.get("expect", {}).get("sound") for s in spec["scenes"] for st in s["steps"]} - {None}
     manifest = dict(
+        take_ms={pack: take_lengths(packs_dir / pack) for pack in sorted(wanted_sounds)},
         version=spec["version"],
         profile=spec["profile"],
         engine=engine,
@@ -659,8 +682,9 @@ def audit_inputs(spec_path: Path, fixtures_dir: Path, asr_dir: Path, redact: boo
                 # 3. Audit stand-in reply WAV so a mumbled stand-in voice never masquerades as a Quack bug.
                 say_obj = (pst.get("reply") or {}).get("say")
                 expect = step.get("expect") or {}
-                if say_obj and (expect.get("sound") or expect.get("speech_regex")):
-                    ckey = (say_obj["wav"], scene["lang"], expect.get("sound") or expect.get("speech_regex"))
+                wanted = expect.get("sound") or expect.get("speech_regex") or " / ".join(expect.get("says", []))
+                if say_obj and wanted:
+                    ckey = (say_obj["wav"], scene["lang"], wanted)
                     if ckey not in checked_replies:
                         checked_replies.add(ckey)
                         rtoks = D["decode"](asr, fixtures_dir / say_obj["wav"], scene["lang"])
@@ -668,6 +692,8 @@ def audit_inputs(spec_path: Path, fixtures_dir: Path, asr_dir: Path, redact: boo
                             rok = valid_announcement_tokens(expect["sound"], scene["lang"], rtoks)
                         elif expect.get("speech_regex"):
                             rok = bool(re.search(expect["speech_regex"], " ".join(rtoks)))
+                        elif expect.get("says"):
+                            rok = says_only(expect["says"], scene["lang"], rtoks)
                         else:
                             rok = True
                         srow = dict(scene=scene["id"], step=step["id"], lang=scene["lang"],
@@ -701,6 +727,29 @@ def names_only_subject(subject: str, lang: str, tokens: list[str]) -> bool:
     return named == {subject}
 
 
+def says_only(phrases: list[str], lang: str, tokens: list[str]) -> bool:
+    """The reply says one of `phrases`, adds at most three words, and names no animal."""
+    named = {kind for kind, forms in SUBJECTS.items() if kind != "other"
+             for tok in tokens if re.fullmatch(forms[lang], tok)}
+    if named:
+        return False
+
+    def close(heard: str, wanted: str) -> bool:
+        if lang != "he":
+            return heard == wanted
+        heard, wanted = D["by_ear"](heard), D["by_ear"](wanted)
+        # The recognizer drops or voices a consonant in short Hebrew replies: "ברס פתוח" for "ברז פתוח".
+        return heard == wanted or len(wanted) >= 4 and D["distance"](heard, wanted) <= 1
+
+    for phrase in phrases:
+        size = len(D["words"](phrase))
+        if len(tokens) <= size + 3 and any(
+                close(" ".join(tokens[at:at + n]), phrase)
+                for n in {size, max(1, size - 1)} for at in range(len(tokens) - n + 1)):
+            return True
+    return False
+
+
 def valid_announcement_tokens(subject: str, lang: str, tokens: list[str]) -> bool:
     if not tokens:
         return False
@@ -709,7 +758,8 @@ def valid_announcement_tokens(subject: str, lang: str, tokens: list[str]) -> boo
     part = D["presented_part"](lang, tokens)
     if set(part) & D["NOT_AN_INTRO"][lang]:
         return False
-    return names_only_subject(subject, lang, part)
+    return names_only_subject(subject, lang, part) or (
+        lang == "he" and D["sounds_like_here_is"](HE_TITLES[subject], tokens))
 
 
 def _voice_intervals(events: list[dict], lo_ms: int, hi_ms: int) -> list[tuple[int, int]]:
@@ -755,7 +805,7 @@ def _events_in(events: list[dict], kind: str, lo_ms: int, hi_ms: int) -> list[di
 
 
 def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
-                asr_root: Path | None, *, redact: bool = False) -> dict:
+                asr_root: Path | None, *, take_ms: dict | None = None, redact: bool = False) -> dict:
     """Grade one scene purely from what a person in the room heard and saw."""
     events = record.get("events", [])
     said = {s["id"]: s for s in record.get("said", [])}
@@ -866,6 +916,12 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                     issues.append("wrong_take")
                 if played_take is not None:
                     prev_take = played_take
+                    lengths = (take_ms or {}).get(played_sound) or []
+                    ended = next((int(ev["ms"]) for ev in _events_in(events, "sound", sound_start_ms, win_hi)
+                                  if ev["value"] is None), None)
+                    if ended is not None and played_take < len(lengths) \
+                            and ended - sound_start_ms < lengths[played_take] - CUT_SHORT_MS:
+                        issues.append("sound_cut_short")
 
             # Music state check.
             music_stop_ms = None
@@ -910,14 +966,15 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                         issues.append("unannounced_sound")
 
             # Non-sound spoken reply verification via Whisper.
-            if expect.get("speech_regex") or expect.get("speech_required"):
+            if expect.get("speech_regex") or expect.get("says") or expect.get("speech_required"):
                 if not voice_spans:
                     issues.append("missing_speech")
-                elif expect.get("speech_regex") and speaker_wav and asr_root:
+                elif (expect.get("speech_regex") or expect.get("says")) and speaker_wav and asr_root:
                     lo_s, hi_s = voice_spans[0][0], voice_spans[-1][1]
                     if slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), hi_s + 40):
                         asr_tokens = D["decode"](asr_root, tmp_seg, lang)
-                        if not re.search(expect["speech_regex"], " ".join(asr_tokens)):
+                        if not (says_only(expect["says"], lang, asr_tokens) if expect.get("says")
+                                else re.search(expect["speech_regex"], " ".join(asr_tokens))):
                             issues.append("wrong_speech_audio")
                     else:
                         issues.append("missing_speech")
@@ -981,12 +1038,14 @@ def grade_run(spec_path: Path, fixtures_dir: Path, out_dir: Path, asr_dir: Path 
     for r in records:
         sspec = spec_by_id[r["scene"]]
         spk = out_dir / f"{r['scene']}.speaker.wav"
-        graded.append(grade_scene(sspec, r, spk if spk.is_file() else None, asr, redact=redact))
+        graded.append(grade_scene(sspec, r, spk if spk.is_file() else None, asr,
+                                  take_ms=manifest.get("take_ms"), redact=redact))
 
     passed = sum(1 for g in graded if g["status"] == "pass")
     complaints = Counter(c for g in graded for c in g["complaints"])
+    # A slow answer fails its scene. Leaving it out would report only the fast ones.
     latencies = [st["response_ms"] for g in graded for st in g["steps"]
-                 if st["status"] == "pass" and st.get("response_ms") is not None]
+                 if st.get("response_ms") is not None and not set(st["issues"]) - {"slow_response"}]
     interrupts = [st["interrupt_ms"] for g in graded for st in g["steps"]
                   if st.get("interrupt_ms") is not None]
     return dict(
@@ -1060,7 +1119,9 @@ def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str
         '--nocapture > /lab-out/run.log 2>&1'
     )
     env = {**os.environ, "QUACK_CARGO_EXTRA_MOUNTS": ",".join(mounts)}
-    subprocess.run([str(ROOT / "tools/quack-cargo.sh"), "exec", inner], cwd=ROOT, env=env, check=True)
+    model = dict(xai_grok="grok-voice-latest", openai_codex="gpt-live-1.2-codex").get(provider)
+    with D["only_conversation"](auth_state, model) if model else contextlib.nullcontext():
+        subprocess.run([str(ROOT / "tools/quack-cargo.sh"), "exec", inner], cwd=ROOT, env=env, check=True)
     return grade_run(spec_path, fixtures_dir, out_dir, asr_dir, provider=provider, redact=redact)
 
 
@@ -1093,8 +1154,28 @@ def self_test() -> dict:
         ("duck", "en", "Here's a truck", False),
         ("cow", "en", "Here's a cow. Moo!", False),
         ("cow", "he", "הנה פרה שתיקה", False),
+        ("horse", "he", "אינסוס", True),
+        ("horse", "he", "הנה כוס", False),
+        ("duck", "he", "הנה ברז", False),
     ):
         tc.assertEqual(valid_announcement_tokens(subj, lang, D["words"](phrase)), ok, (subj, lang, phrase))
+    for phrases, lang, heard, ok in (
+        (["seven", "7"], "en", "Seven. That's it.", True),
+        (["seven", "7"], "en", "Here's a cow", False),
+        (["שבע", "7"], "he", "שבא", True),
+        (["שבע", "7"], "he", "תשובה", False),
+        (["שבע", "7"], "he", "הנה פרה שבע", False),
+        (["семь", "7"], "ru", "Сейчас", False),
+        (["семь", "7"], "ru", "Цифра 7 не издаёт звука, хотите услышать что-то другое?", False),
+        (["כוס מים"], "he", "כסמא", True),
+        (["ברז פתוח"], "he", "ברס פתוח", True),
+        (["ברז פתוח"], "he", "ברווז פתוח", False),
+        (["כוס מים"], "he", "סוס מים", False),
+    ):
+        tc.assertEqual(says_only(phrases, lang, D["words"](heard)), ok, (phrases, heard))
+    for s in spec["scenes"]:
+        for n, st in enumerate(s["steps"]):
+            tc.assertEqual(bool(st.get("wake")) + bool(st.get("tap")), int(n == 0), (s["id"], st["id"]))
 
     # 3. Synthetic person-in-the-room records proving all 5 complaints + neighbors.
     cow_spec = next(s for s in spec["scenes"] if s["id"] == "cow-he")
@@ -1131,6 +1212,13 @@ def self_test() -> dict:
     res_slow = grade_scene(cow_spec, slow_rec, None, None)
     tc.assertIn("slow_response", res_slow["issues"])
     tc.assertIn("slow", res_slow["complaints"])
+
+    # A recording that stops halfway is cut short. One that the evidence cannot time is left alone.
+    halves = json.loads(json.dumps(clean_cow_rec))
+    halves["events"][5]["ms"] = 6200
+    tc.assertEqual(grade_scene(cow_spec, halves, None, None, take_ms={"cow": [2630]})["issues"], ["sound_cut_short"])
+    tc.assertEqual(grade_scene(cow_spec, clean_cow_rec, None, None, take_ms={"cow": [2630]})["issues"], [])
+    tc.assertEqual(grade_scene(cow_spec, halves, None, None)["issues"], [])
 
     # Complaint 2: misheard (plays wrong sound or fires sound on digit)
     digit_spec = next(s for s in spec["scenes"] if s["id"] == "digit-he")

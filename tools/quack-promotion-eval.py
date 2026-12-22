@@ -9,7 +9,8 @@ profile in both directories to additionally guard the wider conversation benchma
 `status` is the finished standard. `canary` says what got better than the build the
 household already runs, and what stops it from shipping. Totals and speeds count as
 different only when every trial of one build lies outside every trial of the other.
-A single case is lost when most of its trials are.
+A single case looks lost when most of its trials are. Runs of that scene alone, under
+retry/ in each directory, confirm or clear it.
 """
 
 import argparse
@@ -33,6 +34,9 @@ MARGIN_MS = 200
 # WHY: if every turn fails at random 3% of the time, three trials wrongly block two good builds in ten, five
 # block one in fifty.
 TRIALS = 5
+# WHY: today's build passes some cases about half the time. In random splits of its own runs, one evaluation in
+# four "lost" a case that had not changed. Ten more runs of that case on both builds settle it.
+RETRIES, RETRIES_LOST = 10, 3
 
 COMPLAINTS = D["COMPLAINTS"]
 LATE = COMPLAINTS["slow"]
@@ -138,7 +142,7 @@ def edited_proofs(repo, base, tests):
         return files
 
     def proof(files, test):
-        """Follow calls inside the file first, then to a helper that only one other file defines."""
+        """Follow calls inside the file first, then to a helper that only one other file of its crate defines."""
         name = test.rsplit("::", 1)[-1]
         queue = [(path, name) for path, functions in files.items() if name in functions]
         seen = {}
@@ -148,7 +152,8 @@ def edited_proofs(repo, base, tests):
                 continue
             seen[path, called] = body = files[path][called]
             for word in set(re.findall(r"\b([a-z_]\w*)\s*\(", body)) - {called}:
-                homes = [path] if word in files[path] else [p for p, functions in files.items() if word in functions]
+                homes = [path] if word in files[path] else [
+                    p for p, functions in files.items() if word in functions and p.split("/")[1] == path.split("/")[1]]
                 if len(homes) == 1:
                     queue.append((homes[0], word))
         return seen
@@ -324,73 +329,83 @@ def took_turns(old, new):
     return all(a < b for a, b in zip(old, new[1:])) and all(a < b for a, b in zip(new, old[1:]))
 
 
-def score(reference, candidate, model, client, git_sha):
+def score(reference, candidate, model, client, git_sha, retries=((), ())):
     require(model in D["MODELS"] and hex_id(git_sha, 12), "invalid_candidate_identity")
     fixtures, seen = {}, set()
     grader = D["digest"](RUNNER)
     suites = {name: benchmark(name) for name in PROFILES}
 
+    def examine(report, expected, whole=True):
+        """Validate one report. Returns its profile, identity, target, scene results and observed facts."""
+        profile = report["profile"]
+        require(profile in suites and report["suite"] == "quack-dialogue", "wrong_suite")
+        spec_sha, version, cases = suites[profile]
+        identity = report["client_sha256"], report["git_sha"]
+        require(hex_id(identity[0], 64) and hex_id(identity[1], 12)
+                and (expected is None or identity == expected), "wrong_build")
+        # An unoptimized client is slower and drops audio. It measures the compiler, not the change.
+        require(report["optimized"] is True, "unoptimized_client")
+        require(report["model"] == model, "wrong_model")
+        require(report["spec_sha256"] == spec_sha and report["version"] == version
+                and report["grader_sha256"] == grader, "stale_grader_or_cases")
+        digest = report["fixture_digest"]
+        require(hex_id(digest, 64) and fixtures.setdefault(profile, digest) == digest, "fixture_mismatch")
+        require(report["audio_check_model"] == D["ASR_SHA"], "missing_audio_audit")
+        run = report["run_id"]
+        require(hex_id(run, 32) and run not in seen, "duplicate_or_missing_run")
+        seen.add(run)
+        require(type(report["started_at"]) is int and report["started_at"] > 0, "missing_start_time")
+        turns = report["turns"]
+        if not whole:
+            chosen = {t["scene"] for t in turns}
+            cases = {key: case for key, case in cases.items() if key[0] in chosen}
+        require(cases and [(t["scene"], t["id"], t["lang"]) for t in turns] == list(cases),
+                "incomplete_scenes")
+        counts = Counter(t["status"] for t in turns)
+        require(counts.keys() <= {"passed", "failed", *DROPPED} and report["counts"] == dict(counts)
+                and all(type(n) is int for n in report["counts"].values())
+                and report["status"] == ("fail" if counts.keys() - {"passed"} else "pass"), "incomplete_run")
+        for ((_, _, lang), case), turn in zip(cases.items(), turns):
+            if turn["status"] in DROPPED:
+                continue
+            spoken, ok = case["reply"] == "speech", turn["status"] == "passed"
+            require(all(isinstance(turn[k], list) for k in ("issues", "projected_issues"))
+                    and D["turn_status"](turn) == turn["status"], "conflicting_verdict")
+            codes = set(turn["issues"]) | set(turn["projected_issues"])
+            require(codes <= CODES, "unclassified_issue")
+            right = not codes - LATE
+            if right:
+                verify_delivery(case, turn, lang)
+                if profile == "family":
+                    verify_effects(case, turn, late=not ok)
+            if spoken and (profile == "family" or D["spoken_target"](case, lang, []) != "unscored"):
+                observed = turn.get("audio_check")
+                require(observed == "target_heard" or (not right and observed in (
+                    "target_not_heard", "bad_sound_intro_audio", "no_audio", "no_recognition")),
+                    "unverified_speech")
+            if case["reply"] != "ignore":
+                raw, projected = turn["response_ms"], turn["projected_response_ms"]
+                require(all((not right and ms is None) or type(ms) is int and -30200 <= ms <= 90000
+                            for ms in (raw, projected)), "missing_timing")
+                if right:
+                    require(-400 <= raw <= projected and (projected <= P95_MS or not ok), "inconsistent_timing")
+        return profile, identity, cases, observe(profile, cases, turns)
+
     def batch(runs, expected=None):
         identities, trials, passed, scene_passes = set(), {}, Counter(), Counter()
         targets, started = set(), {}
         for report in runs:
-            profile = report["profile"]
-            require(profile in suites and report["suite"] == "quack-dialogue", "wrong_suite")
-            spec_sha, version, cases = suites[profile]
-            identity = report["client_sha256"], report["git_sha"]
-            require(hex_id(identity[0], 64) and hex_id(identity[1], 12)
-                    and (expected is None or identity == expected), "wrong_build")
+            profile, identity, cases, facts = examine(report, expected)
             identities.add(identity)
-            require(report["model"] == model, "wrong_model")
-            require(report["spec_sha256"] == spec_sha and report["version"] == version
-                    and report["grader_sha256"] == grader, "stale_grader_or_cases")
-            digest = report["fixture_digest"]
-            require(hex_id(digest, 64) and fixtures.setdefault(profile, digest) == digest, "fixture_mismatch")
-            require(report["audio_check_model"] == D["ASR_SHA"], "missing_audio_audit")
-            run = report["run_id"]
-            require(hex_id(run, 32) and run not in seen, "duplicate_or_missing_run")
-            seen.add(run)
-            require(type(report["started_at"]) is int and report["started_at"] > 0, "missing_start_time")
             started.setdefault(profile, []).append(report["started_at"])
             targets.add(report["voice_target"])
-            turns = report["turns"]
-            require(cases and [(t["scene"], t["id"], t["lang"]) for t in turns] == list(cases),
-                    "incomplete_scenes")
-            counts = Counter(t["status"] for t in turns)
-            require(counts.keys() <= {"passed", "failed", *DROPPED} and report["counts"] == dict(counts)
-                    and all(type(n) is int for n in report["counts"].values())
-                    and report["status"] == ("fail" if counts.keys() - {"passed"} else "pass"), "incomplete_run")
             scenes = {}
-            for ((scene, name, lang), case), turn in zip(cases.items(), turns):
-                spoken = case["reply"] == "speech"
-                ok = turn["status"] == "passed"
+            for (scene, name, _), turn in zip(cases, report["turns"]):
                 key = f"{profile}/{scene}"
-                passed[f"{key}/{name}"] += int(ok)
-                scenes[key] = scenes.get(key, True) and ok
-                if turn["status"] in DROPPED:
-                    continue
-                require(all(isinstance(turn[k], list) for k in ("issues", "projected_issues"))
-                        and D["turn_status"](turn) == turn["status"], "conflicting_verdict")
-                codes = set(turn["issues"]) | set(turn["projected_issues"])
-                require(codes <= CODES, "unclassified_issue")
-                right = not codes - LATE
-                if right:
-                    verify_delivery(case, turn, lang)
-                    if profile == "family":
-                        verify_effects(case, turn, late=not ok)
-                if spoken and (profile == "family" or D["spoken_target"](case, lang, []) != "unscored"):
-                    observed = turn.get("audio_check")
-                    require(observed == "target_heard" or (not right and observed in (
-                        "target_not_heard", "bad_sound_intro_audio", "no_audio", "no_recognition")),
-                        "unverified_speech")
-                if case["reply"] != "ignore":
-                    raw, projected = turn["response_ms"], turn["projected_response_ms"]
-                    require(all((not right and ms is None) or type(ms) is int and -30200 <= ms <= 90000
-                                for ms in (raw, projected)), "missing_timing")
-                    if right:
-                        require(-400 <= raw <= projected and (projected <= P95_MS or not ok), "inconsistent_timing")
+                passed[f"{key}/{name}"] += turn["status"] == "passed"
+                scenes[key] = scenes.get(key, True) and turn["status"] == "passed"
             scene_passes.update(scenes)
-            trials.setdefault(profile, []).append(observe(profile, cases, turns))
+            trials.setdefault(profile, []).append(facts)
         k = len(trials.get("family", ()))
         require(k >= TRIALS and all(len(runs) == k for runs in trials.values()), "insufficient_trials")
         require(len(identities) == 1, "mixed_builds")
@@ -453,6 +468,25 @@ def score(reference, candidate, model, client, git_sha):
             blockers.add("slower")
         slower += [key for key in shared if beats([run["answer_ms"][key] for run in old],
                                                   [run["answer_ms"][key] for run in new], MARGIN_MS)]
+    # Later runs of one scene decide whether a case that looks lost really is. They never add one.
+    again, asked_at = {}, {}
+    for side, runs in zip(("old", "new"), retries):
+        for report in runs:
+            profile, _, cases, facts = examine(report, ref_id if side == "old" else cand_id, whole=False)
+            for scene, name, _ in cases:
+                key = f"{profile}/{scene}/{name}"
+                again.setdefault(key, {"old": [], "new": []})[side].append(key in facts["right"])
+                asked_at.setdefault(key, {"old": [], "new": []})[side].append(report["started_at"])
+    cleared = []
+    for key in list(lost):
+        tries = again.get(key)
+        if tries is None:
+            continue
+        require(len(tries["old"]) == len(tries["new"]) >= RETRIES, "insufficient_retries")
+        require(took_turns(asked_at[key]["old"], asked_at[key]["new"]), "retries_did_not_alternate")
+        if (sum(tries["old"]) - sum(tries["new"])) / len(tries["old"]) < RETRIES_LOST / RETRIES:
+            lost.remove(key)
+            cleared.append(key)
     if lost:
         blockers.add("lost_case")
     if harmed:
@@ -476,7 +510,8 @@ def score(reference, candidate, model, client, git_sha):
     return dict(status="fail" if issues else "pass", issues=sorted(issues), model=model, fixtures=fixtures,
                 canary=dict(improved=sorted(improved), blockers=sorted(blockers)),
                 comparison="A/A" if ref_id == cand_id else "A/B", reference=ref, candidate=cand,
-                lost=sorted(lost), flaky=sorted(flaky), harmed=sorted(harmed), slower=sorted(slower),
+                lost=sorted(lost), cleared=sorted(cleared), flaky=sorted(flaky), harmed=sorted(harmed),
+                slower=sorted(slower),
                 targets=dict(DONE, p50_ms=P50_MS, p95_ms=P95_MS, unrequested=0))
 
 
@@ -547,6 +582,7 @@ def self_test():
             counts = dict(Counter(row["status"] for row in rows))
             runs.append(dict(profile=profile, model=model, client_sha256=build[0], git_sha=build[1],
                              suite="quack-dialogue", run_id=f"{first * TRIALS + trial:032x}", version=version,
+                             optimized=True,
                              spec_sha256=digest, fixture_digest="e"*64, grader_sha256=D["digest"](RUNNER),
                              audio_check_model=D["ASR_SHA"], status="fail" if set(counts) - {"passed"} else "pass",
                              counts=counts, turns=rows, started_at=start + 2 * trial, voice_target=target))
@@ -597,6 +633,37 @@ def self_test():
     check.assertEqual((steady["reference"]["voice_target"], steady["comparison"]), ("slow", "A/B"))
     check.assertEqual((steady["candidate"]["answer_ms"]["family"]["n"],
                        rushed["candidate"]["answer_ms"]["family"]["n"]), (15 * TRIALS, 6 * TRIALS))
+    # A case that looks lost is tried again on both builds. Three fewer out of ten confirm the loss.
+    def retried(old_right, new_right, tries=RETRIES, start=1):
+        """Runs of one scene alone, where the first few get the digit right."""
+        def side(first, right, build, start):
+            digest, version, cases = benchmark("family")
+            cases = {key: case for key, case in cases.items() if key[0] == "digit-he"}
+            runs = []
+            for trial in range(tries):
+                rows = [dict(graded_turn(case, lang, {} if trial < right else deaf), scene=scene, id=name, lang=lang)
+                        for (scene, name, lang), case in cases.items()]
+                counts = dict(Counter(row["status"] for row in rows))
+                runs.append(dict(candidate[0], client_sha256=build[0], git_sha=build[1], turns=rows, counts=counts,
+                                 run_id=f"{first + trial:032x}", started_at=start + 2 * trial,
+                                 status="fail" if set(counts) - {"passed"} else "pass"))
+            return runs
+        return side(9_000, old_right, old_build, 1), side(9_100, new_right, (client, sha), start + 1)
+
+    def again(tries, *new):
+        return score(samples("family", 21, *today, build=old_build, start=1) + wide[0],
+                     samples("family", 24, *new) + wide[1], model, client, sha, tries)
+
+    shaken = [*partial, ("digit-he", every, deaf)]
+    for old_right, new_right, verdict in ((9, 7, "cleared"), (5, 5, "cleared"), (9, 6, "lost"), (10, 0, "lost")):
+        settled = again(retried(old_right, new_right), *shaken)
+        check.assertEqual(settled[verdict], ["family/digit-he/digit"], (old_right, new_right))
+        check.assertEqual("lost_case" in settled["canary"]["blockers"], verdict == "lost")
+    # Retries of a healthy case prove nothing, and too few or lopsided retries clear nothing.
+    check.assertEqual(again(retried(10, 0), *partial)["lost"], [])
+    for tries, error in ((retried(9, 9, tries=9), "insufficient_retries"), (retried(9, 9, start=99), "did_not_alternate")):
+        with check.assertRaisesRegex(InvalidEvidence, error):
+            again(tries, *shaken)
     # A first late announcement is progress over silence.
     check.assertEqual(against([("cow", every, mute)], ("cow", every, slow))["canary"],
                       dict(improved=["unannounced"], blockers=[]))
@@ -670,7 +737,8 @@ def self_test():
         (dict(run_id=reference[0]["run_id"]), "duplicate_or_missing_run"),
         (dict(spec_sha256="f"*64), "stale_grader_or_cases"), (dict(fixture_digest="f"*64), "fixture_mismatch"),
         (dict(client_sha256="f"*64), "wrong_build"), (dict(git_sha="b"*12), "wrong_build"),
-        (dict(model="PRIVATE"), "wrong_model"), (dict(audio_check_model=None), "missing_audio_audit")
+        (dict(model="PRIVATE"), "wrong_model"), (dict(audio_check_model=None), "missing_audio_audit"),
+        (dict(optimized=False), "unoptimized_client")
     ]:
         with check.assertRaisesRegex(InvalidEvidence, error):
             compare([dict(candidate[0], **override), *candidate[1:]])
@@ -780,7 +848,10 @@ def self_test():
                 "    fn check_silence() {\n        assert!(quiet());\n    }\n}\n")
         boot = "pub fn boot() -> App {\n    App::new()\n}\n#[test]\nfn harness() {\n    boot();\n}\n"
         proofs = ["announces_first", "media::tests::stops"]
-        for name, text in ((suite, replay), (lib, unit), ("crates/quack/tests/common.rs", boot)):
+        # Another crate's test code is never compiled into these tests, whatever its names are.
+        stranger = "crates/quack-agent/src/wire.rs"
+        wire = "#[cfg(test)]\nmod tests {\n    fn quiet() -> bool {\n        true\n    }\n}\n"
+        for name, text in ((suite, replay), (lib, unit), ("crates/quack/tests/common.rs", boot), (stranger, wire)):
             write(name, text)
         recorded = commit()
         check.assertEqual(edited_proofs(repo, recorded, proofs), [])
@@ -791,6 +862,7 @@ def self_test():
             ("crates/quack/tests/common.rs", boot.replace("App::new()", "App::quiet()"), proofs[:1]),
             (lib, unit.replace("assert!(quiet())", ""), proofs[1:]),
             (lib, unit.replace("fn play() {}", "fn play() { announce() }"), []),
+            (stranger, wire.replace("true", "false"), []),
             (suite, replay.replace("    boot();\n}\n", "    boot();\n    more();\n}\n") + "#[test]\nfn new_one() {}\n", [])):
             before = (repo / name).read_text()
             write(name, text)
@@ -825,7 +897,10 @@ def main():
             require(args.client.is_file() and args.client.stat().st_size, "missing_client")
             with args.client.open("rb") as binary:
                 digest = hashlib.file_digest(binary, "sha256").hexdigest()
-            result = score(read_runs(args.reference), read_runs(args.candidate), args.model, digest, args.git_sha)
+            retries = [list(read_runs(side / "retry")) if (side / "retry").exists() else []
+                       for side in (args.reference, args.candidate)]
+            result = score(read_runs(args.reference), read_runs(args.candidate), args.model, digest, args.git_sha,
+                           retries)
     except InvalidEvidence as exc:
         result = dict(status="fail", issues=[str(exc)])
     except (KeyError, TypeError, ValueError, OSError, RecursionError, AttributeError, OverflowError):
