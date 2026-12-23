@@ -4323,9 +4323,10 @@ def run_workflows(
                 if not unit01 or qr_closed.get("screensaver_album_count", 0) > 0:
                     setup_tree = client.call("qa.ui_tree")
                     diptych_el = next(
-                        (el for el in setup_tree.get("elements", []) if el.get("label") == "Diptych"),
+                        (el for el in setup_tree.get("elements", []) if el.get("label") in ("Split", "Diptych")),
                         None,
                     )
+                    check("10-screensaver-layout-split-control", diptych_el is not None, f"found={diptych_el is not None}")
                     if diptych_el is not None:
                         client.call("qa.act", action="tap", dispatch=dispatch, ref=diptych_el["ref"], settle_ms=200)
                     else:

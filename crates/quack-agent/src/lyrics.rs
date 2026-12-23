@@ -1954,27 +1954,39 @@ async fn fetch_lyrics_inner(
 
     // 4. Title-only /api/search fallback:
     //    - Always run when artist is empty or generic/kids/compilation channel.
-    //    - Also run as a safe fallback for non-generic artists when strict artist-matched search
-    //      yielded zero candidates (`plain_fallback.is_none()`), gated on distinctive titles
-    //      (>= 2 tokens or non-Latin script) so covers & channel reuploads still find lyrics
-    //      without risking 1-word ASCII false positives.
+    //    - For known non-generic artists whose strict search yielded nothing, require a known
+    //      duration and synced lyrics matching within 5 s (never plain lyrics) so generic 2-word
+    //      titles like "Without You" never pull a different artist's song.
     let norm_title = normalize_lyrics_text(title);
     let title_tokens = norm_title.split_whitespace().count();
     let title_script = dominant_script(&norm_title);
-    let allow_title_only_fallback = generic_artist
-        || (plain_fallback.is_none()
-            && (title_tokens >= 2
-                || matches!(title_script, ScriptKind::Hebrew | ScriptKind::Cyrillic)));
+    let strict_unmatched_fallback = !generic_artist
+        && plain_fallback.is_none()
+        && duration_secs.is_some()
+        && (title_tokens >= 2
+            || matches!(title_script, ScriptKind::Hebrew | ScriptKind::Cyrillic));
+    let allow_title_only_fallback = generic_artist || strict_unmatched_fallback;
     if allow_title_only_fallback {
+        let title_only_allow_plain = if strict_unmatched_fallback { false } else { allow_plain };
         if let Some(found) = query_lrclib_search(
             &client,
             base,
             &[("track_name", title)],
             &normalized_query,
-            allow_plain,
+            title_only_allow_plain,
             false,
         )
         .await
+        .filter(|found| {
+            if !strict_unmatched_fallback {
+                return true;
+            }
+            found.synced
+                && match (duration_secs, found.duration_secs) {
+                    (Some(want), Some(got)) => (want as i64 - got as i64).abs() <= 5,
+                    _ => false,
+                }
+        })
         {
             if found.synced {
                 emit_lyrics_fetch_log(

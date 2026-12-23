@@ -173,15 +173,17 @@ extension PhotoDeltaExecutionTests {
         [
           {"asset_id":"located","filename":"1.jpg","sha256":"1","uploaded_at":1,"location_label":"  "},
           {"asset_id":"screen","filename":"2.jpg","sha256":"2","uploaded_at":2},
-          {"asset_id":"done","filename":"3.jpg","sha256":"3","uploaded_at":3,"city":"Paris","country":"France","location_label":"Paris"}
+          {"asset_id":"done","filename":"3.jpg","sha256":"3","uploaded_at":3,"city":"Paris","country":"France","location_label":"Paris"},
+          {"asset_id":"cityOnly","filename":"4.jpg","sha256":"4","uploaded_at":4,"city":"Kyoto"}
         ]
         """#.utf8))
-        #expect(remote.last?.city == "Paris" && remote.last?.country == "France")
-        let plan = PhotoDeltaPlan.compute(localAssetIds: ["located", "located", "screen", "done", "new"],
-                                          remoteAssets: remote, assetIdsWithLocation: ["located", "done", "new"])
+        #expect(remote[2].city == "Paris" && remote[2].country == "France")
+        #expect(remote.last?.city == "Kyoto" && remote.last?.locationLabel == nil)
+        let plan = PhotoDeltaPlan.compute(localAssetIds: ["located", "located", "screen", "done", "cityOnly", "new"],
+                                          remoteAssets: remote, assetIdsWithLocation: ["located", "done", "cityOnly", "new"])
         #expect(plan.assetIdsToBackfillLocation == ["located"])
         #expect(plan.assetIdsToUpload == ["new"])
-        #expect(plan.totalOperations == 5)
+        #expect(plan.totalOperations == 6)
     }
 
     @Test("Recovered links frame retained remote-only photos and preserve manual crops")

@@ -1772,10 +1772,9 @@ impl ChatterEvalHopController {
                         && frame_rms_dbfs >= ema + MEDIA_HOP_ONSET_JUMP_DB;
                     if onset_jump {
                         self.continuous_speech_samples = 0;
-                    } else {
-                        let alpha = if frame_rms_dbfs > ema { 0.05 } else { 0.02 };
-                        self.media_rms_ema_dbfs = Some(ema + alpha * (frame_rms_dbfs - ema));
                     }
+                    let alpha = if frame_rms_dbfs > ema { 0.05 } else { 0.02 };
+                    self.media_rms_ema_dbfs = Some(ema + alpha * (frame_rms_dbfs - ema));
                 } else {
                     self.media_rms_ema_dbfs = Some(frame_rms_dbfs);
                 }

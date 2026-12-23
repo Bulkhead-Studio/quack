@@ -1080,6 +1080,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_screensaver_slot(&self, slot_index: i32, slot: &ScreensaverSlideSlotView);
     fn set_screensaver_neighbor_slot(&self, dir: NeighborDir, slot: &ScreensaverSlideSlotView);
     fn screensaver_browsing(&self) -> bool;
+    fn screensaver_committing(&self) -> bool;
     fn set_screensaver_active_slot(&self, slot_index: i32);
     fn set_screensaver_slide_gen(&self, slide_gen: i32);
     fn set_screensaver_transition_ms(&self, ms: i32);
@@ -3715,6 +3716,9 @@ macro_rules! impl_screen {
             }
             fn screensaver_browsing(&self) -> bool {
                 $m::CompanionWindow::get_quack_screensaver_browsing(self)
+            }
+            fn screensaver_committing(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_committing(self)
             }
             fn set_screensaver_active_slot(&self, slot_index: i32) {
                 $m::CompanionWindow::set_quack_screensaver_active_slot(self, slot_index)

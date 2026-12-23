@@ -4115,17 +4115,19 @@ async fn run_webrtc_pump(
                                     );
                                 }
                                 "session.usage.updated" => {
-                                    let seconds = parsed
+                                    let seconds_f = parsed
                                         .get("usage")
                                         .and_then(|u| u.get("seconds"))
-                                        .and_then(Value::as_u64)
-                                        .unwrap_or(0);
-                                    if seconds > 0 {
-                                        usage_seconds_reported.fetch_max(seconds, Ordering::AcqRel);
+                                        .and_then(Value::as_f64)
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                        .unwrap_or(0.0);
+                                    let millis = (seconds_f * 1000.0).round() as u64;
+                                    if millis > 0 {
+                                        usage_seconds_reported.fetch_max(millis, Ordering::AcqRel);
                                     }
                                     log::debug!(
                                         event = "codex_usage_updated",
-                                        seconds;
+                                        seconds = seconds_f;
                                         "ChatGPT Live session usage updated"
                                     );
                                 }
@@ -6127,7 +6129,7 @@ impl VoiceSession for OpenAiCodexLiveSession {
     fn take_turn_audio_seconds(&self) -> f64 {
         let reported = self.usage_seconds_reported.load(Ordering::Acquire);
         let prev = self.usage_seconds_drained.swap(reported, Ordering::AcqRel);
-        reported.saturating_sub(prev) as f64
+        reported.saturating_sub(prev) as f64 / 1000.0
     }
 
     fn backend_name(&self) -> &'static str {

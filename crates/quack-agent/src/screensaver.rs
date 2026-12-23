@@ -2608,7 +2608,7 @@ pub(crate) struct LocalPhotoMeta {
     pub(crate) focal_source: Option<String>,
 }
 
-fn resolve_meta_location(
+pub(crate) fn resolve_meta_location(
     location: Option<&str>,
     location_label: Option<&str>,
     city: Option<&str>,
@@ -5241,6 +5241,14 @@ impl ScreensaverService {
                     }
                 }
             }
+        }
+
+        let still_same_source = self
+            .all_sources()
+            .into_iter()
+            .any(|s| s.id() == album_id && s.same_source(&src));
+        if !still_same_source {
+            return Err(ScreensaverError::AlbumNotFound(album_id.to_string()));
         }
 
         self.commit_manifest_and_assets(&manifest, processed_assets)?;

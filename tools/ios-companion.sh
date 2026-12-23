@@ -248,7 +248,7 @@ sys.exit(1)
 }
 
 cmd_doctor() {
-    prepare_asc_auth_args
+    prepare_asc_auth_args || echo "  [!!] ASC credentials incomplete"
     echo "==> Quack Companion iOS Doctor"
     if command -v xcodebuild >/dev/null 2>&1; then
         echo "  [ok] Xcode: $(xcodebuild -version | tr '\n' ' ' | sed 's/[[:space:]]*$//')"

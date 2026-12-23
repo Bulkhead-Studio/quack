@@ -938,6 +938,7 @@ struct CompanionAlbumAsset {
 /// Coordinator for Linked Units, Family Events/Birthdays, Shared Photos, and Calm Notes.
 pub struct FamilyLinkService {
     state_dir: PathBuf,
+    unit_id: String,
     allow_loopback_http_for_tests: bool,
     http: Client,
     ha_http: Client,
@@ -1048,8 +1049,10 @@ impl FamilyLinkService {
         let events_state: StoredEventsState =
             load_json_with_bak(&events_path).unwrap_or_default();
 
+        let cached_unit_id = link_state.unit_id.clone();
         Self {
             state_dir,
+            unit_id: cached_unit_id,
             allow_loopback_http_for_tests,
             http,
             ha_http,
@@ -1061,7 +1064,7 @@ impl FamilyLinkService {
     }
 
     pub fn unit_id(&self) -> String {
-        self.link_state.lock().unwrap().unit_id.clone()
+        self.unit_id.clone()
     }
 
     pub fn unit_name(&self) -> String {
@@ -2747,15 +2750,20 @@ impl FamilyLinkService {
         let peers: Vec<_> = {
             // Never wait behind link persistence on the wake path.
             let Ok(state) = self.link_state.try_lock() else {
-                return tracker.register_local_bid(bid);
+                return true;
             };
-            if !bid.valid_for(&state.unit_id) || !tracker.register_local_bid(bid) {
-                return false;
-            }
             state.peers.iter().filter(|p| p.scope == LinkScope::SameHome)
                 .filter_map(|p| Some((p.unit_id.clone(), p.peer_url.clone()?, p.outbound_token.clone()?)))
                 .collect()
         };
+        // With no linked same-home peers (or malformed acoustic telemetry), fail open so local
+        // single-display wake and active-phase recovery restarts are never dropped.
+        if peers.is_empty() || !bid.valid_for(&self.unit_id) {
+            return true;
+        }
+        if !tracker.register_local_bid(bid) {
+            return false;
+        }
         let mut pending = FuturesUnordered::new();
         for (id, base, token) in peers {
             pending.push(async move {

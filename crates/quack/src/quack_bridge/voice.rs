@@ -3042,7 +3042,8 @@ impl QuackApplianceController {
                                     step: &mut quack_agent::api_usage::TurnTokenUsage,
                                     timer: &mut ActiveTurnTimer,
                                     provider_name: &str,
-                                    model_id: &str| {
+                                    model_id: &str,
+                                    completed_turn: bool| {
                 timer.trace.reasoning = session.take_reasoning_activity();
                 if let Some(wait_ms) = session.take_tool_buffer_wait_ms() {
                     timer.trace.tool_buffer_wait_ms = Some(
@@ -3069,7 +3070,7 @@ impl QuackApplianceController {
                 usage.add(&std::mem::take(step));
                 let audio_secs = session.take_turn_audio_seconds();
                 let is_subscription_voice = matches!(provider_name, "openai_codex" | "xai_grok");
-                if !usage.is_empty() || audio_secs > 0.0 || is_subscription_voice {
+                if !usage.is_empty() || audio_secs > 0.0 || (completed_turn && is_subscription_voice) {
                     let taken = std::mem::take(usage);
                     let billing_mode = if is_subscription_voice {
                         quack_agent::api_usage::BillingMode::SubscriptionIncluded
@@ -3772,7 +3773,14 @@ impl QuackApplianceController {
                                 }
                                 Err(err) => {
                                     let eligible = quack_agent::is_gemini_fallback_error(&err);
-                                    let billing_depleted = quack_agent::voice::is_billing_or_quota_error(&err);
+                                    let lower_err = err.to_ascii_lowercase();
+                                    let billing_depleted = lower_err.contains("402")
+                                        || lower_err.contains("payment_required")
+                                        || lower_err.contains("billing")
+                                        || lower_err.contains("depleted")
+                                        || lower_err.contains("credit")
+                                        || lower_err.contains("insufficient_quota")
+                                        || lower_err.contains("exhausted");
                                     last_err = err;
                                     if billing_depleted {
                                         let cooldown = Self::voice_provider_cooldown_duration(
@@ -3786,7 +3794,7 @@ impl QuackApplianceController {
                                         );
                                     }
                                     if has_more && eligible {
-                                        let reason_tag = if billing_depleted {
+                                        let reason_tag = if quack_agent::voice::is_billing_or_quota_error(&last_err) {
                                             "gemini_quota_or_auth"
                                         } else {
                                             "gemini_transport_error"
@@ -7759,6 +7767,7 @@ impl QuackApplianceController {
     &mut timer,
     active_usage_provider,
     &voice_model_id,
+    true,
 );
                             runtime.ctx.traces.push(timer.finish("interrupted"));
                             let _ = runtime.ctx.traces.reset_spatial_turn_if_epoch(spatial_epoch);
@@ -8226,6 +8235,7 @@ impl QuackApplianceController {
     &mut timer,
     active_usage_provider,
     &voice_model_id,
+    true,
 );
                             runtime.ctx.traces.push(timer.finish(turn_status));
                             timer = ActiveTurnTimer::start(
@@ -8815,6 +8825,7 @@ impl QuackApplianceController {
                 &mut timer,
                 active_usage_provider,
                 &voice_model_id,
+                false,
             );
             if !outcome_ok {
                 publish_terminal_error(&timer.trace);

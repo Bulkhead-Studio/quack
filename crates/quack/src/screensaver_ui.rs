@@ -472,7 +472,7 @@ impl ScreensaverUiState {
         self.active_slot = target_slot;
         self.slide_gen = self.slide_gen.wrapping_add(1);
         // Edge taps, Hide and setup changes have no glide and retain the manual fade.
-        let instant_cut = decoded.manual && screen.screensaver_browsing();
+        let instant_cut = decoded.manual && screen.screensaver_committing();
         screen.set_screensaver_transition_ms(if instant_cut {
             0
         } else if decoded.manual {

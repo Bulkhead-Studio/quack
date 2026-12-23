@@ -74,8 +74,11 @@ public struct PhotoDeltaPlan: Equatable, Sendable {
         var places: [String] = []
         for id in localAssetIds where seenLocal.insert(id).inserted {
             if let existing = remoteById[id] {
-                if assetIdsWithLocation.contains(id),
-                   existing.locationLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                let hasLocationMeta =
+                    existing.locationLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    || existing.city?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    || existing.country?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                if assetIdsWithLocation.contains(id), !hasLocationMeta {
                     places.append(id)
                 }
                 if !existing.hasAuthoritativeFocal {

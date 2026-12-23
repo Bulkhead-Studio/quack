@@ -924,7 +924,7 @@ impl QuackUiDriver {
             let _ = self.core_tx.send(CoreEvent::QuackVolume);
             if let Some(handle) = self.controller.companion_handle() {
                 let s = self.controller.runtime.ctx.settings.get();
-                handle.broadcast_controls_snapshot(volume, muted, s.brightness);
+                handle.broadcast_controls_snapshot(s.volume, s.muted, s.brightness);
             }
         }
         self.last_volume = Some(next);
@@ -935,7 +935,7 @@ impl QuackUiDriver {
             let _ = self.core_tx.send(CoreEvent::QuackBrightness(brightness));
             if let Some(handle) = self.controller.companion_handle() {
                 let s = self.controller.runtime.ctx.settings.get();
-                handle.broadcast_controls_snapshot(s.volume, s.muted, brightness);
+                handle.broadcast_controls_snapshot(s.volume, s.muted, s.brightness);
             }
         }
         self.last_brightness = Some(brightness);

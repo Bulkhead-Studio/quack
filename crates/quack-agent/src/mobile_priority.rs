@@ -189,7 +189,7 @@ impl RoomState {
         self.display = Some(DisplayLease {
             device_id: device_id.to_owned(),
             bid_id: bid_id.to_owned(),
-            until: now + VOICE_CLAIM_TTL,
+            until: now + Duration::from_millis(WAKE_BID_WINDOW_MS),
         });
     }
 
@@ -265,7 +265,7 @@ impl WakeArbitrationTracker {
         let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         room.expire(now);
-        if room.busy() || room.display.is_some() || !bid.valid_for(&bid.device_id) {
+        if room.peer.is_some() || room.starting_local || room.display.is_some() || !bid.valid_for(&bid.device_id) {
             return false;
         }
         room.local_bid = Some((bid.clone(), now + Duration::from_millis(WAKE_BID_WINDOW_MS)));
@@ -284,17 +284,20 @@ impl WakeArbitrationTracker {
         let now = Instant::now();
         room.expire(now);
         let local_bid = room.local_bid.as_ref().map(|(bid, _)| bid.clone());
-        let decision = if room.busy() {
+        let competes_with_local = local_bid.as_ref().is_some_and(|local| local.competes(peer));
+        let decision = if room.busy() && competes_with_local {
             WakeBidDecision::LocalBusy
         } else if local_bid.as_ref().is_some_and(|local| local.competes(peer) && local.beats(peer)) {
             WakeBidDecision::LocalWins
         } else {
             // Non-overlapping detections are independent. Never suppress a different local turn.
-            if local_bid.as_ref().is_some_and(|local| local.competes(peer)) {
+            if competes_with_local {
                 room.yield_to(&peer.device_id, &peer.bid_id, now);
-            } else if room.pending_bid.as_ref().is_none_or(|(other, _)| {
-                !other.competes(peer) || peer.beats(other)
-            }) {
+            } else if !room.busy()
+                && room.pending_bid.as_ref().is_none_or(|(other, _)| {
+                    !other.competes(peer) || peer.beats(other)
+                })
+            {
                 room.pending_bid = Some((peer.clone(), now + Duration::from_millis(WAKE_BID_WINDOW_MS)));
             }
             WakeBidDecision::AcceptPeer
@@ -368,6 +371,19 @@ impl WakeArbitrationTracker {
         if room.peer.is_some() || room.starting_local || room.display.is_some() {
             return None;
         }
+        room.starting_local = true;
+        Some(LocalVoiceAdmission(self))
+    }
+
+    /// Explicit user tap on this display always clears any acoustic peer-yield lease so
+    /// a deliberate touch is never ignored, while still honoring an active paired-phone turn.
+    pub fn try_begin_local_for_tap(&self) -> Option<LocalVoiceAdmission<'_>> {
+        let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        room.expire(Instant::now());
+        if room.peer.is_some() || room.starting_local {
+            return None;
+        }
+        room.display = None;
         room.starting_local = true;
         Some(LocalVoiceAdmission(self))
     }
@@ -465,20 +481,27 @@ mod tests {
     fn independent_bids_and_busy_phases_preserve_admission() {
         let room = WakeArbitrationTracker::default();
         let local = PeerWakeBid::new("office".into(), 0.8, 0.3, -47.0, 8.0);
-        let mut peer = PeerWakeBid::new("kitchen".into(), 0.7, 0.6, -22.0, 26.0);
-        peer.detected_at_unix_ms = local.detected_at_unix_ms + WAKE_BID_WINDOW_MS + 1;
+        let mut later_peer = PeerWakeBid::new("kitchen".into(), 0.7, 0.6, -22.0, 26.0);
+        later_peer.detected_at_unix_ms = local.detected_at_unix_ms + WAKE_BID_WINDOW_MS + 1;
         assert!(room.register_local_bid(&local));
-        assert_eq!(room.decide_peer_wake("office", &peer).decision, WakeBidDecision::AcceptPeer);
+        assert_eq!(room.decide_peer_wake("office", &later_peer).decision, WakeBidDecision::AcceptPeer);
         assert!(room.try_begin_local().is_some());
+        // Competing wake during active local phase returns LocalBusy and suppresses the peer's wake,
+        // while an explicit tap on the losing display still succeeds via try_begin_local_for_tap.
+        let mut competing_peer = PeerWakeBid::new("kitchen".into(), 0.7, 0.6, -22.0, 26.0);
+        competing_peer.detected_at_unix_ms = local.detected_at_unix_ms;
         for phase in [WakePhaseSnapshot::Listening, WakePhaseSnapshot::Thinking, WakePhaseSnapshot::Speaking] {
             room.set_phase(phase);
-            let result = room.decide_peer_wake("office", &peer);
+            // Independent non-competing wake in another room is NOT silenced while Office is busy.
+            assert_eq!(room.decide_peer_wake("office", &later_peer).decision, WakeBidDecision::AcceptPeer);
+            let result = room.decide_peer_wake("office", &competing_peer);
             assert_eq!(result.decision, WakeBidDecision::LocalBusy);
             assert_eq!(result.winner_device_id, "office");
             let sender = WakeArbitrationTracker::default();
-            assert!(sender.register_local_bid(&peer));
-            sender.apply_peer_decision(&peer, "office", &result);
+            assert!(sender.register_local_bid(&competing_peer));
+            sender.apply_peer_decision(&competing_peer, "office", &result);
             assert!(sender.try_begin_local().is_none());
+            assert!(sender.try_begin_local_for_tap().is_some());
         }
     }
 

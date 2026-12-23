@@ -292,6 +292,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     out property <bool> browsing: root.swiping || root.commit-dir != 0 || root.drag-x != 0px;
+    out property <bool> committing: root.commit-dir != 0;
 
     function reset-drag() {
         glide.running = false;

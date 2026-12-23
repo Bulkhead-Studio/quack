@@ -1210,8 +1210,21 @@ impl CanvasSessionSnapshot {
         } else {
             0
         };
-        let revealed_hint = if self.hint_shown && !self.feedback.trim().is_empty() {
-            Some(crate::policy::redact_live_context_text(&self.feedback, 240))
+        let revealed_hint = if self.hint_shown {
+            let quiz_hint = match self.payload.as_ref() {
+                Some(FastPackPayload::ChoiceQuiz(q)) => q
+                    .rounds
+                    .get(self.round_index)
+                    .map(|r| r.hint.trim())
+                    .filter(|s| !s.is_empty()),
+                _ => None,
+            };
+            quiz_hint
+                .or_else(|| {
+                    let fb = self.feedback.trim();
+                    (!fb.is_empty()).then_some(fb)
+                })
+                .map(|text| crate::policy::redact_live_context_text(text, 240))
         } else {
             None
         };

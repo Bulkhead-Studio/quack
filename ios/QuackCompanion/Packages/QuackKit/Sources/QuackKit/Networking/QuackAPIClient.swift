@@ -301,10 +301,12 @@ public struct DeviceControlsPatch: Decodable, Sendable, Equatable {
     public let volume: Int
     public let muted: Bool
     public let brightness: Int
+    public let focusMode: String?
     public let updatedAtUnix: UInt64
 
     enum CodingKeys: String, CodingKey {
         case revision, volume, muted, brightness
+        case focusMode = "focus_mode"
         case updatedAtUnix = "updated_at_unix"
     }
 

@@ -446,6 +446,8 @@ pub struct MicControl {
     snooze_manager: std::sync::Mutex<Option<wakeword::WakeManager>>,
     /// Latest ambient noise floor (dBFS bits; 0 = unset) measured by the wake-thread neural VAD.
     ambient_noise_floor_bits: AtomicU32,
+    /// Measured pre-AGC peak utterance loudness (dBFS bits; 0 = unset) for the most recent wake.
+    last_wake_utterance_rms_bits: AtomicU32,
     /// Pending post-turn wake feedback (confirmed turns / `not_addressed` false wakes) for
     /// safety-gated online household adaptation in `WhisperWake`.
     wake_feedback: std::sync::Mutex<Vec<wakeword::WakeFeedback>>,
@@ -637,6 +639,18 @@ impl MicControl {
 
     pub fn ambient_noise_floor_dbfs(&self) -> Option<f32> {
         let bits = self.ambient_noise_floor_bits.load(Ordering::Acquire);
+        (bits != 0).then(|| f32::from_bits(bits))
+    }
+
+    pub fn set_last_wake_utterance_rms_dbfs(&self, rms_dbfs: f32) {
+        if rms_dbfs.is_finite() {
+            self.last_wake_utterance_rms_bits
+                .store(rms_dbfs.to_bits(), Ordering::Release);
+        }
+    }
+
+    pub fn take_last_wake_utterance_rms_dbfs(&self) -> Option<f32> {
+        let bits = self.last_wake_utterance_rms_bits.swap(0, Ordering::AcqRel);
         (bits != 0).then(|| f32::from_bits(bits))
     }
 
@@ -3089,14 +3103,22 @@ impl Core {
             let fl = Arc::clone(&self.quack.runtime().ctx.family_link);
             let (score, margin) = match detection {
                 Some(DetectedWake::Model(wake)) => (wake.score, wake.margin()),
-                Some(DetectedWake::Legacy(det)) => (det.score, 0.25),
+                Some(DetectedWake::Legacy(det)) => (det.probability, det.probability - 0.85),
                 None => (1.0, 0.25),
             };
-            let floor = self.d.mic.ambient_noise_floor_dbfs().unwrap_or(-55.0);
-            let pre_agc_rms = (floor + 12.0).clamp(-60.0, 0.0);
-            let snr_db = (pre_agc_rms - floor).clamp(-10.0, 40.0);
+            // Use measured pre-AGC wake loudness and ambient floor so the nearer, clearer room wins.
+            // If real loudness is unavailable (e.g. synthetic unit tests), keep acoustic terms neutral
+            // so a noisier room's floor can never bias the election ahead of detector margin.
+            let (pre_agc_rms, snr_db) = match (
+                self.d.mic.take_last_wake_utterance_rms_dbfs(),
+                self.d.mic.ambient_noise_floor_dbfs(),
+            ) {
+                (Some(rms), Some(floor)) => (rms.clamp(-60.0, 0.0), (rms - floor).clamp(-10.0, 40.0)),
+                (Some(rms), None) => (rms.clamp(-60.0, 0.0), 12.0),
+                _ => (-45.0, 12.0),
+            };
             let bid = quack_agent::mobile_priority::PeerWakeBid::new(
-                fl.unit_id().to_string(),
+                fl.unit_id(),
                 score,
                 margin,
                 pre_agc_rms,
@@ -3110,7 +3132,12 @@ impl Core {
                 return;
             }
         }
-        let Some(admission) = tracker.try_begin_local() else {
+        let admission = if trigger == VoiceTrigger::Talk {
+            tracker.try_begin_local_for_tap()
+        } else {
+            tracker.try_begin_local()
+        };
+        let Some(admission) = admission else {
             log::info!(event = "voice_claim_suppressed", trigger = trigger.name(); "paired device owns this voice turn");
             let mut event = quack_agent::trace::WakeTelemetryEvent::new("voice_claim_suppressed");
             event.wake_mode = Some(trigger.name().to_owned());
@@ -12595,5 +12622,164 @@ mod tests {
         assert!(core.quack_voice.is_some());
         core.tick_at(end);
         assert!(core.quack_voice.is_none(), "silence must still end the conversation");
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn start_conversation_peer_wake_election_uses_measured_rms_and_allows_tap_during_yield() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer_dir = dir.path().join("peer");
+        let local_dir = dir.path().join("local");
+
+        let mut peer_cfg = quack_agent::tools::QuackRuntimeConfig::new(&peer_dir);
+        peer_cfg.unit_name = Some("Kitchen".into());
+        peer_cfg.allow_loopback_link_http = true;
+        let peer_rt = Arc::new(quack_agent::QuackRuntime::new(peer_cfg).unwrap());
+
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = local_dir.display().to_string();
+        let mut local_cfg = quack_agent::tools::QuackRuntimeConfig::new(local_dir.join("runtime"));
+        local_cfg.unit_name = Some("Bedroom".into());
+        local_cfg.allow_loopback_link_http = true;
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(local_cfg),
+        )
+        .unwrap();
+
+        let peer_handle = quack
+            .block_on(quack_agent::companion::start_companion_server(
+                Arc::clone(&peer_rt),
+                quack_agent::companion::CompanionConfig {
+                    bind_addr: "127.0.0.1:0".into(),
+                    friendly_name: "Kitchen".into(),
+                    mdns_hostname: "kitchen".into(),
+                    state_dir: peer_dir.clone(),
+                    ui_dirty: None,
+                },
+            ))
+            .unwrap();
+        let peer_base = format!("http://{}", peer_handle.local_addr());
+        let invite = peer_rt
+            .ctx
+            .family_link
+            .create_invite(quack_agent::family_link::LinkScope::SameHome, Some(300), None)
+            .unwrap();
+        quack
+            .block_on(quack.runtime().ctx.family_link.join_peer(
+                &peer_base,
+                &invite.code,
+                None,
+                Some("Kitchen"),
+                Some(quack_agent::family_link::LinkScope::SameHome),
+            ))
+            .unwrap();
+
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // 1. Quiet nearby bedroom (-55 dBFS floor, -22 dBFS measured wake -> +33 dB SNR, margin 0.40)
+        //    must beat a noisy distant kitchen (-34 dBFS floor, -24 dBFS RMS -> +10 dB SNR, margin 0.10).
+        let weak_kitchen_bid = quack_agent::mobile_priority::PeerWakeBid::new(
+            peer_rt.ctx.family_link.unit_id(),
+            0.95,
+            0.10,
+            -24.0,
+            10.0,
+        );
+        assert!(peer_rt.ctx.wake_arbitration.register_local_bid(weak_kitchen_bid));
+        mic.set_ambient_noise_floor_dbfs(-55.0);
+        mic.set_last_wake_utterance_rms_dbfs(-22.0);
+        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(voice);
+        let nearby_det = wakeword::Detection {
+            name: "hey_quack".into(),
+            probability: 1.25,
+            at_samples: 0,
+            at: Instant::now(),
+        };
+        core.start_conversation(
+            VoiceTrigger::Wake,
+            None,
+            Some(DetectedWake::Legacy(&nearby_det)),
+        );
+        assert!(
+            core.quack_voice.is_some(),
+            "quiet nearby display with real measured RMS/SNR must win over noisy distant peer"
+        );
+        core.end_conversation(None);
+
+        // 2. Conversely, noisy distant local display (-34 dBFS floor, -32 dBFS wake -> +2 dB SNR,
+        //    margin 0.10) must yield to a strong nearby peer (-20 dBFS RMS, +34 dB SNR, margin 0.45),
+        //    AND an explicit Talk tap during the yield lease must still start immediately.
+        let strong_peer_bid = quack_agent::mobile_priority::PeerWakeBid::new(
+            peer_rt.ctx.family_link.unit_id(),
+            0.99,
+            0.45,
+            -20.0,
+            34.0,
+        );
+        peer_rt.ctx.wake_arbitration.release_peer_wake();
+        assert!(peer_rt.ctx.wake_arbitration.register_local_bid(strong_peer_bid));
+        mic.set_ambient_noise_floor_dbfs(-34.0);
+        mic.set_last_wake_utterance_rms_dbfs(-32.0);
+        let voice2 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice2.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(voice2);
+        let distant_det = wakeword::Detection {
+            name: "hey_quack".into(),
+            probability: 0.95,
+            at_samples: 0,
+            at: Instant::now(),
+        };
+        core.start_conversation(
+            VoiceTrigger::Wake,
+            None,
+            Some(DetectedWake::Legacy(&distant_det)),
+        );
+        assert!(
+            core.quack_voice.is_none(),
+            "distant noisy display must yield to nearer clearer peer"
+        );
+        assert!(
+            quack
+                .runtime()
+                .ctx
+                .wake_telemetry
+                .snapshot_since(0)
+                .iter()
+                .any(|e| e.kind == "peer_wake_yielded"),
+            "yielding wake must record peer_wake_yielded telemetry"
+        );
+
+        let voice3 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice3.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(voice3);
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        assert!(
+            core.quack_voice.is_some(),
+            "explicit Talk tap must bypass peer display yield lease"
+        );
+        peer_handle.shutdown();
     }
 }

@@ -121,6 +121,11 @@ pub struct WakeVadGate {
     neural_hangover_remaining_ms: u32,
     media_mode: bool,
     media_bleed_floor_dbfs: f32,
+    /// Unbounded slow-decay media-level envelope (including frames > -36 dBFS such as loud vocals)
+    /// used strictly to decide whether residual playback bleed is genuinely quiet enough to relax
+    /// media-mode wake penalties.
+    media_bleed_relax_dbfs: f32,
+    media_active_ms: u32,
     media_voiced_ms: u32,
     media_onset_streak_frames: u32,
     media_refresh_budget_ms: u32,
@@ -138,6 +143,8 @@ impl WakeVadGate {
             neural_hangover_remaining_ms: 0,
             media_mode: false,
             media_bleed_floor_dbfs: WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS,
+            media_bleed_relax_dbfs: -20.0,
+            media_active_ms: 0,
             media_voiced_ms: 0,
             media_onset_streak_frames: 0,
             media_refresh_budget_ms: 0,
@@ -151,6 +158,8 @@ impl WakeVadGate {
         self.hangover_remaining_ms = 0;
         self.neural_hangover_remaining_ms = 0;
         self.media_bleed_floor_dbfs = WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS;
+        self.media_bleed_relax_dbfs = -20.0;
+        self.media_active_ms = 0;
         self.media_voiced_ms = 0;
         self.media_onset_streak_frames = 0;
         self.media_refresh_budget_ms = 0;
@@ -187,8 +196,12 @@ impl WakeVadGate {
             let mut cfg = audio::VadConfig::for_wake_gate();
             if external_media_playing {
                 cfg.voiced_margin_db = WAKE_MEDIA_VOICED_MARGIN_DB;
+                self.media_bleed_relax_dbfs = -20.0;
+                self.media_active_ms = 0;
             } else {
                 self.media_bleed_floor_dbfs = WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS;
+                self.media_bleed_relax_dbfs = -20.0;
+                self.media_active_ms = 0;
                 self.media_voiced_ms = 0;
                 self.media_onset_streak_frames = 0;
                 self.media_refresh_budget_ms = 0;
@@ -212,6 +225,14 @@ impl WakeVadGate {
             return false;
         }
         if external_media_playing {
+            self.media_active_ms = self.media_active_ms.saturating_add(frame_ms).min(10_000);
+            if frame_rms_dbfs.is_finite() {
+                let clamped = frame_rms_dbfs.clamp(WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS, 0.0);
+                let relax_alpha = if clamped > self.media_bleed_relax_dbfs { 0.35 } else { 0.03 };
+                self.media_bleed_relax_dbfs = (self.media_bleed_relax_dbfs
+                    + relax_alpha * (clamped - self.media_bleed_relax_dbfs))
+                    .clamp(WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS, 0.0);
+            }
             if frame_rms_dbfs.is_finite() && frame_rms_dbfs <= WAKE_MEDIA_BLEED_FLOOR_MAX_DBFS {
                 let target = frame_rms_dbfs
                     .clamp(WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS, WAKE_MEDIA_BLEED_FLOOR_MAX_DBFS);
@@ -353,11 +374,16 @@ impl WakeVadGate {
         self.vad.noise_floor_dbfs()
     }
 
-    /// Effective pre-AGC residual media-bleed floor (dBFS): takes the maximum of the low-level
-    /// media-bleed tracker and the adaptive VAD noise floor so loud playback never appears
-    /// artificially quiet before the bleed tracker converges.
+    /// Effective pre-AGC residual media-bleed level (dBFS) used for wake threshold relaxation:
+    /// requires >= 1 s of measured playback and includes loud vocal frames (> -36 dBFS) so loud
+    /// vocal music or initial startup frames can never falsely relax media wake penalties.
     pub fn effective_media_bleed_dbfs(&self) -> f32 {
-        self.media_bleed_floor_dbfs.max(self.vad.noise_floor_dbfs())
+        if !self.media_mode || self.media_active_ms < 1_000 {
+            return -20.0;
+        }
+        self.media_bleed_floor_dbfs
+            .max(self.media_bleed_relax_dbfs)
+            .max(self.vad.noise_floor_dbfs())
     }
 }
 
@@ -1247,6 +1273,7 @@ pub fn spawn(
                                 );
                             }
                             Ok(Some(det)) => {
+                                mic.set_last_wake_utterance_rms_dbfs(utterance_rms_dbfs);
                                 mic.set(MicMode::Stream);
                                 d.soft_reset();
                                 wake_vad.reset();
@@ -1338,6 +1365,7 @@ pub fn spawn(
                             break;
                         }
                         if let Some(det) = rewake {
+                            mic.set_last_wake_utterance_rms_dbfs(utterance_rms_dbfs);
                             if let Some(d) = &mut detector {
                                 d.soft_reset();
                             }
@@ -2058,6 +2086,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     );
                                 }
                                 Ok(Some(det)) => {
+                                    mic.set_last_wake_utterance_rms_dbfs(utterance_rms_dbfs);
                                     mic.set(MicMode::Stream);
                                     spatial_log_ctx.speech_gate = true;
                                     if !last_spatial_speech {
@@ -4760,5 +4789,68 @@ mod tests {
         assert!(!high_confidence_mww_bypass_for_media_bleed(
             0.85, 0.80, -49.0, true, -44.0
         ));
+    }
+
+    #[test]
+    fn wake_vad_gate_loud_25dbfs_vocal_media_never_relaxes_low_bleed_thresholds() {
+        let speech = load_speech_fixture();
+        let active_frames: Vec<&[i16]> = speech
+            .chunks_exact(audio::FRAME_SAMPLES)
+            .filter(|w| audio::Level::of(w).rms_dbfs > -26.0)
+            .take(20)
+            .collect();
+        assert!(active_frames.len() >= 15);
+        let scale_frame = |frame: &[i16], target_dbfs: f64| -> Vec<i16> {
+            let sq_sum: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            let cur_rms = (sq_sum / frame.len().max(1) as f64).sqrt().max(1.0);
+            let target_rms = 10.0f64.powf(target_dbfs / 20.0) * 32768.0;
+            let gain = target_rms / cur_rms;
+            frame
+                .iter()
+                .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+
+        let mut gate = WakeVadGate::new();
+        // Before 1 s of measured playback, low-bleed relaxation stays locked out even on quiet media.
+        for i in 0..20 {
+            let quiet = scale_frame(active_frames[i % active_frames.len()], -45.0);
+            let _ = gate.feed_with_media(&quiet, true);
+        }
+        assert!(
+            gate.effective_media_bleed_dbfs() >= -36.0,
+            "initial <1 s of media playback must never relax wake thresholds, got {:.1}",
+            gate.effective_media_bleed_dbfs()
+        );
+
+        // Loud -25 dBFS vocal music with brief 120 ms quiet gaps must never be classified as
+        // low bleed (< -38 dBFS) even though the > -36 dBFS onset tracker cap ignores those frames.
+        for cycle in 0..5 {
+            for i in 0..15 {
+                let loud = scale_frame(active_frames[(cycle * 15 + i) % active_frames.len()], -25.0);
+                let _ = gate.feed_with_media(&loud, true);
+            }
+            for i in 0..6 {
+                let pause = scale_frame(active_frames[i % active_frames.len()], -55.0);
+                let _ = gate.feed_with_media(&pause, true);
+            }
+            assert!(
+                gate.effective_media_bleed_dbfs() > -36.0,
+                "loud -25 dBFS vocal media must keep effective_media_bleed_dbfs > -36 dBFS, got {:.1}",
+                gate.effective_media_bleed_dbfs()
+            );
+        }
+
+        // In contrast, genuinely low -45 dBFS steady residual bleed past 1 s DOES relax (< -38 dBFS).
+        let mut quiet_gate = WakeVadGate::new();
+        for i in 0..80 {
+            let quiet = scale_frame(active_frames[i % active_frames.len()], -45.0);
+            let _ = quiet_gate.feed_with_media(&quiet, true);
+        }
+        assert!(
+            quiet_gate.effective_media_bleed_dbfs() < -38.0,
+            "steady -45 dBFS residual bleed after 1.6 s should allow low-bleed relaxation, got {:.1}",
+            quiet_gate.effective_media_bleed_dbfs()
+        );
     }
 }

@@ -703,17 +703,30 @@ final class FlockCoordinator {
                     for try await patch in apiClient.streamStateUpdates(baseURL: ctx.baseURL, bearerToken: ctx.token) {
                         try Task.checkCancellation()
                         guard unitStore.token(for: unit.id) == ctx.token else { return }
+                        let prev = statesByUnitId[unit.id]
+                        let controlsUnchanged = prev.map {
+                            $0.device.volume == patch.volume
+                                && $0.device.muted == patch.muted
+                                && $0.device.brightness == patch.brightness
+                        } ?? false
                         if applyControls(patch, unitId: unit.id, after: previousRevision, dragging: !canApply()) {
+                            let hadPrevious = previousRevision != nil
                             previousRevision = patch.revision
+                            if hadPrevious && (controlsUnchanged || patch.focusMode != nil) && canApply() {
+                                await refreshUnit(saved, includeSecondary: false, silent: true)
+                            }
                         }
                     }
-                } catch QuackAPIError.httpError(404, _) {
+                } catch QuackAPIError.httpError(404, _), QuackAPIError.rateLimited {
                     polling = true
                 } catch QuackAPIError.unauthorized {
                     handleError(QuackAPIError.unauthorized, for: unit.id)
                     return
                 } catch {
-                    // A disconnected stream reconnects after a delay without polling full state.
+                    // Re-race routes & refresh full state only when the live stream fails.
+                    if canApply() {
+                        await refreshUnit(saved, includeSecondary: false, silent: true)
+                    }
                 }
             }
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
@@ -1042,7 +1055,7 @@ final class FlockCoordinator {
                           let saved = self.unitStore.savedUnits.first(where: { $0.id == unit.id }),
                           self.unitStore.token(for: unit.id) == ctx.token,
                           !saved.linkedAlbums.contains(where: { $0.companionAlbumId == album.id }) else { return false }
-                    return self.state(for: unit.id)?.screensaver.albums.contains(album) == true
+                    return self.state(for: unit.id)?.screensaver.albums.contains(where: { $0.id == album.id && $0.enabled }) == true
                 }
                 changed = changed || count > 0
             } catch {

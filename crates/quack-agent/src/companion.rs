@@ -471,17 +471,18 @@ struct CachedEndpointProbe {
     probing: bool,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Serialize)]
 struct CompanionLiveEvent {
     revision: u64,
     volume: u8,
     muted: bool,
     brightness: u8,
+    focus_mode: String,
     updated_at_unix: u64,
 }
 
 impl CompanionLiveEvent {
-    fn frame(self) -> String {
+    fn frame(&self) -> String {
         format!("event: settings\ndata: {}\n\n", json!(self))
     }
 }
@@ -807,19 +808,24 @@ impl CompanionState {
     fn controls_snapshot(&self, controls: Option<(u8, bool, u8)>) {
         let mut latest = self.latest.lock().unwrap();
         let settings = self.runtime.ctx.settings.get();
-        if controls.is_none() && latest.is_some_and(|e| e.revision == settings.revision) {
+        if controls.is_none() && latest.as_ref().is_some_and(|e| e.revision == settings.revision) {
             return;
         }
         let (volume, muted, brightness) =
             controls.unwrap_or((settings.volume, settings.muted, settings.brightness));
+        let focus_mode = serde_json::to_value(settings.focus_mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "normal".into());
         let event = CompanionLiveEvent {
             revision: settings.revision,
             volume,
             muted,
             brightness,
+            focus_mode,
             updated_at_unix: now_epoch_u64(),
         };
-        *latest = Some(event);
+        *latest = Some(event.clone());
         let _ = self.events.send(event);
     }
 
@@ -1300,7 +1306,7 @@ async fn stream_settings(
     state.controls_snapshot(None);
     let (mut rx, initial) = {
         let latest = state.latest.lock().unwrap();
-        (state.events.subscribe(), latest.expect("initialized snapshot"))
+        (state.events.subscribe(), latest.as_ref().expect("initialized snapshot").clone())
     };
     state.stream_started.notify_one();
     frame.push_str(&initial.frame());
@@ -1322,7 +1328,7 @@ async fn stream_settings(
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let latest = state.latest.lock().unwrap();
                     rx = state.events.subscribe();
-                    latest.expect("initialized snapshot").frame()
+                    latest.as_ref().expect("initialized snapshot").frame()
                 }
             }
         };
@@ -3397,8 +3403,13 @@ async fn handle_photos_synced(state: &Arc<CompanionState>, req: &ParsedRequest) 
                     let coarse = |s: Option<&str>| s.map(sanitize_coarse_location).filter(|v| !v.is_empty());
                     entry.city = coarse(meta.city.as_deref());
                     entry.country = coarse(meta.country.as_deref());
-                    entry.location_label = coarse(meta.location_label.as_deref())
-                        .or_else(|| coarse(meta.location.as_deref()));
+                    let resolved_label = crate::screensaver::resolve_meta_location(
+                        meta.location.as_deref(),
+                        meta.location_label.as_deref(),
+                        meta.city.as_deref(),
+                        meta.country.as_deref(),
+                    );
+                    entry.location_label = (!resolved_label.is_empty()).then_some(resolved_label);
                     if entry.focal_source.is_none()
                         && let (Some(fx), Some(fy)) = (
                             meta.focal_x.and_then(sanitize_focal_coord),
@@ -3786,15 +3797,26 @@ async fn handle_photos_metadata(state: &CompanionState, req: &ParsedRequest) -> 
         }
         if !changed {
             unchanged += 1;
-        } else if let Ok(bytes) = serde_json::to_vec_pretty(&meta)
-            && write_file_atomic_0600(&path, &bytes).is_ok()
-        {
-            updated += 1;
+        } else {
             let city = meta.get("city").and_then(Value::as_str).map(str::to_owned);
             let country = meta.get("country").and_then(Value::as_str).map(str::to_owned);
-            location_updates.push((album_id.clone(), item.file, city, country));
-        } else {
-            skipped += 1;
+            let resolved_label = crate::screensaver::resolve_meta_location(
+                None,
+                None,
+                city.as_deref(),
+                country.as_deref(),
+            );
+            if !resolved_label.is_empty() {
+                meta.insert("location_label".into(), Value::String(resolved_label));
+            }
+            if let Ok(bytes) = serde_json::to_vec_pretty(&meta)
+                && write_file_atomic_0600(&path, &bytes).is_ok()
+            {
+                updated += 1;
+                location_updates.push((album_id.clone(), item.file, city, country));
+            } else {
+                skipped += 1;
+            }
         }
     }
     if !location_updates.is_empty() {
@@ -14776,6 +14798,7 @@ mod tests {
         let item = &synced["assets"][0];
         assert_eq!(item["city"], "Kyoto");
         assert_eq!(item["country"], "Japan");
+        assert_eq!(item["location_label"], "Kyoto, Japan");
         assert_eq!(item["focal_source"], FOCAL_SOURCE_SALIENCY);
         #[cfg(unix)]
         {
