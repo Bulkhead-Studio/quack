@@ -1042,3 +1042,90 @@ fn test_edge_swipe_back_to_home_does_not_jerk_stage_left() {
         app.settle(ANIMATE);
     }
 }
+
+#[test]
+fn test_timers_back_button_and_swipes_keep_the_outgoing_page_until_settled() {
+    let mut app = Appliance::new(false);
+    for (mode, height) in [("landscape", 800.0), ("portrait", 1280.0)] {
+        app.call("display.orientation_set", json!({ "mode": mode }));
+        app.app("clock");
+        app.settle(ANIMATE);
+        for action in ["button", "edge", "bottom"] {
+            app.app("timers");
+            app.settle(ANIMATE);
+            assert_eq!(app.snap()["page"], "timers");
+            assert!(app.ui.screen.get_qa_transitions_settled());
+
+            match action {
+                "button" => {
+                    let tree = app.ui.screen.qa_ui_tree().0;
+                    let back = tree["elements"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|el| el["label"] == "Back" && el["role"] == "Button")
+                        .expect("Timers header Back button");
+                    let center: [f32; 2] = serde_json::from_value(back["center"].clone()).unwrap();
+                    app.gesture(&[center]);
+                }
+                "edge" => app.gesture(&[[30.0, 400.0], [130.0, 400.0], [230.0, 400.0]]),
+                _ => app.gesture(&[[400.0, height - 24.0], [400.0, height - 180.0]]),
+            }
+            app.tick();
+            let screen = &app.ui.screen;
+            assert_eq!(screen.get_page().as_str(), "home", "{mode} {action}");
+            assert_eq!(screen.get_qa_back_dismiss_page().as_str(), "timers", "{mode} {action}");
+            assert!(!screen.get_qa_transitions_settled());
+            if action == "edge" {
+                assert!(screen.get_qa_subscreen_x() >= 199.0, "lost the drag on release");
+            }
+            app.settle(ANIMATE);
+            assert_eq!(app.ui.screen.get_qa_back_dismiss_page().as_str(), "");
+            assert_eq!(app.ui.screen.get_qa_subscreen_x(), 0.0);
+            assert!(app.ui.screen.get_qa_transitions_settled(), "{mode} {action}");
+        }
+    }
+}
+
+#[test]
+fn test_programmatic_home_pop_keeps_each_subscreen_until_cleanup() {
+    use i_slint_backend_testing::{init_no_event_loop, mock_elapsed_time};
+    use quack::ui::sw::CompanionWindow;
+
+    init_no_event_loop();
+    let screen = CompanionWindow::new().unwrap();
+    screen.window().set_size(slint::PhysicalSize::new(1280, 800));
+    slint::ComponentHandle::show(&screen).unwrap();
+    let advance = |ms| mock_elapsed_time(Duration::from_millis(ms));
+    advance(0);
+
+    for page in [
+        "apps", "sounds-library", "home-app", "youtube", "airplay", "quack-settings",
+        "wake-words", "play", "cameras", "camera", "photo", "photos", "chat", "timers",
+        "ha", "weather", "screen", "setup",
+    ] {
+        Screen::set_page(&screen, page);
+        advance(0);
+        let start = screen.get_qa_subscreen_x();
+        assert!(start > 0.0 && !screen.get_qa_transitions_settled(), "{page}");
+        advance(17);
+        advance(40);
+        let sliding = screen.get_qa_subscreen_x();
+        assert!(sliding > 0.0 && sliding < start, "{page} did not slide in");
+        advance(220);
+        assert!(screen.get_qa_transitions_settled(), "{page} did not settle");
+
+        // Direct state changes (including voice navigation) bypass shell history.
+        Screen::set_page(&screen, "home");
+        advance(0);
+        assert_eq!(screen.get_qa_back_dismiss_page().as_str(), page);
+        advance(100);
+        let offset = screen.get_qa_subscreen_x();
+        assert!(offset > 0.0 && offset < 1280.0, "{page} did not slide out");
+        advance(100);
+        assert!(!screen.get_qa_transitions_settled(), "{page} dropped before cleanup");
+        advance(16);
+        assert_eq!(screen.get_qa_back_dismiss_page().as_str(), "");
+        assert!(screen.get_qa_transitions_settled(), "{page} retained after cleanup");
+    }
+}

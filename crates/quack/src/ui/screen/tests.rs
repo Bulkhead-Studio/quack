@@ -1218,6 +1218,16 @@ fn docked_top_voice_bar_hides_raw_heard_and_pushes_settings_below_bar() {
             assert_eq!(w.get_qa_voice_bar_height(), 112.0);
         }
 
+        // Photos take over even when launched from Settings. Dismissing
+        // the saver during the same turn restores the docked bar.
+        Screen::set_screensaver_active(&w, true);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0, "Photos {width}x{height}");
+        assert!(!w.get_home_receipt_surface());
+        Screen::set_screensaver_active(&w, false);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+
         Screen::set_state(&w, "speaking");
         w.set_answer("Quack calm answer".into());
         w.set_voice_tool_text("Kitchen light · On".into());

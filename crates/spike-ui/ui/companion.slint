@@ -341,7 +341,10 @@ export component CompanionWindow inherits Window {
             root.page-settle = 1.0;
         }
     }
+    property <string> last-norm-page: "home";
     changed norm-page => {
+        let previous = root.last-norm-page;
+        root.last-norm-page = root.norm-page;
         let was-back-drag = root.back-dragging
             || (root.back-dismiss-page != "" && root.norm-page == "home");
         if (root.back-dismiss-page != "" && root.norm-page == "home") {
@@ -358,15 +361,23 @@ export component CompanionWindow inherits Window {
         } else {
             root.reset-gestures();
         }
-        if (!root.quiet-motion && !was-back-drag) {
-            page-settle-timer.running = false;
-            root.page-snapping = true;
+        page-settle-timer.running = false;
+        root.page-snapping = true;
+        if (!root.quiet-motion && !was-back-drag && root.norm-page != "home") {
             root.page-settle = 0.0;
             page-settle-timer.running = true;
         } else {
-            page-settle-timer.running = false;
-            root.page-snapping = false;
             root.page-settle = 1.0;
+            root.page-snapping = false;
+            // Back, swipe-up and voice share the same pop. A committed edge
+            // swipe already owns its offset and timer, even after pointer-up.
+            if (root.norm-page == "home" && previous != "home" && !was-back-drag && !root.quiet-motion) {
+                root.back-dismiss-page = previous;
+                // reset-gestures snapped the offset to zero above.
+                root.back-snapping = false;
+                root.back-drag-x = root.width;
+                back-dismiss-timer.running = true;
+            }
         }
     }
 
@@ -1280,17 +1291,19 @@ export component CompanionWindow inherits Window {
             page-settle-timer.running = false;
             root.page-snapping = false;
             root.page-settle = 1.0;
+            if (root.back-dismiss-page != "") { root.reset-gestures(); }
         }
     }
     property <bool> sleep-clock: root.quack-focus-mode == "sleep";
-    // Home tiles or Full Screen Clock (uncovered by overlays/apps/sleep-clock):
-    // active voice takes Full Voice Display automatically; all other surfaces use the 112px top bar.
-    property <bool> home-voice-surface: root.norm-page == "home" && !CasaBridge.visible && !root.mirroring
-        && root.sounds-title == "" && !root.quack-screensaver-active && !root.quack-canvas-active
+    // Photos can cover any page. Keep post-turn receipts above the photo
+    // instead of sending them to the obscured Home tile.
+    property <bool> home-voice-surface: (root.norm-page == "home" || root.quack-screensaver-active)
+        && !CasaBridge.visible && !root.mirroring
+        && root.sounds-title == "" && !root.quack-canvas-active
         && !root.has-back-overlay && !root.control-open && !root.sleep-clock;
     changed home-voice-surface => { root.voice-thread-open = false; }
     changed full-screen-clock-active => { root.voice-thread-open = false; }
-    out property <bool> home-receipt-surface: root.home-voice-surface && !root.standby;
+    out property <bool> home-receipt-surface: root.home-voice-surface && !root.standby && !root.quack-screensaver-active;
     property <bool> auto-full-voice: root.home-voice-surface && root.conversation && root.desk
         && root.state != "error" && !root.voice-turn-suppressed
         && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup) && !root.wake-enroll-open;
@@ -1540,11 +1553,11 @@ export component CompanionWindow inherits Window {
     property <string> back-dismiss-page: "";
     property <length> back-drag-x: 0px;
     animate back-drag-x {
-        duration: (root.back-dragging || root.back-snapping || root.quiet-motion) ? 0ms : 220ms;
+        duration: (root.back-dragging || root.back-snapping || root.quiet-motion) ? 0ms : Motion.page-pop-ms;
         easing: cubic-bezier(0.25, 0.46, 0.45, 0.94);
     }
     back-dismiss-timer := Timer {
-        interval: 235ms;
+        interval: Motion.page-pop-ms + 15ms;
         running: false;
         triggered => {
             self.running = false;
@@ -1554,6 +1567,23 @@ export component CompanionWindow inherits Window {
         }
     }
 
+    // A single translation for every opaque page, including a cancelled drag
+    // settling back to zero. Only the exposed portion of Home needs a veil.
+    property <bool> revealing-home: root.back-dragging || root.back-dismiss-page != "" || root.back-drag-x > 0px;
+    property <length> subscreen-x: root.revealing-home ? root.back-drag-x
+        : (1 - root.page-settle) * min(root.width * 0.28, 280px);
+    property <float> subscreen-cover: root.revealing-home
+        ? clamp(1 - root.back-drag-x / max(1px, root.width), 0, 1) : root.page-settle;
+    // Slint can update conditional children before changed norm-page runs.
+    // Preserve the same page instance (and scroll position) across that pass.
+    property <string> outgoing-page: root.back-dismiss-page != "" ? root.back-dismiss-page
+        : root.norm-page == "home" && !root.quiet-motion && root.last-norm-page != "home"
+            ? root.last-norm-page : "";
+    pure function subscreen-mounted(id: string) -> bool {
+        return root.desk && (root.norm-page == id || root.outgoing-page == id);
+    }
+    out property <string> qa-back-dismiss-page: root.back-dismiss-page;
+    out property <length> qa-subscreen-x: root.subscreen-x;
     out property <bool> control-dragging: false;
     property <bool> control-bg-dragging: false;
     property <bool> control-handle-pressed: false;
@@ -1585,9 +1615,13 @@ export component CompanionWindow inherits Window {
         && root.qa-brightness-hud-settled
         && (root.full-voice ? root.voice-reveal >= 0.999 : root.voice-reveal <= 0.001)
         && ((root.timer-count > 0 || home-view.home-media-active) ? home-view.middle-share >= 0.999 : home-view.middle-share <= 0.001)
+        && (root.timer-count > 0 ? home-view.timer-share >= 0.999 : home-view.timer-share <= 0.001)
+        && (home-view.home-media-active ? home-view.media-share >= 0.999 : home-view.media-share <= 0.001)
+        && (root.ha-configured ? home-view.home-share >= 0.999 : home-view.home-share <= 0.001)
+        && (root.quiet-motion || root.norm-page == root.last-norm-page)
         && root.page-settle >= 0.999 && !page-settle-timer.running
         && root.orient-settle >= 0.999 && !orient-settle-timer.running
-        && !back-dismiss-timer.running
+        && !back-dismiss-timer.running && !root.revealing-home
         && screensaver-overlay.qa-screensaver-settled
         && (home-view.standby ? home-view.expanded >= 0.999 : home-view.expanded <= 0.001);
     property <bool> timer-glance-page-allowed: root.quack-screensaver-active
@@ -1849,7 +1883,6 @@ export component CompanionWindow inherits Window {
     }
 
     // Conversation history and drawer apps use the full #000000 display (character stage OFF).
-    property <bool> chat-page-shown: root.desk && root.norm-page == "chat";
     property <length> dock-y: root.portrait ? root.height - root.top-push-inset - 174px : Grid.band-y;
     property <length> home-dock-y: root.height - root.top-push-inset - 134px;
     property <length> desk-x: 0px;
@@ -2003,7 +2036,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Active stage container pushed cleanly below unified VolumeHud + VoiceBar top-push-inset.
     active-stage := Rectangle {
-        x: (root.norm-page == "home" ? -20px : 20px) * (1 - root.page-settle);
+        x: 0px;
         y: root.top-push-inset;
         width: parent.width;
         height: parent.height - root.top-push-inset;
@@ -2185,9 +2218,14 @@ export component CompanionWindow inherits Window {
         property <length> gap: 16px;
         property <length> usable: self.width - 2 * self.pad;
         property <float> middle-share: (root.timer-count > 0 || self.home-media-active) ? 1 : 0;
+        property <float> timer-share: root.timer-count > 0 ? 1.0 : 0.0;
+        property <float> media-share: self.home-media-active ? 1.0 : 0.0;
         property <float> home-share: root.ha-configured ? 1 : 0;
         property <float> expanded-anim: self.standby ? 1 : 0;
-        animate middle-share, home-share { duration: home-view.transition-ms; easing: ease-out; }
+        animate middle-share, timer-share, media-share, home-share {
+            duration: home-view.transition-ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
         animate expanded-anim { duration: root.quiet-motion || root.orient-snapping ? 0ms : 360ms; easing: linear; }
         property <float> expanded: root.standby-debug-t >= 0 ? clamp(root.standby-debug-t, 0, 1) : self.expanded-anim;
         property <float> tiles-out: clamp(self.expanded / 0.28, 0, 1);
@@ -2208,9 +2246,13 @@ export component CompanionWindow inherits Window {
         property <length> card-y: self.grid-y + (root.portrait ? self.clock-h + self.gap : 0px);
         property <length> card-h: self.grid-y + self.grid-h - self.card-y;
         property <length> card-w: root.portrait ? (self.usable - self.middle-share * self.gap) / (1 + self.middle-share) : self.unit-col;
-        property <length> timer-h: root.timer-count > 0 ? (self.home-media-active ? (self.card-h - self.gap) * 0.57 : self.card-h) : 0px;
-        property <length> media-y: self.card-y + (root.timer-count > 0 ? self.timer-h + self.gap : 0px);
-        property <length> media-h: self.home-media-active ? (root.timer-count > 0 ? self.card-h - self.timer-h - self.gap : self.card-h) : 0px;
+        // Normalize the 57:43 split so a sole card keeps its full height
+        // while middle-share collapses the column horizontally.
+        property <length> split-gap: self.gap * min(self.timer-share, self.media-share);
+        property <float> split-weight: max(0.0001, 0.57 * self.timer-share + 0.43 * self.media-share);
+        property <length> timer-h: (self.card-h - self.split-gap) * (0.57 * self.timer-share / self.split-weight);
+        property <length> media-y: self.card-y + self.timer-h + self.split-gap;
+        property <length> media-h: (self.card-h - self.split-gap) * (0.43 * self.media-share / self.split-weight);
         property <bool> tray-cover-active: control.visible && root.orient-settle == 1.0 && root.covered == 0.0 && root.top-push-inset == 0px;
         property <length> tray-opaque-bottom: self.tray-cover-active ? control.y + control.height - control.bottom-radius : 0px;
         width: parent.width; height: parent.height;
@@ -2218,7 +2260,8 @@ export component CompanionWindow inherits Window {
         y: root.startup-t >= 1.14 && root.startup-t < 1.64 && !root.quiet-motion ? 32px * (1.0 - clamp((root.startup-t - 1.14) / 0.50, 0, 1)) : 0px;
         transform-scale: root.startup-t >= 1.14 && root.startup-t < 1.64 && !root.quiet-motion
             ? 0.95 + 0.05 * clamp((root.startup-t - 1.14) / 0.50, 0, 1) : 1.0;
-        visible: self.home-active || (root.back-dragging && root.desk && !root.sleep-clock);
+        visible: self.home-active || (root.desk && !root.sleep-clock
+            && (root.page-settle < 1 || root.revealing-home));
         Timer {
             interval: 500ms;
             running: home-view.lp-armed && home-view.home-active && !root.control-open;
@@ -2267,8 +2310,12 @@ export component CompanionWindow inherits Window {
             }
         }
         if home-view.tiles-alpha > 0.01: Rectangle { visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom); x: home-view.pad; y: 71px; height: 2px; width: home-view.usable; opacity: home-view.tiles-alpha; background: Theme.rule-top; }
-        if home-view.tiles-alpha > 0.01 && root.timer-count > 0 && home-view.middle-share > 0.001: timer-card := Rectangle {
+        if home-view.tiles-alpha > 0.01 && home-view.timer-share > 0.001 && home-view.middle-share > 0.001: timer-card := Rectangle {
             visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
+            property <TimerRow> last-timer-row;
+            property <TimerRow> shown-timer: root.timer-count > 0 ? root.front-timer : self.last-timer-row;
+            init => { if (root.timer-count > 0) { self.last-timer-row = root.front-timer; } }
+            changed shown-timer => { if (root.timer-count > 0) { self.last-timer-row = self.shown-timer; } }
             property <bool> ultra-compact: self.height < 280px;
             property <bool> compact: self.height < 360px;
             x: (root.portrait ? home-view.pad : home-view.pad + home-view.clock-w + home-view.gap) + home-view.tiles-dx;
@@ -2278,11 +2325,12 @@ export component CompanionWindow inherits Window {
             Rectangle { background: Theme.cream; border-radius: Grid.card-radius; }
             TouchArea {
                 x: 0px; y: 0px; width: parent.width; height: timer-card.ultra-compact ? 110px : 114px;
+                enabled: root.timer-count > 0;
                 accessible-role: button;
                 accessible-label: "Open Timers";
-                accessible-action-default => { Feedback.tap(); root.page = "timers"; }
+                accessible-action-default => { if (self.enabled) { Feedback.tap(); root.page = "timers"; } }
                 pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.up
+                    if (self.enabled && ev.kind == PointerEventKind.up
                         && abs(self.mouse-x - self.pressed-x) <= 14px
                         && abs(self.mouse-y - self.pressed-y) <= 14px) {
                         Feedback.tap();
@@ -2291,14 +2339,14 @@ export component CompanionWindow inherits Window {
                 }
             }
             Text { x: 20px; y: timer-card.ultra-compact ? 12px : timer-card.compact ? 15px : 24px; text: root.localized("Timers","Таймеры","טיימרים"); font-size: timer-card.ultra-compact ? 18px : 23px; font-weight: 700; color: Theme.cream-ink; }
-            ShellKey { x: parent.width - self.width - 14px; y: timer-card.ultra-compact ? 8px : 14px; width: 48px; label: "+"; name: "Add timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { root.dialog = "new-timer"; } }
+            ShellKey { x: parent.width - self.width - 14px; y: timer-card.ultra-compact ? 8px : 14px; width: 48px; label: "+"; name: "Add timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { if (root.timer-count > 0) { root.dialog = "new-timer"; } } }
             Text {
                 x: 20px; y: timer-card.ultra-compact ? 36px : timer-card.compact ? 52px : 66px; width: parent.width - 84px;
-                text: root.timer-count > 0 ? root.front-timer.name : root.localized("No timers","Нет таймеров","אין טיימרים");
-                color: Theme.cream-ink; font-size: timer-card.ultra-compact ? 22px : timer-card.compact ? 30px : root.timer-count > 0 ? 40px : 32px; font-weight: 700; overflow: elide;
+                text: timer-card.shown-timer.name;
+                color: Theme.cream-ink; font-size: timer-card.ultra-compact ? 22px : timer-card.compact ? 30px : 40px; font-weight: 700; overflow: elide;
             }
-            if root.timer-count > 0: Text {
-                x: 18px; y: timer-card.ultra-compact ? 62px : timer-card.compact ? 88px : 111px; width: parent.width - 36px; text: root.front-timer.left;
+            Text {
+                x: 18px; y: timer-card.ultra-compact ? 62px : timer-card.compact ? 88px : 111px; width: parent.width - 36px; text: timer-card.shown-timer.left;
                 font-family: "DM Sans Tnum"; font-size: timer-card.ultra-compact ? 36px : timer-card.compact ? 46px : 68px; letter-spacing: timer-card.ultra-compact ? -2px : -3px; color: Theme.cream-ink;
             }
             if root.timer-count > 0: HorizontalLayout {
@@ -2329,38 +2377,66 @@ export component CompanionWindow inherits Window {
                 ShellKey { width: 48px; label: "×"; name: "Dismiss second timer"; fill: Theme.cream-ink.with-alpha(0.10); ink: Theme.cream-ink; activated => { root.timer-action(root.secondary-index, "cancel"); } }
             }
         }
-        if home-view.tiles-alpha > 0.01 && home-view.home-media-active && home-view.middle-share > 0.001: media-card := HomeMediaCard {
+        if home-view.tiles-alpha > 0.01 && home-view.media-share > 0.001 && home-view.middle-share > 0.001: media-card := HomeMediaCard {
             visible: !(home-view.tray-cover-active && self.y + self.height + 2px <= home-view.tray-opaque-bottom);
             x: (root.portrait ? home-view.pad : home-view.pad + home-view.clock-w + home-view.gap) + home-view.tiles-dx;
             y: home-view.media-y + home-view.tiles-dy;
             width: home-view.card-w * home-view.middle-share;
             height: home-view.media-h;
             opacity: home-view.tiles-alpha;
+            // Keep the last frame and metadata only for this card's lifetime.
+            // The receiver can clear every field in the same update that stops it.
+            property <string> last-media-title;
+            property <string> last-media-subtitle;
+            property <string> last-media-source;
+            property <image> last-media-artwork;
+            property <bool> last-media-youtube;
+            property <bool> last-media-paused;
+            init => {
+                self.last-media-title = self.title;
+                self.last-media-subtitle = self.subtitle;
+                self.last-media-source = self.source-label;
+                self.last-media-artwork = self.artwork;
+                self.last-media-youtube = self.is-youtube;
+                self.last-media-paused = self.paused;
+            }
+            changed title => { if (home-view.home-media-active) { self.last-media-title = self.title; } }
+            changed subtitle => { if (home-view.home-media-active) { self.last-media-subtitle = self.subtitle; } }
+            changed source-label => { if (home-view.home-media-active) { self.last-media-source = self.source-label; } }
+            changed artwork => { if (home-view.home-media-active) { self.last-media-artwork = self.artwork; } }
+            changed is-youtube => { if (home-view.home-media-active) { self.last-media-youtube = self.is-youtube; } }
+            changed paused => { if (home-view.home-media-active) { self.last-media-paused = self.paused; } }
             playing: home-view.home-media-playing;
-            paused: home-view.home-media-is-youtube ? root.youtube-paused : root.music-paused;
-            is-youtube: home-view.home-media-is-youtube;
-            can-control: home-view.home-media-is-youtube || root.music-remote-controls;
-            still: root.quiet-motion;
+            paused: !home-view.home-media-active ? self.last-media-paused
+                : self.is-youtube ? root.youtube-paused : root.music-paused;
+            is-youtube: home-view.home-media-active ? home-view.home-media-is-youtube : self.last-media-youtube;
+            can-control: self.is-youtube || root.music-remote-controls;
+            still: root.quiet-motion || !home-view.home-media-active;
             rtl: root.ui-rtl;
-            source-label: home-view.home-media-is-youtube ? "YouTube"
+            source-label: !home-view.home-media-active ? self.last-media-source : self.is-youtube ? "YouTube"
                 : (root.music-source != "" ? root.music-source : root.localized("Music","Музыка","מוזיקה"));
-            title: home-view.home-media-is-youtube ? root.youtube-current-title : root.music-title;
-            subtitle: home-view.home-media-is-youtube ? root.youtube-current-channel
+            title: !home-view.home-media-active ? self.last-media-title
+                : self.is-youtube ? root.youtube-current-title : root.music-title;
+            subtitle: !home-view.home-media-active ? self.last-media-subtitle : self.is-youtube ? root.youtube-current-channel
                 : (root.music-artist != "" ? root.music-artist : root.music-album);
-            artwork: home-view.home-media-is-youtube
+            artwork: !home-view.home-media-active ? self.last-media-artwork : self.is-youtube
                 ? (root.youtube-frame-ready ? root.youtube-frame : root.youtube-poster) : root.music-cover;
+            if !home-view.home-media-active: TouchArea {}
             bands: root.music-bands;
             play-label: root.localized("Play","Пуск","נגן");
             pause-label: root.localized("Pause","Пауза","השהה");
             toggle => {
+                if (!home-view.home-media-active) { return; }
                 if (home-view.home-media-is-youtube) { root.youtube-toggle-play(); }
                 else { root.music-toggle(); }
             }
             next => {
+                if (!home-view.home-media-active) { return; }
                 if (home-view.home-media-is-youtube) { root.youtube-next-video(); }
                 else { root.music-next(); }
             }
             opened => {
+                if (!home-view.home-media-active) { return; }
                 Feedback.tap();
                 if (home-view.home-media-is-youtube) {
                     root.page = "youtube";
@@ -2589,18 +2665,22 @@ export component CompanionWindow inherits Window {
         }
     }
 
+    if home-view.visible && (root.page-settle < 1 || root.revealing-home): Rectangle {
+        width: parent.width; height: parent.height;
+        background: #000000.with-alpha(0.32 * root.subscreen-cover);
+        TouchArea {}
+    }
+
     // ---- Creative Apps Launcher (opaque zero-flash layer, live edge-swipe tracking).
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "apps";
-        property <bool> dismissing: root.desk && root.back-dismiss-page == "apps";
-        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.outgoing-page == "apps";
+        x: self.visible ? root.subscreen-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
-        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         launcher := QuackAppsLauncher {
             clock: root.display-clock;
@@ -2626,7 +2706,8 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.desk && root.norm-page == "cameras": QuackCamerasApp {
+    if root.subscreen-mounted("cameras"): QuackCamerasApp {
+        x: root.subscreen-x;
         clock: root.display-clock;
         rtl: root.ui-rtl;
         width: parent.width;
@@ -2655,16 +2736,14 @@ export component CompanionWindow inherits Window {
     // ---- Quack Voices Grid Library (pure #000000, character NEVER shown, 60 fps glide transition).
     sounds-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "sounds-library";
-        property <bool> dismissing: root.desk && root.back-dismiss-page == "sounds-library";
+        property <bool> dismissing: root.desk && root.outgoing-page == "sounds-library";
         property <length> scroll-y: 0px;
-        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
+        x: self.visible ? root.subscreen-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
-        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if sounds-library-page.active || sounds-library-page.visible: QuackSoundsLibrary {
             y: 0px;
@@ -2725,15 +2804,13 @@ export component CompanionWindow inherits Window {
     // ---- v0 Home App (pure #000000, character stage OFF, 60 fps horizontal glide-in).
     mint-home-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "home-app";
-        property <bool> dismissing: root.desk && root.back-dismiss-page == "home-app";
-        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.outgoing-page == "home-app";
+        x: self.visible ? root.subscreen-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
-        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         QuackMintHomeApp {
             clock: root.display-clock;
@@ -2771,15 +2848,13 @@ export component CompanionWindow inherits Window {
     // ---- v0 YouTube App (browse grid + QR pairing + lean playback shell, 60 fps transition).
     youtube-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "youtube";
-        property <bool> dismissing: root.desk && root.back-dismiss-page == "youtube";
-        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.outgoing-page == "youtube";
+        x: self.visible ? root.subscreen-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
-        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         youtube-app := QuackYouTubeApp {
             clock: root.display-clock;
@@ -2877,15 +2952,13 @@ export component CompanionWindow inherits Window {
     // ---- v0 AirPlay / Music App (large hero cover + 60 fps synced lyrics + smooth transition).
     airplay-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "airplay";
-        property <bool> dismissing: root.desk && root.back-dismiss-page == "airplay";
-        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.outgoing-page == "airplay";
+        x: self.visible ? root.subscreen-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
-        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if airplay-page.active || airplay-page.visible: QuackAirPlayApp {
             clock: root.display-clock;
@@ -2956,15 +3029,13 @@ export component CompanionWindow inherits Window {
     // ---- v0 Quack Settings Page (pure #000000 two-column Mint settings + Clock Face Gallery + Undo).
     quack-settings-page := Rectangle {
         property <bool> active: root.desk && (root.norm-page == "quack-settings" || root.norm-page == "settings");
-        property <bool> dismissing: root.desk && (root.back-dismiss-page == "quack-settings" || root.back-dismiss-page == "settings");
-        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && (root.outgoing-page == "quack-settings" || root.outgoing-page == "settings");
+        x: self.visible ? root.subscreen-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
-        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         if quack-settings-page.active || quack-settings-page.visible: QuackSettingsPage {
             width: parent.width;
@@ -3059,15 +3130,13 @@ export component CompanionWindow inherits Window {
     // ---- Pluggable Multilingual Wake Words Page (up to 4 active concurrently + Record New).
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "wake-words";
-        property <bool> dismissing: root.desk && root.back-dismiss-page == "wake-words";
-        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.outgoing-page == "wake-words";
+        x: self.visible ? root.subscreen-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
-        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         wake-words-view := QuackWakeWordsPage {
             width: parent.width;
@@ -3093,15 +3162,13 @@ export component CompanionWindow inherits Window {
     // ---- Project Quack Play Library (pure #000000, character stage OFF, 60 fps transition).
     play-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "play";
-        property <bool> dismissing: root.desk && root.back-dismiss-page == "play";
-        x: (self.active || self.dismissing) ? root.back-drag-x : 0px;
+        property <bool> dismissing: root.desk && root.outgoing-page == "play";
+        x: self.visible ? root.subscreen-x : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         background: Theme.screen-bg;
-        transform-scale: (self.active || self.dismissing) ? (1.0 - 0.03 * (root.back-drag-x / root.width)) : 1.0;
         visible: self.active || self.dismissing;
-        animate transform-scale { duration: (root.quiet-motion || root.back-dragging || root.back-snapping) ? 0ms : 220ms; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
 
         play-library := QuackPlayLibrary {
             lang: root.ui-lang;
@@ -3320,7 +3387,10 @@ export component CompanionWindow inherits Window {
     // ---- The camera: the live picture as a mirror in the column (Alfred stays on his third),
     // a countdown over it, Shoot in the middle of the band, the gallery on its left. The photo
     // just taken shows in the same frame for a moment, its line on it.
-    if root.desk && root.desk-page == "camera": Rectangle {
+    if root.subscreen-mounted("camera"): Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
+        background: Theme.screen-bg;
         PageHeader {
             x: Grid.col-x;
             y: Grid.header-y;
@@ -3368,7 +3438,10 @@ export component CompanionWindow inherits Window {
 
     // ---- One photo of the gallery: the same frame as the camera, its date as the title, Delete
     // in the middle of the band (asked first).
-    if root.desk && root.desk-page == "photo": Rectangle {
+    if root.subscreen-mounted("photo"): Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
+        background: Theme.screen-bg;
         PageHeader {
             x: Grid.col-x;
             y: Grid.header-y;
@@ -3394,7 +3467,10 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- The gallery: the photos kept, three to a row, newest first; a tap shows one whole.
-    if root.desk && root.desk-page == "photos": Rectangle {
+    if root.subscreen-mounted("photos"): Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
+        background: Theme.screen-bg;
         PageHeader {
             x: Grid.col-x;
             y: Grid.header-y;
@@ -3451,9 +3527,10 @@ export component CompanionWindow inherits Window {
 
     // ---- Conversations: grouped by session (newest session first); tap a session card to read
     // that thread cleanly, with a calm opt-in privacy history toggle instead of a bulky banner.
-    if root.chat-page-shown: chat-page := Rectangle {
-        width: parent.width;
-        height: parent.height;
+    if root.subscreen-mounted("chat"): chat-page := Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
+        background: Theme.screen-bg;
         property <length> margin: 48px;
         property <length> column-width: parent.width - 2 * self.margin;
         property <length> middle-slot: (parent.width - Grid.slot-width) / 2;
@@ -3952,11 +4029,9 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Timers and alarms: what runs and what is set; new ones by touch or by voice.
-    if root.desk && root.desk-page == "timers": timers-page := Rectangle {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: parent.height;
+    if root.subscreen-mounted("timers"): timers-page := Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         QuackPageHeader {
             title: root.t.timers-alarms;
@@ -4117,7 +4192,10 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Settings → Home Assistant: one row per check of the setup after the QR link.
-    if root.desk && root.desk-page == "ha": Rectangle {
+    if root.subscreen-mounted("ha"): Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
+        background: Theme.screen-bg;
         property <length> ha-w: min(Grid.col-width, parent.width - 48px);
         property <length> ha-x: (parent.width - self.ha-w) / 2;
         property <length> ha-band-y: parent.height - Grid.slot-height - 16px;
@@ -4194,11 +4272,9 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- The weather: native full-bleed QuackWeatherApp when ready, calm recovery shell otherwise.
-    if root.desk && root.desk-page == "weather": Rectangle {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
+    if root.subscreen-mounted("weather"): Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
         background: Theme.screen-bg;
 
         if !root.quack-weather-ready: Rectangle {
@@ -4340,7 +4416,10 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Settings → Screen: the night hours.
-    if root.desk && root.desk-page == "screen": Rectangle {
+    if root.subscreen-mounted("screen"): Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
+        background: Theme.screen-bg;
         PageHeader {
             x: Grid.col-x;
             y: Grid.header-y;
@@ -4435,7 +4514,10 @@ export component CompanionWindow inherits Window {
     // ---- Link Home Assistant (Settings → Home Assistant, or the first start without a token).
     // The code opens Home Assistant's authorisation page on the phone; once confirmed there, the
     // body gets its tokens (crates/quack/src/ha/link.rs).
-    if root.desk && root.desk-page == "setup": Rectangle {
+    if root.subscreen-mounted("setup"): Rectangle {
+        x: root.subscreen-x; y: 0px;
+        width: parent.width; height: parent.height;
+        background: Theme.screen-bg;
         property <length> setup-w: root.portrait ? (root.width - 80px) : min(820px, root.width - 96px);
         property <length> setup-x: (root.width - self.setup-w) / 2;
         Text {
@@ -4539,6 +4621,9 @@ export component CompanionWindow inherits Window {
             }
         }
     }
+
+    // A departing page must not dispatch a second action against Home.
+    if root.back-dismiss-page != "": TouchArea {}
 
     // ---- The undo chip after a timer or an alarm was removed (5 s), centered above the action band.
     if root.desk && root.undo-text != "": Rectangle {
@@ -6351,7 +6436,7 @@ export component CompanionWindow inherits Window {
         shown: root.volume-shown;
         preempted: root.brightness-shown;
         muted: root.volume-hud-muted;
-        stacked: root.voice-bar-visible;
+        stacked: root.voice-bar-visible || (root.quack-screensaver-active && root.full-voice);
         still: root.still || root.is-night || root.quack-focus-mode == "sleep";
         volume-changed(pct) => {
             root.volume-hud-changed(pct);

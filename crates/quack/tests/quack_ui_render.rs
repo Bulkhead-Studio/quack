@@ -4519,8 +4519,10 @@ fn render_bento_shell_reference_states() {
         let day = capture("saver-photo");
         Screen::set_volume_shown(w, true);
         Screen::set_state(w, "listening");
-        capture("saver-volume-voice");
-        assert_eq!(Screen::get_qa_top_push_inset(w), 176.0);
+        let wake = capture("saver-volume-voice");
+        assert_eq!(Screen::get_qa_top_push_inset(w), 64.0);
+        assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+        assert_rgb(&wake, 6, size.1 as usize - 6, [99, 215, 239]);
         Screen::set_volume_shown(w, false);
         Screen::set_state(w, "home");
         Screen::set_night(w, true, "", false);
@@ -6481,4 +6483,226 @@ fn render_mirror_loading_stage_landscape_and_portrait() {
     Screen::set_mirror_freeze(w, -1.0);
     Screen::set_mirror_chrome(w, false);
     Screen::set_mirror(w, false, "", 0, 0);
+}
+
+// ---- Photo wake, Home tile exits and shell push/pop (both orientations).
+
+#[test]
+fn photo_wake_restores_the_same_slide_and_floating_receipt_in_both_orientations() {
+    use quack::ui::ScreensaverSlideSlotView;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    w.set_still(true);
+    Screen::set_screensaver_slot(w, 0, &ScreensaverSlideSlotView {
+        image: load_fullbleed_png(&repo_root().join("crates/spike-ui/fixtures/sounds/mallard-duck.png")),
+        start_scale: 1.0,
+        end_scale: 1.0,
+        ..Default::default()
+    });
+    Screen::set_wave(w, &tapered_wave(55, 0.78));
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        for page in ["home", "quack-settings"] {
+            let capture = |name: &str| {
+                slint::platform::update_timers_and_animations();
+                render_and_save_at_size(
+                    w, &out, &format!("photo-{page}-{width}x{height}-{name}.png"), (width, height),
+                )
+            };
+            Screen::set_page(w, page);
+            Screen::set_screensaver_active(w, true);
+            let before = capture("before");
+            Screen::set_volume_shown(w, true);
+            Screen::set_state(w, "listening");
+            let wake = capture("wake");
+            assert_eq!(w.get_qa_voice_bar_height(), 0.0);
+            assert_eq!(w.get_qa_volume_hud_inset(), 64.0);
+            assert_eq!(w.get_qa_top_push_inset(), 64.0);
+            assert_rgb(&wake, 6, 65, [99, 215, 239]);
+            assert_rgb(&wake, 6, height as usize - 6, [99, 215, 239]);
+            accessible_center(w, "Stop", "Button");
+
+            Screen::set_volume_shown(w, false);
+            Screen::set_state(w, "home");
+            let after = capture("restored");
+            assert!(w.get_quack_screensaver_active());
+            assert_eq!(w.get_qa_top_push_inset(), 0.0);
+            assert!(before.as_bytes() == after.as_bytes(), "slide changed over {page}");
+            Screen::set_voice_tool_pill(w, "Light is on", true, true);
+            capture("receipt");
+            assert!(!w.get_home_receipt_surface());
+            assert!(w.get_qa_voice_tool_pill_visible());
+            Screen::set_voice_tool_pill(w, "", true, false);
+            Screen::set_state(w, "error");
+            capture("error");
+            assert!(w.get_qa_voice_error_visible());
+            assert_eq!(w.get_qa_voice_bar_height(), 112.0);
+            Screen::set_state(w, "home");
+            Screen::set_screensaver_active(w, false);
+            slint::platform::update_timers_and_animations();
+        }
+    }
+}
+
+#[test]
+fn home_tile_exits_hold_content_and_redistribute_space_in_both_orientations() {
+    use quack::ui::TimerLineView;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    let mut timer = TimerLineView {
+        id: "tea".into(), name: "Tea".into(), left: "03:00".into(),
+        detail: String::new(), remaining: 0.5, paused: false,
+    };
+    let music = MusicView { title: "Morning song".into(), ..Default::default() };
+    let tick = |ms| i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+    let has_label = |label: &str| {
+        w.qa_ui_tree().0["elements"].as_array().unwrap().iter().any(|el| el["label"] == label)
+    };
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("tiles-{width}x{height}-{name}.png"), (width, height),
+        );
+        // Measure the actual cream timer and gold switches above the dock.
+        let area = |frame: &SharedPixelBuffer<Rgba8Pixel>, rgb: [u8; 3]| {
+            frame.as_slice()[..(width * (height - 266)) as usize].iter()
+                .filter(|p| [p.r, p.g, p.b] == rgb).count()
+        };
+        let cream = [255, 249, 220];
+        let gold = [255, 218, 135];
+        w.set_still(true);
+        Screen::set_ha_configured(w, true);
+        Screen::set_music(w, Some(&music));
+        timer.left = "03:00".into();
+        Screen::set_quack_timer_rows(w, std::slice::from_ref(&timer));
+        tick(0);
+        let paired = capture("paired");
+        assert!(w.get_qa_transitions_settled());
+        w.set_still(false);
+        timer.left = "02:59".into();
+        Screen::set_quack_timer_rows(w, std::slice::from_ref(&timer));
+        tick(0);
+        Screen::set_quack_timer_rows(w, &[]);
+        assert!(!w.get_qa_transitions_settled());
+        tick(28);
+        let leaving = capture("timer-exit");
+        assert!(has_label("Tea") && has_label("02:59") && !has_label("No timers"));
+        assert!(area(&leaving, cream) > 1000 && area(&leaving, cream) < area(&paired, cream));
+        tick(240);
+        assert!(w.get_qa_transitions_settled());
+        assert!(!has_label("Open Timers"));
+
+        Screen::set_quack_timer_rows(w, std::slice::from_ref(&timer));
+        tick(240);
+        assert!(w.get_qa_transitions_settled());
+        Screen::set_music(w, None);
+        w.set_music_title("".into());
+        assert!(!w.get_qa_transitions_settled());
+        tick(28);
+        let leaving = capture("media-exit");
+        assert!(has_label("Morning song"));
+        tick(240);
+        let solo = capture("timer-solo");
+        assert!(area(&paired, cream) < area(&leaving, cream));
+        assert!(area(&leaving, cream) < area(&solo, cream));
+        assert!(!has_label("Open media player"));
+
+        Screen::set_ha_configured(w, false);
+        assert!(!w.get_qa_transitions_settled());
+        tick(28);
+        let switches = capture("switches-exit");
+        assert!(area(&switches, gold) > 1000 && area(&switches, gold) < area(&solo, gold));
+        tick(240);
+        assert!(w.get_qa_transitions_settled());
+        Screen::set_quack_timer_rows(w, &[]);
+        assert!(!w.get_qa_transitions_settled());
+        tick(28);
+        let last = capture("column-exit");
+        assert!(area(&last, cream) > 1000 && area(&last, cream) < area(&solo, cream));
+        tick(240);
+        assert!(w.get_qa_transitions_settled());
+        assert!(!has_label("Open Timers"));
+    }
+}
+
+#[test]
+fn app_push_and_back_pop_reveal_a_stationary_home_dock_in_both_orientations() {
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::on_shell_history(w, |_, direction, _| {
+        if direction == -1 { "home".into() } else { String::new() }
+    });
+    let settle = || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            slint::platform::update_timers_and_animations();
+            if w.get_qa_transitions_settled() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell failed to settle");
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    };
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        prepared.fb_window().unwrap().set_size(slint::PhysicalSize::new(width, height));
+        let capture = |name: &str| render_and_save_at_size(
+            w, &out, &format!("shell-{width}x{height}-{name}.png"), (width, height),
+        );
+        let sounds = || accessible_center(w, "Sounds", "Button");
+        let back = || accessible_center(w, "Back", "Button");
+        let dock_y = height as usize - 100;
+        w.set_still(false);
+        settle();
+        let home = capture("home");
+        assert_bento_dock(&home);
+        let dock = sounds();
+        Screen::set_page(w, "timers");
+        slint::platform::update_timers_and_animations();
+        assert!(!w.get_qa_transitions_settled());
+        let start = w.get_qa_subscreen_x();
+        assert!((start - (width as f32 * 0.28).min(280.0)).abs() < 0.5);
+        let opening = capture("push");
+        assert_rgb(&opening, 45, dock_y, [255, 218, 135]);
+        assert_eq!(sounds(), dock);
+        let incoming = back();
+        settle();
+        capture("open");
+        let (x, y) = back();
+        assert!((incoming.0 - x - start).abs() < 1.0, "header did not slide in");
+        lane_b_dispatch_tap(w.window(), x, y);
+        assert_eq!(w.get_page().as_str(), "home");
+        assert_eq!(w.get_qa_back_dismiss_page().as_str(), "timers");
+        assert!(!w.get_qa_transitions_settled());
+        std::thread::sleep(Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+        let offset = w.get_qa_subscreen_x();
+        assert!(offset > 45.0 && offset < width as f32);
+        let closing = capture("pop");
+        assert!((back().0 - x - offset).abs() < 1.0, "outgoing header detached");
+        assert_eq!(sounds(), dock);
+        let dimmed = pixel_at(&closing, 45, dock_y);
+        assert!(dimmed.r > 150 && dimmed.r < 255 && dimmed.r > dimmed.g);
+        settle();
+        assert_eq!(w.get_qa_back_dismiss_page().as_str(), "");
+        assert_eq!(w.get_qa_subscreen_x(), 0.0);
+        assert_bento_dock(&capture("returned"));
+        assert_eq!(sounds(), dock);
+
+        w.set_still(true);
+        for page in ["timers", "home"] {
+            Screen::set_page(w, page);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(w.get_qa_subscreen_x(), 0.0);
+            assert_eq!(w.get_qa_back_dismiss_page().as_str(), "");
+            assert!(w.get_qa_transitions_settled());
+        }
+    }
 }
