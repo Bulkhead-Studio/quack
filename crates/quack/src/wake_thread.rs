@@ -58,10 +58,27 @@ const WAKE_MEDIA_VOICED_MARGIN_DB: f32 = 1.5;
 /// Initial neural onset SNR margin (dB) during active external media playback before sustained
 /// low-level media bleed is observed.
 const WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB: f32 = 2.0;
-/// Stronger neural onset SNR margin (dB) above the adaptive media-bleed floor during sustained
-/// low-level media bleed so continuous `-45 dBFS` dialogue bleed stays well below 25% eval duty
-/// while `-26 dBFS` overlaid wake speech still opens `neural_speech_active()` cleanly.
-const WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB: f32 = 6.0;
+/// Moderate neural onset SNR margin (dB) above the adaptive media-bleed floor during sustained
+/// low-level media bleed (`+3.0 dB` instead of `+6.0 dB`), paired with a 3-frame (`60 ms`)
+/// consecutive onset streak so single-frame `-45 dBFS` dialogue crests stay well below 25% eval
+/// duty while AEC3-attenuated `"Hey Quack"` over `-36 dBFS` music bleed opens cleanly.
+const WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB: f32 = 3.0;
+/// Consecutive voiced frames (`3 x 20 ms = 60 ms`) above the sustained-bleed onset threshold
+/// required before opening neural dispatch during sustained media bleed, rejecting brief bleed
+/// vowel crests while admitting real foreground syllables within 60 ms.
+const WAKE_NEURAL_MEDIA_SUSTAINED_STREAK_FRAMES: u32 = 3;
+/// Bounded post-onset hangover refresh budget (ms) granted once a real foreground speech transient
+/// clears the sustained-bleed onset gate, keeping neural dispatch alive through `"Quack"` right
+/// after `"Hey"` without self-latching over continuous music bleed.
+const WAKE_NEURAL_MEDIA_REFRESH_BUDGET_MS: u32 = 220;
+/// Short hangover floor (ms) maintained while consuming [`WAKE_NEURAL_MEDIA_REFRESH_BUDGET_MS`].
+const WAKE_NEURAL_MEDIA_REFRESH_HANGOVER_MS: u32 = 200;
+/// Continuation SNR margin (dB) above `media_bleed_floor_dbfs` eligible for bounded post-onset
+/// hangover refresh during active media playback.
+const WAKE_NEURAL_MEDIA_REFRESH_MARGIN_DB: f32 = 1.5;
+/// Residual pre-AGC media bleed ceiling (`-38.0 dBFS`) below which AEC3 echo suppression is clean
+/// enough to relax stacked media bypass margins.
+const WAKE_MEDIA_LOW_BLEED_FLOOR_DBFS: f32 = -38.0;
 /// Cumulative voiced duration (ms) of low-level media bleed before tightening to
 /// [`WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB`].
 const WAKE_MEDIA_SUSTAINED_BLEED_MS: u32 = 600;
@@ -105,6 +122,8 @@ pub struct WakeVadGate {
     media_mode: bool,
     media_bleed_floor_dbfs: f32,
     media_voiced_ms: u32,
+    media_onset_streak_frames: u32,
+    media_refresh_budget_ms: u32,
 }
 
 impl WakeVadGate {
@@ -120,6 +139,8 @@ impl WakeVadGate {
             media_mode: false,
             media_bleed_floor_dbfs: WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS,
             media_voiced_ms: 0,
+            media_onset_streak_frames: 0,
+            media_refresh_budget_ms: 0,
         }
     }
 
@@ -131,6 +152,8 @@ impl WakeVadGate {
         self.neural_hangover_remaining_ms = 0;
         self.media_bleed_floor_dbfs = WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS;
         self.media_voiced_ms = 0;
+        self.media_onset_streak_frames = 0;
+        self.media_refresh_budget_ms = 0;
     }
 
     pub fn is_warmed_up(&self) -> bool {
@@ -167,6 +190,8 @@ impl WakeVadGate {
             } else {
                 self.media_bleed_floor_dbfs = WAKE_MEDIA_BLEED_FLOOR_MIN_DBFS;
                 self.media_voiced_ms = 0;
+                self.media_onset_streak_frames = 0;
+                self.media_refresh_budget_ms = 0;
             }
             self.vad.set_config(cfg);
         }
@@ -182,6 +207,8 @@ impl WakeVadGate {
             self.speech_streak_frames = 0;
             self.hangover_remaining_ms = 0;
             self.neural_hangover_remaining_ms = 0;
+            self.media_onset_streak_frames = 0;
+            self.media_refresh_budget_ms = 0;
             return false;
         }
         if external_media_playing {
@@ -208,39 +235,74 @@ impl WakeVadGate {
         }
         if update.voice_active {
             self.speech_streak_frames = self.speech_streak_frames.saturating_add(1);
+            let sustained_media_bleed =
+                external_media_playing && self.media_voiced_ms >= WAKE_MEDIA_SUSTAINED_BLEED_MS;
+            let vad_thresh = self.vad.noise_floor_dbfs()
+                + if external_media_playing {
+                    WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB
+                } else {
+                    WAKE_NEURAL_ONSET_MARGIN_DB
+                };
+            let threshold_dbfs = if external_media_playing {
+                // Keep the sustained-bleed SNR margin strictly anchored to the capped low-level
+                // `media_bleed_floor_dbfs` so loud media raising `vad.noise_floor_dbfs()` never
+                // stacks extra margin onto the higher VAD floor.
+                let bleed_margin = if sustained_media_bleed {
+                    WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB
+                } else {
+                    WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB
+                };
+                vad_thresh.max(self.media_bleed_floor_dbfs + bleed_margin)
+            } else {
+                vad_thresh
+            };
+            let frame_above_threshold =
+                frame_rms_dbfs.is_finite() && frame_rms_dbfs >= threshold_dbfs;
+            if external_media_playing && frame_above_threshold {
+                self.media_onset_streak_frames = self.media_onset_streak_frames.saturating_add(1);
+            } else {
+                self.media_onset_streak_frames = 0;
+            }
             if self.speech_streak_frames >= WAKE_VAD_MIN_STREAK_FRAMES {
                 self.hangover_remaining_ms = WAKE_VAD_HANGOVER_MS;
-                let sustained_media_bleed =
-                    external_media_playing && self.media_voiced_ms >= WAKE_MEDIA_SUSTAINED_BLEED_MS;
-                let threshold_dbfs = if external_media_playing {
-                    // Keep the elevated sustained-bleed SNR margin strictly anchored to the
-                    // capped low-level `media_bleed_floor_dbfs` so loud media raising
-                    // `vad.noise_floor_dbfs()` never stacks +6 dB onto the higher VAD floor.
-                    let vad_thresh = self.vad.noise_floor_dbfs() + WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB;
-                    let bleed_margin = if sustained_media_bleed {
-                        WAKE_NEURAL_MEDIA_SUSTAINED_ONSET_MARGIN_DB
-                    } else {
-                        WAKE_NEURAL_MEDIA_ONSET_MARGIN_DB
-                    };
-                    vad_thresh.max(self.media_bleed_floor_dbfs + bleed_margin)
-                } else {
-                    self.vad.noise_floor_dbfs() + WAKE_NEURAL_ONSET_MARGIN_DB
-                };
                 let neural_hangover_ms = if external_media_playing {
                     WAKE_NEURAL_MEDIA_HANGOVER_MS
                 } else {
                     WAKE_NEURAL_HANGOVER_MS
                 };
-                let onset_energy_ok = frame_rms_dbfs.is_finite() && frame_rms_dbfs >= threshold_dbfs;
-                // During external media playback, require fresh onset energy above the floor
-                // rather than unconditionally refreshing hangover, preventing self-latching over
-                // continuous low-level dialogue bleed.
-                let rearm_neural = if external_media_playing {
-                    onset_energy_ok
+                let onset_energy_ok = if sustained_media_bleed {
+                    self.media_onset_streak_frames >= WAKE_NEURAL_MEDIA_SUSTAINED_STREAK_FRAMES
                 } else {
-                    self.neural_hangover_remaining_ms > 0 || onset_energy_ok
+                    frame_above_threshold
                 };
-                if rearm_neural {
+                if external_media_playing {
+                    // During external media playback, require confirmed foreground onset energy
+                    // above the bleed floor, then allow a bounded post-onset hangover refresh
+                    // (`<= 220 ms`) while voiced continuation stays above the bleed floor so the
+                    // second syllable (`"Quack"`) isn't cut off without self-latching on music.
+                    let refresh_threshold_dbfs = vad_thresh
+                        .max(self.media_bleed_floor_dbfs + WAKE_NEURAL_MEDIA_REFRESH_MARGIN_DB);
+                    let refresh_ok = self.neural_hangover_remaining_ms > 0
+                        && self.media_refresh_budget_ms > 0
+                        && frame_rms_dbfs.is_finite()
+                        && frame_rms_dbfs >= refresh_threshold_dbfs;
+                    if onset_energy_ok {
+                        self.neural_hangover_remaining_ms = neural_hangover_ms;
+                        self.media_refresh_budget_ms = WAKE_NEURAL_MEDIA_REFRESH_BUDGET_MS;
+                    } else if refresh_ok {
+                        self.neural_hangover_remaining_ms = self
+                            .neural_hangover_remaining_ms
+                            .max(WAKE_NEURAL_MEDIA_REFRESH_HANGOVER_MS);
+                        self.media_refresh_budget_ms =
+                            self.media_refresh_budget_ms.saturating_sub(frame_ms);
+                    } else {
+                        self.neural_hangover_remaining_ms =
+                            self.neural_hangover_remaining_ms.saturating_sub(frame_ms);
+                        if self.neural_hangover_remaining_ms == 0 {
+                            self.media_refresh_budget_ms = 0;
+                        }
+                    }
+                } else if self.neural_hangover_remaining_ms > 0 || onset_energy_ok {
                     self.neural_hangover_remaining_ms = neural_hangover_ms;
                 } else {
                     self.neural_hangover_remaining_ms =
@@ -250,12 +312,19 @@ impl WakeVadGate {
                 self.hangover_remaining_ms = self.hangover_remaining_ms.saturating_sub(frame_ms);
                 self.neural_hangover_remaining_ms =
                     self.neural_hangover_remaining_ms.saturating_sub(frame_ms);
+                if self.neural_hangover_remaining_ms == 0 {
+                    self.media_refresh_budget_ms = 0;
+                }
             }
         } else {
             self.speech_streak_frames = 0;
+            self.media_onset_streak_frames = 0;
             self.hangover_remaining_ms = self.hangover_remaining_ms.saturating_sub(frame_ms);
             self.neural_hangover_remaining_ms =
                 self.neural_hangover_remaining_ms.saturating_sub(frame_ms);
+            if self.neural_hangover_remaining_ms == 0 {
+                self.media_refresh_budget_ms = 0;
+            }
         }
         self.is_open()
     }
@@ -282,6 +351,13 @@ impl WakeVadGate {
 
     pub fn noise_floor_dbfs(&self) -> f32 {
         self.vad.noise_floor_dbfs()
+    }
+
+    /// Effective pre-AGC residual media-bleed floor (dBFS): takes the maximum of the low-level
+    /// media-bleed tracker and the adaptive VAD noise floor so loud playback never appears
+    /// artificially quiet before the bleed tracker converges.
+    pub fn effective_media_bleed_dbfs(&self) -> f32 {
+        self.media_bleed_floor_dbfs.max(self.vad.noise_floor_dbfs())
     }
 }
 
@@ -726,16 +802,24 @@ impl IntoWakeFrame for WakeCaptureFrame {
 /// High-confidence `microWakeWord` bypass for far-field quiet-room speech (e.g. `-46 dBFS`) when
 /// PCAN + CNN strongly cleared a real production cutoff (`threshold >= 0.50`), while keeping
 /// ultra-low debug/test cutoffs (`0.01`) and digital silence blocked behind `WakeVadGate`.
-/// When external media (AirPlay/Music/YouTube) is playing, require an even stricter `+0.08`
-/// margin and `-48.0 dBFS` energy floor to suppress media-bleed false wakes.
-fn high_confidence_mww_bypass_with_media(
+/// When external media (AirPlay/Music/YouTube) is playing, require `+0.08` and `-48.0 dBFS` by
+/// default, or a calibrated `+0.06` and `-50.0 dBFS` when AEC3 already suppresses residual bleed
+/// below [`WAKE_MEDIA_LOW_BLEED_FLOOR_DBFS`] (`-38 dBFS`).
+fn high_confidence_mww_bypass_for_media_bleed(
     score: f32,
     threshold: f32,
     rms_dbfs: f32,
     external_media_playing: bool,
+    media_bleed_floor_dbfs: f32,
 ) -> bool {
     let (margin, min_rms_dbfs) = if external_media_playing {
-        (0.08, -48.0)
+        if media_bleed_floor_dbfs.is_finite()
+            && media_bleed_floor_dbfs < WAKE_MEDIA_LOW_BLEED_FLOOR_DBFS
+        {
+            (0.06, -50.0)
+        } else {
+            (0.08, -48.0)
+        }
     } else {
         (0.04, -52.0)
     };
@@ -743,6 +827,22 @@ fn high_confidence_mww_bypass_with_media(
         && score >= threshold + margin
         && rms_dbfs.is_finite()
         && rms_dbfs >= min_rms_dbfs
+}
+
+#[cfg(test)]
+fn high_confidence_mww_bypass_with_media(
+    score: f32,
+    threshold: f32,
+    rms_dbfs: f32,
+    external_media_playing: bool,
+) -> bool {
+    high_confidence_mww_bypass_for_media_bleed(
+        score,
+        threshold,
+        rms_dbfs,
+        external_media_playing,
+        0.0,
+    )
 }
 
 #[cfg(test)]
@@ -1118,11 +1218,12 @@ pub fn spawn(
                         match result {
                             Ok(Some(det))
                                 if !wake_vad_open
-                                    && !high_confidence_mww_bypass_with_media(
+                                    && !high_confidence_mww_bypass_for_media_bleed(
                                         det.probability,
                                         d.cutoff(),
                                         utterance_rms_dbfs,
-                                        mic.external_media_playing(),
+                                        ext_media,
+                                        wake_vad.effective_media_bleed_dbfs(),
                                     ) =>
                             {
                                 d.cancel_last_refractory();
@@ -1198,11 +1299,12 @@ pub fn spawn(
                                 }
                                 Ok(Some(det))
                                     if !wake_vad_open
-                                        && !high_confidence_mww_bypass_with_media(
+                                        && !high_confidence_mww_bypass_for_media_bleed(
                                             det.probability,
                                             d.cutoff(),
                                             utterance_rms_dbfs,
-                                            mic.external_media_playing(),
+                                            ext_media,
+                                            wake_vad.effective_media_bleed_dbfs(),
                                         ) =>
                                 {
                                     d.cancel_last_refractory();
@@ -1916,7 +2018,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         MicMode::Wake => {
                             stream_audio_ms = None;
                             let Some(m) = &mut manager else { continue };
+                            let media_bleed_dbfs = wake_vad.effective_media_bleed_dbfs();
                             m.set_media_playing(external_media_playing);
+                            m.set_media_bleed_dbfs(media_bleed_dbfs);
                             m.set_speech_active(neural_speech_active);
                             let result = m.feed_with_taps(&frame.samples, &wake_samples);
                             let cur_stats = m.stats();
@@ -1936,11 +2040,12 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 Ok(Some(det))
                                     if det.engine == wakeword::WakeEngineKind::MicroWakeWord
                                         && !wake_vad_open
-                                        && !high_confidence_mww_bypass_with_media(
+                                        && !high_confidence_mww_bypass_for_media_bleed(
                                             det.score,
                                             det.threshold,
                                             utterance_rms_dbfs,
                                             external_media_playing,
+                                            media_bleed_dbfs,
                                         ) =>
                                 {
                                     m.cancel_last_refractory();
@@ -1999,7 +2104,9 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             stream_audio_ms = Some(elapsed_ms);
                             let mut rewake = None;
                             if let Some(m) = &mut manager {
+                                let media_bleed_dbfs = wake_vad.effective_media_bleed_dbfs();
                                 m.set_media_playing(external_media_playing);
+                                m.set_media_bleed_dbfs(media_bleed_dbfs);
                                 // Suppress neural WhisperWake ONNX dispatch during active Stream
                                 // turns to prevent mid-turn chatter re-wakes and unnecessary CPU.
                                 m.set_speech_active(false);
@@ -2025,11 +2132,12 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     Ok(Some(det))
                                         if det.engine == wakeword::WakeEngineKind::MicroWakeWord
                                             && !wake_vad_open
-                                            && !high_confidence_mww_bypass_with_media(
+                                            && !high_confidence_mww_bypass_for_media_bleed(
                                                 det.score,
                                                 det.threshold,
                                                 utterance_rms_dbfs,
                                                 external_media_playing,
+                                                media_bleed_dbfs,
                                             ) =>
                                     {
                                         m.cancel_last_refractory();
@@ -4517,5 +4625,140 @@ mod tests {
             dur_ms >= 224,
             "media barge-in must require >= 7/8 Silero support windows (>= 224 ms) plus sustained pre-AGC speech, got {dur_ms} ms"
         );
+    }
+
+    #[test]
+    fn wake_vad_gate_admits_foreground_speech_over_36dbfs_music_bleed_with_160ms_dip() {
+        let speech = load_speech_fixture();
+        // Use the longest contiguous voiced run (`> -26 dBFS`, >= 340 ms) so each syllable has
+        // zero splice artifacts, normalizing each 20 ms frame to an exact target RMS.
+        let all_frames: Vec<&[i16]> = speech.chunks_exact(audio::FRAME_SAMPLES).collect();
+        let (mut best_start, mut best_len) = (0usize, 0usize);
+        let (mut cur_start, mut cur_len) = (0usize, 0usize);
+        for (idx, w) in all_frames.iter().enumerate() {
+            if audio::Level::of(w).rms_dbfs > -26.0 {
+                if cur_len == 0 {
+                    cur_start = idx;
+                }
+                cur_len += 1;
+                if cur_len > best_len {
+                    best_start = cur_start;
+                    best_len = cur_len;
+                }
+            } else {
+                cur_len = 0;
+            }
+        }
+        assert!(
+            best_len >= 15,
+            "expected >= 300 ms contiguous voiced run in speech fixture, got {} ms",
+            best_len * 20
+        );
+        let active_frames = &all_frames[best_start..best_start + best_len];
+        let scale_frame = |frame: &[i16], target_dbfs: f64| -> Vec<i16> {
+            let sq_sum: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            let cur_rms = (sq_sum / frame.len().max(1) as f64).sqrt().max(1.0);
+            let target_rms = 10.0f64.powf(target_dbfs / 20.0) * 32768.0;
+            let gain = target_rms / cur_rms;
+            frame
+                .iter()
+                .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+
+        let mut gate = WakeVadGate::new();
+        // 1. 1.6 s (80 frames) of steady -36.5 dBFS voiced music bleed establishes sustained bleed
+        //    (`media_voiced_ms >= 600 ms`, `media_bleed_floor_dbfs` near -36.5 dBFS).
+        for i in 0..80 {
+            let chunk = scale_frame(active_frames[i % active_frames.len()], -36.5);
+            let _ = gate.feed_with_media(&chunk, true);
+        }
+        assert!(
+            gate.media_voiced_ms >= WAKE_MEDIA_SUSTAINED_BLEED_MS,
+            "expected sustained media bleed >= {} ms, got {} ms",
+            WAKE_MEDIA_SUSTAINED_BLEED_MS,
+            gate.media_voiced_ms
+        );
+
+        // 2. Next 2.0 s (100 frames) of pure steady -36.5 dBFS music bleed WITHOUT any foreground
+        //    speech jump must stay suppressed (0 neural-active frames after warmup/hangover).
+        let mut steady_neural_frames = 0usize;
+        for i in 0..100 {
+            let chunk = scale_frame(active_frames[(80 + i) % active_frames.len()], -36.5);
+            let _ = gate.feed_with_media(&chunk, true);
+            if gate.neural_speech_active() {
+                steady_neural_frames += 1;
+            }
+        }
+        assert_eq!(
+            steady_neural_frames, 0,
+            "steady -36.5 dBFS music bleed without foreground jump must keep neural dispatch closed"
+        );
+
+        // 3. Foreground "Hey" (260 ms = 13 contiguous frames at -32.0 dBFS, +4.5 dB over -36.5 dBFS
+        //    bleed — previously choked by the old +6.0 dB threshold) opens neural dispatch!
+        let mut hey_neural = 0usize;
+        for frame in &active_frames[..13] {
+            let chunk = scale_frame(frame, -32.0);
+            let _ = gate.feed_with_media(&chunk, true);
+            if gate.neural_speech_active() {
+                hey_neural += 1;
+            }
+        }
+        assert!(
+            hey_neural >= 8,
+            "foreground 'Hey' (+4.5 dB over -36.5 dBFS bleed) must open neural dispatch cleanly, got {hey_neural}/13"
+        );
+
+        // 4. 160 ms AEC3 inter-syllable dip (8 frames back at -36.5 dBFS bleed) stays open!
+        let mut dip_open = 0usize;
+        for i in 0..8 {
+            let chunk = scale_frame(active_frames[i % active_frames.len()], -36.5);
+            let _ = gate.feed_with_media(&chunk, true);
+            if gate.neural_speech_active() {
+                dip_open += 1;
+            }
+        }
+        assert_eq!(
+            dip_open, 8,
+            "160 ms AEC3 inter-syllable dip must keep neural_speech_active open across all 8 frames"
+        );
+
+        // 5. Softer foreground "Quack" (300 ms = 15 contiguous frames at -34.2 dBFS, +2.3 dB over
+        //    bleed) stays admitted via bounded post-onset hangover refresh.
+        let mut quack_open = 0usize;
+        for frame in &active_frames[..15] {
+            let chunk = scale_frame(frame, -34.2);
+            let _ = gate.feed_with_media(&chunk, true);
+            if gate.neural_speech_active() {
+                quack_open += 1;
+            }
+        }
+        assert!(
+            quack_open >= 12,
+            "foreground 'Quack' (+2.3 dB over bleed after 160 ms dip) must remain admitted via bounded refresh, got {quack_open}/15"
+        );
+
+        // 6. Returning to pure -36.5 dBFS bleed expires neural_speech_active cleanly (no self-latch).
+        for i in 0..20 {
+            let chunk = scale_frame(active_frames[i % active_frames.len()], -36.5);
+            let _ = gate.feed_with_media(&chunk, true);
+        }
+        assert!(
+            !gate.neural_speech_active(),
+            "returning to pure -36.5 dBFS bleed must close neural_speech_active without self-latching"
+        );
+
+        // 7. Low-bleed MWW bypass calibration: when residual bleed is < -38 dBFS, relax (+0.08, -48)
+        //    to (+0.06, -50) while keeping loud bleed (>= -38 dBFS) at strict (+0.08, -48).
+        assert!(high_confidence_mww_bypass_for_media_bleed(
+            0.87, 0.80, -49.0, true, -44.0
+        ));
+        assert!(!high_confidence_mww_bypass_for_media_bleed(
+            0.87, 0.80, -49.0, true, -34.0
+        ));
+        assert!(!high_confidence_mww_bypass_for_media_bleed(
+            0.85, 0.80, -49.0, true, -44.0
+        ));
     }
 }

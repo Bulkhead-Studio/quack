@@ -20,7 +20,14 @@ const FLOOR_DBFS: f32 = -39.0;
 const FLOOR_MARGIN_DB: f32 = 8.0;
 const NOISY_ROOM_GATE_DBFS: f32 = -32.;
 const PEAK_MARGIN_DB: f32 = 10.;
-const RESET_SAMPLES: usize = 40 * 16;
+/// Sustained below-gate silence (`80 ms` = four 20 ms capture frames) required to hard-reset
+/// noisy-room interruption evidence: survives `40–60 ms` mid-word AEC3 double-talk dips while
+/// still resetting cleanly inside `120 ms` gaps between separate short transients.
+const RESET_SAMPLES: usize = 80 * 16;
+const NOISY_TTS_MIN_SUPPORT_WINDOWS: u32 = 6;
+const MEDIA_MIN_SUPPORT_WINDOWS: u32 = 7;
+const NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS: u32 = 5;
+const NOISY_CORROBORATED_MIN_SUSTAINED_MS: u32 = 208;
 const FOLLOWUP_FLOOR_DBFS: f32 = -45.0;
 const FOLLOWUP_MARGIN_DB: f32 = 4.5;
 pub const MIN_SPEECH_MS: u32 = 6 * WINDOW_MS;
@@ -60,6 +67,7 @@ pub(crate) fn phrase_frames(voiced: impl DoubleEndedIterator<Item = bool>) -> us
 struct Evidence {
     streak: u32,
     support: u8,
+    high_conf: u8,
     near: u8,
     periodic: u8,
     gap: u8,
@@ -130,6 +138,7 @@ impl Evidence {
             MIN_CONFIDENCE
         };
         self.voiced = probability >= min_conf && above_floor;
+        self.high_conf = (self.high_conf << 1) | u8::from(self.voiced);
         // In quiet-room post-media follow-up mode (zero speaker echo tail), bridge a brief
         // plosive stop consonant inside a short command (e.g. English "Again!" [uh - /g/ - gain]
         // with <= 64 ms gap after >= 64 ms, or Hebrew "עוד פעם!" with <= 96 ms gap after
@@ -172,6 +181,29 @@ impl Evidence {
             && base.sustained_speech_ms >= 160
             && ((harmonic >= 3 && supported >= 3 && base.barge_in_streak_ms >= 80)
                 || (harmonic >= 4 && supported >= 2 && base.barge_in_streak_ms >= 48))
+    }
+
+    /// Six high-confidence (`>= MIN_CONFIDENCE`) above-floor windows within the last 8 windows
+    /// (`256 ms`), ending on a voiced window: bridges up to a `64 ms` (2-window) mid-word AEC3
+    /// double-talk dip while remaining mathematically impossible for `< 192 ms` transients
+    /// (`<= 5` windows) or pauses `>= 96 ms` (`>= 3` silent windows).
+    fn bridged_high_conf(&self) -> bool {
+        self.voiced && self.high_conf.count_ones() >= NOISY_TTS_MIN_SUPPORT_WINDOWS
+    }
+
+    /// Strong near-field harmonic rescue for noisy-room TTS barge-in when an AEC3 echo-boundary
+    /// dip drops 1–2 Silero windows below `MIN_CONFIDENCE`. Requires `>= 208 ms` sustained
+    /// first-stage speech (excluding `<= 160 ms` transients), `>= 3` near-field windows, `>= 3`
+    /// periodic windows, `>= 5/8` above-floor Silero support windows ending on speech, and
+    /// high-confidence Silero agreement so steady kitchen noise and self-echo stay rejected.
+    fn noisy_corroborated(&self, base: VadFrameUpdate, peak_prob: f32) -> bool {
+        self.corroborated(base)
+            && base.sustained_speech_ms >= NOISY_CORROBORATED_MIN_SUSTAINED_MS
+            && self.near.count_ones() >= 3
+            && self.periodic.count_ones() >= 3
+            && (self.support & 1 != 0)
+            && self.support.count_ones() >= NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS
+            && (self.voiced || peak_prob >= MIN_CONFIDENCE || self.high_conf.count_ones() >= 2)
     }
 }
 
@@ -237,13 +269,15 @@ impl Stream {
                     self.evidence.periodic =
                         (self.evidence.periodic << 1 | u8::from(voiced)) & 0b1_1111;
                 }
-                update.barge_in_triggered |= self.evidence.observe_mode(
+                let observed = self.evidence.observe_mode(
                     probability,
                     rms,
                     gate,
                     min_speech_ms,
                     quiet_followup,
                 );
+                update.barge_in_triggered |=
+                    observed || (tts_harmonic && self.evidence.bridged_high_conf());
                 update.peak_prob = update.peak_prob.max(probability);
             }
         }
@@ -416,8 +450,10 @@ impl RoomVad {
             ) {
                 if playback_guards && noisy_room {
                     // Observe the 20 ms capture boundary as well as the
-                    // overlapping 32 ms model windows. Residual room noise
-                    // between syllables must not replay earlier votes.
+                    // overlapping 32 ms model windows. Brief 40-60 ms mid-word
+                    // AEC3 dips survive without wiping evidence; sustained
+                    // >= 80 ms silence below gate hard-resets before separate
+                    // short transients can merge.
                     let gate = floor.max(stream.recent_peak - PEAK_MARGIN_DB);
                     verified.barge_in_threshold_dbfs = Some(gate);
                     if Level::of(samples).rms_dbfs < gate {
@@ -425,6 +461,7 @@ impl RoomVad {
                         if stream.below_gate >= RESET_SAMPLES {
                             stream.evidence = Evidence::default();
                             verified.barge_in_streak_ms = 0;
+                            verified.barge_in_triggered = false;
                         }
                     } else {
                         stream.below_gate = 0;
@@ -435,18 +472,42 @@ impl RoomVad {
                     verified.followup_speech_triggered =
                         stream.evidence.streak >= self.extension_ms;
                     verified.barge_in_triggered = false;
-                } else if matches!(mode, RefineMode::Armed { tts: true })
-                    && stream.evidence.corroborated(update)
-                {
-                    verified.barge_in_triggered = true;
-                    verified.barge_in_streak_ms =
-                        verified.barge_in_streak_ms.max(update.sustained_speech_ms);
-                }
-                // Media barge-in and loud-room TTS require >= 7/8 (224 ms) above-floor
-                // model votes in the current 256 ms, including the latest completed window.
-                let votes = stream.evidence.support;
-                if !followup && (noisy_room || matches!(mode, RefineMode::MediaBargeIn)) {
-                    verified.barge_in_triggered &= votes & 1 != 0 && votes.count_ones() >= 7;
+                } else if matches!(mode, RefineMode::Armed { tts: true }) {
+                    if verified.barge_in_triggered && stream.evidence.bridged_high_conf() {
+                        verified.barge_in_streak_ms = verified
+                            .barge_in_streak_ms
+                            .max(stream.evidence.high_conf.count_ones() * WINDOW_MS);
+                    }
+                    if noisy_room {
+                        // Loud-room TTS requires >= 6/8 (192 ms, matching MIN_SPEECH_MS)
+                        // above-floor Silero support windows ending on speech, or a strict
+                        // near-field harmonic corroborated rescue across AEC3 phase dips.
+                        let votes = stream.evidence.support;
+                        let support_ok = votes & 1 != 0
+                            && votes.count_ones() >= NOISY_TTS_MIN_SUPPORT_WINDOWS;
+                        let corroborated_rescue =
+                            stream.evidence.noisy_corroborated(update, verified.peak_prob);
+                        verified.barge_in_triggered =
+                            (verified.barge_in_triggered && support_ok) || corroborated_rescue;
+                        if corroborated_rescue {
+                            verified.barge_in_streak_ms =
+                                verified.barge_in_streak_ms.max(update.sustained_speech_ms);
+                        }
+                    } else if stream.evidence.corroborated(update) {
+                        verified.barge_in_triggered = true;
+                        verified.barge_in_streak_ms =
+                            verified.barge_in_streak_ms.max(update.sustained_speech_ms);
+                    }
+                } else if matches!(mode, RefineMode::MediaBargeIn) {
+                    // Media barge-in keeps the stricter >= 7/8 (224 ms) above-floor model
+                    // vote bar and omits TTS harmonic rescue so periodic SFX never self-barge.
+                    let votes = stream.evidence.support;
+                    verified.barge_in_triggered &=
+                        votes & 1 != 0 && votes.count_ones() >= MEDIA_MIN_SUPPORT_WINDOWS;
+                } else if noisy_room {
+                    let votes = stream.evidence.support;
+                    verified.barge_in_triggered &=
+                        votes & 1 != 0 && votes.count_ones() >= NOISY_TTS_MIN_SUPPORT_WINDOWS;
                 }
                 return verified;
             }
@@ -726,6 +787,69 @@ mod tests {
             grunt.observe_mode(p, -24.0, -45.0, MIN_SPEECH_MS, true);
         }
         assert_eq!(grunt.streak, 0);
+    }
+
+    #[test]
+    fn noisy_room_bridged_high_conf_and_corroborated_rescue_reject_140ms_transients_and_noise() {
+        // 1. 4 high-conf windows (128 ms) + 2 dipped AEC3 windows (64 ms) + 2 high-conf windows
+        //    (64 ms) reaches 6/8 high-confidence windows (`bridged_high_conf == true`) in 256 ms.
+        let mut e = Evidence::default();
+        for _ in 0..4 {
+            assert!(!e.observe(0.96, -18.0, -26.0, MIN_SPEECH_MS));
+            assert!(!e.bridged_high_conf());
+        }
+        for _ in 0..2 {
+            assert!(!e.observe(0.20, -34.0, -26.0, MIN_SPEECH_MS));
+            assert!(!e.bridged_high_conf());
+        }
+        assert!(!e.observe(0.96, -18.0, -26.0, MIN_SPEECH_MS));
+        assert!(!e.bridged_high_conf());
+        assert!(!e.observe(0.96, -18.0, -26.0, MIN_SPEECH_MS));
+        assert!(e.bridged_high_conf());
+
+        // 2. A >= 96 ms (3-window) pause between two <= 160 ms bursts can NEVER satisfy 6/8.
+        let mut split = Evidence::default();
+        for _ in 0..4 {
+            split.observe(0.96, -18.0, -26.0, MIN_SPEECH_MS);
+        }
+        for _ in 0..3 {
+            split.observe(0.10, -34.0, -26.0, MIN_SPEECH_MS);
+            assert!(!split.bridged_high_conf());
+        }
+        for _ in 0..4 {
+            split.observe(0.96, -18.0, -26.0, MIN_SPEECH_MS);
+            assert!(!split.bridged_high_conf());
+        }
+
+        // 3. Noisy-room corroborated rescue requires >= 208 ms sustained first-stage speech,
+        //    >= 3 near windows, >= 3 periodic windows, and >= 5/8 support windows ending voiced.
+        let mut rescued = Evidence {
+            periodic: 0b1_0111,
+            ..Default::default()
+        };
+        for p in [0.95, 0.94, 0.40, 0.80, 0.78, 0.84] {
+            rescued.observe(p, -18.0, -26.0, MIN_SPEECH_MS);
+        }
+        assert_eq!(rescued.support.count_ones(), 5);
+        assert_eq!(rescued.high_conf.count_ones(), 2);
+        let sustained = VadFrameUpdate {
+            peak_prob: 0.95,
+            sustained_speech_ms: 208,
+            barge_in_streak_ms: 96,
+            ..Default::default()
+        };
+        assert!(rescued.noisy_corroborated(sustained, 0.84));
+        // 140-160 ms transient burst (< 208 ms sustained) MUST be rejected.
+        assert!(!rescued.noisy_corroborated(
+            VadFrameUpdate {
+                sustained_speech_ms: 176,
+                ..sustained
+            },
+            0.95
+        ));
+        // Distant/echo audio (not near-field >= -22 dBFS) MUST be rejected.
+        rescued.near = 0;
+        assert!(!rescued.noisy_corroborated(sustained, 0.95));
     }
 }
 

@@ -29,6 +29,16 @@ pub const MAX_ACTIVE_WAKE_WORDS: usize = 4;
 /// (backed by `WakeVadGate` + pre-AGC media SNR gate) without deafening genuine `"stop"` commands
 /// scoring `0.84–0.86` under playback.
 pub const MWW_MEDIA_CUTOFF_BOOST: f32 = 0.04;
+/// Reduced `microWakeWord` media cutoff boost when AEC3 already suppresses residual speaker bleed
+/// below [`MWW_MEDIA_LOW_BLEED_DBFS`] (`-38 dBFS`), preventing stacked penalties from deafening
+/// genuine AEC3-attenuated speech while keeping full [`MWW_MEDIA_CUTOFF_BOOST`] (`+0.04`) under
+/// louder or unmeasured residual bleed.
+pub const MWW_MEDIA_LOW_BLEED_CUTOFF_BOOST: f32 = 0.02;
+/// Residual pre-AGC media bleed ceiling (`-38.0 dBFS`) below which AEC3 echo suppression is clean
+/// enough to relax stacked media threshold boosts.
+pub const MWW_MEDIA_LOW_BLEED_DBFS: f32 = -38.0;
+/// Hysteresis exit ceiling (`-36.0 dBFS`) preventing cutoff chatter around `-38.0 dBFS`.
+const MWW_MEDIA_LOW_BLEED_EXIT_DBFS: f32 = -36.0;
 /// Ceiling for the `microWakeWord` media-bleed cutoff boost (existing cutoffs already above
 /// this ceiling are preserved without relaxation).
 pub const MWW_MEDIA_CUTOFF_CAP: f32 = 0.96;
@@ -181,6 +191,9 @@ pub trait WakeDetectorGroup: Send {
     /// Optional notification of whether external media playback is active so wake/stop
     /// engines can tighten thresholds against speaker bleed.
     fn set_media_playing(&mut self, _playing: bool) {}
+    /// Optional live pre-AGC residual media-bleed floor (dBFS) so wake engines avoid stacking
+    /// full media threshold penalties when AEC3 already suppresses speaker bleed below `-38 dBFS`.
+    fn set_media_bleed_dbfs(&mut self, _bleed_dbfs: f32) {}
     /// Optional voice-activity hint (`true` while room speech is active) so async VAD-gated
     /// engines stay at `0.0%` CPU during silence.
     fn set_speech_active(&mut self, _active: bool) {}
@@ -236,9 +249,26 @@ pub fn mww_effective_cutoff(
     sensitivity: WakeSensitivityLevel,
     media_playing: bool,
 ) -> f32 {
+    mww_effective_cutoff_with_bleed(base_cutoff, sensitivity, media_playing, false)
+}
+
+/// Computes the effective `microWakeWord` sliding-window cutoff, using the reduced
+/// [`MWW_MEDIA_LOW_BLEED_CUTOFF_BOOST`] (`+0.02`) when `media_playing` is `true` and
+/// `low_media_bleed` confirms AEC3 residual bleed is already below [`MWW_MEDIA_LOW_BLEED_DBFS`].
+pub fn mww_effective_cutoff_with_bleed(
+    base_cutoff: f32,
+    sensitivity: WakeSensitivityLevel,
+    media_playing: bool,
+    low_media_bleed: bool,
+) -> f32 {
     let sens_cutoff = sensitivity.mww_cutoff(base_cutoff);
     if media_playing {
-        (sens_cutoff + MWW_MEDIA_CUTOFF_BOOST)
+        let boost = if low_media_bleed {
+            MWW_MEDIA_LOW_BLEED_CUTOFF_BOOST
+        } else {
+            MWW_MEDIA_CUTOFF_BOOST
+        };
+        (sens_cutoff + boost)
             .min(MWW_MEDIA_CUTOFF_CAP)
             .max(sens_cutoff)
     } else {
@@ -253,6 +283,7 @@ struct MwwModelSlot {
     base_cutoff: f32,
     sensitivity: WakeSensitivityLevel,
     media_playing: bool,
+    low_media_bleed: bool,
     cutoff: f32,
     arena_size: usize,
     arena_used: usize,
@@ -342,6 +373,7 @@ impl MwwModelSlot {
             base_cutoff,
             sensitivity,
             media_playing,
+            low_media_bleed: false,
             cutoff,
             arena_size: size,
             arena_used,
@@ -350,7 +382,12 @@ impl MwwModelSlot {
     }
 
     fn recompute_cutoff(&mut self) {
-        let next = mww_effective_cutoff(self.base_cutoff, self.sensitivity, self.media_playing);
+        let next = mww_effective_cutoff_with_bleed(
+            self.base_cutoff,
+            self.sensitivity,
+            self.media_playing,
+            self.low_media_bleed,
+        );
         if (next - self.cutoff).abs() > f32::EPSILON {
             self.rules.window.set_cutoff(next);
             self.cutoff = next;
@@ -367,7 +404,26 @@ impl MwwModelSlot {
     fn set_media_playing(&mut self, playing: bool) {
         if self.media_playing != playing {
             self.media_playing = playing;
+            if !playing {
+                self.low_media_bleed = false;
+            }
             self.recompute_cutoff();
+        }
+    }
+
+    fn set_media_bleed_dbfs(&mut self, bleed_dbfs: f32) {
+        let next = if !bleed_dbfs.is_finite() {
+            false
+        } else if self.low_media_bleed {
+            bleed_dbfs <= MWW_MEDIA_LOW_BLEED_EXIT_DBFS
+        } else {
+            bleed_dbfs < MWW_MEDIA_LOW_BLEED_DBFS
+        };
+        if self.low_media_bleed != next {
+            self.low_media_bleed = next;
+            if self.media_playing {
+                self.recompute_cutoff();
+            }
         }
     }
 
@@ -589,6 +645,14 @@ impl WakeDetectorGroup for MicroWakeWordGroup {
         for bucket in &mut self.buckets {
             for slot in &mut bucket.slots {
                 slot.set_media_playing(playing);
+            }
+        }
+    }
+
+    fn set_media_bleed_dbfs(&mut self, bleed_dbfs: f32) {
+        for bucket in &mut self.buckets {
+            for slot in &mut bucket.slots {
+                slot.set_media_bleed_dbfs(bleed_dbfs);
             }
         }
     }
@@ -855,6 +919,12 @@ impl WakeManager {
     pub fn set_media_playing(&mut self, playing: bool) {
         for g in &mut self.groups {
             g.set_media_playing(playing);
+        }
+    }
+
+    pub fn set_media_bleed_dbfs(&mut self, bleed_dbfs: f32) {
+        for g in &mut self.groups {
+            g.set_media_bleed_dbfs(bleed_dbfs);
         }
     }
 
@@ -1754,5 +1824,43 @@ mod tests {
                 "idempotent set_media_playing(true) must not clear near-miss tracking"
             );
         }
+    }
+
+    #[test]
+    fn mww_media_low_bleed_relaxes_stacked_boost_with_hysteresis() {
+        let root = fixture_root();
+        let stop_path = root.join("../../wakewords/en/stop.json");
+        assert!(stop_path.is_file(), "missing {}", stop_path.display());
+
+        let spec = WakeSlotSpec {
+            meta: inspect_mww_manifest(&stop_path, true).unwrap(),
+            detector_cfg: DetectorConfig {
+                cooloff: Duration::ZERO,
+                refractory: Duration::ZERO,
+                ..DetectorConfig::default()
+            },
+            sensitivity: WakeSensitivityLevel::Normal,
+        };
+        let mut group = MicroWakeWordGroup::new(&[spec]).unwrap();
+        let cutoff = |g: &MicroWakeWordGroup| g.slot_cutoffs()[0].1;
+
+        group.set_media_playing(true);
+        assert!((cutoff(&group) - (0.80 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5);
+
+        // Residual bleed below -38 dBFS relaxes boost to +0.02.
+        group.set_media_bleed_dbfs(-44.0);
+        assert!((cutoff(&group) - (0.80 + MWW_MEDIA_LOW_BLEED_CUTOFF_BOOST)).abs() < 1e-5);
+
+        // Hysteresis holds low-bleed boost across -37.0 dBFS (<= -36.0 exit ceiling).
+        group.set_media_bleed_dbfs(-37.0);
+        assert!((cutoff(&group) - (0.80 + MWW_MEDIA_LOW_BLEED_CUTOFF_BOOST)).abs() < 1e-5);
+
+        // Louder residual bleed (> -36.0 dBFS) restores full +0.04 media boost.
+        group.set_media_bleed_dbfs(-35.0);
+        assert!((cutoff(&group) - (0.80 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5);
+
+        // Stopping media restores exact quiet cutoff (0.80).
+        group.set_media_playing(false);
+        assert!((cutoff(&group) - 0.80).abs() < 1e-5);
     }
 }

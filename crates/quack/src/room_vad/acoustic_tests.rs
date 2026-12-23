@@ -139,3 +139,111 @@ fn media_barge_in_blocks_far_end_playback_and_triggers_on_quiet_room_near_speech
         );
     }
 }
+
+#[test]
+fn noisy_kitchen_60ms_mid_word_dip_triggers_under_320ms_while_pure_noise_stays_silent() {
+    let mut vad = RoomVad::new(VadConfig::for_speaking_barge_in());
+    assert!(
+        vad.is_recurrent(),
+        "noisy-room mid-word dip test requires Silero"
+    );
+
+    // Deterministic -34 dBFS broadband kitchen noise (RMS = 654 / 32768 ~= -34.0 dBFS).
+    let mut rng: u64 = 0x2026_1223_cafe_babe;
+    let mut next_noise_frame = || -> [i16; FRAME_SAMPLES] {
+        std::array::from_fn(|_| {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let u = ((rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32
+                / (1u64 << 24) as f32)
+                * 2.0
+                - 1.0;
+            (u * 1135.0).round().clamp(-32768.0, 32767.0) as i16
+        })
+    };
+
+    // 1. Prime ambient kitchen noise floor naturally (~-34 dBFS -> noisy_room = true).
+    for _ in 0..100 {
+        let frame = next_noise_frame();
+        let _ = vad.feed(&frame);
+    }
+    let floor = vad.noise_floor_dbfs();
+    assert!(
+        (-36.5..=-31.0).contains(&floor),
+        "expected primed kitchen floor near -34 dBFS, got {floor:.2}"
+    );
+
+    // 2. Negative control: 2.0 s of pure -34 dBFS kitchen noise under armed TTS playback
+    //    must produce 0 false barge-in triggers.
+    for idx in 0..100 {
+        let frame = next_noise_frame();
+        let upd = vad.feed_armed(&frame, true);
+        assert!(
+            !upd.barge_in_triggered,
+            "pure -34 dBFS kitchen noise must never trigger barge-in (frame {idx})"
+        );
+    }
+
+    // 3. Extract the longest contiguous voiced run (`> -26 dBFS`, >= 340 ms) from the real speech
+    //    fixture, scale to -18 dBFS, and inject a 60 ms (3 x 20 ms) mid-word AEC3 dip at
+    //    120..180 ms where only -34 dBFS kitchen noise remains. Evidence must survive and trigger
+    //    <= 320 ms.
+    let audio = phrase();
+    let all_frames: Vec<&[i16]> = audio.chunks_exact(FRAME_SAMPLES).collect();
+    let (mut best_start, mut best_len) = (0usize, 0usize);
+    let (mut cur_start, mut cur_len) = (0usize, 0usize);
+    for (idx, c) in all_frames.iter().enumerate() {
+        if Level::of(c).rms_dbfs > -26.0 {
+            if cur_len == 0 {
+                cur_start = idx;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    assert!(
+        best_len >= 16,
+        "expected >= 320 ms contiguous voiced run in speech fixture, got {} ms",
+        best_len * 20
+    );
+    let active_frames = &all_frames[best_start..best_start + best_len];
+    let scale_to_minus_18 = |src: &[i16]| -> [i16; FRAME_SAMPLES] {
+        let sq: f64 = src.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let cur = (sq / src.len().max(1) as f64).sqrt().max(1.0);
+        let target = 10.0f64.powf(-18.0 / 20.0) * 32768.0;
+        let gain = target / cur;
+        std::array::from_fn(|i| (f64::from(src[i]) * gain).round().clamp(-32768.0, 32767.0) as i16)
+    };
+
+    let mut hit_ms = None;
+    let mut speech_idx = 0usize;
+    for tick in 0..25usize {
+        let noise = next_noise_frame();
+        let in_60ms_dip = (6..9).contains(&tick);
+        let frame: [i16; FRAME_SAMPLES] = if in_60ms_dip {
+            noise
+        } else {
+            let speech = scale_to_minus_18(active_frames[speech_idx % active_frames.len()]);
+            speech_idx += 1;
+            std::array::from_fn(|i| speech[i].saturating_add(noise[i]))
+        };
+        let upd = vad.feed_armed(&frame, true);
+        if upd.barge_in_triggered {
+            hit_ms = Some((tick + 1) * 20);
+            break;
+        }
+    }
+    let ms = hit_ms.expect(
+        "foreground speech with a 60 ms mid-word AEC3 dip in -34 dBFS kitchen noise must trigger barge-in",
+    );
+    assert!(
+        ms <= 320,
+        "60 ms mid-word dip must preserve evidence and trigger <= 320 ms, got {ms} ms"
+    );
+}
