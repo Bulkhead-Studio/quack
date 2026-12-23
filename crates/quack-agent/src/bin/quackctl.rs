@@ -1511,6 +1511,7 @@ mod tests {
             principal: "family_voice".into(),
             action_summary: Some("play".into()),
             status: Some("playing".into()),
+            error_code: None,
             started_ms: 50,
             duration_ms: 9,
             ok: true,

@@ -1922,6 +1922,74 @@ fn allowlisted_youtube_control_action(raw: Option<&str>) -> Option<&'static str>
     }
 }
 
+fn is_canonical_error_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 48
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn sanitized_tool_error_code(tool: &str, output: &Value) -> String {
+    let raw_code = output
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| is_canonical_error_code(c));
+    let err_low = output
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if tool == "canvas.show" || tool == "canvas.interact" {
+        if err_low.contains("conflicting picture and document") {
+            return "canvas.conflicting_picture_request".into();
+        }
+        if err_low.contains("unknown template_kind") {
+            return "canvas.unknown_template".into();
+        }
+        if err_low.contains("requires either pack_id or non-empty brief") {
+            return "canvas.missing_brief".into();
+        }
+        if err_low.contains("no active board") {
+            return "canvas.no_active_board".into();
+        }
+        if err_low.contains("cameo_character_id requires") {
+            return "canvas.cameo_requires_duck_story".into();
+        }
+        if err_low.contains("quack.focus.sleep_locked") {
+            return "quack.focus.sleep_locked".into();
+        }
+        if err_low.contains("quack.canvas.busy") {
+            return "quack.canvas.busy".into();
+        }
+        if err_low.contains("quack.policy.family_unsafe") || err_low.contains("policy_blocked") {
+            return "quack.policy.family_unsafe".into();
+        }
+        if err_low.contains("visual_unconfigured") {
+            return "canvas.visual_unconfigured".into();
+        }
+        if err_low.contains("visual_busy") {
+            return "canvas.visual_busy".into();
+        }
+        if err_low.contains("not found") || err_low.contains("no such") || err_low.contains("missing") {
+            return "canvas.pack_not_found".into();
+        }
+        if err_low.contains("no matching visible canvas") {
+            return "quack.canvas.not_visible".into();
+        }
+        if err_low.contains("requires command") {
+            return "canvas.missing_command".into();
+        }
+    }
+
+    if let Some(code) = raw_code {
+        return code.to_owned();
+    }
+    "error".into()
+}
+
 impl QuackRuntime {
     pub fn new(cfg: QuackRuntimeConfig) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("create data dir: {e}"))?;
@@ -2481,11 +2549,22 @@ impl QuackRuntime {
                 (None, st)
             }
         };
+        let error_code = (!result.ok).then(|| sanitized_tool_error_code(&tool, &result.output));
+        if let Some(code) = error_code.as_deref() {
+            log::warn!(
+                event = "quack_tool_failed",
+                tool = tool.as_str(),
+                error_code = code,
+                duration_ms = result.duration_ms;
+                "Voice tool call failed"
+            );
+        }
         ToolTraceEntry {
             tool,
             principal: CallerPrincipal::FamilyVoice.as_str().to_owned(),
             action_summary,
             status,
+            error_code,
             started_ms,
             duration_ms: result.duration_ms,
             ok: result.ok,
@@ -18657,7 +18736,38 @@ duration_ms = 3200
         assert_eq!(ok_entry.tool, "youtube.control");
         assert_eq!(ok_entry.action_summary.as_deref(), Some("autoplay_off"));
         assert_eq!(ok_entry.status.as_deref(), Some("ok"));
+        assert_eq!(ok_entry.error_code, None);
         assert!(ok_entry.ok);
+    }
+
+    #[tokio::test]
+    async fn voice_tool_trace_records_canonical_zero_pii_error_code_on_canvas_failures() {
+        let dir = tempdir().unwrap();
+        let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+
+        let bad_template = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({ "brief": "secret child name", "template_kind": "not_a_real_template" }),
+            )
+            .await;
+        assert!(!bad_template.ok);
+        let entry = rt.voice_tool_trace(&bad_template, 50);
+        assert_eq!(entry.tool, "canvas.show");
+        assert_eq!(entry.error_code.as_deref(), Some("canvas.unknown_template"));
+        assert!(!entry.error_code.as_deref().unwrap().contains("secret"));
+
+        let missing_pack = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({ "pack_id": "nonexistent-pack-slug" }),
+            )
+            .await;
+        assert!(!missing_pack.ok);
+        let entry2 = rt.voice_tool_trace(&missing_pack, 60);
+        assert_eq!(entry2.error_code.as_deref(), Some("canvas.pack_not_found"));
     }
 
     #[test]

@@ -11538,6 +11538,7 @@ mod quiet_duplex_and_pragmatics_eval {
             principal: "family_voice".into(),
             action_summary: None,
             status: Some("replaying".into()),
+            error_code: None,
             started_ms: 100,
             duration_ms: 12,
             ok: true,

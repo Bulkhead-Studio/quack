@@ -79,15 +79,31 @@ HE_TITLES = {**D["HE_TITLES"], **dict(horse="סוס", truck="משאית", whale=
 LAB_COMPLAINTS = {
     "slow": frozenset(("slow_response",)),
     "misheard": frozenset(("wrong_sound", "wrong_speech_audio")),
-    "unannounced": frozenset(("unannounced_sound", "voice_sound_overlap", "bad_announcement_audio")),
+    "unannounced": frozenset((
+        "unannounced_sound", "voice_sound_overlap", "bad_announcement_audio",
+        "sound_withdrawn", "announcement_suppressed", "expected_withdrawal_not_observed",
+    )),
     "compound": frozenset(("compound_incomplete",)),
     "clunky": frozenset((
         "missed_wake", "session_dropped", "waited_in_vain", "slow_or_missed_interrupt",
         "false_wake", "unexpected_speaker_audio", "missing_speech", "premature_response",
         "hw_audio_leak", "aec_inactive", "voice_error", "sound_cut_short",
+        "tool_speech_blocked",
     )),
-    "wrong": frozenset(("missing_sound", "unrequested_sound", "wrong_take", "music_not_stopped", "missing_timer")),
+    "wrong": frozenset((
+        "missing_sound", "unrequested_sound", "wrong_take", "music_not_stopped", "missing_timer",
+        "tool_error", "missing_canvas", "wrong_canvas_pack", "wrong_canvas_tier",
+    )),
 }
+
+HARD_UX_BLOCKERS = frozenset((
+    "hw_audio_leak",
+    "voice_sound_overlap",
+    "sound_withdrawn",
+    "announcement_suppressed",
+    "tool_speech_blocked",
+    "tool_error",
+))
 
 
 def sha256_file(path: Path) -> str:
@@ -550,7 +566,7 @@ def prepare_lab(spec_path: Path, fixtures_dir: Path, *, engine: str,
             }
             if si.get("chunk_delay_ms") is not None:
                 reply_obj["chunk_delay_ms"] = int(si["chunk_delay_ms"])
-            for part in ("say", "announce"):
+            for part in ("pre_tool_say", "say", "announce"):
                 if not si.get(part):
                     continue
                 skey = (scene["lang"], si[part])
@@ -821,6 +837,48 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
     if int(record.get("state_overlap_ms", 0)) > 0:
         scene_issues.append("voice_sound_overlap")
 
+    # Grade persisted zero-PII TurnTraces so silent withdrawals, suppressed announcements,
+    # leaked tool syntax, and 0 ms tool failures can never pass full-path validation.
+    withdraw_expected = any(
+        (st.get("expect") or {}).get("withdraw_expected") for st in scene_spec.get("steps", [])
+    )
+    failed_tools: list[dict] = []
+    saw_playing_sound_withdrawal = False
+    for trace in record.get("traces", []):
+        trace_tools = trace.get("tools", [])
+        trace_has_sound = any(str(t.get("tool", "")).startswith("sounds.") for t in trace_tools)
+        trace_started_sound = any(
+            t.get("tool") in ("sounds.play", "sounds.replay", "sounds.different")
+            and t.get("ok") is True
+            and t.get("status") in ("playing", "replaying", "playing_alternate")
+            for t in trace_tools
+        )
+        if trace.get("error_kind") == "sound_unannounced":
+            if trace_started_sound:
+                saw_playing_sound_withdrawal = True
+            if not withdraw_expected:
+                scene_issues.append("sound_withdrawn")
+        # Suppressing post-tool speech after a substantive pre-tool intro is intended deduplication;
+        # suppressing it when nothing spoke pre-tool kills the only announcement.
+        if (
+            trace.get("duplicate_leadin_suppressed") is True
+            and trace_has_sound
+            and int(trace.get("audio_chunks_pre_tool", 0)) == 0
+        ):
+            scene_issues.append("announcement_suppressed")
+        if trace.get("tool_speech_blocked") is True:
+            scene_issues.append("tool_speech_blocked")
+        for tool in trace_tools:
+            if tool.get("ok") is False and tool.get("status") != "superseded":
+                scene_issues.append("tool_error")
+                failed_tools.append(dict(
+                    tool=tool.get("tool", "unknown"),
+                    error_code=tool.get("error_code") or tool.get("status") or "error",
+                    duration_ms=int(tool.get("duration_ms", 0)),
+                ))
+    if withdraw_expected and not saw_playing_sound_withdrawal:
+        scene_issues.append("expected_withdrawal_not_observed")
+
     # False-wake / quiet-kitchen control scene (no spoken steps).
     if scene_spec.get("expect_wake") is False or not scene_spec["steps"]:
         max_wakes = max((int(ev["value"]) for ev in events if ev["kind"] == "wakes"), default=0)
@@ -945,48 +1003,90 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                 if want_dur not in timers_after:
                     issues.append("missing_timer")
 
+            # Canvas state check (games, reference boards, and standalone pictures).
+            canvas_start_ms = None
+            if expect.get("canvas_active") or expect.get("canvas_pack") or expect.get("canvas_tier"):
+                c_evs = [ev for ev in _events_in(events, "canvas_active", from_ms, win_hi) if ev["value"] is True]
+                c_final = bool(_state_at(events, "canvas_active", win_hi, False))
+                if c_evs:
+                    canvas_start_ms = int(c_evs[0]["ms"])
+                elif c_final:
+                    canvas_start_ms = from_ms
+                else:
+                    issues.append("missing_canvas")
+                if expect.get("canvas_pack"):
+                    packs_seen = [ev["value"] for ev in _events_in(events, "canvas_pack", from_ms, win_hi) if ev["value"]]
+                    final_pack = _state_at(events, "canvas_pack", win_hi, None)
+                    if expect["canvas_pack"] not in packs_seen and final_pack != expect["canvas_pack"]:
+                        issues.append("wrong_canvas_pack")
+                if expect.get("canvas_tier"):
+                    tiers_seen = [ev["value"] for ev in _events_in(events, "canvas_tier", from_ms, win_hi) if ev["value"]]
+                    final_tier = _state_at(events, "canvas_tier", win_hi, None)
+                    if expect["canvas_tier"] not in tiers_seen and final_tier != expect["canvas_tier"]:
+                        issues.append("wrong_canvas_tier")
+
             # Voice intervals for this step (strictly after the interrupted reply fell silent).
             search_lo = (cutoff_end_ms + 80) if cutoff_end_ms is not None else from_ms
             voice_spans = _voice_intervals(events, search_lo, win_hi)
 
             # Announcement check BEFORE sound + Whisper audit on actual speaker WAV (Complaint #3).
+            # Group only the contiguous trailing speech immediately preceding sound onset (ending
+            # within 1,200 ms of sound onset, bridging <= 450 ms intra-sentence pauses) so detached
+            # pre-tool filler ("Sure!") spoken before the tool call can neither mask a missing
+            # intro nor inflate/disguise the introduction latency.
             asr_tokens = None
+            announcement_spans: list[tuple[int, int]] = []
             if expect.get("sound") and expect.get("announced", True) and played_sound is not None and sound_start_ms is not None:
                 pre_spans = [(a, min(b, sound_start_ms)) for a, b in voice_spans if a < sound_start_ms]
+                if pre_spans and sound_start_ms - pre_spans[-1][1] <= 1200:
+                    announcement_spans = [pre_spans[-1]]
+                    for prev_a, prev_b in reversed(pre_spans[:-1]):
+                        if announcement_spans[0][0] - prev_b <= 450:
+                            announcement_spans.insert(0, (prev_a, prev_b))
+                        else:
+                            break
                 overlap_spans = [(a, b) for a, b in voice_spans if a < sound_start_ms and b > sound_start_ms + 40]
                 if overlap_spans:
                     issues.append("voice_sound_overlap")
-                if not pre_spans:
+                if not announcement_spans:
                     issues.append("unannounced_sound")
-                elif speaker_wav and asr_root:
-                    lo_s, hi_s = pre_spans[0][0], pre_spans[-1][1]
-                    if slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), hi_s + 40):
+                elif asr_root:
+                    lo_s, hi_s = announcement_spans[0][0], announcement_spans[-1][1]
+                    if speaker_wav and slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), hi_s + 40):
                         asr_tokens = D["decode"](asr_root, tmp_seg, lang)
                         if not valid_announcement_tokens(expect["sound"], lang, asr_tokens):
                             issues.append("bad_announcement_audio")
                     else:
                         issues.append("unannounced_sound")
 
-            # Non-sound spoken reply verification via Whisper.
+            # Non-sound spoken reply verification via Whisper (and WAV presence when ASR is configured).
             if expect.get("speech_regex") or expect.get("says") or expect.get("speech_required"):
                 if not voice_spans:
                     issues.append("missing_speech")
-                elif (expect.get("speech_regex") or expect.get("says")) and speaker_wav and asr_root:
+                elif asr_root:
                     lo_s, hi_s = voice_spans[0][0], voice_spans[-1][1]
-                    if slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), hi_s + 40):
-                        asr_tokens = D["decode"](asr_root, tmp_seg, lang)
-                        if not (says_only(expect["says"], lang, asr_tokens) if expect.get("says")
-                                else re.search(expect["speech_regex"], " ".join(asr_tokens))):
-                            issues.append("wrong_speech_audio")
+                    if speaker_wav and slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), hi_s + 40):
+                        if expect.get("speech_regex") or expect.get("says"):
+                            asr_tokens = D["decode"](asr_root, tmp_seg, lang)
+                            if not (says_only(expect["says"], lang, asr_tokens) if expect.get("says")
+                                    else re.search(expect["speech_regex"], " ".join(asr_tokens))):
+                                issues.append("wrong_speech_audio")
                     else:
                         issues.append("missing_speech")
 
             # Caller-side response latency (from end of user speech to first audible useful response).
+            # For announced sound turns, anchor voice latency to the actual announcement span so
+            # pre-tool filler cannot disguise a slow or unannounced recording.
             useful_candidates = []
-            if voice_spans:
+            if expect.get("sound") and expect.get("announced", True):
+                if announcement_spans:
+                    useful_candidates.append(announcement_spans[0][0])
+            elif voice_spans:
                 useful_candidates.append(voice_spans[0][0])
             if sound_start_ms is not None:
                 useful_candidates.append(sound_start_ms)
+            if canvas_start_ms is not None and expect.get("canvas_active"):
+                useful_candidates.append(canvas_start_ms)
             if expect.get("silent_ok") and music_stop_ms is not None:
                 useful_candidates.append(music_stop_ms)
             response_ms = (min(useful_candidates) - until_ms) if useful_candidates else None
@@ -1015,7 +1115,7 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
             step_results.append(step_row)
 
     all_issues = sorted({code for st in step_results for code in st["issues"]} | set(scene_issues))
-    return dict(
+    scene_row = dict(
         scene=scene_spec["id"],
         lang=lang,
         category=scene_spec.get("category", "general"),
@@ -1026,6 +1126,79 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
         state_overlap_ms=int(record.get("state_overlap_ms", 0)),
         worst_lag_ms=int(record.get("worst_lag_ms", 0)),
         steps=step_results,
+    )
+    if failed_tools:
+        scene_row["failed_tools"] = failed_tools
+    return scene_row
+
+
+def compare_runs(ref_report: dict, cand_report: dict, *, allow_spec_diff: bool = False) -> dict:
+    """Compare a full-path candidate lab report against a reference report with hard UX blockers."""
+    blockers: list[str] = []
+    # Grader and ASR provenance must always match; --allow-spec-diff exempts only spec/manifest.
+    required_fields = (
+        ("grader_sha256", "asr_sha256")
+        if allow_spec_diff
+        else ("spec_sha256", "manifest_sha256", "grader_sha256", "asr_sha256")
+    )
+    for field in required_fields:
+        rv, cv = ref_report.get(field), cand_report.get(field)
+        if not (isinstance(rv, str) and rv) or not (isinstance(cv, str) and cv):
+            blockers.append(f"missing:{field}")
+        elif rv != cv:
+            blockers.append(f"mismatch:{field}")
+
+    ref_by_id = {s["scene"]: s for s in ref_report.get("scenes", [])}
+    cand_by_id = {s["scene"]: s for s in cand_report.get("scenes", [])}
+    shared = sorted(set(ref_by_id) & set(cand_by_id))
+    missing_from_cand = sorted(set(ref_by_id) - set(cand_by_id))
+    if not cand_by_id:
+        blockers.append("empty_candidate")
+    if not shared:
+        blockers.append("no_shared_scenes")
+    if missing_from_cand:
+        blockers.append("missing_scenes")
+    lost = [sid for sid in shared if ref_by_id[sid]["status"] == "pass" and cand_by_id[sid]["status"] != "pass"]
+    gained = [sid for sid in shared if ref_by_id[sid]["status"] != "pass" and cand_by_id[sid]["status"] == "pass"]
+    if lost:
+        blockers.append("lost_scene")
+
+    hard_hits: dict[str, list[str]] = {}
+    for s in cand_report.get("scenes", []):
+        for issue in sorted(set(s.get("issues", [])) & HARD_UX_BLOCKERS):
+            hard_hits.setdefault(issue, []).append(s["scene"])
+    for issue in sorted(hard_hits):
+        blockers.append(f"hard_ux:{issue}")
+
+    def _delta(metric: str, stat: str) -> int | None:
+        a = (ref_report.get(metric) or {}).get(stat)
+        b = (cand_report.get(metric) or {}).get(stat)
+        return (int(b) - int(a)) if (a is not None and b is not None) else None
+
+    resp_p50_delta = _delta("response_ms", "p50")
+    resp_p95_delta = _delta("response_ms", "p95")
+    int_p95_delta = _delta("interrupt_ms", "p95")
+    if resp_p50_delta is not None and resp_p50_delta > 250:
+        blockers.append("slower_response_p50")
+    if resp_p95_delta is not None and resp_p95_delta > 400:
+        blockers.append("slower_response_p95")
+    if int_p95_delta is not None and int_p95_delta > 150:
+        blockers.append("slower_interrupt_p95")
+
+    return dict(
+        suite="quack-household-lab-compare",
+        status="pass" if not blockers else "fail",
+        ref_provider=ref_report.get("provider"),
+        cand_provider=cand_report.get("provider"),
+        ref_passed=f"{ref_report.get('passed', 0)}/{ref_report.get('total', 0)}",
+        cand_passed=f"{cand_report.get('passed', 0)}/{cand_report.get('total', 0)}",
+        shared_scenes=len(shared),
+        gained=gained,
+        lost=lost,
+        hard_ux_hits=hard_hits,
+        response_ms_delta=dict(p50=resp_p50_delta, p95=resp_p95_delta),
+        interrupt_ms_delta=dict(p50=_delta("interrupt_ms", "p50"), p95=int_p95_delta),
+        blockers=sorted(set(blockers)),
     )
 
 
@@ -1311,12 +1484,164 @@ def self_test() -> dict:
     leak["hw_nonzero_samples"] = 1
     tc.assertIn("hw_audio_leak", grade_scene(cow_spec, leak, None, None)["issues"])
 
+    # Trace-level UX regressions caught even when events look superficially quiet
+    withdrawn = json.loads(json.dumps(clean_cow_rec))
+    withdrawn["traces"] = [dict(turn_id=1, error_kind="sound_unannounced", tools=[])]
+    tc.assertIn("sound_withdrawn", grade_scene(cow_spec, withdrawn, None, None)["issues"])
+    never_spec = next(s for s in spec["scenes"] if s["id"] == "appliance-never-announced-he")
+    never_rec = dict(
+        scene="appliance-never-announced-he", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=400,
+        said=[dict(id="never_announced", from_ms=2000, until_ms=3200, waited_in_vain=False)],
+        events=[dict(ms=2100, kind="wakes", value=1)],
+        traces=[dict(
+            turn_id=1,
+            error_kind="sound_unannounced",
+            tools=[dict(tool="sounds.play", ok=True, status="playing", duration_ms=10)],
+        )],
+    )
+    tc.assertEqual(grade_scene(never_spec, never_rec, None, None)["status"], "pass")
+    never_empty = json.loads(json.dumps(never_rec))
+    never_empty["traces"] = []
+    tc.assertIn("expected_withdrawal_not_observed", grade_scene(never_spec, never_empty, None, None)["issues"])
+    never_split = json.loads(json.dumps(never_rec))
+    never_split["traces"] = [
+        dict(turn_id=1, error_kind="sound_unannounced", tools=[]),
+        dict(turn_id=2, tools=[dict(tool="sounds.search", ok=True, status="ok", duration_ms=5)]),
+    ]
+    tc.assertIn("expected_withdrawal_not_observed", grade_scene(never_spec, never_split, None, None)["issues"])
+    never_miss = json.loads(json.dumps(never_rec))
+    never_miss["traces"] = [dict(
+        turn_id=1,
+        error_kind="sound_unannounced",
+        tools=[dict(tool="sounds.play", ok=True, status="cache_miss", duration_ms=5)],
+    )]
+    tc.assertIn("expected_withdrawal_not_observed", grade_scene(never_spec, never_miss, None, None)["issues"])
+
+    # Pre-tool filler alone (or filler + gap + slow real intro) must not mask unannounced/slow latency
+    filler_spec = next(s for s in spec["scenes"] if s["id"] == "appliance-pretool-filler-sound-en")
+    filler_only = dict(
+        scene="appliance-pretool-filler-sound-en", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=500,
+        said=[dict(id="pretool_cow", from_ms=2000, until_ms=3200, waited_in_vain=False)],
+        events=[
+            dict(ms=2100, kind="wakes", value=1),
+            dict(ms=3500, kind="voice_now", value=True),
+            dict(ms=3900, kind="voice_now", value=False),
+            dict(ms=7500, kind="sound", value="cow"),
+        ],
+        traces=[dict(turn_id=1, tools=[dict(tool="sounds.play", ok=True, status="playing", duration_ms=10)])],
+    )
+    filler_res = grade_scene(filler_spec, filler_only, None, None)
+    tc.assertIn("unannounced_sound", filler_res["issues"])
+    tc.assertGreater(filler_res["steps"][0]["response_ms"], RESPONSE_P95_MS)
+    filler_plus_slow_intro = dict(
+        scene="appliance-pretool-filler-sound-en", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=500,
+        said=[dict(id="pretool_cow", from_ms=2000, until_ms=3200, waited_in_vain=False)],
+        events=[
+            dict(ms=2100, kind="wakes", value=1),
+            dict(ms=3500, kind="voice_now", value=True),
+            dict(ms=4600, kind="voice_now", value=False),
+            dict(ms=5620, kind="voice_now", value=True),
+            dict(ms=6200, kind="voice_now", value=False),
+            dict(ms=6300, kind="sound", value="cow"),
+        ],
+        traces=[dict(turn_id=1, tools=[dict(tool="sounds.play", ok=True, status="playing", duration_ms=10)])],
+    )
+    slow_intro_res = grade_scene(filler_spec, filler_plus_slow_intro, None, None)
+    tc.assertEqual(slow_intro_res["steps"][0]["response_ms"], 2420)
+    tc.assertIn("slow_response", slow_intro_res["issues"])
+    # Missing speaker WAV when ASR is configured must fail for both announced sounds and speech_required
+    tc.assertIn("unannounced_sound", grade_scene(cow_spec, clean_cow_rec, None, Path("/nonexistent-asr"))["issues"])
+    tc.assertIn("missing_speech", grade_scene(int_spec, slow_int, None, Path("/nonexistent-asr"))["issues"])
+
+    suppressed = json.loads(json.dumps(clean_cow_rec))
+    suppressed["traces"] = [dict(
+        turn_id=1,
+        duplicate_leadin_suppressed=True,
+        audio_chunks_pre_tool=0,
+        tools=[dict(tool="sounds.play", ok=True, status="playing", duration_ms=10)],
+    )]
+    tc.assertIn("announcement_suppressed", grade_scene(cow_spec, suppressed, None, None)["issues"])
+    # Legitimate duplicate suppression after an audible pre-tool intro must NOT fail.
+    suppressed_ok = json.loads(json.dumps(clean_cow_rec))
+    suppressed_ok["traces"] = [dict(
+        turn_id=1,
+        duplicate_leadin_suppressed=True,
+        audio_chunks_pre_tool=1,
+        tools=[dict(tool="sounds.play", ok=True, status="playing", duration_ms=10)],
+    )]
+    tc.assertNotIn("announcement_suppressed", grade_scene(cow_spec, suppressed_ok, None, None)["issues"])
+
+    tool_err = json.loads(json.dumps(clean_cow_rec))
+    tool_err["traces"] = [dict(turn_id=1, tools=[dict(tool="canvas.show", ok=False, status="error", error_code="canvas.conflicting_picture_request", duration_ms=0)])]
+    res_tool_err = grade_scene(cow_spec, tool_err, None, None)
+    tc.assertIn("tool_error", res_tool_err["issues"])
+    tc.assertEqual(res_tool_err["failed_tools"][0]["error_code"], "canvas.conflicting_picture_request")
+
+    # Canvas expectations: positive + negative controls
+    canvas_spec = next(s for s in spec["scenes"] if s["id"] == "canvas-game-he")
+    canvas_ok = dict(
+        scene="canvas-game-he", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=400,
+        said=[dict(id="open_quiz", from_ms=2000, until_ms=3200, waited_in_vain=False)],
+        events=[
+            dict(ms=3700, kind="canvas_active", value=True),
+            dict(ms=3700, kind="canvas_pack", value="builtin-guess-sound"),
+            dict(ms=3700, kind="canvas_tier", value="builtin_template"),
+        ],
+        traces=[dict(turn_id=1, tools=[dict(tool="canvas.show", ok=True, status="shown", duration_ms=12)])],
+    )
+    tc.assertEqual(grade_scene(canvas_spec, canvas_ok, None, None)["status"], "pass")
+    canvas_miss = json.loads(json.dumps(canvas_ok))
+    canvas_miss["events"] = []
+    tc.assertIn("missing_canvas", grade_scene(canvas_spec, canvas_miss, None, None)["issues"])
+
+    # Compare gate: blocks lost scenes, missing scenes, empty candidates, missing ASR, and hard UX regressions
+    base_rep = dict(
+        provider="openai_codex", spec_sha256="a", manifest_sha256="b", grader_sha256="c", asr_sha256="d",
+        passed=1, total=1, response_ms=dict(p50=1000, p95=1500), interrupt_ms=dict(p50=250, p95=300),
+        scenes=[dict(scene="cow-he", status="pass", issues=[])],
+    )
+    good_cand = dict(
+        provider="xai_grok", spec_sha256="a", manifest_sha256="b", grader_sha256="c", asr_sha256="d",
+        passed=1, total=1, response_ms=dict(p50=800, p95=1200), interrupt_ms=dict(p50=240, p95=280),
+        scenes=[dict(scene="cow-he", status="pass", issues=[])],
+    )
+    tc.assertEqual(compare_runs(base_rep, good_cand)["status"], "pass")
+    bad_cand = json.loads(json.dumps(good_cand))
+    bad_cand["scenes"][0] = dict(scene="cow-he", status="fail", issues=["sound_withdrawn"])
+    cmp_bad = compare_runs(base_rep, bad_cand)
+    tc.assertEqual(cmp_bad["status"], "fail")
+    tc.assertIn("lost_scene", cmp_bad["blockers"])
+    tc.assertIn("hard_ux:sound_withdrawn", cmp_bad["blockers"])
+    empty_cand = dict(good_cand, passed=0, total=0, scenes=[])
+    cmp_empty = compare_runs(base_rep, empty_cand)
+    tc.assertEqual(cmp_empty["status"], "fail")
+    tc.assertIn("empty_candidate", cmp_empty["blockers"])
+    tc.assertIn("missing_scenes", cmp_empty["blockers"])
+    disjoint_cand = dict(good_cand, scenes=[dict(scene="cow-en", status="pass", issues=[])])
+    cmp_disjoint = compare_runs(base_rep, disjoint_cand)
+    tc.assertEqual(cmp_disjoint["status"], "fail")
+    tc.assertIn("no_shared_scenes", cmp_disjoint["blockers"])
+    tc.assertIn("missing_scenes", cmp_disjoint["blockers"])
+    no_asr_cand = dict(good_cand, asr_sha256=None)
+    tc.assertIn("missing:asr_sha256", compare_runs(base_rep, no_asr_cand)["blockers"])
+    tc.assertIn("missing:asr_sha256", compare_runs(base_rep, no_asr_cand, allow_spec_diff=True)["blockers"])
+    tc.assertIn("mismatch:grader_sha256", compare_runs(base_rep, dict(good_cand, grader_sha256="x"), allow_spec_diff=True)["blockers"])
+    both_no_asr = compare_runs(dict(base_rep, asr_sha256=None), no_asr_cand)
+    tc.assertEqual(both_no_asr["status"], "fail")
+    tc.assertIn("missing:asr_sha256", both_no_asr["blockers"])
+    omitted_prov = compare_runs(
+        dict(provider="xai_grok", passed=1, total=1, scenes=[dict(scene="cow-he", status="pass", issues=[])]),
+        dict(provider="xai_grok", passed=1, total=1, scenes=[dict(scene="cow-he", status="pass", issues=[])]),
+    )
+    tc.assertEqual(omitted_prov["status"], "fail")
+    tc.assertIn("missing:spec_sha256", omitted_prov["blockers"])
+
     # Complaint coverage completeness
     all_codes = set().union(*LAB_COMPLAINTS.values())
     tc.assertEqual(sum(len(v) for v in LAB_COMPLAINTS.values()), len(all_codes))
 
     return dict(suite="quack-lab-eval-selftest", status="pass", scenes_in_spec=len(spec["scenes"]),
-                voices_in_spec=len(spec["voices"]), checks=14)
+                voices_in_spec=len(spec["voices"]), checks=21)
 
 
 def main() -> int:
@@ -1328,6 +1653,10 @@ def main() -> int:
     ap.add_argument("--audit-inputs", action="store_true", help="Verify synthesized speech clips with pinned Whisper")
     ap.add_argument("--run", action="store_true", help="Run full-path household_lab in 0 dB container and grade")
     ap.add_argument("--grade", action="store_true", help="Re-grade an existing --out directory offline")
+    ap.add_argument("--compare", nargs=2, type=Path, metavar=("REF_JSON", "CAND_JSON"),
+                    help="Compare two graded lab reports with hard UX non-regression gates")
+    ap.add_argument("--allow-spec-diff", action="store_true",
+                    help="Permit comparing lab reports with different spec/manifest digests (diagnostic only)")
     ap.add_argument("--self-test", action="store_true", help="Run deterministic negative & positive control self-tests")
     ap.add_argument("--engine", choices=("voxcpm2", "say"), default="voxcpm2", help="TTS engine for --prepare")
     ap.add_argument("--provider", choices=("stand_in", "xai_grok", "openai_codex"), default="stand_in")
@@ -1370,8 +1699,12 @@ def main() -> int:
             ap.error("--grade requires --fixtures and --out")
         res = grade_run(args.spec, args.fixtures, args.out, args.asr_dir,
                         provider=args.provider, redact=args.redact_holdout)
+    elif args.compare:
+        ref_rep = json.loads(args.compare[0].read_text(encoding="utf-8"))
+        cand_rep = json.loads(args.compare[1].read_text(encoding="utf-8"))
+        res = compare_runs(ref_rep, cand_rep, allow_spec_diff=args.allow_spec_diff)
     else:
-        ap.error("choose one of --self-test, --prepare, --audit-inputs, --run, --grade")
+        ap.error("choose one of --self-test, --prepare, --audit-inputs, --run, --grade, --compare")
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("status") in ("pass", "ready") else 1
 

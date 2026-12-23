@@ -86,6 +86,8 @@ enum Cue {
 #[serde(default)]
 struct Reply {
     heard: String,
+    /// Optional filler spoken in the same response *before* emitting round-0 tool calls.
+    pre_tool_say: Option<Speech>,
     /// Each round waits for the results of the one before.
     calls: Vec<Vec<Call>>,
     say: Option<Speech>,
@@ -304,6 +306,11 @@ async fn answer(
     tokio::time::sleep(Duration::from_millis(reply.think_ms)).await;
     for (round, calls) in reply.calls.iter().enumerate() {
         send(json!({"type": "response.created"}));
+        if round == 0
+            && let Some(pre) = &reply.pre_tool_say
+        {
+            speak_inline(pre, 0, reply.chunk_delay_ms.unwrap_or(40), &room, &to_client).await;
+        }
         let mut output = Vec::new();
         for (n, call) in calls.iter().enumerate() {
             let id = format!("call_{}_{round}_{n}", room.origin.elapsed().as_millis());
@@ -331,11 +338,10 @@ async fn answer(
     }
 }
 
-async fn speak(speech: &Speech, stall_ms: u64, pace_ms: u64, room: &Exchange, to_client: &wire::UnboundedSender<Value>) {
+async fn speak_inline(speech: &Speech, stall_ms: u64, pace_ms: u64, room: &Exchange, to_client: &wire::UnboundedSender<Value>) {
     let send = |message: Value| {
         let _ = to_client.send(message);
     };
-    send(json!({"type": "response.created"}));
     send(json!({"type": "response.output_audio_transcript.delta", "delta": speech.text}));
     let pcm = read_wav(&room.dir.join(&speech.wav), 24_000);
     room.note("speaks", json!(speech.text));
@@ -348,7 +354,12 @@ async fn speak(speech: &Speech, stall_ms: u64, pace_ms: u64, room: &Exchange, to
         send(json!({"type": "response.output_audio.delta", "delta": base64_encode(&bytes)}));
         tokio::time::sleep(Duration::from_millis(pace_ms)).await;
     }
-    send(json!({"type": "response.done", "response": {"status": "completed", "output": []}}));
+}
+
+async fn speak(speech: &Speech, stall_ms: u64, pace_ms: u64, room: &Exchange, to_client: &wire::UnboundedSender<Value>) {
+    let _ = to_client.send(json!({"type": "response.created"}));
+    speak_inline(speech, stall_ms, pace_ms, room, to_client).await;
+    let _ = to_client.send(json!({"type": "response.done", "response": {"status": "completed", "output": []}}));
 }
 
 fn read_wav(path: &Path, rate: u32) -> Vec<i16> {
@@ -385,6 +396,10 @@ impl Witness {
         self.see(ms, "sound_take", json!(active_sound.as_ref().map(|s| s.take_index)));
         self.see(ms, "music", json!(app.background_music_playing()));
         self.see(ms, "timers", json!(ctx.timers.list().iter().map(|t| t.duration_secs).collect::<Vec<_>>()));
+        let canvas = ctx.canvas.snapshot();
+        self.see(ms, "canvas_active", json!(canvas.active));
+        self.see(ms, "canvas_pack", json!(canvas.pack_id));
+        self.see(ms, "canvas_tier", json!(canvas.tier));
         let screen = app.snap();
         for kind in ["state", "page", "voice_heard", "voice_answer", "voice_error", "sounds_title"] {
             self.see(ms, kind, screen[kind].clone());

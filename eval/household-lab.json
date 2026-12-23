@@ -965,7 +965,7 @@
           "ms": 1800,
           "patience_ms": 9500,
           "intent_terms": [["פרה", "הפרה"]],
-          "expect": { "no_sound": true, "silent_ok": true },
+          "expect": { "no_sound": true, "silent_ok": true, "withdraw_expected": true },
           "stand_in": {
             "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "he" } }]],
             "say": null,
@@ -1030,6 +1030,117 @@
             ]],
             "say": "הנה פרה.",
             "think_ms": 280
+          }
+        }
+      ]
+    },
+    {
+      "id": "appliance-pretool-filler-sound-en",
+      "lang": "en",
+      "category": "appliance_probe",
+      "stand_in_only": true,
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "pretool_cow",
+          "voice": "en_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 120,
+          "speech_dbfs": -26.0,
+          "text": "What sound does a cow make?",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["cow"]],
+          "expect": { "sound": "cow", "announced": true },
+          "stand_in": {
+            "pre_tool_say": "Sure, one moment.",
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "cow", "lang": "en" } }]],
+            "say": "Here's a cow.",
+            "think_ms": 220
+          }
+        }
+      ]
+    },
+    {
+      "id": "canvas-game-he",
+      "lang": "he",
+      "category": "canvas",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "open_quiz",
+          "voice": "he_man_b",
+          "seed": 711,
+          "tap": true,
+          "speech_dbfs": -26.0,
+          "text": "בוא נשחק נחש את הקול.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["נשחק", "לשחק"], ["נחש", "נחשו"], ["קול", "הקול", "הכל"]],
+          "expect": { "no_sound": true, "canvas_active": true, "canvas_pack": "builtin-guess-sound", "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "canvas_show", "arguments": { "brief": "Guess the sound game", "pack_id": "builtin-guess-sound", "lang": "he" } }]],
+            "say": "בוא נשחק.",
+            "think_ms": 240
+          }
+        }
+      ]
+    },
+    {
+      "id": "canvas-memory-en",
+      "lang": "en",
+      "category": "canvas",
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "open_memory",
+          "voice": "en_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 120,
+          "speech_dbfs": -26.0,
+          "text": "Let's play sound memory.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["memory"]],
+          "expect": { "no_sound": true, "canvas_active": true, "canvas_pack": "builtin-sound-memory", "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "canvas_show", "arguments": { "brief": "Sound memory game", "pack_id": "builtin-sound-memory", "lang": "en" } }]],
+            "say": "Opening sound memory.",
+            "think_ms": 240
+          }
+        }
+      ]
+    },
+    {
+      "id": "canvas-picture-null-args-en",
+      "lang": "en",
+      "category": "appliance_probe",
+      "stand_in_only": true,
+      "room": "quiet",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "draw_rocket",
+          "voice": "en_woman_a",
+          "wake": "Hey Quack",
+          "wake_gap_ms": 120,
+          "speech_dbfs": -26.0,
+          "text": "Draw a friendly red rocket.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["rocket"]],
+          "expect": { "no_sound": true, "canvas_active": true, "canvas_tier": "drawing", "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "canvas_show", "arguments": { "brief": "A friendly red rocket", "tier": "image", "pack_id": null, "template": null, "cameo_character_id": null, "lang": "en" } }]],
+            "say": "Drawing a red rocket.",
+            "think_ms": 220
           }
         }
       ]
