@@ -1428,6 +1428,7 @@ struct PendingSoundJob {
     job_id: Option<String>,
     presentation_id: u64,
     original_app: String,
+    announced: bool,
 }
 
 impl PendingSoundJob {
@@ -1441,6 +1442,7 @@ impl PendingSoundJob {
                 .map(str::to_owned),
             presentation_id: output["presentation_id"].as_u64()?,
             original_app,
+            announced: false,
         })
     }
 
@@ -4414,6 +4416,9 @@ impl QuackApplianceController {
                                 if pending_sound.is_some() {
                                     sound_announced_audio = true;
                                 }
+                                if let Some(job) = sound_job.as_mut() {
+                                    job.announced = true;
+                                }
                             }
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 abort_active_voice_playback(
@@ -4464,6 +4469,9 @@ impl QuackApplianceController {
                         }
                         sound_announced_audio = false;
                         voiced_pre_tool_audio = false;
+                        if let Some(job) = sound_job.as_mut() {
+                            job.announced = false;
+                        }
                         if !answer.is_empty() {
                             answer.clear();
                             dialogue(DialogueUpdate::Answer(String::new()));
@@ -8243,38 +8251,46 @@ impl QuackApplianceController {
                             let _ = runtime.ctx.pack_index.mark_played(&presentation.pack_id, now);
                             let _ = runtime.ctx.youtube.stop();
                             let _ = runtime.ctx.settings.set_active_app("sounds");
-                            let intro = quack_agent::voice::format_sound_lead_in(
-                                &presentation.title,
-                                Some(&request.lang),
-                            );
-                            if !cancel_bg.load(Ordering::Acquire)
-                                && session.announce(&intro).await.unwrap_or(false)
-                            {
-                                pending_sound = Some(id);
-                                sound_introduction = intro;
-                                reintroduced_sound = Some(id);
-                                sound_announced_audio = false;
-                                voiced_pre_tool_audio = false;
-                                // Grant explicit prompt admission so PendingRecognition and
-                                // follow-up guards do not discard the authorized announcement.
-                                proactive_prompt_sent_in_turn = true;
-                                admission = Admission::Heard;
-                                suppress_post_tool_sound_audio = false;
-                                suppress_post_tool_action_audio = false;
-                                sound_post_turn_fence = false;
-                                pending_recognition = PendingRecognition::default();
-                                opening_guard.reset();
-                                let until = tokio::time::Instant::now() + SOUND_REINTRODUCTION_WAIT;
-                                pending_sound_release_deadline = Some(until);
-                                pending_sound_release_cap = Some(until + SOUND_REINTRODUCTION_WAIT);
+                            if request.announced {
+                                // The creation turn already spoke a voiced introduction
+                                // (e.g. "I'll make a whale sound."); release directly without
+                                // prompting the provider for a duplicate announcement.
                                 let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                sound_boundary.store(id, Ordering::Release);
                             } else {
-                                runtime.ctx.withdraw_sound(id);
-                                log::warn!(
-                                    event = "quack_voice_async_sound_unannounced",
-                                    turn_id = turn_id;
-                                    "Withdrew async Sound Pack audio because no announcement channel was available"
+                                let intro = quack_agent::voice::format_sound_lead_in(
+                                    &presentation.title,
+                                    Some(&request.lang),
                                 );
+                                if !cancel_bg.load(Ordering::Acquire)
+                                    && session.announce(&intro).await.unwrap_or(false)
+                                {
+                                    pending_sound = Some(id);
+                                    sound_introduction = intro;
+                                    reintroduced_sound = Some(id);
+                                    sound_announced_audio = false;
+                                    voiced_pre_tool_audio = false;
+                                    // Grant explicit prompt admission so PendingRecognition and
+                                    // follow-up guards do not discard the authorized announcement.
+                                    proactive_prompt_sent_in_turn = true;
+                                    admission = Admission::Heard;
+                                    suppress_post_tool_sound_audio = false;
+                                    suppress_post_tool_action_audio = false;
+                                    sound_post_turn_fence = false;
+                                    pending_recognition = PendingRecognition::default();
+                                    opening_guard.reset();
+                                    let until = tokio::time::Instant::now() + SOUND_REINTRODUCTION_WAIT;
+                                    pending_sound_release_deadline = Some(until);
+                                    pending_sound_release_cap = Some(until + SOUND_REINTRODUCTION_WAIT);
+                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                } else {
+                                    runtime.ctx.withdraw_sound(id);
+                                    log::warn!(
+                                        event = "quack_voice_async_sound_unannounced",
+                                        turn_id = turn_id;
+                                        "Withdrew async Sound Pack audio because no announcement channel was available"
+                                    );
+                                }
                             }
                             ui_dirty.mark();
                         }

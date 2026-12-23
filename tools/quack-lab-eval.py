@@ -1143,7 +1143,7 @@ def compare_runs(ref_report: dict, cand_report: dict, *, allow_spec_diff: bool =
     )
     for field in required_fields:
         rv, cv = ref_report.get(field), cand_report.get(field)
-        if not (isinstance(rv, str) and rv) or not (isinstance(cv, str) and cv):
+        if not (isinstance(rv, str) and rv.strip()) or not (isinstance(cv, str) and cv.strip()):
             blockers.append(f"missing:{field}")
         elif rv != cv:
             blockers.append(f"mismatch:{field}")
@@ -1635,13 +1635,23 @@ def self_test() -> dict:
     )
     tc.assertEqual(omitted_prov["status"], "fail")
     tc.assertIn("missing:spec_sha256", omitted_prov["blockers"])
+    ws_prov = compare_runs(
+        dict(provider="xai_grok", grader_sha256=" ", asr_sha256=" ", passed=1, total=1,
+             scenes=[dict(scene="cow-he", status="pass", issues=[])]),
+        dict(provider="xai_grok", grader_sha256=" ", asr_sha256=" ", passed=1, total=1,
+             scenes=[dict(scene="cow-he", status="pass", issues=[])]),
+        allow_spec_diff=True,
+    )
+    tc.assertEqual(ws_prov["status"], "fail")
+    tc.assertIn("missing:grader_sha256", ws_prov["blockers"])
+    tc.assertIn("missing:asr_sha256", ws_prov["blockers"])
 
     # Complaint coverage completeness
     all_codes = set().union(*LAB_COMPLAINTS.values())
     tc.assertEqual(sum(len(v) for v in LAB_COMPLAINTS.values()), len(all_codes))
 
     return dict(suite="quack-lab-eval-selftest", status="pass", scenes_in_spec=len(spec["scenes"]),
-                voices_in_spec=len(spec["voices"]), checks=21)
+                voices_in_spec=len(spec["voices"]), checks=22)
 
 
 def main() -> int:
