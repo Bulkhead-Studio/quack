@@ -3085,6 +3085,31 @@ impl Core {
         detection: Option<DetectedWake<'_>>,
     ) {
         let tracker = Arc::clone(&self.quack.runtime().ctx.wake_arbitration);
+        if trigger == VoiceTrigger::Wake {
+            let fl = Arc::clone(&self.quack.runtime().ctx.family_link);
+            let (score, margin) = match detection {
+                Some(DetectedWake::Model(wake)) => (wake.score, wake.margin()),
+                Some(DetectedWake::Legacy(det)) => (det.score, 0.25),
+                None => (1.0, 0.25),
+            };
+            let floor = self.d.mic.ambient_noise_floor_dbfs().unwrap_or(-55.0);
+            let pre_agc_rms = (floor + 12.0).clamp(-60.0, 0.0);
+            let snr_db = (pre_agc_rms - floor).clamp(-10.0, 40.0);
+            let bid = quack_agent::mobile_priority::PeerWakeBid::new(
+                fl.unit_id().to_string(),
+                score,
+                margin,
+                pre_agc_rms,
+                snr_db,
+            );
+            if !self.quack.block_on(fl.arbitrate_wake_with_peers(&tracker, &bid)) {
+                log::info!(event = "peer_wake_yielded", trigger = trigger.name(); "same-home display won wake arbitration");
+                let mut event = quack_agent::trace::WakeTelemetryEvent::new("peer_wake_yielded");
+                event.wake_mode = Some(trigger.name().to_owned());
+                self.quack.runtime().ctx.wake_telemetry.push(event);
+                return;
+            }
+        }
         let Some(admission) = tracker.try_begin_local() else {
             log::info!(event = "voice_claim_suppressed", trigger = trigger.name(); "paired device owns this voice turn");
             let mut event = quack_agent::trace::WakeTelemetryEvent::new("voice_claim_suppressed");
@@ -5066,6 +5091,9 @@ impl Core {
         match self.quack.runtime().ctx.settings.patch(patch) {
             Ok(updated) => {
                 self.last_quack_volume = (updated.volume, updated.muted);
+                if let Some(handle) = self.quack.companion_handle() {
+                    handle.broadcast_controls_snapshot(updated.volume, updated.muted, updated.brightness);
+                }
             }
             Err(err) => {
                 log::warn!("could not persist Quack volume/mute: {err}");

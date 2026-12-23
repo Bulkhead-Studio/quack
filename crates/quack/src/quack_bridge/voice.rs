@@ -3067,17 +3067,25 @@ impl QuackApplianceController {
                         .saturating_add(stale_drops);
                 }
                 usage.add(&std::mem::take(step));
-                if !usage.is_empty() {
+                let audio_secs = session.take_turn_audio_seconds();
+                let is_subscription_voice = matches!(provider_name, "openai_codex" | "xai_grok");
+                if !usage.is_empty() || audio_secs > 0.0 || is_subscription_voice {
                     let taken = std::mem::take(usage);
-                    let cost = runtime.ctx.api_usage.record(quack_agent::api_usage::ApiUsageEvent::new(
+                    let billing_mode = if is_subscription_voice {
+                        quack_agent::api_usage::BillingMode::SubscriptionIncluded
+                    } else {
+                        quack_agent::api_usage::BillingMode::Metered
+                    };
+                    let cost = runtime.ctx.api_usage.record_turn_event(
                         provider_name,
                         model_id,
-                        quack_agent::api_usage::UsageModality::VoiceLive,
+                        billing_mode,
                         taken.clone(),
-                        1,
-                        0,
-                    ));
-                    timer.record_token_usage(&taken, cost);
+                        audio_secs,
+                    );
+                    if !taken.is_empty() {
+                        timer.record_token_usage(&taken, cost);
+                    }
                     ui_dirty.mark();
                 }
             };
@@ -3764,9 +3772,21 @@ impl QuackApplianceController {
                                 }
                                 Err(err) => {
                                     let eligible = quack_agent::is_gemini_fallback_error(&err);
+                                    let billing_depleted = quack_agent::voice::is_billing_or_quota_error(&err);
                                     last_err = err;
+                                    if billing_depleted {
+                                        let cooldown = Self::voice_provider_cooldown_duration(
+                                            "gemini_quota_or_auth",
+                                            &last_err,
+                                        );
+                                        runtime.ctx.record_voice_provider_billing_cooldown(
+                                            "gemini",
+                                            "billing_depleted",
+                                            cooldown.as_secs(),
+                                        );
+                                    }
                                     if has_more && eligible {
-                                        let reason_tag = if quack_agent::voice::is_billing_or_quota_error(&last_err) {
+                                        let reason_tag = if billing_depleted {
                                             "gemini_quota_or_auth"
                                         } else {
                                             "gemini_transport_error"
@@ -3778,10 +3798,12 @@ impl QuackApplianceController {
                                         if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                                             cds.insert(provider_kind, Instant::now() + cooldown);
                                         }
-                                        runtime.ctx.record_voice_provider_cooldown(
-                                            "gemini",
-                                            cooldown.as_secs(),
-                                        );
+                                        if !billing_depleted {
+                                            runtime.ctx.record_voice_provider_cooldown(
+                                                "gemini",
+                                                cooldown.as_secs(),
+                                            );
+                                        }
                                         log::warn!(
                                             event = "voice_provider_fallback",
                                             from = "gemini",
@@ -8585,10 +8607,18 @@ impl QuackApplianceController {
                 if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                     cds.insert(provider_kind, Instant::now() + cooldown);
                 }
-                runtime.ctx.record_voice_provider_cooldown(
-                    active_usage_provider,
-                    cooldown.as_secs(),
-                );
+                if timer.trace.error_kind.as_deref() == Some("billing_depleted") {
+                    runtime.ctx.record_voice_provider_billing_cooldown(
+                        active_usage_provider,
+                        "billing_depleted",
+                        cooldown.as_secs(),
+                    );
+                } else {
+                    runtime.ctx.record_voice_provider_cooldown(
+                        active_usage_provider,
+                        cooldown.as_secs(),
+                    );
+                }
                 log::warn!(
                     event = "voice_provider_post_connect_cooldown",
                     provider = active_usage_provider,

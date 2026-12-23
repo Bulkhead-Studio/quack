@@ -922,6 +922,10 @@ impl QuackUiDriver {
         if self.initialized && self.last_volume != Some(next) {
             // The core reads the latest settings so a delayed projection cannot undo a voice action.
             let _ = self.core_tx.send(CoreEvent::QuackVolume);
+            if let Some(handle) = self.controller.companion_handle() {
+                let s = self.controller.runtime.ctx.settings.get();
+                handle.broadcast_controls_snapshot(volume, muted, s.brightness);
+            }
         }
         self.last_volume = Some(next);
     }
@@ -929,6 +933,10 @@ impl QuackUiDriver {
     pub(super) fn forward_brightness(&mut self, brightness: u8) {
         if self.initialized && self.last_brightness != Some(brightness) {
             let _ = self.core_tx.send(CoreEvent::QuackBrightness(brightness));
+            if let Some(handle) = self.controller.companion_handle() {
+                let s = self.controller.runtime.ctx.settings.get();
+                handle.broadcast_controls_snapshot(s.volume, s.muted, brightness);
+            }
         }
         self.last_brightness = Some(brightness);
     }

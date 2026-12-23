@@ -3020,6 +3020,9 @@ pub struct ProviderSummary {
     pub priority: u8,
     pub is_default: bool,
     pub supports_account_link: bool,
+    pub available: bool,
+    pub receiver_active: bool,
+    pub oauth_configured: bool,
     pub capabilities: MusicCapabilities,
     pub discovery: DiscoveryAdvertisement,
     pub accounts: Vec<MusicAccountPublic>,
@@ -3234,6 +3237,7 @@ pub struct MusicService {
     last_played_track: Mutex<Option<(MusicTrack, bool)>>,
     last_policy_tick: Mutex<Option<(u64, Instant, u64)>>,
     autoplay_radio: AtomicBool,
+    spotify_receiver_active: AtomicBool,
     created_at: Instant,
     local_play_started_ms: AtomicU64,
     /// `local_playback_epoch` currently in-flight inside `handle_local_playback_event` (or marked
@@ -3353,6 +3357,7 @@ impl MusicService {
             last_played_track: Mutex::new(None),
             last_policy_tick: Mutex::new(None),
             autoplay_radio: AtomicBool::new(true),
+            spotify_receiver_active: AtomicBool::new(false),
             created_at: Instant::now(),
             local_play_started_ms: AtomicU64::new(0),
             eof_handling_epoch: Arc::new(AtomicU64::new(0)),
@@ -3430,6 +3435,7 @@ impl MusicService {
             last_played_track: Mutex::new(None),
             last_policy_tick: Mutex::new(None),
             autoplay_radio: AtomicBool::new(true),
+            spotify_receiver_active: AtomicBool::new(false),
             created_at: Instant::now(),
             local_play_started_ms: AtomicU64::new(0),
             eof_handling_epoch: Arc::new(AtomicU64::new(0)),
@@ -5184,25 +5190,43 @@ impl MusicService {
             .filter(|s| !s.is_empty());
     }
 
+    pub fn set_spotify_receiver_active(&self, active: bool) {
+        self.spotify_receiver_active.store(active, Ordering::Relaxed);
+    }
+
     pub fn list_providers(&self) -> Vec<ProviderSummary> {
         let default_id = self.default_provider_id();
         let all_accounts = self.accounts.list_public();
+        let spotify_receiver = self.spotify_receiver_active.load(Ordering::Relaxed);
         self.providers
             .iter()
-            .map(|p| ProviderSummary {
-                id: p.id().to_string(),
-                kind: p.kind(),
-                name: p.display_name().to_string(),
-                priority: p.priority(),
-                is_default: default_id.as_deref() == Some(p.id()),
-                supports_account_link: p.kind().supports_account_link(),
-                capabilities: p.capabilities(),
-                discovery: p.discovery_info(),
-                accounts: all_accounts
+            .map(|p| {
+                let accounts: Vec<MusicAccountPublic> = all_accounts
                     .iter()
                     .filter(|a| a.provider_id == p.id())
                     .cloned()
-                    .collect(),
+                    .collect();
+                let (available, receiver_active, oauth_configured) = match p.kind() {
+                    MusicProviderKind::Spotify => {
+                        let oauth = p.oauth_refresh_config().is_some();
+                        (spotify_receiver || oauth || !accounts.is_empty(), spotify_receiver, oauth)
+                    }
+                    _ => (true, false, p.kind().supports_account_link()),
+                };
+                ProviderSummary {
+                    id: p.id().to_string(),
+                    kind: p.kind(),
+                    name: p.display_name().to_string(),
+                    priority: p.priority(),
+                    is_default: default_id.as_deref() == Some(p.id()),
+                    supports_account_link: p.kind().supports_account_link(),
+                    available,
+                    receiver_active,
+                    oauth_configured,
+                    capabilities: p.capabilities(),
+                    discovery: p.discovery_info(),
+                    accounts,
+                }
             })
             .collect()
     }

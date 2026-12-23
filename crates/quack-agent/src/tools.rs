@@ -327,6 +327,7 @@ impl RuntimeContext {
             guard.active_model = Some(model.to_string());
             guard.cooldowns_until.remove(provider);
         }
+        let _ = self.api_usage.clear_provider_billing_depleted(provider);
     }
 
     /// Record a failover cooldown window for a live voice provider.
@@ -340,6 +341,26 @@ impl RuntimeContext {
                 .cooldowns_until
                 .insert(provider.to_string(), now.saturating_add(cooldown_secs));
         }
+    }
+
+    /// Record a failover cooldown caused by provider billing/credit depletion and persist the alert.
+    pub fn record_voice_provider_billing_cooldown(
+        &self,
+        provider: &str,
+        reason: &str,
+        cooldown_secs: u64,
+    ) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let until = now.saturating_add(cooldown_secs);
+        if let Ok(mut guard) = self.voice_runtime_status.write() {
+            guard.cooldowns_until.insert(provider.to_string(), until);
+        }
+        let _ = self
+            .api_usage
+            .record_provider_billing_depleted(provider, reason, until);
     }
 
     /// Snapshot live voice provider telemetry with expired cooldowns pruned.
@@ -2031,9 +2052,9 @@ impl QuackRuntime {
             .clone()
             .unwrap_or_else(|| cfg.data_dir.join("packs"));
         let sounds = if cfg.strict_disk_packs {
-            Arc::new(SoundsCatalog::empty())
+            Arc::new(SoundsCatalog::open_empty(&cfg.data_dir))
         } else {
-            Arc::new(SoundsCatalog::with_default_packs())
+            Arc::new(SoundsCatalog::open_with_default_packs(&cfg.data_dir))
         };
         let pack_index = Arc::new(PackIndex::open(&cfg.data_dir.join("packs.db"))?);
         let characters_dir = cfg

@@ -3750,6 +3750,7 @@ async fn handle_photos_metadata(state: &CompanionState, req: &ParsedRequest) -> 
         return HttpResponse::json("500 Internal Server Error", json!({"error": "invalid manifest"}));
     };
     let (mut updated, mut unchanged, mut skipped) = (0usize, 0usize, 0usize);
+    let mut location_updates: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
     for item in batch.updates {
         if !manifest.assets.iter().any(|a| a.filename == item.file)
             || resolve_contained_album_file(&dir, &item.file).is_none()
@@ -3789,9 +3790,15 @@ async fn handle_photos_metadata(state: &CompanionState, req: &ParsedRequest) -> 
             && write_file_atomic_0600(&path, &bytes).is_ok()
         {
             updated += 1;
+            let city = meta.get("city").and_then(Value::as_str).map(str::to_owned);
+            let country = meta.get("country").and_then(Value::as_str).map(str::to_owned);
+            location_updates.push((album_id.clone(), item.file, city, country));
         } else {
             skipped += 1;
         }
+    }
+    if !location_updates.is_empty() {
+        let _ = state.runtime.ctx.screensaver.update_photo_locations(&location_updates);
     }
     if updated > 0 {
         state.mark_ui_dirty();
@@ -6504,6 +6511,8 @@ fn build_ai_config_snapshot(state: &CompanionState) -> Value {
             "voice_ready": readiness.ready,
             "voice_unready_reason": readiness.unready_reason,
             "cooldowns_until": voice_runtime.cooldowns_until,
+            "billing_alerts": state.runtime.ctx.api_usage.summary().billing_alerts,
+            "by_provider": state.runtime.ctx.api_usage.summary().by_provider,
         },
         "system2_active": system2_active,
         "system2_revision": state.runtime.ctx.system2.config_revision(),

@@ -806,6 +806,11 @@ pub trait VoiceSession: Send + Sync {
         0
     }
 
+    /// Drain provider-reported voice session audio seconds accrued since the previous turn boundary.
+    fn take_turn_audio_seconds(&self) -> f64 {
+        0.0
+    }
+
     fn backend_name(&self) -> &'static str;
     /// Server-attested live model identifier reported during session handshake when available.
     fn attested_model(&self) -> Option<String> {

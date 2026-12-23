@@ -1929,6 +1929,8 @@ pub struct OpenAiCodexLiveSession {
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
     attested_model: Arc<std::sync::Mutex<Option<String>>>,
     has_vendor_delegation_id: Arc<AtomicBool>,
+    usage_seconds_reported: Arc<AtomicU64>,
+    usage_seconds_drained: AtomicU64,
     call_id: String,
     pump_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -2080,6 +2082,7 @@ impl OpenAiCodexLiveSession {
         let pending_batch_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
         let attested_model = Arc::new(std::sync::Mutex::new(None));
         let has_vendor_delegation_id = Arc::new(AtomicBool::new(false));
+        let usage_seconds_reported = Arc::new(AtomicU64::new(0));
 
         let reasoning = Arc::clone(&brain_client.reasoning);
         let uplink_rtp_write_errors = Arc::new(AtomicU64::new(0));
@@ -2091,6 +2094,7 @@ impl OpenAiCodexLiveSession {
         let pump_pending_ids = Arc::clone(&pending_batch_ids);
         let pump_attested_model = Arc::clone(&attested_model);
         let pump_has_vendor_del_id = Arc::clone(&has_vendor_delegation_id);
+        let pump_usage_seconds = Arc::clone(&usage_seconds_reported);
         let pump_uplink_errors = Arc::clone(&uplink_rtp_write_errors);
         let pump_empty_delegations = Arc::clone(&empty_delegation_requests);
         let pump_handle = tokio::spawn(run_webrtc_pump(
@@ -2108,6 +2112,7 @@ impl OpenAiCodexLiveSession {
             pump_pending_ids,
             pump_attested_model,
             pump_has_vendor_del_id,
+            pump_usage_seconds,
             pump_uplink_errors,
             pump_empty_delegations,
         ));
@@ -2144,6 +2149,8 @@ impl OpenAiCodexLiveSession {
                 pending_batch_ids,
                 attested_model,
                 has_vendor_delegation_id,
+                usage_seconds_reported,
+                usage_seconds_drained: AtomicU64::new(0),
                 call_id,
                 pump_handle: Mutex::new(Some(pump_handle)),
             }),
@@ -2232,6 +2239,7 @@ async fn run_webrtc_pump(
     pending_batch_ids: Arc<std::sync::Mutex<Vec<String>>>,
     attested_model: Arc<std::sync::Mutex<Option<String>>>,
     has_vendor_delegation_id: Arc<AtomicBool>,
+    usage_seconds_reported: Arc<AtomicU64>,
     uplink_rtp_write_errors: Arc<AtomicU64>,
     empty_delegation_requests: Arc<AtomicU64>,
 ) {
@@ -4107,13 +4115,17 @@ async fn run_webrtc_pump(
                                     );
                                 }
                                 "session.usage.updated" => {
+                                    let seconds = parsed
+                                        .get("usage")
+                                        .and_then(|u| u.get("seconds"))
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    if seconds > 0 {
+                                        usage_seconds_reported.fetch_max(seconds, Ordering::AcqRel);
+                                    }
                                     log::debug!(
                                         event = "codex_usage_updated",
-                                        seconds = parsed
-                                            .get("usage")
-                                            .and_then(|u| u.get("seconds"))
-                                            .and_then(Value::as_u64)
-                                            .unwrap_or(0);
+                                        seconds;
                                         "ChatGPT Live session usage updated"
                                     );
                                 }
@@ -6110,6 +6122,12 @@ pub fn parse_delegation_event(parsed: &Value) -> Option<(String, String)> {
 impl VoiceSession for OpenAiCodexLiveSession {
     fn take_reasoning_activity(&self) -> Option<crate::trace::ReasoningActivity> {
         Some(self.reasoning.take())
+    }
+
+    fn take_turn_audio_seconds(&self) -> f64 {
+        let reported = self.usage_seconds_reported.load(Ordering::Acquire);
+        let prev = self.usage_seconds_drained.swap(reported, Ordering::AcqRel);
+        reported.saturating_sub(prev) as f64
     }
 
     fn backend_name(&self) -> &'static str {

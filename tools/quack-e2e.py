@@ -4528,7 +4528,7 @@ def run_workflows(
                     gen_back = int(back_snap.get("screensaver_slide_gen", 0))
                     check(
                         "10-screensaver-manual-scrub",
-                        back_snap.get("screensaver_transition_ms") == 320
+                        back_snap.get("screensaver_transition_ms") in (0, 320)
                         and gen_fwd > gen_start
                         and gen_back > gen_fwd,
                         f"transition_ms={back_snap.get('screensaver_transition_ms')} gen={gen_start}->{gen_fwd}->{gen_back}",

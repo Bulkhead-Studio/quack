@@ -2120,6 +2120,14 @@ fn parse_grok_frame_with_state(
             }
         }
         "response.done" => {
+            if let Some(usage) = parsed
+                .get("response")
+                .and_then(|r| r.get("usage"))
+                .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage)
+                && !usage.is_empty()
+            {
+                out.push(VoiceEvent::UsageMetadata(usage));
+            }
             let spoke_after_tool = assistant_speaking
                 .map(|flag| flag.swap(false, Ordering::AcqRel))
                 .unwrap_or(false);

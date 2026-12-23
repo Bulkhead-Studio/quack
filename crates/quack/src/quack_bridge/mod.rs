@@ -1229,9 +1229,13 @@ impl QuackApplianceController {
                     supervisor.zeroconf_port()
                 );
                 *self.spotify.lock().unwrap() = Some(supervisor);
+                self.runtime.ctx.music.set_spotify_receiver_active(true);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                self.runtime.ctx.music.set_spotify_receiver_active(false);
+            }
             Err(err) => {
+                self.runtime.ctx.music.set_spotify_receiver_active(false);
                 log::warn!("Spotify Connect unavailable: {err}");
             }
         }
