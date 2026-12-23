@@ -39,9 +39,68 @@ impl Picture {
     }
 }
 
+const PHOTO_INLINE_WAIT: Duration = Duration::from_millis(1_500);
+
+/// Mode of a transient Canvas picture request (`tier="photo"` vs `tier="image"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureMode {
+    /// Real-world safe web photo lookup (`$0` Tier 1 -> critic-gated Tier 2 -> optional AI fallback).
+    Photo,
+    /// Imaginative/custom AI illustration (`pipeline.generate_image`).
+    Drawing,
+}
+
+impl PictureMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Photo => "photo",
+            Self::Drawing => "drawing",
+        }
+    }
+}
+
+/// Zero-PII source tier of a decoded transient Canvas picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PictureSourceTier {
+    Tier1Curated,
+    Tier2GeneralWeb,
+    AiGenerated,
+}
+
+impl PictureSourceTier {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier1Curated => "tier1_curated",
+            Self::Tier2GeneralWeb => "tier2_general_web",
+            Self::AiGenerated => "ai_generated",
+        }
+    }
+}
+
+pub(crate) struct RenderedPicture {
+    pub bytes: Vec<u8>,
+    pub source_tier: PictureSourceTier,
+    pub critic_reviewed: bool,
+}
+
+impl std::fmt::Debug for RenderedPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderedPicture")
+            .field("byte_count", &self.bytes.len())
+            .field("source_tier", &self.source_tier)
+            .field("critic_reviewed", &self.critic_reviewed)
+            .finish()
+    }
+}
+
 #[async_trait]
 pub(crate) trait PictureSource: Send + Sync {
-    async fn render(&self, brief: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Failure>;
+    async fn render(
+        &self,
+        brief: &str,
+        mode: PictureMode,
+        cancel: &AtomicBool,
+    ) -> Result<RenderedPicture, Failure>;
 }
 
 fn local<'a>(lang: &str, en: &'a str, he: &'a str, ru: &'a str) -> &'a str {
@@ -52,7 +111,7 @@ fn local<'a>(lang: &str, en: &'a str, he: &'a str, ru: &'a str) -> &'a str {
     }
 }
 
-fn reason(lang: &str, code: &str) -> &'static str {
+fn reason(lang: &str, mode: PictureMode, code: &str) -> &'static str {
     match code {
         "visual_credits_depleted" => local(
             lang,
@@ -89,6 +148,12 @@ fn reason(lang: &str, code: &str) -> &'static str {
             "The image service didn't respond in time.",
             "שירות התמונות לא ענה בזמן.",
             "Сервис не успел ответить.",
+        ),
+        _ if mode == PictureMode::Photo => local(
+            lang,
+            "I couldn't find a picture for that.",
+            "לא מצאתי תמונה מתאימה.",
+            "Не удалось найти картинку.",
         ),
         _ => local(
             lang,
@@ -138,6 +203,19 @@ impl CanvasService {
         lang: &str,
         wait: bool,
     ) -> Result<Value, String> {
+        self.show_picture_with_mode(prompt, lang, PictureMode::Drawing, wait)
+            .await
+    }
+
+    /// Enqueue a transient picture display in either real-world photo lookup mode
+    /// (`PictureMode::Photo`) or AI illustration mode (`PictureMode::Drawing`).
+    pub async fn show_picture_with_mode(
+        self: &Arc<Self>,
+        prompt: &str,
+        lang: &str,
+        mode: PictureMode,
+        wait: bool,
+    ) -> Result<Value, String> {
         self.ensure_not_sleep()?;
         let prompt = prompt.trim();
         if prompt.is_empty() || prompt.chars().count() > 1500 || check_family_safe(prompt).is_err()
@@ -152,6 +230,24 @@ impl CanvasService {
             .ok_or("visual_unconfigured")?;
         let lang = normalize_canvas_lang(lang).to_string();
         let label = local(&lang, "Picture", "תמונה", "Картинка");
+        let subtitle = match mode {
+            PictureMode::Photo => local(
+                &lang,
+                "Finding a photo…",
+                "מחפש תמונה…",
+                "Ищу фото…",
+            ),
+            PictureMode::Drawing => local(
+                &lang,
+                "Drawing your picture…",
+                "מכין את התמונה…",
+                "Рисую картинку…",
+            ),
+        };
+        let stage_label = match mode {
+            PictureMode::Photo => "Searching",
+            PictureMode::Drawing => "Drawing",
+        };
         let job = format!("picture-{}", uuid::Uuid::new_v4().simple());
         let started = Instant::now();
         let (sid, cancel) = {
@@ -169,7 +265,7 @@ impl CanvasService {
             self.check_job_concurrency_cap()?;
             let cancel = self
                 .jobs
-                .register(job.clone(), "canvas.image", label, "Drawing", 0.1, 0);
+                .register(job.clone(), "canvas.image", label, stage_label, 0.1, 0);
             state.next_session_id += 1;
             let id = state.next_session_id;
             state.generating = Some(job.clone());
@@ -184,13 +280,7 @@ impl CanvasService {
                 round_id: 1,
                 tier: "drawing".into(),
                 title: label.into(),
-                subtitle: local(
-                    &lang,
-                    "Drawing your picture…",
-                    "מכין את התמונה…",
-                    "Рисую картинку…",
-                )
-                .into(),
+                subtitle: subtitle.into(),
                 lang: lang.clone(),
                 rtl: lang == "he",
                 render_state: "loading".into(),
@@ -198,20 +288,22 @@ impl CanvasService {
             };
             (id, cancel)
         };
-        log::info!(event="canvas_image_started"; "Requested a picture");
+        log::info!(event="canvas_image_started",mode=mode.as_str(); "Requested a picture");
         let service = self.clone();
         let key = job.clone();
         let prompt = prompt.to_owned();
-        let handle = tokio::spawn(async move {
+        let mut handle = tokio::spawn(async move {
             let current = || {
                 let state = service.inner.lock().unwrap();
                 state.generating.as_ref() == Some(&key) && state.snapshot.session_id == sid
             };
             let work = async {
-                let bytes = source.render(&prompt, &cancel).await?;
-                tokio::task::spawn_blocking(move || Picture::decode(bytes))
+                let rendered = source.render(&prompt, mode, &cancel).await?;
+                let bytes = rendered.bytes;
+                let picture = tokio::task::spawn_blocking(move || Picture::decode(bytes))
                     .await
-                    .map_err(|_| Failure::VisualRejected)?
+                    .map_err(|_| Failure::VisualRejected)??;
+                Ok::<_, Failure>((picture, rendered.source_tier, rendered.critic_reviewed))
             };
             // Stop work even if a provider is waiting inside an HTTP read.
             let result = tokio::select! {
@@ -238,7 +330,13 @@ impl CanvasService {
                 }
                 drop(state);
                 let _ = service.jobs.cancel(&key);
-                log::info!(event="canvas_image_terminal",status="cancelled",elapsed_ms=elapsed; "Picture retired");
+                log::info!(
+                    event="canvas_image_terminal",
+                    mode=mode.as_str(),
+                    status="cancelled",
+                    elapsed_ms=elapsed;
+                    "Picture retired"
+                );
                 return Err("cancelled".to_owned());
             }
             state.generating = None;
@@ -246,13 +344,30 @@ impl CanvasService {
             frame.round_id += 1;
             frame.subtitle.clear();
             match result {
-                Ok(picture) => {
+                Ok((picture, source_tier, critic_reviewed)) => {
                     frame.picture = Some(picture);
                     frame.tier = "picture".into();
-                    let output =
-                        json!({"status":"ready","session":frame.summary_json(),"job_id":key});
+                    let critic = if critic_reviewed {
+                        "approved"
+                    } else {
+                        "unconfigured_curated_only"
+                    };
+                    let output = json!({
+                        "status":"ready",
+                        "session":frame.summary_json(),
+                        "job_id":key,
+                        "source_tier":source_tier.as_str(),
+                    });
                     service.jobs.mark_ready(&key, label);
-                    log::info!(event="canvas_image_terminal",status="ready",elapsed_ms=elapsed; "Decoded a picture");
+                    log::info!(
+                        event="canvas_image_terminal",
+                        mode=mode.as_str(),
+                        status="ready",
+                        source_tier=source_tier.as_str(),
+                        critic,
+                        elapsed_ms=elapsed;
+                        "Decoded a picture"
+                    );
                     Ok(output)
                 }
                 Err(failure) => {
@@ -260,15 +375,32 @@ impl CanvasService {
                     frame.tier = "error".into();
                     frame.picture_failure = Some(failure);
                     frame.render_state = "failed".into();
-                    frame.feedback = reason(&lang, code).into();
+                    frame.feedback = reason(&lang, mode, code).into();
                     service.jobs.mark_failed(&key, code);
-                    log::warn!(event="canvas_image_terminal",status="failed",reason=code,elapsed_ms=elapsed; "Picture unavailable");
+                    log::warn!(
+                        event="canvas_image_terminal",
+                        mode=mode.as_str(),
+                        status="failed",
+                        reason=code,
+                        elapsed_ms=elapsed;
+                        "Picture unavailable"
+                    );
                     Err(code.to_owned())
                 }
             }
         });
         if wait {
             handle.await.map_err(|_| "visual_unavailable".to_owned())?
+        } else if mode == PictureMode::Photo {
+            match tokio::time::timeout(PHOTO_INLINE_WAIT, &mut handle).await {
+                Ok(joined) => joined.map_err(|_| "visual_unavailable".to_owned())?,
+                Err(_) => Ok(json!({
+                    "status":"started",
+                    "job_id":job,
+                    "tier":"photo",
+                    "hint":"Photo search started. Do not claim the picture is ready."
+                })),
+            }
         } else {
             Ok(json!({"status":"started","job_id":job,"tier":"image",
                 "hint":"Drawing started. Do not claim the picture is ready."}))
@@ -289,12 +421,25 @@ mod tests {
 
     #[async_trait]
     impl PictureSource for Fixture {
-        async fn render(&self, _: &str, _: &AtomicBool) -> Result<Vec<u8>, Failure> {
+        async fn render(
+            &self,
+            _: &str,
+            mode: PictureMode,
+            _: &AtomicBool,
+        ) -> Result<RenderedPicture, Failure> {
             self.called.fetch_add(1, Ordering::SeqCst);
             if self.hold {
                 std::future::pending::<()>().await;
             }
-            self.result.clone()
+            let bytes = self.result.clone()?;
+            Ok(RenderedPicture {
+                bytes,
+                source_tier: match mode {
+                    PictureMode::Photo => PictureSourceTier::Tier1Curated,
+                    PictureMode::Drawing => PictureSourceTier::AiGenerated,
+                },
+                critic_reviewed: true,
+            })
         }
     }
 

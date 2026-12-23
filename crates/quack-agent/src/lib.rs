@@ -100,7 +100,7 @@ pub use calendar_ical::{CalendarEvent, CalendarService, NextCalendarEvent, next_
 pub use canvas::{
     BUILTIN_DUCK_STORY_ID, BUILTIN_GUESS_SOUND_ID, BUILTIN_SOUND_MEMORY_ID, CanvasGenerator,
     CanvasLibraryItem, CanvasPackIndex, CanvasPackRecord, CanvasService, CanvasSessionSnapshot,
-    CanvasShowRequest, CanvasVoiceSink, FixtureCanvasGenerator, canvas_tools,
+    CanvasShowRequest, CanvasVoiceSink, FixtureCanvasGenerator, PictureMode, canvas_tools,
 };
 pub use canvas_templates::{
     CANVAS_CSP, CanvasCommandSpec, CreativeCanvasPayload,
@@ -113,8 +113,10 @@ pub use character_pipeline::{
     FixtureCharacterKitProvider, GeneratedCharacterKit, SkillCommandCharacterKitProvider,
 };
 pub use cloud_media::{
-    AudioBackend, DEFAULT_CLOUD_MEDIA_TIMEOUT, HttpAudioProvider, HttpVisualProvider,
-    MAX_AUDIO_BODY_BYTES, MAX_VISUAL_BODY_BYTES, VisualBackend,
+    AudioBackend, DEFAULT_BRAVE_IMAGES_ENDPOINT, DEFAULT_CLOUD_MEDIA_TIMEOUT,
+    DEFAULT_OPENVERSE_IMAGES_ENDPOINT, DEFAULT_PEXELS_SEARCH_ENDPOINT, HttpAudioProvider,
+    HttpVisualProvider, MAX_AUDIO_BODY_BYTES, MAX_VISUAL_BODY_BYTES, VisualBackend, WebPhotoAsset,
+    WebPhotoTier,
 };
 pub use codex_auth::{
     CODEX_AUTH_PROVIDER_ID, CODEX_BACKEND_BASE_URL, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_ISSUER,

@@ -5204,7 +5204,7 @@ fn handle_link_shared_albums(state: &Arc<CompanionState>, req: &ParsedRequest) -
     }
 }
 
-pub(crate) fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 7] {
+pub(crate) fn ai_provider_catalog() -> [(&'static str, &'static str, &'static str); 9] {
     [
         ("local_server", "Local AI Server", ""),
         ("openai_codex", "ChatGPT (Sign in with GPT)", ""),
@@ -5213,6 +5213,8 @@ pub(crate) fn ai_provider_catalog() -> [(&'static str, &'static str, &'static st
         ("openai", "OpenAI", "OPENAI_API_KEY"),
         ("anthropic", "Anthropic", "ANTHROPIC_API_KEY"),
         ("openrouter", "OpenRouter", "OPENROUTER_API_KEY"),
+        ("pexels", "Pexels Photos", "PEXELS_API_KEY"),
+        ("brave", "Brave Safe Search", "BRAVE_API_KEY"),
     ]
 }
 

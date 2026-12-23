@@ -263,17 +263,33 @@ impl crate::canvas::picture::PictureSource for std::sync::Weak<RuntimeContext> {
     async fn render(
         &self,
         brief: &str,
+        mode: crate::canvas::picture::PictureMode,
         cancel: &AtomicBool,
-    ) -> Result<Vec<u8>, crate::sounds_pipeline::SoundCreateFailure> {
+    ) -> Result<crate::canvas::picture::RenderedPicture, crate::sounds_pipeline::SoundCreateFailure>
+    {
+        use crate::canvas::picture::{PictureMode, PictureSourceTier, RenderedPicture};
         use crate::sounds_pipeline::SoundCreateFailure;
         let ctx = self.upgrade().ok_or(SoundCreateFailure::Cancelled)?;
         let terms = ctx.private_visual_terms();
         let pipeline = Arc::clone(&ctx.sounds_pipeline);
         drop(ctx);
-        let picture = pipeline
-            .generate_image(brief, &terms, &|| cancel.load(Ordering::Acquire))
-            .await?;
-        Ok(picture.bytes)
+        match mode {
+            PictureMode::Photo => {
+                pipeline
+                    .search_web_photo_or_generate(brief, &terms, &|| cancel.load(Ordering::Acquire))
+                    .await
+            }
+            PictureMode::Drawing => {
+                let picture = pipeline
+                    .generate_image(brief, &terms, &|| cancel.load(Ordering::Acquire))
+                    .await?;
+                Ok(RenderedPicture {
+                    bytes: picture.bytes,
+                    source_tier: PictureSourceTier::AiGenerated,
+                    critic_reviewed: true,
+                })
+            }
+        }
     }
 }
 

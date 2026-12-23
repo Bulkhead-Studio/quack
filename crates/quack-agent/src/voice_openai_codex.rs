@@ -775,7 +775,7 @@ pub(crate) fn enrich_realtime_tool_description(name: &str, raw: Option<&str>) ->
         "media_stop" => "Stop active media playback (music, YouTube, Sound Packs, or ambient audio).".to_string(),
         "calendar_next" => "Read the next upcoming event from the linked household calendar.".to_string(),
         "jobs" => "List, cancel, dismiss, or clear background generation jobs.".to_string(),
-        "canvas_show" => "Display a quiz, memory game, interactive story, board or creative canvas. Use tier=image to draw a standalone picture.".to_string(),
+        "canvas_show" => "Display a quiz, memory game, interactive story, board, creative canvas, real-world photo (tier=photo, English brief), or AI drawing (tier=image).".to_string(),
         "canvas_interact" => "Send a command or choice to the currently displayed interactive board or game.".to_string(),
         "canvas_close" => "Close the currently displayed interactive board, game, or creative canvas.".to_string(),
         "family" => "Check upcoming family events/birthdays, add birthdays, or send/dismiss household notes.".to_string(),

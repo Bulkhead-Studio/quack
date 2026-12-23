@@ -42,6 +42,7 @@ use crate::voice::ensure_rustls_crypto_provider;
 mod visual;
 mod visual_chain;
 mod visual_config;
+pub(crate) mod web_photo;
 pub(crate) mod xai;
 pub use visual::ImageProviderChoice;
 pub(crate) use visual::generated_service;
@@ -49,6 +50,10 @@ use visual::{
     VisualApi, gemini_visual_endpoint, generator_service, transport_failure, visual_http_failure,
 };
 pub use visual_chain::ChainedVisualProvider;
+pub use web_photo::{
+    DEFAULT_BRAVE_IMAGES_ENDPOINT, DEFAULT_OPENVERSE_IMAGES_ENDPOINT,
+    DEFAULT_PEXELS_SEARCH_ENDPOINT, WebPhotoAsset, WebPhotoTier,
+};
 pub use xai::verify_xai_image_access;
 
 pub const DEFAULT_CLOUD_MEDIA_TIMEOUT: Duration = Duration::from_secs(45);
@@ -108,10 +113,16 @@ pub enum VisualBackend {
         api_key: Option<String>,
         generated: bool,
     },
+    /// Openverse Images API v1 curated CC0/PDM/CC-BY landscape photo search (`mature=false` hardcoded).
+    OpenverseImageSearch { endpoint: String },
     /// Wikimedia Commons real licensed landscape photo search (`action=query&generator=search`).
     WikimediaSearch { endpoint: String },
     /// iNaturalist real wildlife/nature photo lookup (`/v1/taxa`).
     INaturalistSearch { endpoint: String },
+    /// Optional pluggable Pexels Search API v1 landscape photo lookup (`Authorization: <api_key>`).
+    PexelsSearch { endpoint: String, api_key: String },
+    /// Optional Tier 2 Brave Search Images API (`safesearch=strict` hardcoded; requires `VisualCritic`).
+    BraveImageSearch { endpoint: String, api_key: String },
     /// POST Gemini `:generateContent` image generation (`responseModalities: ["IMAGE"]`).
     GeminiGenerateImage {
         endpoint: String,
@@ -138,6 +149,10 @@ impl fmt::Debug for VisualBackend {
                 .field("endpoint", endpoint)
                 .field("generated", generated)
                 .finish(),
+            Self::OpenverseImageSearch { endpoint } => f
+                .debug_struct("OpenverseImageSearch")
+                .field("endpoint", endpoint)
+                .finish(),
             Self::WikimediaSearch { endpoint } => f
                 .debug_struct("WikimediaSearch")
                 .field("endpoint", endpoint)
@@ -145,6 +160,16 @@ impl fmt::Debug for VisualBackend {
             Self::INaturalistSearch { endpoint } => f
                 .debug_struct("INaturalistSearch")
                 .field("endpoint", endpoint)
+                .finish(),
+            Self::PexelsSearch { endpoint, .. } => f
+                .debug_struct("PexelsSearch")
+                .field("endpoint", endpoint)
+                .field("api_key", &"<redacted>")
+                .finish(),
+            Self::BraveImageSearch { endpoint, .. } => f
+                .debug_struct("BraveImageSearch")
+                .field("endpoint", endpoint)
+                .field("api_key", &"<redacted>")
                 .finish(),
             Self::GeminiGenerateImage {
                 endpoint, model, ..
@@ -266,6 +291,7 @@ fn validate_model_segment(model: &str) -> Result<&str, String> {
 pub struct HttpVisualProvider {
     backend: VisualBackend,
     client: reqwest::Client,
+    no_redirect_client: reqwest::Client,
     max_bytes: usize,
     cancel_flag: Option<Arc<AtomicBool>>,
     retry_delays: Vec<Duration>,
@@ -279,11 +305,15 @@ impl HttpVisualProvider {
         max_bytes: Option<usize>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<Self, String> {
-        let client = build_cloud_http_client(timeout.unwrap_or(DEFAULT_CLOUD_MEDIA_TIMEOUT))
+        let effective_timeout = timeout.unwrap_or(DEFAULT_CLOUD_MEDIA_TIMEOUT);
+        let client = build_cloud_http_client(effective_timeout)
             .map_err(|e| format!("init HttpVisualProvider client: {e}"))?;
+        let no_redirect_client = web_photo::build_no_redirect_http_client(effective_timeout)
+            .map_err(|e| format!("init HttpVisualProvider no-redirect client: {e}"))?;
         Ok(Self {
             backend,
             client,
+            no_redirect_client,
             max_bytes: max_bytes
                 .unwrap_or(MAX_VISUAL_BODY_BYTES)
                 .min(MAX_VISUAL_BODY_BYTES),
@@ -317,10 +347,29 @@ impl HttpVisualProvider {
         )
     }
 
+    pub fn openverse_images_default() -> Result<Self, String> {
+        Self::openverse_images(DEFAULT_OPENVERSE_IMAGES_ENDPOINT)
+    }
+
+    pub fn openverse_images(endpoint: impl Into<String>) -> Result<Self, String> {
+        Self::new(
+            VisualBackend::OpenverseImageSearch {
+                endpoint: endpoint.into(),
+            },
+            Some(web_photo::WEB_PHOTO_DOWNLOAD_TIMEOUT),
+            None,
+            None,
+        )
+    }
+
     pub fn wikimedia_default() -> Result<Self, String> {
+        Self::wikimedia_search(DEFAULT_WIKIMEDIA_API_ENDPOINT)
+    }
+
+    pub fn wikimedia_search(endpoint: impl Into<String>) -> Result<Self, String> {
         Self::new(
             VisualBackend::WikimediaSearch {
-                endpoint: DEFAULT_WIKIMEDIA_API_ENDPOINT.to_string(),
+                endpoint: endpoint.into(),
             },
             None,
             None,
@@ -329,11 +378,53 @@ impl HttpVisualProvider {
     }
 
     pub fn inaturalist_default() -> Result<Self, String> {
+        Self::inaturalist_search(DEFAULT_INATURALIST_TAXA_ENDPOINT)
+    }
+
+    pub fn inaturalist_search(endpoint: impl Into<String>) -> Result<Self, String> {
         Self::new(
             VisualBackend::INaturalistSearch {
-                endpoint: DEFAULT_INATURALIST_TAXA_ENDPOINT.to_string(),
+                endpoint: endpoint.into(),
             },
             None,
+            None,
+            None,
+        )
+    }
+
+    pub fn pexels_default(api_key: impl Into<String>) -> Result<Self, String> {
+        Self::pexels_search(DEFAULT_PEXELS_SEARCH_ENDPOINT, api_key)
+    }
+
+    pub fn pexels_search(
+        endpoint: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Result<Self, String> {
+        Self::new(
+            VisualBackend::PexelsSearch {
+                endpoint: endpoint.into(),
+                api_key: api_key.into(),
+            },
+            Some(web_photo::WEB_PHOTO_DOWNLOAD_TIMEOUT),
+            None,
+            None,
+        )
+    }
+
+    pub fn brave_images_default(api_key: impl Into<String>) -> Result<Self, String> {
+        Self::brave_images(DEFAULT_BRAVE_IMAGES_ENDPOINT, api_key)
+    }
+
+    pub fn brave_images(
+        endpoint: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Result<Self, String> {
+        Self::new(
+            VisualBackend::BraveImageSearch {
+                endpoint: endpoint.into(),
+                api_key: api_key.into(),
+            },
+            Some(web_photo::WEB_PHOTO_DOWNLOAD_TIMEOUT),
             None,
             None,
         )
@@ -454,7 +545,24 @@ impl HttpVisualProvider {
                     provenance: sanitize_media_provenance(&format!("http-direct:{endpoint}")),
                 })
             }
+            VisualBackend::OpenverseImageSearch { endpoint } => {
+                web_photo::fetch_openverse_images(
+                    &self.no_redirect_client,
+                    endpoint,
+                    search_subject,
+                    self.max_bytes,
+                    self.cancel_flag.as_deref(),
+                )
+                .await
+            }
             VisualBackend::WikimediaSearch { endpoint } => {
+                let started = Instant::now();
+                let allow_local_http = cfg!(test);
+                let validated_ep = crate::security::validate_ssrf_url(
+                    endpoint,
+                    web_photo::web_photo_ssrf_policy(allow_local_http),
+                )
+                .map_err(|_| SoundCreateFailure::VisualRejected.code().to_string())?;
                 let query = if hint.search_query.as_deref().is_some_and(|s| !s.trim().is_empty()) {
                     format!("{search_subject} filetype:bitmap")
                 } else {
@@ -463,22 +571,24 @@ impl HttpVisualProvider {
                         None => format!("{subject} filetype:bitmap"),
                     }
                 };
-                let resp = self
-                    .client
-                    .get(endpoint)
-                    .query(&[
-                        ("action", "query"),
-                        ("generator", "search"),
-                        ("gsrnamespace", "6"),
-                        ("gsrsearch", query.as_str()),
-                        ("gsrlimit", "15"),
-                        ("prop", "imageinfo"),
-                        ("iiprop", "url|size|mime"),
-                        ("format", "json"),
-                    ])
+                let mut req = self.no_redirect_client.get(validated_ep).query(&[
+                    ("action", "query"),
+                    ("generator", "search"),
+                    ("gsrnamespace", "6"),
+                    ("gsrsearch", query.as_str()),
+                    ("gsrlimit", "15"),
+                    ("prop", "imageinfo|categories"),
+                    ("cllimit", "max"),
+                    ("iiprop", "url|size|mime|extmetadata"),
+                    ("format", "json"),
+                ]);
+                if hint.web_photo_search {
+                    req = req.timeout(web_photo::WEB_PHOTO_SEARCH_TIMEOUT);
+                }
+                let resp = req
                     .send()
                     .await
-                    .map_err(|e| format!("Wikimedia visual search HTTP error: {e}"))?;
+                    .map_err(|e| transport_failure(&e).code().to_string())?;
                 if !resp.status().is_success() {
                     return Err(format!("Wikimedia visual search HTTP {}", resp.status()));
                 }
@@ -488,80 +598,45 @@ impl HttpVisualProvider {
                     .map_err(|e| format!("Wikimedia visual JSON decode: {e}"))?;
                 let urls = pick_wikimedia_landscape_image_urls(&v, 5);
                 if urls.is_empty() {
-                    return Err(format!(
-                        "Wikimedia Commons found no >=1280x800 landscape photo for '{subject}'"
-                    ));
+                    return Err(SoundCreateFailure::VisualUnavailable.code().to_string());
                 }
-                let mut last_err = String::new();
-                for url in urls {
-                    self.check_cancelled()?;
-                    let validated = match validate_cloud_download_url(&url, cfg!(test)) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            last_err = e;
-                            continue;
-                        }
-                    };
-                    let img_resp = match self.client.get(validated).send().await {
-                        Ok(r) if r.status().is_success() => r,
-                        Ok(r) => {
-                            last_err = format!("Wikimedia image download HTTP {}", r.status());
-                            continue;
-                        }
-                        Err(e) => {
-                            last_err = format!("Wikimedia image download error: {e}");
-                            continue;
-                        }
-                    };
-                    let raw = match read_bounded_body(
-                        img_resp,
-                        self.max_bytes,
-                        self.cancel_flag.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(b) => b,
-                        Err(e) if e == "cancelled" => return Err(e),
-                        Err(e) => {
-                            last_err = e;
-                            continue;
-                        }
-                    };
-                    if let Err(e) = reject_line_art_or_white_cutout(&raw) {
-                        last_err = e;
-                        continue;
-                    }
-                    let normalized = match normalize_generated_landscape_16_10(&raw) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            last_err = e;
-                            continue;
-                        }
-                    };
-                    return Ok(VisualAsset {
-                        extension: "jpg".to_string(),
-                        bytes: normalized,
-                        generated: false,
-                        provenance: sanitize_media_provenance(&format!("wikimedia-commons:{url}")),
-                    });
-                }
-                Err(if last_err.is_empty() {
-                    format!("Wikimedia Commons candidates failed for '{subject}'")
-                } else {
-                    last_err
-                })
+                web_photo::download_first_valid_web_photo(
+                    urls,
+                    WebPhotoTier::Tier1Curated,
+                    "wikimedia",
+                    "wikimedia-commons",
+                    true,
+                    self.max_bytes,
+                    self.cancel_flag.as_deref(),
+                    allow_local_http,
+                    &self.no_redirect_client,
+                    started,
+                )
+                .await
             }
             VisualBackend::INaturalistSearch { endpoint } => {
                 if qualifier.map(str::trim).is_some_and(|q| !q.is_empty()) {
                     return Err("iNaturalist lookup skipped for qualified scene".into());
                 }
-                let resp = self
-                    .client
-                    .get(endpoint)
-                    .query(&[("q", search_subject), ("per_page", "5"), ("is_active", "true")])
+                let started = Instant::now();
+                let allow_local_http = cfg!(test);
+                let validated_ep = crate::security::validate_ssrf_url(
+                    endpoint,
+                    web_photo::web_photo_ssrf_policy(allow_local_http),
+                )
+                .map_err(|_| SoundCreateFailure::VisualRejected.code().to_string())?;
+                let mut req = self.no_redirect_client.get(validated_ep).query(&[
+                    ("q", search_subject),
+                    ("per_page", "5"),
+                    ("is_active", "true"),
+                ]);
+                if hint.web_photo_search {
+                    req = req.timeout(web_photo::WEB_PHOTO_SEARCH_TIMEOUT);
+                }
+                let resp = req
                     .send()
                     .await
-                    .map_err(|e| format!("iNaturalist HTTP error: {e}"))?;
+                    .map_err(|e| transport_failure(&e).code().to_string())?;
                 if !resp.status().is_success() {
                     return Err(format!("iNaturalist HTTP {}", resp.status()));
                 }
@@ -571,62 +646,43 @@ impl HttpVisualProvider {
                     .map_err(|e| format!("iNaturalist JSON decode: {e}"))?;
                 let urls = pick_inaturalist_photo_urls(&v, 5);
                 if urls.is_empty() {
-                    return Err(format!("iNaturalist found no photo for '{subject}'"));
+                    return Err(SoundCreateFailure::VisualUnavailable.code().to_string());
                 }
-                let mut last_err = String::new();
-                for url in urls {
-                    self.check_cancelled()?;
-                    let validated = match validate_cloud_download_url(&url, cfg!(test)) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            last_err = e;
-                            continue;
-                        }
-                    };
-                    let img_resp = match self.client.get(validated).send().await {
-                        Ok(r) if r.status().is_success() => r,
-                        Ok(r) => {
-                            last_err = format!("iNaturalist image download HTTP {}", r.status());
-                            continue;
-                        }
-                        Err(e) => {
-                            last_err = format!("iNaturalist image download error: {e}");
-                            continue;
-                        }
-                    };
-                    let raw = match read_bounded_body(
-                        img_resp,
-                        self.max_bytes,
-                        self.cancel_flag.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(b) => b,
-                        Err(e) if e == "cancelled" => return Err(e),
-                        Err(e) => {
-                            last_err = e;
-                            continue;
-                        }
-                    };
-                    let normalized = match normalize_generated_landscape_16_10(&raw) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            last_err = e;
-                            continue;
-                        }
-                    };
-                    return Ok(VisualAsset {
-                        extension: "jpg".to_string(),
-                        bytes: normalized,
-                        generated: false,
-                        provenance: sanitize_media_provenance(&format!("inaturalist:{url}")),
-                    });
-                }
-                Err(if last_err.is_empty() {
-                    format!("iNaturalist candidates failed for '{subject}'")
-                } else {
-                    last_err
-                })
+                web_photo::download_first_valid_web_photo(
+                    urls,
+                    WebPhotoTier::Tier1Curated,
+                    "inaturalist",
+                    "inaturalist",
+                    false,
+                    self.max_bytes,
+                    self.cancel_flag.as_deref(),
+                    allow_local_http,
+                    &self.no_redirect_client,
+                    started,
+                )
+                .await
+            }
+            VisualBackend::PexelsSearch { endpoint, api_key } => {
+                web_photo::fetch_pexels_images(
+                    &self.no_redirect_client,
+                    endpoint,
+                    api_key,
+                    search_subject,
+                    self.max_bytes,
+                    self.cancel_flag.as_deref(),
+                )
+                .await
+            }
+            VisualBackend::BraveImageSearch { endpoint, api_key } => {
+                web_photo::fetch_brave_images(
+                    &self.no_redirect_client,
+                    endpoint,
+                    api_key,
+                    search_subject,
+                    self.max_bytes,
+                    self.cancel_flag.as_deref(),
+                )
+                .await
             }
             VisualBackend::GeminiGenerateImage {
                 endpoint,
@@ -2701,11 +2757,6 @@ pub fn normalize_generated_landscape_16_10(raw_bytes: &[u8]) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-fn contains_bad_term(text: &str, terms: &[&str]) -> bool {
-    let low = text.to_ascii_lowercase();
-    terms.iter().any(|t| low.contains(t))
-}
-
 fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() || needle.len() > haystack.len() {
         return false;
@@ -2949,8 +3000,7 @@ fn pick_wikimedia_landscape_image_urls(v: &Value, max_results: usize) -> Vec<Str
     };
     let mut urls = Vec::new();
     for page in pages.values() {
-        let title = page.get("title").and_then(Value::as_str).unwrap_or("");
-        if contains_bad_term(title, BAD_WIKIMEDIA_VISUAL_TERMS) {
+        if !web_photo::is_wikimedia_page_safe(page) {
             continue;
         }
         let Some(info) = page
@@ -3127,6 +3177,9 @@ fn pick_inaturalist_photo_urls(v: &Value, max_results: usize) -> Vec<String> {
     };
     let mut urls = Vec::new();
     for item in results {
+        if !web_photo::is_inaturalist_item_safe(item) {
+            continue;
+        }
         let Some(photo) = item.get("default_photo") else {
             continue;
         };

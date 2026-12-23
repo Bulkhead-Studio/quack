@@ -34,7 +34,7 @@ use crate::policy::{check_family_safe, sanitize_text};
 use crate::state::{FocusMode, SettingsStore, TimerStore};
 
 pub(crate) mod picture;
-pub use picture::Picture;
+pub use picture::{Picture, PictureMode};
 mod spoken;
 
 /// Built-in Tier 0 offline game pack IDs.
@@ -3764,18 +3764,29 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                         };
-                        if args["tier"] == "image" {
+                        let picture_mode = match args.get("tier").and_then(Value::as_str) {
+                            Some("photo") => Some(picture::PictureMode::Photo),
+                            Some("image") => Some(picture::PictureMode::Drawing),
+                            _ => None,
+                        };
+                        if let Some(mode) = picture_mode {
                             if ["pack_id", "template_kind", "template", "cameo_character_id", "character_id"]
                                 .iter()
                                 .any(|k| has_non_empty(k))
-                                || args["creative"] == true || args["update_current"] == true {
+                                || args["creative"] == true
+                                || args["update_current"] == true
+                            {
                                 return Err(canvas_tool_err("conflicting picture and document request"));
                             }
-                            return svc.show_picture(
-                                args["brief"].as_str().unwrap_or_default(),
-                                non_empty_str("lang").unwrap_or("en"),
-                                args["wait"].as_bool().unwrap_or(false),
-                            ).await.map_err(canvas_tool_err);
+                            return svc
+                                .show_picture_with_mode(
+                                    args["brief"].as_str().unwrap_or_default(),
+                                    non_empty_str("lang").unwrap_or("en"),
+                                    mode,
+                                    args["wait"].as_bool().unwrap_or(false),
+                                )
+                                .await
+                                .map_err(canvas_tool_err);
                         }
                         let template_kind = non_empty_str("template_kind")
                             .or_else(|| non_empty_str("template"))
@@ -3819,7 +3830,7 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                 "properties": {
                     "pack_id": { "type": "string", "description": "Built-in ID (builtin-guess-sound, builtin-sound-memory, builtin-duck-story) or saved pack ID." },
                     "brief": { "type": "string", "description": "Topic or creative brief when generating a new activity or canvas." },
-                    "tier": { "type": "string", "enum": ["auto", "template", "creative", "image"], "description": "Use image to draw a standalone picture." },
+                    "tier": { "type": "string", "enum": ["auto", "template", "creative", "photo", "image"], "description": "Use photo for a real-world photo lookup or image to draw a custom picture." },
                     "template_kind": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story","board"], "description": "Fast-Path template kind." },
                     "lang": { "type": "string", "enum": ["en", "he", "ru"], "description": "Activity language." },
                     "age_band": { "type": "string", "enum": ["toddler", "early", "older"], "description": "Kid difficulty level." },
@@ -5219,5 +5230,120 @@ duration_ms = 100
         let custom_snap = rt.ctx.canvas.snapshot();
         assert_eq!(custom_snap.pack_id.as_deref(), Some("sound-memory"));
         assert_eq!(custom_snap.title, "Family Custom Memory");
+    }
+
+    #[tokio::test]
+    async fn canvas_show_photo_tier_routes_cleanly_ignores_null_args_and_blocks_conflicts() {
+        use std::sync::atomic::AtomicBool;
+        struct ModeRecordingSource {
+            modes: Mutex<Vec<picture::PictureMode>>,
+            jpeg: Vec<u8>,
+        }
+        #[async_trait]
+        impl picture::PictureSource for ModeRecordingSource {
+            async fn render(
+                &self,
+                _: &str,
+                mode: picture::PictureMode,
+                _: &AtomicBool,
+            ) -> Result<picture::RenderedPicture, crate::sounds_pipeline::SoundCreateFailure> {
+                self.modes.lock().unwrap().push(mode);
+                Ok(picture::RenderedPicture {
+                    bytes: self.jpeg.clone(),
+                    source_tier: match mode {
+                        picture::PictureMode::Photo => picture::PictureSourceTier::Tier1Curated,
+                        picture::PictureMode::Drawing => picture::PictureSourceTier::AiGenerated,
+                    },
+                    critic_reviewed: true,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = crate::tools::QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(dir.path()))
+            .unwrap();
+        let recorder = Arc::new(ModeRecordingSource {
+            modes: Mutex::new(Vec::new()),
+            jpeg: crate::sounds_pipeline::encode_solid_jpeg(1280, 800, [24, 118, 198], 84)
+                .unwrap(),
+        });
+        rt.ctx.canvas.set_picture_source(recorder.clone());
+
+        // 1. Real-world photo request via VoiceFacade resolves inline (<1.5s) with null optional fields.
+        let (canon, canon_args) = crate::voice_facade::resolve_voice_facade_call(
+            "canvas_show",
+            json!({
+                "brief": "Eiffel Tower",
+                "tier": "photo",
+                "pack_id": null,
+                "template": "",
+                "cameo_character_id": null,
+                "lang": "he"
+            }),
+        )
+        .unwrap();
+        let photo_res = rt
+            .invoke(CallerPrincipal::FamilyVoice, &canon, canon_args)
+            .await;
+        assert!(photo_res.ok, "tier=photo must succeed: {}", photo_res.output);
+        assert_eq!(photo_res.output["status"], "ready");
+        assert_eq!(photo_res.output["source_tier"], "tier1_curated");
+        let snap = rt.ctx.canvas.snapshot();
+        assert_eq!(snap.tier, "picture");
+        assert_eq!(snap.lang, "he");
+        assert!(snap.picture.is_some());
+        rt.ctx.canvas.close();
+
+        // 2. Imaginative drawing request routes to Drawing mode (AI image generation).
+        let draw_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({
+                    "brief": "A purple dragon on a skateboard",
+                    "tier": "image",
+                    "pack_id": null,
+                    "lang": "en",
+                    "wait": true
+                }),
+            )
+            .await;
+        assert!(draw_res.ok, "tier=image must succeed: {}", draw_res.output);
+        assert_eq!(draw_res.output["source_tier"], "ai_generated");
+        assert_eq!(
+            *recorder.modes.lock().unwrap(),
+            vec![picture::PictureMode::Photo, picture::PictureMode::Drawing]
+        );
+        rt.ctx.canvas.close();
+
+        // 3. Conflicting non-empty pack_id with tier=photo is rejected.
+        let conflict = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({
+                    "brief": "Eiffel Tower",
+                    "tier": "photo",
+                    "pack_id": BUILTIN_GUESS_SOUND_ID,
+                    "lang": "en"
+                }),
+            )
+            .await;
+        assert!(!conflict.ok, "conflicting pack_id + tier=photo must fail");
+
+        // 4. Unsafe query is blocked by deterministic family-safe policy gate before hitting source.
+        let blocked = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.show",
+                json!({
+                    "brief": "explicit porn gore",
+                    "tier": "photo",
+                    "lang": "en"
+                }),
+            )
+            .await;
+        assert!(!blocked.ok, "unsafe tier=photo prompt must be blocked");
+        assert_eq!(recorder.modes.lock().unwrap().len(), 2);
     }
 }

@@ -177,6 +177,8 @@ pub struct MediaFetchHint {
     pub prefer_generated: bool,
     /// A standalone picture may never be satisfied by search or a stock photo.
     pub require_generated: bool,
+    /// Transient Canvas web photo lookup (never persisted to Sound Packs).
+    pub web_photo_search: bool,
     /// Optional non-personal reference image bytes for live conversational image remixing.
     pub reference_image_bytes: Option<Vec<u8>>,
     /// Target Nest-grade SFX duration in seconds (`1.95..=5.2`).
@@ -211,6 +213,17 @@ pub trait VisualProvider: Send + Sync {
         _blocked_pii_names: &[String],
         _cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<VisualAsset, String> {
+        Err(SoundCreateFailure::VisualUnconfigured.code().into())
+    }
+
+    /// Transient Canvas family-safe web photo lookup (Openverse -> Wikimedia -> iNaturalist
+    /// -> optional Pexels -> optional critic-gated Brave). Never writes to Sound Packs.
+    async fn fetch_web_photo(
+        &self,
+        _query: &str,
+        _blocked_pii_names: &[String],
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<crate::cloud_media::WebPhotoAsset, String> {
         Err(SoundCreateFailure::VisualUnconfigured.code().into())
     }
 
@@ -1752,9 +1765,128 @@ fn strip_metadata_reencode_jpeg(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// A validated transient 1280×800 web photo held only by its caller. Never written to Sound Packs.
+#[derive(Clone)]
+pub struct TransientWebPhoto {
+    pub bytes: Vec<u8>,
+    pub mime_type: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub tier: crate::cloud_media::WebPhotoTier,
+    pub critic_reviewed: bool,
+    pub provenance: String,
+}
+
+impl std::fmt::Debug for TransientWebPhoto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransientWebPhoto")
+            .field("byte_count", &self.bytes.len())
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("tier", &self.tier)
+            .field("critic_reviewed", &self.critic_reviewed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SoundsPipeline {
     pub fn reload_visual_config(&self) {
         self.visual_provider.reload_visual_config();
+    }
+
+    /// Look up a family-safe real-world web photo for immediate transient Canvas display.
+    /// Never writes to disk, Sound Packs, staging, or remix provenance.
+    pub async fn search_web_photo(
+        &self,
+        query: &str,
+        blocked_pii_names: &[String],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<TransientWebPhoto, SoundCreateFailure> {
+        use SoundCreateFailure::*;
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let safe_query = crate::policy::sanitize_for_cloud_visual(query, blocked_pii_names)
+            .map_err(|_| PolicyBlocked)?;
+        let result = self
+            .visual_provider
+            .fetch_web_photo(&safe_query, blocked_pii_names, cancelled)
+            .await;
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let web = result.map_err(|err| SoundCreateFailure::visual(&err))?;
+        if web.asset.generated
+            || web.asset.bytes.len() > crate::cloud_media::MAX_VISUAL_BODY_BYTES
+            || image::guess_format(&web.asset.bytes).ok() != Some(ImageFormat::Jpeg)
+        {
+            return Err(VisualRejected);
+        }
+        let (width, height) = validate_visual_bytes(&web.asset.bytes).map_err(|_| VisualRejected)?;
+        if (width, height) != (MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT) {
+            return Err(VisualRejected);
+        }
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        Ok(TransientWebPhoto {
+            bytes: web.asset.bytes,
+            mime_type: "image/jpeg",
+            width,
+            height,
+            tier: web.tier,
+            critic_reviewed: web.critic_reviewed,
+            provenance: web.asset.provenance,
+        })
+    }
+
+    /// Look up a real-world web photo first (`$0`, `<1.5 s`), gracefully falling back to
+    /// configured AI image generation on genuine lookup misses (never on `PolicyBlocked`,
+    /// `Cancelled`, or exhausted credits/quotas).
+    pub(crate) async fn search_web_photo_or_generate(
+        &self,
+        query: &str,
+        blocked_pii_names: &[String],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<crate::canvas::picture::RenderedPicture, SoundCreateFailure> {
+        use crate::canvas::picture::{PictureSourceTier, RenderedPicture};
+        use SoundCreateFailure::*;
+        match self.search_web_photo(query, blocked_pii_names, cancelled).await {
+            Ok(photo) => Ok(RenderedPicture {
+                bytes: photo.bytes,
+                source_tier: match photo.tier {
+                    crate::cloud_media::WebPhotoTier::Tier1Curated => {
+                        PictureSourceTier::Tier1Curated
+                    }
+                    crate::cloud_media::WebPhotoTier::Tier2GeneralWeb => {
+                        PictureSourceTier::Tier2GeneralWeb
+                    }
+                },
+                critic_reviewed: photo.critic_reviewed,
+            }),
+            Err(
+                reason @ (Cancelled | PolicyBlocked | VisualCreditsDepleted | VisualQuotaExceeded),
+            ) => Err(reason),
+            Err(photo_miss) => {
+                log::info!(
+                    event = "canvas_photo_ai_fallback",
+                    trigger_reason = photo_miss.code();
+                    "Falling back to AI image generation after web photo miss"
+                );
+                match self
+                    .generate_image(query, blocked_pii_names, cancelled)
+                    .await
+                {
+                    Ok(img) => Ok(RenderedPicture {
+                        bytes: img.bytes,
+                        source_tier: PictureSourceTier::AiGenerated,
+                        critic_reviewed: true,
+                    }),
+                    Err(VisualUnconfigured) => Err(photo_miss),
+                    Err(ai_err) => Err(ai_err),
+                }
+            }
+        }
     }
 
     /// Generate an image for immediate display. The caller owns cancellation and retention.
@@ -1891,6 +2023,7 @@ impl SoundsPipeline {
             generation_prompt: Some(safe_prompt),
             prefer_generated: true,
             require_generated: false,
+            web_photo_search: false,
             reference_image_bytes: Some(clean_ref_jpeg),
             target_duration_secs: None,
             blocked_pii_names: blocked_pii_names.to_vec(),
@@ -2647,6 +2780,7 @@ impl SoundsPipeline {
                     .then(|| p.visual_prompt.trim().to_string()),
                 prefer_generated: true,
                 require_generated: false,
+                web_photo_search: false,
                 reference_image_bytes: None,
                 target_duration_secs: None,
                 blocked_pii_names: Vec::new(),
@@ -2664,6 +2798,7 @@ impl SoundsPipeline {
                     .then(|| p.audio_prompt.trim().to_string()),
                 prefer_generated: true,
                 require_generated: false,
+                web_photo_search: false,
                 reference_image_bytes: None,
                 target_duration_secs,
                 blocked_pii_names: Vec::new(),

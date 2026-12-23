@@ -312,12 +312,12 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Board, game, or draw (tier=image).")
+            .with_description("Board, game, photo, or draw.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
                     "brief": { "type": "string" },
-                    "tier": { "type": "string", "enum": ["auto", "template", "creative", "image"] },
+                    "tier": { "type": "string", "enum": ["auto", "template", "creative", "photo", "image"] },
                     "template": { "type": "string", "enum": ["choice_quiz", "memory_grid", "spotlight_story", "board"] },
                     "pack_id": { "type": "string" },
                     "cameo_character_id": { "type": "string" },

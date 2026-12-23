@@ -233,7 +233,13 @@ impl ChainedVisualProvider {
         deadlines.insert(account.to_owned(), (now + VISUAL_RECHECK_AFTER, reason));
         drop(deadlines);
         let provider = match account {
-            "gemini" | "openai-images" | "xai-images" | "direct-url" | "visual-critic" => account,
+            "gemini"
+            | "openai-images"
+            | "xai-images"
+            | "direct-url"
+            | "visual-critic"
+            | "pexels"
+            | "brave-images" => account,
             _ => "other",
         };
         if reason == VisualCreditsDepleted {
@@ -276,7 +282,8 @@ impl ChainedVisualProvider {
             .chain(self.providers.iter().cloned())
             .filter(|(name, _)| {
                 let generator = generator_service(name);
-                pin.allows(service(name))
+                !web_photo::is_transient_canvas_only_provider(name)
+                    && pin.allows(service(name))
                     && (!hint.require_generated || generator.is_some())
                     && (hint.reference_image_bytes.is_none() || generator == Some("gemini"))
             })
@@ -466,6 +473,249 @@ impl ChainedVisualProvider {
         check_media_cancelled(cancelled)?;
         Err(failure.unwrap_or(VisualUnavailable).code().into())
     }
+    fn web_photo_routes(&self, pin: ImageProviderChoice) -> (Routes, bool) {
+        let configured = self.configured.lock().unwrap();
+        let mut providers: Vec<Provider> = configured
+            .providers
+            .iter()
+            .map(|(name, provider)| ((*name).to_owned(), Arc::clone(provider)))
+            .chain(self.providers.iter().cloned())
+            .filter(|(name, _)| web_photo::web_photo_tier(name).is_some())
+            .collect();
+        providers.sort_by_key(|(name, _)| web_photo::web_photo_order_key(name));
+        let critics: Vec<_> = configured
+            .critics
+            .iter()
+            .chain(&self.critics)
+            .chain(
+                configured
+                    .pinned_openai
+                    .iter()
+                    .filter(|_| pin == ImageProviderChoice::OpenAi),
+            )
+            .filter(|critic| pin.allows(critic.service()))
+            .cloned()
+            .collect();
+        let blocked_by_config = configured.reload_failed || configured.critic_disabled_by_env;
+        (
+            Routes {
+                providers,
+                critics,
+                require_critic: blocked_by_config,
+            },
+            blocked_by_config,
+        )
+    }
+
+    async fn request_web_photo(
+        &self,
+        query: &str,
+        blocked_pii_names: &[String],
+        pin: ImageProviderChoice,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<WebPhotoAsset, String> {
+        use SoundCreateFailure::*;
+        check_media_cancelled(cancelled)?;
+        let started = Instant::now();
+        let (routes, blocked_by_config) = self.web_photo_routes(pin);
+        if blocked_by_config || routes.providers.is_empty() {
+            return Err(VisualUnconfigured.code().into());
+        }
+        // If a VisualCritic IS configured, never bypass it during a billing/quota pause.
+        if !routes.critics.is_empty()
+            && let Some(reason) = self.all_paused(routes.critics.iter().map(|c| c.service()))
+        {
+            return Err(reason.code().into());
+        }
+        let hint = MediaFetchHint {
+            search_query: Some(query.to_owned()),
+            web_photo_search: true,
+            blocked_pii_names: blocked_pii_names.to_vec(),
+            ..Default::default()
+        };
+        let mut failure: Option<SoundCreateFailure> = None;
+        for (name, provider) in &routes.providers {
+            check_media_cancelled(cancelled)?;
+            let Some(tier) = web_photo::web_photo_tier(name) else {
+                continue;
+            };
+            // Tier 2 (general web) is strictly fail-closed when no VisualCritic is configured
+            // or all configured critics are paused/unavailable.
+            if tier == WebPhotoTier::Tier2GeneralWeb {
+                if routes.critics.is_empty() {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    log::warn!(
+                        event = "canvas_photo_tier_skipped",
+                        source_tier = tier.as_str(),
+                        provider = name.as_str(),
+                        reject_reason = "critic_unavailable",
+                        elapsed_ms;
+                        "Skipped Tier 2 general-web photo search without an active VisualCritic"
+                    );
+                    remember(&mut failure, VisualUnconfigured);
+                    continue;
+                }
+                if let Some(paused_reason) =
+                    self.all_paused(routes.critics.iter().map(|c| c.service()))
+                {
+                    return Err(paused_reason.code().into());
+                }
+            }
+            if !routes.critics.is_empty()
+                && let Some(paused_reason) =
+                    self.all_paused(routes.critics.iter().map(|c| c.service()))
+            {
+                return Err(paused_reason.code().into());
+            }
+            let account = service(name);
+            if let Some(paused_reason) = self.paused(account) {
+                remember(&mut failure, paused_reason);
+                continue;
+            }
+            let attempt_started = Instant::now();
+            let result = provider
+                .fetch_visual_planned(query, None, &hint, cancelled)
+                .await
+                .map_err(|err| SoundCreateFailure::visual(&err));
+            if let Err(reason) = result {
+                self.pause(account, reason);
+            }
+            check_media_cancelled(cancelled)?;
+            let asset = match result {
+                Ok(asset)
+                    if !asset.generated
+                        && asset.bytes.len() <= MAX_VISUAL_BODY_BYTES
+                        && validate_visual_bytes(&asset.bytes).is_ok() =>
+                {
+                    asset
+                }
+                Ok(_) => {
+                    remember(&mut failure, VisualRejected);
+                    continue;
+                }
+                Err(Cancelled) => return Err(Cancelled.code().into()),
+                Err(PolicyBlocked) => {
+                    let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+                    log::warn!(
+                        event = "canvas_photo_provider_failed",
+                        source_tier = tier.as_str(),
+                        provider = name.as_str(),
+                        reject_reason = "unsafe_metadata",
+                        elapsed_ms;
+                        "Web photo provider blocked query by safety policy"
+                    );
+                    return Err(PolicyBlocked.code().into());
+                }
+                Err(reason) => {
+                    let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
+                    log::info!(
+                        event = "canvas_photo_provider_failed",
+                        source_tier = tier.as_str(),
+                        provider = name.as_str(),
+                        reject_reason = reason.code(),
+                        elapsed_ms;
+                        "Web photo provider returned no usable candidate"
+                    );
+                    if reason != VisualUnavailable || tier != WebPhotoTier::Tier1Curated {
+                        remember(&mut failure, reason);
+                    }
+                    continue;
+                }
+            };
+
+            if routes.critics.is_empty() {
+                // Only curated Tier 1 sources can reach here (Tier 2 was gated above).
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                log::info!(
+                    event = "canvas_photo_search_ready",
+                    source_tier = tier.as_str(),
+                    provider = name.as_str(),
+                    critic = "unconfigured_curated_only",
+                    elapsed_ms;
+                    "Selected curated Tier 1 web photo"
+                );
+                return Ok(WebPhotoAsset {
+                    asset,
+                    tier,
+                    critic_reviewed: false,
+                });
+            }
+
+            let verdict = self
+                .review(
+                    &routes.critics,
+                    query,
+                    None,
+                    &asset.bytes,
+                    blocked_pii_names,
+                    cancelled,
+                )
+                .await;
+            check_media_cancelled(cancelled)?;
+            match verdict {
+                Ok(Some(v)) if v.family_safe && v.subject_match => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    log::info!(
+                        event = "canvas_photo_search_ready",
+                        source_tier = tier.as_str(),
+                        provider = name.as_str(),
+                        critic = "approved",
+                        elapsed_ms;
+                        "Approved web photo via VisualCritic"
+                    );
+                    return Ok(WebPhotoAsset {
+                        asset,
+                        tier,
+                        critic_reviewed: true,
+                    });
+                }
+                Ok(Some(v)) if !v.family_safe => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    log::warn!(
+                        event = "canvas_photo_critic_rejected",
+                        source_tier = tier.as_str(),
+                        provider = name.as_str(),
+                        reject_reason = "critic_unsafe",
+                        elapsed_ms;
+                        "VisualCritic rejected web photo for child safety"
+                    );
+                    // Fail closed immediately on unsafe content; never escalate to Tier 2 or AI.
+                    return Err(PolicyBlocked.code().into());
+                }
+                Ok(Some(_)) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    log::info!(
+                        event = "canvas_photo_critic_rejected",
+                        source_tier = tier.as_str(),
+                        provider = name.as_str(),
+                        reject_reason = "critic_mismatch",
+                        elapsed_ms;
+                        "VisualCritic rejected web photo for subject mismatch"
+                    );
+                    remember(&mut failure, VisualRejected);
+                    continue;
+                }
+                Ok(None) => {
+                    // Should not happen with non-empty critics; fail closed defensively.
+                    return Err(VisualRejected.code().into());
+                }
+                Err(reason) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    log::warn!(
+                        event = "canvas_photo_critic_rejected",
+                        source_tier = tier.as_str(),
+                        provider = name.as_str(),
+                        reject_reason = "critic_unavailable",
+                        elapsed_ms;
+                        "VisualCritic unavailable during web photo review (failing closed)"
+                    );
+                    return Err(reason.code().into());
+                }
+            }
+        }
+        check_media_cancelled(cancelled)?;
+        Err(failure.unwrap_or(VisualUnavailable).code().into())
+    }
 }
 
 #[async_trait]
@@ -475,12 +725,19 @@ impl VisualProvider for ChainedVisualProvider {
         let mut configured = self.configured.lock().unwrap();
         let next = source.load().unwrap_or_else(|_| {
             log::warn!(event = "visual_reload_failed"; "Disabled unreadable image provider configuration");
-            ConfiguredVisuals { requires_critic: true, ..Default::default() }
+            ConfiguredVisuals {
+                requires_critic: true,
+                reload_failed: true,
+                ..Default::default()
+            }
         });
         if configured.account_ids != next.account_ids {
             self.revision.fetch_add(1, Ordering::AcqRel);
             let mut pauses = self.cooldowns.lock().unwrap();
-            for (index, name) in ["gemini", "openai-images"].into_iter().enumerate() {
+            for (index, name) in ["gemini", "openai-images", "pexels", "brave-images"]
+                .into_iter()
+                .enumerate()
+            {
                 if configured.account_ids[index].is_some()
                     && next.account_ids[index].is_some()
                     && configured.account_ids[index] != next.account_ids[index]
@@ -522,6 +779,35 @@ impl VisualProvider for ChainedVisualProvider {
         };
         self.fetch_visual_planned(&prompt, None, &hint, cancelled)
             .await
+    }
+
+    async fn fetch_web_photo(
+        &self,
+        query: &str,
+        blocked_pii_names: &[String],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<WebPhotoAsset, String> {
+        let safe_query = crate::policy::sanitize_for_cloud_visual(query, blocked_pii_names)
+            .map_err(|_| SoundCreateFailure::PolicyBlocked.code())?;
+        let revision = self.revision.load(Ordering::Acquire);
+        let pin = (self.selection)();
+        let stop = || cancelled() || self.revision.load(Ordering::Acquire) != revision;
+        let operation = async {
+            let _guard = self.issuance.lock().await;
+            if (self.selection)() != pin {
+                return Err("cancelled".into());
+            }
+            self.request_web_photo(&safe_query, blocked_pii_names, pin, &stop)
+                .await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_media_cancellation(&stop) => Err("cancelled".into()),
+            result = tokio::time::timeout(Duration::from_secs(16), operation) =>
+                result.unwrap_or_else(|_| Err(SoundCreateFailure::TimedOut.code().into())),
+        };
+        check_media_cancelled(&stop)?;
+        result
     }
 
     async fn fetch_visual(

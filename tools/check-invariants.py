@@ -1954,6 +1954,52 @@ def check_visual_provenance_allowlist_sync(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_safe_web_image_search_contract(root: pathlib.Path) -> list[str]:
+    """Enforce retired Google Custom Search ban and hardcoded family-safe web image search guards."""
+    errs: list[str] = []
+    banned_cse = re.compile(r"customsearch\.googleapis\.com|customsearch/v1", re.IGNORECASE)
+    for p in _iter_rust_prod_files(root):
+        src = _read_rust_prod_code(p)
+        for m in banned_cse.finditer(src):
+            rel = p.relative_to(root).as_posix()
+            errs.append(
+                f"{rel}:{_line_of(src, m.start())}: forbidden Google Custom Search JSON API reference "
+                f"`{m.group(0)}` (closed to new customers Jan 2026; shuts down Jan 1, 2027)"
+            )
+
+    web_photo_rs = root / "crates" / "quack-agent" / "src" / "cloud_media" / "web_photo.rs"
+    if web_photo_rs.is_file():
+        src = _read_rust_prod_code(web_photo_rs)
+        if not re.search(r'\(\s*"mature"\s*,\s*"false"\s*\)', src):
+            errs.append(
+                "crates/quack-agent/src/cloud_media/web_photo.rs: Openverse image search must "
+                'hardcode `("mature", "false")` in production code'
+            )
+        if not re.search(r'\(\s*"safesearch"\s*,\s*"strict"\s*\)', src):
+            errs.append(
+                "crates/quack-agent/src/cloud_media/web_photo.rs: Brave image search must "
+                'hardcode `("safesearch", "strict")` in production code'
+            )
+        if not re.search(r"Policy::none\s*\(\s*\)", src):
+            errs.append(
+                "crates/quack-agent/src/cloud_media/web_photo.rs: outbound search/download HTTP client "
+                "must enforce `redirect::Policy::none()` (with manual per-hop SSRF re-validation)"
+            )
+
+    visual_chain_rs = root / "crates" / "quack-agent" / "src" / "cloud_media" / "visual_chain.rs"
+    if visual_chain_rs.is_file():
+        src = _read_rust_prod_code(visual_chain_rs)
+        if "WebPhotoTier::Tier2GeneralWeb" in src and not re.search(
+            r"WebPhotoTier::Tier2GeneralWeb[\s\S]{0,240}routes\.critics\.is_empty\(\)",
+            src,
+        ):
+            errs.append(
+                "crates/quack-agent/src/cloud_media/visual_chain.rs: Tier 2 general-web photo search "
+                "must fail closed when `routes.critics.is_empty()`"
+            )
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -1995,6 +2041,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("voice_error_ws_reset_before_tls", check_voice_error_ws_reset_before_tls),
     ("no_voice_prompt_stage_direction_leak", check_no_voice_prompt_stage_direction_leak),
     ("visual_provenance_allowlist_sync", check_visual_provenance_allowlist_sync),
+    ("safe_web_image_search_contract", check_safe_web_image_search_contract),
 ]
 
 
@@ -2948,6 +2995,23 @@ def run_self_test() -> int:
                 ),
             ),
         ),
+        (
+            "safe_web_image_search_contract_ok",
+            check_safe_web_image_search_contract,
+            lambda r: (
+                _write_file(
+                    r / "crates/quack-agent/src/cloud_media/web_photo.rs",
+                    'fn q() {\n'
+                    '    let _ = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());\n'
+                    '    let _ = [("mature", "false"), ("safesearch", "strict")];\n'
+                    '}\n',
+                ),
+                _write_file(
+                    r / "crates/quack-agent/src/cloud_media/visual_chain.rs",
+                    'fn g() { if tier == WebPhotoTier::Tier2GeneralWeb { if routes.critics.is_empty() { return; } } }\n',
+                ),
+            ),
+        ),
     ]
 
     for name, declaration in [
@@ -3051,6 +3115,34 @@ def run_self_test() -> int:
                 '}\n',
             ),
             "must trust `GeneratedVisualSource::ALL`",
+        ),
+        (
+            "safe_web_image_search_bans_google_cse",
+            check_safe_web_image_search_contract,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/cloud_media/web_photo.rs",
+                'const U: &str = "https://customsearch.googleapis.com/customsearch/v1";\n'
+                'fn q() { let _ = [("mature", "false"), ("safesearch", "strict")]; let _ = Policy::none(); }\n',
+            ),
+            "forbidden Google Custom Search JSON API",
+        ),
+        (
+            "safe_web_image_search_requires_mature_false",
+            check_safe_web_image_search_contract,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/cloud_media/web_photo.rs",
+                'fn q() { let _ = [("safesearch", "strict")]; let _ = Policy::none(); }\n',
+            ),
+            'hardcode `("mature", "false")`',
+        ),
+        (
+            "safe_web_image_search_requires_safesearch_strict",
+            check_safe_web_image_search_contract,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/cloud_media/web_photo.rs",
+                'fn q() { let _ = [("mature", "false")]; let _ = Policy::none(); }\n',
+            ),
+            'hardcode `("safesearch", "strict")`',
         ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:

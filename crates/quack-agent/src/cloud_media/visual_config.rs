@@ -38,7 +38,11 @@ impl VisualConfigSource {
             .or_else(|| saved("gemini"))
             .or_else(|| key_env(&self.gemini_key_env));
         let openai = saved("openai").or_else(|| key_env("OPENAI_API_KEY"));
-        ConfiguredVisuals::new(gemini, openai, self.usage.clone())
+        let pexels = saved("pexels").or_else(|| key_env("PEXELS_API_KEY"));
+        let brave = saved("brave")
+            .or_else(|| key_env("BRAVE_API_KEY"))
+            .or_else(|| key_env("BRAVE_SEARCH_API_KEY"));
+        ConfiguredVisuals::new(gemini, openai, pexels, brave, self.usage.clone())
     }
 }
 
@@ -50,7 +54,9 @@ pub(super) struct ConfiguredVisuals {
     pub critics: Vec<Arc<dyn VisualCritic>>,
     pub pinned_openai: Option<Arc<dyn VisualCritic>>,
     pub requires_critic: bool,
-    pub account_ids: [Option<String>; 2],
+    pub critic_disabled_by_env: bool,
+    pub reload_failed: bool,
+    pub account_ids: [Option<String>; 4],
 }
 
 fn gemini_model(raw: &str) -> &str {
@@ -103,6 +109,8 @@ impl ConfiguredVisuals {
         Self::new(
             key_env("QUACK_IMAGEN_API_KEY").or_else(|| key_env("GEMINI_API_KEY")),
             key_env("OPENAI_API_KEY"),
+            key_env("PEXELS_API_KEY"),
+            key_env("BRAVE_API_KEY").or_else(|| key_env("BRAVE_SEARCH_API_KEY")),
             None,
         )
     }
@@ -110,15 +118,34 @@ impl ConfiguredVisuals {
     fn new(
         gemini: Option<String>,
         openai: Option<String>,
+        pexels: Option<String>,
+        brave: Option<String>,
         usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
     ) -> Result<Self, String> {
         let digest = |key: &String| crate::sounds_pipeline::sha256_hex(key.as_bytes());
+        let review_enabled = !env_non_empty("QUACK_VISUAL_CRITIC").is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        });
         let mut routes = Self {
-            account_ids: [gemini.as_ref().map(digest), openai.as_ref().map(digest)],
+            account_ids: [
+                gemini.as_ref().map(digest),
+                openai.as_ref().map(digest),
+                pexels.as_ref().map(digest),
+                brave.as_ref().map(digest),
+            ],
             // Disabling a service never substitutes for approving its output.
             requires_critic: gemini.is_some() || openai.is_some(),
+            critic_disabled_by_env: !review_enabled,
+            reload_failed: false,
             ..Default::default()
         };
+        routes.providers.push((
+            "openverse-images",
+            Arc::new(HttpVisualProvider::openverse_images_default()?),
+        ));
         routes.providers.push((
             "wikimedia",
             Arc::new(HttpVisualProvider::wikimedia_default()?),
@@ -127,12 +154,18 @@ impl ConfiguredVisuals {
             "inaturalist",
             Arc::new(HttpVisualProvider::inaturalist_default()?),
         ));
-        let review_enabled = !env_non_empty("QUACK_VISUAL_CRITIC").is_some_and(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        });
+        if let Some(key) = pexels {
+            routes.providers.push((
+                "pexels",
+                Arc::new(HttpVisualProvider::pexels_default(key)?),
+            ));
+        }
+        if let Some(key) = brave {
+            routes.providers.push((
+                "brave-images",
+                Arc::new(HttpVisualProvider::brave_images_default(key)?),
+            ));
+        }
         if let Some(key) = gemini {
             let primary = env_non_empty("QUACK_GEMINI_IMAGE_MODEL")
                 .or_else(|| env_non_empty("QUACK_IMAGEN_MODEL"));
