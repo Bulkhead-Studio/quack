@@ -1275,58 +1275,1127 @@ fn music_patterns(lang: &str) -> Vec<MemoryPair> {
         .collect()
 }
 
+/// Look up a handcrafted, kid-friendly, zero-spoiler hint in EN, HE, or RU for any stock
+/// animal, dinosaur/fantasy creature, vehicle, or instrument pack ID.
+pub(crate) fn catalog_sound_hint(pack_id: &str, lang: &str) -> Option<&'static str> {
+    let key = pack_id.trim().to_ascii_lowercase().replace('-', "_");
+    let (en, he, ru) = match key.as_str() {
+        // ---- Pets (11) ----
+        "cat" => (
+            "It has soft whiskers and purrs when it curls up for a cozy nap.",
+            "יש לו שפם רך והוא מגרגר כשנעים לו להתכרבל.",
+            "У него мягкие усы, и он сладко мурлычет, когда греется.",
+        ),
+        "dog" => (
+            "It loves chasing a ball and wags its tail to greet you at the door.",
+            "הוא אוהב לרדוף אחרי כדור ומכשכש בזנב כשחוזרים הביתה.",
+            "Она любит бегать за мячом и весело виляет хвостом при встрече.",
+        ),
+        "rabbit" => (
+            "It has long floppy ears, a puffy tail, and loves hopping toward crunchy carrots.",
+            "יש לו אוזניים ארוכות וזנב פונפון והוא קופץ אל גזר פריך.",
+            "У него длинные уши, пушистый хвостик, и он любит хрустеть морковкой.",
+        ),
+        "guinea_pig" => (
+            "This round furry pet has no tail and loves munching fresh veggies.",
+            "חיית מחמד עגלגלה ופרוותית בלי זנב שאוהבת לנשנש ירקות טריים.",
+            "Этот пушистый пухленький питомец без хвоста обожает хрустеть свежими овощами.",
+        ),
+        "hamster" => (
+            "It stuffs seeds into its chubby cheeks and loves running on a little wheel.",
+            "הוא דוחס גרעינים ללחיים השמנמנות שלו ואוהב לרוץ בגלגל קטן.",
+            "Он прячет зёрнышки за щёки и обожает бегать в маленьком колесе.",
+        ),
+        "ferret" => (
+            "This long, slinky, playful pet loves tunneling through blankets and tubes.",
+            "חיה ארוכה, גמישה ושובבה שאוהבת להשתחל בתוך שמיכות ומנהרות.",
+            "Этот длинный и ловкий озорной зверёк обожает прятаться в пледах и трубах.",
+        ),
+        "cockatiel" => (
+            "A cheerful whistling pet with rosy cheeks and a spiky yellow crest on its head.",
+            "ציפור מחמד שורקנית עם לחיים ורודות וציצית צהובה על הראש.",
+            "Весёлая свистящая птичка с румяными щёчками и жёлтым хохолком на голове.",
+        ),
+        "budgie" => (
+            "A tiny bright-feathered chatterbox that loves sitting on a perch and swinging.",
+            "ציפור צבעונית קטנטנה ופטפטנית שאוהבת להתנדנד על נדנדה.",
+            "Маленькая яркая болтушка, которая любит качаться на жёрдочке.",
+        ),
+        "canary" => (
+            "A sunny yellow songbird famous for singing sweet morning melodies.",
+            "ציפור שיר צהובה ושמחה שמפורסמת במנגינות הבוקר המתוקות שלה.",
+            "Солнечно-жёлтая певчая птичка, которая поёт нежные утренние трели.",
+        ),
+        "chinchilla" => (
+            "This super-fluffy gray hopper has velvet-soft fur and takes dust baths.",
+            "מכרסם אפור ורך כמו קטיפה שאוהב לעשות אמבטיות של חול דק.",
+            "Этот пушистый серый зверёк с бархатным мехом любит купаться в мелком песке.",
+        ),
+        "portuguese_water_dog" => (
+            "A curly-coated swimming buddy with webbed paws who once helped fishermen at sea.",
+            "חבר מתולתל עם כפות שחייה שבעבר עזר לדייגים בלב הים.",
+            "Кудрявый любитель плавать с перепонками на лапах, который помогал рыбакам.",
+        ),
+        // ---- Farm (19) ----
+        "cow" => (
+            "It grazes in green meadows and gives us fresh milk for breakfast.",
+            "היא רועה באחו הירוק ונותנת לנו חלב טרי לארוחת הבוקר.",
+            "Она пасётся на зелёном лугу и даёт нам вкусное молоко.",
+        ),
+        "bull" => (
+            "A big, strong horned meadow giant with a deep voice and heavy hooves.",
+            "ענק חווה חזק עם קרניים גדולות, פרסות כבדות וקול עמוק.",
+            "Большой сильный рогатый великан с тяжёлыми копытами и грозным голосом.",
+        ),
+        "pig" => (
+            "It has a curly tail, a round pink snout, and loves splashing in muddy puddles.",
+            "יש לו זנב מסולסל, אף ורוד ועגול והוא אוהב להשתכשך בשלוליות בוץ.",
+            "У неё хвостик крючком, розовый пятачок и огромная любовь к лужам.",
+        ),
+        "sheep" => (
+            "It wears a thick, fluffy woolly coat that keeps us warm in winter.",
+            "היא לובשת מעיל צמר עבה ורך שמחמם אותנו בחורף.",
+            "На ней густая кудрявая шубка, из которой вяжут тёплые свитера.",
+        ),
+        "ram" => (
+            "A woolly mountain climber crowned with big curled horns.",
+            "מטפס הרים צמרירי עם קרניים גדולות ומסולסלות.",
+            "Кудрявый горный смельчак с большими закрученными рогами.",
+        ),
+        "goat" => (
+            "A nimble bearded climber with little horns that loves munching leaves and hay.",
+            "מטפסת זריזה עם זקן קטן וקרניים שאוהבת לכרסם עלים וחציר.",
+            "Ловкая бородатая непоседа с рожками, которая любит взбираться повыше.",
+        ),
+        "horse" => (
+            "It has a flowing mane, strong hooves, and loves galloping across wide fields.",
+            "יש לו רעמה מתנופפת ופרסות חזקות והוא אוהב לדהור בשדות פתוחים.",
+            "У неё пышная грива и быстрые копыта — она обожает скакать по полю.",
+        ),
+        "donkey" => (
+            "It has very long ears, a sturdy back, and loves carrying baskets down dusty paths.",
+            "יש לו אוזניים ארוכות מאוד והוא עוזר לשאת סלים בשבילים.",
+            "У него очень длинные уши, и он умеет носить тяжёлые корзины по тропинкам.",
+        ),
+        "mule" => (
+            "A sturdy, sure-footed trail helper with long ears and strong hooves.",
+            "עוזר חזק ויציב בטיולי הרים עם אוזניים ארוכות ופרסות חסונות.",
+            "Выносливый и упрямый помощник на горных тропах с длинными ушами.",
+        ),
+        "chicken" => (
+            "This feathered farm friend scratches in the yard and lays fresh eggs in a nest.",
+            "חברת חווה מנוצה שמנקרת בחצר ומטילה ביצים טריות בקן.",
+            "Пернатая жительница двора, которая клюёт зёрнышки и несёт яйца.",
+        ),
+        "rooster" => (
+            "It sports a bright red comb and wakes up the whole farm at sunrise.",
+            "יש לו כרבולת אדומה וגאה והוא מעיר את כל המשק בזריחה.",
+            "У него яркий красный гребешок, и он будит всех на рассвете.",
+        ),
+        "chick" => (
+            "A tiny, fluffy yellow hatchling that just popped out of an eggshell.",
+            "קטנטן צהוב ופלומתי שזה עתה בקע מהביצה.",
+            "Крошечный пушистый жёлтый малыш, который только что вылупился из яйца.",
+        ),
+        "duck" => (
+            "It has orange webbed feet, shiny feathers, and loves paddling on a pond.",
+            "יש לו רגלי שחייה כתומות והוא אוהב לשוט בשלווה בבריכה.",
+            "У неё оранжевые лапки с перепонками, и она весело плавает в пруду.",
+        ),
+        "goose" => (
+            "A big water bird with a long neck that flies in a V-shape across the sky.",
+            "עוף מים גדול עם צוואר ארוך שעף בשמיים בצורת האות V.",
+            "Крупная водоплавающая птица с длинной шеей, которая летает клином.",
+        ),
+        "turkey" => (
+            "A plump farm bird that fans out its huge tail feathers like a colorful wheel.",
+            "עוף חווה גדול שפורש את נוצות הזנב שלו כמו מניפה מרשימה.",
+            "Важная дворовая птица, которая раскрывает хвост пышным веером.",
+        ),
+        "llama" => (
+            "A tall woolly mountain traveler from South America with banana-shaped ears.",
+            "מטיילת הרים צמרירית וגבוהה מדרום אמריקה עם אוזניים בצורת בננה.",
+            "Высокая пушистая жительница гор Южной Америки с длинной шеей.",
+        ),
+        "alpaca" => (
+            "A gentle, super-soft Andes cousin whose fleece makes cozy scarves.",
+            "בת דודה עדינה ורכה מהרי האנדים שמהצמר שלה סורגים צעיפים חמים.",
+            "Ласковая кудрявая красавица из Анд с невероятно мягкой шерстью.",
+        ),
+        "yak" => (
+            "A shaggy, long-haired mountain giant built to stay warm in snowy peaks.",
+            "ענק הרים שעיר עם פרווה ארוכה שמחממת אותו בפסגות המושלגות.",
+            "Лохматый горный великан с длинной шерстью, не боящийся снежных вершин.",
+        ),
+        "water_buffalo" => (
+            "A massive dark grazer with wide curved horns that loves cooling off in muddy rivers.",
+            "ענק כהה עם קרניים קשתיות רחבות שאוהב להתקרר בנהרות.",
+            "Могучий зверь с широкими изогнутыми рогами, любящий прохладные реки.",
+        ),
+        // ---- Wild / Safari (35) ----
+        "lion" => (
+            "The golden king of the savanna with a big fluffy mane around his face.",
+            "מלך הסוואנה הזהוב שלזכר שלו יש רעמה גדולה ומפוארת.",
+            "Золотистый царь саванны с огромной пушистой гривой.",
+        ),
+        "tiger" => (
+            "A giant orange jungle prowler covered in bold black stripes.",
+            "חתול ג'ונגל ענק בצבע כתום עם פסים שחורים בולטים.",
+            "Огромный оранжевый житель джунглей в яркую чёрную полоску.",
+        ),
+        "leopard" => (
+            "A spotted golden climber that loves lounging high up on tree branches.",
+            "מטפס זהוב מנוקד שאוהב לנוח גבוה על ענפי העצים.",
+            "Пятнистый ловкий хищник, который любит отдыхать высоко на ветках деревьев.",
+        ),
+        "snow_leopard" => (
+            "A pale spotted mountain ghost with a thick fluffy tail that lives in icy peaks.",
+            "מטפס הרים אפור-לבן ומנוקד עם זנב עבה שחי בפסגות קפואות.",
+            "Дымчато-пятнистый житель высоких скал с длинным пушистым хвостом.",
+        ),
+        "cheetah" => (
+            "The fastest runner on land, wearing dark tear stripes under its eyes.",
+            "האצן הכי מהיר ביבשה, עם פסי דמעות שחורים מתחת לעיניים.",
+            "Самый быстрый бегун на суше с чёрными полосками под глазами.",
+        ),
+        "jaguar" => (
+            "A strong spotted rainforest swimmer with rosette spots on its golden coat.",
+            "שחיין חזק מיערות הגשם עם חברבורות טבעתיות על פרוותו הזהובה.",
+            "Сильный пятнистый житель тропических лесов, который отлично плавает.",
+        ),
+        "panther" => (
+            "A sleek, midnight-black forest prowler with glowing eyes in the shadows.",
+            "ציידת חלקה ושחורה כמו הלילה עם עיניים בורקות בין הצללים.",
+            "Грациозная чёрная как ночь хищница с блестящими глазами.",
+        ),
+        "puma" => (
+            "A tan-coated mountain leaper that can jump across rocky canyons.",
+            "קופצת הרים בצבע חול שיכולה לזנק למרחקים אדירים בין סלעים.",
+            "Гибкая песчано-рыжая охотница гор, умеющая делать огромные прыжки.",
+        ),
+        "elephant" => (
+            "The biggest land animal, with giant flapping ears and a long trunk for spraying water.",
+            "החיה הגדולה ביותר ביבשה, עם אוזניים ענקיות וחדק ארוך להשפרצת מים.",
+            "Самое большое сухопутное животное с огромными ушами и длинным хоботом.",
+        ),
+        "giraffe" => (
+            "The tallest animal in the world, nibbling leaves from the very top of tall trees.",
+            "החיה הגבוהה ביותר בעולם שמלחכת עלים מצמרות העצים הגבוהים.",
+            "Самое высокое животное в мире — достаёт листья с самых верхушек деревьев.",
+        ),
+        "zebra" => (
+            "It looks like a wild pony wearing head-to-toe black and white pajamas.",
+            "נראית כמו סוס בר שלובש פיג'מה של פסים שחורים ולבנים.",
+            "Похожа на дикую лошадку в чёрно-белой полосатой пижаме.",
+        ),
+        "hippopotamus" => (
+            "A huge gray river lover with a giant mouth that spends all day soaking in water.",
+            "ענק אפור עם פה ענק שמבלה כמעט את כל היום טבול בנהר.",
+            "Огромный серый великан с широченной пастью, который обожает сидеть в реке.",
+        ),
+        "rhinoceros" => (
+            "A heavy armored savanna giant with a thick horn right on the tip of its nose.",
+            "ענק משוריין וכבד מהסוואנה עם קרן עבה ממש על קצה האף.",
+            "Тяжёлый толстокожий гигант саванны с крепким рогом прямо на носу.",
+        ),
+        "hyena" => (
+            "A spotted savanna scavenger famous for a sound that resembles giggling.",
+            "חיית סוואנה מנוקדת שמפורסמת בקול שמזכיר צחוק מתגלגל.",
+            "Пятнистый житель саванны, чей голос очень похож на звонкий хохот.",
+        ),
+        "jackal" => (
+            "A clever golden twilight wanderer with pointy ears that trots across warm hills.",
+            "נודד זהוב וערמומי עם אוזניים מחודדות שמשוטט בשדות בין הערביים.",
+            "Ловкий золотистый бродяга с острыми ушами, выходящий на прогулку в сумерках.",
+        ),
+        "monkey" => (
+            "A cheeky tree swinger with a long tail that loves munching sweet bananas.",
+            "מטפס עצים שובב עם זנב ארוך שאוהב מאוד לאכול בננות מתוקות.",
+            "Озорная непоседа с длинным хвостом, которая ловко прыгает по лианам за бананами.",
+        ),
+        "chimpanzee" => (
+            "A super-smart rainforest climber that uses twigs as tools to fish for snacks.",
+            "מטפס יערות חכם במיוחד שמשתמש בענפים כמו כלים למצוא חטיפים.",
+            "Очень умный житель джунглей, который умеет пользоваться веточками как инструментами.",
+        ),
+        "gorilla" => (
+            "A gentle, broad-shouldered forest giant that sometimes drums on its chest.",
+            "ענק יער עדין ורחב כתפיים שאוהב לפעמים לתופף על החזה.",
+            "Могучий, но добрый великан джунглей, который умеет стучать себя в грудь.",
+        ),
+        "orangutan" => (
+            "A shaggy bright-orange treetop acrobat with very long arms.",
+            "לוליין צמרות כתום ושעיר עם זרועות ארוכות במיוחד.",
+            "Рыжий лохматый житель верхушек деревьев с очень длинными руками.",
+        ),
+        "baboon" => (
+            "A social troop traveler with a long snout that marches across rocky plains.",
+            "מטייל חברותי בלהקות גדולות עם חרטום ארוך במישורים סלעיים.",
+            "Общительный путешественник с длинной мордой, живущий большими стаями среди скал.",
+        ),
+        "gibbon" => (
+            "A singing treetop gymnast that swings hand-over-hand faster than you can blink.",
+            "לוליין צמרות מזמר שמתנדנד מענף לענף במהירות הבזק.",
+            "Поющий акробат верхушек деревьев, летающий с ветки на ветку на длинных руках.",
+        ),
+        "lemur" => (
+            "A big-eyed Madagascar climber with a long black-and-white striped tail.",
+            "מטפס ממדגסקר עם עיניים גדולות וזנב ארוך מפוספס בשחור ולבן.",
+            "Большеглазый житель Мадагаскара с длинным полосатым чёрно-белым хвостом.",
+        ),
+        "camel" => (
+            "A desert traveler with big humps on its back and wide feet for walking on sand.",
+            "נודד מדברי עם דבשת גדולה על הגב ורגליים רחבות להליכה בחול.",
+            "Путешественник пустыни с горбами на спине, легко шагающий по горячему песку.",
+        ),
+        "buffalo" => (
+            "A shaggy prairie giant with huge furry shoulders that roams in thundering herds.",
+            "ענק ערבות שעיר עם כתפיים אדירות שנודד בעדרים גדולים.",
+            "Мохнатый великан прерий с могучими плечами, гуляющий большими стадами.",
+        ),
+        "boar" => (
+            "A bristly woodland sniffer with curved tusks that digs for roots and acorns.",
+            "חיית יער זיפית עם חטים מעוקלים שאוהבת לחפור שורשים ובלוטים.",
+            "Щетинистый лесной житель с клыками, который любит выкапывать жёлуди и корешки.",
+        ),
+        "panda" => (
+            "A cuddly black-and-white bear that spends all day munching green bamboo.",
+            "דוב שחור-לבן וחמוד שמבלה את כל היום בכרסום במבוק ירוק.",
+            "Уютный чёрно-белый мишка, который весь день жуёт свежий бамбук.",
+        ),
+        "polar_bear" => (
+            "A giant snowy-white Arctic swimmer with big furry paws built for the ice.",
+            "שחיין ענק ולבן כשלג מהקוטב עם כפות פרוותיות להליכה על הקרח.",
+            "Огромный снежно-белый пловец Арктики с большими лапами для прогулок по льду.",
+        ),
+        "kangaroo" => (
+            "An Australian hopper with powerful back legs and a cozy pouch for its baby.",
+            "קפצן מאוסטרליה עם רגליים חזקות וכיס חמים בבטן לגור הקטן.",
+            "Австралийский прыгун с сильными лапами и тёплой сумкой на животе для малыша.",
+        ),
+        "koala" => (
+            "A sleepy gray tree hugger from Australia with round fluffy ears that loves eucalyptus.",
+            "מחבק עצים ישנוני ואפור מאוסטרליה עם אוזניים פרוותיות שאוהב אקליפטוס.",
+            "Сонный серый пушистик с круглыми ушками из Австралии, обожающий эвкалипт.",
+        ),
+        "sloth" => (
+            "The world's slowest mover — it hangs upside down from branches and naps all day.",
+            "המטפס הכי איטי בעולם — תלוי הפוך על ענפים ומנמנם רוב היום.",
+            "Самый неторопливый зверёк на свете — висит вниз головой на ветке и дремлет.",
+        ),
+        "meerkat" => (
+            "A tiny desert lookout that stands straight up on its back toes to watch the sky.",
+            "צופה מדברית קטנטנה שעומדת זקופה על קצות האצבעות כדי להשקיף סביב.",
+            "Маленький дозорный пустыни, который встаёт столбиком на задние лапки.",
+        ),
+        "antelope" => (
+            "A graceful long-legged leaper with slender horns racing across sunny plains.",
+            "קופצת אצילית וארוכת רגליים עם קרניים דקות שדוהרת בערבות.",
+            "Стройная быстроногая красавица с тонкими рогами, скачущая по равнине.",
+        ),
+        "anteater" => (
+            "It has a super-long snout and a sticky tongue built for slurping tiny bugs.",
+            "יש לו חרטום ארוך מאוד ולשון דביקה כדי ללקק חרקים זעירים.",
+            "У него очень длинная мордочка и липкий язычок, чтобы ловить крошечных букашек.",
+        ),
+        "armadillo" => (
+            "A little digger wearing a bumpy shell of armor that can curl up into a ball.",
+            "חפרן קטן שלובש שריון לוחות ויכול להתגלגל ממש כמו כדור.",
+            "Маленький землекоп в крепком панцире, умеющий сворачиваться в клубок.",
+        ),
+        "capybara" => (
+            "The friendliest giant rodent on Earth — it loves relaxing in warm river pools.",
+            "המכרסם הגדול והחברותי ביותר בעולם שאוהב להשתכשך במים.",
+            "Самый дружелюбный крупный грызун на планете, обожающий отдыхать у воды.",
+        ),
+        // ---- Birds (29) ----
+        "bird" => (
+            "A feathered sky traveler that builds a cozy nest high in the branches.",
+            "מעופפת קטנה עם נוצות שבונה קן חמים גבוה בין הענפים.",
+            "Пернатая летунья, которая вьёт уютное гнёздышко высоко в ветвях.",
+        ),
+        "owl" => (
+            "A wise nighttime flyer with huge round eyes that can turn its head almost all the way around.",
+            "מעופף לילה חכם עם עיניים עגולות ענקיות שער כשהכוכבים מנצנצים.",
+            "Мудрая ночная птица с огромными круглыми глазами, не спящая под звёздами.",
+        ),
+        "eagle" => (
+            "A mighty high-soaring hunter with huge wings and super-sharp eyes.",
+            "דואה אדיר גבוה בשמיים עם כנפיים ענקיות וראייה חדה במיוחד.",
+            "Могучий парящий в небе охотник с огромными крыльями и зорким взглядом.",
+        ),
+        "bald_eagle" => (
+            "A majestic dark-winged sky glider with snowy white head feathers and a bright yellow beak.",
+            "עוף דורס מלכותי עם כנפיים כהות, נוצות ראש לבנות כשלג ומקור צהוב.",
+            "Величественный небесный парящий гигант с белоснежной головой и жёлтым клювом.",
+        ),
+        "hawk" => (
+            "A keen-eyed sky scout that circles high above fields on warm air currents.",
+            "סייר שמיים חד-עין שחג גבוה מעל השדות בזרמי אוויר חמים.",
+            "Зоркий небесный разведчик, плавно кружащий высоко над полями.",
+        ),
+        "falcon" => (
+            "The fastest diver in the sky — it folds its wings and zooms like a jet.",
+            "הצוללן המהיר ביותר בשמיים — מקפל כנפיים וטס כמו חץ.",
+            "Самый быстрый ныряльщик в небе — складывает крылья и мчится стрелой.",
+        ),
+        "vulture" => (
+            "A wide-winged desert glider that circles patiently high up in the hot sun.",
+            "דואה מדברי רחב כנפיים שחג בסבלנות גבוה תחת השמש החמה.",
+            "Ширококрылый паритель, который подолгу кружит высоко в горячем небе.",
+        ),
+        "crow" => (
+            "A glossy jet-black clever thinker that loves shiny trinkets and city rooftops.",
+            "חכם מבריק בצבע שחור פחם שאוהב חפצים נוצצים וגגות.",
+            "Блестящая чёрная умница, которая любит блестящие вещицы и высокие крыши.",
+        ),
+        "raven" => (
+            "A large, midnight-black mountain storyteller with glossy feathers and a deep voice.",
+            "מעופף גדול ושחור כפחם בעל נוצות מבריקות וקול עמוק ומרשים.",
+            "Крупная иссиня-чёрная мудрая птица с густым глубоким голосом.",
+        ),
+        "parrot" => (
+            "A rainbow-feathered jungle talker with a curved beak that loves copying funny words.",
+            "פטפטן צבעוני מהג'ונגל עם מקור מעוקל שאוהב לחקות מילים מצחיקות.",
+            "Яркий разноцветный болтун с загнутым клювом, умеющий повторять слова.",
+        ),
+        "peacock" => (
+            "A dazzling blue show-off that opens a giant sparkling tail covered in colorful eyespots.",
+            "כוכב כחול וזוהר שפורש זנב מניפה ענק ומנצנץ עם עיניים צבעוניות.",
+            "Ослепительно-синий красавец, раскрывающий огромный хвост с яркими глазками.",
+        ),
+        "flamingo" => (
+            "A tall bright-pink wader that loves balancing peacefully on just one long leg.",
+            "גבוה וורוד שאוהב לעמוד בשיווי משקל רגוע על רגל ארוכה אחת.",
+            "Высокая ярко-розовая красавица, которая любит стоять на одной длинной ноге.",
+        ),
+        "penguin" => (
+            "A tuxedo-wearing waddler from the icy south that slides on its belly and swims like a rocket.",
+            "לובש טוקסידו שחור-לבן מהקרחונים שמחליק על הבטן ושוחה כמו טיל.",
+            "Черно-белый житель снежных берегов, который скользит на животике и отлично плавает.",
+        ),
+        "ostrich" => (
+            "The biggest bird on Earth — it can't fly, but its super-long legs run faster than a bike.",
+            "העוף הגדול ביותר בעולם — לא עף, אבל רץ במהירות עצומה על רגליים ארוכות.",
+            "Самая большая птица на свете: летать не умеет, но бегает быстрее велосипеда.",
+        ),
+        "seagull" => (
+            "A white-and-gray beach glider that swoops over sandy waves looking for snacks.",
+            "דואה לבן-אפור מעל גלי הים והחוף שמחפש חטיפים על החול.",
+            "Бело-серая прибрежная летунья, кружащая над морскими волнами и пляжем.",
+        ),
+        "swan" => (
+            "A snowy-white lake dancer with a graceful curved neck shaped like the letter S.",
+            "רקדן אגמים לבן כשלג עם צוואר ארוך ואצילי בצורת האות S.",
+            "Белоснежный житель озёр с изящной длинной шеей, изогнутой дугой.",
+        ),
+        "pigeon" => (
+            "A friendly city park stroller with iridescent neck feathers that loves breadcrumbs.",
+            "מטיילת חברותית בפארקים ובכיכרות עם נוצות צוואר מנצנצות.",
+            "Дружелюбный житель городских площадей и парков, любящий крошки и зёрнышки.",
+        ),
+        "sparrow" => (
+            "A tiny brown-feathered backyard hopper that chirps cheerfully in the bushes.",
+            "קפצן חום וקטנטן בגינה שאוהב לצייץ בעליזות בין השיחים.",
+            "Маленький шустрый коричневый прыгун, весело чирикающий в кустах у дома.",
+        ),
+        "woodpecker" => (
+            "A forest drummer with a strong pointy beak that taps rhythms into tree trunks.",
+            "מתופף היער עם מקור חזק וחד שמקיש מקצבים על גזעי עצים.",
+            "Лесной барабанщик с крепким клювом, выстукивающий ритм по стволам деревьев.",
+        ),
+        "cuckoo" => (
+            "A shy woodland singer famous for lending its two-note call to wooden wall clocks.",
+            "זמרת יער ביישנית שמפורסמת בקריאה כפולה שמופיעה גם בשעוני קיר מעץ.",
+            "Скрытная лесная певунья, чей двойной голос живёт в деревянных настенных часах.",
+        ),
+        "nightingale" => (
+            "A small brown songster famous for filling quiet evenings with magical melodies.",
+            "זמר קטן וחום שממלא את ערבי האביב במנגינות קסומות.",
+            "Маленький неприметный певец, наполняющий тихие вечера волшебными трелями.",
+        ),
+        "kookaburra" => (
+            "An Australian bush prankster whose morning chorus sounds just like hearty laughter.",
+            "ליצן אוסטרלי מהיער ששירת הבוקר שלו נשמעת ממש כמו צחוק מתגלגל.",
+            "Австралийский весельчак, чей утренний голос звучит точь-в-точь как звонкий смех.",
+        ),
+        "dove" => (
+            "A gentle, soft-voiced symbol of peace that coos quietly from sunny branches.",
+            "עוף עדין בעל קול רך ושלו שנחשב סמל השלום.",
+            "Нежная тихая птица с мягким голосом, символ мира и спокойствия.",
+        ),
+        "cardinal" => (
+            "A bright crimson-red garden visitor wearing a fancy pointed crest and black mask.",
+            "אורח גינה אדום בוהק עם כרבולת מחודדת ומסיכה שחורה קטנה.",
+            "Ярко-алый гость садов с заострённым хохолком и чёрной масочкой.",
+        ),
+        "blue_jay" => (
+            "A bold sky-blue-and-white forest sentry with a spiky crest who loves acorns.",
+            "שומר יער כחול-לבן ואמיץ עם ציצית שאוהב לאסוף בלוטים.",
+            "Смелая небесно-голубая красавица с хохолком, обожающая прятать жёлуди.",
+        ),
+        "hummingbird" => (
+            "A jewel-tiny flyer whose wings blur so fast it can hover backwards like a helicopter.",
+            "מעופף זעיר ונוצץ שכנפיו רוטטות כל כך מהר שהוא מרחף באוויר כמו מסוק.",
+            "Крошечная сверкающая летунья, способная зависать в воздухе у цветка как вертолёт.",
+        ),
+        "robin" => (
+            "A cheerful garden friend with a warm orange-red breast that hops across dewy lawns.",
+            "חבר גינה עליז עם חזה כתום-אדום שמקפץ על הדשא בבוקר.",
+            "Весёлая садовая пичужка с тёплой рыже-красной грудкой.",
+        ),
+        "toucan" => (
+            "A tropical rainforest clown sporting a gigantic, bright rainbow-colored beak.",
+            "ליצן טרופי מיערות הגשם שמתהדר במקור ענק וצבעוני כמו קשת.",
+            "Тропический красавец с огромным ярким разноцветным клювом.",
+        ),
+        "pelican" => (
+            "A seaside fisher with a giant stretchy pouch under its beak for scooping fish.",
+            "דייג ימי גדול עם שק נמתח ענק מתחת למקור לתפיסת דגים.",
+            "Морской рыболов с огромным мешком под клювом для ловли рыбки.",
+        ),
+        // ---- Ocean (11) ----
+        "whale" => (
+            "The biggest creature in the ocean — it spouts water from the top of its head and sings deep songs.",
+            "היצור הגדול ביותר באוקיינוס — משפריץ מזרקה מראש הגב ושר שירים עמוקים.",
+            "Самое огромное существо в океане — пускает фонтаны воды и поёт глубокие песни.",
+        ),
+        "humpback_whale" => (
+            "A gentle ocean giant with huge wing-like flippers that leaps high out of the waves and sings.",
+            "ענק ים עדין עם סנפירים ארוכים שקופץ גבוה מעל הגלים ושר שירים ארוכים.",
+            "Добрый океанский великан с длинными плавниками, выпрыгивающий из волн с песнями.",
+        ),
+        "orca" => (
+            "A sleek black-and-white ocean swimmer with a tall dorsal fin that travels in family pods.",
+            "שחיינית ים חלקה בשחור ולבן עם סנפיר גב גבוה ששוחה בלהקות משפחתיות.",
+            "Стремительная чёрно-белая жительница морей с высоким плавником, живущая дружной семьёй.",
+        ),
+        "dolphin" => (
+            "A playful, smiling ocean acrobat that leaps through waves and talks in clicks and whistles.",
+            "לוליין ים חייכן ושובב שקופץ מעל הגלים ומדבר בשריקות וקליקים.",
+            "Улыбчивый морской акробат, который прыгает по волнам и общается свистом и щелчками.",
+        ),
+        "seal" => (
+            "A whiskered ocean swimmer that claps its flippers and loves sunbathing on rocky shores.",
+            "שחיין ים משופם שאוהב להשתזף על סלעי החוף ולנופף בסנפירים.",
+            "Усатый морской пловец, который обожает греться на прибрежных камнях и хлопать ластами.",
+        ),
+        "sea_lion" => (
+            "A bouncy coastal acrobat with tiny ear flaps that loves balancing on sunny rocks.",
+            "לוליין חופים זריז עם אוזניים קטנטנות שאוהב לטפס על סלעים שטופי שמש.",
+            "Ловкий прибрежный акробат с маленькими ушками, умеющий ходить на ластах по скалам.",
+        ),
+        "walrus" => (
+            "A giant whiskered Arctic swimmer with two long ivory tusks.",
+            "שחיין קוטב ענק ומשופם עם שני חטים ארוכים ולבנים.",
+            "Крупный усатый северный пловец с двумя длинными белыми бивнями.",
+        ),
+        "otter" => (
+            "A playful furry river swimmer that floats on its back and cracks shells on its tummy.",
+            "שחיינית נהרות פרוותית ושובבה שצפה על הגב ומפצחת צדפות על הבטן.",
+            "Игривая пушистая речная пловчиха, которая плавает на спине и держит лапки вместе.",
+        ),
+        "beluga_whale" => (
+            "A snowy-white, smiling Arctic swimmer nicknamed the canary of the sea.",
+            "שחיין קוטב לבן כשלג וחייכן שכונה קנרית הים בזכות קולו המוזיקלי.",
+            "Белоснежный улыбчивый северный пловец, прозванный морской канарейкой за певучесть.",
+        ),
+        "shark" => (
+            "A swift ocean glider with a sharp triangular fin slicing smoothly through the water.",
+            "שחיין ים מהיר עם סנפיר משולש חד שמחליק בשקט בתוך הגלים.",
+            "Быстрый морской пловец с острым треугольным плавником над водой.",
+        ),
+        "manatee" => (
+            "A gentle, chubby warm-water grazer with a paddle-shaped tail that drifts peacefully through sunny lagoons.",
+            "שחיין מים חמים עדין ושמנמן שאוהב לנשנש עשב ים בשלווה.",
+            "Добродушный пухленький житель тёплых лагун, неспешно жующий морскую траву.",
+        ),
+        // ---- Forest (19) ----
+        "bear" => (
+            "A big furry forest lumberer that loves sweet honey, ripe berries, and long winter naps.",
+            "ענק יער פרוותי שאוהב דבש מתוק, פירות יער ושנת חורף ארוכה.",
+            "Большой лохматый житель леса, обожающий сладкий мёд, ягоды и зимнюю спячку.",
+        ),
+        "wolf" => (
+            "A wild forest pack runner that lifts its nose and sings to the bright moon.",
+            "אצן יערות שחי בלהקה ומרים את האף לשיר אל הירח המלא.",
+            "Дикий лесной житель, который бегает в стае и поёт песни полной луне.",
+        ),
+        "coyote" => (
+            "A clever desert-and-prairie wanderer with a bushy tail that sings under starry skies.",
+            "נודד ערמומי מהמדבר והערבות עם זנב עבות ששר מתחת לכוכבים.",
+            "Хитрый степной бродяга с пушистым хвостом, поющий под звёздным небом.",
+        ),
+        "fox" => (
+            "A clever rusty-orange woodland sneaker with pointy ears and a fluffy white-tipped tail.",
+            "ערמומי כתום-אדמדם מהיער עם אוזניים מחודדות וזנב עבות עם קצה לבן.",
+            "Рыжая лесная хитреца с острыми ушками и пышным хвостом с белым кончиком.",
+        ),
+        "deer" => (
+            "A gentle, swift forest leaper with big warm eyes that tiptoes quietly between trees.",
+            "קפצן יער עדין וזריז עם עיניים גדולות שפוסע בשקט בין העצים.",
+            "Грациозный пугливый житель леса с большими глазами и стройными ногами.",
+        ),
+        "elk" => (
+            "A towering woodland giant crowned with wide branching antlers that echoes across misty valleys.",
+            "ענק יער גבוה עם קרניים מסועפות שקולו מהדהד בעמקים הערפיליים.",
+            "Высокий лесной великан с ветвистыми рогами, чей голос разносится по долинам.",
+        ),
+        "moose" => (
+            "The largest antlered forest giant, with huge paddle-shaped antlers and long wading legs.",
+            "הענק הגדול ביותר ביערות הצפון, עם קרניים רחבות כמו משוטים ורגליים ארוכות.",
+            "Самый крупный рогатый великан северных лесов с широкими рогами-лопатами.",
+        ),
+        "reindeer" => (
+            "A snowy-north herd traveler famous in winter tales for pulling sleighs across the snow.",
+            "נודד שלגים מהצפון שמפורסם באגדות החורף כמושך מזחלות בשלג.",
+            "Снежный путешественник Севера, который в зимних сказках возит сани по сугробам.",
+        ),
+        "raccoon" => (
+            "A nighttime backyard explorer wearing a black bandit mask and a ringed bushy tail.",
+            "חוקר לילה שובב שלובש מסיכה שחורה על העיניים וזנב מפוספס.",
+            "Ночной озорник в чёрной маске разбойника и с полосатым пушистым хвостом.",
+        ),
+        "badger" => (
+            "A sturdy underground digger with bold black-and-white stripes down its face.",
+            "חפרנית חרוצה שבונה מחילות עמוקות עם פסים שחורים ולבנים על הפנים.",
+            "Крепкий ночной землекоп с яркими чёрно-белыми полосками на мордочке.",
+        ),
+        "beaver" => (
+            "A busy river engineer with a flat paddle tail and strong front teeth for building dams.",
+            "מהנדס נהרות חרוץ עם זנב שטוח כמו משוט ושיניים חזקות לבניית סכרים.",
+            "Трудолюбивый речной строитель с плоским хвостом, строящий плотины из веток.",
+        ),
+        "squirrel" => (
+            "A zippy tree climber with a giant fluffy tail that buries acorns for winter.",
+            "מטפס עצים זריז עם זנב פרוותי ענק שאוסף בלוטים ואגוזים לחורף.",
+            "Шустрая пушистая скалолазка с пышным хвостом, запасающая орешки на зиму.",
+        ),
+        "chipmunk" => (
+            "A tiny striped woodland sprinter that stuffs nuts into its stretchy cheek pouches.",
+            "אצן יער קטנטן עם פסים על הגב שדוחס אגוזים לכיסי הלחיים.",
+            "Маленький полосатый лесной шустрик с полными щёчками орешков.",
+        ),
+        "hedgehog" => (
+            "A tiny garden sniffer covered in prickly spines that rolls into a spiky ball when shy.",
+            "חיית גינה קטנטנה מכוסה קוצים שמתכדררת לכדור קוצני כשהיא מתביישת.",
+            "Маленький колючий житель сада, который сворачивается в клубок при опасности.",
+        ),
+        "mouse" => (
+            "A tiny whiskered nibbler with round pink ears and a long thin tail that loves cheese.",
+            "מכרסם קטנטן עם אוזניים עגולות וזנב דקיק שאוהב לנשנש גבינה.",
+            "Крошечный усатый грызун с круглыми ушками и тонким хвостиком, любящий сыр.",
+        ),
+        "bat" => (
+            "A winged nighttime flyer that sleeps upside down in caves and navigates with echoes.",
+            "מעופף לילה עם כנפיים שישן הפוך במערות ומנווט בעזרת הדים.",
+            "Крылатый ночной летун, который спит вниз головой в пещерах и ловит эхо.",
+        ),
+        "skunk" => (
+            "A fuzzy black creature with a bold white stripe down its back and a famously stinky defense.",
+            "חיה שחורה ורכה עם פס לבן בולט על הגב והגנת ריח מפורסמת.",
+            "Пушистый чёрный зверёк с яркой белой полосой на спине и пахучим секретом.",
+        ),
+        "opossum" => (
+            "A nocturnal pouch-carrying climber that can hang by its tail and pretends to nap when startled.",
+            "מטפס לילי עם כיס שיכול להיתלות מהזנב ומעמיד פני ישן כשהוא נבהל.",
+            "Ночной сумчатый лазальщик, который умеет цепляться хвостом и притворяться спящим.",
+        ),
+        "porcupine" => (
+            "A slow woodland bark-muncher wearing a rattling coat of super-long sharp quills.",
+            "מטייל יער איטי שלובש מעיל מרשרש של קוצים ארוכים וחדים מאוד.",
+            "Неспешный лесной житель в шумной шубке из длинных острых иголок.",
+        ),
+        // ---- Reptiles, Amphibians & Insects (18) ----
+        "frog" => (
+            "A bouncy green pond hopper with a long sticky tongue that loves sitting on lily pads.",
+            "קפצנית ירוקה בבריכה עם לשון ארוכה ודביקה שאוהבת לשבת על עלי חבצלת.",
+            "Зелёная прыгунья с длинным липким язычком, любящая сидеть на кувшинках.",
+        ),
+        "bullfrog" => (
+            "A giant pond jumper with a booming deep bass voice that echoes across summer lakes.",
+            "קפצנית בריכה ענקית עם קול בס עמוק שמהדהד מעל האגם בערב.",
+            "Огромная прудовая прыгунья с густым басовитым голосом над летним озером.",
+        ),
+        "alligator" => (
+            "A bumpy green swamp swimmer with a wide U-shaped snout and a long scaly tail.",
+            "שחיין ביצות ירוק ומחוספס עם חרטום רחב וזנב קשקשים ארוך.",
+            "Зубастый зелёный житель болот с широкой мордой и длинным чешуйчатым хвостом.",
+        ),
+        "crocodile" => (
+            "A giant scaly river sneaker with a V-shaped snout that floats like a log in the water.",
+            "שחיין נהרות ענק ומכוסה קשקשים שצף בשקט במים ממש כמו גזע עץ.",
+            "Огромный чешуйчатый речной охотник, замирающий в воде словно бревно.",
+        ),
+        "snake" => (
+            "A long, legless slitherer covered in shiny scales that flicks its forked tongue.",
+            "זוחל ארוך בלי רגליים עם קשקשים מבריקים ולשון מפוצלת.",
+            "Длинная и гибкая жительница без лапок в блестящей чешуе.",
+        ),
+        "rattlesnake" => (
+            "A scaly desert slitherer that shakes a built-in maraca at the tip of its tail to say watch out.",
+            "זוחל מדברי עם קשקשים שמרשרש בקצה הזנב שלו כמו רעשן אזהרה.",
+            "Пустынная чешуйчатая ползунья, которая гремит кончиком хвоста словно погремушкой.",
+        ),
+        "turtle" => (
+            "A slow, steady traveler that carries its hard dome house right on its back.",
+            "מטייל איטי ושליו שנושא את הבית הקשה והעגול שלו ממש על הגב.",
+            "Неспешная путешественница, которая носит крепкий домик прямо на спине.",
+        ),
+        "bee" => (
+            "A fuzzy yellow-and-black garden helper that visits flowers and makes sweet golden honey.",
+            "עוזרת גינה צהובה-שחורה ופלומתית שמבקרת בפרחים ומכינה דבש מתוק.",
+            "Пушистая жёлто-чёрная труженица, собирающая нектар с цветов для сладкого мёда.",
+        ),
+        "wasp" => (
+            "A sleek yellow-and-black striped flyer that builds papery nests in warm corners.",
+            "מעופפת דקה בפסי צהוב ושחור שבונה קנים מנייר בפינות חמות.",
+            "Стройная жёлто-чёрная летунья, которая строит бумажные гнёзда.",
+        ),
+        "mosquito" => (
+            "A tiny, whisper-thin summer flyer that hums right near your ear at dusk.",
+            "מעופף קיץ זעיר ודקיק שמזמזם קרוב לאוזן בשעות הערב.",
+            "Крошечный тонконогий летний летун, который тонко пищит возле уха вечером.",
+        ),
+        "cricket" => (
+            "A tiny nighttime meadow musician that rubs its wings together to play a lullaby.",
+            "מוזיקאי לילה קטנטן באחו שמשפשף כנפיים ומנגן שיר ערש.",
+            "Маленький ночной музыкант лугов, играющий песенки своими крылышками.",
+        ),
+        "cicada" => (
+            "A sunny tree-trunk singer that fills hot summer afternoons with a loud buzzing chorus.",
+            "זמרת קיץ על גזעי העצים שממלאת ימים חמים במקהלת זמזום קצבית.",
+            "Летняя певунья на стволах деревьев, наполняющая жаркие дни звонким хором.",
+        ),
+        "grasshopper" => (
+            "A bright-green meadow spring-jumper with long bent back legs.",
+            "קפצן ירוק באחו עם רגליים אחוריות ארוכות כמו קפיצים.",
+            "Зелёный луговой прыгун с длинными задними ножками-пружинками.",
+        ),
+        "toad" => (
+            "A chubby, bumpy-skinned garden hopper that comes out after warm evening rain.",
+            "קפצנית שמנמנה עם עור גבשושי שיוצאת לגינה אחרי גשם ערב חמים.",
+            "Пухленькая бородавчатая прыгунья, которая любит гулять по саду после дождя.",
+        ),
+        "fly" => (
+            "A tiny speedy kitchen zoomer with big compound eyes that can walk upside down on ceilings.",
+            "מעופף קטן ומהיר שיכול ללכת הפוך ממש על התקרה.",
+            "Шустрая крошка с большими глазами, умеющая ходить вверх ногами по потолку.",
+        ),
+        "hornet" => (
+            "A big buzzing striped flyer that builds round papery hives high in tree hollows.",
+            "מעופף גדול ומזמזם בפסים שבונה קן נייר עגול גבוה בגזעי עצים.",
+            "Крупный полосатый гудящий летун, строящий круглые бумажные гнёзда высоко на деревьях.",
+        ),
+        "dragonfly" => (
+            "A shimmering pond glider with four clear lace wings that zips like a tiny airplane.",
+            "דואת בריכות מנצנצת עם ארבע כנפי תחרה שקופות שטסה כמו מטוס זעיר.",
+            "Сверкающая жительница прудов с четырьмя прозрачными крылышками, похожая на вертолётик.",
+        ),
+        "beetle" => (
+            "A shiny hard-shelled crawler that hides its delicate folding wings under armored covers.",
+            "זוחלת מבריקה עם שריון קשיח שמסתירה מתחתיו זוג כנפיים עדינות.",
+            "Блестящий ползун в крепком панцире, под которым спрятаны тонкие крылышки.",
+        ),
+        // ---- Dinosaurs & Fantasy (13) ----
+        "dinosaur" => (
+            "A giant prehistoric reptile that stomped across Earth millions of years ago.",
+            "זוחל פרהיסטורי ענק שצעד על כדור הארץ לפני מיליוני שנים.",
+            "Огромный древний ящер, который топал по Земле миллионы лет назад.",
+        ),
+        "t_rex" => (
+            "A towering prehistoric meat-eater with huge jaws, big teeth, and tiny little arms.",
+            "ענק פרהיסטורי עם לסתות עצומות, שיניים חדות וידיים קטנטנות.",
+            "Грозный древний великан с огромной пастью и совсем крошечными передними лапками.",
+        ),
+        "triceratops" => (
+            "A sturdy plant-eating ancient giant wearing a big bony frill and three pointy horns.",
+            "ענק קדום אוכל צמחים עם צווארון גרמי רחב ושלוש קרניים חדות.",
+            "Крепкий травоядный древний гигант с большим воротником и тремя рогами.",
+        ),
+        "velociraptor" => (
+            "A fast, feathered prehistoric sprinter with curved claws that hunted in clever packs.",
+            "אצן קדום ומהיר עם נוצות וטפרים מעוקלים שרץ בלהקות חכמות.",
+            "Быстрый древний бегун с острыми когтями, действовавший в дружной стае.",
+        ),
+        "stegosaurus" => (
+            "A gentle plant-eating giant with two rows of big bony plates down its back and a spiky tail.",
+            "ענק עדין אוכל צמחים עם שורות של לוחות על הגב וזנב קוצני.",
+            "Мирный древний великан с двумя рядами пластин на спине и шипами на хвосте.",
+        ),
+        "mammoth" => (
+            "A shaggy Ice Age giant with long curved tusks and a furry trunk.",
+            "ענק שעיר מתקופת הקרח עם חטים ארוכים ומעוקלים וחדק פרוותי.",
+            "Лохматый великан ледникового периода с длинными загнутыми бивнями и хоботом.",
+        ),
+        "yeti" => (
+            "A legendary snowy-white giant said to leave huge footprints high in icy mountains.",
+            "ענק אגדי לבן כשלג שמשאיר עקבות ענק בפסגות הרים מושלגות.",
+            "Сказочный снежный великан, оставляющий огромные следы в высоких горах.",
+        ),
+        "ghost" => (
+            "A playful floating storybook sheet that loves saying boo in spooky cartoons.",
+            "דמות מרחפת ושובבה מהאגדות שאוהבת לעשות בווו בסרטים מצוירים.",
+            "Озорной летающий герой сказок в белой простынке, который любит говорить «бу».",
+        ),
+        "alien" => (
+            "A curious green visitor from outer space who arrives in a glowing flying saucer.",
+            "אורח ירוק וסקרן מהחלל החיצון שמגיע בצלחת מעופפת זוהרת.",
+            "Любопытный зелёный гость из далёкого космоса на летающей тарелке.",
+        ),
+        "dragon" => (
+            "A magical scaly winged creature from fairy tales that breathes warm golden fire.",
+            "יצור אגדי עם קשקשים וכנפיים גדולות שיורק להבות אש מהאגדות.",
+            "Волшебное крылатое чудище из сказок, умеющее дышать огнём.",
+        ),
+        "unicorn" => (
+            "A magical snowy-white fairy-tale steed with a sparkling spiral horn on its forehead.",
+            "סוס אגדי לבן כשלג עם קרן קסומה ומנצנצת במרכז המצח.",
+            "Волшебная белоснежная лошадка из сказок со сверкающим рогом на лбу.",
+        ),
+        "robot" => (
+            "A shiny metal helper with glowing buttons, spinning gears, and beepy computer speech.",
+            "עוזר מתכתי נוצץ עם כפתורים מהבהבים וצפצופים של מחשב.",
+            "Блестящий металлический помощник с мигающими лампочками и электронным голосом.",
+        ),
+        "monster" => (
+            "A goofy, furry storybook creature hiding under beds that loves making silly rumbles.",
+            "יצור פרוותי ומצחיק מספרי ילדים שאוהב לעשות קולות משעשעים.",
+            "Лохматое смешное чудище из книжек, которое любит громко рычать понарошку.",
+        ),
+        // ---- Vehicles (33) ----
+        "fire_truck" => (
+            "A bright red rescue helper carrying tall ladders and hoses to put out flames.",
+            "רכב הצלה אדום בוהק עם סולמות גבוהים וצינורות מים.",
+            "Ярко-красный спасатель с высокой лестницей и шлангами для тушения огня.",
+        ),
+        "ambulance" => (
+            "A fast medical rescue van with flashing lights that rushes people to the doctor.",
+            "רכב חירום רפואי מהיר עם אורות מהבהבים שממהר לעזור ולהביא לרופא.",
+            "Быстрый медицинский помощник с мигалками, спешащий на выручку к врачам.",
+        ),
+        "police_car" => (
+            "A flashing patrol vehicle that keeps neighborhoods safe and directs traffic.",
+            "רכב סיור עם אורות כחולים מהבהבים ששומר על הסדר והביטחון בכביש.",
+            "Патрульная помощница с синими мигалками, следящая за порядком на дорогах.",
+        ),
+        "train" => (
+            "A long line of linked cars rolling smoothly along shiny steel tracks.",
+            "שורה ארוכה של קרונות מחוברים שדוהרים על פסי ברזל מבריקים.",
+            "Длинная вереница вагонов, мчащихся по блестящим стальным рельсам.",
+        ),
+        "steam_train" => (
+            "An old-fashioned iron rail engine puffing big white clouds from its tall chimney.",
+            "מנוע ברזל ישן שנושף עננים לבנים גדולים מהארובה על הפסים.",
+            "Старинная железная машина на рельсах, которая пыхтит белыми облачками из трубы.",
+        ),
+        "airplane" => (
+            "A giant winged sky traveler that zooms down a runway and carries passengers above the clouds.",
+            "כלי תעופה ענק עם כנפיים שממריא מעל העננים ולוקח נוסעים רחוק.",
+            "Большая крылатая машина, взлетающая выше облаков с пассажирами на борту.",
+        ),
+        "jet" => (
+            "A super-fast sleek sky racer that zooms past with a booming whoosh.",
+            "טייס שמיים מהיר במיוחד שחולף ביעף עם רעש אדיר.",
+            "Сверхбыстрая крылатая стрела, проносящаяся в небе с могучим гулом.",
+        ),
+        "helicopter" => (
+            "A sky flyer with giant spinning blades on top that can lift straight up like a dragonfly.",
+            "מעופף עם להבים ענקיים מסתובבים למעלה שיכול להמריא ישר למעלה.",
+            "Летательный аппарат с большим винтом на крыше, взлетающий прямо вверх.",
+        ),
+        "truck" => (
+            "A big heavy hauler rolling down the highway with giant tires and cargo in back.",
+            "רכב הובלה גדול עם גלגלים ענקיים שמוביל מטענים כבדים בכביש.",
+            "Большой дорожный силач с огромными колёсами, перевозящий тяжёлые грузы.",
+        ),
+        "dump_truck" => (
+            "A mighty yellow construction hauler whose big back bed tilts up to pour out sand and rocks.",
+            "רכב בנייה חזק שהארגז הגדול שלו מתרומם כדי לשפוך חול ואבנים.",
+            "Могучий строительный помощник, поднимающий кузов, чтобы высыпать песок и камни.",
+        ),
+        "garbage_truck" => (
+            "A helpful neighborhood cleaner that lifts curbside bins and crunches up the trash.",
+            "עוזר שכונתי שמרים פחים ומפנה את האשפה מהרחובות.",
+            "Полезный городской помощник, который забирает и прессует мусор из баков.",
+        ),
+        "tractor" => (
+            "A bumpy-tired farm workhorse that chugs across muddy fields pulling plows.",
+            "עובד שדות חרוץ עם גלגלים ענקיים שגורר מחרשות באדמה.",
+            "Неутомимый полевой труженик с огромными колёсами, работающий на ферме.",
+        ),
+        "excavator" => (
+            "A yellow construction giant on metal tracks with a giant hinged arm and scoop bucket.",
+            "חופר צהוב על זחלים עם זרוע ארוכה וכף ענקית לחפירת בורות.",
+            "Жёлтый строительный великан на гусеницах с длинной рукой и ковшом.",
+        ),
+        "bulldozer" => (
+            "A tough tracked earth-mover with a huge flat steel blade in front to push dirt.",
+            "ענק בנייה על זחלים עם כף פלדה רחבה מקדימה לדחיפת עפר.",
+            "Мощная машина на гусеницах с широким щитом впереди, расчищающая землю.",
+        ),
+        "motorcycle" => (
+            "A speedy two-wheeled road rider with a roaring engine and handlebars.",
+            "רכב כביש מהיר על שני גלגלים עם כידון ומנוע שואג.",
+            "Быстрый двухколёсный конь с рулём и громким мотором.",
+        ),
+        "car" => (
+            "A four-wheeled family cruiser with headlights, doors, and a steering wheel.",
+            "כלי תחבורה משפחתי על ארבעה גלגלים עם פנסים, דלתות והגה.",
+            "Четырёхколёсная семейная помощница с фарами, дверцами и рулём.",
+        ),
+        "race_car" => (
+            "A super-low, super-fast striped speedster zooming around a checkered-flag track.",
+            "מהירה ונמוכה במיוחד עם פסים שדוהרת במסלול מרוצים.",
+            "Стремительная низкая красавица, мчащаяся по треку к финишному флагу.",
+        ),
+        "bus" => (
+            "A long city cruiser with lots of seats and windows that stops to pick up riders.",
+            "רכב עירוני ארוך עם הרבה מושבים וחלונות שעוצר בתחנות לאסוף נוסעים.",
+            "Длинный городской перевозчик с множеством окон и сидений для пассажиров.",
+        ),
+        "boat" => (
+            "A floating water craft that glides across calm lakes and sunny bays.",
+            "כלי שיט שצף ומחליק על מי אגמים רגועים ומפרצים.",
+            "Водная путешественница, плавно скользящая по озеру или заливу.",
+        ),
+        "ship" => (
+            "A massive ocean-crossing vessel with tall decks sailing across deep seas.",
+            "כלי שיט ענק עם סיפונים גבוהים שמפליג בין יבשות בלב האוקיינוס.",
+            "Огромный морской гигант с высокими палубами, пересекающий океаны.",
+        ),
+        "rocket" => (
+            "A towering space launcher that blasts off with fiery boosters straight to the stars.",
+            "כלי חלל גבוה שממריא בענן של אש ועשן היישר אל הכוכבים.",
+            "Высокая космическая стрела, улетающая с огненным хвостом прямо к звёздам.",
+        ),
+        "bicycle_bell" => (
+            "A tiny shiny thumb-ringer mounted on two-wheeled handlebars to say coming through.",
+            "צלצול קטן ומבריק על הכידון שמסמן בנימוס שאנחנו עוברים בשביל.",
+            "Маленький звонкий кружок на руле, который вежливо просит уступить дорожку.",
+        ),
+        "submarine" => (
+            "An underwater explorer with a periscope that dives deep beneath the ocean waves.",
+            "חוקרת מעמקים עם פריסקופ שנוסעת עמוק מתחת לגלי הים.",
+            "Глубоководная исследовательница с перископом, плавающая под толщей воды.",
+        ),
+        "school_bus" => (
+            "A bright yellow morning ride that picks up kids and drives them to class.",
+            "הסעה צהובה וגדולה שאוספת ילדים בבוקר ומביאה אותם ללימודים.",
+            "Ярко-жёлтый утренний перевозчик, который везёт ребят на уроки.",
+        ),
+        "subway" => (
+            "A speedy city commuter that zooms through tunnels deep under the streets.",
+            "הסעה עירונית מהירה שדוהרת במנהרות עמוק מתחת לרחובות.",
+            "Быстрый городской экспресс, мчащийся по тоннелям глубоко под землёй.",
+        ),
+        "tram" => (
+            "A cheerful street glider on city rails connected to electric wires overhead.",
+            "כלי תחבורה עירוני על מסילות ברחוב שמחובר לכבלים מעל הראש.",
+            "Городской вагончик на рельсах, который бежит по улицам под проводами.",
+        ),
+        "tugboat" => (
+            "A stout, super-strong little harbor helper that pushes gigantic vessels safely to the dock.",
+            "כלי שיט קטן וחזק במיוחד בנמל שדוחף כלי שיט ענקיים אל הרציף.",
+            "Маленький, но могучий портовый силач, помогающий гигантам причалить.",
+        ),
+        "sailboat" => (
+            "A graceful water glider pushed silently across the waves by tall cloth wings catching the wind.",
+            "כלי שיט אצילי שנדחף בשקט על הגלים בעזרת בדי ענק שתופסים את הרוח.",
+            "Изящная водная красавица, которую ветер несёт вперёд за белые полотна.",
+        ),
+        "spaceship" => (
+            "A futuristic star-voyager gliding past planets and twinkling galaxies.",
+            "כלי תעופה עתידני שמשייט בין כוכבי לכת וגלקסיות מנצנצות.",
+            "Фантастический звёздный странник, летящий мимо далёких планет.",
+        ),
+        "foghorn" => (
+            "A booming harbor warning voice that guides vessels safely when thick mist rolls in.",
+            "קול אזהרה עמוק בנמל שמכוון ספנים בבטחה כשהערפל כבד.",
+            "Могучий низкий сигнал у маяка, помогающий морякам в густом тумане.",
+        ),
+        "car_horn" => (
+            "A quick steering-wheel beep drivers press to say watch out on the road.",
+            "צפצוף מהיר מההגה שנהגים לוחצים עליו כדי להזהיר בכביש.",
+            "Быстрый сигнал с руля, которым водители предупреждают друг друга на дороге.",
+        ),
+        "snowmobile" => (
+            "A zippy winter ski-sled with an engine that glides over deep white drifts.",
+            "מזחלת חורף ממונעת וזריזה שמחליקה על גבעות שלג עמוק.",
+            "Шустрые моторные сани на лыжах, мчащиеся по глубоким сугробам.",
+        ),
+        "hot_air_balloon" => (
+            "A giant colorful floating dome with a woven basket drifting gently across the sky.",
+            "כיפה ענקית וצבעונית עם סל קש שמרחפת בשלווה בשמיים.",
+            "Огромный разноцветный купол с плетёной корзинкой, плывущий по небу.",
+        ),
+        // ---- Popular Instruments (26) ----
+        "piano" => (
+            "A grand musical instrument played by pressing a long row of black and white keys.",
+            "כלי נגינה מרשים שמנגנים עליו בלחיצה על שורה ארוכה של קלידים שחורים ולבנים.",
+            "Большой музыкальный инструмент с длинным рядом чёрных и белых клавиш.",
+        ),
+        "guitar" => (
+            "A wooden six-stringed favorite you hold in your lap and strum with your fingers.",
+            "כלי עץ אהוב עם שישה מיתרים שפורטים עליו באצבעות.",
+            "Любимый деревянный инструмент с шестью струнами, на котором играют пальцами.",
+        ),
+        "acoustic_guitar" => (
+            "A hollow wooden six-string strummer that rings warmly around campfires with no plug needed.",
+            "כלי מיתרים חלול מעץ שמנגן חמים סביב המדורה בלי שום חשמל.",
+            "Деревянный шестиструнный инструмент, тепло звучащий у костра без проводов.",
+        ),
+        "electric_guitar" => (
+            "A plugged-in rock-and-roll six-stringer that makes loud, glowing stadium riffs.",
+            "כלי מיתרים מחובר למגבר שמנגן סולואים אדירים של רוקנרול.",
+            "Струнный герой рок-концертов, подключённый к громкому усилителю.",
+        ),
+        "violin" => (
+            "A small wooden four-stringed instrument tucked under your chin and played with a horsehair bow.",
+            "כלי עץ קטן בעל ארבעה מיתרים שמונח על הכתף ומנגנים בו בעזרת קשת.",
+            "Изящный деревянный инструмент, который держат у плеча и водят по струнам смычком.",
+        ),
+        "drums" => (
+            "A rhythmic set of round percussion pieces you tap with wooden sticks to keep the beat.",
+            "מערכת קצב עגולה שמקישים עליה במקלות עץ כדי להוביל את המנגינה.",
+            "Ритмичная ударная установка, по которой весело стучат деревянными палочками.",
+        ),
+        "trumpet" => (
+            "A shiny golden brass horn with three valves that blasts bright royal fanfares.",
+            "כלי נשיפה נוצץ ממתכת מוזהבת עם שלושה שסתומים שמריע תרועות חגיגיות.",
+            "Блестящий золотистый духовой инструмент с тремя кнопками для ярких фанфар.",
+        ),
+        "saxophone" => (
+            "A curvy golden jazz horn with lots of shiny buttons and a smooth, soulful voice.",
+            "כלי נשיפה מוזהב ומעוקל של עולם הג'אז עם המון כפתורים מבריקים.",
+            "Изогнутый золотистый герой джаза с блестящими клапанами и тёплым голосом.",
+        ),
+        "flute" => (
+            "A slender silver tube held sideways that sings airy, bird-like melodies.",
+            "צינור כסוף ודק שמחזיקים הצידה ומפיק מנגינות אווריריות כמו שירת ציפורים.",
+            "Тонкая серебристая трубочка, поющая лёгкие воздушные мелодии, словно птичка.",
+        ),
+        "harp" => (
+            "A tall golden fairy-tale frame strung with dozens of shimmering strings you pluck gently.",
+            "מסגרת מוזהבת ואצילית מהאגדות עם עשרות מיתרים מנצנצים שפורטים עליהם בעדינות.",
+            "Высокая сказочная рама с десятками нежных струн, перебираемых пальцами.",
+        ),
+        "xylophone" => (
+            "A rainbow row of wooden bars arranged from big to small that you tap with little mallets.",
+            "שורה צבעונית של קלידי עץ מגדול לקטן שמקישים עליהם בפטישונים קטנים.",
+            "Разноцветный ряд деревянных пластинок от больших к маленьким для игры палочками.",
+        ),
+        "accordion" => (
+            "A squeeze-box instrument with folding pleats in the middle and buttons on both sides.",
+            "כלי נגינה עם מפוח מתקפל באמצע וקלידים וכפתורים משני הצדדים.",
+            "Инструмент с раскладными мехами посередине, который растягивают руками.",
+        ),
+        "cello" => (
+            "A tall wooden bowed instrument that rests on the floor between a seated player's knees.",
+            "כלי קשת גדול מעץ שעומד על הרצפה בין ברכי הנגן בעל צליל עמוק וחם.",
+            "Большой смычковый инструмент с тёплым глубоким голосом, стоящий на полу.",
+        ),
+        "clarinet" => (
+            "A sleek black woodwind tube with shiny silver keys and a warm, woody tone.",
+            "כלי נשיפה שחור ואלגנטי עם כפתורים כסופים וצליל חם ועגול.",
+            "Стройная чёрная деревянная трубка с серебристыми клапанами и мягким звуком.",
+        ),
+        "harmonica" => (
+            "A pocket-sized shiny metal instrument you slide across your lips to blow bluesy tunes.",
+            "כלי כיס מתכתי קטן ומבריק שנושפים לתוכו ומחליקים לאורך השפתיים.",
+            "Карманный блестящий инструмент, в который дуют, водя им вдоль губ.",
+        ),
+        "tambourine" => (
+            "A round handheld ring lined with tiny jingling metal discs that you shake and tap.",
+            "חישוק עגול ליד עם מצלתיים זעירים סביבו שמנערים ומקישים בקצב.",
+            "Круглый ручной обод с звенящими металлическими тарелочками, который трясут в такт.",
+        ),
+        "organ" => (
+            "A towering cathedral keyboard linked to giant rows of singing air pipes.",
+            "כלי מקלדת ענק שמחובר לשורות של צינורות אוויר אדירים באולמות גדולים.",
+            "Величественный клавишный великан со множеством высоких поющих труб.",
+        ),
+        "banjo" => (
+            "A twangy folk strummer with a round drum-like body and a long fretted neck.",
+            "כלי פריטה שמח עם גוף עגול כמו תוף וצוואר ארוך שכיף לרקוד לצליליו.",
+            "Задорный струнный инструмент с круглым корпусом, похожим на барабанчик.",
+        ),
+        "trombone" => (
+            "A gleaming brass horn with a long U-shaped tube you slide in and out to change notes.",
+            "כלי נשיפה מוזהב עם צינור ארוך שמחליקים קדימה ואחורה כדי לשנות צלילים.",
+            "Блестящий медный инструмент с длинной выдвижной трубкой для смены нот.",
+        ),
+        "tuba" => (
+            "The biggest, deepest brass horn in the marching band with a giant upward bell.",
+            "כלי הנשיפה הגדול והעמוק ביותר בתזמורת עם פעמון אדיר הפונה לשמיים.",
+            "Самый большой и басовитый медный великан оркестра с огромным раструбом.",
+        ),
+        "ukulele" => (
+            "A tiny, cheerful four-stringed Hawaiian strummer that sounds like sunny beaches.",
+            "כלי פריטה קטנטן ועליז מהוואי עם ארבעה מיתרים שנשמע כמו חוף שטוף שמש.",
+            "Маленький весёлый четырёхструнный инструмент с Гавайев, звучащий как лето.",
+        ),
+        "bagpipes" => (
+            "A traditional Scottish wind instrument with a tartan air bag tucked under the arm and tall pipes.",
+            "כלי נשיפה סקוטי מסורתי עם שק אוויר משובץ מתחת לזרוע וצינורות גבוהים.",
+            "Старинный шотландский духовой инструмент с воздушным мешком и высокими трубками.",
+        ),
+        "marimba" => (
+            "A big warm wooden keyboard struck with soft yarn mallets for mellow resonant chords.",
+            "כלי הקשה רחב מקלידי עץ שמנגנים בו בפטישים רכים לצליל חם ועמוק.",
+            "Большой деревянный ударный инструмент, на котором играют мягкими палочками.",
+        ),
+        "bongo" => (
+            "A pair of small joined wooden hand-beaters you hold between your knees and tap with your palms.",
+            "זוג תופים קטנים מחוברים מעץ שמחזיקים בין הברכיים ומקישים בכפות הידיים.",
+            "Пара маленьких скреплённых деревянных барабанчиков, по которым стучат ладошками.",
+        ),
+        "gong" => (
+            "A huge hanging golden metal disc that shimmers loudly when struck with a giant soft mallet.",
+            "צלחת מתכת מוזהבת וענקית התלויה במסגרת שמהדהדת בעוצמה כשמקישים עליה.",
+            "Огромный висящий золотистый диск, гулко звенящий от удара мягкой колотушкой.",
+        ),
+        "kalimba" => (
+            "A cozy handheld wooden thumb-plucker with tiny metal tines that sound like falling raindrops.",
+            "כלי עץ קטן ונעים ליד עם לשוניות מתכת עדינות שפורטים באגודלים כמו טיפות גשם.",
+            "Уютная деревянная крошка с металлическими язычками, на которой играют большими пальцами.",
+        ),
+        _ => return None,
+    };
+    Some(local(lang, en, he, ru))
+}
+
 fn animal_hint(pair: &MemoryPair, lang: &str) -> String {
-    match pair.id.as_str() {
-        "duck" => local(
-            lang,
-            "It paddles on a pond.",
-            "הוא שוחה בבריכה.",
-            "Она плавает в пруду.",
-        ),
-        "lion" => local(
-            lang,
-            "The male has a mane.",
-            "לזכר יש רעמה.",
-            "У самца есть грива.",
-        ),
-        "elephant" => local(
-            lang,
-            "It drinks with a trunk.",
-            "הוא שותה בעזרת חדק.",
-            "Он пьёт с помощью хобота.",
-        ),
-        "cat" => local(
-            lang,
-            "It purrs when content.",
-            "הוא מגרגר כשנעים לו.",
-            "Он мурлычет от удовольствия.",
-        ),
-        "dog" => local(
-            lang,
-            "It wags its tail to greet you.",
-            "הוא מכשכש בזנב כשהוא שמח.",
-            "Она виляет хвостом при встрече.",
-        ),
-        "cow" => local(
-            lang,
-            "It gives us milk.",
-            "היא נותנת לנו חלב.",
-            "Она даёт нам молоко.",
-        ),
-        _ => {
-            let first = pair
-                .label
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .unwrap_or_default();
-            return match lang {
-                "he" => format!("השם מתחיל באות {first}."),
-                "ru" => format!("Первая буква — {first}."),
-                _ => format!("The name starts with {first}."),
-            };
-        }
+    if let Some(hint) = catalog_sound_hint(&pair.id, lang) {
+        return hint.into();
     }
-    .into()
+    let first = pair.label.chars().find(|c| c.is_alphanumeric());
+    match (lang, first) {
+        ("he", Some(ch)) => format!("הקשיבו טוב! השם מתחיל באות {ch} — מצליחים לנחש?"),
+        ("ru", Some(ch)) => format!("Прислушайся! Название начинается на букву {ch} — угадаешь?"),
+        (_, Some(ch)) => {
+            format!("Listen closely! Its name starts with the letter {ch} — can you spot it?")
+        }
+        ("he", None) => "הקשיבו טוב לקצב של הצליל ונסו לנחש!".into(),
+        ("ru", None) => "Прислушайся к звуку ещё раз и попробуй угадать!".into(),
+        (_, None) => "Listen closely to the rhythm of the sound and take a guess!".into(),
+    }
+}
+
+/// Second-step gentle clue delivered when a player asks for another hint on the same round
+/// (gives the starting letter without ever spoiling the answer name).
+pub(crate) fn extra_choice_hint(label: &str, lang: &str) -> String {
+    let first = label.chars().find(|c| c.is_alphanumeric());
+    match (lang, first) {
+        ("he", Some(ch)) => format!("עוד רמז קטן: התשובה מתחילה באות {ch}! הקשיבו שוב."),
+        ("ru", Some(ch)) => format!("Ещё подсказка: ответ начинается на букву {ch}! Послушай снова."),
+        (_, Some(ch)) => {
+            format!("Another clue: the answer starts with the letter {ch}! Listen closely.")
+        }
+        ("he", None) => "עוד רמז קטן: בקשו לשמוע שוב את הקול והתמקדו בצליל!".into(),
+        ("ru", None) => "Ещё подсказка: послушай звук ещё раз — ты точно угадаешь!".into(),
+        (_, None) => "Another clue: ask to replay the sound and listen closely!".into(),
+    }
 }
 
 pub(crate) fn sound_opening(quiz: &ChoiceQuizPack) -> Option<(String, usize)> {
@@ -1917,5 +2986,124 @@ mod tests {
         assert!(!is_safe_slug("", 64));
         assert!(!is_safe_slug("../escape", 64));
         assert!(!is_safe_slug("Upper", 64));
+    }
+
+    #[test]
+    fn catalog_sound_hints_cover_stock_animals_in_en_he_ru_without_spoilers() {
+        // Verify 60+ major stock animals across pets, farm, safari, birds, ocean, forest,
+        // reptiles/insects, plus dinosaurs/vehicles/instruments all have handcrafted non-fallback
+        // hints in EN, HE, and RU that never spoil the answer name and pass family-safe validation.
+        const SAMPLE_STOCK: &[(&str, &str, &str, &str)] = &[
+            ("cat", "Cat", "חתול", "Кот"),
+            ("dog", "Dog", "כלב", "Собака"),
+            ("rabbit", "Rabbit", "ארנב", "Кролик"),
+            ("guinea_pig", "Guinea Pig", "שרקן", "Морская свинка"),
+            ("hamster", "Hamster", "אוגר", "Хомяк"),
+            ("cow", "Cow", "פרה", "Корова"),
+            ("pig", "Pig", "חזיר", "Свинья"),
+            ("sheep", "Sheep", "כבשה", "Овца"),
+            ("goat", "Goat", "עז", "Коза"),
+            ("horse", "Horse", "סוס", "Лошадь"),
+            ("donkey", "Donkey", "חמור", "Осёл"),
+            ("chicken", "Chicken", "תרנגולת", "Курица"),
+            ("rooster", "Rooster", "תרנגול", "Петух"),
+            ("chick", "Chick", "אפרוח", "Цыплёнок"),
+            ("duck", "Duck", "ברווז", "Утка"),
+            ("goose", "Goose", "אווז", "Гусь"),
+            ("turkey", "Turkey", "תרנגול הודו", "Индюк"),
+            ("llama", "Llama", "למה", "Лама"),
+            ("alpaca", "Alpaca", "אלפקה", "Альпака"),
+            ("lion", "Lion", "אריה", "Лев"),
+            ("tiger", "Tiger", "טיגריס", "Тигр"),
+            ("leopard", "Leopard", "נמר", "Леопард"),
+            ("cheetah", "Cheetah", "ברדלס", "Гепард"),
+            ("elephant", "Elephant", "פיל", "Слон"),
+            ("giraffe", "Giraffe", "ג'ירפה", "Жираф"),
+            ("zebra", "Zebra", "זברה", "Зебра"),
+            ("hippopotamus", "Hippopotamus", "היפופוטם", "Бегемот"),
+            ("rhinoceros", "Rhinoceros", "קרנף", "Носорог"),
+            ("hyena", "Hyena", "צבוע", "Гиена"),
+            ("monkey", "Monkey", "קוף", "Обезьяна"),
+            ("gorilla", "Gorilla", "גורילה", "Горилла"),
+            ("camel", "Camel", "גמל", "Верблюд"),
+            ("panda", "Panda", "פנדה", "Панда"),
+            ("polar_bear", "Polar Bear", "דוב קוטב", "Белый медведь"),
+            ("kangaroo", "Kangaroo", "קנגורו", "Кенгуру"),
+            ("koala", "Koala", "קואלה", "Коала"),
+            ("sloth", "Sloth", "עצלן", "Ленивец"),
+            ("owl", "Owl", "ינשוף", "Сова"),
+            ("eagle", "Eagle", "עיט", "Орёл"),
+            ("parrot", "Parrot", "תוכי", "Попугай"),
+            ("peacock", "Peacock", "טווס", "Павлин"),
+            ("flamingo", "Flamingo", "פלמינגו", "Фламинго"),
+            ("penguin", "Penguin", "פינגווין", "Пингвин"),
+            ("swan", "Swan", "ברבור", "Лебедь"),
+            ("woodpecker", "Woodpecker", "נקר", "Дятел"),
+            ("whale", "Whale", "לווייתן", "Кит"),
+            ("dolphin", "Dolphin", "דולפין", "Дельфин"),
+            ("seal", "Seal", "כלב ים", "Тюлень"),
+            ("otter", "Otter", "לוטרה", "Выдра"),
+            ("shark", "Shark", "כריש", "Акула"),
+            ("bear", "Bear", "דוב", "Медведь"),
+            ("wolf", "Wolf", "זאב", "Волк"),
+            ("fox", "Fox", "שועל", "Лиса"),
+            ("deer", "Deer", "אייל", "Олень"),
+            ("raccoon", "Raccoon", "דביבון", "Енот"),
+            ("beaver", "Beaver", "בונה", "Бобёр"),
+            ("squirrel", "Squirrel", "סנאי", "Белка"),
+            ("hedgehog", "Hedgehog", "קיפוד", "Ёж"),
+            ("mouse", "Mouse", "עכבר", "Мышь"),
+            ("bat", "Bat", "עטלף", "Летучая мышь"),
+            ("frog", "Frog", "צפרדע", "Лягушка"),
+            ("crocodile", "Crocodile", "תנין", "Крокодил"),
+            ("snake", "Snake", "נחש", "Змея"),
+            ("turtle", "Turtle", "צב", "Черепаха"),
+            ("bee", "Bee", "דבורה", "Пчела"),
+            ("cricket", "Cricket", "צרצר", "Сверчок"),
+            ("t_rex", "T-Rex", "טירנוזאורוס רקס", "Тираннозавр"),
+            ("fire_truck", "Fire Truck", "כבאית", "Пожарная машина"),
+            ("piano", "Piano", "פסנתר", "Пианино"),
+        ];
+        assert!(SAMPLE_STOCK.len() >= 60);
+
+        for &(id, en_name, he_name, ru_name) in SAMPLE_STOCK {
+            for (lang, answer) in [("en", en_name), ("he", he_name), ("ru", ru_name)] {
+                let hint = catalog_sound_hint(id, lang)
+                    .unwrap_or_else(|| panic!("missing handcrafted {lang} hint for '{id}'"));
+                assert!(!hint.trim().is_empty());
+                assert!(hint.chars().count() <= 240, "hint too long for {id}/{lang}");
+                assert!(
+                    check_family_safe(hint).is_ok(),
+                    "hint must pass family-safe check for {id}/{lang}"
+                );
+                assert!(
+                    !hint.to_lowercase().contains(&answer.to_lowercase()),
+                    "spoiler in {lang} hint for '{id}': hint '{hint}' contains '{answer}'"
+                );
+            }
+        }
+
+        // Hyphenated IDs resolve identically to underscored IDs.
+        assert_eq!(
+            catalog_sound_hint("sea-lion", "en"),
+            catalog_sound_hint("sea_lion", "en")
+        );
+        assert_eq!(
+            catalog_sound_hint("dump-truck", "he"),
+            catalog_sound_hint("dump_truck", "he")
+        );
+
+        // Unknown custom packs get a warm playful localized clue and extra_choice_hint works.
+        let custom = MemoryPair {
+            id: "custom-quokka".into(),
+            label: "Quokka".into(),
+            emoji: "🐾".into(),
+            image_uri: None,
+            audio_cue: Some("sound:custom-quokka".into()),
+        };
+        let fallback_en = animal_hint(&custom, "en");
+        assert!(fallback_en.contains('Q') && !fallback_en.contains("Quokka"));
+        let extra_he = extra_choice_hint("חתול", "he");
+        assert!(extra_he.contains('ח') && !extra_he.contains("חתול"));
     }
 }

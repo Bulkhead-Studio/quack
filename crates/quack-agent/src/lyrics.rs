@@ -138,6 +138,42 @@ pub fn active_lyric_window(lines: &[LyricLine], position_ms: u64) -> LyricWindow
     }
 }
 
+fn is_hebrew_nikud(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
+    )
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    is_hebrew_nikud(ch)
+        || matches!(
+            ch as u32,
+            0x0300..=0x036F
+                | 0x0610..=0x061A
+                | 0x064B..=0x065F
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x20D0..=0x20FF
+                | 0xFE20..=0xFE2F
+        )
+}
+
+fn is_non_splitting_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '\'' | '"' | '׳' | '״' | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}'
+    )
+}
+
+fn strip_hebrew_nikud(raw: &str) -> String {
+    raw.chars().filter(|&ch| !is_hebrew_nikud(ch)).collect()
+}
+
+fn strip_combining_marks(raw: &str) -> String {
+    raw.chars().filter(|&ch| !is_combining_mark(ch)).collect()
+}
+
 fn collapse_whitespace(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -175,7 +211,7 @@ fn strip_suffix_ci<'a>(s: &'a str, suffix_lower: &str) -> Option<&'a str> {
 }
 
 fn is_bracket_noise_tag(inner: &str) -> bool {
-    let lower = collapse_whitespace(&inner.to_lowercase());
+    let lower = collapse_whitespace(&strip_combining_marks(inner).to_lowercase());
     if lower.is_empty() {
         return true;
     }
@@ -291,9 +327,41 @@ fn is_bracket_noise_tag(inner: &str) -> bool {
     }
 
     // Strip safe non-variant metadata parentheticals (soundtrack/movie origin,
-    // OST, theme song, bare release year) while never stripping version words.
+    // OST, theme song, kids/Hebrew/Russian promo labels, bare release year)
+    // while never stripping recording-version words.
     if contains_recording_variant_word(&lower) {
         return false;
+    }
+    if [
+        "שירי ילדים",
+        "שיר ילדים",
+        "לפעוטות",
+        "לילדים",
+        "השיר המלא",
+        "שיר מלא",
+        "מילים לשיר",
+        "ילדות ישראלית",
+        "songs for kids",
+        "kids songs",
+        "kid songs",
+        "nursery rhymes",
+        "nursery rhyme",
+        "sing along",
+        "sing-along",
+        "baby songs",
+        "children's songs",
+        "childrens songs",
+        "for kids",
+        "for babies",
+        "for toddlers",
+        "детские песни",
+        "песни для детей",
+        "песня для детей",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return true;
     }
     lower.starts_with("from \"")
         || lower.starts_with("from '")
@@ -373,11 +441,11 @@ fn contains_recording_variant_word(lower: &str) -> bool {
 }
 
 fn is_unambiguous_trailing_dash_noise(tail: &str) -> bool {
-    let lower = collapse_whitespace(&tail.to_lowercase());
+    let lower = collapse_whitespace(&strip_combining_marks(tail).to_lowercase());
     if lower.is_empty() {
         return true;
     }
-    matches!(
+    if matches!(
         lower.as_str(),
         "official"
             | "official audio"
@@ -425,6 +493,32 @@ fn is_unambiguous_trailing_dash_noise(tail: &str) -> bool {
         "официальный клип",
         "официальное видео",
         "официальное аудио",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return true;
+    }
+    if contains_recording_variant_word(&lower) {
+        return false;
+    }
+    [
+        "שירי ילדים",
+        "שיר ילדים",
+        "לפעוטות",
+        "לילדים",
+        "השיר המלא",
+        "שיר מלא",
+        "מילים לשיר",
+        "ילדות ישראלית",
+        "songs for kids",
+        "kids songs",
+        "nursery rhymes",
+        "sing along",
+        "sing-along",
+        "baby songs",
+        "детские песни",
+        "песни для детей",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -617,12 +711,45 @@ fn split_first_dash(s: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn split_last_dash(s: &str) -> Option<(&str, &str)> {
+    const SEPS: &[&str] = &[" - ", " – ", " — "];
+    let mut latest: Option<(usize, usize)> = None;
+    for sep in SEPS {
+        if let Some(pos) = s.rfind(sep)
+            && latest.is_none_or(|(best_pos, _)| pos > best_pos)
+        {
+            latest = Some((pos, sep.len()));
+        }
+    }
+    let (pos, len) = latest?;
+    let left = s[..pos].trim();
+    let right = s[pos + len..].trim();
+    if left.is_empty() || right.is_empty() {
+        None
+    } else {
+        Some((left, right))
+    }
+}
+
+fn segment_matches_artist(segment: &str, artist: &str) -> bool {
+    if segment.to_lowercase() == artist.to_lowercase() {
+        return true;
+    }
+    let seg_norm = normalize_lyrics_text(segment);
+    let artist_norm = normalize_lyrics_text(artist);
+    !seg_norm.is_empty()
+        && (seg_norm == artist_norm
+            || split_normalized_artists(artist)
+                .first()
+                .is_some_and(|primary| *primary == seg_norm))
+}
+
 fn is_generic_or_noisy_artist(artist: &str) -> bool {
     let norm = normalize_lyrics_text(artist);
     if norm.is_empty() {
         return true;
     }
-    matches!(
+    if matches!(
         norm.as_str(),
         "various artists"
             | "various"
@@ -649,14 +776,78 @@ fn is_generic_or_noisy_artist(artist: &str) -> bool {
             | "official"
             | "lyrics"
             | "lyric video"
-    )
+            | "super simple songs"
+            | "super simple"
+            | "pinkfong"
+            | "pinkfong baby shark"
+            | "cocomelon"
+            | "little baby bum"
+            | "babybus"
+            | "bounce patrol"
+            | "the kiboomers"
+            | "kiboomers"
+            | "mother goose club"
+            | "dave and ava"
+            | "loo loo kids"
+            | "looloo kids"
+            | "little angel"
+            | "chu chu tv"
+            | "chuchutv"
+            | "singing walrus"
+            | "the singing walrus"
+            | "songs for kids"
+            | "baby songs"
+            | "kids tv"
+            | "kidstv"
+            | "kids music"
+            | "lullaby"
+            | "lullabies"
+            | "הופ ילדות ישראלית"
+            | "הופ"
+            | "ערוץ הופ"
+            | "הופ קטנטנים"
+            | "ילדות ישראלית"
+            | "בייבי"
+            | "בייבי tv"
+            | "ערוץ בייבי"
+            | "כאן חינוכית"
+            | "מיכל הקטנה"
+            | "שירי ילדים"
+            | "שירי ילדים ישראליים"
+            | "שירי ילדים בעברית"
+            | "שירי הפעלה"
+            | "לילדים"
+            | "לפעוטות"
+            | "לולי"
+            | "ערוץ לולי"
+            | "מילים לשירים"
+            | "детские песни"
+            | "песни для детей"
+            | "синий трактор"
+            | "теремок тв"
+            | "кукутики"
+            | "малышарики"
+    ) {
+        return true;
+    }
+    [
+        "nursery rhymes",
+        "kids songs",
+        "songs for kids",
+        "baby songs",
+        "שירי ילדים",
+        "ילדות ישראלית",
+        "לפעוטות",
+        "детские песни",
+        "песни для детей",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw))
 }
 
-/// Normalize noisy YouTube / YouTube Music track titles and channel names into clean
-/// `(title, artist)` metadata suitable for LRCLIB `/api/get` and `/api/search` queries.
-pub fn clean_youtube_track_metadata(raw_title: &str, raw_artist: &str) -> (String, String) {
-    let mut artist = clean_youtube_artist(raw_artist);
-    let mut title = strip_bracket_noise_preserving_meaningful(strip_promo_tail(raw_title));
+fn strip_title_noise(raw_title: &str) -> String {
+    let cleaned_nikud = strip_hebrew_nikud(raw_title);
+    let mut title = strip_bracket_noise_preserving_meaningful(strip_promo_tail(&cleaned_nikud));
 
     for _ in 0..3 {
         let mut cut = None;
@@ -676,40 +867,44 @@ pub fn clean_youtube_track_metadata(raw_title: &str, raw_artist: &str) -> (Strin
             break;
         }
     }
+    collapse_whitespace(&title)
+}
 
-    // If cleaned title starts with "<artist> - " (case-insensitive Unicode or normalized match),
-    // strip the redundant leading artist prefix.
-    if !artist.is_empty()
-        && let Some((lead, rest)) = split_first_dash(&title)
-    {
-        let lead_matches_artist = lead.to_lowercase() == artist.to_lowercase() || {
-            let lead_norm = normalize_lyrics_text(lead);
-            let artist_norm = normalize_lyrics_text(&artist);
-            !lead_norm.is_empty()
-                && (lead_norm == artist_norm
-                    || split_normalized_artists(&artist)
-                        .first()
-                        .is_some_and(|primary| *primary == lead_norm))
-        };
-        if lead_matches_artist {
+/// Normalize noisy YouTube / YouTube Music track titles and channel names into clean
+/// `(title, artist)` metadata suitable for LRCLIB `/api/get` and `/api/search` queries.
+pub fn clean_youtube_track_metadata(raw_title: &str, raw_artist: &str) -> (String, String) {
+    let clean_raw_artist = strip_hebrew_nikud(raw_artist);
+    let mut artist = clean_youtube_artist(&clean_raw_artist);
+    let mut title = strip_title_noise(raw_title);
+
+    // Strip redundant leading "<artist> - " OR trailing " - <artist>" (common on Hebrew RTL
+    // YouTube uploads formatted as "Title - Artist").
+    if !artist.is_empty() {
+        if let Some((lead, rest)) = split_first_dash(&title)
+            && segment_matches_artist(lead, &artist)
+        {
             title = rest.to_string();
+        } else if let Some((head, tail)) = split_last_dash(&title)
+            && segment_matches_artist(tail, &artist)
+        {
+            title = head.to_string();
         }
     }
 
     // If cleaned artist is empty or generic/noisy (e.g. "Various Artists", "Kids' Songs",
-    // "Nursery Rhymes", "Topic", "YouTube", "1theK", "BusSongs"), split "Artist - Title".
+    // "Nursery Rhymes", "Topic", "YouTube", "1theK", "BusSongs", "שירי ילדים"), split "Artist - Title".
     if is_generic_or_noisy_artist(&artist)
         && let Some((lead, rest)) = split_first_dash(&title)
     {
         let extracted = clean_youtube_artist(lead);
-        if !extracted.is_empty() {
+        if !extracted.is_empty() && !is_generic_or_noisy_artist(&extracted) {
             artist = extracted;
             title = rest.to_string();
         } else {
             title = rest.to_string();
             if let Some((a2, t2)) = split_first_dash(&title) {
                 let extracted2 = clean_youtube_artist(a2);
-                if !extracted2.is_empty() {
+                if !extracted2.is_empty() && !is_generic_or_noisy_artist(&extracted2) {
                     artist = extracted2;
                     title = t2.to_string();
                 }
@@ -721,14 +916,17 @@ pub fn clean_youtube_track_metadata(raw_title: &str, raw_artist: &str) -> (Strin
 }
 
 /// Normalize a track title or artist name for fuzzy LRCLIB search matching:
-/// strips remaster/deluxe/edition/YouTube tags and collapses punctuation (e.g.
-/// `"Wings for Marie, Pt. 1"` and `"Wings for Marie (Pt 1)"` both normalize to
-/// `"wings for marie pt 1"`).
+/// strips remaster/deluxe/edition/YouTube tags, strips Unicode combining marks (including Hebrew
+/// nikud/cantillation) and non-splitting punctuation (`'`, `"`, `׳`, `״`), and collapses
+/// separators (including Hebrew maqqef `־`) into single spaces.
 pub fn normalize_lyrics_text(raw: &str) -> String {
     let stripped = strip_edition_suffixes(raw);
     let mut out = String::with_capacity(stripped.len());
     let mut prev_space = true;
     for ch in stripped.chars() {
+        if is_combining_mark(ch) || is_non_splitting_punct(ch) {
+            continue;
+        }
         if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
                 out.push(lc);
@@ -848,7 +1046,9 @@ fn parse_lrclib_record(
         return None;
     }
     let cand_dur = candidate_duration_secs(v).or(duration_secs);
-    if let Some(synced_raw) = v.get("syncedLyrics").and_then(Value::as_str) {
+    if synced_duration_matches(v, duration_secs)
+        && let Some(synced_raw) = v.get("syncedLyrics").and_then(Value::as_str)
+    {
         let lines = parse_lrc(synced_raw);
         if !lines.is_empty() && !lines.iter().all(|l| l.at_ms == 0) {
             return Some(SyncedLyrics {
@@ -859,8 +1059,24 @@ fn parse_lrclib_record(
             });
         }
     }
-    if allow_plain && let Some(plain_raw) = v.get("plainLyrics").and_then(Value::as_str) {
-        return build_plain_lyrics(plain_raw, cand_dur);
+    if allow_plain {
+        if let Some(plain_raw) = v.get("plainLyrics").and_then(Value::as_str) {
+            return build_plain_lyrics(plain_raw, cand_dur);
+        }
+        // When `syncedLyrics` exists but duration differed by > MAX_SYNCED_DURATION_DELTA_SECS
+        // and no separate `plainLyrics` field was returned, fall back to static un-timed text
+        // (zero fake timestamps).
+        if let Some(synced_raw) = v.get("syncedLyrics").and_then(Value::as_str) {
+            let lines = parse_lrc(synced_raw);
+            if !lines.is_empty() {
+                let text = lines
+                    .into_iter()
+                    .map(|l| l.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return build_plain_lyrics(&text, cand_dur);
+            }
+        }
     }
     None
 }
@@ -888,9 +1104,37 @@ fn lyric_fingerprint(lyrics: &SyncedLyrics) -> String {
     first_three.join("|")
 }
 
+fn split_hebrew_vav_conjunction(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    let mut pos = 0;
+    while let Some(rel) = seg[pos..].find(" ו") {
+        let abs = pos + rel;
+        let after = &seg[abs + " ו".len()..];
+        let next_word = after.split_whitespace().next().unwrap_or("");
+        let hebrew_letters = next_word
+            .chars()
+            .filter(|c| ('\u{05D0}'..='\u{05EA}').contains(c))
+            .count();
+        let starts_hebrew = after
+            .chars()
+            .next()
+            .is_some_and(|c| ('\u{05D0}'..='\u{05EA}').contains(&c));
+        if starts_hebrew && hebrew_letters >= 2 {
+            out.push_str(&seg[pos..abs]);
+            out.push('\n');
+            pos = abs + " ו".len();
+        } else {
+            out.push_str(&seg[pos..abs + " ו".len()]);
+            pos = abs + " ו".len();
+        }
+    }
+    out.push_str(&seg[pos..]);
+    out
+}
+
 pub(crate) fn split_raw_artists(raw: &str) -> Vec<String> {
-    // Split multi-artist metadata (e.g. Spotify Connect "Artist A, Artist B", "Artist A & Artist B",
-    // "Artist A feat. Artist B") while preserving individual artist names cleanly.
+    // Split multi-artist metadata across EN/HE/RU collaboration delimiters while preserving
+    // individual artist names cleanly.
     let mut work = raw.to_string();
     for sep in [
         " feat. ",
@@ -899,6 +1143,7 @@ pub(crate) fn split_raw_artists(raw: &str) -> Vec<String> {
         " ft ",
         " featuring ",
         " with ",
+        " x ",
         " & ",
         " / ",
         ";",
@@ -918,6 +1163,27 @@ pub(crate) fn split_raw_artists(raw: &str) -> Vec<String> {
             next.push_str(&work[pos..]);
             work = next;
         }
+    }
+    for sep in [
+        " מארח את ",
+        " מארחת את ",
+        " מארח ",
+        " מארחת ",
+        " עם ",
+        " ו-",
+        " и ",
+        " И ",
+    ] {
+        if work.contains(sep) {
+            work = work.replace(sep, "\n");
+        }
+    }
+    if work.contains(" ו") {
+        work = work
+            .lines()
+            .map(split_hebrew_vav_conjunction)
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     let mut parts = Vec::new();
     for seg in work.lines() {
@@ -979,6 +1245,113 @@ fn token_overlap_ratio(a: &str, b: &str) -> f32 {
     shared as f32 / denom
 }
 
+fn strip_leading_article(norm: &str) -> &str {
+    for prefix in ["the ", "a ", "an "] {
+        if let Some(rest) = norm.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+    }
+    if let Some(rest) = norm.strip_prefix('ה') {
+        let first_word_chars = rest
+            .split_whitespace()
+            .next()
+            .map(|w| w.chars().count())
+            .unwrap_or(0);
+        let multi_word = norm.contains(' ');
+        if first_word_chars >= 3 || (multi_word && first_word_chars >= 2) {
+            return rest;
+        }
+    }
+    norm
+}
+
+fn non_article_tokens(norm: &str) -> Vec<&str> {
+    norm.split_whitespace()
+        .filter(|tok| !matches!(*tok, "the" | "a" | "an"))
+        .collect()
+}
+
+fn title_match_score(want_title: &str, cand_title: &str, require_artist: bool) -> Option<i32> {
+    if cand_title == want_title {
+        return Some(80);
+    }
+    let want_no_art = strip_leading_article(want_title);
+    let cand_no_art = strip_leading_article(cand_title);
+    if !want_no_art.is_empty() && want_no_art == cand_no_art {
+        return Some(75);
+    }
+    let want_content = non_article_tokens(want_title);
+    let cand_content = non_article_tokens(cand_title);
+    if !want_content.is_empty()
+        && want_content == cand_content
+        && token_overlap_ratio(want_title, cand_title) >= 0.80
+    {
+        return Some(70);
+    }
+    let want_title_tokens = want_title.split_whitespace().count();
+    if (require_artist || want_title_tokens >= 3)
+        && token_overlap_ratio(want_title, cand_title) >= 0.85
+    {
+        return Some(55);
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    Hebrew,
+    Cyrillic,
+    Latin,
+    Other,
+}
+
+fn dominant_script(text: &str) -> ScriptKind {
+    let mut he = 0usize;
+    let mut cyr = 0usize;
+    let mut lat = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '\u{0590}'..='\u{05FF}' => he += 1,
+            '\u{0400}'..='\u{04FF}' => cyr += 1,
+            'A'..='Z' | 'a'..='z' => lat += 1,
+            _ => {}
+        }
+    }
+    if he > 0 && he >= cyr && he >= lat {
+        ScriptKind::Hebrew
+    } else if cyr > 0 && cyr >= he && cyr >= lat {
+        ScriptKind::Cyrillic
+    } else if lat > 0 {
+        ScriptKind::Latin
+    } else {
+        ScriptKind::Other
+    }
+}
+
+fn lyrics_script(lyrics: &SyncedLyrics) -> ScriptKind {
+    let sample: String = if lyrics.synced {
+        lyrics
+            .lines
+            .iter()
+            .take(5)
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        lyrics
+            .plain_text
+            .as_deref()
+            .unwrap_or("")
+            .lines()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    dominant_script(&sample)
+}
+
 struct ScoredCandidate {
     meta_score: i32,
     duration_delta: Option<i64>,
@@ -1034,7 +1407,7 @@ fn select_best_search_match_inner(
     if want_title.is_empty() || (require_artist && want_artist.is_empty()) {
         return None;
     }
-    let want_title_tokens = want_title.split_whitespace().count();
+    let want_script = dominant_script(&want_title);
 
     let mut clusters: HashMap<String, LyricCluster> = HashMap::new();
     let mut fallback_idx = 0usize;
@@ -1063,8 +1436,8 @@ fn select_best_search_match_inner(
 
         // Artist must match via full normalized equality, split primary/multi-artist equality,
         // or strong token overlap (>= 0.80). Never match loose substrings like "Air" in "Chairlift".
-        // In title-only fallback (generic/noisy YouTube channel artist), artist is optional and
-        // grants a bonus when present.
+        // In title-only fallback (generic/noisy YouTube channel artist or fallback after zero
+        // artist-matched candidates), artist is optional and grants a bonus when present.
         let artist_score = if require_artist {
             let Some(score) = match_artist_score(query.artist, raw_cand_artist) else {
                 continue;
@@ -1076,27 +1449,26 @@ fn select_best_search_match_inner(
             0
         };
 
-        // Title must match exactly or with >= 0.85 token overlap after punctuation/edition
-        // normalization. Never match loose substrings like "One" in "Someone Like You".
-        // In title-only fallback, require exact equality for short (< 3 word) titles.
-        let title_score = if cand_title == want_title {
-            80
-        } else if (require_artist || want_title_tokens >= 3)
-            && token_overlap_ratio(&want_title, &cand_title) >= 0.85
-        {
-            55
-        } else {
+        // Title must match exactly, ignoring leading articles ("the"/"a"/"an"/Hebrew "ה"),
+        // 100% content-token equality with >= 0.80 overlap, or >= 0.85 token overlap.
+        // Never match loose substrings like "One" in "Someone Like You".
+        let Some(title_score) = title_match_score(&want_title, &cand_title, require_artist) else {
             continue;
         };
 
         let Some(lyrics) = parse_lrclib_record(candidate, query.duration_secs, allow_plain) else {
             continue;
         };
-        if lyrics.synced && !synced_duration_matches(candidate, query.duration_secs) {
-            continue;
-        }
 
         let mut meta_score = artist_score + title_score;
+        if matches!(want_script, ScriptKind::Hebrew | ScriptKind::Cyrillic) {
+            let cand_script = lyrics_script(&lyrics);
+            if cand_script == want_script {
+                meta_score += 25;
+            } else if cand_script != ScriptKind::Other {
+                meta_score -= 30;
+            }
+        }
         if let Some(ref album) = want_album {
             let cand_album = candidate
                 .get("albumName")
@@ -1233,9 +1605,6 @@ async fn query_lrclib_get(
         return Some((true, None));
     }
     let parsed = parse_lrclib_record(&v, duration_secs, allow_plain)?;
-    if parsed.synced && !synced_duration_matches(&v, duration_secs) {
-        return None;
-    }
     Some((false, Some(parsed)))
 }
 
@@ -1321,7 +1690,8 @@ async fn fetch_lyrics_inner(
     let cleaned_changed = clean_title != raw_title || clean_artist != raw_artist;
     let duration_secs = query.duration_secs.filter(|&d| d > 0);
 
-    if clean_title.is_empty() || (raw_artist.is_empty() && clean_artist.is_empty()) {
+    // Never reject an empty-artist query when `clean_title` is non-empty: proceed to title-only lookup.
+    if clean_title.is_empty() {
         emit_lyrics_fetch_log("invalid_query", duration_secs, None, started, cleaned_changed);
         return Ok(None);
     }
@@ -1498,10 +1868,105 @@ async fn fetch_lyrics_inner(
         }
     }
 
-    // 4. When artist is generic/noisy after cleaning (e.g. "Kids' Songs", "Various Artists",
-    //    "Nursery Rhymes", "1theK", "BusSongs"), try a carefully scored title-only /api/search.
-    if generic_artist
-        && let Some(found) = query_lrclib_search(
+    // 3b. Hebrew RTL / YouTube "Title - Artist" fallback: when the raw title contained a dash
+    //     split and the original artist was empty/generic (so `clean_youtube_track_metadata`
+    //     assumed "Artist - Title"), also try the swapped "(artist = title, title = artist)" order.
+    let raw_artist_clean = clean_youtube_artist(&strip_hebrew_nikud(raw_artist));
+    let stripped_raw_title = strip_title_noise(raw_title);
+    if is_generic_or_noisy_artist(&raw_artist_clean)
+        && split_first_dash(&stripped_raw_title).is_some()
+        && !artist.is_empty()
+        && !title.is_empty()
+        && !artist.eq_ignore_ascii_case(title)
+    {
+        let swapped_artist = clean_youtube_artist(title);
+        let swapped_title = artist;
+        if !swapped_artist.is_empty() && !is_generic_or_noisy_artist(&swapped_artist) {
+            let swapped_query = LyricsQuery {
+                artist: &swapped_artist,
+                title: swapped_title,
+                album,
+                duration_secs,
+            };
+            if let Some((instrumental, parsed)) = query_lrclib_get(
+                &client,
+                base,
+                &swapped_artist,
+                swapped_title,
+                album,
+                duration_secs,
+                allow_plain,
+            )
+            .await
+            {
+                if instrumental {
+                    emit_lyrics_fetch_log(
+                        "instrumental",
+                        duration_secs,
+                        None,
+                        started,
+                        cleaned_changed,
+                    );
+                    return Ok(None);
+                }
+                if let Some(found) = parsed {
+                    if found.synced {
+                        emit_lyrics_fetch_log(
+                            "synced",
+                            duration_secs,
+                            Some(&found),
+                            started,
+                            cleaned_changed,
+                        );
+                        return Ok(Some(found));
+                    }
+                    if allow_plain && plain_fallback.is_none() {
+                        plain_fallback = Some(found);
+                    }
+                }
+            }
+            if let Some(found) = query_lrclib_search(
+                &client,
+                base,
+                &[("artist_name", swapped_artist.as_str()), ("track_name", swapped_title)],
+                &swapped_query,
+                allow_plain,
+                true,
+            )
+            .await
+            {
+                if found.synced {
+                    emit_lyrics_fetch_log(
+                        "synced",
+                        duration_secs,
+                        Some(&found),
+                        started,
+                        cleaned_changed,
+                    );
+                    return Ok(Some(found));
+                }
+                if allow_plain && plain_fallback.is_none() {
+                    plain_fallback = Some(found);
+                }
+            }
+        }
+    }
+
+    // 4. Title-only /api/search fallback:
+    //    - Always run when artist is empty or generic/kids/compilation channel.
+    //    - Also run as a safe fallback for non-generic artists when strict artist-matched search
+    //      yielded zero candidates (`plain_fallback.is_none()`), gated on distinctive titles
+    //      (>= 2 tokens or non-Latin script) so covers & channel reuploads still find lyrics
+    //      without risking 1-word ASCII false positives.
+    let norm_title = normalize_lyrics_text(title);
+    let title_tokens = norm_title.split_whitespace().count();
+    let title_script = dominant_script(&norm_title);
+    let allow_title_only_fallback = generic_artist
+        || (plain_fallback.is_none()
+            && (title_tokens >= 2
+                || matches!(title_script, ScriptKind::Hebrew | ScriptKind::Cyrillic)));
+    if allow_title_only_fallback {
+        if let Some(found) = query_lrclib_search(
             &client,
             base,
             &[("track_name", title)],
@@ -1510,19 +1975,46 @@ async fn fetch_lyrics_inner(
             false,
         )
         .await
-    {
-        if found.synced {
-            emit_lyrics_fetch_log(
-                "synced",
-                duration_secs,
-                Some(&found),
-                started,
-                cleaned_changed,
-            );
-            return Ok(Some(found));
+        {
+            if found.synced {
+                emit_lyrics_fetch_log(
+                    "synced",
+                    duration_secs,
+                    Some(&found),
+                    started,
+                    cleaned_changed,
+                );
+                return Ok(Some(found));
+            }
+            if allow_plain && plain_fallback.is_none() {
+                plain_fallback = Some(found);
+            }
         }
-        if allow_plain && plain_fallback.is_none() {
-            plain_fallback = Some(found);
+        if !norm_title.is_empty()
+            && norm_title != title
+            && let Some(found) = query_lrclib_search(
+                &client,
+                base,
+                &[("q", norm_title.as_str())],
+                &normalized_query,
+                allow_plain,
+                false,
+            )
+            .await
+        {
+            if found.synced {
+                emit_lyrics_fetch_log(
+                    "synced",
+                    duration_secs,
+                    Some(&found),
+                    started,
+                    cleaned_changed,
+                );
+                return Ok(Some(found));
+            }
+            if allow_plain && plain_fallback.is_none() {
+                plain_fallback = Some(found);
+            }
         }
     }
 
@@ -2382,5 +2874,453 @@ mod tests {
             let (clean, _) = clean_youtube_track_metadata(preserved, "Artist");
             assert_eq!(clean, preserved, "{preserved}");
         }
+    }
+
+    #[test]
+    fn hebrew_nikud_geresh_gershayim_and_maqqef_normalize_without_splitting_words() {
+        assert_eq!(normalize_lyrics_text("שָׁלוֹם"), "שלום");
+        assert_eq!(normalize_lyrics_text("שָׁלוֹם עֲלֵיכֶם"), "שלום עליכם");
+        assert_eq!(normalize_lyrics_text("בּוֹקֶר־טוֹב"), "בוקר טוב");
+        assert_eq!(normalize_lyrics_text("ד״ר דוליטל"), "דר דוליטל");
+        assert_eq!(normalize_lyrics_text("צ׳יטה"), "ציטה");
+        assert_eq!(normalize_lyrics_text("ג'ירפה"), "גירפה");
+        assert_eq!(normalize_lyrics_text("Cafe\u{0301}"), "cafe");
+        assert_eq!(
+            clean_youtube_track_metadata("שָׁלוֹם עֲלֵיכֶם (שִׁירֵי יְלָדִים)", "הופ! ילדות ישראלית")
+                .0,
+            "שלום עליכם"
+        );
+    }
+
+    #[test]
+    fn duration_mismatch_falls_back_to_plain_lyrics_while_preferring_synced_within_tolerance() {
+        let mismatched = vec![json!({
+            "artistName": "Super Simple Songs",
+            "trackName": "Twinkle Twinkle Little Star",
+            "duration": 150.0,
+            "syncedLyrics": "[00:05.00]Twinkle twinkle little star\n[00:10.00]How I wonder what you are\n",
+            "plainLyrics": "Twinkle twinkle little star\nHow I wonder what you are\n"
+        })];
+        // Strict synced mode still rejects > 25s delta.
+        assert!(
+            select_best_search_match(
+                &mismatched,
+                &LyricsQuery {
+                    artist: "Super Simple Songs",
+                    title: "Twinkle Twinkle Little Star",
+                    album: None,
+                    duration_secs: Some(215),
+                },
+                false,
+            )
+            .is_none()
+        );
+        // Best/plain-allowed mode falls back cleanly to static plainLyrics (zero fake timestamps).
+        let plain_fb = select_best_search_match(
+            &mismatched,
+            &LyricsQuery {
+                artist: "Super Simple Songs",
+                title: "Twinkle Twinkle Little Star",
+                album: None,
+                duration_secs: Some(215),
+            },
+            true,
+        )
+        .expect("duration-mismatched candidate should fall back to plainLyrics");
+        assert!(!plain_fb.synced);
+        assert!(plain_fb.lines.is_empty());
+        assert_eq!(
+            plain_fb.plain_text.as_deref(),
+            Some("Twinkle twinkle little star\nHow I wonder what you are")
+        );
+
+        // When a synced candidate within 25s also exists, synced still beats plain fallback.
+        let mixed = vec![
+            mismatched[0].clone(),
+            json!({
+                "artistName": "Super Simple Songs",
+                "trackName": "Twinkle Twinkle Little Star",
+                "duration": 205.0,
+                "syncedLyrics": "[00:08.00]Twinkle twinkle little star\n[00:14.00]How I wonder what you are\n"
+            }),
+        ];
+        let synced_win = select_best_search_match(
+            &mixed,
+            &LyricsQuery {
+                artist: "Super Simple Songs",
+                title: "Twinkle Twinkle Little Star",
+                album: None,
+                duration_secs: Some(215),
+            },
+            true,
+        )
+        .expect("within-tolerance synced candidate should win");
+        assert!(synced_win.synced);
+        assert_eq!(synced_win.duration_secs, Some(205));
+    }
+
+    #[test]
+    fn hebrew_rtl_title_artist_order_collab_delimiters_and_kids_noise_stripping() {
+        // Hebrew RTL "Title - Artist" matching channel name on the right.
+        assert_eq!(
+            clean_youtube_track_metadata(
+                "תל אביב - עומר אדם (קליפ רשמי)",
+                "עומר אדם - הערוץ הרשמי"
+            ),
+            ("תל אביב".into(), "עומר אדם".into())
+        );
+
+        // Kids & Hebrew/Russian noise suffixes & bracket tags stripped cleanly.
+        let (he_title, he_artist) = clean_youtube_track_metadata(
+            "האוטו שלנו (שירי ילדים) - לפעוטות",
+            "הופ! ילדות ישראלית",
+        );
+        assert_eq!(he_title, "האוטו שלנו");
+        assert!(is_generic_or_noisy_artist(&he_artist));
+
+        let (en_title, en_artist) = clean_youtube_track_metadata(
+            "Baby Shark (Sing Along) - Songs for Kids",
+            "Pinkfong",
+        );
+        assert_eq!(en_title, "Baby Shark");
+        assert!(is_generic_or_noisy_artist(&en_artist));
+
+        let (ru_title, ru_artist) = clean_youtube_track_metadata(
+            "Синий трактор (Детские песни)",
+            "Детские песни",
+        );
+        assert_eq!(ru_title, "Синий трактор");
+        assert!(is_generic_or_noisy_artist(&ru_artist));
+
+        for generic in [
+            "Super Simple Songs",
+            "Pinkfong",
+            "CoComelon",
+            "Little Baby Bum",
+            "BabyBus",
+            "Bounce Patrol",
+            "The Kiboomers",
+            "הופ! ילדות ישראלית",
+            "הופ",
+            "בייבי",
+            "כאן חינוכית",
+            "מיכל הקטנה",
+            "שירי ילדים",
+            "ילדות ישראלית",
+            "לילדים",
+            "לפעוטות",
+        ] {
+            assert!(
+                is_generic_or_noisy_artist(generic),
+                "expected '{generic}' to be recognized as generic/kids compilation artist"
+            );
+        }
+
+        // Hebrew / Russian / x collaboration delimiters in split_raw_artists.
+        assert_eq!(
+            split_raw_artists("עומר אדם מארח את נועה קירל"),
+            vec!["עומר אדם", "נועה קירל"]
+        );
+        assert_eq!(
+            split_raw_artists("עדן בן זקן מארחת את סטטיק"),
+            vec!["עדן בן זקן", "סטטיק"]
+        );
+        assert_eq!(
+            split_raw_artists("אריק איינשטיין עם יוני רכטר"),
+            vec!["אריק איינשטיין", "יוני רכטר"]
+        );
+        assert_eq!(
+            split_raw_artists("סטטיק ובן אל"),
+            vec!["סטטיק", "בן אל"]
+        );
+        assert_eq!(
+            split_raw_artists("Artist A x Artist B"),
+            vec!["Artist A", "Artist B"]
+        );
+        assert_eq!(
+            split_raw_artists("Кино и ДДТ"),
+            vec!["Кино", "ДДТ"]
+        );
+    }
+
+    #[test]
+    fn leading_article_tolerance_and_script_preference_with_negative_controls() {
+        // "The Wheels on the Bus" matches "Wheels on the Bus".
+        let bus = vec![json!({
+            "artistName": "Cocomelon",
+            "trackName": "Wheels on the Bus",
+            "duration": 200.0,
+            "syncedLyrics": "[00:05.00]The wheels on the bus go round and round\n"
+        })];
+        let matched = select_best_search_match(
+            &bus,
+            &LyricsQuery {
+                artist: "Cocomelon",
+                title: "The Wheels on the Bus",
+                album: None,
+                duration_secs: Some(200),
+            },
+            true,
+        )
+        .expect("leading 'The' should match title without 'The'");
+        assert!(matched.synced);
+
+        // Hebrew prefix "ה" tolerance: "הגלגלים באוטובוס" matches "גלגלים באוטובוס".
+        let he_bus = vec![json!({
+            "artistName": "שירי ילדים",
+            "trackName": "גלגלים באוטובוס",
+            "duration": 140.0,
+            "plainLyrics": "הגלגלים באוטובוס מסתובבים\n"
+        })];
+        let he_matched = select_best_search_match_inner(
+            &he_bus,
+            &LyricsQuery {
+                artist: "",
+                title: "הגלגלים באוטובוס",
+                album: None,
+                duration_secs: Some(140),
+            },
+            true,
+            false,
+        )
+        .expect("Hebrew leading ה should match cleanly");
+        assert!(
+            he_matched
+                .plain_text
+                .as_deref()
+                .unwrap()
+                .contains("הגלגלים")
+        );
+
+        // Script preference: Hebrew title prefers Hebrew lyrics over English translation.
+        let multi_script = vec![
+            json!({
+                "artistName": "Unknown",
+                "trackName": "האוטו שלנו",
+                "duration": 90.0,
+                "plainLyrics": "Our car is big and green\nOur car drives far away\n"
+            }),
+            json!({
+                "artistName": "Unknown",
+                "trackName": "האוטו שלנו",
+                "duration": 90.0,
+                "plainLyrics": "האוטו שלנו גדול וירוק\nהאוטו שלנו נוסע רחוק\n"
+            }),
+        ];
+        let picked = select_best_search_match_inner(
+            &multi_script,
+            &LyricsQuery {
+                artist: "",
+                title: "האוטו שלנו",
+                album: None,
+                duration_secs: Some(90),
+            },
+            true,
+            false,
+        )
+        .expect("script preference should select Hebrew lyrics");
+        assert!(
+            picked
+                .plain_text
+                .as_deref()
+                .unwrap()
+                .contains("גדול וירוק")
+        );
+
+        // Negative controls: unrelated/short songs must still be rejected.
+        let wrong_song = vec![json!({
+            "artistName": "Adele",
+            "trackName": "Someone Like You",
+            "duration": 285.0,
+            "syncedLyrics": "[00:10.00]Never mind\n"
+        })];
+        assert!(
+            select_best_search_match_inner(
+                &wrong_song,
+                &LyricsQuery {
+                    artist: "Adele",
+                    title: "The One",
+                    album: None,
+                    duration_secs: Some(285),
+                },
+                true,
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_best_lyrics_handles_empty_artist_rtl_swap_and_non_generic_title_only_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("GET /api/get?") {
+                        // Percent-encoded Hebrew "עומר אדם" + "תל אביב" in RTL swapped order:
+                        if first.contains("artist_name=%D7%A2%D7%95%D7%9E%D7%A8+%D7%90%D7%93%D7%9D")
+                            && first.contains("track_name=%D7%AA%D7%9C+%D7%90%D7%91%D7%99%D7%91")
+                        {
+                            (
+                                "200 OK",
+                                json!({
+                                    "duration": 210.0,
+                                    "syncedLyrics": "[00:05.00]תל אביב יא חביבי תל אביב\n"
+                                })
+                                .to_string(),
+                            )
+                        } else if first.contains("track_name=LongOutroSong") {
+                            (
+                                "200 OK",
+                                json!({
+                                    "duration": 120.0,
+                                    "syncedLyrics": "[00:03.00]Short album cut\n",
+                                    "plainLyrics": "Short album cut\nSecond line\n"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        }
+                    } else if first.starts_with("GET /api/search?") {
+                        if !first.contains("artist_name=")
+                            && first.contains("track_name=The+Wheels+on+the+Bus")
+                        {
+                            (
+                                "200 OK",
+                                json!([
+                                    {
+                                        "artistName": "Cocomelon",
+                                        "trackName": "Wheels on the Bus",
+                                        "duration": 200.0,
+                                        "syncedLyrics": "[00:04.00]The wheels on the bus go round and round\n"
+                                    }
+                                ])
+                                .to_string(),
+                            )
+                        } else if !first.contains("artist_name=")
+                            && first.contains("track_name=Down+By+The+Bay")
+                        {
+                            (
+                                "200 OK",
+                                json!([
+                                    {
+                                        "artistName": "Raffi",
+                                        "trackName": "Down By The Bay",
+                                        "duration": 145.0,
+                                        "syncedLyrics": "[00:06.00]Down by the bay\n"
+                                    }
+                                ])
+                                .to_string(),
+                            )
+                        } else {
+                            ("200 OK", "[]".to_string())
+                        }
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+
+        // 1. Empty artist is NOT rejected as invalid_query: title-only search matches with
+        //    leading-article tolerance ("The Wheels on the Bus" -> "Wheels on the Bus").
+        let empty_artist = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "",
+                title: "The Wheels on the Bus",
+                album: None,
+                duration_secs: Some(200),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("empty artist with non-empty title must find lyrics via title-only search");
+        assert!(empty_artist.synced);
+        assert_eq!(
+            empty_artist.lines[0].text,
+            "The wheels on the bus go round and round"
+        );
+
+        // 2. Hebrew RTL "Title - Artist" with empty artist swaps and matches /api/get!
+        let rtl_hit = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "",
+                title: "תל אביב - עומר אדם (קליפ רשמי)",
+                album: None,
+                duration_secs: Some(210),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("Hebrew RTL Title - Artist should hit via swapped lookup");
+        assert!(rtl_hit.synced);
+        assert_eq!(rtl_hit.lines[0].text, "תל אביב יא חביבי תל אביב");
+
+        // 3. Non-generic cover channel falls back safely to title-only search when strict
+        //    artist search yields zero candidates.
+        let cover_hit = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Kitchen Reupload Channel",
+                title: "Down By The Bay",
+                album: None,
+                duration_secs: Some(145),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("non-generic artist with zero strict matches should hit safe title-only fallback");
+        assert!(cover_hit.synced);
+        assert_eq!(cover_hit.lines[0].text, "Down by the bay");
+
+        // 4. Duration mismatch (> 25s) on /api/get falls back to plainLyrics instead of None.
+        let plain_outro = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Band",
+                title: "LongOutroSong",
+                album: None,
+                duration_secs: Some(200),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("duration mismatch > 25s must fall back to static plainLyrics");
+        assert!(!plain_outro.synced);
+        assert!(plain_outro.lines.is_empty());
+        assert_eq!(
+            plain_outro.plain_text.as_deref(),
+            Some("Short album cut\nSecond line")
+        );
+
+        // 5. Negative control: completely unrelated title still returns None cleanly.
+        assert!(
+            fetch_best_lyrics_for(
+                Some(&base),
+                &LyricsQuery {
+                    artist: "Kitchen Reupload Channel",
+                    title: "Nonexistent Mystery Tune",
+                    album: None,
+                    duration_secs: Some(180),
+                },
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
     }
 }

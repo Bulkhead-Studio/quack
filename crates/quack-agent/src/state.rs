@@ -3464,6 +3464,78 @@ impl ActiveDecodedBuffer {
     }
 }
 
+/// Filename inside `state_dir` for persisted per-pack last-played image/take indices.
+pub const SOUNDS_PLAY_HISTORY_FILENAME: &str = "sounds-play-history.json";
+
+const MAX_PERSISTED_PLAY_HISTORY_PACKS: usize = 1024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedPackLastPlay {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_image: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_take: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedSoundsPlayHistory {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    packs: BTreeMap<String, PersistedPackLastPlay>,
+}
+
+fn load_persisted_play_history(
+    path: &Path,
+) -> std::collections::HashMap<String, PackShuffleState> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return std::collections::HashMap::new();
+    };
+    let persisted = match serde_json::from_str::<PersistedSoundsPlayHistory>(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!(
+                event = "sounds_play_history_corrupt",
+                error = %err,
+                "ignoring unreadable sounds play history"
+            );
+            return std::collections::HashMap::new();
+        }
+    };
+    let mut history = std::collections::HashMap::with_capacity(persisted.packs.len());
+    for (pack_id, rec) in persisted
+        .packs
+        .into_iter()
+        .take(MAX_PERSISTED_PLAY_HISTORY_PACKS)
+    {
+        if rec.last_image.is_some() || rec.last_take.is_some() {
+            history.insert(
+                pack_id,
+                PackShuffleState {
+                    known_images: 0,
+                    known_takes: 0,
+                    last_image: rec.last_image,
+                    last_take: rec.last_take,
+                    image_ring: Vec::new(),
+                    take_ring: Vec::new(),
+                },
+            );
+        }
+    }
+    history
+}
+
+fn write_persisted_play_history(
+    path: &Path,
+    packs: BTreeMap<String, PersistedPackLastPlay>,
+) -> Result<(), String> {
+    let payload = PersistedSoundsPlayHistory { version: 1, packs };
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("serialize sounds play history: {e}"))?;
+    crate::backup::write_file_atomic_durable(path, &bytes, 0o600)
+        .map_err(|e| format!("persist sounds play history: {e}"))
+}
+
 /// Per-pack non-repeating shuffle rings for multi-photo and multi-take Sound Packs.
 #[derive(Debug, Default)]
 struct PackShuffleState {
@@ -3481,10 +3553,20 @@ fn shuffle_indices(indices: &mut [usize]) {
     }
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seed = u128::from_le_bytes(*uuid::Uuid::new_v4().as_bytes());
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut state = (seed as u64)
         ^ ((seed >> 64) as u64)
+        ^ (now_nanos as u64)
+        ^ ((now_nanos >> 64) as u64)
         ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // SplitMix64 finalizer so low bits are uniformly distributed before Fisher-Yates.
+    state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    state ^= state >> 31;
     if state == 0 {
         state = 0xA076_1D64_78BD_642F;
     }
@@ -3533,15 +3615,8 @@ fn next_from_ring(
     }
     sync_ring_len(ring, known_count, count);
     if ring.is_empty() {
-        if last.is_none() {
-            // Keep canonical take/image 0 on the very first play of a fresh catalog so callers
-            // expecting primary take metadata on initial play (e.g. unlabeled default take 0)
-            // stay consistent, while queuing shuffled remaining indices for consecutive plays.
-            let mut rest: Vec<usize> = (1..count).collect();
-            shuffle_indices(&mut rest);
-            *ring = rest;
-            return 0;
-        }
+        // Shuffle the full `0..count` range even on the very first play (`last.is_none()`)
+        // so fresh catalogs and restarts never deterministically repeat index 0.
         *ring = (0..count).collect();
         shuffle_indices(ring);
         if let Some(prev) = last
@@ -3577,6 +3652,8 @@ pub struct SoundsCatalog {
     active: Mutex<Option<ActiveSoundPresentation>>,
     decoded_ram: Mutex<ActiveDecodedBuffer>,
     play_history: Mutex<std::collections::HashMap<String, PackShuffleState>>,
+    has_history_path: std::sync::atomic::AtomicBool,
+    history_path: Mutex<Option<PathBuf>>,
 }
 
 impl SoundsCatalog {
@@ -3588,6 +3665,74 @@ impl SoundsCatalog {
             active: Mutex::new(None),
             decoded_ram: Mutex::new(ActiveDecodedBuffer::default()),
             play_history: Mutex::new(std::collections::HashMap::new()),
+            has_history_path: std::sync::atomic::AtomicBool::new(false),
+            history_path: Mutex::new(None),
+        }
+    }
+
+    /// Create an empty catalog backed by persisted play history under `state_dir` so restarts
+    /// never repeat the last played take/photo for multi-variation packs.
+    pub fn open_empty(state_dir: &Path) -> Self {
+        Self::empty().with_history_dir(state_dir)
+    }
+
+    /// Create a default-pack catalog backed by persisted play history under `state_dir`.
+    pub fn open_with_default_packs(state_dir: &Path) -> Self {
+        Self::with_default_packs().with_history_dir(state_dir)
+    }
+
+    /// Attach a state directory for atomic `0600` persistence of per-pack last-played indices.
+    pub fn with_history_dir(self, state_dir: &Path) -> Self {
+        self.set_history_dir(state_dir);
+        self
+    }
+
+    /// Configure (or update) the play-history persistence directory and load any saved last-play
+    /// indices for packs not yet played in this process.
+    pub fn set_history_dir(&self, state_dir: &Path) {
+        let path = state_dir.join(SOUNDS_PLAY_HISTORY_FILENAME);
+        let loaded = load_persisted_play_history(&path);
+        if !loaded.is_empty() {
+            let mut history = self.play_history.lock().unwrap();
+            for (pack_id, state) in loaded {
+                history.entry(pack_id).or_insert(state);
+            }
+        }
+        *self.history_path.lock().unwrap() = Some(path);
+        self.has_history_path.store(true, Ordering::Release);
+    }
+
+    fn snapshot_persisted_history(
+        history: &std::collections::HashMap<String, PackShuffleState>,
+    ) -> BTreeMap<String, PersistedPackLastPlay> {
+        let mut out = BTreeMap::new();
+        for (pack_id, state) in history {
+            if out.len() >= MAX_PERSISTED_PLAY_HISTORY_PACKS {
+                break;
+            }
+            if state.last_image.is_some() || state.last_take.is_some() {
+                out.insert(
+                    pack_id.clone(),
+                    PersistedPackLastPlay {
+                        last_image: state.last_image,
+                        last_take: state.last_take,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    fn persist_play_history(&self, snapshot: BTreeMap<String, PersistedPackLastPlay>) {
+        let guard = self.history_path.lock().unwrap();
+        if let Some(ref path) = *guard
+            && let Err(err) = write_persisted_play_history(path, snapshot)
+        {
+            tracing::warn!(
+                event = "sounds_play_history_persist_failed",
+                error = %err,
+                "failed to persist sounds play history"
+            );
         }
     }
 
@@ -3681,6 +3826,8 @@ impl SoundsCatalog {
             active: Mutex::new(None),
             decoded_ram: Mutex::new(ActiveDecodedBuffer::default()),
             play_history: Mutex::new(std::collections::HashMap::new()),
+            has_history_path: std::sync::atomic::AtomicBool::new(false),
+            history_path: Mutex::new(None),
         }
     }
 
@@ -3831,40 +3978,50 @@ impl SoundsCatalog {
     pub(crate) fn select_indices_for_play(&self, pack: &SoundPackEntry) -> (usize, usize) {
         let image_count = pack.images.len().max(1);
         let take_count = pack.takes.len().max(1);
-        let mut history = self.play_history.lock().unwrap();
-        let state = history.entry(pack.id.clone()).or_default();
-        let take_idx = next_from_ring(
-            &mut state.take_ring,
-            &mut state.known_takes,
-            state.last_take,
-            take_count,
-        );
-        let paired_img = if pack.takes.len() > 1 {
-            pack.takes
-                .get(take_idx)
-                .and_then(|t| t.image_id.as_ref())
-                .and_then(|id| pack.images.iter().position(|img| &img.id == id))
-        } else {
-            None
-        };
-        let image_idx = match paired_img {
-            Some(idx) if image_count <= 1 || state.last_image != Some(idx) => {
-                sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
-                if let Some(pos) = state.image_ring.iter().position(|&v| v == idx) {
-                    state.image_ring.remove(pos);
+        let persist_snapshot = {
+            let mut history = self.play_history.lock().unwrap();
+            let state = history.entry(pack.id.clone()).or_default();
+            let take_idx = next_from_ring(
+                &mut state.take_ring,
+                &mut state.known_takes,
+                state.last_take,
+                take_count,
+            );
+            let paired_img = if pack.takes.len() > 1 {
+                pack.takes
+                    .get(take_idx)
+                    .and_then(|t| t.image_id.as_ref())
+                    .and_then(|id| pack.images.iter().position(|img| &img.id == id))
+            } else {
+                None
+            };
+            let image_idx = match paired_img {
+                Some(idx) if image_count <= 1 || state.last_image != Some(idx) => {
+                    sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
+                    if let Some(pos) = state.image_ring.iter().position(|&v| v == idx) {
+                        state.image_ring.remove(pos);
+                    }
+                    idx
                 }
-                idx
-            }
-            _ => next_from_ring(
-                &mut state.image_ring,
-                &mut state.known_images,
-                state.last_image,
-                image_count,
-            ),
+                _ => next_from_ring(
+                    &mut state.image_ring,
+                    &mut state.known_images,
+                    state.last_image,
+                    image_count,
+                ),
+            };
+            state.last_take = Some(take_idx);
+            state.last_image = Some(image_idx);
+            let snapshot = self
+                .has_history_path
+                .load(Ordering::Acquire)
+                .then(|| Self::snapshot_persisted_history(&history));
+            (image_idx, take_idx, snapshot)
         };
-        state.last_take = Some(take_idx);
-        state.last_image = Some(image_idx);
-        (image_idx, take_idx)
+        if let Some(snapshot) = persist_snapshot.2 {
+            self.persist_play_history(snapshot);
+        }
+        (persist_snapshot.0, persist_snapshot.1)
     }
 
     pub(crate) fn select_indices_for_different(
@@ -3875,38 +4032,48 @@ impl SoundsCatalog {
     ) -> (usize, usize) {
         let image_count = pack.images.len().max(1);
         let take_count = pack.takes.len().max(1);
-        let mut history = self.play_history.lock().unwrap();
-        let state = history.entry(pack.id.clone()).or_default();
-        let next_take = next_from_ring(
-            &mut state.take_ring,
-            &mut state.known_takes,
-            Some(prev_take),
-            take_count,
-        );
-        let paired_img = pack
-            .takes
-            .get(next_take)
-            .and_then(|t| t.image_id.as_ref())
-            .and_then(|id| pack.images.iter().position(|img| &img.id == id));
-        let next_image = match paired_img {
-            Some(idx) if image_count <= 1 || idx != prev_image => {
-                sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
-                if let Some(pos) = state.image_ring.iter().position(|&v| v == idx) {
-                    state.image_ring.remove(pos);
+        let persist_snapshot = {
+            let mut history = self.play_history.lock().unwrap();
+            let state = history.entry(pack.id.clone()).or_default();
+            let next_take = next_from_ring(
+                &mut state.take_ring,
+                &mut state.known_takes,
+                Some(prev_take),
+                take_count,
+            );
+            let paired_img = pack
+                .takes
+                .get(next_take)
+                .and_then(|t| t.image_id.as_ref())
+                .and_then(|id| pack.images.iter().position(|img| &img.id == id));
+            let next_image = match paired_img {
+                Some(idx) if image_count <= 1 || idx != prev_image => {
+                    sync_ring_len(&mut state.image_ring, &mut state.known_images, image_count);
+                    if let Some(pos) = state.image_ring.iter().position(|&v| v == idx) {
+                        state.image_ring.remove(pos);
+                    }
+                    idx
                 }
-                idx
-            }
-            _ if image_count > 1 => next_from_ring(
-                &mut state.image_ring,
-                &mut state.known_images,
-                Some(prev_image),
-                image_count,
-            ),
-            _ => 0,
+                _ if image_count > 1 => next_from_ring(
+                    &mut state.image_ring,
+                    &mut state.known_images,
+                    Some(prev_image),
+                    image_count,
+                ),
+                _ => 0,
+            };
+            state.last_take = Some(next_take);
+            state.last_image = Some(next_image);
+            let snapshot = self
+                .has_history_path
+                .load(Ordering::Acquire)
+                .then(|| Self::snapshot_persisted_history(&history));
+            (next_image, next_take, snapshot)
         };
-        state.last_take = Some(next_take);
-        state.last_image = Some(next_image);
-        (next_image, next_take)
+        if let Some(snapshot) = persist_snapshot.2 {
+            self.persist_play_history(snapshot);
+        }
+        (persist_snapshot.0, persist_snapshot.1)
     }
 
     /// Play a specific local pack by canonical ID with frame-before-audio readiness and
@@ -6437,23 +6604,141 @@ path = "take-3.wav"
         assert_eq!(seen_takes.len(), 3, "play + 2 different calls must cover all 3 takes");
         assert_eq!(seen_imgs.len(), 3, "play + 2 different calls must cover all 3 photos");
 
-        // Consecutive playback order varies randomly across independent sessions (not fixed 0->1->2).
+        // First play AND consecutive playback order both vary randomly across independent
+        // fresh catalogs (never hardcoded to index 0 after restart!).
+        let mut first_imgs = BTreeSet::new();
+        let mut first_takes = BTreeSet::new();
         let mut second_imgs = BTreeSet::new();
         let mut second_takes = BTreeSet::new();
-        for trial in 0..24u64 {
+        for trial in 0..32u64 {
             let restarted = SoundsCatalog::empty();
-            let _first = restarted
+            let first = restarted
                 .play_pack_entry_with_options(trial * 2 + 1, entry.clone(), "en", "clock", true)
                 .unwrap();
             let second = restarted
                 .play_pack_entry_with_options(trial * 2 + 2, entry.clone(), "en", "clock", true)
                 .unwrap();
+            assert_ne!(
+                second.image_index, first.image_index,
+                "second play must not repeat first play photo"
+            );
+            assert_ne!(
+                second.take_index, first.take_index,
+                "second play must not repeat first play take"
+            );
+            first_imgs.insert(first.image_index);
+            first_takes.insert(first.take_index);
             second_imgs.insert(second.image_index);
             second_takes.insert(second.take_index);
         }
         assert!(
+            first_imgs.len() > 1 && first_takes.len() > 1,
+            "first play across fresh catalogs must vary randomly instead of always picking index 0"
+        );
+        assert!(
             second_imgs.len() > 1 && second_takes.len() > 1,
             "consecutive plays must shuffle unseen photo/take order instead of fixed cycling"
         );
+    }
+
+    #[test]
+    fn sounds_catalog_persists_last_play_and_never_repeats_across_restarts() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let pack_dir = dir.path().join("cat");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        for name in ["visual-1.jpg", "visual-2.jpg", "take-1.wav", "take-2.wav"] {
+            std::fs::write(pack_dir.join(name), name.as_bytes()).unwrap();
+        }
+        std::fs::write(
+            pack_dir.join("pack.toml"),
+            r#"
+schema_version = 2
+id = "cat"
+subject = "cat"
+title = "Cat"
+
+[[images]]
+id = "cat-img-1"
+path = "visual-1.jpg"
+
+[[images]]
+id = "cat-img-2"
+path = "visual-2.jpg"
+
+[[takes]]
+id = "cat-take-1"
+path = "take-1.wav"
+
+[[takes]]
+id = "cat-take-2"
+path = "take-2.wav"
+"#,
+        )
+        .unwrap();
+        let cat_entry = SoundPackEntry::from_pack_dir(&pack_dir).unwrap();
+
+        let mut prev_img: Option<usize> = None;
+        let mut prev_take: Option<usize> = None;
+        for restart in 0..12u64 {
+            let catalog = SoundsCatalog::open_empty(&state_dir);
+            catalog.register_pack(cat_entry.clone());
+            let pres = catalog
+                .play_pack_entry_with_options(restart + 1, cat_entry.clone(), "en", "clock", true)
+                .unwrap();
+            if let Some(last_img) = prev_img {
+                assert_ne!(
+                    pres.image_index, last_img,
+                    "restart {restart} repeated persisted cat photo index"
+                );
+            }
+            if let Some(last_take) = prev_take {
+                assert_ne!(
+                    pres.take_index, last_take,
+                    "restart {restart} repeated persisted cat take index"
+                );
+            }
+            prev_img = Some(pres.image_index);
+            prev_take = Some(pres.take_index);
+        }
+
+        let history_file = state_dir.join(SOUNDS_PLAY_HISTORY_FILENAME);
+        assert!(history_file.is_file(), "sounds play history file must exist");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&history_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "history file must use 0600 permissions");
+        }
+
+        // Corrupt history JSON degrades cleanly without breaking playback.
+        std::fs::write(&history_file, b"{corrupt json").unwrap();
+        let recovered = SoundsCatalog::open_empty(&state_dir);
+        let p = recovered
+            .play_pack_entry_with_options(99, cat_entry, "en", "clock", true)
+            .unwrap();
+        assert!(p.image_index < 2 && p.take_index < 2);
+
+        // Single-take / single-image pack stays at (0, 0) across restarts without error.
+        let single_dir = dir.path().join("jet");
+        std::fs::create_dir_all(&single_dir).unwrap();
+        std::fs::write(single_dir.join("visual.jpg"), b"img").unwrap();
+        std::fs::write(single_dir.join("take-1.wav"), b"wav").unwrap();
+        std::fs::write(
+            single_dir.join("pack.toml"),
+            "schema_version = 2\nid = \"jet\"\nsubject = \"jet\"\ntitle = \"Jet\"\n[[images]]\nid = \"jet-img-1\"\npath = \"visual.jpg\"\n[[takes]]\nid = \"jet-take-1\"\npath = \"take-1.wav\"\n",
+        )
+        .unwrap();
+        let single_entry = SoundPackEntry::from_pack_dir(&single_dir).unwrap();
+        let p_single = recovered
+            .play_pack_entry_with_options(100, single_entry.clone(), "en", "clock", true)
+            .unwrap();
+        assert_eq!((p_single.image_index, p_single.take_index), (0, 0));
+        let restarted_single = SoundsCatalog::open_empty(&state_dir);
+        let p_single_2 = restarted_single
+            .play_pack_entry_with_options(101, single_entry, "en", "clock", true)
+            .unwrap();
+        assert_eq!((p_single_2.image_index, p_single_2.take_index), (0, 0));
     }
 }
