@@ -1519,13 +1519,13 @@ extension APIClientTests {
         let lines = [
             ": keepalive", "", "event: other", "data: {}", "", "event: settings", "data: broken", "",
             "event: settings", #"data: {"revision":18446744073709551615,"volume":12,"#,
-            #"data: "muted":true,"brightness":70,"updated_at_unix":123}"#, ": keepalive", ""
+            #"data: "muted":true,"brightness":70,"focus_mode":"focus","updated_at_unix":123}"#, ": keepalive", ""
         ]
         let patches = lines.compactMap { parser.consume($0) }
         #expect(patches.count == 1)
         let patch = try #require(patches.first)
         #expect(patch.revision == UInt64.max)
-        #expect(patch.muted && patch.volume == 12 && patch.brightness == 70)
+        #expect(patch.muted && patch.volume == 12 && patch.brightness == 70 && patch.focusMode == "focus")
         #expect(patch.advances(nil))
         #expect(patch.advances(UInt64.max - 1))
         #expect(!patch.advances(UInt64.max))

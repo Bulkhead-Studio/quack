@@ -304,6 +304,22 @@ public struct DeviceControlsPatch: Decodable, Sendable, Equatable {
     public let focusMode: String?
     public let updatedAtUnix: UInt64
 
+    public init(
+        revision: UInt64,
+        volume: Int,
+        muted: Bool,
+        brightness: Int,
+        focusMode: String? = nil,
+        updatedAtUnix: UInt64
+    ) {
+        self.revision = revision
+        self.volume = volume
+        self.muted = muted
+        self.brightness = brightness
+        self.focusMode = focusMode
+        self.updatedAtUnix = updatedAtUnix
+    }
+
     enum CodingKeys: String, CodingKey {
         case revision, volume, muted, brightness
         case focusMode = "focus_mode"
