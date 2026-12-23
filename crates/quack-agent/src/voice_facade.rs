@@ -1139,7 +1139,12 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                 {
                     obj.insert("creative".into(), json!(true));
                 }
-                if let Some(tmpl) = obj.get("template").cloned()
+                if let Some(tmpl) = obj
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_owned()))
                     && !obj.contains_key("template_kind")
                 {
                     obj.insert("template_kind".into(), tmpl);

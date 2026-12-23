@@ -2119,12 +2119,36 @@ impl CanvasService {
         }
 
         if let Some(ref pid) = req.pack_id {
-            let snap = self.open_activity(
-                pid,
+            let want_animals = req.brief.as_deref().is_some_and(asks_for_animals);
+            // Always try the exact requested pack ID first so saved custom packs retain
+            // strict precedence over builtin alias rewrites (`sound-memory`, `guess-sound`, etc.).
+            let snap = match self.open_activity(
+                pid.as_str(),
                 &lang,
                 req.character_id.as_deref(),
-                req.brief.as_deref().is_some_and(asks_for_animals),
-            )?;
+                want_animals,
+            ) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    let alias_id = match_builtin_shortcut(pid)
+                        .filter(|&mapped| mapped != pid.as_str())
+                        .or_else(|| {
+                            req.brief
+                                .as_deref()
+                                .and_then(match_builtin_shortcut)
+                        });
+                    if let Some(fallback_id) = alias_id {
+                        self.open_activity(
+                            fallback_id,
+                            &lang,
+                            req.character_id.as_deref(),
+                            want_animals,
+                        )?
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
             return Ok(json!({
                 "status": "shown",
                 "cached": true,
@@ -3411,7 +3435,9 @@ pub(crate) fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
         .unwrap_or(title)
         .trim_matches([' ', '"', '«', '»', '“', '”']);
     match title {
-        "guess the sound"
+        "guess-sound"
+        | "guess_sound"
+        | "guess the sound"
         | "guess the sound game"
         | "sound quiz"
         | "animal quiz"
@@ -3423,6 +3449,9 @@ pub(crate) fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
         | "guess the animal sounds"
         | "guess the animal by its sound"
         | "נחשו את הקול"
+        | "נחש את הקול"
+        | "משחק נחשו את הקול"
+        | "משחק נחש את הקול"
         | "חידון צלילים"
         | "חידון קולות"
         | "חידון חיות"
@@ -3443,7 +3472,9 @@ pub(crate) fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
         | "викторина звуки животных"
         | "викторина о звуках животных"
         | "звуковая викторина" => Some(BUILTIN_GUESS_SOUND_ID),
-        "sound memory"
+        "sound-memory"
+        | "sound_memory"
+        | "sound memory"
         | "sound memory game"
         | "memory game"
         | "זיכרון קולות"
@@ -3454,7 +3485,9 @@ pub(crate) fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
         | "звуковая память"
         | "игра звуковая память"
         | "игра на память" => Some(BUILTIN_SOUND_MEMORY_ID),
-        "duck story"
+        "duck-story"
+        | "duck_story"
+        | "duck story"
         | "little duck story"
         | "little duck's story"
         | "little duck's adventure"
@@ -3718,22 +3751,34 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                 move |_tctx, args| {
                     let svc = Arc::clone(&svc);
                     async move {
+                        let has_non_empty = |k: &str| {
+                            args.get(k).is_some_and(|v| match v {
+                                Value::Null => false,
+                                Value::String(s) => !s.trim().is_empty(),
+                                _ => true,
+                            })
+                        };
+                        let non_empty_str = |k: &str| {
+                            args.get(k)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        };
                         if args["tier"] == "image" {
                             if ["pack_id", "template_kind", "template", "cameo_character_id", "character_id"]
-                                .iter().any(|k| args.get(*k).is_some())
+                                .iter()
+                                .any(|k| has_non_empty(k))
                                 || args["creative"] == true || args["update_current"] == true {
                                 return Err(canvas_tool_err("conflicting picture and document request"));
                             }
                             return svc.show_picture(
                                 args["brief"].as_str().unwrap_or_default(),
-                                args["lang"].as_str().unwrap_or("en"),
+                                non_empty_str("lang").unwrap_or("en"),
                                 args["wait"].as_bool().unwrap_or(false),
                             ).await.map_err(canvas_tool_err);
                         }
-                        let template_kind = args
-                            .get("template_kind")
-                            .or_else(|| args.get("template"))
-                            .and_then(Value::as_str)
+                        let template_kind = non_empty_str("template_kind")
+                            .or_else(|| non_empty_str("template"))
                             .map(|s| {
                                 TemplateKind::parse(s).ok_or_else(|| {
                                     canvas_tool_err(format!("unknown template_kind '{s}'"))
@@ -3741,28 +3786,16 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                             })
                             .transpose()?;
                         let req = CanvasShowRequest {
-                            pack_id: args
-                                .get("pack_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
+                            pack_id: non_empty_str("pack_id").map(str::to_string),
                             brief: args
                                 .get("brief")
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
                             template_kind,
-                            lang: args.get("lang").and_then(Value::as_str).map(str::to_string),
-                            age_band: args
-                                .get("age_band")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            character_id: args
-                                .get("character_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            cameo_character_id: args
-                                .get("cameo_character_id")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
+                            lang: non_empty_str("lang").map(str::to_string),
+                            age_band: non_empty_str("age_band").map(str::to_string),
+                            character_id: non_empty_str("character_id").map(str::to_string),
+                            cameo_character_id: non_empty_str("cameo_character_id").map(str::to_string),
                             creative: args
                                 .get("creative")
                                 .and_then(Value::as_bool)
@@ -3816,8 +3849,8 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                             .ok_or_else(|| canvas_tool_err("canvas.interact requires command"))?;
                         let round_id = args.get("round_id").and_then(Value::as_u64);
                         let cmd_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-                        if let Some(session) = args.get("session_id") {
-                            if args.get("board_session").is_some() {
+                        if let Some(session) = args.get("session_id").filter(|v| !v.is_null()) {
+                            if args.get("board_session").is_some_and(|v| !v.is_null()) {
                                 return Err(canvas_tool_err("conflicting canvas sessions"));
                             }
                             return svc.game_event(
@@ -5112,5 +5145,79 @@ duration_ms = 100
         doc["steps"][0]["timer_secs"] = json!(2);
         doc["steps"][0]["id"] = json!("a");
         assert!(render(&doc).is_err());
+    }
+
+    #[tokio::test]
+    async fn canvas_show_image_tier_ignores_null_or_empty_optional_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = crate::tools::QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(dir.path())).unwrap();
+        let res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas_show",
+                json!({
+                    "brief": "A friendly red rocket",
+                    "tier": "image",
+                    "pack_id": null,
+                    "template": null,
+                    "cameo_character_id": null,
+                    "lang": "en"
+                }),
+            )
+            .await;
+        assert!(res.ok, "null optional fields must not reject tier=image: {}", res.output);
+        assert_eq!(rt.ctx.canvas.snapshot().tier, "drawing");
+    }
+
+    #[tokio::test]
+    async fn canvas_show_resolves_builtin_alias_pack_id_and_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = crate::tools::QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(dir.path())).unwrap();
+        let res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas_show",
+                json!({
+                    "pack_id": "sound_memory",
+                    "brief": "Sound memory game",
+                    "lang": "en"
+                }),
+            )
+            .await;
+        assert!(res.ok, "unprefixed builtin pack_id alias must resolve cleanly: {}", res.output);
+        let snap = rt.ctx.canvas.snapshot();
+        assert!(snap.active);
+        assert_eq!(snap.pack_id.as_deref(), Some(BUILTIN_SOUND_MEMORY_ID));
+
+        // Saved custom packs bearing a slug that matches a builtin alias retain strict precedence.
+        rt.ctx
+            .canvas
+            .pack_index
+            .save_pack(
+                "sound-memory",
+                "Family Custom Memory",
+                "app",
+                None,
+                "en",
+                "custom",
+                false,
+                "<!doctype html><html><body>custom</body></html>",
+                None,
+            )
+            .unwrap();
+        let custom_res = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas_show",
+                json!({
+                    "pack_id": "sound-memory",
+                    "lang": "en"
+                }),
+            )
+            .await;
+        assert!(custom_res.ok, "exact saved pack id must open: {}", custom_res.output);
+        let custom_snap = rt.ctx.canvas.snapshot();
+        assert_eq!(custom_snap.pack_id.as_deref(), Some("sound-memory"));
+        assert_eq!(custom_snap.title, "Family Custom Memory");
     }
 }
