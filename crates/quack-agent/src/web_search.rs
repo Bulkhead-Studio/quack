@@ -6,6 +6,8 @@
 //! 2. xAI Responses API (`POST /v1/responses`, `tools: [{"type": "web_search"}]`) via `xai_oauth` or `XAI_API_KEY`
 //! 3. ChatGPT Codex Responses API (`POST /responses`, `tools: [{"type": "web_search"}]`) via `openai_codex` OAuth
 //!
+//! A slow provider is hedged with the next one, and the whole chain answers within one budget.
+//!
 //! Security & runtime guarantees:
 //! - Dynamic per-call credential lookup via [`crate::companion::resolve_provider_api_key`],
 //!   [`crate::xai_auth`], and [`crate::codex_auth`] with zero restart.
@@ -24,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,6 +50,14 @@ const MAX_EXHAUSTED_ENTRIES: usize = 8;
 const SEARCH_RECHECK_AFTER: Duration = Duration::from_secs(15 * 60);
 pub(crate) const SEARCH_DEPLETED: &str =
     "Live search is temporarily unavailable. Do not retry or guess a current fact.";
+/// WHY: the appliance closes a silent thinking turn after 15 s (`THINKING_STALL_TIMEOUT` in
+/// `crates/quack/src/core.rs`). The whole chain must end well before that, leaving time for the
+/// model to call the tool and to start speaking the answer.
+const SEARCH_CHAIN_BUDGET: Duration = Duration::from_millis(9_500);
+/// How long the newest provider may stay silent before the next one starts alongside it.
+const SEARCH_HEDGE_AFTER: Duration = Duration::from_secs(4);
+const SEARCH_OUT_OF_TIME: &str =
+    "Live search did not answer in time. Say you could not check right now; do not guess.";
 
 const fn default_true() -> bool {
     true
@@ -1121,10 +1132,13 @@ impl WebSearchProvider for CodexGroundedSearchProvider {
 
 /// Ordered failover wrapper chaining multiple [`WebSearchProvider`] backends.
 ///
-/// Tries each currently configured backend in priority order (`Gemini -> xAI -> Codex`),
-/// advancing automatically when an earlier provider hits depleted credits (`402`) or fails.
+/// Starts each currently configured backend in priority order (`Gemini -> xAI -> Codex`),
+/// advancing at once when a provider hits depleted credits (`402`) or fails, and after
+/// `SEARCH_HEDGE_AFTER` when it is merely slow. The first success wins.
 pub struct FallbackWebSearchProvider {
     providers: Vec<(&'static str, Arc<dyn WebSearchProvider>)>,
+    budget: Duration,
+    hedge_after: Duration,
 }
 
 impl fmt::Debug for FallbackWebSearchProvider {
@@ -1138,7 +1152,11 @@ impl fmt::Debug for FallbackWebSearchProvider {
 
 impl FallbackWebSearchProvider {
     pub fn new(providers: Vec<(&'static str, Arc<dyn WebSearchProvider>)>) -> Self {
-        Self { providers }
+        Self {
+            providers,
+            budget: SEARCH_CHAIN_BUDGET,
+            hedge_after: SEARCH_HEDGE_AFTER,
+        }
     }
 
     /// Build the default grounded web search chain: Gemini -> xAI (`xai_oauth`/`XAI_API_KEY`) -> ChatGPT Codex OAuth.
@@ -1208,36 +1226,78 @@ impl WebSearchProvider for FallbackWebSearchProvider {
         let mut last_non_depleted_err: Option<String> = None;
         let mut last_err: Option<String> = None;
 
-        for (name, provider) in &self.providers {
-            if !provider.is_configured() {
-                continue;
-            }
-            attempted += 1;
-            match provider.search(trimmed, lang).await {
-                Ok(result) => {
-                    log::info!(
-                        event = "web_search_completed",
-                        provider = *name,
-                        source_count = result.sources.len() as u64;
-                        "Completed grounded web search"
-                    );
-                    return Ok(result);
-                }
-                Err(err) => {
-                    let is_depleted = err == SEARCH_DEPLETED;
-                    if is_depleted {
-                        depleted_count += 1;
-                    } else {
-                        last_non_depleted_err = Some(err.clone());
+        let mut queue = self.providers.iter();
+        // Dropping this set on return cancels the providers that lost the race.
+        let mut running = FuturesUnordered::new();
+        let budget = tokio::time::sleep(self.budget);
+        let hedge = tokio::time::sleep(self.hedge_after);
+        tokio::pin!(budget, hedge);
+        let mut start_next = true;
+        let mut hedge_armed = false;
+
+        loop {
+            if std::mem::take(&mut start_next) {
+                let next = queue.by_ref().find(|(_, provider)| provider.is_configured());
+                hedge_armed = next.is_some();
+                if let Some((name, provider)) = next {
+                    attempted += 1;
+                    if !running.is_empty() {
+                        log::info!(
+                            event = "web_search_hedged",
+                            provider = *name,
+                            attempted = attempted as u64;
+                            "Starting a grounded web search provider alongside a slow one"
+                        );
                     }
-                    log::warn!(
-                        event = "web_search_provider_fallback",
-                        provider = *name,
-                        depleted = is_depleted;
-                        "Grounded web search provider failed; trying next configured provider"
-                    );
-                    last_err = Some(err);
+                    running.push(async move { (*name, provider.search(trimmed, lang).await) });
+                    hedge
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + self.hedge_after);
                 }
+            }
+            if running.is_empty() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                Some((name, outcome)) = running.next() => match outcome {
+                    Ok(result) => {
+                        log::info!(
+                            event = "web_search_completed",
+                            provider = name,
+                            source_count = result.sources.len() as u64,
+                            attempted = attempted as u64;
+                            "Completed grounded web search"
+                        );
+                        return Ok(result);
+                    }
+                    Err(err) => {
+                        let is_depleted = err == SEARCH_DEPLETED;
+                        if is_depleted {
+                            depleted_count += 1;
+                        } else {
+                            last_non_depleted_err = Some(err.clone());
+                        }
+                        log::warn!(
+                            event = "web_search_provider_fallback",
+                            provider = name,
+                            depleted = is_depleted;
+                            "Grounded web search provider failed; trying next configured provider"
+                        );
+                        last_err = Some(err);
+                        start_next = true;
+                    }
+                },
+                _ = &mut budget => {
+                    log::warn!(
+                        event = "web_search_budget_exhausted",
+                        attempted = attempted as u64,
+                        budget_ms = self.budget.as_millis() as u64;
+                        "No grounded web search provider answered within the chain budget"
+                    );
+                    return Err(SEARCH_OUT_OF_TIME.into());
+                }
+                _ = &mut hedge, if hedge_armed => start_next = true,
             }
         }
 
@@ -3061,5 +3121,140 @@ mod tests {
             SEARCH_DEPLETED
         );
         cooled_srv.await.unwrap();
+    }
+
+    /// Chain member that answers (or fails) after `delay` and counts how often it was started.
+    struct TimedStub {
+        delay: Duration,
+        reply: Result<&'static str, &'static str>,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl WebSearchProvider for TimedStub {
+        fn is_configured(&self) -> bool {
+            true
+        }
+        async fn search(&self, query: &str, _: Option<&str>) -> Result<WebSearchResult, String> {
+            self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.reply
+                .map(|answer| WebSearchResult {
+                    query: query.to_string(),
+                    answer: answer.to_string(),
+                    sources: Vec::new(),
+                    model: "stub".to_string(),
+                    usage: None,
+                })
+                .map_err(str::to_string)
+        }
+    }
+
+    type StartCounter = Arc<std::sync::atomic::AtomicUsize>;
+
+    /// Chain over `(delay, reply)` stubs with its own limits, plus each stub's start counter.
+    fn timed_chain(
+        budget: Duration,
+        hedge_after: Duration,
+        stubs: &[(Duration, Result<&'static str, &'static str>)],
+    ) -> (FallbackWebSearchProvider, Vec<StartCounter>) {
+        let mut providers: Vec<(&'static str, Arc<dyn WebSearchProvider>)> = Vec::new();
+        let mut counters = Vec::new();
+        for &(delay, reply) in stubs {
+            let started = StartCounter::default();
+            counters.push(Arc::clone(&started));
+            providers.push(("stub", Arc::new(TimedStub { delay, reply, started })));
+        }
+        let chain = FallbackWebSearchProvider {
+            providers,
+            budget,
+            hedge_after,
+        };
+        (chain, counters)
+    }
+
+    fn starts(counters: &[StartCounter]) -> Vec<usize> {
+        counters
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+            .collect()
+    }
+
+    const NEVER: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn slow_first_provider_is_overtaken_but_a_prompt_one_is_not_hedged() {
+        let (chain, counters) = timed_chain(
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            &[(NEVER, Ok("slow")), (Duration::ZERO, Ok("hedge"))],
+        );
+        assert_eq!(chain.search("q", None).await.unwrap().answer, "hedge");
+        assert_eq!(starts(&counters), [1, 1]);
+
+        // The slow provider keeps running next to the hedge and may still win.
+        let (chain, counters) = timed_chain(
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            &[(Duration::from_secs(1), Ok("first")), (NEVER, Ok("hedge"))],
+        );
+        assert_eq!(chain.search("q", None).await.unwrap().answer, "first");
+        assert_eq!(starts(&counters), [1, 1]);
+
+        // Negative control: a prompt answer never spends a second provider.
+        let (chain, counters) = timed_chain(
+            Duration::from_secs(20),
+            Duration::from_secs(10),
+            &[(Duration::from_millis(5), Ok("first")), (Duration::ZERO, Ok("hedge"))],
+        );
+        assert_eq!(chain.search("q", None).await.unwrap().answer, "first");
+        assert_eq!(starts(&counters), [1, 0]);
+    }
+
+    #[tokio::test]
+    async fn failed_provider_starts_the_next_one_without_waiting_for_the_hedge() {
+        let begun = Instant::now();
+        let (chain, counters) = timed_chain(
+            NEVER,
+            NEVER,
+            &[
+                (Duration::ZERO, Err(SEARCH_DEPLETED)),
+                (Duration::ZERO, Err("web search failed: HTTP 500 [REDACTED]")),
+                (Duration::ZERO, Ok("third")),
+            ],
+        );
+        assert_eq!(chain.search("q", None).await.unwrap().answer, "third");
+        assert_eq!(starts(&counters), [1, 1, 1]);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn search_chain_ends_within_its_budget_and_keeps_depleted_distinct() {
+        // 15 s is the appliance's silent-turn watchdog; every provider must get a turn first.
+        assert!(SEARCH_CHAIN_BUDGET + Duration::from_secs(5) < Duration::from_secs(15));
+        assert!(SEARCH_HEDGE_AFTER * 2 < SEARCH_CHAIN_BUDGET);
+        let shipped = FallbackWebSearchProvider::new(Vec::new());
+        assert_eq!(shipped.budget, SEARCH_CHAIN_BUDGET);
+        assert_eq!(shipped.hedge_after, SEARCH_HEDGE_AFTER);
+
+        let begun = Instant::now();
+        let (chain, counters) = timed_chain(
+            Duration::from_millis(1_500),
+            Duration::from_millis(20),
+            &[(NEVER, Ok("a")), (NEVER, Ok("b")), (NEVER, Ok("c"))],
+        );
+        assert_eq!(chain.search("q", None).await.unwrap_err(), SEARCH_OUT_OF_TIME);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert_eq!(starts(&counters), [1, 1, 1]);
+
+        let (depleted, _) = timed_chain(
+            NEVER,
+            NEVER,
+            &[
+                (Duration::ZERO, Err(SEARCH_DEPLETED)),
+                (Duration::ZERO, Err(SEARCH_DEPLETED)),
+            ],
+        );
+        assert_eq!(depleted.search("q", None).await.unwrap_err(), SEARCH_DEPLETED);
     }
 }

@@ -250,7 +250,7 @@ pub use voice_openai_realtime::{
 };
 pub use voice_xai_grok::{
     DEFAULT_XAI_LIVE_MODEL, DEFAULT_XAI_LIVE_VOICE, GROK_LIVE_VOICES, GrokRealtimeVoiceSession,
-    XaiLiveError, XaiVoiceConnectOptions, XaiVoiceSpikeOptions, XaiVoiceSpikeReport,
+    GrokStandby, XaiLiveError, XaiVoiceConnectOptions, XaiVoiceSpikeOptions, XaiVoiceSpikeReport,
     build_grok_session_update, build_grok_voice_instructions, mint_xai_client_secret,
     resolve_xai_live_voice, run_xai_voice_spike, run_xai_voice_spike_with_options,
     run_xai_voice_spike_with_prompt,

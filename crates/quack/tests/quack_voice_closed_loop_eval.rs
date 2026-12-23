@@ -10524,8 +10524,9 @@ fn fast_wake_feedback_rejects_dead_air_and_preserves_multiturn_not_addressed() {
         Some(WakeFeedbackKind::Stopped)
     );
 
-    // C. Multi-turn session: Turn 1 succeeds, Turn 2 ends as `not_addressed` ->
-    //    must emit Confirmed (NEVER RejectedFalseWake!) and stamp NotAddressedFollowup on Turn 2.
+    // C. Multi-turn session: Turn 1 succeeds, first 3 follow-up `not_addressed` calls stay
+    //    listening silently (`side_talk_ignored`), and the 4th closes to `home` ->
+    //    must emit Confirmed (NEVER RejectedFalseWake!) and stamp NotAddressedFollowup.
     let traces_before = traces.len();
     let m3 = Arc::new(SessionMonitor::default());
     let v3 = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m3)));
@@ -10548,14 +10549,28 @@ fn fast_wake_feedback_rejects_dead_air_and_preserves_multiturn_not_addressed() {
             .quack_voice_handle()
             .is_some_and(|h| h.completed_confirmed_turns() == 1)
     }));
+    for i in 1..=3 {
+        v3.push(VoiceEvent::ToolCall {
+            call_id: format!("followup-na-{i}"),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        v3.push(VoiceEvent::TurnComplete);
+        assert!(app.wait_offline(WAIT, Some(&m3), |a| {
+            a.snap()["state"] == "listening"
+                && a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len()
+                    >= traces_before + 1 + i
+        }));
+    }
     v3.push(VoiceEvent::ToolCall {
-        call_id: "followup-na-1".into(),
+        call_id: "followup-na-4".into(),
         name: "conversation_end".into(),
         arguments: json!({ "reason": "not_addressed" }),
     });
     assert!(app.wait_offline(WAIT, Some(&m3), |a| {
         a.snap()["state"] == "home"
-            && a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() >= traces_before + 2
+            && a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len()
+                >= traces_before + 5
     }));
     assert_eq!(
         app.mic.take_wake_feedback(),
@@ -10570,7 +10585,7 @@ fn fast_wake_feedback_rejects_dead_air_and_preserves_multiturn_not_addressed() {
         Some(WakeFeedbackKind::NotAddressedFollowup)
     );
     assert_eq!(
-        traces[1].wake_feedback.read_trace_wake_feedback(),
+        traces[4].wake_feedback.read_trace_wake_feedback(),
         Some(WakeFeedbackKind::Confirmed)
     );
 
@@ -11471,7 +11486,9 @@ mod quiet_duplex_and_pragmatics_eval {
 
         // Layer 2 (Agentic): longer infant "aga / guh" coo (>= 260 ms -> 20 frames = 400 ms)
         // confirms VAD onset and reaches `VoiceSession`, then model emits
-        // `conversation_end(reason="not_addressed")`.
+        // `conversation_end(reason="not_addressed")`. The first 3 follow-up dismissals stay
+        // silently listening (`side_talk_ignored`, 0 dB, zero replay) so one baby coo after a
+        // sound does not hang up the game; the 4th closes silently within 20 ms preserving resume.
         let longer_coo = load_speech_frames(20);
         send_mic_frames(&app, &longer_coo, 200);
         assert!(
@@ -11479,6 +11496,35 @@ mod quiet_duplex_and_pragmatics_eval {
             "Layer 2 precondition: longer infant coo never flushed to VoiceSession (got {} bytes)",
             voice.pcm_len()
         );
+        voice.push(VoiceEvent::InputTranscriptComplete(Some("aga guh".into())));
+        voice.push(tool(
+            "quiet-ignore-1",
+            "conversation_end",
+            json!({ "reason": "not_addressed" }),
+        ));
+        assert!(
+            app.wait(WAIT, |_| voice.responses().len() == 2),
+            "first follow-up not_addressed did not receive side_talk_ignored ack"
+        );
+        assert!(
+            !voice.closed() && app.snap()["state"] == "listening",
+            "single follow-up baby coo must stay silently listening instead of hanging up"
+        );
+        assert_eq!(voice.responses()[1].1["status"], "side_talk_ignored");
+        assert_eq!(voice.responses()[1].1["silent_ack"], true);
+        voice.push(VoiceEvent::TurnComplete);
+        for i in 2..=3 {
+            let expected_responses = 1 + i;
+            voice.push(VoiceEvent::InputTranscriptComplete(Some("aga guh".into())));
+            voice.push(tool(
+                &format!("quiet-ignore-{i}"),
+                "conversation_end",
+                json!({ "reason": "not_addressed" }),
+            ));
+            assert!(app.wait(WAIT, |_| voice.responses().len() == expected_responses));
+            assert!(!voice.closed() && app.snap()["state"] == "listening");
+            voice.push(VoiceEvent::TurnComplete);
+        }
         voice.push(VoiceEvent::InputTranscriptComplete(Some("aga guh".into())));
         let exit_start = Instant::now();
         voice.push(tool(
@@ -11492,7 +11538,7 @@ mod quiet_duplex_and_pragmatics_eval {
         }
         assert!(
             voice.closed() && exit_start.elapsed() < Duration::from_millis(20),
-            "standalone not_addressed did not close silently within 20 ms"
+            "4th consecutive follow-up not_addressed did not close silently within 20 ms"
         );
         assert!(app.wait(WAIT, |a| a.snap()["state"] == "home"));
         app.settle(Duration::from_millis(120));

@@ -875,9 +875,45 @@ async fn resolve_xai_access_token_with_flock_inner(
         return Ok(current);
     }
 
-    let lock = refresh_lock_for_state_dir(state_dir);
-    let _guard = lock.lock().await;
+    let guard = refresh_lock_for_state_dir(state_dir).lock_owned().await;
+    // INVARIANT: refresh tokens are single use, so the token request and the save that follows
+    // must both finish once started. A detached task, which also owns the lock, survives a
+    // caller dropped by a barge-in or a lost search race; otherwise the household is signed out.
+    let state_dir = state_dir.to_path_buf();
+    let issuer_override = issuer_override.map(str::to_string);
+    let failed_access_token = failed_access_token.map(str::to_string);
+    tokio::spawn(async move {
+        let _guard = guard;
+        rotate_xai_tokens_locked(
+            &state_dir,
+            issuer_override.as_deref(),
+            force_refresh,
+            failed_access_token.as_deref(),
+            &current.access_token,
+            broker_from_owner,
+            on_rotated_broadcast,
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(XaiAuthError::Transport(
+            "xAI token refresh was interrupted".into(),
+        ))
+    })
+}
 
+/// Rotate and save the stored tokens. The caller must hold the state-dir refresh lock and run
+/// this in a task that is never cancelled half-way.
+async fn rotate_xai_tokens_locked(
+    state_dir: &Path,
+    issuer_override: Option<&str>,
+    force_refresh: bool,
+    failed_access_token: Option<&str>,
+    previous_access_token: &str,
+    broker_from_owner: Option<XaiFlockRefreshHook>,
+    on_rotated_broadcast: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<XaiOAuthTokens, XaiAuthError> {
     // Re-check disk under lock so concurrent callers (including forced 401 retries) coalesce onto
     // a single rotation when another caller already rotated past `failed_access_token`.
     let now_after_lock = now_epoch_secs();
@@ -890,7 +926,7 @@ async fn resolve_xai_access_token_with_flock_inner(
     let still_needs_forced = if failed_access_token.is_some() {
         still_rejected
     } else {
-        force_refresh && reloaded.access_token == current.access_token
+        force_refresh && reloaded.access_token == previous_access_token
     };
     if !still_needs_forced && !token_needs_refresh(&reloaded, now_after_lock) {
         return Ok(reloaded);
@@ -1275,5 +1311,80 @@ mod tests {
             1,
             "concurrent forced xAI 401 retries must coalesce to ONE rotation"
         );
+    }
+
+    // Multi-threaded because the mock token server blocks its worker until released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn dropped_caller_never_loses_the_rotated_single_use_token() {
+        let now = now_epoch_secs();
+        let old_rt = ["xai", "rt", "drop", "1"].join("-");
+        let new_rt = ["xai", "rt", "drop", "2"].join("-");
+        let fresh_jwt = fake_jwt(now, now + 14400);
+        let (fresh_srv, new_rt_srv) = (fresh_jwt.clone(), new_rt.clone());
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let refresh_c = Arc::clone(&refresh_count);
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(release_rx);
+        let issuer = spawn_mock_xai_oauth_server(move |_base, path, _body| {
+            if path != "/oauth2/token" {
+                return (404, "{}".into());
+            }
+            refresh_c.fetch_add(1, Ordering::SeqCst);
+            let _ = seen_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+            (
+                200,
+                serde_json::json!({ "access_token": fresh_srv, "refresh_token": new_rt_srv }).to_string(),
+            )
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        save_xai_tokens(
+            dir.path(),
+            &XaiOAuthTokens {
+                access_token: fake_jwt(now, now + 5),
+                refresh_token: Some(old_rt.clone()),
+                expires_at: Some(now + 5),
+                token_endpoint: Some(format!("{issuer}/oauth2/token")),
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+
+        let (caller_dir, caller_issuer) = (dir.path().to_path_buf(), issuer.clone());
+        let caller = tokio::spawn(async move {
+            resolve_xai_access_token(&caller_dir, Some(&caller_issuer), false).await
+        });
+        tokio::time::timeout(Duration::from_secs(10), seen_rx.recv())
+            .await
+            .expect("the token request must reach the server")
+            .expect("mock server alive");
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        // Negative control: the server spent the old token, but nothing new is saved yet.
+        let stored_rt = || load_xai_tokens_readonly(dir.path()).and_then(|t| t.refresh_token);
+        assert_eq!(stored_rt().as_deref(), Some(old_rt.as_str()));
+
+        release_tx.send(()).unwrap();
+        for _ in 0..500 {
+            if stored_rt().as_deref() == Some(new_rt.as_str()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stored_rt().as_deref(), Some(new_rt.as_str()));
+
+        // The lock was released and the saved token serves the next caller without a rotation.
+        let next = resolve_xai_access_token(dir.path(), Some(&issuer), false)
+            .await
+            .unwrap();
+        assert_eq!(next.access_token, fresh_jwt);
+        assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
     }
 }

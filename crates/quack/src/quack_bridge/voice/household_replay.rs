@@ -3596,3 +3596,850 @@ fn a_local_lookup_cannot_speak_after_a_correction_or_veto_a_new_handoff() {
         handle.cancel(&controller);
     }
 }
+
+/// The model ends the conversation over words the recognizer accepted.
+fn push_conversation_end(
+    session: &ScriptedResultVoiceSession,
+    call_id: &str,
+    words: &str,
+    reason: &str,
+) {
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputSpeechEnded);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(words.into())));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: call_id.into(),
+        name: "conversation_end".into(),
+        arguments: json!({ "reason": reason }),
+    });
+}
+
+fn receipt_for(session: &ScriptedResultVoiceSession, call_id: &str) -> Value {
+    let find = || {
+        let responses = session.tool_responses.lock().unwrap();
+        let found = responses.iter().find(|(id, _, _)| id == call_id);
+        found.map(|(_, _, output)| output.clone())
+    };
+    assert!(
+        wait_until(DEADLINE, || find().is_some()),
+        "{call_id}: the provider is still waiting for a receipt"
+    );
+    find().unwrap()
+}
+
+/// Plays one ignored utterance until the microphone is back, and returns its number in the row.
+/// Grok, Codex and the local sessions queue `TurnComplete` for a silent receipt.
+fn ignore_side_talk(
+    session: &ScriptedResultVoiceSession,
+    core_rx: &std::sync::mpsc::Receiver<CoreEvent>,
+    call_id: &str,
+    provider_completes: bool,
+) -> u32 {
+    push_conversation_end(session, call_id, "Mommy, look at that!", "not_addressed");
+    let receipt = receipt_for(session, call_id);
+    assert!(
+        quack_agent::voice::is_silent_tool_response_payload(&receipt),
+        "{call_id}: {receipt}"
+    );
+    assert_eq!(receipt["conversation_ended"], false, "{call_id}");
+    if provider_completes {
+        session.push_ok(VoiceEvent::TurnComplete);
+    }
+    let mut row = None;
+    let resumed = wait_until(Duration::from_secs(6), || {
+        for event in core_rx.try_iter() {
+            match event {
+                CoreEvent::QuackVoiceSideTalkIgnored { dismissals, at, .. } => {
+                    assert!(at.is_some(), "{call_id}: no reply was playing");
+                    row = Some(dismissals);
+                }
+                CoreEvent::QuackVoiceResumeListening => {
+                    panic!("{call_id}: side talk opened a new follow-up window")
+                }
+                CoreEvent::QuackVoiceSpeaking
+                | CoreEvent::QuackVoiceChimeAck
+                | CoreEvent::QuackVoiceDone { .. } => {
+                    panic!("{call_id}: side talk was answered or ended the conversation")
+                }
+                _ => {}
+            }
+        }
+        row.is_some()
+    });
+    assert!(resumed, "{call_id}: the display never listened again");
+    assert!(!session.is_closed(), "{call_id}");
+    row.unwrap()
+}
+
+#[test]
+fn side_talk_after_a_sound_never_ends_the_game() {
+    // Gemini can leave out the completion that the other transports queue.
+    for provider_completes in [true, false] {
+        let case = if provider_completes {
+            "completed"
+        } else {
+            "left_open"
+        };
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+        let first =
+            run_turn1_duck_sound_and_drain(&controller, &session, &player, &core_rx, &ui_rx, case);
+
+        assert_eq!(
+            ignore_side_talk(&session, &core_rx, "side-talk", provider_completes),
+            1,
+            "{case}"
+        );
+        assert!(
+            !ui_rx.try_iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::Dialogue {
+                    update: DialogueUpdate::Complete { .. },
+                    ..
+                }
+            )),
+            "{case}: side talk was kept as an exchange"
+        );
+
+        // The next request needs no wake word.
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputSpeechEnded);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Again".into())));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "again".into(),
+            name: "sounds".into(),
+            arguments: json!({ "action": "replay" }),
+        });
+        assert_eq!(
+            receipt_for(&session, "again")["status"],
+            "replaying",
+            "{case}"
+        );
+        let second = controller
+            .runtime()
+            .ctx
+            .sounds
+            .active()
+            .expect("replayed duck sound must be active")
+            .presentation_id;
+        assert_ne!(second, first, "{case}");
+        session.push_ok(VoiceEvent::OutputTranscript("Again!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![33u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        drain_leadin_to_sound_boundary(&controller, &player, 3, second, case);
+        play_and_drain_sound_pack(&controller, &player, second, case);
+
+        let traces = controller.runtime().ctx.traces.recent(8);
+        let [request, ignored, _] = traces.as_slice() else {
+            panic!("{case}: expected three turns, got {traces:?}")
+        };
+        assert_eq!(ignored.status, "not_addressed", "{case}: {ignored:?}");
+        assert_eq!(ignored.trigger.as_deref(), Some("followup"), "{case}");
+        assert!(ignored.saw_input_transcript, "{case}: {ignored:?}");
+        assert!(ignored.first_audio_ms.is_none(), "{case}: {ignored:?}");
+        assert!(ignored.tools.is_empty(), "{case}: {ignored:?}");
+        assert!(ignored.error_kind.is_none(), "{case}: {ignored:?}");
+        assert_eq!(request.status, "ok", "{case}: {request:?}");
+        assert_eq!(request.tools.len(), 1, "{case}: {request:?}");
+        assert_eq!(request.tools[0].tool, "sounds.replay", "{case}");
+        assert!(request.first_audio_ms.is_some(), "{case}: {request:?}");
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn side_talk_right_after_a_wake_still_closes_at_once() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+        .unwrap();
+    push_conversation_end(
+        &session,
+        "false-wake",
+        "Mommy, look at that!",
+        "not_addressed",
+    );
+    let elapsed = wait_for_bounded_quiet_close(
+        &controller,
+        &session,
+        &player,
+        &core_rx,
+        &ui_rx,
+        1,
+        "false wake",
+    );
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(
+        receipt_for(&session, "false-wake")["conversation_ended"],
+        true
+    );
+    let trace = controller.runtime().ctx.traces.recent(1).pop().unwrap();
+    assert_eq!(trace.status, "not_addressed", "{trace:?}");
+    assert_eq!(trace.wake_feedback, Some(WakeFeedbackKind::RejectedFp));
+    handle.cancel(&controller);
+}
+
+#[test]
+fn a_fourth_side_talk_in_a_row_closes_and_a_request_in_between_starts_over() {
+    for request_in_between in [false, true] {
+        let case = if request_in_between {
+            "request_in_between"
+        } else {
+            "in_a_row"
+        };
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(false);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+        run_turn1_duck_sound_and_drain(&controller, &session, &player, &core_rx, &ui_rx, case);
+        for n in 1..=3 {
+            assert_eq!(
+                ignore_side_talk(&session, &core_rx, &format!("side-talk-{n}"), true),
+                n,
+                "{case}"
+            );
+        }
+        if request_in_between {
+            session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                "What time is it?".into(),
+            )));
+            session.push_ok(VoiceEvent::OutputTranscript("It is noon.".into()));
+            session.push_ok(VoiceEvent::AudioPcm24k(vec![21u8; 4_800]));
+            session.push_ok(VoiceEvent::TurnComplete);
+            assert!(
+                wait_until(DEADLINE, || {
+                    let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+                    core_rx
+                        .try_iter()
+                        .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening))
+                }),
+                "{case}: a real request must open a new follow-up window"
+            );
+            assert_eq!(
+                ignore_side_talk(&session, &core_rx, "side-talk-4", true),
+                1,
+                "{case}"
+            );
+        } else {
+            push_conversation_end(
+                &session,
+                "side-talk-4",
+                "Mommy, look at that!",
+                "not_addressed",
+            );
+            wait_for_bounded_quiet_close(&controller, &session, &player, &core_rx, &ui_rx, 5, case);
+            assert_eq!(
+                receipt_for(&session, "side-talk-4")["conversation_ended"],
+                true
+            );
+            let last = controller.runtime().ctx.traces.recent(1).pop().unwrap();
+            assert_eq!(last.status, "not_addressed", "{last:?}");
+            assert_eq!(
+                last.wake_feedback,
+                Some(WakeFeedbackKind::NotAddressedFollowup)
+            );
+        }
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn side_talk_over_a_question_lets_it_finish_and_leaves_it_open() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+        .unwrap();
+    let traces = || controller.runtime().ctx.traces.recent(8);
+    let audible = || {
+        player
+            .render_frames(MIXER_CHUNK_FRAMES, 2)
+            .iter()
+            .any(|&s| s != 0)
+    };
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "Check the hall".into(),
+    )));
+    session.push_ok(VoiceEvent::OutputTranscript("Are we ready to go?".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 24_000]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || traces().len() == 1));
+    assert!(wait_until(DEADLINE, &audible));
+
+    push_conversation_end(
+        &session,
+        "side-talk",
+        "Mommy, look at that!",
+        "not_addressed",
+    );
+    receipt_for(&session, "side-talk");
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || traces().len() == 2));
+    assert_eq!(traces()[0].status, "not_addressed");
+    let mut rest_played = false;
+    assert!(wait_until(DEADLINE, || {
+        rest_played |= audible();
+        // No window was open yet, so the one after the question is whole.
+        core_rx
+            .try_iter()
+            .any(|ev| matches!(ev, CoreEvent::QuackVoiceSideTalkIgnored { at: None, .. }))
+    }));
+    assert!(rest_played, "side talk cut the question short");
+
+    // Only an open question admits a plain statement as an answer.
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputSpeechEnded);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "I put the bags upstairs.".into(),
+    )));
+    session.push_ok(VoiceEvent::OutputTranscript("Thanks, got it.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![11u8; 4_800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || traces().len() == 3));
+    let answer = &traces()[0];
+    assert_eq!(answer.status, "ok", "{answer:?}");
+    assert!(answer.room_response_filter.is_none(), "{answer:?}");
+    assert!(answer.first_audio_ms.is_some(), "{answer:?}");
+    assert!(!session.is_closed());
+    handle.cancel(&controller);
+}
+
+#[test]
+fn goodbye_after_a_sound_still_closes() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+        .unwrap();
+    run_turn1_duck_sound_and_drain(&controller, &session, &player, &core_rx, &ui_rx, "goodbye");
+    push_conversation_end(&session, "goodbye", "That is all, goodbye.", "done");
+    assert_eq!(receipt_for(&session, "goodbye")["conversation_ended"], true);
+    let mut done = false;
+    assert!(wait_until(DEADLINE, || {
+        for event in core_rx.try_iter() {
+            assert!(!matches!(
+                event,
+                CoreEvent::QuackVoiceSideTalkIgnored { .. }
+            ));
+            done |= matches!(event, CoreEvent::QuackVoiceDone { ok: true, .. });
+        }
+        done && session.is_closed()
+    }));
+    let trace = controller.runtime().ctx.traces.recent(1).pop().unwrap();
+    assert_eq!(trace.status, "ok", "{trace:?}");
+    assert_eq!(trace.tools[0].tool, "conversation.end");
+    handle.cancel(&controller);
+}
+
+/// The window belongs to `Core`, so this one runs both halves.
+#[test]
+fn silence_after_side_talk_closes_when_the_sound_window_would_have() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    let mut core = crate::core::Core::new(
+        crate::core::CoreConfig {
+            aec_enabled: true,
+            ..Default::default()
+        },
+        crate::core::Deps {
+            player: player.clone(),
+            ui: ui_tx,
+            mic: Arc::new(crate::core::MicControl::default()),
+            audio: None,
+            timers: crate::timers::Timers::in_memory(),
+            alarms: crate::alarms::Alarms::in_memory(),
+            settings: None,
+            volume: None,
+            wake_stats: Arc::new(std::sync::Mutex::new(None)),
+            stop_flag: None,
+            music: None,
+        },
+        Arc::clone(&controller),
+        core_tx,
+    );
+    let session = household_session(false);
+    controller.inject_qa_voice(session.clone());
+    core.handle(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+        id: "hey_quack".into(),
+        phrase: "Hey Quack".into(),
+        engine: wakeword::WakeEngineKind::MicroWakeWord,
+        language_hint: Some("en".into()),
+        score: 0.94,
+        threshold: 0.86,
+        at_samples: 16_000,
+        at: Duration::from_secs(1),
+    }));
+    assert!(core.state_snapshot().voice_session_live);
+
+    let pres_id = request_duck(&controller, &session, "window");
+    send_duck_intro(&session);
+    drain_leadin_to_sound_boundary(&controller, &player, 1, pres_id, "window");
+    play_and_drain_sound_pack(&controller, &player, pres_id, "window");
+    while let Ok(event) = core_rx.try_recv() {
+        core.handle(event);
+    }
+    // `MediaBridge` reports the source that played. Its end opens the nine-second window.
+    let source = audio::SourceId(9_001);
+    core.handle(CoreEvent::QuackSoundStarted(source));
+    core.handle(CoreEvent::Audio(audio::AudioEvent::Finished(source)));
+    let opened = Instant::now();
+
+    push_conversation_end(
+        &session,
+        "side-talk",
+        "Mommy, look at that!",
+        "not_addressed",
+    );
+    receipt_for(&session, "side-talk");
+    session.push_ok(VoiceEvent::TurnComplete);
+    let mut saw_thinking = false;
+    let mut ignored = false;
+    assert!(wait_until(DEADLINE, || {
+        while let Ok(event) = core_rx.try_recv() {
+            saw_thinking |= matches!(event, CoreEvent::QuackVoiceThinking);
+            ignored |= matches!(event, CoreEvent::QuackVoiceSideTalkIgnored { .. });
+            core.handle(event);
+        }
+        ignored
+    }));
+    assert!(saw_thinking);
+    assert_eq!(core.state_snapshot().phase, crate::core::Phase::Listening);
+
+    // A window renewed by the side talk would be the seven seconds after a reply.
+    for (after_ms, live) in [(8_500, true), (9_500, false)] {
+        core.tick_timers_at(opened + Duration::from_millis(after_ms));
+        assert_eq!(
+            core.state_snapshot().voice_session_live,
+            live,
+            "{after_ms} ms after the sound"
+        );
+    }
+    assert!(wait_until(DEADLINE, || session.is_closed()));
+}
+
+#[test]
+fn genuine_request_immediately_after_uncompleted_side_talk_is_answered_not_swallowed() {
+    for (requires_asr, late_original_turn_complete) in [(false, false), (true, true)] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(requires_asr);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        // Turn 1: normal answered question.
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputTranscript("What color is the sky?".into()));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What color is the sky?".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Blue.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![24u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(wait_until(DEADLINE, || {
+            let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+            core_rx
+                .try_iter()
+                .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening))
+        }));
+
+        // Turn 2: side talk dismissed with conversation_end(not_addressed), provider OMITS TurnComplete.
+        push_conversation_end(
+            &session,
+            "side-talk-open",
+            "Pass the salt please.",
+            "not_addressed",
+        );
+        assert_eq!(receipt_for(&session, "side-talk-open")["status"], "side_talk_ignored");
+
+        // Within 3 s and WITHOUT an intervening Interrupted, user asks a genuine question.
+        // When `late_original_turn_complete` is true, the delayed TurnComplete for Turn 2
+        // arrives right after InputSpeechStarted and must be absorbed without wiping Turn 3.
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        if late_original_turn_complete {
+            session.push_ok(VoiceEvent::TurnComplete);
+        }
+        session.push_ok(VoiceEvent::InputTranscript("What is two plus two?".into()));
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What is two plus two?".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Four.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![35u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let mut nonzero = 0usize;
+        let mut resumed = false;
+        assert!(
+            wait_until(DEADLINE, || {
+                nonzero += player
+                    .render_frames(MIXER_CHUNK_FRAMES, 2)
+                    .into_iter()
+                    .filter(|&v| v != 0)
+                    .count();
+                for ev in core_rx.try_iter() {
+                    if matches!(ev, CoreEvent::QuackVoiceResumeListening) {
+                        resumed = true;
+                    }
+                }
+                resumed && nonzero > 0
+            }),
+            "requires_asr={requires_asr} late_tc={late_original_turn_complete}: new genuine question must speak audibly and resume"
+        );
+        let traces = controller.runtime().ctx.traces.recent(8);
+        let [answer_turn, side_talk_turn, _] = traces.as_slice() else {
+            panic!("expected 3 traces, got {traces:?}");
+        };
+        assert_eq!(side_talk_turn.status, "not_addressed");
+        assert!(side_talk_turn.first_audio_ms.is_none());
+        assert_eq!(answer_turn.status, "ok");
+        assert!(answer_turn.first_audio_ms.is_some());
+        assert!(drain_non_empty_captions(&ui_rx).iter().any(|c| c.contains("Four.")));
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn dismissed_side_talk_preserves_active_word_game_quoted_command_protection() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(true);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+        .unwrap();
+
+    // Turn 1: establish a quoted-command word game cue.
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "When I say set a timer for two minutes, say rocket.".into(),
+    )));
+    session.push_ok(VoiceEvent::OutputTranscript("Ready!".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![18u8; 4_800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || {
+        let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+        core_rx
+            .try_iter()
+            .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening))
+    }));
+
+    // Turn 2: an accepted unrelated utterance is dismissed as side talk.
+    push_conversation_end(
+        &session,
+        "chatter",
+        "Did you see the dog outside?",
+        "not_addressed",
+    );
+    assert_eq!(receipt_for(&session, "chatter")["status"], "side_talk_ignored");
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || {
+        core_rx
+            .try_iter()
+            .any(|ev| matches!(ev, CoreEvent::QuackVoiceSideTalkIgnored { .. }))
+    }));
+
+    // Turn 3: the quoted timer cue must still be protected from executing a real timer.
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "Set a timer for two minutes.".into(),
+    )));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "quoted-timer".into(),
+        name: "timer".into(),
+        arguments: json!({ "action": "set", "duration_secs": 120 }),
+    });
+    let receipt = receipt_for(&session, "quoted-timer");
+    assert_eq!(receipt["error"], "word_game", "word game must still block timer: {receipt}");
+    assert!(controller.runtime().ctx.timers.list().is_empty());
+    handle.cancel(&controller);
+}
+
+#[test]
+fn recognized_aside_with_not_addressed_call_stays_listening_on_followup() {
+    #[derive(Clone, Copy, Debug)]
+    enum AsideShape {
+        AfterFinal,
+        BeforeFinal,
+        MixedBatchNotAddressedThenTimer,
+        LateStandaloneTimerAfterDismissal,
+    }
+    for shape in [
+        AsideShape::AfterFinal,
+        AsideShape::BeforeFinal,
+        AsideShape::MixedBatchNotAddressedThenTimer,
+        AsideShape::LateStandaloneTimerAfterDismissal,
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(true);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+            .unwrap();
+
+        // Turn 1: normal answered question (no trailing `?`, so follow-up statements classify as Aside).
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What color is grass?".into())));
+        session.push_ok(VoiceEvent::OutputTranscript("Green.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![20u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(wait_until(DEADLINE, || {
+            let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+            core_rx
+                .try_iter()
+                .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening))
+        }));
+
+        // Turn 2: statement classified as Admission::Aside + model calls conversation_end(not_addressed).
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        let not_addressed = VoiceEvent::ToolCall {
+            call_id: "aside-na".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        };
+        let stray_timer = VoiceEvent::ToolCall {
+            call_id: "aside-timer".into(),
+            name: "timer".into(),
+            arguments: json!({ "action": "set", "duration_secs": 120 }),
+        };
+        match shape {
+            AsideShape::BeforeFinal => {
+                session.push_ok(VoiceEvent::InputTranscript("They brought the bags".into()));
+                session.push_ok(not_addressed);
+                session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                    "They brought the bags upstairs".into(),
+                )));
+            }
+            AsideShape::AfterFinal => {
+                session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                    "They brought the bags upstairs".into(),
+                )));
+                session.push_ok(not_addressed);
+            }
+            AsideShape::MixedBatchNotAddressedThenTimer => {
+                session.register_batch(&["aside-na", "aside-timer"]);
+                session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                    "They brought the bags upstairs".into(),
+                )));
+                session.push_ok(not_addressed);
+                session.push_ok(stray_timer);
+            }
+            AsideShape::LateStandaloneTimerAfterDismissal => {
+                session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+                    "They brought the bags upstairs".into(),
+                )));
+                session.push_ok(not_addressed);
+                assert_eq!(
+                    receipt_for(&session, "aside-na")["status"],
+                    "side_talk_ignored",
+                    "{shape:?}"
+                );
+                session.push_ok(stray_timer);
+            }
+        }
+        assert_eq!(
+            receipt_for(&session, "aside-na")["status"],
+            "side_talk_ignored",
+            "{shape:?}"
+        );
+        if matches!(
+            shape,
+            AsideShape::MixedBatchNotAddressedThenTimer | AsideShape::LateStandaloneTimerAfterDismissal
+        ) {
+            assert_eq!(
+                receipt_for(&session, "aside-timer")["status"],
+                "side_talk_ignored",
+                "{shape:?}: stray timer on dismissed Aside must not execute"
+            );
+        }
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(
+            wait_until(DEADLINE, || {
+                core_rx
+                    .try_iter()
+                    .any(|ev| matches!(ev, CoreEvent::QuackVoiceSideTalkIgnored { dismissals: 1, .. }))
+            }),
+            "{shape:?}: aside dismissal must keep listening"
+        );
+        assert!(!session.is_closed(), "{shape:?}");
+        assert!(
+            session.pending_batch_ids.lock().unwrap().is_empty(),
+            "{shape:?}: batch siblings must be settled"
+        );
+        assert!(
+            controller.runtime().ctx.timers.list().is_empty(),
+            "{shape:?}: stray timer must never mutate timer state"
+        );
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert_eq!(traces[0].status, "not_addressed");
+        assert!(!traces[0].unrecognized_reply_blocked);
+        handle.cancel(&controller);
+    }
+}
+
+#[test]
+fn late_timer_after_three_second_synthetic_side_talk_completion_is_blocked_without_fresh_speech() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    // Explicit non-transcribing transport (requires_transcribed_input() == false, e.g. Gemini).
+    let mut raw_session = ScriptedResultVoiceSession::new();
+    raw_session.requires_transcript = false;
+    raw_session.push_ok(VoiceEvent::SessionReady);
+    let session = Arc::new(raw_session);
+    assert!(!session.requires_transcribed_input());
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+        .unwrap();
+
+    // Turn 1: answered question.
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What color is the sky?".into())));
+    session.push_ok(VoiceEvent::OutputTranscript("Blue.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![24u8; 4_800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || {
+        let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+        core_rx
+            .try_iter()
+            .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening))
+    }));
+
+    // Turn 2: side talk dismissed without TurnComplete -> wait for 3 s synthetic completion.
+    assert_eq!(ignore_side_talk(&session, &core_rx, "late-tail-na", false), 1);
+
+    // Noise-only deltas (`.`, `<noise>`) must NOT disarm the post-timeout stale-tail fence,
+    // and a subsequent late stray timer without fresh speech must still be rejected.
+    session.push_ok(VoiceEvent::InputTranscript(".".into()));
+    session.push_ok(VoiceEvent::InputTranscript("<noise>".into()));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "late-stray-timer".into(),
+        name: "timer".into(),
+        arguments: json!({ "action": "set", "duration_secs": 120 }),
+    });
+    assert_eq!(
+        receipt_for(&session, "late-stray-timer")["status"],
+        "side_talk_ignored",
+        "late stray timer after synthetic side-talk rotation must be rejected without executing"
+    );
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(controller.runtime().ctx.timers.list().is_empty());
+    assert!(!session.is_closed());
+    handle.cancel(&controller);
+}
+
+#[test]
+fn admitted_tool_speech_blocked_after_uncompleted_side_talk_does_not_swallow_turn_complete() {
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(true);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("en".into()))
+        .unwrap();
+
+    // Turn 1: answered question.
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What color is the sky?".into())));
+    session.push_ok(VoiceEvent::OutputTranscript("Blue.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![24u8; 4_800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || {
+        let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+        core_rx
+            .try_iter()
+            .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening))
+    }));
+
+    // Turn 2: side talk dismissed without TurnComplete.
+    push_conversation_end(
+        &session,
+        "side-talk-before-tsb",
+        "Pass the salt please.",
+        "not_addressed",
+    );
+    assert_eq!(receipt_for(&session, "side-talk-before-tsb")["status"], "side_talk_ignored");
+
+    // Turn 3: admitted request whose reply hits ToolSpeechBlocked + legitimate TurnComplete.
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What time is it?".into())));
+    session.push_ok(VoiceEvent::ToolSpeechBlocked);
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(
+        wait_until(DEADLINE, || {
+            core_rx
+                .try_iter()
+                .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening))
+        }),
+        "legitimate TurnComplete after admitted ToolSpeechBlocked must not be swallowed"
+    );
+
+    // Turn 4: subsequent turn must speak cleanly (audio suppression was reset by Turn 3 TurnComplete).
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("What is two plus two?".into())));
+    session.push_ok(VoiceEvent::OutputTranscript("Four.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![35u8; 4_800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    let mut nonzero = 0usize;
+    assert!(
+        wait_until(DEADLINE, || {
+            nonzero += player
+                .render_frames(MIXER_CHUNK_FRAMES, 2)
+                .into_iter()
+                .filter(|&v| v != 0)
+                .count();
+            nonzero > 0
+                && core_rx
+                    .try_iter()
+                    .any(|ev| matches!(ev, CoreEvent::QuackVoiceResumeListening))
+        }),
+        "turn after ToolSpeechBlocked must still produce audible output"
+    );
+    assert!(drain_non_empty_captions(&ui_rx).iter().any(|c| c.contains("Four.")));
+    handle.cancel(&controller);
+}

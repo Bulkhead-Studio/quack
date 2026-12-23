@@ -52,7 +52,8 @@ use visual::{
 pub use visual_chain::ChainedVisualProvider;
 pub use web_photo::{
     DEFAULT_BRAVE_IMAGES_ENDPOINT, DEFAULT_OPENVERSE_IMAGES_ENDPOINT,
-    DEFAULT_PEXELS_SEARCH_ENDPOINT, WebPhotoAsset, WebPhotoFailure, WebPhotoTier,
+    DEFAULT_PEXELS_SEARCH_ENDPOINT, DEFAULT_WIKIPEDIA_API_ENDPOINT, WebPhotoAsset,
+    WebPhotoFailure, WebPhotoTier,
 };
 pub use xai::verify_xai_image_access;
 
@@ -115,6 +116,8 @@ pub enum VisualBackend {
     },
     /// Openverse Images API v1 curated CC0/PDM/CC-BY landscape photo search (`mature=false` hardcoded).
     OpenverseImageSearch { endpoint: String },
+    /// Lead image of the matching Wikipedia article. `{lang}` in the endpoint is `en`, `he` or `ru`.
+    WikipediaLeadImage { endpoint: String },
     /// Wikimedia Commons real licensed landscape photo search (`action=query&generator=search`).
     WikimediaSearch { endpoint: String },
     /// iNaturalist real wildlife/nature photo lookup (`/v1/taxa`).
@@ -151,6 +154,10 @@ impl fmt::Debug for VisualBackend {
                 .finish(),
             Self::OpenverseImageSearch { endpoint } => f
                 .debug_struct("OpenverseImageSearch")
+                .field("endpoint", endpoint)
+                .finish(),
+            Self::WikipediaLeadImage { endpoint } => f
+                .debug_struct("WikipediaLeadImage")
                 .field("endpoint", endpoint)
                 .finish(),
             Self::WikimediaSearch { endpoint } => f
@@ -362,6 +369,21 @@ impl HttpVisualProvider {
         )
     }
 
+    pub fn wikipedia_default() -> Result<Self, String> {
+        Self::wikipedia_lead_image(DEFAULT_WIKIPEDIA_API_ENDPOINT)
+    }
+
+    pub fn wikipedia_lead_image(endpoint: impl Into<String>) -> Result<Self, String> {
+        Self::new(
+            VisualBackend::WikipediaLeadImage {
+                endpoint: endpoint.into(),
+            },
+            Some(web_photo::WEB_PHOTO_DOWNLOAD_TIMEOUT),
+            None,
+            None,
+        )
+    }
+
     pub fn wikimedia_default() -> Result<Self, String> {
         Self::wikimedia_search(DEFAULT_WIKIMEDIA_API_ENDPOINT)
     }
@@ -555,6 +577,16 @@ impl HttpVisualProvider {
                 )
                 .await
             }
+            VisualBackend::WikipediaLeadImage { endpoint } => {
+                web_photo::fetch_wikipedia_image(
+                    &self.no_redirect_client,
+                    endpoint,
+                    search_subject,
+                    self.max_bytes,
+                    self.cancel_flag.as_deref(),
+                )
+                .await
+            }
             VisualBackend::WikimediaSearch { endpoint } => {
                 let started = Instant::now();
                 let allow_local_http = cfg!(test);
@@ -596,7 +628,7 @@ impl HttpVisualProvider {
                     read_bounded_body(resp, 2 * 1024 * 1024, self.cancel_flag.as_deref()).await?;
                 let v: Value = serde_json::from_slice(&body)
                     .map_err(|e| format!("Wikimedia visual JSON decode: {e}"))?;
-                let urls = pick_wikimedia_landscape_image_urls(&v, 5);
+                let urls = pick_wikimedia_image_urls(&v, 5, hint.web_photo_search);
                 if urls.is_empty() {
                     return Err(SoundCreateFailure::VisualUnavailable.code().to_string());
                 }
@@ -606,6 +638,7 @@ impl HttpVisualProvider {
                     "wikimedia",
                     "wikimedia-commons",
                     true,
+                    hint.web_photo_search,
                     self.max_bytes,
                     self.cancel_flag.as_deref(),
                     allow_local_http,
@@ -654,6 +687,7 @@ impl HttpVisualProvider {
                     "inaturalist",
                     "inaturalist",
                     false,
+                    hint.web_photo_search,
                     self.max_bytes,
                     self.cancel_flag.as_deref(),
                     allow_local_http,
@@ -2745,6 +2779,11 @@ pub fn normalize_generated_landscape_16_10(raw_bytes: &[u8]) -> Result<Vec<u8>, 
             image::imageops::FilterType::Lanczos3,
         )
         .to_rgb8();
+    encode_display_jpeg(&rgb)
+}
+
+/// Encode display pixels as a JPEG that carries no source metadata.
+fn encode_display_jpeg(rgb: &image::RgbImage) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
     enc.encode(
@@ -2753,7 +2792,7 @@ pub fn normalize_generated_landscape_16_10(raw_bytes: &[u8]) -> Result<Vec<u8>, 
         rgb.height(),
         image::ExtendedColorType::Rgb8,
     )
-    .map_err(|e| format!("generated image jpeg encode: {e}"))?;
+    .map_err(|e| format!("display jpeg encode: {e}"))?;
     Ok(out)
 }
 
@@ -2994,13 +3033,19 @@ fn audio_metadata_matches_subject(meta: &str, subject_query: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 fn pick_wikimedia_landscape_image_urls(v: &Value, max_results: usize) -> Vec<String> {
+    pick_wikimedia_image_urls(v, max_results, false)
+}
+
+fn pick_wikimedia_image_urls(v: &Value, max_results: usize, allow_portrait: bool) -> Vec<String> {
     let Some(pages) = v.pointer("/query/pages").and_then(Value::as_object) else {
         return Vec::new();
     };
     let mut ranked_pages: Vec<&Value> = pages.values().collect();
     ranked_pages.sort_by_key(|page| page.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX));
-    let mut urls = Vec::new();
+    let mut preferred = Vec::new();
+    let mut secondary = Vec::new();
     for page in ranked_pages {
         if !web_photo::is_wikimedia_page_safe(page) {
             continue;
@@ -3022,23 +3067,28 @@ fn pick_wikimedia_landscape_image_urls(v: &Value, max_results: usize) -> Vec<Str
         }
         let w = info.get("width").and_then(Value::as_u64).unwrap_or(0);
         let h = info.get("height").and_then(Value::as_u64).unwrap_or(0);
-        if w < 1024 || h < 640 {
+        let Some(url) = info
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
-        }
-        let ratio = w as f64 / h as f64;
-        if !(1.25..=1.95).contains(&ratio) {
-            continue;
-        }
-        if let Some(url) = info.get("url").and_then(Value::as_str)
-            && !url.trim().is_empty()
+        };
+        let ratio = if h > 0 { w as f64 / h as f64 } else { 0.0 };
+        if w >= 1024 && h >= 640 && (1.25..=1.95).contains(&ratio) {
+            preferred.push(url.to_string());
+        } else if allow_portrait
+            && w >= 360
+            && h >= 640
+            && (h as f64) <= (w as f64) * 2.5
         {
-            urls.push(url.to_string());
-            if urls.len() >= max_results {
-                break;
-            }
+            secondary.push(url.to_string());
         }
     }
-    urls
+    preferred.extend(secondary);
+    preferred.truncate(max_results);
+    preferred
 }
 
 #[cfg(test)]

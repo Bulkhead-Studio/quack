@@ -75,6 +75,14 @@ impl PictureSourceTier {
             Self::AiGenerated => "ai_generated",
         }
     }
+
+    /// What the viewer is looking at, whatever was asked for.
+    const fn kind(self) -> PictureMode {
+        match self {
+            Self::Tier1Curated | Self::Tier2GeneralWeb => PictureMode::Photo,
+            Self::AiGenerated => PictureMode::Drawing,
+        }
+    }
 }
 
 pub(crate) struct RenderedPicture {
@@ -108,6 +116,13 @@ fn local<'a>(lang: &str, en: &'a str, he: &'a str, ru: &'a str) -> &'a str {
         "he" => he,
         "ru" => ru,
         _ => en,
+    }
+}
+
+fn kind_title(lang: &str, kind: PictureMode) -> &'static str {
+    match kind {
+        PictureMode::Photo => local(lang, "Photo", "תמונה", "Фото"),
+        PictureMode::Drawing => local(lang, "Drawing", "ציור", "Рисунок"),
     }
 }
 
@@ -279,7 +294,7 @@ impl CanvasService {
                 session_id: id,
                 round_id: 1,
                 tier: "drawing".into(),
-                title: label.into(),
+                title: kind_title(&lang, mode).into(),
                 subtitle: subtitle.into(),
                 lang: lang.clone(),
                 rtl: lang == "he",
@@ -345,6 +360,9 @@ impl CanvasService {
             frame.subtitle.clear();
             match result {
                 Ok((picture, source_tier, critic_reviewed)) => {
+                    // INVARIANT: the title names what is shown. A photo request can end in a drawing.
+                    let kind = source_tier.kind();
+                    frame.title = kind_title(&lang, kind).into();
                     frame.picture = Some(picture);
                     frame.tier = "picture".into();
                     let critic = if critic_reviewed {
@@ -352,12 +370,17 @@ impl CanvasService {
                     } else {
                         "unconfigured_curated_only"
                     };
-                    let output = json!({
+                    let mut output = json!({
                         "status":"ready",
+                        "kind":kind.as_str(),
                         "session":frame.summary_json(),
                         "job_id":key,
                         "source_tier":source_tier.as_str(),
                     });
+                    if mode == PictureMode::Photo && kind == PictureMode::Drawing {
+                        output["hint"] =
+                            json!("No real photo was found. Say that this is a drawing.");
+                    }
                     service.jobs.mark_ready(&key, label);
                     log::info!(
                         event="canvas_image_terminal",
@@ -398,7 +421,7 @@ impl CanvasService {
                     "status":"started",
                     "job_id":job,
                     "tier":"photo",
-                    "hint":"Photo search started. Do not claim the picture is ready."
+                    "hint":"Picture lookup started (may fall back to a drawing if no real photo is found). Do not claim a photo is ready."
                 })),
             }
         } else {
@@ -565,6 +588,54 @@ mod tests {
             }
             assert!(frame.picture.is_none());
             assert!(svc.jobs.is_cancelled(id));
+        }
+    }
+
+    struct FromTier(PictureSourceTier);
+
+    #[async_trait]
+    impl PictureSource for FromTier {
+        async fn render(
+            &self,
+            _: &str,
+            _: PictureMode,
+            _: &AtomicBool,
+        ) -> Result<RenderedPicture, Failure> {
+            Ok(RenderedPicture {
+                bytes: crate::sounds_pipeline::encode_solid_jpeg(1280, 800, [17, 130, 205], 84)
+                    .unwrap(),
+                source_tier: self.0,
+                critic_reviewed: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn title_and_receipt_name_what_is_shown_not_what_was_asked_for() {
+        use PictureMode::{Drawing, Photo};
+        let (_root, svc, _) = super::super::tests::make_service();
+        for (lang, photo, drawing) in [
+            ("en", "Photo", "Drawing"),
+            ("he", "תמונה", "ציור"),
+            ("ru", "Фото", "Рисунок"),
+        ] {
+            for (mode, tier, title, kind, hinted) in [
+                (Photo, PictureSourceTier::Tier1Curated, photo, "photo", false),
+                (Photo, PictureSourceTier::Tier2GeneralWeb, photo, "photo", false),
+                (Photo, PictureSourceTier::AiGenerated, drawing, "drawing", true),
+                (Drawing, PictureSourceTier::AiGenerated, drawing, "drawing", false),
+            ] {
+                svc.set_picture_source(Arc::new(FromTier(tier)));
+                let receipt = svc
+                    .show_picture_with_mode("giraffe", lang, mode, true)
+                    .await
+                    .unwrap();
+                assert_eq!(svc.snapshot().title, title);
+                assert_eq!(receipt["session"]["title"], title);
+                assert_eq!(receipt["kind"], kind);
+                assert_eq!(receipt.get("hint").is_some(), hinted, "{mode:?} from {tier:?}");
+                svc.close();
+            }
         }
     }
 }

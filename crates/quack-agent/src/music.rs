@@ -3681,47 +3681,63 @@ impl MusicService {
             })
     }
 
-    fn cached_music_match(
+    fn filter_provider_tracks(
         &self,
-        query: &str,
         provider: &dyn MusicProvider,
-        source: Source,
         mut tracks: Vec<MusicTrack>,
-    ) -> Option<MusicTrack> {
+    ) -> Vec<MusicTrack> {
         tracks.retain(|track| {
             track.provider_kind == provider.kind()
                 && track.provider_id == provider.id()
                 && self.is_track_allowed_by_policy(track)
         });
+        tracks
+    }
+
+    fn cached_music_match(
+        &self,
+        query: &str,
+        provider: &dyn MusicProvider,
+        source: Source,
+        tracks: Vec<MusicTrack>,
+    ) -> Option<MusicTrack> {
+        let tracks = self.filter_provider_tracks(provider, tracks);
         selection::ranked(query, source, tracks).into_iter().next()
     }
 
     /// Prefer a recording to a video for complete credits. For less specific
     /// requests this is a bounded second chance after general search.
-    async fn song_index_match(
+    ///
+    /// Returns both any strict match and the policy-filtered song-index rows so
+    /// the narrow fallback evaluates combined evidence across both searches and
+    /// never hides a conflicting performer.
+    async fn song_index_search(
         &self,
         original: &str,
         provider: &dyn MusicProvider,
         started: Instant,
-    ) -> Option<MusicTrack> {
+    ) -> (Option<MusicTrack>, Vec<MusicTrack>) {
         let remaining = RECORDING_LOOKUP_BUDGET.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            return None;
+            return (None, Vec::new());
         }
         let lookup = provider.search_songs(original, selection::search_limit(provider.kind()));
-        let (status, track) =
+        let (status, hit, rows) =
             match tokio::time::timeout(remaining.min(SONG_INDEX_LIMIT), lookup).await {
                 Ok(Ok(rows)) => {
-                    let hit = self.cached_music_match(original, provider, Source::Songs, rows);
-                    (if hit.is_some() { "matched" } else { "no_match" }, hit)
+                    let rows = self.filter_provider_tracks(provider, rows);
+                    let hit = selection::ranked(original, Source::Songs, rows.clone())
+                        .into_iter()
+                        .next();
+                    (if hit.is_some() { "matched" } else { "no_match" }, hit, rows)
                 }
-                Ok(Err(_)) => ("unavailable", None),
-                Err(_) => ("timeout", None),
+                Ok(Err(_)) => ("unavailable", None, Vec::new()),
+                Err(_) => ("timeout", None, Vec::new()),
             };
         log::info!(event = "music_song_index", status = status,
             search_ms = started.elapsed().as_millis() as u64;
             "Checked the song index for a requested recording");
-        track
+        (hit, rows)
     }
 
     fn resolve_youtube_audio_resolver(
@@ -5442,8 +5458,9 @@ impl MusicService {
             && selection::can_search_songs(trimmed)
             && requested_pair(trimmed).is_some()
         {
-            self.song_index_match(trimmed, provider.as_ref(), Instant::now())
+            self.song_index_search(trimmed, provider.as_ref(), Instant::now())
                 .await
+                .0
                 .into_iter()
                 .collect()
         } else {
@@ -5824,7 +5841,7 @@ impl MusicService {
                 ));
             }
             let limit = selection::search_limit(provider.kind());
-            let songs_fut = self.song_index_match(query, provider.as_ref(), search_started);
+            let songs_fut = self.song_index_search(query, provider.as_ref(), search_started);
             let catalog_fut = async {
                 let remaining = RECORDING_LOOKUP_BUDGET.saturating_sub(search_started.elapsed());
                 tokio::time::timeout(
@@ -5842,7 +5859,7 @@ impl MusicService {
             tokio::pin!(catalog_fut);
 
             let mut catalog_done: Option<Result<Vec<MusicTrack>, MusicError>> = None;
-            let songs_winner = loop {
+            let (songs_winner, song_rows) = loop {
                 tokio::select! {
                     hit = &mut songs_fut => break hit,
                     cat = &mut catalog_fut, if catalog_done.is_none() => {
@@ -5864,6 +5881,7 @@ impl MusicService {
                 };
                 tracks.retain(|t| self.is_track_allowed_by_policy(t));
                 if tracks.is_empty()
+                    && song_rows.is_empty()
                     && is_youtube_provider(provider.kind())
                     && self.policy_store().is_some_and(|p| p.is_kids_mode_active())
                 {
@@ -5871,7 +5889,14 @@ impl MusicService {
                         "No allowlisted tracks found in Kids Mode".into(),
                     ));
                 }
-                select_catalog_recording(query, tracks).ok_or(MusicError::NoConfidentMatch)?
+                // Earlier stages stay strict, so a cache or a partial result can never settle
+                // for less than what the full search would find.
+                if let Some(track) = select_catalog_recording(query, tracks.clone()) {
+                    track
+                } else {
+                    tracks.extend(song_rows);
+                    selection::misheard(query, tracks).ok_or(MusicError::NoConfidentMatch)?
+                }
             }
         } else {
             if superseded() {
@@ -5908,15 +5933,21 @@ impl MusicService {
             }
             match recent {
                 None => {
-                    if let Some(track) = select_catalog_recording(query, tracks) {
+                    if let Some(track) = select_catalog_recording(query, tracks.clone()) {
                         track
-                    } else {
-                        if !targeted || songs_first || superseded() {
-                            return Err(MusicError::NoConfidentMatch);
+                    } else if targeted && !superseded() {
+                        let (hit, song_rows) = self
+                            .song_index_search(query, provider.as_ref(), search_started)
+                            .await;
+                        if let Some(track) = hit {
+                            track
+                        } else {
+                            tracks.extend(song_rows);
+                            selection::misheard(query, tracks)
+                                .ok_or(MusicError::NoConfidentMatch)?
                         }
-                        self.song_index_match(query, provider.as_ref(), search_started)
-                            .await
-                            .ok_or(MusicError::NoConfidentMatch)?
+                    } else {
+                        selection::misheard(query, tracks).ok_or(MusicError::NoConfidentMatch)?
                     }
                 }
                 Some(recent) => tracks
@@ -8161,6 +8192,103 @@ mod tests {
             .get(correction, "youtube_music", None, Instant::now())
             .unwrap();
         assert_eq!(hit.tracks, vec![original]);
+    }
+
+    #[tokio::test]
+    async fn a_misheard_performer_plays_the_song_every_result_agrees_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let right = catalog_track("qkRight0001", "Beacon on the Bay", "Coastline");
+        let service = offline_catalog(
+            dir.path(),
+            vec![
+                catalog_track("qkOther0001", "The Beacon on the Bay", "Harborlight"),
+                right.clone(),
+            ],
+        );
+        for query in [
+            "The Beacon on the Bay by Costalinen",
+            "The Beacon on the Bay by Coastline",
+        ] {
+            assert_eq!(service.play(query, None, None).await.unwrap().0, right, "{query}");
+        }
+        assert_eq!(
+            service
+                .play("The Beacon on the Bay by Silver Valley", None, None)
+                .await
+                .unwrap_err(),
+            MusicError::NoConfidentMatch
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_near_performers_across_song_index_and_catalog_are_rejected() {
+        struct SplitIndexProvider {
+            songs_rows: Vec<MusicTrack>,
+            catalog_rows: Vec<MusicTrack>,
+        }
+        #[async_trait]
+        impl MusicProvider for SplitIndexProvider {
+            fn id(&self) -> &str { "youtube_music" }
+            fn kind(&self) -> MusicProviderKind { MusicProviderKind::YouTubeMusic }
+            fn display_name(&self) -> &str { "YouTube Music" }
+            fn priority(&self) -> u8 { 10 }
+            fn capabilities(&self) -> MusicCapabilities { MusicCapabilities::default() }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "test".into(),
+                    service_type: "test".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool { true }
+            fn has_song_index(&self) -> bool { true }
+            async fn search_songs(&self, _query: &str, _limit: usize) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(self.songs_rows.clone())
+            }
+            async fn search(&self, _query: &str, _limit: usize, _account: Option<&MusicAccount>) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(self.catalog_rows.clone())
+            }
+            async fn play(&self, track: &MusicTrack, _account: Option<&MusicAccount>) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio_fixture".into(),
+                    message: format!("Playing {}", track.title),
+                    handoff_url: Some(track.play_uri.clone()),
+                })
+            }
+            async fn control(&self, _action: MusicTransportAction, _account: Option<&MusicAccount>) -> Result<(), MusicError> { Ok(()) }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let service = MusicService::with_providers(
+            vec![Arc::new(SplitIndexProvider {
+                songs_rows: vec![catalog_track("qkSplit0001", "Harbor Light", "Silver Alley")],
+                catalog_rows: vec![catalog_track("qkSplit0002", "Harbor Light", "Silver Galley")],
+            })],
+            Arc::new(MusicAccountStore::open(dir.path()).unwrap()),
+            None,
+            None,
+        );
+        assert_eq!(
+            service.play("Harbor Light by Silver Valley", None, None).await.unwrap_err(),
+            MusicError::NoConfidentMatch,
+            "song-index near-artist must remain visible to fallback so conflicting catalog artist is rejected"
+        );
     }
 
     #[tokio::test]

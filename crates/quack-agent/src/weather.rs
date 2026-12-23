@@ -16,6 +16,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use icu_normalizer::DecomposingNormalizer;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -34,6 +35,11 @@ const OPEN_METEO_ENDPOINT: &str = "https://api.open-meteo.com/v1/forecast";
 const OPEN_METEO_GEOCODING_ENDPOINT: &str = "https://geocoding-api.open-meteo.com/v1/search";
 const GEOCODING_TIMEOUT: Duration = Duration::from_secs(8);
 const GEOCODING_MAX_BYTES: usize = 32 * 1024;
+/// Limit for later spellings once a usable non-exact place is already in hand.
+const GEOCODING_EXACT_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const GEOCODING_RESULT_COUNT: &str = "10";
+const GEOCODING_NEAR_HOME_KM: f64 = 400.0;
+const EARTH_RADIUS_KM: f64 = 6_371.0;
 const GEOJS_ENDPOINT: &str = "https://get.geojs.io/v1/ip/geo.json";
 
 const fn default_true() -> bool {
@@ -789,6 +795,10 @@ pub fn parse_open_meteo_json(
 pub trait WeatherProvider: Send + Sync {
     fn id(&self) -> &str;
     fn priority(&self) -> u8;
+    /// `(latitude, longitude)` this provider reports for, when already known without I/O.
+    fn coordinates(&self) -> Option<(f64, f64)> {
+        None
+    }
     async fn fetch(&self) -> Result<WeatherSnapshot, String>;
 }
 
@@ -843,6 +853,10 @@ impl WeatherProvider for OpenMeteoWeatherProvider {
 
     fn priority(&self) -> u8 {
         self.priority
+    }
+
+    fn coordinates(&self) -> Option<(f64, f64)> {
+        Some((self.latitude, self.longitude))
     }
 
     async fn fetch(&self) -> Result<WeatherSnapshot, String> {
@@ -1227,6 +1241,11 @@ impl WeatherProvider for AutoLocationWeatherProvider {
         200
     }
 
+    fn coordinates(&self) -> Option<(f64, f64)> {
+        let cached = self.cached.try_read().ok()?;
+        cached.as_ref().map(|loc| (loc.latitude, loc.longitude))
+    }
+
     async fn fetch(&self) -> Result<WeatherSnapshot, String> {
         let loc = self.resolve_location().await?;
         let provider = OpenMeteoWeatherProvider::new(
@@ -1268,25 +1287,27 @@ impl GeocodeLookupError {
     }
 }
 
-fn parse_open_meteo_geocoding_value(raw: &Value) -> Result<GeocodedPlace, GeocodeLookupError> {
+/// Check the payload shape and return its non-empty result list.
+fn geocoding_results(raw: &Value) -> Result<&[Value], GeocodeLookupError> {
     if !raw.is_object() {
         return Err(GeocodeLookupError::Malformed(
             "invalid Open-Meteo geocoding payload: expected object".to_string(),
         ));
     }
+    match raw.get("results") {
+        None => Err(GeocodeLookupError::NotFound),
+        Some(Value::Array(arr)) if arr.is_empty() => Err(GeocodeLookupError::NotFound),
+        Some(Value::Array(arr)) => Ok(arr),
+        Some(_) => Err(GeocodeLookupError::Malformed(
+            "malformed results field in geocoding response".to_string(),
+        )),
+    }
+}
 
-    let first = match raw.get("results") {
-        None => return Err(GeocodeLookupError::NotFound),
-        Some(Value::Array(arr)) if arr.is_empty() => return Err(GeocodeLookupError::NotFound),
-        Some(Value::Array(arr)) => arr[0].as_object().ok_or_else(|| {
-            GeocodeLookupError::Malformed("malformed entry in geocoding response".to_string())
-        })?,
-        Some(_) => {
-            return Err(GeocodeLookupError::Malformed(
-                "malformed results field in geocoding response".to_string(),
-            ));
-        }
-    };
+fn parse_geocoded_entry(entry: &Value) -> Result<GeocodedPlace, GeocodeLookupError> {
+    let first = entry.as_object().ok_or_else(|| {
+        GeocodeLookupError::Malformed("malformed entry in geocoding response".to_string())
+    })?;
 
     let name = first
         .get("name")
@@ -1351,7 +1372,85 @@ fn parse_open_meteo_geocoding_value(raw: &Value) -> Result<GeocodedPlace, Geocod
 
 /// Pure parser turning an Open-Meteo `/v1/search` JSON response into a [`GeocodedPlace`].
 pub fn parse_open_meteo_geocoding_json(raw: &Value) -> Result<GeocodedPlace, String> {
-    parse_open_meteo_geocoding_value(raw).map_err(GeocodeLookupError::into_message)
+    geocoding_results(raw)
+        .and_then(|results| parse_geocoded_entry(&results[0]))
+        .map_err(GeocodeLookupError::into_message)
+}
+
+/// Comparison key for place names: letters and digits only, without case, accents,
+/// punctuation, hyphens, spaces or Hebrew points.
+fn fold_place_name(name: &str) -> String {
+    DecomposingNormalizer::new_nfkd()
+        .normalize(&name.to_lowercase())
+        .chars()
+        // WHY: Hebrew points count as alphabetic in Unicode, so drop them explicitly.
+        .filter(|c| c.is_alphanumeric() && !('\u{0591}'..='\u{05C7}').contains(c))
+        .collect()
+}
+
+fn geocoding_population(entry: &Value) -> u64 {
+    entry.get("population").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Great-circle distance between two `(latitude, longitude)` points in degrees.
+fn distance_km(from: (f64, f64), to: (f64, f64)) -> f64 {
+    let half_lat = (to.0 - from.0).to_radians() / 2.0;
+    let half_lon = (to.1 - from.1).to_radians() / 2.0;
+    let a = half_lat.sin().powi(2)
+        + from.0.to_radians().cos() * to.0.to_radians().cos() * half_lon.sin().powi(2);
+    2.0 * EARTH_RADIUS_KM * a.sqrt().min(1.0).asin()
+}
+
+fn is_near_home(entry: &Value, home: Option<(f64, f64)>) -> bool {
+    let coordinate = |key: &str| entry.get(key).and_then(Value::as_f64);
+    match (home, coordinate("latitude"), coordinate("longitude")) {
+        (Some(home), Some(lat), Some(lon)) => {
+            distance_km(home, (lat, lon)) <= GEOCODING_NEAR_HOME_KM
+        }
+        _ => false,
+    }
+}
+
+/// Pick the result whose name is exactly `query`, or `None` when every result is only similar.
+///
+/// INVARIANT: a namesake near home wins only with at least 5% of the largest namesake's
+/// population, so a village next door never hides the world city people mean by that name.
+fn pick_exact_match<'a>(
+    results: &'a [Value],
+    query: &str,
+    home: Option<(f64, f64)>,
+) -> Option<&'a Value> {
+    let wanted = fold_place_name(query);
+    if wanted.is_empty() {
+        return None;
+    }
+    let exact: Vec<&'a Value> = results
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| fold_place_name(name) == wanted)
+        })
+        .collect();
+    let largest = exact.iter().map(|entry| geocoding_population(entry)).max()?;
+    // `max_by_key` keeps the last of equals; reversing keeps the provider's best-ranked one.
+    exact
+        .iter()
+        .rev()
+        .copied()
+        .filter(|entry| {
+            is_near_home(entry, home)
+                && geocoding_population(entry).saturating_mul(20) >= largest
+        })
+        .max_by_key(|entry| geocoding_population(entry))
+        .or_else(|| {
+            exact
+                .iter()
+                .rev()
+                .copied()
+                .max_by_key(|entry| geocoding_population(entry))
+        })
 }
 
 /// Build ordered `(name, language)` geocoding candidates for Open-Meteo.
@@ -1360,7 +1459,7 @@ pub fn parse_open_meteo_geocoding_json(raw: &Value) -> Result<GeocodedPlace, Str
 /// `"Москва"` return empty under `language=en`), so match the query's script first.
 /// For Hebrew queries beginning with a locative preposition (`ב` / `ל`, e.g. `"בתל אביב"`),
 /// keep the untouched name first so genuine `ב`-initial cities (`"באר שבע"`, `"בת ים"`)
-/// resolve directly, then fall back to the prefix-stripped form if empty.
+/// resolve directly, then try the prefix-stripped form when no result has that exact name.
 pub fn geocoding_candidates(query: &str) -> Result<Vec<(String, &'static str)>, String> {
     let normalized = query.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
@@ -1394,57 +1493,96 @@ pub fn geocoding_candidates(query: &str) -> Result<Vec<(String, &'static str)>, 
     Ok(out)
 }
 
+async fn fetch_geocoding(
+    client: &Client,
+    endpoint: &str,
+    name: &str,
+    lang: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let resp = client
+        .get(endpoint)
+        .query(&[
+            ("name", name),
+            ("count", GEOCODING_RESULT_COUNT),
+            ("language", lang),
+            ("format", "json"),
+        ])
+        .timeout(timeout)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("Open-Meteo geocoding request failed: {e}"))?;
+
+    let bytes = read_bounded_bytes(resp, GEOCODING_MAX_BYTES).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid Open-Meteo geocoding JSON payload: {e}"))
+}
+
 async fn geocode_place_with_endpoint(
     endpoint: &str,
     query: &str,
+    home: Option<(f64, f64)>,
 ) -> Result<GeocodedPlace, String> {
     let candidates = geocoding_candidates(query)?;
 
     ensure_rustls_crypto_provider();
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(GEOCODING_TIMEOUT)
         .build()
         .map_err(|e| format!("failed to build geocoding HTTP client: {e}"))?;
 
+    // WHY: Open-Meteo ranks by size, so `"לוד"` lists Łódź before Lod and `"בלוד"` only finds
+    // Bludenz. Any spelling with an exact name beats the first merely similar place.
+    // Never swallow a transport or malformed-payload error on a later candidate when only a
+    // non-exact `similar` place is in hand (e.g., `"בלוד"` -> Bludenz while `"לוד"` timed out),
+    // or `weather.set_location` could permanently persist the wrong city.
+    let mut similar: Option<GeocodedPlace> = None;
     for (name, lang) in candidates {
-        let resp = client
-            .get(endpoint)
-            .query(&[
-                ("name", name.as_str()),
-                ("count", "1"),
-                ("language", lang),
-                ("format", "json"),
-            ])
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| format!("Open-Meteo geocoding request failed: {e}"))?;
-
-        let bytes = read_bounded_bytes(resp, GEOCODING_MAX_BYTES).await?;
-        let raw: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("invalid Open-Meteo geocoding JSON payload: {e}"))?;
-        match parse_open_meteo_geocoding_value(&raw) {
-            Ok(place) => return Ok(place),
+        let timeout = if similar.is_some() {
+            GEOCODING_EXACT_RETRY_TIMEOUT
+        } else {
+            GEOCODING_TIMEOUT
+        };
+        let raw = fetch_geocoding(&client, endpoint, &name, lang, timeout).await?;
+        let results = match geocoding_results(&raw) {
+            Ok(results) => results,
             Err(GeocodeLookupError::NotFound) => continue,
             Err(err) => return Err(err.into_message()),
+        };
+        if let Some(entry) = pick_exact_match(results, &name, home) {
+            return parse_geocoded_entry(entry).map_err(GeocodeLookupError::into_message);
+        }
+        // Validate the leading entry on every candidate so a malformed payload like
+        // `{"results":[{}]}` on a stripped confirmation lookup aborts instead of falling
+        // back silently to an unverified non-exact `similar` place.
+        let parsed_first =
+            parse_geocoded_entry(&results[0]).map_err(GeocodeLookupError::into_message)?;
+        if similar.is_none() {
+            similar = Some(parsed_first);
         }
     }
 
-    Err("Location not found".to_string())
+    similar.ok_or_else(|| GeocodeLookupError::NotFound.into_message())
 }
 
 /// Geocode a city or place query anywhere in the world via Open-Meteo Geocoding API.
-pub async fn geocode_place(query: &str) -> Result<GeocodedPlace, String> {
-    geocode_place_with_endpoint(OPEN_METEO_GEOCODING_ENDPOINT, query).await
+///
+/// `home` (`(latitude, longitude)`) settles which of several places with the same name is meant.
+pub async fn geocode_place(
+    query: &str,
+    home: Option<(f64, f64)>,
+) -> Result<GeocodedPlace, String> {
+    geocode_place_with_endpoint(OPEN_METEO_GEOCODING_ENDPOINT, query, home).await
 }
 
 /// Resolve any world place and fetch its live weather forecast via Open-Meteo.
 pub async fn fetch_weather_for_place(
     query: &str,
     fahrenheit: Option<bool>,
+    home: Option<(f64, f64)>,
 ) -> Result<(GeocodedPlace, WeatherSnapshot), String> {
-    let place = geocode_place(query).await?;
+    let place = geocode_place(query, home).await?;
     let use_f = fahrenheit
         .unwrap_or_else(|| matches!(place.country_code.as_deref(), Some("US" | "LR" | "MM")));
     let provider = OpenMeteoWeatherProvider::new(
@@ -1609,6 +1747,21 @@ impl WeatherService {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Home `(latitude, longitude)`: the pinned place, else the highest-priority provider that
+    /// already knows where it is (configured coordinates or the discovered location).
+    pub fn home_coordinates(&self) -> Option<(f64, f64)> {
+        self.home_override()
+            .map(|loc| (loc.latitude, loc.longitude))
+            .or_else(|| {
+                self.providers
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find_map(|p| p.coordinates())
+            })
+            .filter(|&(lat, lon)| valid_coordinates(lat, lon))
     }
 
     /// Store a weather snapshot in the cache (e.g. from HA WebSocket bridge or QA demo seed).
@@ -2217,6 +2370,92 @@ mod tests {
         assert!(svc.home_override().is_none());
     }
 
+    #[test]
+    fn pick_exact_match_prefers_exact_names_then_nearby_then_population() {
+        let country = |results: &Value, query: &str, home: Option<(f64, f64)>| {
+            pick_exact_match(results.as_array().unwrap(), query, home)
+                .and_then(|e| e["country_code"].as_str())
+                .map(str::to_string)
+        };
+        let tel_aviv = Some((32.0853, 34.7818));
+        let dallas = Some((32.7767, -96.797));
+
+        let paris = json!([
+            { "name": "Paris", "country_code": "FR", "population": 2138551, "latitude": 48.85341, "longitude": 2.3488 },
+            { "name": "Paris", "country_code": "US", "population": 24782, "latitude": 33.66094, "longitude": -95.55551 }
+        ]);
+        assert_eq!(country(&paris, "paris", dallas).as_deref(), Some("FR"));
+        assert_eq!(country(&paris, "Paris", None).as_deref(), Some("FR"));
+
+        let lod_ru = json!([
+            { "name": "Лодзь", "country_code": "PL", "population": 639890, "latitude": 51.77058, "longitude": 19.47395 },
+            { "name": "Лод", "country_code": "GB", "population": 704, "latitude": 52.24122, "longitude": 0.24438 },
+            { "name": "Лод", "country_code": "IL", "population": 94189, "latitude": 31.95257, "longitude": 34.89167 }
+        ]);
+        assert_eq!(country(&lod_ru, "Лод", tel_aviv).as_deref(), Some("IL"));
+        assert_eq!(country(&lod_ru, "Лод", None).as_deref(), Some("IL"));
+
+        // An accent or a missing population must not hand the name to a hamlet.
+        let malaga = json!([
+            { "name": "Málaga", "country_code": "ES", "population": 592346, "latitude": 36.72016, "longitude": -4.42034 },
+            { "name": "Malaga", "country_code": "US", "latitude": 47.3726, "longitude": -120.2 }
+        ]);
+        assert_eq!(country(&malaga, "Malaga", None).as_deref(), Some("ES"));
+
+        // Equal populations keep the provider's order; similar names are never exact.
+        let tied = json!([
+            { "name": "St. Louis", "country_code": "CA", "latitude": 46.886, "longitude": -64.144 },
+            { "name": "St Louis", "country_code": "FR", "latitude": 47.58, "longitude": 7.56 }
+        ]);
+        assert_eq!(country(&tied, "st louis", None).as_deref(), Some("CA"));
+        let tel_aviv_yafo = json!([{ "name": "תל אביב-יפו", "country_code": "IL", "population": 432892 }]);
+        assert_eq!(country(&tel_aviv_yafo, "תל אביב", tel_aviv), None);
+        assert_eq!(country(&tel_aviv_yafo, "--", tel_aviv), None);
+
+        assert_eq!(fold_place_name("בְּאֵר־שֶׁבַע"), fold_place_name("באר שבע"));
+        assert_ne!(fold_place_name("לוד"), fold_place_name("לודז"));
+    }
+
+    #[test]
+    fn home_coordinates_prefer_pinned_place_then_configured_source() {
+        let open_meteo = OpenMeteoWeatherProvider::new("home", 0, 31.25, 34.79, "Home", false);
+        let svc = WeatherService::with_providers(
+            WeatherConfig::default(),
+            vec![
+                Arc::new(AutoLocationWeatherProvider::new(None, None)),
+                Arc::new(open_meteo),
+            ],
+        );
+        assert_eq!(svc.home_coordinates(), Some((31.25, 34.79)));
+        svc.set_home_override(Some(DiscoveredLocation {
+            latitude: 32.08,
+            longitude: 34.78,
+            location_name: "Home".to_string(),
+            fahrenheit: false,
+        }));
+        assert_eq!(svc.home_coordinates(), Some((32.08, 34.78)));
+
+        let auto = AutoLocationWeatherProvider {
+            ha_url: None,
+            ha_token: None,
+            cached: tokio::sync::RwLock::new(Some(DiscoveredLocation {
+                latitude: 32.79,
+                longitude: 34.98,
+                location_name: "Home".to_string(),
+                fahrenheit: false,
+            })),
+        };
+        let discovered =
+            WeatherService::with_providers(WeatherConfig::default(), vec![Arc::new(auto)]);
+        assert_eq!(discovered.home_coordinates(), Some((32.79, 34.98)));
+
+        let unknown = WeatherService::with_providers(
+            WeatherConfig::default(),
+            vec![Arc::new(AutoLocationWeatherProvider::new(None, None))],
+        );
+        assert_eq!(unknown.home_coordinates(), None);
+    }
+
     #[tokio::test]
     async fn geocode_place_uses_script_language_and_hebrew_locative_prefix_fallback() {
         use std::sync::Mutex;
@@ -2360,16 +2599,66 @@ mod tests {
                         })
                         .to_string(),
                     ),
+                    // Real API order: Łódź outranks Lod, and `"בלוד"` only finds Bludenz.
                     ("לוד", "he") => (
                         "200 OK",
                         json!({
-                            "results": [{
-                                "name": "לוד",
-                                "country": "ישראל",
-                                "country_code": "IL",
-                                "latitude": 31.9514,
-                                "longitude": 34.8953
-                            }]
+                            "results": [
+                                { "name": "לודז", "country": "פולין", "country_code": "PL", "population": 639890, "latitude": 51.77058, "longitude": 19.47395 },
+                                { "name": "לוד", "country": "ישראל", "country_code": "IL", "population": 94189, "latitude": 31.95257, "longitude": 34.89167 },
+                                { "name": "לודהיאנה", "country": "הודו", "country_code": "IN", "population": 1618879, "latitude": 30.91204, "longitude": 75.85379 },
+                                { "name": "לודי", "country": "ארצות הברית", "country_code": "US", "population": 64596, "latitude": 38.1302, "longitude": -121.27245 }
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    ("בלוד", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [
+                                { "name": "בלודנץ", "country": "אוסטריה", "country_code": "AT", "population": 13985, "latitude": 47.15476, "longitude": 9.82255 }
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    ("ערד", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [
+                                { "name": "ערד", "country": "רומניה", "country_code": "RO", "population": 169065, "latitude": 46.18333, "longitude": 21.31667 },
+                                { "name": "ערדקה", "country": "מצרים", "country_code": "EG", "population": 207132, "latitude": 27.25738, "longitude": 33.81291 },
+                                { "name": "ערד", "country": "ישראל", "country_code": "IL", "population": 29504, "latitude": 31.25882, "longitude": 35.21282 }
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    // Non-exact match in hand when stripped candidate errors vs genuinely misses.
+                    ("ברוק", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [
+                                { "name": "ברוקלין", "country": "ארצות הברית", "country_code": "US", "latitude": 40.6501, "longitude": -73.94958 }
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    ("רוק", "he") => ("500 Internal Server Error", "upstream error".to_string()),
+                    ("בסלע", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [
+                                { "name": "סלעית", "country": "ישראל", "country_code": "IL", "latitude": 32.24, "longitude": 35.04 }
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    ("סלע", "he") => ("200 OK", json!({ "results": [{}] }).to_string()),
+                    ("ברוקלי", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [
+                                { "name": "ברוקלין", "country": "ארצות הברית", "country_code": "US", "latitude": 40.6501, "longitude": -73.94958 }
+                            ]
                         })
                         .to_string(),
                     ),
@@ -2403,8 +2692,9 @@ mod tests {
         let endpoint = format!("http://{addr}/v1/search");
         let take_requests = || std::mem::take(&mut *seen_requests.lock().unwrap());
 
-        // 1. `"בתל אביב"` misses attempt #1, strips `ב`, and resolves `"תל אביב"` under `language=he`.
-        let tlv = geocode_place_with_endpoint(&endpoint, "בתל אביב")
+        // 1. `"בתל אביב"` misses attempt #1, strips `ב`, and settles for `"תל אביב-יפו"` once no
+        //    spelling has an exact match. `"תל אביב"` itself resolves to the same city.
+        let tlv = geocode_place_with_endpoint(&endpoint, "בתל אביב", None)
             .await
             .expect("Hebrew locative prefix must resolve");
         assert_eq!(tlv.country_code.as_deref(), Some("IL"));
@@ -2413,30 +2703,106 @@ mod tests {
             vec![
                 ("בתל אביב".to_string(), "he".to_string()),
                 ("תל אביב".to_string(), "he".to_string()),
+                ("בתל אביב".to_string(), "en".to_string()),
+            ]
+        );
+        let plain_tlv = geocode_place_with_endpoint(&endpoint, "תל אביב", None)
+            .await
+            .expect("the similar name must still resolve");
+        assert_eq!(plain_tlv.name, "תל אביב-יפו");
+        assert_eq!(
+            take_requests(),
+            vec![
+                ("תל אביב".to_string(), "he".to_string()),
+                ("תל אביב".to_string(), "en".to_string()),
             ]
         );
 
         // 2. Genuine `ב`/`ל`-initial cities resolve directly on attempt #1 without stripping.
         for expected in ["באר שבע", "בת ים", "לוד"] {
-            let place = geocode_place_with_endpoint(&endpoint, expected)
+            let place = geocode_place_with_endpoint(&endpoint, expected, None)
                 .await
                 .unwrap_or_else(|e| panic!("{expected} must resolve directly: {e}"));
             assert_eq!(place.name, expected);
+            assert_eq!(place.country_code.as_deref(), Some("IL"));
             assert_eq!(
                 take_requests(),
                 vec![(expected.to_string(), "he".to_string())]
             );
         }
 
+        // 2b. `"בלוד"` finds only Bludenz untouched; the exact `"לוד"` beats that similar name.
+        let lod = geocode_place_with_endpoint(&endpoint, "בלוד", None)
+            .await
+            .expect("prefixed Lod must resolve");
+        assert_eq!((lod.name.as_str(), lod.country_code.as_deref()), ("לוד", Some("IL")));
+        assert_eq!(
+            take_requests(),
+            vec![
+                ("בלוד".to_string(), "he".to_string()),
+                ("לוד".to_string(), "he".to_string()),
+            ]
+        );
+
+        // 2c. Home settles between two places both named exactly `"ערד"`.
+        for (home, country) in [
+            (Some((32.0853, 34.7818)), "IL"),
+            (Some((44.4268, 26.1025)), "RO"),
+            (None, "RO"),
+        ] {
+            let arad = geocode_place_with_endpoint(&endpoint, "בערד", home)
+                .await
+                .expect("Arad must resolve");
+            assert_eq!(arad.country_code.as_deref(), Some(country));
+        }
+        take_requests();
+
+        // 2d. A failed stripped confirmation request MUST abort instead of silently returning
+        //     a non-exact fallback (prevents `"בלוד"` -> Bludenz on `"לוד"` timeout/500), while
+        //     a genuine NotFound on later spellings keeps the similar place already found.
+        let retry_err = geocode_place_with_endpoint(&endpoint, "ברוק", None)
+            .await
+            .unwrap_err();
+        assert!(
+            retry_err.contains("Open-Meteo geocoding request failed"),
+            "unexpected retry error: {retry_err}"
+        );
+        assert_eq!(
+            take_requests(),
+            vec![
+                ("ברוק".to_string(), "he".to_string()),
+                ("רוק".to_string(), "he".to_string()),
+            ]
+        );
+        let malformed_retry_err = geocode_place_with_endpoint(&endpoint, "בסלע", None)
+            .await
+            .unwrap_err();
+        assert!(
+            malformed_retry_err.contains("missing location name"),
+            "malformed stripped confirmation must abort instead of returning similar: {malformed_retry_err}"
+        );
+        assert_eq!(
+            take_requests(),
+            vec![
+                ("בסלע".to_string(), "he".to_string()),
+                ("סלע".to_string(), "he".to_string()),
+            ]
+        );
+        let similar = geocode_place_with_endpoint(&endpoint, "ברוקלי", None)
+            .await
+            .expect("genuine NotFound on stripped spelling keeps the similar place");
+        assert_eq!(similar.name, "ברוקלין");
+        assert_eq!(take_requests().len(), 3);
+
         // 3. `"Москва"` resolves on attempt #1 under `language=ru`.
-        let msk = geocode_place_with_endpoint(&endpoint, "Москва")
+        let msk = geocode_place_with_endpoint(&endpoint, "Москва", None)
             .await
             .expect("Russian city must resolve under language=ru");
         assert_eq!(msk.country_code.as_deref(), Some("RU"));
         assert_eq!(take_requests(), vec![("Москва".to_string(), "ru".to_string())]);
 
         // 4. Unknown Hebrew place returns clean "Location not found" after trying all 3 candidates.
-        let err = geocode_place_with_endpoint(&endpoint, "בעיר שלא קיימת")
+        let err = geocode_place_with_endpoint(&endpoint, "בעיר שלא קיימת", None)
             .await
             .unwrap_err();
         assert_eq!(err, "Location not found");
@@ -2451,7 +2817,7 @@ mod tests {
 
         // 5. Malformed non-empty result payload (`[{}]`) and explicit `null` results both
         //    abort immediately without retrying the prefix-stripped name.
-        let malformed_err = geocode_place_with_endpoint(&endpoint, "בחיפה")
+        let malformed_err = geocode_place_with_endpoint(&endpoint, "בחיפה", None)
             .await
             .unwrap_err();
         assert!(
@@ -2460,7 +2826,7 @@ mod tests {
         );
         assert_eq!(take_requests(), vec![("בחיפה".to_string(), "he".to_string())]);
 
-        let null_results_err = geocode_place_with_endpoint(&endpoint, "בצפת")
+        let null_results_err = geocode_place_with_endpoint(&endpoint, "בצפת", None)
             .await
             .unwrap_err();
         assert!(
@@ -2470,7 +2836,7 @@ mod tests {
         assert_eq!(take_requests(), vec![("בצפת".to_string(), "he".to_string())]);
 
         // 6. Transport HTTP 500 aborts immediately without retrying stripped name.
-        let http_err = geocode_place_with_endpoint(&endpoint, "בירושלים")
+        let http_err = geocode_place_with_endpoint(&endpoint, "בירושלים", None)
             .await
             .unwrap_err();
         assert!(

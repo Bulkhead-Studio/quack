@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WordGame {
     active: Option<(String, Instant)>,
 }

@@ -1062,6 +1062,99 @@ fn ranked_pass(
     matches.into_iter().map(|(_, _, track)| track).collect()
 }
 
+fn without_articles(words: &[String]) -> Vec<&str> {
+    words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !matches!(*w, "the" | "a" | "an"))
+        .collect()
+}
+
+/// Catalogues list "Wheels on the Bus" for "The Wheels on the Bus", and people say "a" for "the".
+/// Two remaining words keep "The Night" apart from "Night".
+fn same_title(asked: &[String], listed: &[String]) -> bool {
+    let core = without_articles(asked);
+    asked == listed || (core.len() >= 2 && core == without_articles(listed))
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let replaced = diagonal + usize::from(x != *y);
+            diagonal = row[j + 1];
+            row[j + 1] = replaced.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// The same performer, give or take a few misheard letters.
+fn near_name(heard: &[String], credit: &[String]) -> bool {
+    let (a, b) = (without_articles(heard).concat(), without_articles(credit).concat());
+    let (a_len, b_len) = (a.chars().count(), b.chars().count());
+    // English spelling drifts with the vowels. Hebrew and Russian names carry more per letter.
+    let percent = if a.is_ascii() && b.is_ascii() { 30 } else { 20 };
+    !a.is_empty()
+        && (a == b
+            || (a_len.min(b_len) >= 5
+                && edit_distance(&a, &b) <= a_len.max(b_len) * percent / 100))
+}
+
+/// Last resort for a named song, after every strict match has failed.
+///
+/// WHY: on 2026-12-23 Kitchen refused a nursery rhyme twice. Every result had the right title and
+/// one performer, whose name speech recognition had bent by three letters.
+///
+/// INVARIANT: the whole title must agree, no unrequested version may play, and every result that
+/// qualifies must credit the same performer. This never chooses between two artists.
+pub(super) fn misheard(raw: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
+    let raw = super::request::strip_song_wrappers(raw.trim());
+    let whole = title_words(raw);
+    if whole.iter().any(|w| version(w).is_some()) {
+        return None;
+    }
+    let (title, _link, performer) = super::requested_pair(raw)?;
+    let (title, performer) = (title_words(title), recording_words(performer));
+    let shared = |credit: &[String]| credit.iter().any(|w| joiner(w) || w.starts_with('ו'));
+    let mut found: Option<(MusicTrack, Vec<String>)> = None;
+    for track in tracks {
+        let (listed, credit) = if is_youtube_provider(track.provider_kind) {
+            clean_youtube_track_metadata(&track.title, &track.artist)
+        } else {
+            (normalize_lyrics_text(&track.title), track.artist.clone())
+        };
+        let (listed, credit) = (title_words(&listed), recording_words(&credit));
+        let other_version = [
+            track.title.as_str(),
+            track.artist.as_str(),
+            track.album.as_deref().unwrap_or(""),
+        ]
+        .iter()
+        .any(|field| words(field).iter().any(|w| version(w).is_some()));
+        if other_version {
+            continue;
+        }
+        if !shared(&performer)
+            && !shared(&credit)
+            && same_title(&title, &listed)
+            && near_name(&performer, &credit)
+        {
+            match &found {
+                Some((_, first)) if *first != credit => return None,
+                Some(_) => {}
+                None => found = Some((track, credit)),
+            }
+        }
+    }
+    let track = found.map(|(track, _)| track)?;
+    log::info!(event = "music_selection_recovered", reason = "performer_misheard";
+        "Accepted a recording the literal rules refused");
+    Some(track)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,13 +1272,68 @@ mod tests {
     }
 
     #[test]
+    fn a_misheard_performer_or_article_no_longer_refuses_the_only_matching_song() {
+        let right = song("Beacon on the Bay", "Coastline");
+        for query in [
+            "The Beacon on the Bay by Coastline",
+            "Beacon on a Bay by Coastline",
+            "The Beacon on the Bay by Costalinen",
+            "the song The Beacon on the Bay by The Coastline",
+        ] {
+            assert!(pick(query, vec![right.clone()]).is_none(), "strict: {query}");
+            let rows = vec![
+                song("The Beacon on the Bay", "Harborlight"),
+                song("Beacon on the Bay (Karaoke)", "Coastline"),
+                right.clone(),
+                song("Beacon on the Bay", "Coastline"),
+            ];
+            assert_eq!(misheard(query, rows), Some(right.clone()), "{query}");
+        }
+        assert_eq!(
+            misheard("אור ירוק של אור אביבי", vec![song("אור ירוק", "אור אביב")]),
+            Some(song("אור ירוק", "אור אביב"))
+        );
+    }
+
+    #[test]
+    fn the_last_resort_never_picks_another_song_artist_or_version() {
+        for (query, rows) in [
+            // Another performer, or two performers who are both close.
+            ("The Beacon on the Bay by Coastline", vec![song("The Beacon on the Bay", "Harborlight")]),
+            (
+                "Harbor Light by Silver Valley",
+                vec![song("Harbor Light", "Silver Alley"), song("Harbor Light", "Silver Galley")],
+            ),
+            // Part of a title, a one-word title with an article, a short name.
+            ("Beacon on the Bay by Coastline", vec![song("Beacon", "Coastline")]),
+            ("The Night by North Seas", vec![song("Night", "North Sea")]),
+            ("Harbor Light by Lee", vec![song("Harbor Light", "Leo")]),
+            // Versions nobody asked for, and versions somebody did ask for.
+            ("Harbor Light by Silver Valey", vec![song("Harbor Light (Live)", "Silver Valley")]),
+            ("Harbor Light by Silver Valey", vec![song("Harbor Light", "Silver Valley Karaoke")]),
+            ("Harbor Light by Silver Valey live", vec![song("Harbor Light", "Silver Valley")]),
+            // Duets keep their credit boundaries.
+            ("Harbor Light by Amber and Lee", vec![song("Harbor Light", "Amber Lee")]),
+            ("Harbor Light by Amber Lees", vec![song("Harbor Light", "Amber & Lee")]),
+            ("פרח בר של גל וטל", vec![song("פרח בר", "גל טל")]),
+            // "by" names a performer. It never turns the request into a title.
+            ("Harbor by Silver Valley", vec![song("Harbor by Silver Valley", "Another Band")]),
+            ("Harbor Light Silver Valley", vec![song("Harbor Light", "Silver Valey")]),
+        ] {
+            assert_eq!(misheard(query, rows), None, "{query}");
+        }
+    }
+
+    #[test]
     fn full_credits_in_a_title_cannot_replace_a_different_performer() {
         for (q, title, artist) in [
             ("Harbor by Coastline", "Harbor", "Coastline"),
             ("אור ירוק של קו החוף", "אור ירוק", "קו החוף"),
             ("Маяк группы Север", "Маяк", "Север"),
         ] {
-            assert_only_recording(q, &song(title, artist), &song(q, "Another Band"));
+            let wrong = song(q, "Another Band");
+            assert_only_recording(q, &song(title, artist), &wrong);
+            assert_eq!(misheard(q, vec![wrong]), None, "misheard: {q}");
         }
     }
 

@@ -10120,9 +10120,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
 
                     if let Some(loc) = location {
                         let unit_pref = c.settings.get().weather_fahrenheit;
-                        let (place, snap) = crate::weather::fetch_weather_for_place(&loc, unit_pref)
-                            .await
-                            .map_err(tool_err)?;
+                        let home = c.weather.home_coordinates();
+                        let (place, snap) =
+                            crate::weather::fetch_weather_for_place(&loc, unit_pref, home)
+                                .await
+                                .map_err(tool_err)?;
                         if open {
                             c.weather.set_presented_snapshot(Some(snap.clone()));
                             c.settings.set_active_app("weather").map_err(tool_err)?;
@@ -10193,9 +10195,11 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
 
                     if let Some(loc) = location {
                         let unit_pref = c.settings.get().weather_fahrenheit;
-                        let (place, snap) = crate::weather::fetch_weather_for_place(&loc, unit_pref)
-                            .await
-                            .map_err(tool_err)?;
+                        let home = c.weather.home_coordinates();
+                        let (place, snap) =
+                            crate::weather::fetch_weather_for_place(&loc, unit_pref, home)
+                                .await
+                                .map_err(tool_err)?;
                         c.weather.set_presented_snapshot(Some(snap.clone()));
                         c.settings.set_active_app("weather").map_err(tool_err)?;
                         return Ok(json!({
@@ -10273,7 +10277,8 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         }));
                     }
 
-                    let (place, snap) = crate::weather::fetch_weather_for_place(loc, None)
+                    let home = c.weather.home_coordinates();
+                    let (place, snap) = crate::weather::fetch_weather_for_place(loc, None, home)
                         .await
                         .map_err(tool_err)?;
                     let use_f = snap.unit == "°F";

@@ -526,7 +526,8 @@ pub fn merge_flock_update(
     state_dir: &Path,
     update: &AiAuthFlockUpdate,
 ) -> Result<FlockMergeOutcome, String> {
-    with_ai_auth_transaction(state_dir, |store| {
+    let mut xai_oauth_disconnected = false;
+    let outcome = with_ai_auth_transaction(state_dir, |store| {
         let mut applied_providers = 0usize;
         let mut voice_prefs_updated = false;
         let mut saw_strictly_older = false;
@@ -599,6 +600,9 @@ pub fn merge_flock_update(
                     }
                     Some(cur) if t_rev == cur => {}
                     _ => {
+                        if provider_id == "xai_oauth" {
+                            xai_oauth_disconnected = true;
+                        }
                         store.providers.remove(provider_id);
                         store
                             .tombstones
@@ -627,6 +631,9 @@ pub fn merge_flock_update(
                 if !update.providers.contains_key(&provider_id) {
                     let local_rev = store.effective_provider_revision(&provider_id);
                     if local_rev.is_none_or(|cur| update.revision > *cur) {
+                        if provider_id == "xai_oauth" {
+                            xai_oauth_disconnected = true;
+                        }
                         store.providers.remove(&provider_id);
                         store
                             .tombstones
@@ -707,7 +714,11 @@ pub fn merge_flock_update(
         } else {
             Ok((false, FlockMergeOutcome::AlreadyCurrent))
         }
-    })
+    })?;
+    if xai_oauth_disconnected {
+        crate::voice_xai_grok::clear_cached_xai_client_secret();
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

@@ -244,6 +244,7 @@ impl ChainedVisualProvider {
             | "direct-url"
             | "visual-critic"
             | "pexels"
+            | "openverse-images"
             | "brave-images" => account,
             _ => "other",
         };
@@ -541,8 +542,14 @@ impl ChainedVisualProvider {
         {
             return Err(WebPhotoFailure::CriticFailed(reason));
         }
+        // Catalogs match on a subject, not a sentence. The critic still judges the full brief.
+        let subject = web_photo::web_photo_subject(query);
+        // INVARIANT: shortening can join words the brief kept apart, so check the result again.
+        if !web_photo::is_visual_metadata_family_safe(&subject) {
+            return Err(WebPhotoFailure::PolicyBlocked);
+        }
         let hint = MediaFetchHint {
-            search_query: Some(query.to_owned()),
+            search_query: Some(subject.clone()),
             web_photo_search: true,
             blocked_pii_names: blocked_pii_names.to_vec(),
             ..Default::default()
@@ -590,7 +597,7 @@ impl ChainedVisualProvider {
             }
             let attempt_started = Instant::now();
             let result = provider
-                .fetch_visual_planned(query, None, &hint, cancelled)
+                .fetch_visual_planned(&subject, None, &hint, cancelled)
                 .await
                 .map_err(|err| SoundCreateFailure::visual(&err));
             if let Err(reason) = result {

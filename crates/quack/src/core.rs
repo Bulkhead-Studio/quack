@@ -225,6 +225,15 @@ pub enum CoreEvent {
     /// Project Quack multi-turn voice: resume listening cleanly after a turn or Sound Pack
     /// completes, starting the follow-up idle timeout (~10 s).
     QuackVoiceResumeListening,
+    /// Project Quack multi-turn voice: the model ruled an utterance out as side talk. Listen on
+    /// for the rest of the follow-up window it arrived in. `at` is when that happened, or `None`
+    /// when the previous reply was still playing and its window has yet to open.
+    QuackVoiceSideTalkIgnored {
+        session_turn_id: u64,
+        turn_id: u64,
+        dismissals: u32,
+        at: Option<Instant>,
+    },
     /// The provider interrupted playback. Retire any Sound Pack before listening again.
     QuackVoiceInterrupted,
     /// Monotonic barge-in VAD telemetry window epoch (`0` closes the window; `>= 1` binds
@@ -1719,6 +1728,8 @@ impl quack_agent::AlarmToolBackend for CoreAlarmBackend {
 
 const PAUSED_LISTENING_RECOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const THINKING_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// What is left to speak in when a follow-up window ran out during side talk.
+const SIDE_TALK_GRACE: Duration = Duration::from_secs(4);
 /// Onset grace window before arming offline `"Stop"` during AirPlay/Music/YouTube so AEC3 settles
 /// on speaker startup transients without false-dropping the media session.
 const EXTERNAL_MEDIA_STOP_GRACE: Duration = Duration::from_millis(1_500);
@@ -2238,6 +2249,43 @@ impl Core {
                     self.pcm24k_dropout_retried = false;
                     self.mic_pause_started_at = None;
                     self.resume_quack_listening(false);
+                }
+            }
+            CoreEvent::QuackVoiceSideTalkIgnored {
+                session_turn_id,
+                turn_id,
+                dismissals,
+                at,
+            } => {
+                if !self
+                    .quack_voice
+                    .as_ref()
+                    .is_some_and(|handle| handle.turn_id() == session_turn_id)
+                {
+                    log::debug!(
+                        event = "quack_voice_side_talk_stale_ignored",
+                        session_turn_id = session_turn_id,
+                        turn_id = turn_id;
+                        "Ignoring stale QuackVoiceSideTalkIgnored for session {session_turn_id}"
+                    );
+                } else {
+                    self.barge_in_vad_epoch = 0;
+                    if !self.duplex.is_media_playing() {
+                        match at {
+                            Some(at) => self.resume_window_after_side_talk(at),
+                            None => self.resume_quack_listening(false),
+                        }
+                        let remaining = self.duplex.listen_deadline().map_or(Duration::ZERO, |end| {
+                            end.saturating_duration_since(Instant::now())
+                        });
+                        log::info!(
+                            event = "quack_voice_side_talk_ignored",
+                            turn_id = turn_id,
+                            dismissals = dismissals,
+                            remaining_ms = remaining.as_millis() as u64;
+                            "Ignored side talk and kept listening"
+                        );
+                    }
                 }
             }
             CoreEvent::QuackVoiceInterrupted => {
@@ -4260,9 +4308,47 @@ impl Core {
     /// Resume multi-turn Quack listening cleanly with the bounded follow-up window
     /// (`media_origin = false` -> 7 s calm conversational; `media_origin = true` -> 9 s post-sound).
     fn resume_quack_listening(&mut self, media_origin: bool) {
+        self.resume_quack_listening_from(Instant::now(), media_origin);
+    }
+
+    /// Return to the follow-up window that side talk arrived in, as it was before anyone spoke.
+    fn resume_window_after_side_talk(&mut self, at: Instant) {
+        self.resume_window_after_side_talk_at(at, Instant::now());
+    }
+
+    fn resume_window_after_side_talk_at(&mut self, at: Instant, now: Instant) {
+        // INVARIANT: side talk never renews the window, or a noisy room would keep the microphone
+        // open. Thinking remembers the window it came from until that passes its hard cap.
+        // Evaluate remaining time against `now` (delivery time) so a delayed synthetic completion
+        // never restores an already-expired deadline without granting `SIDE_TALK_GRACE`.
+        let now = now.max(at);
+        let _ = self.duplex.on_speech_resumed(now);
+        let (opened_at, media_origin) = match self.duplex.state() {
+            crate::duplex::DuplexState::Listening {
+                followup: true,
+                started_at,
+                media_origin,
+                ..
+            } => (Some(started_at), media_origin),
+            _ => (None, false),
+        };
+        let policy = self.duplex.policy();
+        let length = if media_origin {
+            policy.media_base
+        } else {
+            policy.conversation_base
+        };
+        let opened_at = opened_at
+            .filter(|opened| *opened + length > now)
+            .or_else(|| (now + SIDE_TALK_GRACE).checked_sub(length))
+            .unwrap_or(now);
+        self.resume_quack_listening_from(opened_at, media_origin);
+    }
+
+    fn resume_quack_listening_from(&mut self, opened_at: Instant, media_origin: bool) {
         self.mic_pause_started_at = None;
         self.wedged_retry_audio.clear();
-        self.duplex.resume_followup(Instant::now(), media_origin);
+        self.duplex.resume_followup(opened_at, media_origin);
         self.reset_vad_for_listening();
         self.listening_gate.reset();
         self.clear_followup_preroll();
@@ -12390,5 +12476,96 @@ mod tests {
         assert_eq!(core.phase, Phase::Speaking);
         assert!(core.duplex.is_media_playing());
         assert_eq!(core.d.mic.mode(), MicMode::Wake);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn side_talk_returns_to_its_own_window_and_a_spent_one_leaves_a_short_grace() {
+        let (_dir, mut core, _voice) = spawn_pcm_tap_core();
+        let session_turn_id = core.quack_voice.as_ref().unwrap().turn_id();
+        let policy = core.duplex.policy();
+        let second = Duration::from_secs(1);
+        let ignored = |sid, at| CoreEvent::QuackVoiceSideTalkIgnored {
+            session_turn_id: sid,
+            turn_id: sid,
+            dismissals: 1,
+            at,
+        };
+        for media_origin in [false, true] {
+            let (length, cap) = if media_origin {
+                (policy.media_base, policy.media_max)
+            } else {
+                (policy.conversation_base, policy.conversation_max)
+            };
+            // The window opened this long ago. The last two ran out while someone was speaking.
+            for age in [second, length + second, cap + second] {
+                for thinking in [true, false] {
+                    core.resume_quack_listening(media_origin);
+                    let opened = Instant::now() - age;
+                    core.duplex
+                        .set_listen_window_for_test(opened, opened + length);
+                    // The side talk itself slides the deadline, which must not survive it.
+                    core.handle(CoreEvent::QuackVoiceUserActivity);
+                    if thinking {
+                        core.handle(CoreEvent::QuackVoiceThinking);
+                        assert_eq!(core.phase, Phase::Thinking);
+                    }
+                    let before = Instant::now();
+                    core.handle(ignored(session_turn_id, Some(before)));
+                    let after = Instant::now();
+                    let deadline = core.duplex.listen_deadline().unwrap();
+                    if age < length {
+                        assert_eq!(
+                            deadline,
+                            opened + length,
+                            "media_origin={media_origin} age={age:?} thinking={thinking}"
+                        );
+                    } else {
+                        assert!(
+                            deadline >= before + SIDE_TALK_GRACE
+                                && deadline <= after + SIDE_TALK_GRACE,
+                            "media_origin={media_origin} age={age:?} thinking={thinking} deadline={deadline:?}"
+                        );
+                    }
+                    assert_eq!(core.phase, Phase::Listening);
+                    assert!(!core.duplex.is_followup_speech_confirmed());
+                }
+            }
+        }
+
+        // Delayed synthetic completion: 7 s window opens at t=0, dismissal arrives at t=6,
+        // delivery occurs at t=9 (past t=7) -> must grant SIDE_TALK_GRACE from t=9, not t=7.
+        core.resume_quack_listening(false);
+        let t0 = Instant::now() - Duration::from_secs(10);
+        let t6 = t0 + Duration::from_secs(6);
+        let t9 = t0 + Duration::from_secs(9);
+        core.duplex
+            .set_listen_window_for_test(t0, t0 + policy.conversation_base);
+        core.handle(CoreEvent::QuackVoiceThinking);
+        core.resume_window_after_side_talk_at(t6, t9);
+        assert_eq!(
+            core.duplex.listen_deadline(),
+            Some(t9 + SIDE_TALK_GRACE),
+            "delayed delivery past original expiry must grant full 4 s grace from delivery time"
+        );
+        assert_eq!(core.phase, Phase::Listening);
+
+        // Stale dismissal from a superseded session must never reset the active session's mic/gate.
+        core.handle(CoreEvent::QuackVoiceBargeInEpoch(77));
+        core.handle(CoreEvent::QuackVoiceThinking);
+        let saved_deadline = core.duplex.listen_deadline();
+        core.handle(ignored(session_turn_id.wrapping_add(999), Some(Instant::now())));
+        assert_eq!(core.phase, Phase::Thinking, "stale dismissal must not alter phase");
+        assert_eq!(core.barge_in_vad_epoch, 77, "stale dismissal must not clear barge-in epoch");
+        assert_eq!(core.duplex.listen_deadline(), saved_deadline);
+
+        // A reply that was still playing has yet to open its window, so that one is whole.
+        core.handle(ignored(session_turn_id, None));
+        let end = core.duplex.listen_deadline().unwrap();
+        assert!(end + second > Instant::now() + policy.conversation_base);
+        core.tick_at(end - second);
+        assert!(core.quack_voice.is_some());
+        core.tick_at(end);
+        assert!(core.quack_voice.is_none(), "silence must still end the conversation");
     }
 }

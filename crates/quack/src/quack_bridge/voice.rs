@@ -515,6 +515,23 @@ fn deferred_not_addressed_response(already_replied: bool) -> Value {
     }
 }
 
+/// Side talk in a row that a conversation ignores. The next one ends it.
+const MAX_SIDE_TALK_DISMISSALS: u32 = 3;
+
+/// How long a provider may take to close the turn it was told to forget.
+const SIDE_TALK_TURN_COMPLETE_WAIT: Duration = Duration::from_secs(3);
+
+/// Silent on every transport, see `quack_agent::voice::is_silent_tool_response_payload`.
+fn ignored_side_talk_response() -> Value {
+    json!({
+        "ok": true,
+        "silent_ack": true,
+        "status": "side_talk_ignored",
+        "conversation_ended": false,
+        "instruction": "Stay silent. The conversation is still open."
+    })
+}
+
 /// How long the provider may take to start the words it was asked for a second time.
 const SOUND_REINTRODUCTION_WAIT: Duration = Duration::from_millis(2_000);
 
@@ -2865,6 +2882,7 @@ impl QuackApplianceController {
         let git_sha = resolve_runtime_git_sha();
         let history_path = self.state_dir.join("conversations.json");
         let provider_cooldowns_bg = Arc::clone(&self.voice_provider_cooldowns);
+        let grok_standby_bg = self.grok_standby.clone();
         let has_native_youtube_player = self.youtube_player.lock().unwrap().is_some();
 
         let runtime = Arc::clone(&self.runtime);
@@ -3626,6 +3644,7 @@ impl QuackApplianceController {
                             xai_opts.broker_from_owner =
                                 Some(runtime.ctx.family_link.build_xai_flock_refresh_hook());
                             xai_opts.on_rotated_broadcast = Some(make_flock_broadcast());
+                            xai_opts.standby = Some(grok_standby_bg.clone());
                             let res = tokio::select! {
                                 r = quack_agent::GrokRealtimeVoiceSession::connect_from_state_dir(
                                     &state_dir_bg,
@@ -4192,6 +4211,13 @@ impl QuackApplianceController {
             let mut turn_self_echo_ratio: f32 = 0.0;
             let mut self_echo_suppressed_in_turn = false;
             let mut completed_confirmed_turns_in_session: u32 = 0;
+            // The provider turn the model ruled out as side talk, and when it did.
+            let mut side_talk: Option<(u64, Instant)> = None;
+            let mut side_talk_dismissals: u32 = 0;
+            let mut deferred_voice_event: Option<VoiceEvent> = None;
+            let mut side_talk_superseded_by_speech = false;
+            let mut ignore_next_stale_side_talk_turn_complete = false;
+            let mut stale_side_talk_tail_fence = false;
             let mut reply_language = TurnReplyLanguage::default();
             let mut last_session_reply_lang: Option<String> = None;
             let mut opening_guard = OpeningResponseAudioGuard::default();
@@ -4291,6 +4317,7 @@ impl QuackApplianceController {
             let mut native_revision_cap: Option<tokio::time::Instant> = None;
             let mut last_input_transcript_at: Option<tokio::time::Instant> = None;
             let mut word_game = quack_agent::voice::spoken::WordGame::default();
+            let mut word_game_before_turn: Option<quack_agent::voice::spoken::WordGame> = None;
             let mut activity_input = quack_agent::voice::activity::ActivityInput::default();
             let mut activity_completed_locally = false;
             #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4591,6 +4618,94 @@ impl QuackApplianceController {
                         }
                     }};
                 }
+                // INVARIANT: only this decides whether `conversation_end(not_addressed)` hangs up.
+                // Once a request was answered it costs the one utterance, because chatter over a
+                // sound must not end the game. A false wake still closes at once.
+                macro_rules! finish_not_addressed {
+                    ($calls:expr) => {{
+                        let calls: Vec<PendingNotAddressedCall> = $calls;
+                        pending_not_addressed_captions.clear();
+                        pending_not_addressed_audio.clear();
+                        let repeated = side_talk.is_some_and(|(turn, _)| turn == provider_turn);
+                        let keep_listening = timer.trace.trigger.as_deref() == Some("followup")
+                            && completed_confirmed_turns_in_session > 0
+                            && (repeated || side_talk_dismissals < MAX_SIDE_TALK_DISMISSALS)
+                            && !runtime.ctx.is_conversation_ended(turn_id);
+                        for call in calls {
+                            // WHY: running `conversation.end` would mark the whole conversation
+                            // ended, so an ignored utterance only gets a silent receipt.
+                            let output = if keep_listening {
+                                ignored_side_talk_response()
+                            } else {
+                                let res = runtime
+                                    .invoke_for_voice(
+                                        &memory_request,
+                                        &call.wire_name,
+                                        call.arguments,
+                                    )
+                                    .await;
+                                timer
+                                    .trace
+                                    .tools
+                                    .push(runtime.voice_tool_trace(&res, call.started_ms));
+                                res.output
+                            };
+                            if !cancel_bg.load(Ordering::Acquire)
+                                && runtime.ctx.sessions.is_turn_current(turn_id)
+                            {
+                                send_response!(&call.call_id, &call.wire_name, output);
+                            }
+                        }
+                        if !keep_listening {
+                            preserve_resume_bg.store(true, Ordering::Release);
+                            not_addressed_closed = true;
+                            abort_playback = true;
+                            pill_bridge.clear();
+                            abort_active_voice_playback(
+                                &mut audio_drain_task,
+                                &mut audio_drain_rx,
+                                &mut audio_feeder,
+                                &stream_bg,
+                            );
+                            break 'live;
+                        }
+                        // From here the turn finishes like any silent tool result: muted, at the
+                        // provider's `TurnComplete`, which resets it for the next utterance.
+                        if !repeated {
+                            side_talk = Some((provider_turn, Instant::now()));
+                            side_talk_dismissals += 1;
+                        }
+                        if let Some(previous) = word_game_before_turn.take() {
+                            word_game = previous;
+                        }
+                        provider_responded_in_turn = true;
+                        thinking_from_provisional_eos = false;
+                        // The introduction of a recording that just became ready is not a reply
+                        // to the side talk.
+                        if pending_sound.is_none() {
+                            suppress_post_tool_chime_audio = true;
+                            post_tool_output_suppressed = true;
+                            // Only the feeder can hold words from this turn. A drain is the
+                            // previous answer, which may finish.
+                            if audio_feeder.is_some() {
+                                abort_active_voice_playback(
+                                    &mut audio_drain_task,
+                                    &mut audio_drain_rx,
+                                    &mut audio_feeder,
+                                    &stream_bg,
+                                );
+                                speaking_notified = false;
+                            }
+                        }
+                        if !answer.is_empty() {
+                            answer.clear();
+                            dialogue(DialogueUpdate::Answer(String::new()));
+                        }
+                        pending_sound_release_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + SIDE_TALK_TURN_COMPLETE_WAIT
+                        });
+                    }};
+                }
                 macro_rules! settle_pending_not_addressed_if_ready {
                     () => {
                         let pending_na_ids: Vec<&str> = pending_not_addressed_calls
@@ -4614,42 +4729,20 @@ impl QuackApplianceController {
                                 if already_replied {
                                     mute_repeated_reply!();
                                 }
-                                for call in pending {
-                                    send_response!(
-                                        &call.call_id,
-                                        &call.wire_name,
-                                        deferred_not_addressed_response(already_replied),
-                                    );
+                                if !cancel_bg.load(Ordering::Acquire)
+                                    && runtime.ctx.sessions.is_turn_current(turn_id)
+                                {
+                                    for call in pending {
+                                        send_response!(
+                                            &call.call_id,
+                                            &call.wire_name,
+                                            deferred_not_addressed_response(already_replied),
+                                        );
+                                    }
                                 }
                                 replay_deferred_reply!();
                             } else {
-                                pending_not_addressed_captions.clear();
-                                pending_not_addressed_audio.clear();
-                                for call in pending {
-                                    let res = runtime
-                                        .invoke_for_voice(
-                                            &memory_request,
-                                            &call.wire_name,
-                                            call.arguments,
-                                        )
-                                        .await;
-                                    timer
-                                        .trace
-                                        .tools
-                                        .push(runtime.voice_tool_trace(&res, call.started_ms));
-                                    send_response!(&call.call_id, &call.wire_name, res.output);
-                                }
-                                preserve_resume_bg.store(true, Ordering::Release);
-                                not_addressed_closed = true;
-                                abort_playback = true;
-                                pill_bridge.clear();
-                                abort_active_voice_playback(
-                                    &mut audio_drain_task,
-                                    &mut audio_drain_rx,
-                                    &mut audio_feeder,
-                                    &stream_bg,
-                                );
-                                break 'live;
+                                finish_not_addressed!(pending);
                             }
                         }
                     };
@@ -4667,6 +4760,7 @@ impl QuackApplianceController {
                 let quoted = word_game.awaiting_cue()
                     || (!heard.is_empty() && !finalized_input
                         && quack_agent::voice::spoken::WordGame::setup_prefix(&heard));
+                let side_talk_open = side_talk.is_some_and(|(turn, _)| turn == provider_turn);
                 let awaiting_words = (session.requires_transcribed_input() || activity_input.presented() || quoted
                     || after_display == AfterDisplay::WaitingForWords)
                     && !(((admission == Admission::NativeRequest || admission.is_local())
@@ -4675,8 +4769,32 @@ impl QuackApplianceController {
                         || (admission.allows_reply() && saw_user_input_transcript && finalized_input))
                     && !proactive_prompt_sent_in_turn
                     && !awaiting_unvoiced_tool_rotation_reply;
+                let sound_handoff = sound_post_turn_fence && voice_sound_owning_speaker(
+                    &runtime, pending_sound, draining_sound, &sound_boundary, voice_sound,
+                );
+                // An interrupt can race response.created or be a no-op on
+                // this transport. The retired response must never enter the
+                // next user's recognition queue, even after a long clue.
+                let display_tail = after_display == AfterDisplay::RetiringReply && !saw_user_input_transcript
+                    && !proactive_prompt_sent_in_turn && admission != Admission::NativeRequest;
+                let allow_followup_side_talk_bypass =
+                    timer.trace.trigger.as_deref() == Some("followup")
+                        && completed_confirmed_turns_in_session > 0
+                        && !display_tail
+                        && pending_recognition.close_after_playback.is_none()
+                        && !(sound_handoff && !saw_user_input_transcript)
+                        && !runtime.ctx.is_conversation_ended(turn_id);
+                let is_not_addressed_tool_call = |ev: &VoiceEvent| {
+                    matches!(
+                        ev,
+                        VoiceEvent::ToolCall { name, arguments, .. }
+                            if (name == "conversation_end" || name == "conversation.end")
+                                && arguments.get("reason").and_then(Value::as_str) == Some("not_addressed")
+                    )
+                };
                 let recognition_deadline = pending_recognition.deadline();
                 let turn_idle = recognition_deadline.is_none() && pending_recognition.events.is_empty()
+                    && deferred_voice_event.is_none()
                     && heard.trim().is_empty()
                     && !provider_responded_in_turn
                     && !user_pcm_admitted_bg.load(Ordering::Acquire)
@@ -4711,6 +4829,7 @@ impl QuackApplianceController {
                     .then(|| post_tool_stray_fence.remaining(select_now))
                     .flatten()
                     .map(|rem| tokio::time::Instant::now() + rem);
+                let mut bypassed_aside_side_talk = false;
                 let action = if local_barge_in_bg.load(Ordering::Acquire) {
                     LoopAction::LocalBargeIn
                 } else if std::mem::take(&mut activity_completed_locally) {
@@ -4721,7 +4840,17 @@ impl QuackApplianceController {
                 } else if turn_complete_pending && in_flight_tools.is_empty() {
                     turn_complete_pending = false;
                     LoopAction::PlaybackComplete
+                } else if allow_followup_side_talk_bypass
+                    && matches!(admission, Admission::Aside | Admission::Noise)
+                    && let Some(pos) = pending_recognition.events.iter().position(is_not_addressed_tool_call)
+                {
+                    let ev = pending_recognition.events.remove(pos).unwrap();
+                    pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
+                    bypassed_aside_side_talk = true;
+                    LoopAction::Voice(Ok(Some(ev)))
                 } else if !awaiting_words && let Some(ev) = pending_recognition.pop(&mut timer.trace, session.as_ref()).await {
+                    LoopAction::Voice(Ok(Some(ev)))
+                } else if let Some(ev) = deferred_voice_event.take() {
                     LoopAction::Voice(Ok(Some(ev)))
                 } else if screen_sync_ready_except_fence && !stray_fence_still_active {
                     LoopAction::ScreenSyncReady
@@ -4804,15 +4933,80 @@ impl QuackApplianceController {
                 if cancel_bg.load(Ordering::Acquire) || !runtime.ctx.sessions.is_turn_current(turn_id) {
                     break;
                 }
-                let sound_handoff = sound_post_turn_fence && voice_sound_owning_speaker(
-                    &runtime, pending_sound, draining_sound, &sound_boundary, voice_sound,
-                );
-                // An interrupt can race response.created or be a no-op on
-                // this transport. The retired response must never enter the
-                // next user's recognition queue, even after a long clue.
-                let display_tail = after_display == AfterDisplay::RetiringReply && !saw_user_input_transcript
-                    && !proactive_prompt_sent_in_turn && admission != Admission::NativeRequest;
+                let active_stale_side_talk_tail = stale_side_talk_tail_fence
+                    && !proactive_prompt_sent_in_turn
+                    && !saw_user_input_transcript
+                    && !has_local_speech_or_eos(&timer, turn_origin_ms_since_session);
                 let action = match action {
+                    // Absorb one delayed original `TurnComplete` from an uncompleted
+                    // side-talk turn that was already rotated by synthetic completion
+                    // before any response events for the new turn arrived.
+                    LoopAction::Voice(Ok(Some(VoiceEvent::TurnComplete)))
+                        if ignore_next_stale_side_talk_turn_complete
+                            && !provider_responded_in_turn
+                            && in_flight_tools.is_empty()
+                            && pending_recognition.events.is_empty() =>
+                    {
+                        ignore_next_stale_side_talk_turn_complete = false;
+                        stale_side_talk_tail_fence = false;
+                        continue;
+                    }
+                    // After the 3 s synthetic completion rotated an uncompleted side-talk
+                    // turn with no fresh speech yet, drop any late stray output or reject
+                    // any late stray tool call from that uncompleted turn without executing it.
+                    LoopAction::Voice(Ok(Some(ev @ (VoiceEvent::AudioPcm24k(_)
+                        | VoiceEvent::OutputTranscript(_) | VoiceEvent::ToolSpeechBlocked))))
+                        if active_stale_side_talk_tail =>
+                    {
+                        if matches!(ev, VoiceEvent::AudioPcm24k(_)) {
+                            timer.trace.suppressed_audio_chunks =
+                                timer.trace.suppressed_audio_chunks.saturating_add(1);
+                        }
+                        continue;
+                    }
+                    LoopAction::Voice(Ok(Some(VoiceEvent::ToolCall { call_id, name, .. })))
+                        if active_stale_side_talk_tail =>
+                    {
+                        send_response!(&call_id, &name, ignored_side_talk_response());
+                        continue;
+                    }
+                    // On a dismissed side-talk turn, restrict bypassing recognition gating
+                    // strictly to dismissal settlement, completion, and silent tail drops —
+                    // never allow unaddressed domain tool calls to bypass admission.
+                    LoopAction::Voice(Ok(Some(VoiceEvent::TurnComplete))) if side_talk_open => {
+                        LoopAction::Voice(Ok(Some(VoiceEvent::TurnComplete)))
+                    }
+                    LoopAction::Voice(Ok(Some(ev @ (VoiceEvent::AudioPcm24k(_)
+                        | VoiceEvent::OutputTranscript(_) | VoiceEvent::ToolSpeechBlocked))))
+                        if side_talk_open && awaiting_words && pending_sound.is_none() =>
+                    {
+                        if matches!(ev, VoiceEvent::AudioPcm24k(_)) {
+                            timer.trace.suppressed_audio_chunks =
+                                timer.trace.suppressed_audio_chunks.saturating_add(1);
+                        }
+                        continue;
+                    }
+                    LoopAction::Voice(Ok(Some(ev)))
+                        if bypassed_aside_side_talk
+                            || (allow_followup_side_talk_bypass
+                                && matches!(admission, Admission::Aside | Admission::Noise)
+                                && is_not_addressed_tool_call(&ev))
+                            || (side_talk_open && is_not_addressed_tool_call(&ev)) =>
+                    {
+                        if !bypassed_aside_side_talk
+                            && matches!(admission, Admission::Aside | Admission::Noise)
+                        {
+                            pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
+                            bypassed_aside_side_talk = true;
+                        }
+                        LoopAction::Voice(Ok(Some(ev)))
+                    }
+                    LoopAction::Voice(Ok(Some(VoiceEvent::ToolCall { call_id, name, .. })))
+                        if side_talk_open && awaiting_words =>
+                    {
+                        send_response!(&call_id, &name, ignored_side_talk_response());
+                        continue;
+                    }
                     // A local endpoint permits a read, never speculative audio.
                     // Do not queue it for release under a later correction.
                     LoopAction::Voice(Ok(Some(ev @ (VoiceEvent::AudioPcm24k(_) | VoiceEvent::OutputTranscript(_)
@@ -4857,6 +5051,9 @@ impl QuackApplianceController {
                         }
                         if saw_user_input_transcript && !finalized_input && !self_echo_suppressed_in_turn {
                             pending_recognition.note_partial_words();
+                        }
+                        if !matches!(ev, VoiceEvent::TurnComplete) {
+                            ignore_next_stale_side_talk_turn_complete = false;
                         }
                         if pending_recognition.hold(ev) {
                             continue;
@@ -5154,6 +5351,9 @@ impl QuackApplianceController {
                         }
                         restart_confirmation_requested = false;
                         thinking_notified = std::mem::take(&mut next_input_complete);
+                        // This can be the end of the reply before it, with its own turn still open.
+                        let ignored_side_talk =
+                            side_talk.take_if(|(turn, _)| *turn != provider_turn);
                         let close_now = pending_turn_closure.take()
                             == Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession)
                             && close_on_terminal_turn
@@ -5200,8 +5400,23 @@ impl QuackApplianceController {
                             );
                             break;
                         } else if !go_away_received {
-                            let _ = core_tx.send(CoreEvent::QuackVoiceBargeInEpoch(0));
-                            let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                            match ignored_side_talk {
+                                Some((_, at)) => {
+                                    // `QuackVoiceSideTalkIgnored` resets `barge_in_vad_epoch`
+                                    // inside its `session_turn_id` fence in `Core`, so a stale
+                                    // worker can never clear a newer session's epoch.
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceSideTalkIgnored {
+                                        session_turn_id: initial_turn_id,
+                                        turn_id,
+                                        dismissals: side_talk_dismissals,
+                                        at: (!had_assistant_playback).then_some(at),
+                                    });
+                                }
+                                None => {
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceBargeInEpoch(0));
+                                    let _ = core_tx.send(CoreEvent::QuackVoiceResumeListening);
+                                }
+                            }
                             if thinking_notified {
                                 begin_current_turn_barge_in_window();
                                 let _ = core_tx.send(CoreEvent::QuackVoiceThinking);
@@ -5643,76 +5858,7 @@ impl QuackApplianceController {
                             ));
                             finalize_tool_batch!(flush_immediately);
                         }
-                        let pending_na_ids: Vec<&str> = pending_not_addressed_calls
-                            .iter()
-                            .map(|c| c.call_id.as_str())
-                            .collect();
-                        if in_flight_tools.is_empty()
-                            && !pending_not_addressed_calls.is_empty()
-                            && !session.has_pending_batch_siblings(&pending_na_ids)
-                        {
-                            let pending = std::mem::take(&mut pending_not_addressed_calls);
-                            if succeeded_domain_tool_in_turn {
-                                defer_end_until_reply = true;
-                                let already_replied = domain_reply_already_spoken(
-                                    in_flight_tools.is_empty(),
-                                    timer.trace.audio_chunks_post_tool,
-                                    timer.trace.audio_chunks_pre_tool,
-                                    speaking_notified,
-                                    pending_sound.is_some() || draining_sound.is_some(),
-                                );
-                                if already_replied {
-                                    mute_repeated_reply!();
-                                }
-                                if !cancel_bg.load(Ordering::Acquire)
-                                    && runtime.ctx.sessions.is_turn_current(turn_id)
-                                {
-                                    for call in pending {
-                                        send_response!(
-                                                &call.call_id,
-                                                &call.wire_name,
-                                                deferred_not_addressed_response(already_replied),
-                                            );
-                                    }
-                                }
-                                replay_deferred_reply!();
-                            } else {
-                                pending_not_addressed_captions.clear();
-                                pending_not_addressed_audio.clear();
-                                for call in pending {
-                                    let res = runtime
-                                        .invoke_for_voice(
-                                            &memory_request,
-                                            &call.wire_name,
-                                            call.arguments,
-                                        )
-                                        .await;
-                                    timer.trace.tools.push(
-                                        runtime.voice_tool_trace(&res, call.started_ms),
-                                    );
-                                    if !cancel_bg.load(Ordering::Acquire)
-                                        && runtime.ctx.sessions.is_turn_current(turn_id)
-                                    {
-                                        send_response!(
-                                                &call.call_id,
-                                                &call.wire_name,
-                                                res.output,
-                                            );
-                                    }
-                                }
-                                preserve_resume_bg.store(true, Ordering::Release);
-                                not_addressed_closed = true;
-                                abort_playback = true;
-                                pill_bridge.clear();
-                                abort_active_voice_playback(
-                                    &mut audio_drain_task,
-                                    &mut audio_drain_rx,
-                                    &mut audio_feeder,
-                                    &stream_bg,
-                                );
-                                break;
-                            }
-                        }
+                        settle_pending_not_addressed_if_ready!();
                         if runtime.ctx.is_conversation_ended(turn_id) {
                             let domain_tool_succeeded = succeeded_domain_tool_in_turn
                                 || turn_tool_outcomes.iter().any(|outcome| {
@@ -5753,14 +5899,21 @@ impl QuackApplianceController {
                     LoopAction::PendingSoundReleaseTimeout => {
                         pending_sound_release_deadline = None;
                         pending_sound_release_cap = None;
-                        if pending_sound.is_some()
-                            && in_flight_tools.is_empty()
-                            && audio_feeder.is_none()
-                            && audio_drain_rx.is_none()
-                            && stream_bg.lock().unwrap().is_none()
+                        let side_talk_open =
+                            side_talk.is_some_and(|(turn, _)| turn == provider_turn);
+                        if in_flight_tools.is_empty()
+                            && (side_talk_open
+                                || (pending_sound.is_some()
+                                    && audio_feeder.is_none()
+                                    && audio_drain_rx.is_none()
+                                    && stream_bg.lock().unwrap().is_none()))
                         {
                             // A silent provider can omit TurnComplete. Use the regular boundary
                             // to finish this request, release the pack and reset for follow-up.
+                            if side_talk_open {
+                                ignore_next_stale_side_talk_turn_complete = true;
+                                stale_side_talk_tail_fence = true;
+                            }
                             voice_event = Some(Ok(Some(VoiceEvent::TurnComplete)));
                         }
                     }
@@ -5772,7 +5925,51 @@ impl QuackApplianceController {
                     }
                     LoopAction::Voice(event) => voice_event = Some(event),
                 }
-                if let Some(event) = voice_event {
+                if let Some(mut event) = voice_event {
+                    // If the provider left a dismissed side-talk turn open (omitted
+                    // `TurnComplete`) and a new user utterance arrives before the 3 s
+                    // synthetic completion fires, close the dismissed turn first so its
+                    // suppression flags never swallow the new request.
+                    let has_speech_words = |text: &str| {
+                        quack_agent::sanitize_input_transcript(
+                            text,
+                            &runtime.ctx.locale().spoken_languages,
+                        )
+                        .is_some_and(|clean| clean.chars().any(char::is_alphanumeric))
+                    };
+                    let is_fresh_user_input = matches!(
+                        &event,
+                        Ok(Some(ev)) if match ev {
+                            VoiceEvent::InputSpeechStarted
+                            | VoiceEvent::InputDelegated
+                            | VoiceEvent::InputLocalLookup => true,
+                            VoiceEvent::InputTranscript(text) => has_speech_words(text),
+                            VoiceEvent::InputTranscriptComplete(Some(text)) => {
+                                has_speech_words(text)
+                                    && (finalized_input
+                                        || heard.trim().is_empty()
+                                        || !text.trim().eq_ignore_ascii_case(heard.trim()))
+                            }
+                            _ => false,
+                        }
+                    );
+                    if is_fresh_user_input {
+                        stale_side_talk_tail_fence = false;
+                    }
+                    let supersedes_open_side_talk = side_talk_open
+                        && in_flight_tools.is_empty()
+                        && pending_sound.is_none()
+                        && is_fresh_user_input;
+                    if supersedes_open_side_talk {
+                        if let Ok(Some(stashed)) = event {
+                            deferred_voice_event = Some(stashed);
+                        }
+                        side_talk_superseded_by_speech = true;
+                        ignore_next_stale_side_talk_turn_complete = true;
+                        pending_sound_release_deadline = None;
+                        pending_sound_release_cap = None;
+                        event = Ok(Some(VoiceEvent::TurnComplete));
+                    }
                     if after_display == AfterDisplay::RetiringReply {
                         let onset = match &event {
                             // A single server frame can finalize the words that opened
@@ -6305,6 +6502,7 @@ impl QuackApplianceController {
                                 );
                             }
                             if saw_user_input_transcript {
+                                word_game_before_turn.get_or_insert_with(|| word_game.clone());
                                 word_game.observe(&heard);
                             }
                             memory_request.set_final_input(&heard);
@@ -6374,6 +6572,7 @@ impl QuackApplianceController {
                             prefetcher.on_transcript_complete(&heard);
                         }
                         Ok(Some(event)) if event.spoken_caption_delta().is_some() => {
+                            ignore_next_stale_side_talk_turn_complete = false;
                             post_eos_response_deadline = None;
                             if !finalized_input {
                                 capture_bg.lock().unwrap().seal_before_input_final(
@@ -6550,6 +6749,7 @@ impl QuackApplianceController {
                             }
                         }
                         Ok(Some(VoiceEvent::AudioPcm24k(bytes))) => {
+                            ignore_next_stale_side_talk_turn_complete = false;
                             post_eos_response_deadline = None;
                             if !finalized_input {
                                 capture_bg.lock().unwrap().seal_before_input_final(
@@ -6699,6 +6899,7 @@ impl QuackApplianceController {
                             name,
                             mut arguments,
                         })) => {
+                            ignore_next_stale_side_talk_turn_complete = false;
                             post_eos_response_deadline = None;
                             mark_setup_ready();
                             if cancel_bg.load(Ordering::Acquire)
@@ -6936,8 +7137,9 @@ impl QuackApplianceController {
                                     .map(|c| c.call_id.as_str())
                                     .collect();
                                 check_ids.push(call_id.as_str());
-                                if !in_flight_tools.is_empty()
-                                    || session.has_pending_batch_siblings(&check_ids)
+                                if !bypassed_aside_side_talk
+                                    && (!in_flight_tools.is_empty()
+                                        || session.has_pending_batch_siblings(&check_ids))
                                 {
                                     // Wait for in-flight or queued sibling batch calls to finish
                                     // before deciding whether to defer or exit silently.
@@ -6949,39 +7151,24 @@ impl QuackApplianceController {
                                     });
                                     continue;
                                 }
-                                // No domain tool succeeded and no in-flight/batch siblings remain:
-                                // settle any buffered `not_addressed` batch siblings too, then exit silently.
-                                let mut to_close = std::mem::take(&mut pending_not_addressed_calls);
-                                to_close.push(PendingNotAddressedCall {
+                                // No domain tool succeeded and no in-flight/batch siblings remain
+                                // (or this was an un-admittable Aside/Noise dismissal): settle now.
+                                let mut settled = std::mem::take(&mut pending_not_addressed_calls);
+                                settled.push(PendingNotAddressedCall {
                                     call_id,
                                     wire_name: name,
                                     arguments,
                                     started_ms,
                                 });
-                                for call in to_close {
-                                    let res = runtime
-                                        .invoke_for_voice(
-                                            &memory_request,
-                                            &call.wire_name,
-                                            call.arguments,
-                                        )
-                                        .await;
-                                    timer.trace.tools.push(
-                                        runtime.voice_tool_trace(&res, call.started_ms),
-                                    );
-                                    send_response!(&call.call_id, &call.wire_name, res.output);
-                                }
-                                preserve_resume_bg.store(true, Ordering::Release);
-                                not_addressed_closed = true;
-                                abort_playback = true;
-                                pill_bridge.clear();
-                                abort_active_voice_playback(
-                                    &mut audio_drain_task,
-                                    &mut audio_drain_rx,
-                                    &mut audio_feeder,
-                                    &stream_bg,
-                                );
-                                break;
+                                finish_not_addressed!(settled);
+                                continue;
+                            }
+                            if side_talk_open {
+                                // A non-`not_addressed` tool arriving after this turn was already
+                                // dismissed as side talk (without fresh user speech rotating the
+                                // turn) must never clear `side_talk` or execute a domain action.
+                                send_response!(&call_id, &name, ignored_side_talk_response());
+                                continue;
                             }
                             if media_stop_succeeded_turn == Some(provider_turn)
                                 && is_superseded_by_media_stop(&canonical_tool, &canonical_args)
@@ -7146,6 +7333,7 @@ impl QuackApplianceController {
                             silent_ack_uttr_finalized = finalized_input;
                             pending_sound_release_deadline = None;
                             pending_sound_release_cap = None;
+                            side_talk = None;
                             let inactive_canvas_misfire = matches!(
                                 canonical_tool.as_str(),
                                 "canvas.interact" | "canvas.close"
@@ -7395,6 +7583,7 @@ impl QuackApplianceController {
                             );
                         }
                         Ok(Some(VoiceEvent::ToolSpeechBlocked)) => {
+                            ignore_next_stale_side_talk_turn_complete = false;
                             opening_guard.tool_speech.block();
                             opening_guard.suppress_as_meta_asr();
                             discard_tool_speech!();
@@ -7643,6 +7832,12 @@ impl QuackApplianceController {
                             pending_not_addressed_calls.clear();
                             pending_not_addressed_audio.clear();
                             pending_not_addressed_captions.clear();
+                            side_talk = None;
+                            side_talk_superseded_by_speech = false;
+                            ignore_next_stale_side_talk_turn_complete = false;
+                            stale_side_talk_tail_fence = false;
+                            deferred_voice_event = None;
+                            word_game_before_turn = None;
                             defer_end_until_reply = false;
                             turn_tool_outcomes.clear();
                             pill_bridge.clear();
@@ -7850,7 +8045,23 @@ impl QuackApplianceController {
                             pending_not_addressed_calls.clear();
                             pending_not_addressed_audio.clear();
                             pending_not_addressed_captions.clear();
-                            if turn_had_noise_misfire && !turn_had_succeeded_domain_tool {
+                            let turn_side_talk =
+                                side_talk.is_some_and(|(turn, _)| turn == provider_turn);
+                            let turn_side_talk_superseded =
+                                std::mem::take(&mut side_talk_superseded_by_speech);
+                            if turn_side_talk {
+                                pending_recognition.discard(&mut timer.trace, session.as_ref()).await;
+                                if let Some(previous) = word_game_before_turn.take() {
+                                    word_game = previous;
+                                }
+                            } else {
+                                stale_side_talk_tail_fence = false;
+                                word_game_before_turn = None;
+                            }
+                            if turn_had_noise_misfire
+                                && !turn_had_succeeded_domain_tool
+                                && !turn_side_talk
+                            {
                                 user_pcm_admitted_bg.store(false, Ordering::Release);
                                 preserve_resume_bg.store(true, Ordering::Release);
                                 not_addressed_closed = true;
@@ -7882,7 +8093,10 @@ impl QuackApplianceController {
                             // barge-in. Pair its late acknowledgement with this rotation.
                             local_barge_in_generation = local_display_complete.then_some(provider_turn);
                             admission = Admission::Pending;
-                            asked_a_question = answer.trim_end().ends_with('?');
+                            // Side talk leaves a question open for whoever it was asked.
+                            if !turn_side_talk {
+                                asked_a_question = answer.trim_end().ends_with('?');
+                            }
                             tool_loop_guard.reset();
                             native_revision_until = None;
                             native_revision_cap = None;
@@ -7947,7 +8161,8 @@ impl QuackApplianceController {
                             }
                             let delivered_audio = timer.trace.first_audio_ms.is_some();
                             let turn_post_tool_audio = timer.trace.audio_chunks_post_tool > 0;
-                            let turn_confirmable = !turn_self_echo_suppressed
+                            let turn_confirmable = !turn_side_talk
+                                && !turn_self_echo_suppressed
                                 && !meta_asr_suppressed_turn
                                 && !turn_had_noise_misfire
                                 && (turn_had_succeeded_domain_tool
@@ -7964,6 +8179,8 @@ impl QuackApplianceController {
                                     completed_confirmed_turns_in_session.saturating_add(1);
                                 completed_confirmed_turns_bg
                                     .store(completed_confirmed_turns_in_session, Ordering::Release);
+                                side_talk = None;
+                                side_talk_dismissals = 0;
                                 wake_outcome_bg.store(1, Ordering::Release);
                                 timer
                                     .trace
@@ -7974,6 +8191,8 @@ impl QuackApplianceController {
                                 "self_echo"
                             } else if unannounced {
                                 "error"
+                            } else if turn_side_talk {
+                                "not_addressed"
                             } else {
                                 "ok"
                             };
@@ -8078,7 +8297,10 @@ impl QuackApplianceController {
                             }
                             if std::mem::take(&mut defer_end_until_reply) {
                                 pending_turn_closure = Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
-                            } else if !runtime.ctx.conversation_ended_preserves_resume(turn_id) {
+                            } else if !turn_side_talk
+                                && !runtime.ctx.conversation_ended_preserves_resume(turn_id)
+                            {
+                                // An answer that still plays keeps its own closure over side talk.
                                 let classified = crate::duplex::classify_turn_closure(
                                     &turn_tool_outcomes,
                                 );
@@ -8098,7 +8320,7 @@ impl QuackApplianceController {
                                 (std::mem::take(&mut heard), std::mem::take(&mut answer));
                             let save_shared_history = memory_request.allows_shared_history();
                             memory_request.close_tools();
-                            if std::mem::take(&mut finalized_input) {
+                            if std::mem::take(&mut finalized_input) && !turn_side_talk {
                                 memory_request.finish(&heard);
                             } else {
                                 memory_request.cancel();
@@ -8110,7 +8332,9 @@ impl QuackApplianceController {
                                 CaptureWindow::WaitingForPlayback,
                             );
                             let locale = runtime.ctx.locale();
-                            if let Some(resolved) = reply_language.resolve(&heard, &locale) {
+                            if !turn_side_talk
+                                && let Some(resolved) = reply_language.resolve(&heard, &locale)
+                            {
                                 last_session_reply_lang = Some(resolved.to_string());
                             }
                             let committed_pill = std::mem::take(&mut last_turn_pill_text);
@@ -8139,7 +8363,7 @@ impl QuackApplianceController {
                                     }
                                 }
                             }
-                            if turn_self_echo_suppressed {
+                            if turn_self_echo_suppressed || turn_side_talk {
                                 dialogue(DialogueUpdate::Heard(String::new()));
                                 dialogue(DialogueUpdate::Answer(String::new()));
                             } else {
@@ -8159,6 +8383,9 @@ impl QuackApplianceController {
                                 break;
                             }
                             if audio_drain_rx.is_some() {
+                                if turn_side_talk_superseded {
+                                    side_talk = None;
+                                }
                                 draining_sound = pending_sound.take().or(draining_sound);
                                 if draining_sound.is_some() {
                                     let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);

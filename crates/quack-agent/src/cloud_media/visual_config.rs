@@ -145,6 +145,10 @@ impl ConfiguredVisuals {
             ..Default::default()
         };
         routes.providers.push((
+            "wikipedia",
+            Arc::new(HttpVisualProvider::wikipedia_default()?),
+        ));
+        routes.providers.push((
             "openverse-images",
             Arc::new(HttpVisualProvider::openverse_images_default()?),
         ));

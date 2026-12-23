@@ -24,7 +24,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -57,6 +57,11 @@ const CLIENT_SECRET_MIN_REMAINING: Duration = Duration::from_secs(45);
 const END_OF_TURN_SILENCE_MS: u32 = 380;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one silent connection stays ready after a conversation. Kitchen traces put more than
+/// half of all wakes within 30 s of the previous goodbye, each paying 1.6–4.6 s to reconnect.
+const STANDBY_TTL: Duration = Duration::from_secs(60);
+/// A standby that cannot confirm fresh instructions this fast is worse than a new connection.
+const STANDBY_ACK_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 /// Minimum 16 kHz mono PCM16 bytes (100 ms) required by Realtime `input_audio_buffer.commit`.
 const MIN_COMMIT_PCM16_BYTES: usize = 3_200;
@@ -166,6 +171,9 @@ pub struct XaiVoiceConnectOptions {
     pub setup_timeout: Duration,
     pub broker_from_owner: Option<XaiFlockRefreshHook>,
     pub on_rotated_broadcast: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Where this display keeps a ready connection between conversations. None by default, so
+    /// replays never leave a second live session behind.
+    pub standby: Option<GrokStandby>,
 }
 
 impl fmt::Debug for XaiVoiceConnectOptions {
@@ -176,6 +184,7 @@ impl fmt::Debug for XaiVoiceConnectOptions {
             .field("uplink_batch_ms", &self.uplink_batch_ms)
             .field("silence_duration_ms", &self.silence_duration_ms)
             .field("setup_timeout", &self.setup_timeout)
+            .field("standby", &self.standby.is_some())
             .finish()
     }
 }
@@ -190,6 +199,7 @@ impl Default for XaiVoiceConnectOptions {
             setup_timeout: SETUP_ACK_TIMEOUT,
             broker_from_owner: None,
             on_rotated_broadcast: None,
+            standby: None,
         }
     }
 }
@@ -297,15 +307,19 @@ impl ClientSecretCacheState {
     }
 
     fn finish_refill(&mut self, expected_generation: u64, entry: Option<CachedClientSecret>) {
-        self.in_flight = false;
         if self.generation == expected_generation {
+            self.in_flight = false;
             self.slot = entry;
         }
     }
 
+    /// Also releases the refill claim: a refill cut short never reports back, and one that still
+    /// does belongs to the old generation.
     fn clear(&mut self) {
-        self.slot = None;
-        self.generation = self.generation.wrapping_add(1);
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
     }
 }
 
@@ -333,32 +347,266 @@ fn take_cached_xai_client_secret(api_base: &str, token_hash: [u8; 32]) -> Option
         .take_fresh(api_base, token_hash, Instant::now())
 }
 
-/// Clear any process-cached ephemeral xAI realtime `client_secret` and prevent
-/// any in-flight background pre-mint from repopulating stale credentials.
-pub fn clear_cached_xai_client_secret() {
+fn xai_auth_epoch_watch() -> &'static tokio::sync::watch::Sender<u64> {
+    static EPOCH: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> =
+        std::sync::OnceLock::new();
+    EPOCH.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+fn current_xai_auth_epoch() -> u64 {
+    *xai_auth_epoch_watch().borrow()
+}
+
+async fn wait_for_xai_auth_epoch_change(
+    rx: &mut tokio::sync::watch::Receiver<u64>,
+    expected: u64,
+) {
+    while *rx.borrow_and_update() == expected {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn clear_cached_xai_client_secret_cache_only() {
     client_secret_cache().lock().unwrap().clear();
 }
 
-fn spawn_xai_client_secret_refill(api_base_url: String, access_token: String) {
+/// Clear any process-cached ephemeral xAI realtime `client_secret`, retire any
+/// active or queued standby connection for older credentials, and prevent any
+/// in-flight background pre-mint from repopulating stale credentials.
+pub fn clear_cached_xai_client_secret() {
+    xai_auth_epoch_watch().send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    clear_cached_xai_client_secret_cache_only();
+}
+
+/// What a finished conversation needs to prepare the next connection.
+#[derive(Clone)]
+struct StandbyPlan {
+    slot: GrokStandby,
+    api_base: String,
+    ws_url: String,
+    access_token: String,
+    token_hash: [u8; 32],
+    auth_epoch: u64,
+    session_update: String,
+    setup_timeout: Duration,
+}
+
+/// One idle connection, owned by the task that answers its keepalives.
+struct ReadySocket {
+    ws_url: String,
+    token_hash: [u8; 32],
+    auth_epoch: u64,
+    take: oneshot::Sender<oneshot::Sender<WsStream>>,
+}
+
+#[derive(Default)]
+struct StandbyState {
+    ready: Option<ReadySocket>,
+    generation: u64,
+}
+
+/// The connection a display keeps ready for [`STANDBY_TTL`] after a conversation.
+///
+/// INVARIANT: a standby has carried instructions but never microphone audio. The next wake sends
+/// its own `session.update` before anything else, so it can never act on the previous state.
+/// Another sign-in or model never matches the key, and dropping the slot closes the socket.
+#[derive(Clone, Default)]
+pub struct GrokStandby(Arc<std::sync::Mutex<StandbyState>>);
+
+impl GrokStandby {
+    /// Close whatever is ready. A connection still being prepared sees the new generation and
+    /// closes itself.
+    fn retire(&self) -> u64 {
+        let mut state = self.0.lock().unwrap();
+        state.ready = None;
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
+    }
+
+    fn offer(&self, generation: u64, ready: ReadySocket) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let current = state.generation == generation;
+        if current {
+            state.ready = Some(ready);
+        }
+        current
+    }
+
+    async fn take(&self, ws_url: &str, token_hash: [u8; 32], auth_epoch: u64) -> Option<WsStream> {
+        let ready = {
+            let mut state = self.0.lock().unwrap();
+            state.generation = state.generation.wrapping_add(1);
+            state.ready.take()?
+        };
+        if ready.ws_url != ws_url || ready.token_hash != token_hash || ready.auth_epoch != auth_epoch
+        {
+            return None;
+        }
+        let (reply, socket) = oneshot::channel();
+        ready.take.send(reply).ok()?;
+        socket.await.ok()
+    }
+}
+
+/// Answer keepalives until a wake takes the socket, auth signs out, or its time is up.
+async fn hold_grok_standby(
+    mut ws: WsStream,
+    mut taken: oneshot::Receiver<oneshot::Sender<WsStream>>,
+    ttl: Duration,
+    auth_epoch: u64,
+) {
+    let mut auth_rx = xai_auth_epoch_watch().subscribe();
+    if *auth_rx.borrow_and_update() != auth_epoch {
+        let _ = ws.close(None).await;
+        return;
+    }
+    let expiry = tokio::time::sleep(ttl);
+    tokio::pin!(expiry);
+    loop {
+        tokio::select! {
+            biased;
+            changed = auth_rx.changed() => {
+                if changed.is_err() || *auth_rx.borrow_and_update() != auth_epoch {
+                    let _ = ws.close(None).await;
+                    return;
+                }
+            }
+            request = &mut taken => {
+                let unclaimed = match request {
+                    Ok(reply) => reply.send(ws).err(),
+                    Err(_) => Some(ws), // retired: signed out, replaced or shutting down
+                };
+                if let Some(mut ws) = unclaimed {
+                    let _ = ws.close(None).await;
+                }
+                return;
+            }
+            _ = &mut expiry => {
+                let _ = ws.close(None).await;
+                return;
+            }
+            frame = ws.next() => match frame {
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+fn spawn_grok_standby(plan: StandbyPlan) {
+    let generation = plan.slot.retire();
+    if current_xai_auth_epoch() != plan.auth_epoch {
+        return;
+    }
+    let mut auth_rx = xai_auth_epoch_watch().subscribe();
+    tokio::spawn(async move {
+        if *auth_rx.borrow_and_update() != plan.auth_epoch {
+            return;
+        }
+        let prepared = async {
+            let secret = match take_cached_xai_client_secret(&plan.api_base, plan.token_hash) {
+                Some(secret) => secret,
+                None => mint_xai_client_secret(&plan.api_base, &plan.access_token).await?,
+            };
+            if current_xai_auth_epoch() != plan.auth_epoch {
+                return Err(XaiLiveError::AuthRefused {
+                    status: 401,
+                    detail: "xAI auth disconnected before standby connect".into(),
+                });
+            }
+            // The pre-minted secret still speeds up a wake that comes after the standby expired.
+            spawn_xai_client_secret_refill(
+                plan.api_base.clone(),
+                plan.access_token.clone(),
+                plan.auth_epoch,
+            );
+            let mut ws = open_grok_websocket(&plan.ws_url, &secret, plan.setup_timeout).await?;
+            configure_grok_session(&mut ws, plan.session_update, plan.setup_timeout).await?;
+            Ok::<_, XaiLiveError>(ws)
+        };
+        let prepared = tokio::select! {
+            biased;
+            _ = wait_for_xai_auth_epoch_change(&mut auth_rx, plan.auth_epoch) => return,
+            res = prepared => res,
+        };
+        let mut ws = match prepared {
+            Ok(ws) => ws,
+            Err(err) => {
+                log::debug!(event = "xai_grok_standby_unavailable", kind = err.kind_tag();
+                    "Could not prepare a standby Grok connection");
+                return;
+            }
+        };
+        if current_xai_auth_epoch() != plan.auth_epoch {
+            let _ = ws.close(None).await;
+            return;
+        }
+        let (take, taken) = oneshot::channel();
+        let ready = ReadySocket {
+            ws_url: plan.ws_url,
+            token_hash: plan.token_hash,
+            auth_epoch: plan.auth_epoch,
+            take,
+        };
+        if current_xai_auth_epoch() == plan.auth_epoch && plan.slot.offer(generation, ready) {
+            drop(plan.slot); // The display owns the slot. This task must not keep it alive.
+            hold_grok_standby(ws, taken, STANDBY_TTL, plan.auth_epoch).await;
+        } else {
+            let _ = ws.close(None).await;
+        }
+    });
+}
+
+fn spawn_xai_client_secret_refill(
+    api_base_url: String,
+    access_token: String,
+    expected_auth_epoch: u64,
+) {
+    if current_xai_auth_epoch() != expected_auth_epoch {
+        return;
+    }
     let Some(generation) = client_secret_cache().lock().unwrap().try_start_refill() else {
         return;
     };
+    let mut auth_rx = xai_auth_epoch_watch().subscribe();
     tokio::spawn(async move {
+        if *auth_rx.borrow_and_update() != expected_auth_epoch {
+            client_secret_cache()
+                .lock()
+                .unwrap()
+                .finish_refill(generation, None);
+            return;
+        }
         let norm_base = normalized_api_base(&api_base_url);
         let token_hash = token_sha256(&access_token);
         let started = Instant::now();
-        match mint_xai_client_secret(&norm_base, &access_token).await {
-            Ok(secret) => {
-                let entry = CachedClientSecret {
-                    api_base: norm_base,
-                    token_hash,
-                    secret,
-                    expires_at: started + Duration::from_secs(CLIENT_SECRET_TTL_SECS),
-                };
+        let minted = tokio::select! {
+            biased;
+            _ = wait_for_xai_auth_epoch_change(&mut auth_rx, expected_auth_epoch) => {
                 client_secret_cache()
                     .lock()
                     .unwrap()
-                    .finish_refill(generation, Some(entry));
+                    .finish_refill(generation, None);
+                return;
+            }
+            res = mint_xai_client_secret(&norm_base, &access_token) => res,
+        };
+        match minted {
+            Ok(secret) => {
+                let entry = (current_xai_auth_epoch() == expected_auth_epoch).then_some(
+                    CachedClientSecret {
+                        api_base: norm_base,
+                        token_hash,
+                        secret,
+                        expires_at: started + Duration::from_secs(CLIENT_SECRET_TTL_SECS),
+                    },
+                );
+                client_secret_cache()
+                    .lock()
+                    .unwrap()
+                    .finish_refill(generation, entry);
             }
             Err(err) => {
                 client_secret_cache()
@@ -1094,6 +1342,27 @@ struct GrokWsConnectTiming {
     echoed_turn_detection: Option<String>,
 }
 
+fn log_grok_connect(
+    timing: &GrokWsConnectTiming,
+    token_ms: u64,
+    mint_ms: u64,
+    mint_cache_hit: bool,
+    standby: bool,
+) {
+    let td_summary = timing.echoed_turn_detection.as_deref().unwrap_or("none");
+    log::info!(
+        event = "xai_grok_connect_timing",
+        standby = standby,
+        token_ms = token_ms,
+        mint_ms = mint_ms,
+        mint_cache_hit = mint_cache_hit,
+        ws_connect_ms = timing.ws_connect_ms,
+        session_update_ms = timing.session_update_ms,
+        echoed_turn_detection = td_summary;
+        "Grok Voice Realtime session connected (turn_detection={td_summary})"
+    );
+}
+
 async fn connect_grok_websocket(
     req: tokio_tungstenite::tungstenite::handshake::client::Request,
     timeout: Duration,
@@ -1172,6 +1441,99 @@ async fn connect_grok_websocket(
         })?
 }
 
+async fn open_grok_websocket(
+    ws_url: &str,
+    client_secret: &str,
+    timeout: Duration,
+) -> Result<WsStream, XaiLiveError> {
+    ensure_rustls_crypto_provider();
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| XaiLiveError::Transport(format!("invalid ws url: {e}")))?;
+    let proto = HeaderValue::from_str(&format!("xai-client-secret.{}", client_secret.trim()))
+        .map_err(|e| XaiLiveError::AuthRefused {
+            status: 400,
+            detail: format!("invalid client secret subprotocol: {e}"),
+        })?;
+    req.headers_mut().insert("sec-websocket-protocol", proto);
+    connect_grok_websocket(req, timeout).await
+}
+
+#[derive(Default)]
+struct GrokSessionSetup {
+    queued: VecDeque<VoiceEvent>,
+    seen_tools: HashSet<String>,
+    echoed_turn_detection: Option<String>,
+}
+
+/// Send `session.update` and wait for `session.updated` (mirrors Gemini Live `setupComplete`).
+async fn configure_grok_session(
+    ws: &mut WsStream,
+    session_update: String,
+    timeout: Duration,
+) -> Result<GrokSessionSetup, XaiLiveError> {
+    let mut setup = GrokSessionSetup::default();
+    let acknowledged = tokio::time::timeout(timeout, async {
+        ws.send(Message::Text(session_update.into()))
+            .await
+            .map_err(|e| XaiLiveError::Transport(format!("send session.update: {e}")))?;
+        let setup_tool_in_resp = AtomicBool::new(false);
+        while let Some(frame) = ws.next().await {
+            match frame {
+                Ok(Message::Text(text)) => {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&text)
+                        && parsed.get("type").and_then(Value::as_str) == Some("session.updated")
+                        && let Some(td) = parsed
+                            .pointer("/session/turn_detection")
+                            .or_else(|| parsed.pointer("/session/audio/input/turn_detection"))
+                    {
+                        setup.echoed_turn_detection = sanitize_turn_detection_summary(td);
+                    }
+                    let parsed_events = parse_grok_frame_with_state(
+                        &text,
+                        &mut setup.seen_tools,
+                        None,
+                        Some(&setup_tool_in_resp),
+                    );
+                    let mut ready = false;
+                    for ev in parsed_events {
+                        match ev {
+                            VoiceEvent::SessionReady => ready = true,
+                            VoiceEvent::Error(msg) => return Err(XaiLiveError::Protocol(msg)),
+                            other => setup.queued.push_back(other),
+                        }
+                    }
+                    if ready {
+                        return Ok(());
+                    }
+                }
+                Ok(Message::Close(frame)) => {
+                    return Err(XaiLiveError::Protocol(format!(
+                        "Grok WebSocket closed before session.updated: {frame:?}"
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(XaiLiveError::Transport(format!(
+                        "Grok WebSocket read error during setup: {e}"
+                    )));
+                }
+            }
+        }
+        Err(XaiLiveError::Transport(
+            "Grok WebSocket ended before session.updated".into(),
+        ))
+    })
+    .await;
+    match acknowledged {
+        Ok(result) => result.map(|()| setup),
+        Err(_) => Err(XaiLiveError::Transport(format!(
+            "timed out after {}ms waiting for Grok Voice session.updated",
+            timeout.as_millis()
+        ))),
+    }
+}
+
 async fn mint_xai_client_secret_with_refresh(
     state_dir: &Path,
     opts: &XaiVoiceConnectOptions,
@@ -1226,6 +1588,7 @@ pub struct GrokRealtimeVoiceSession {
     manual_vad: bool,
     audio_bytes_since_commit: AtomicUsize,
     closed: AtomicBool,
+    standby: Option<StandbyPlan>,
 }
 
 impl GrokRealtimeVoiceSession {
@@ -1242,6 +1605,7 @@ impl GrokRealtimeVoiceSession {
         if legacy_intro_cache.is_dir() {
             let _ = std::fs::remove_dir_all(&legacy_intro_cache);
         }
+        let auth_epoch = current_xai_auth_epoch();
         let token_started = Instant::now();
         let mut active_token = resolve_xai_access_token_with_flock(
             state_dir,
@@ -1255,6 +1619,33 @@ impl GrokRealtimeVoiceSession {
 
         let norm_base = normalized_api_base(&opts.api_base_url);
         let token_hash = token_sha256(&active_token.access_token);
+        let ws_url = realtime_ws_url(&opts.api_base_url, &cfg.model);
+        let plan = |access_token: &str| {
+            opts.standby.clone().map(|slot| StandbyPlan {
+                slot,
+                api_base: norm_base.clone(),
+                ws_url: ws_url.clone(),
+                access_token: access_token.to_owned(),
+                token_hash: token_sha256(access_token),
+                auth_epoch,
+                session_update: build_grok_session_update(&cfg, opts.silence_duration_ms)
+                    .to_string(),
+                setup_timeout: opts.setup_timeout,
+            })
+        };
+        if let Some(slot) = &opts.standby
+            && let Some(ws) = slot.take(&ws_url, token_hash, auth_epoch).await
+        {
+            match Self::start_on(ws, &cfg, &opts, 0, STANDBY_ACK_TIMEOUT).await {
+                Ok((mut session, timing)) => {
+                    session.standby = plan(&active_token.access_token);
+                    log_grok_connect(&timing, token_ms, 0, false, true);
+                    return Ok(session);
+                }
+                Err(err) => log::info!(event = "xai_grok_standby_rejected", kind = err.kind_tag();
+                    "Standby Grok connection failed; opening a new one"),
+            }
+        }
         let (secret, mut mint_cache_hit, mut mint_ms) =
             if let Some(cached) = take_cached_xai_client_secret(&norm_base, token_hash) {
                 (cached, true, 0u64)
@@ -1269,8 +1660,7 @@ impl GrokRealtimeVoiceSession {
                 (minted, false, ms)
             };
 
-        let ws_url = realtime_ws_url(&opts.api_base_url, &cfg.model);
-        let (session, timing) = match Self::connect_with_client_secret_inner(
+        let (mut session, timing) = match Self::connect_with_client_secret_inner(
             &ws_url,
             &secret,
             &cfg,
@@ -1283,7 +1673,7 @@ impl GrokRealtimeVoiceSession {
                 status: 401 | 403, ..
             }) if mint_cache_hit => {
                 // Cached secret was rejected during WS handshake: invalidate and retry once.
-                clear_cached_xai_client_secret();
+                clear_cached_xai_client_secret_cache_only();
                 mint_cache_hit = false;
                 let (fresh_secret, ms) = mint_xai_client_secret_with_refresh(
                     state_dir,
@@ -1304,21 +1694,14 @@ impl GrokRealtimeVoiceSession {
             Err(err) => return Err(err),
         };
 
-        // Refill the 1-slot ephemeral token cache in the background for the next wake
-        // (zero idle WebSockets — HTTP client_secret only).
-        spawn_xai_client_secret_refill(norm_base, active_token.access_token);
-
-        let td_summary = timing.echoed_turn_detection.as_deref().unwrap_or("none");
-        log::info!(
-            event = "xai_grok_connect_timing",
-            token_ms = token_ms,
-            mint_ms = mint_ms,
-            mint_cache_hit = mint_cache_hit,
-            ws_connect_ms = timing.ws_connect_ms,
-            session_update_ms = timing.session_update_ms,
-            echoed_turn_detection = td_summary;
-            "Grok Voice Realtime session connected (turn_detection={td_summary})"
+        session.standby = plan(&active_token.access_token);
+        // Refill the 1-slot ephemeral token cache in the background for a wake with no standby.
+        spawn_xai_client_secret_refill(
+            norm_base.clone(),
+            active_token.access_token,
+            auth_epoch,
         );
+        log_grok_connect(&timing, token_ms, mint_ms, mint_cache_hit, false);
         Ok(session)
     }
 
@@ -1341,121 +1724,59 @@ impl GrokRealtimeVoiceSession {
         cfg: &VoiceSessionConfig,
         opts: &XaiVoiceConnectOptions,
     ) -> Result<(Self, GrokWsConnectTiming), XaiLiveError> {
-        ensure_rustls_crypto_provider();
-        let mut req = ws_url
-            .into_client_request()
-            .map_err(|e| XaiLiveError::Transport(format!("invalid ws url: {e}")))?;
-        let proto = HeaderValue::from_str(&format!("xai-client-secret.{}", client_secret.trim()))
-            .map_err(|e| XaiLiveError::AuthRefused {
-                status: 400,
-                detail: format!("invalid client secret subprotocol: {e}"),
-            })?;
-        req.headers_mut().insert("sec-websocket-protocol", proto);
-
         let ws_started = Instant::now();
-        let ws_stream = connect_grok_websocket(req, opts.setup_timeout).await?;
+        let ws = open_grok_websocket(ws_url, client_secret, opts.setup_timeout).await?;
         let ws_connect_ms = ws_started.elapsed().as_millis() as u64;
+        Self::start_on(ws, cfg, opts, ws_connect_ms, opts.setup_timeout).await
+    }
 
-        let (mut sink, mut source) = ws_stream.split();
+    /// Configure an open socket for this conversation and take it over.
+    async fn start_on(
+        mut ws: WsStream,
+        cfg: &VoiceSessionConfig,
+        opts: &XaiVoiceConnectOptions,
+        ws_connect_ms: u64,
+        ack_timeout: Duration,
+    ) -> Result<(Self, GrokWsConnectTiming), XaiLiveError> {
         let update_started = Instant::now();
-        let update_frame = build_grok_session_update(cfg, opts.silence_duration_ms);
-        sink.send(Message::Text(update_frame.to_string().into()))
-            .await
-            .map_err(|e| XaiLiveError::Transport(format!("send session.update: {e}")))?;
-
-        // Gate connect() on `session.updated` (mirrors Gemini Live `setupComplete`).
-        let mut queued = VecDeque::new();
-        let mut seen_tools = HashSet::new();
-        let mut echoed_turn_detection: Option<String> = None;
-        let setup_res = tokio::time::timeout(opts.setup_timeout, async {
-            let setup_tool_in_resp = AtomicBool::new(false);
-            while let Some(frame) = source.next().await {
-                match frame {
-                    Ok(Message::Text(text)) => {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(&text)
-                            && parsed.get("type").and_then(Value::as_str) == Some("session.updated")
-                            && let Some(td) = parsed
-                                .pointer("/session/turn_detection")
-                                .or_else(|| parsed.pointer("/session/audio/input/turn_detection"))
-                        {
-                            echoed_turn_detection = sanitize_turn_detection_summary(td);
-                        }
-                        let parsed_events = parse_grok_frame_with_state(
-                            &text,
-                            &mut seen_tools,
-                            None,
-                            Some(&setup_tool_in_resp),
-                        );
-                        let mut ready = false;
-                        for ev in parsed_events {
-                            match ev {
-                                VoiceEvent::SessionReady => ready = true,
-                                VoiceEvent::Error(msg) => return Err(XaiLiveError::Protocol(msg)),
-                                other => queued.push_back(other),
-                            }
-                        }
-                        if ready {
-                            return Ok(());
-                        }
-                    }
-                    Ok(Message::Close(frame)) => {
-                        return Err(XaiLiveError::Protocol(format!(
-                            "Grok WebSocket closed before session.updated: {frame:?}"
-                        )));
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        return Err(XaiLiveError::Transport(format!(
-                            "Grok WebSocket read error during setup: {e}"
-                        )));
-                    }
-                }
-            }
-            Err(XaiLiveError::Transport(
-                "Grok WebSocket ended before session.updated".into(),
-            ))
-        })
-        .await;
-
+        let update = build_grok_session_update(cfg, opts.silence_duration_ms).to_string();
+        let GrokSessionSetup {
+            mut queued,
+            seen_tools,
+            echoed_turn_detection,
+        } = configure_grok_session(&mut ws, update, ack_timeout).await?;
         let session_update_ms = update_started.elapsed().as_millis() as u64;
-        match setup_res {
-            Ok(Ok(())) => {
-                // INVARIANT: Every `VoiceSession` MUST yield `VoiceEvent::SessionReady` on its
-                // first `next_event()` call after `connect()` returns so the voice bridge opens
-                // microphone PCM uplink immediately (otherwise all mic frames drop on full channel).
-                queued.push_front(VoiceEvent::SessionReady);
-                let batcher = PcmUplinkBatcher::new(opts.uplink_batch_ms);
-                let max_append_bytes = MAX_GROK_APPEND_PCM_BYTES.max(batcher.target_bytes());
-                Ok((
-                    Self {
-                        sink: Mutex::new(sink),
-                        source: Mutex::new(source),
-                        batcher: Mutex::new(batcher),
-                        max_append_bytes,
-                        pending_events: Mutex::new(queued),
-                        pending_notify: Notify::new(),
-                        seen_tool_calls: Mutex::new(seen_tools),
-                        tool_batch: std::sync::Mutex::new(GrokToolBatchState::default()),
-                        input_asr: std::sync::Mutex::new(GrokInputAsrState::default()),
-                        assistant_speaking: AtomicBool::new(false),
-                        tool_call_in_response: AtomicBool::new(false),
-                        manual_vad: cfg.manual_vad,
-                        audio_bytes_since_commit: AtomicUsize::new(0),
-                        closed: AtomicBool::new(false),
-                    },
-                    GrokWsConnectTiming {
-                        ws_connect_ms,
-                        session_update_ms,
-                        echoed_turn_detection,
-                    },
-                ))
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(XaiLiveError::Transport(format!(
-                "timed out after {}s waiting for Grok Voice session.updated",
-                opts.setup_timeout.as_secs()
-            ))),
-        }
+        let (sink, source) = ws.split();
+        // INVARIANT: Every `VoiceSession` MUST yield `VoiceEvent::SessionReady` on its
+        // first `next_event()` call after `connect()` returns so the voice bridge opens
+        // microphone PCM uplink immediately (otherwise all mic frames drop on full channel).
+        queued.push_front(VoiceEvent::SessionReady);
+        let batcher = PcmUplinkBatcher::new(opts.uplink_batch_ms);
+        let max_append_bytes = MAX_GROK_APPEND_PCM_BYTES.max(batcher.target_bytes());
+        Ok((
+            Self {
+                sink: Mutex::new(sink),
+                source: Mutex::new(source),
+                batcher: Mutex::new(batcher),
+                max_append_bytes,
+                pending_events: Mutex::new(queued),
+                pending_notify: Notify::new(),
+                seen_tool_calls: Mutex::new(seen_tools),
+                tool_batch: std::sync::Mutex::new(GrokToolBatchState::default()),
+                input_asr: std::sync::Mutex::new(GrokInputAsrState::default()),
+                assistant_speaking: AtomicBool::new(false),
+                tool_call_in_response: AtomicBool::new(false),
+                manual_vad: cfg.manual_vad,
+                audio_bytes_since_commit: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+                standby: None,
+            },
+            GrokWsConnectTiming {
+                ws_connect_ms,
+                session_update_ms,
+                echoed_turn_detection,
+            },
+        ))
     }
 
     fn can_commit_audio(&self, extra_buffered_bytes: usize) -> bool {
@@ -2947,8 +3268,14 @@ impl VoiceSession for GrokRealtimeVoiceSession {
 
     async fn close(&self) -> Result<(), String> {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            let mut sink = self.sink.lock().await;
-            let _ = sink.send(Message::Close(None)).await;
+            {
+                let mut sink = self.sink.lock().await;
+                let _ = sink.send(Message::Close(None)).await;
+            }
+            // Only a healthy conversation prepares the next one. A transport error set `closed`.
+            if let Some(plan) = self.standby.clone() {
+                spawn_grok_standby(plan);
+            }
         }
         Ok(())
     }
@@ -5927,11 +6254,438 @@ mod tests {
         assert_eq!(cache.take_fresh(base, hash_a, now), None);
     }
 
+    /// The client-secret cache is process-wide, so tests that connect from a state dir take turns.
+    static STATE_DIR_CONNECTS: Mutex<()> = Mutex::const_new(());
+
+    /// Mints a secret for every POST and acknowledges every `session.update`. Returns the API base
+    /// and the text frames each connection received, in the order the connections were opened.
+    async fn standby_loopback() -> (String, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let sessions: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Default::default();
+        let log = Arc::clone(&sessions);
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut prefix = [0u8; 4];
+                    if tcp.peek(&mut prefix).await.is_err() {
+                        return;
+                    }
+                    if &prefix == b"POST" {
+                        let (mut request, mut chunk) = (Vec::new(), [0u8; 1024]);
+                        while !request.ends_with(b"}}") {
+                            match tcp.read(&mut chunk).await {
+                                Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                                _ => return,
+                            }
+                        }
+                        let body = r#"{"value":"loopback-secret"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = tcp.write_all(reply.as_bytes()).await;
+                        return;
+                    }
+                    let Ok(mut ws) = accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
+                        if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                            resp.headers_mut()
+                                .insert("sec-websocket-protocol", proto.clone());
+                        }
+                        Ok(resp)
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    let index = {
+                        let mut log = log.lock().unwrap();
+                        log.push(Vec::new());
+                        log.len() - 1
+                    };
+                    while let Some(Ok(frame)) = ws.next().await {
+                        if let Message::Text(text) = frame {
+                            let update = text.contains("session.update");
+                            log.lock().unwrap()[index].push(text.to_string());
+                            if update {
+                                let ack = json!({"type": "session.updated"}).to_string();
+                                let _ = ws.send(Message::Text(ack.into())).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (base, sessions)
+    }
+
+    fn standby_sign_in(access: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        crate::xai_auth::save_xai_tokens(
+            dir.path(),
+            &crate::xai_auth::XaiOAuthTokens {
+                access_token: access.into(),
+                refresh_token: None,
+                expires_at: Some(u64::MAX / 4),
+                token_endpoint: None,
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+        dir
+    }
+
+    async fn standby_connect(
+        state: &tempfile::TempDir,
+        base: &str,
+        slot: Option<&GrokStandby>,
+        instructions: &str,
+    ) -> GrokRealtimeVoiceSession {
+        GrokRealtimeVoiceSession::connect_from_state_dir(
+            state.path(),
+            VoiceSessionConfig {
+                model: DEFAULT_XAI_LIVE_MODEL.into(),
+                system_instruction: instructions.into(),
+                voice: "rex".into(),
+                tools: vec![],
+                manual_vad: false,
+            },
+            XaiVoiceConnectOptions {
+                api_base_url: base.into(),
+                standby: slot.cloned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn standby_ready(slot: &GrokStandby) -> bool {
+        for _ in 0..300 {
+            if slot.0.lock().unwrap().ready.is_some() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn the_next_wake_takes_the_ready_connection_and_sends_its_own_instructions_first() {
+        let _turn = STATE_DIR_CONNECTS.lock().await;
+        let (base, sessions) = standby_loopback().await;
+        let state = standby_sign_in("synthetic-standby-a");
+        let slot = GrokStandby::default();
+        let first = standby_connect(&state, &base, Some(&slot), "It is Monday.").await;
+        assert!(slot.0.lock().unwrap().ready.is_none(), "nothing idles during a conversation");
+        first.close().await.unwrap();
+        assert!(standby_ready(&slot).await);
+        assert_eq!(sessions.lock().unwrap().len(), 2);
+
+        let second = standby_connect(&state, &base, Some(&slot), "It is Tuesday.").await;
+        assert!(matches!(
+            second.next_event(Duration::from_secs(1)).await,
+            Ok(Some(VoiceEvent::SessionReady))
+        ));
+        second.send_pcm16_16k(&[1u8; 2_560]).await.unwrap();
+        second.flush_pcm_uplink().await.unwrap();
+        for _ in 0..100 {
+            if sessions.lock().unwrap()[1].len() > 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let seen = sessions.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the wake opened no new connection");
+        assert!(seen[1][0].contains("It is Monday."));
+        assert!(seen[1][1].contains("It is Tuesday.") && !seen[1][1].contains("Monday"));
+        assert!(
+            seen[1][..2].iter().all(|frame| !frame.contains("input_audio_buffer")),
+            "no microphone audio reached the idle connection"
+        );
+        assert!(seen[1][2].contains("input_audio_buffer.append"));
+    }
+
+    #[tokio::test]
+    async fn a_standby_is_never_shared_across_sign_ins_and_never_kept_unasked() {
+        let _turn = STATE_DIR_CONNECTS.lock().await;
+        let (base, sessions) = standby_loopback().await;
+        let slot = GrokStandby::default();
+        let state = standby_sign_in("synthetic-standby-b");
+        let first = standby_connect(&state, &base, Some(&slot), "Home.").await;
+        first.close().await.unwrap();
+        assert!(standby_ready(&slot).await);
+        let other = standby_sign_in("synthetic-standby-c");
+        let _second = standby_connect(&other, &base, Some(&slot), "Home.").await;
+        assert_eq!(sessions.lock().unwrap().len(), 3, "a different sign-in reconnects");
+        assert!(slot.0.lock().unwrap().ready.is_none());
+
+        let (plain_base, plain) = standby_loopback().await;
+        let session = standby_connect(&state, &plain_base, None, "Home.").await;
+        session.close().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(plain.lock().unwrap().len(), 1, "a replay leaves nothing behind");
+    }
+
+    #[tokio::test]
+    async fn a_dead_standby_falls_back_to_a_new_connection() {
+        let _turn = STATE_DIR_CONNECTS.lock().await;
+        let (base, sessions) = standby_loopback().await;
+        let state = standby_sign_in("synthetic-standby-d");
+        let slot = GrokStandby::default();
+        let first = standby_connect(&state, &base, Some(&slot), "Home.").await;
+        first.close().await.unwrap();
+        assert!(standby_ready(&slot).await);
+        // The peer went away while the display was idle: nobody answers the take request.
+        let (gone, _) = oneshot::channel();
+        slot.0.lock().unwrap().ready.as_mut().unwrap().take = gone;
+        let second = standby_connect(&state, &base, Some(&slot), "Home.").await;
+        assert!(matches!(
+            second.next_event(Duration::from_secs(1)).await,
+            Ok(Some(VoiceEvent::SessionReady))
+        ));
+        assert_eq!(sessions.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn disconnecting_xai_prevents_standby_reconnect_and_closes_idle_socket() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _turn = STATE_DIR_CONNECTS.lock().await;
+        clear_cached_xai_client_secret();
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mint_calls = Arc::new(AtomicUsize::new(0));
+        let ws_opens = Arc::new(AtomicUsize::new(0));
+        let ws_closes = Arc::new(AtomicUsize::new(0));
+        let (mint_c, ws_c, close_c) = (
+            Arc::clone(&mint_calls),
+            Arc::clone(&ws_opens),
+            Arc::clone(&ws_closes),
+        );
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let (mint_c, ws_c, close_c) = (
+                    Arc::clone(&mint_c),
+                    Arc::clone(&ws_c),
+                    Arc::clone(&close_c),
+                );
+                tokio::spawn(async move {
+                    let mut prefix = [0u8; 4];
+                    if tcp.peek(&mut prefix).await.is_err() {
+                        return;
+                    }
+                    if &prefix == b"POST" {
+                        mint_c.fetch_add(1, Ordering::SeqCst);
+                        let (mut req, mut buf) = (Vec::new(), [0u8; 1024]);
+                        while !req.ends_with(b"}}") {
+                            match tcp.read(&mut buf).await {
+                                Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                                _ => return,
+                            }
+                        }
+                        let body = r#"{"value":"loopback-secret"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = tcp.write_all(reply.as_bytes()).await;
+                        return;
+                    }
+                    let Ok(mut ws) = accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
+                        if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                            resp.headers_mut()
+                                .insert("sec-websocket-protocol", proto.clone());
+                        }
+                        Ok(resp)
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    ws_c.fetch_add(1, Ordering::SeqCst);
+                    while let Some(Ok(frame)) = ws.next().await {
+                        match frame {
+                            Message::Text(text) if text.contains("session.update") => {
+                                let ack = json!({"type": "session.updated"}).to_string();
+                                let _ = ws.send(Message::Text(ack.into())).await;
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                    close_c.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let state = standby_sign_in("synthetic-standby-signout");
+        let slot = GrokStandby::default();
+        let active = standby_connect(&state, &base, Some(&slot), "Home.").await;
+        // Wait briefly for the initial background refill triggered on connect to finish.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Disconnect xAI while the conversation is active, then close it.
+        crate::ai_auth_store::disconnect_provider_credential(
+            state.path(),
+            "xai_oauth",
+            Some("unit-test"),
+        )
+        .unwrap();
+        let mints_before_close = mint_calls.load(Ordering::SeqCst);
+        let ws_before_close = ws_opens.load(Ordering::SeqCst);
+        active.close().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            mint_calls.load(Ordering::SeqCst),
+            mints_before_close,
+            "closing after sign-out must not mint or refill client secrets"
+        );
+        assert_eq!(
+            ws_opens.load(Ordering::SeqCst),
+            ws_before_close,
+            "closing after sign-out must not open a standby WebSocket"
+        );
+        assert!(slot.0.lock().unwrap().ready.is_none());
+
+        // Sign back in, allow standby to become ready, then disconnect -> idle socket closes immediately.
+        let state2 = standby_sign_in("synthetic-standby-signout-2");
+        let second = standby_connect(&state2, &base, Some(&slot), "Home.").await;
+        second.close().await.unwrap();
+        assert!(standby_ready(&slot).await);
+        let closes_before = ws_closes.load(Ordering::SeqCst);
+        crate::ai_auth_store::disconnect_provider_credential(
+            state2.path(),
+            "xai_oauth",
+            Some("unit-test"),
+        )
+        .unwrap();
+        for _ in 0..100 {
+            if ws_closes.load(Ordering::SeqCst) > closes_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            ws_closes.load(Ordering::SeqCst) > closes_before,
+            "disconnecting xAI must close an already-idle standby WebSocket promptly"
+        );
+
+        // Case 3: disconnect while standby preparation is stalled mid-flight (waiting on mint)
+        // must cancel preparation immediately so no WebSocket auth handshake is ever opened.
+        clear_cached_xai_client_secret();
+        let gated_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let gated_base = format!("http://{}/v1", gated_listener.local_addr().unwrap());
+        let stall_mint = Arc::new(AtomicBool::new(false));
+        let mint_stalled = Arc::new(tokio::sync::Notify::new());
+        let release_mint = Arc::new(tokio::sync::Notify::new());
+        let gated_ws_opens = Arc::new(AtomicUsize::new(0));
+        let (stall_flag, stalled_n, release_n, gated_ws_c) = (
+            Arc::clone(&stall_mint),
+            Arc::clone(&mint_stalled),
+            Arc::clone(&release_mint),
+            Arc::clone(&gated_ws_opens),
+        );
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = gated_listener.accept().await {
+                let (stall_flag, stalled_n, release_n, gated_ws_c) = (
+                    Arc::clone(&stall_flag),
+                    Arc::clone(&stalled_n),
+                    Arc::clone(&release_n),
+                    Arc::clone(&gated_ws_c),
+                );
+                tokio::spawn(async move {
+                    let mut prefix = [0u8; 4];
+                    if tcp.peek(&mut prefix).await.is_err() {
+                        return;
+                    }
+                    if &prefix == b"POST" {
+                        let (mut req, mut buf) = (Vec::new(), [0u8; 1024]);
+                        while !req.ends_with(b"}}") {
+                            match tcp.read(&mut buf).await {
+                                Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                                _ => return,
+                            }
+                        }
+                        if stall_flag.load(Ordering::Acquire) {
+                            stalled_n.notify_one();
+                            release_n.notified().await;
+                        }
+                        let body = r#"{"value":"loopback-secret"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = tcp.write_all(reply.as_bytes()).await;
+                        return;
+                    }
+                    let Ok(mut ws) = accept_hdr_async(tcp, |req: &Request, mut resp: Response| {
+                        if let Some(proto) = req.headers().get("sec-websocket-protocol") {
+                            resp.headers_mut()
+                                .insert("sec-websocket-protocol", proto.clone());
+                        }
+                        Ok(resp)
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    gated_ws_c.fetch_add(1, Ordering::SeqCst);
+                    while let Some(Ok(frame)) = ws.next().await {
+                        if let Message::Text(text) = frame
+                            && text.contains("session.update")
+                        {
+                            let ack = json!({"type": "session.updated"}).to_string();
+                            let _ = ws.send(Message::Text(ack.into())).await;
+                        }
+                    }
+                });
+            }
+        });
+        let state3 = standby_sign_in("synthetic-standby-inflight");
+        let slot3 = GrokStandby::default();
+        let third = standby_connect(&state3, &gated_base, Some(&slot3), "Home.").await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Consume any cached secret so standby preparation must mint and stall in-flight.
+        clear_cached_xai_client_secret_cache_only();
+        stall_mint.store(true, Ordering::Release);
+        let ws_before = gated_ws_opens.load(Ordering::SeqCst);
+        third.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), mint_stalled.notified())
+            .await
+            .expect("standby mint should have started and stalled");
+        crate::ai_auth_store::disconnect_provider_credential(
+            state3.path(),
+            "xai_oauth",
+            Some("unit-test"),
+        )
+        .unwrap();
+        release_mint.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            gated_ws_opens.load(Ordering::SeqCst),
+            ws_before,
+            "disconnecting mid-flight must cancel standby preparation before WebSocket auth"
+        );
+        assert!(slot3.0.lock().unwrap().ready.is_none());
+    }
+
     #[tokio::test]
     async fn connect_from_state_dir_uses_preminted_cache_background_refill_and_401_single_retry() {
         use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+        let _turn = STATE_DIR_CONNECTS.lock().await;
         clear_cached_xai_client_secret();
 
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
