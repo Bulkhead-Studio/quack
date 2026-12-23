@@ -12698,7 +12698,14 @@ mod tests {
             .await;
         assert!(duck.ok, "{:?}", duck.output);
         assert_eq!(duck.output["presentation"]["title"], "ברווז");
-        assert_eq!(duck.output["presentation"]["subtitle"], "");
+        assert!(
+            matches!(
+                duck.output["presentation"]["subtitle"].as_str(),
+                Some("" | "Mallard call")
+            ),
+            "unexpected duck subtitle after randomized first-play selection: {:?}",
+            duck.output["presentation"]["subtitle"]
+        );
         assert_eq!(duck.output["presentation"]["parent_surface"], "sounds");
 
         let closed = rt
