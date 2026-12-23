@@ -16,6 +16,8 @@ struct QuackSettingsView: View {
     let onSyncHome: () -> Void
     let onToggleDemoMode: (Bool) -> Void
 
+    @State private var nameDraft = ""
+    @State private var savingName = false
     @State private var showAPIKeySheet = false
     @State private var apiKeyDraft = ""
     @State private var apiKeySaveError: String?
@@ -23,6 +25,16 @@ struct QuackSettingsView: View {
     @State private var showAddRemote = false
     @State private var showCreateHome = false
     @State private var pairingTarget: DiscoveredUnit?
+
+    private func saveName() {
+        guard !savingName, !coordinator.isDemoMode else { return }
+        savingName = true
+        Task {
+            await coordinator.saveMemberName(nameDraft)
+            nameDraft = coordinator.unitStore.memberDeviceName
+            savingName = false
+        }
+    }
 
     private var activeHome: QuackHome {
         coordinator.activeHome
@@ -53,7 +65,7 @@ struct QuackSettingsView: View {
         if let firstIssue = aiIssues.first {
             let names = aiIssues.map { $0.unit.friendlyName }.joined(separator: ", ")
             if firstIssue.audit.hasDrift {
-                return ("\(names) out of sync · Tap to sync \(activeHome.name) AI", "Sync", false)
+                return ("Sync voice settings for \(names)", "Sync", false)
             }
             return ("\(names) needs \(firstIssue.audit.actualRoute.shortLabel) setup", "Check", false)
         }
@@ -63,18 +75,18 @@ struct QuackSettingsView: View {
             || (routing == .auto && (hasLocalRt || hasLocalMod))
         if localActiveForRoute {
             let modeLabel = (routing == .localModular || (routing == .auto && !hasLocalRt && hasLocalMod))
-                ? "Local Modular"
-                : "Local Realtime"
-            return ("\(modeLabel) · Shared across \(activeHome.name)", "Local", true)
+                ? "Custom voice"
+                : "Live voice"
+            return ("\(modeLabel) · \(activeHome.name)", "Local", true)
         }
         var activeNames: [String] = []
         if hasCodex { activeNames.append("ChatGPT") }
         if hasXai { activeNames.append("Grok") }
         if hasGemini { activeNames.append("Gemini") }
         if !activeNames.isEmpty {
-            return ("\(activeNames.joined(separator: " · ")) · Shared across \(activeHome.name)", "Active", true)
+            return ("\(activeNames.joined(separator: " · ")) · \(activeHome.name)", "Active", true)
         }
-        return ("Local Server or Cloud · \(activeHome.name)", "Set Up", false)
+        return ("Choose a service · \(activeHome.name)", "Set Up", false)
     }
 
     private var smartHomeAndMusicSubtitle: String {
@@ -86,7 +98,7 @@ struct QuackSettingsView: View {
         if state.homeAssistant.linked || state.homeAssistant.configured {
             parts.append("Home Assistant")
         }
-        if let music = state.music.providers.first(where: \.isDefault) {
+        if let music = state.music.providers.first(where: { $0.isDefault && $0.available != false }) {
             parts.append(music.name)
         }
         return parts.isEmpty ? "Home Assistant & Music services" : parts.joined(separator: " · ")
@@ -140,7 +152,7 @@ struct QuackSettingsView: View {
                             coordinator: coordinator,
                             homeId: activeHome.id,
                             section: .ai,
-                            title: "AI (Voice & Brain)"
+                            title: "Voice & AI"
                         )
                         .environment(\.quackPalette, palette)
                         .environment(\.quackStill, isStill)
@@ -151,7 +163,7 @@ struct QuackSettingsView: View {
                                 .foregroundStyle(summary.active ? QuackTokens.Semantic.ok.color : palette.butter.color)
                                 .frame(width: 22)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("AI (Voice & Brain)")
+                                Text("Voice & AI")
                                     .foregroundStyle(palette.inkWhite.color)
                                     .lineLimit(1)
                                 Text(summary.subtitle)
@@ -349,7 +361,7 @@ struct QuackSettingsView: View {
                             }
                         }
                     } else {
-                        Text("Pair a display in \(activeHome.name) to inspect logs and voice traces.")
+                        Text("Pair a display in \(activeHome.name) to see activity.")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                     }
@@ -358,6 +370,24 @@ struct QuackSettingsView: View {
 
                 // 3. This iPhone Scope
                 Section("This iPhone") {
+                    HStack {
+                        Text("Your Name")
+                        TextField("Device name", text: $nameDraft)
+                            .multilineTextAlignment(.trailing)
+                            .textContentType(.name)
+                            .submitLabel(.done)
+                            .onSubmit { saveName() }
+                        if savingName {
+                            ProgressView()
+                        } else if nameDraft != coordinator.unitStore.memberDeviceName {
+                            Button("Save", action: saveName).buttonStyle(.borderless)
+                        }
+                    }
+                    .disabled(savingName || coordinator.isDemoMode)
+                    .onAppear { nameDraft = coordinator.unitStore.memberDeviceName }
+                    if let error = coordinator.errorMessage {
+                        QuackInlineNotice(message: error, isError: true) { coordinator.errorMessage = nil }
+                    }
                     Button {
                         apiKeyDraft = ""
                         apiKeySaveError = nil
@@ -368,9 +398,9 @@ struct QuackSettingsView: View {
                                 .foregroundStyle(voice.hasAPIKey ? QuackTokens.Semantic.ok.color : palette.butter.color)
                                 .frame(width: 22)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Gemini API Key (iPhone Only)")
+                                Text("Gemini API Key")
                                     .foregroundStyle(palette.inkWhite.color)
-                                Text(voice.hasAPIKey ? "Saved in iOS Keychain · separate from Home AI" : "Direct on-iPhone Gemini Live (separate from Home AI)")
+                                Text(voice.hasAPIKey ? "Saved on this iPhone" : "Talk to Gemini on this iPhone")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                             }
@@ -420,7 +450,7 @@ struct QuackSettingsView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Wall Hub Mode")
                                         .foregroundStyle(palette.inkWhite.color)
-                                    Text("Keep this iPad mounted as a fixed room hub")
+                                    Text("Use this iPad as a room display")
                                         .font(QuackFont.caption())
                                         .foregroundStyle(palette.idleInk.color)
                                 }
@@ -536,7 +566,7 @@ struct QuackSettingsView: View {
                     QuackBentoCard(role: .panel) {
                         VStack(alignment: .leading, spacing: 12) {
                             QuackSectionEyebrow(title: "Direct Gemini Live Key")
-                            Text("Stored only in this iPhone's Keychain. Used locally by the MIT Rust voice engine.")
+                            Text("Your key stays on this iPhone.")
                                 .font(QuackFont.caption())
                                 .foregroundStyle(palette.idleInk.color)
 

@@ -187,11 +187,40 @@ public struct LinkSyncResponse: Codable, Hashable, Sendable {
     }
 }
 
+public struct BackupRestoreSummary: Codable, Hashable, Sendable {
+    public let formatVersion: Int?
+    public let createdAtUnix: UInt64?
+    public let restoredFiles: Int?
+    public let preservedDeviceLocalFiles: Int?
+    public let includePacks: Bool?
+    public let restartRecommended: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case formatVersion = "format_version"
+        case createdAtUnix = "created_at_unix"
+        case restoredFiles = "restored_files"
+        case preservedDeviceLocalFiles = "preserved_device_local_files"
+        case includePacks = "include_packs"
+        case restartRecommended = "restart_recommended"
+    }
+}
+
 public struct BackupRestoreResponse: Codable, Hashable, Sendable {
     public let ok: Bool
     public let error: String?
 
-    public init(ok: Bool = true, error: String? = nil) {
+    public let summary: BackupRestoreSummary?
+    public let policyDowngradeWarning: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error, summary
+        case policyDowngradeWarning = "policy_downgrade_warning"
+    }
+
+    public init(ok: Bool = true, error: String? = nil, summary: BackupRestoreSummary? = nil,
+                policyDowngradeWarning: Bool? = nil) {
+        self.summary = summary
+        self.policyDowngradeWarning = policyDowngradeWarning
         self.ok = ok
         self.error = error
     }
@@ -255,7 +284,55 @@ public struct PullTokenResponse: Codable, Hashable, Sendable {
     }
 }
 
+public struct PhotoMetadataUpdate: Encodable, Sendable {
+    public let file: String
+    public let city: String?
+    public let country: String?
+
+    public init(file: String, city: String?, country: String?) {
+        self.file = file
+        self.city = city
+        self.country = country
+    }
+}
+
+public struct DeviceControlsPatch: Decodable, Sendable, Equatable {
+    public let revision: UInt64
+    public let volume: Int
+    public let muted: Bool
+    public let brightness: Int
+    public let updatedAtUnix: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case revision, volume, muted, brightness
+        case updatedAtUnix = "updated_at_unix"
+    }
+
+    public func advances(_ previous: UInt64?) -> Bool {
+        previous.map { revision > $0 } ?? true
+    }
+}
+
+/// A blank line dispatches a complete SSE event. Ignore comments and other event types.
+struct SettingsEventParser {
+    private var event = ""
+    private var lines: [String] = []
+
+    mutating func consume(_ line: String) -> DeviceControlsPatch? {
+        if line.isEmpty {
+            defer { event = ""; lines.removeAll(keepingCapacity: true) }
+            guard event == "settings", !lines.isEmpty else { return nil }
+            return try? JSONDecoder().decode(DeviceControlsPatch.self, from: Data(lines.joined(separator: "\n").utf8))
+        }
+        if line.hasPrefix("event:") { event = line.dropFirst(6).trimmingCharacters(in: .whitespaces) }
+        if line.hasPrefix("data:") { lines.append(String(line.dropFirst(5))) }
+        return nil
+    }
+}
+
 public protocol QuackAPIClientProtocol: Sendable {
+    func renameDevice(baseURL: URL, bearerToken: String, id: String?, deviceName: String) async throws
+    func streamStateUpdates(baseURL: URL, bearerToken: String) -> AsyncThrowingStream<DeviceControlsPatch, Error>
     func fetchInfo(baseURL: URL, bearerToken: String?) async throws -> UnitInfoResponse
     func requestTapPairing(
         baseURL: URL,
@@ -409,6 +486,14 @@ public protocol QuackAPIClientProtocol: Sendable {
 }
 
 public extension QuackAPIClientProtocol {
+    func renameDevice(baseURL: URL, bearerToken: String, id: String?, deviceName: String) async throws {
+        throw QuackAPIError.httpError(statusCode: 404, message: "Renaming is unavailable.")
+    }
+
+    func streamStateUpdates(baseURL: URL, bearerToken: String) -> AsyncThrowingStream<DeviceControlsPatch, Error> {
+        AsyncThrowingStream { $0.finish(throwing: QuackAPIError.httpError(statusCode: 404, message: "")) }
+    }
+
     func playYouTube(
         baseURL: URL,
         bearerToken: String,
@@ -613,6 +698,62 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
 
     // MARK: - Live State & Tools
 
+    public nonisolated func streamStateUpdates(
+        baseURL: URL, bearerToken: String
+    ) -> AsyncThrowingStream<DeviceControlsPatch, Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let reader = Task {
+                do {
+                    try await self.readSettings(baseURL: baseURL, token: bearerToken, into: continuation)
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in reader.cancel() }
+        }
+    }
+
+    private func readSettings(baseURL: URL, token: String,
+                              into continuation: AsyncThrowingStream<DeviceControlsPatch, Error>.Continuation) async throws {
+        var request = URLRequest(url: try endpoint(baseURL, path: "api/state/stream"))
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("ios-native", forHTTPHeaderField: "X-Quack-Client")
+        request.timeoutInterval = 50
+        // The normal session has a 30-second resource deadline, even while keepalives arrive.
+        let config = session.configuration
+        config.timeoutIntervalForResource = 86_400
+        config.urlCache = nil
+        let stream = URLSession(configuration: config)
+        defer { stream.invalidateAndCancel() }
+        try await withTaskCancellationHandler {
+            let (bytes, response) = try await stream.bytes(for: request, delegate: RejectRedirects())
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            guard http.statusCode == 200 else {
+                throw mapHTTPError(statusCode: http.statusCode, data: Data(), url: baseURL)
+            }
+            var parser = SettingsEventParser()
+            var line: [UInt8] = []
+            var frameBytes = 0
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                frameBytes += 1
+                guard frameBytes <= 16_384 else { throw URLError(.dataLengthExceedsMaximum) }
+                if byte == 10 {
+                    if line.last == 13 { line.removeLast() }
+                    if line.isEmpty { frameBytes = 0 }
+                    if let patch = parser.consume(String(decoding: line, as: UTF8.self)) { continuation.yield(patch) }
+                    line.removeAll(keepingCapacity: true)
+                } else {
+                    line.append(byte)
+                }
+            }
+        } onCancel: {
+            stream.invalidateAndCancel()
+        }
+    }
+
     public func fetchState(baseURL: URL, bearerToken: String) async throws -> CompanionStateResponse {
         try await sendJSON(
             method: "GET",
@@ -636,7 +777,8 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             method: "POST",
             url: try endpoint(baseURL, path: "api/tool"),
             bearerToken: bearerToken,
-            body: Payload(tool: tool, args: args)
+            body: Payload(tool: tool, args: args),
+            timeout: tool == "screensaver.sync_now" ? 30 : 12
         )
     }
 
@@ -679,6 +821,20 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             query: [URLQueryItem(name: "album", value: albumSlug)]
         )
         return try await sendJSON(method: "GET", url: url, bearerToken: bearerToken, body: Optional<EmptyPayload>.none)
+    }
+
+    public func updatePhotoMetadata(baseURL: URL, bearerToken: String, albumSlug: String,
+                                    updates: [PhotoMetadataUpdate]) async throws -> Int {
+        struct Payload: Encodable {
+            let album: String
+            let updates: [PhotoMetadataUpdate]
+        }
+        struct Receipt: Decodable { let updated: Int }
+        let receipt: Receipt = try await sendJSON(
+            method: "POST", url: try endpoint(baseURL, path: "api/photos/metadata"), bearerToken: bearerToken,
+            body: Payload(album: albumSlug, updates: updates), timeout: 30
+        )
+        return receipt.updated
     }
 
     public func updatePhotoFocalPoints(
@@ -1317,6 +1473,19 @@ public actor QuackAPIClient: QuackAPIClientProtocol {
             bearerToken: bearerToken,
             body: Payload(action: action, request: requestId)
         )
+    }
+
+    public func renameDevice(baseURL: URL, bearerToken: String, id: String?, deviceName: String) async throws {
+        struct Payload: Encodable {
+            let id: String?
+            let device_name: String
+        }
+        let name = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...48).contains(name.unicodeScalars.count) else {
+            throw QuackAPIError.conflict("Enter a name up to 48 characters.")
+        }
+        _ = try await sendRaw(method: "POST", url: try endpoint(baseURL, path: "api/pair/devices/name"),
+                              bearerToken: bearerToken, body: Payload(id: id, device_name: name))
     }
 
     public func setDeviceRole(

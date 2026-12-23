@@ -100,7 +100,11 @@ prepare_asc_auth_args() {
     local op_vault="${ASC_OP_VAULT:-$(read_xcconfig_var "$LOCAL_SIGNING" "ASC_OP_VAULT" || true)}"
     local op_item="${ASC_OP_ITEM:-$(read_xcconfig_var "$LOCAL_SIGNING" "ASC_OP_ITEM" || true)}"
 
-    if [[ -z "$key_path" && -n "$op_vault" && -n "$op_item" ]] && command -v op >/dev/null 2>&1; then
+    if [[ -z "$key_path" && -n "$op_vault$op_item" ]]; then
+        if [[ -z "$op_vault" || -z "$op_item" ]] || ! command -v op >/dev/null 2>&1; then
+            echo "error: 1Password signing requires op, ASC_OP_VAULT and ASC_OP_ITEM" >&2
+            return 1
+        fi
         ASC_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quack-asc.XXXXXX")"
         chmod 700 "$ASC_TMP_DIR"
         op item get "$op_item" --vault "$op_vault" --format json >"$ASC_TMP_DIR/item.json"
@@ -123,19 +127,24 @@ if not kid:
     if m:
         kid = m.group(1)
 iss = fields.get("issuer-id", "")
-print(ref, kid, iss)
+print(ref, kid or "-", iss or "-")
 PY
 )
         rm -f "$ASC_TMP_DIR/item.json"
-        if [[ -n "$op_ref" && -n "$parsed_key_id" && -n "$parsed_issuer_id" ]]; then
-            key_path="$ASC_TMP_DIR/AuthKey_${parsed_key_id}.p8"
-            op read "$op_ref" --out-file "$key_path" --force >/dev/null
-            chmod 600 "$key_path"
-            key_id="${key_id:-$parsed_key_id}"
-            issuer_id="${issuer_id:-$parsed_issuer_id}"
+        if [[ "$parsed_issuer_id" == "-" ]]; then parsed_issuer_id=""; fi
+        key_id="${key_id:-$parsed_key_id}"
+        issuer_id="${issuer_id:-$parsed_issuer_id}"
+        if [[ -z "$op_ref" || ! "$key_id" =~ ^[A-Za-z0-9]+$ || -z "$issuer_id" ]]; then
+            echo "error: incomplete App Store Connect item" >&2
+            return 1
         fi
+        key_path="$ASC_TMP_DIR/AuthKey_${key_id}.p8"
+        op read "$op_ref" --out-file "$key_path" --force >/dev/null
+        chmod 600 "$key_path"
     fi
 
+    key_path="${key_path/#\~/$HOME}"
+    export ASC_KEY_PATH="$key_path" ASC_KEY_ID="$key_id" ASC_ISSUER_ID="$issuer_id"
     if [[ -n "$key_path" && -n "$key_id" && -n "$issuer_id" ]]; then
         ASC_AUTH_ARGS=(
             -authenticationKeyPath "$key_path"
@@ -239,7 +248,7 @@ sys.exit(1)
 }
 
 cmd_doctor() {
-    load_optional_asc_env
+    prepare_asc_auth_args
     echo "==> Quack Companion iOS Doctor"
     if command -v xcodebuild >/dev/null 2>&1; then
         echo "  [ok] Xcode: $(xcodebuild -version | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
@@ -269,7 +278,7 @@ cmd_doctor() {
         if [[ -f "$ASC_KEY_PATH" ]]; then
             echo "  [ok] App Store Connect API key ready (Cloud-Managed TestFlight enabled)"
         else
-            echo "  [!!] ASC_KEY_PATH points to missing file: $ASC_KEY_PATH"
+            echo "  [!!] ASC_KEY_PATH points to a missing file"
         fi
     else
         echo "  [--] App Store Connect API key not configured (optional; set ASC_KEY_PATH/ASC_KEY_ID/ASC_ISSUER_ID or $ASC_ENV_FILE)"
@@ -730,11 +739,10 @@ cmd_archive() {
         -archivePath "$BUILD_DIR/QuackCompanion.xcarchive" \
         -xcconfig "$LOCAL_SIGNING" \
         -allowProvisioningUpdates \
-        "${archive_args[@]}"
+        ${archive_args[@]+"${archive_args[@]}"}
 }
 
 cmd_testflight() {
-    load_optional_asc_env
     if [[ ! -f "$LOCAL_SIGNING" ]]; then
         echo "error: missing $LOCAL_SIGNING" >&2
         echo "run: ./tools/ios-companion.sh setup-signing" >&2
@@ -743,7 +751,38 @@ cmd_testflight() {
 
     local bundle_id
     bundle_id="$(effective_bundle_id)"
-    local export_plist="$IOS_DIR/Config/ExportOptions-TestFlight.plist"
+    case "$bundle_id" in
+        ""|org.projectquack.companion|com.example.*)
+            echo "error: configure a unique bundle ID before uploading" >&2
+            exit 1 ;;
+    esac
+    local team_id
+    team_id="$(read_xcconfig_var "$LOCAL_SIGNING" "DEVELOPMENT_TEAM" || true)"
+    if [[ -z "$team_id" || "$team_id" == YOUR_TEAM_ID ]]; then
+        echo "error: configure DEVELOPMENT_TEAM before uploading" >&2
+        exit 1
+    fi
+    prepare_asc_auth_args
+    if [[ -n "$ASC_KEY_PATH$ASC_KEY_ID$ASC_ISSUER_ID" ]] &&
+       [[ ! -f "$ASC_KEY_PATH" || ! -r "$ASC_KEY_PATH" || -z "$ASC_KEY_ID" || -z "$ASC_ISSUER_ID" ]]; then
+        echo "error: complete ASC credentials and a readable ASC_KEY_PATH are required" >&2
+        exit 1
+    fi
+    mkdir -p "$BUILD_DIR"
+    if [[ -z "$ASC_TMP_DIR" ]]; then
+        ASC_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quack-asc.XXXXXX")"
+    fi
+    local export_plist="$ASC_TMP_DIR/ExportOptions.plist"
+    python3 - "$IOS_DIR/Config/ExportOptions-TestFlight.plist" "$export_plist" "$team_id" <<'PY'
+import os, plistlib, sys
+with open(sys.argv[1], "rb") as source:
+    options = plistlib.load(source)
+options["teamID"] = sys.argv[3]
+if os.environ.get("ASC_KEY_PATH"):
+    options["manageAppVersionAndBuildNumber"] = False
+with open(sys.argv[2], "wb") as output:
+    plistlib.dump(options, output)
+PY
     local archive_args=()
     local export_args=()
 
@@ -763,36 +802,20 @@ cmd_testflight() {
             "AD_HOC_CODE_SIGNING_ALLOWED=YES"
             "CODE_SIGNING_REQUIRED=NO"
         )
-        export_args=(
-            -authenticationKeyPath "$ASC_KEY_PATH"
-            -authenticationKeyID "$ASC_KEY_ID"
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
-        )
-        mkdir -p "$BUILD_DIR"
-        export_plist="$BUILD_DIR/ExportOptions-TestFlight.generated.plist"
-        sed 's|<key>manageAppVersionAndBuildNumber</key>|<key>manageAppVersionAndBuildNumber</key><!--managed-->|' \
-            "$IOS_DIR/Config/ExportOptions-TestFlight.plist" \
-            | python3 -c '
-import sys
-text = sys.stdin.read().replace(
-    "<key>manageAppVersionAndBuildNumber</key><!--managed-->\n\t<true/>",
-    "<key>manageAppVersionAndBuildNumber</key>\n\t<false/>"
-)
-sys.stdout.write(text)
-' >"$export_plist"
+        export_args=("${ASC_AUTH_ARGS[@]}")
     else
         echo "==> Archiving $bundle_id with local Xcode signing (set ASC_KEY_PATH/ASC_KEY_ID/ASC_ISSUER_ID for 1-command headless uploads)"
     fi
 
-    cmd_archive "${archive_args[@]}"
+    cmd_archive ${archive_args[@]+"${archive_args[@]}"} 2>&1 | tee "$BUILD_DIR/testflight-archive.log"
 
     echo "==> Exporting & uploading to TestFlight"
-    xcodebuild -exportArchive \
+    run_heavy xcodebuild -exportArchive \
         -archivePath "$BUILD_DIR/QuackCompanion.xcarchive" \
         -exportPath "$BUILD_DIR/TestFlightExport" \
         -exportOptionsPlist "$export_plist" \
         -allowProvisioningUpdates \
-        "${export_args[@]}"
+        ${export_args[@]+"${export_args[@]}"} 2>&1 | tee "$BUILD_DIR/testflight-export.log"
 }
 
 case "${1:-}" in

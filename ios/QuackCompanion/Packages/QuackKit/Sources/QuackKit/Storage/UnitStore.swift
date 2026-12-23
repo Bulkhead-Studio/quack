@@ -3,11 +3,39 @@
 
 import Foundation
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Persisted flock unit registry backed by `UserDefaults` + Keychain Bearer tokens.
 @MainActor
 @Observable
 public final class UnitStore {
+    private var customMemberName: String?
+
+    public var memberDeviceName: String {
+        get {
+            if let customMemberName { return customMemberName }
+            #if canImport(UIKit)
+            return Self.cleanName(UIDevice.current.name) ?? "iPhone"
+            #else
+            return "iPhone"
+            #endif
+        }
+        set {
+            customMemberName = Self.cleanName(newValue)
+            defaults.set(customMemberName, forKey: QuackSharedContainer.memberDeviceNameDefaultsKey)
+        }
+    }
+
+    private static func cleanName(_ value: String?) -> String? {
+        guard let value else { return nil }
+        var name = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+        while name.unicodeScalars.count > 48 { name.removeLast() }
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
     public private(set) var savedUnits: [SavedUnit] = []
     public private(set) var homes: [QuackHome] = [QuackHome.makeDefault()]
     public private(set) var activeRouteByUnitId: [String: UnitRoute] = [:]
@@ -52,6 +80,7 @@ public final class UnitStore {
         }
         self.defaults = resolvedDefaults
         self.tokenStore = tokenStore
+        self.customMemberName = Self.cleanName(resolvedDefaults.string(forKey: QuackSharedContainer.memberDeviceNameDefaultsKey))
         if let preloadUnits {
             self.savedUnits = preloadUnits
             if let preloadHomes, !preloadHomes.isEmpty {

@@ -8,6 +8,8 @@ import Foundation
 public struct UnitCapabilities: Codable, Hashable, Sendable {
     public let photos: Bool
     public let photoFocal: Bool
+    public let photoMetadata: Bool
+    public let stateStream: Bool
     public let oauth: Bool
     public let tools: Bool
     public let backup: Bool
@@ -18,6 +20,8 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case photos, oauth, tools, backup, family
         case photoFocal = "photo_focal"
+        case photoMetadata = "photo_metadata"
+        case stateStream = "state_stream"
         case linkedUnits = "linked_units"
         case homeAssistant = "home_assistant"
     }
@@ -25,6 +29,8 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
     public init(
         photos: Bool = true,
         photoFocal: Bool = true,
+        photoMetadata: Bool = false,
+        stateStream: Bool = false,
         oauth: Bool = true,
         tools: Bool = true,
         backup: Bool = true,
@@ -34,6 +40,8 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
     ) {
         self.photos = photos
         self.photoFocal = photoFocal
+        self.photoMetadata = photoMetadata
+        self.stateStream = stateStream
         self.oauth = oauth
         self.tools = tools
         self.backup = backup
@@ -45,6 +53,8 @@ public struct UnitCapabilities: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         photos = try c.decodeIfPresent(Bool.self, forKey: .photos) ?? false
+        photoMetadata = try c.decodeIfPresent(Bool.self, forKey: .photoMetadata) ?? false
+        stateStream = try c.decodeIfPresent(Bool.self, forKey: .stateStream) ?? false
         photoFocal = try c.decodeIfPresent(Bool.self, forKey: .photoFocal) ?? false
         oauth = try c.decodeIfPresent(Bool.self, forKey: .oauth) ?? false
         tools = try c.decodeIfPresent(Bool.self, forKey: .tools) ?? false
@@ -1106,20 +1116,20 @@ public enum VoiceRoutingOption: String, CaseIterable, Hashable, Identifiable, Se
 
     public var displayName: String {
         switch self {
-        case .auto: "Auto (Local → Grok → ChatGPT → Gemini)"
-        case .localRealtime: "Local Realtime (WS /v1/realtime)"
-        case .localModular: "Local Modular (ASR → Brain → TTS)"
-        case .openaiCodex: "ChatGPT Live only"
-        case .xaiGrok: "xAI Grok Live only"
-        case .gemini: "Gemini Live only"
+        case .auto: "Choose automatically"
+        case .localRealtime: "Live voice at home"
+        case .localModular: "Custom voice at home"
+        case .openaiCodex: "ChatGPT"
+        case .xaiGrok: "Grok"
+        case .gemini: "Gemini"
         }
     }
 
     public var shortLabel: String {
         switch self {
         case .auto: "Auto"
-        case .localRealtime: "Local WS"
-        case .localModular: "Modular"
+        case .localRealtime: "Live voice"
+        case .localModular: "Custom voice"
         case .openaiCodex: "ChatGPT"
         case .xaiGrok: "xAI Grok"
         case .gemini: "Gemini"
@@ -1144,13 +1154,13 @@ public enum System2PresetOption: String, CaseIterable, Hashable, Identifiable, S
 
     public var displayName: String {
         switch self {
-        case .auto: "Auto (Local Server → Cloud)"
-        case .localServer: "Local Server (OpenAI-Compatible)"
+        case .auto: "Choose automatically"
+        case .localServer: "Home server"
         case .gemini: "Google Gemini"
         case .openai: "OpenAI"
         case .anthropic: "Anthropic"
         case .openrouter: "OpenRouter"
-        case .customOpenai: "Custom OpenAI-Compatible URL"
+        case .customOpenai: "Custom server"
         }
     }
 
@@ -1448,7 +1458,43 @@ public struct RuntimeSystem2ConfigSnapshot: Codable, Hashable, Sendable {
     }
 }
 
+public struct BillingAlerts: Codable, Hashable, Sendable {
+    public let geminiCreditsDepleted: Bool?
+    public let cooldownReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case geminiCreditsDepleted = "gemini_credits_depleted"
+        case cooldownReason = "cooldown_reason"
+    }
+}
+
+public struct ProviderUsage: Codable, Hashable, Sendable {
+    public let turns: UInt64?
+    public let audioSeconds: Double?
+    public let estimatedUsd: Double?
+    public let billingMode: String?
+
+    public var billingLabel: String {
+        switch billingMode {
+        case "subscription_included", "included": return "Included with account"
+        case "metered", "mixed":
+            guard let estimatedUsd else { return "Metered" }
+            return "Metered · " + ApiUsageSnapshot.formatUSD(estimatedUsd)
+        default: return turns == 0 ? "No activity" : "Cost unavailable"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case turns
+        case audioSeconds = "audio_seconds"
+        case estimatedUsd = "estimated_usd"
+        case billingMode = "billing_mode"
+    }
+}
+
 public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
+    public var billingAlerts: BillingAlerts?
+    public var byProvider: [String: ProviderUsage]?
     public var activeProvider: String?
     public var activeModel: String?
     public var effectiveVoiceProvider: String?
@@ -1457,6 +1503,8 @@ public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
     public var cooldownsUntil: [String: UInt64]
 
     enum CodingKeys: String, CodingKey {
+        case billingAlerts = "billing_alerts"
+        case byProvider = "by_provider"
         case activeProvider = "active_provider"
         case activeModel = "active_model"
         case effectiveVoiceProvider = "effective_voice_provider"
@@ -1471,8 +1519,12 @@ public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
         effectiveVoiceProvider: String? = nil,
         voiceReady: Bool? = nil,
         voiceUnreadyReason: String? = nil,
-        cooldownsUntil: [String: UInt64] = [:]
+        cooldownsUntil: [String: UInt64] = [:],
+        billingAlerts: BillingAlerts? = nil,
+        byProvider: [String: ProviderUsage]? = nil
     ) {
+        self.billingAlerts = billingAlerts
+        self.byProvider = byProvider
         self.activeProvider = activeProvider
         self.activeModel = activeModel
         self.effectiveVoiceProvider = effectiveVoiceProvider
@@ -1483,6 +1535,8 @@ public struct VoiceRuntimeStatusSnapshot: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        billingAlerts = try c.decodeIfPresent(BillingAlerts.self, forKey: .billingAlerts)
+        byProvider = try c.decodeIfPresent([String: ProviderUsage].self, forKey: .byProvider)
         activeProvider = try c.decodeIfPresent(String.self, forKey: .activeProvider)
         activeModel = try c.decodeIfPresent(String.self, forKey: .activeModel)
         effectiveVoiceProvider = try c.decodeIfPresent(String.self, forKey: .effectiveVoiceProvider)
@@ -1952,6 +2006,9 @@ public struct ApiUsageModelBreakdown: Codable, Identifiable, Hashable, Sendable 
 }
 
 public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
+    public var billingAlerts: BillingAlerts?
+    public var byProvider: [String: ProviderUsage]?
+    public var budgetSpendUsd: Double?
     public var estimated: Bool
     public var pricingNote: String?
     public var todayKey: String
@@ -1971,6 +2028,9 @@ public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
     public var updatedAtUnix: UInt64?
 
     enum CodingKeys: String, CodingKey {
+        case billingAlerts = "billing_alerts"
+        case byProvider = "by_provider"
+        case budgetSpendUsd = "budget_spend_usd"
         case estimated, today, month, models
         case pricingNote = "pricing_note"
         case todayKey = "today_key"
@@ -1988,6 +2048,7 @@ public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
     }
 
     public init(
+        budgetSpendUsd: Double? = nil,
         estimated: Bool = true,
         pricingNote: String? = nil,
         todayKey: String = "",
@@ -2004,8 +2065,13 @@ public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
         month: ApiUsageTotals = ApiUsageTotals(),
         allTime: ApiUsageTotals = ApiUsageTotals(),
         models: [ApiUsageModelBreakdown] = [],
-        updatedAtUnix: UInt64? = nil
+        updatedAtUnix: UInt64? = nil,
+        billingAlerts: BillingAlerts? = nil,
+        byProvider: [String: ProviderUsage]? = nil
     ) {
+        self.billingAlerts = billingAlerts
+        self.byProvider = byProvider
+        self.budgetSpendUsd = budgetSpendUsd
         self.estimated = estimated
         self.pricingNote = pricingNote
         self.todayKey = todayKey
@@ -2027,6 +2093,9 @@ public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        billingAlerts = try c.decodeIfPresent(BillingAlerts.self, forKey: .billingAlerts)
+        byProvider = try c.decodeIfPresent([String: ProviderUsage].self, forKey: .byProvider)
+        budgetSpendUsd = try c.decodeIfPresent(Double.self, forKey: .budgetSpendUsd)
         estimated = try c.decodeIfPresent(Bool.self, forKey: .estimated) ?? true
         pricingNote = try c.decodeIfPresent(String.self, forKey: .pricingNote)
         todayKey = try c.decodeIfPresent(String.self, forKey: .todayKey) ?? ""
@@ -2046,9 +2115,13 @@ public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
         updatedAtUnix = try c.decodeIfPresent(UInt64.self, forKey: .updatedAtUnix)
     }
 
+    public var budgetSpend: Double {
+        budgetSpendUsd ?? byProvider?["gemini"]?.estimatedUsd ?? (byProvider == nil ? monthCostUsd : 0)
+    }
+
     public var isOverBudget: Bool {
         guard let cap = monthlyBudgetUsd, cap > 0 else { return false }
-        return monthCostUsd > cap
+        return budgetSpend > cap
     }
 
     public var clampedProgress: Double {
@@ -2056,7 +2129,7 @@ public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
             return min(max(ratio, 0), 1)
         }
         guard let cap = monthlyBudgetUsd, cap > 0 else { return 0 }
-        return min(max(monthCostUsd / cap, 0), 1)
+        return min(max(budgetSpend / cap, 0), 1)
     }
 
     public static func formatUSD(_ value: Double) -> String {
@@ -2153,14 +2226,14 @@ public struct ApiUsageSnapshot: Codable, Hashable, Sendable {
     }
 
     public func conciseUsageLine(canSetCap: Bool) -> String {
-        let spent = Self.formatUSD(monthCostUsd)
+        let spent = Self.formatUSD(budgetSpend)
         if let cap = monthlyBudgetUsd, cap > 0 {
             let capText = Self.formatCompactCap(cap)
-            if monthCostUsd > cap {
-                let over = Self.formatUSD(monthCostUsd - cap)
+            if budgetSpend > cap {
+                let over = Self.formatUSD(budgetSpend - cap)
                 return "Est. \(spent) / \(capText) this month · \(over) over"
             }
-            let left = Self.formatUSD(remainingBudgetUsd ?? max(cap - monthCostUsd, 0))
+            let left = Self.formatUSD(remainingBudgetUsd ?? max(cap - budgetSpend, 0))
             return "Est. \(spent) / \(capText) this month · \(left) left"
         }
         return canSetCap
@@ -2216,6 +2289,9 @@ public struct MusicAccountPublic: Codable, Identifiable, Hashable, Sendable {
 }
 
 public struct MusicProviderSummary: Codable, Identifiable, Hashable, Sendable {
+    public var available: Bool?
+    public var receiverActive: Bool?
+    public var oauthConfigured: Bool?
     public let id: String
     public let name: String
     public let isDefault: Bool
@@ -2224,18 +2300,22 @@ public struct MusicProviderSummary: Codable, Identifiable, Hashable, Sendable {
     private let kind: String?
 
     public var accountLinkTitle: String? {
-        guard supportsAccountLink else { return nil }
+        guard available != false, supportsAccountLink else { return nil }
         if (kind ?? id) == "apple_music" { return "Set Up" }
         return accounts.isEmpty ? "Link" : "Add"
     }
 
     public var accountStatusText: String {
+        if available == false { return "Not installed on this display" }
         if !accounts.isEmpty { return accounts.map(\.displayName).joined(separator: ", ") }
         if (kind ?? id) == "youtube" { return "Built in" }
         return supportsAccountLink ? "Not linked" : "Ready"
     }
 
     enum CodingKeys: String, CodingKey {
+        case available
+        case receiverActive = "receiver_active"
+        case oauthConfigured = "oauth_configured"
         case id, name, accounts, kind
         case isDefault = "is_default"
         case supportsAccountLink = "supports_account_link"
@@ -2243,8 +2323,14 @@ public struct MusicProviderSummary: Codable, Identifiable, Hashable, Sendable {
 
     public init(
         id: String, name: String, isDefault: Bool = false,
-        accounts: [MusicAccountPublic] = [], supportsAccountLink: Bool? = nil
+        accounts: [MusicAccountPublic] = [], supportsAccountLink: Bool? = nil,
+        available: Bool? = nil,
+        receiverActive: Bool? = nil,
+        oauthConfigured: Bool? = nil
     ) {
+        self.available = available
+        self.receiverActive = receiverActive
+        self.oauthConfigured = oauthConfigured
         self.id = id
         self.name = name
         self.isDefault = isDefault
@@ -2255,6 +2341,9 @@ public struct MusicProviderSummary: Codable, Identifiable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        available = try c.decodeIfPresent(Bool.self, forKey: .available)
+        receiverActive = try c.decodeIfPresent(Bool.self, forKey: .receiverActive)
+        oauthConfigured = try c.decodeIfPresent(Bool.self, forKey: .oauthConfigured)
         id = try c.decode(String.self, forKey: .id)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
         isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
@@ -2979,6 +3068,9 @@ public struct OAuthStartResponse: Codable, Hashable, Sendable {
 }
 
 public struct PhotoManifestEntry: Codable, Hashable, Sendable {
+    public var locationLabel: String?
+    public var city: String?
+    public var country: String?
     public let assetId: String
     public let filename: String
     public let sha256: String
@@ -2988,6 +3080,9 @@ public struct PhotoManifestEntry: Codable, Hashable, Sendable {
     public let focalSource: String?
 
     enum CodingKeys: String, CodingKey {
+        case locationLabel = "location_label"
+        case city
+        case country
         case filename, sha256
         case assetId = "asset_id"
         case uploadedAt = "uploaded_at"
@@ -3003,8 +3098,14 @@ public struct PhotoManifestEntry: Codable, Hashable, Sendable {
         uploadedAt: UInt64,
         focalX: Double? = nil,
         focalY: Double? = nil,
-        focalSource: String? = nil
+        focalSource: String? = nil,
+        locationLabel: String? = nil,
+        city: String? = nil,
+        country: String? = nil
     ) {
+        self.locationLabel = locationLabel
+        self.city = city
+        self.country = country
         self.assetId = assetId
         self.filename = filename
         self.sha256 = sha256

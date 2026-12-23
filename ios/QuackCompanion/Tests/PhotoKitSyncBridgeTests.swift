@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
+import BackgroundTasks
 import Foundation
 import QuackKit
 import XCTest
@@ -71,5 +72,59 @@ extension PhotoKitSyncBridgeTests {
             ) { _ in XCTFail("Forgotten unit started a photo scan") }
             XCTFail("Forgotten unit was accepted")
         } catch is CancellationError {}
+    }
+}
+
+extension PhotoKitSyncBridgeTests {
+    func testRefreshAndProcessingAreIndependentlyScheduled() throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let refresh = try XCTUnwrap(PhotoKitSyncBridge.BackgroundSync.refresh.request(now: now, lowPower: true)
+            as? BGAppRefreshTaskRequest)
+        let full = try XCTUnwrap(PhotoKitSyncBridge.BackgroundSync.processing.request(now: now, lowPower: false)
+            as? BGProcessingTaskRequest)
+        XCTAssertTrue(refresh.identifier.hasSuffix(".photo-refresh"))
+        XCTAssertTrue(full.identifier.hasSuffix(".photo-sync"))
+        XCTAssertEqual(refresh.earliestBeginDate, now.addingTimeInterval(1800))
+        XCTAssertEqual(full.earliestBeginDate, now.addingTimeInterval(3600))
+        XCTAssertTrue(full.requiresNetworkConnectivity)
+        XCTAssertFalse(full.requiresExternalPower)
+        let low = try XCTUnwrap(PhotoKitSyncBridge.BackgroundSync.processing.request(now: now, lowPower: true)
+            as? BGProcessingTaskRequest)
+        XCTAssertTrue(low.requiresExternalPower)
+    }
+
+    @MainActor
+    func testMissingSavedRoutesFallBackToPinnedOriginsOnly() throws {
+        var unit = SavedUnit(id: "display", friendlyName: "Display", remoteURLString: "https://ha.example/",
+                             lastKnownEndpointURLString: "http://192.0.2.10:8080/")
+        unit.routes = [UnitRoute(urlString: "http://192.0.2.11:8080/", kind: .lan)]
+        let store = UnitStore(defaults: UserDefaults(suiteName: UUID().uuidString)!,
+                              tokenStore: InMemoryTokenStore(initial: [:]), preloadUnits: [unit])
+        let routes = PhotoKitSyncBridge.backgroundRoutes(for: unit, store: store)
+        XCTAssertEqual(routes.compactMap { $0.url?.host }, ["192.0.2.11", "192.0.2.10", "ha.example"])
+        unit.pairedOverHTTPSOnly = true
+        XCTAssertEqual(PhotoKitSyncBridge.backgroundRoutes(for: unit, store: store).compactMap { $0.url?.host }, ["ha.example"])
+    }
+
+    @MainActor
+    func testBackgroundRaceRejectsWrongDisplayAndReachesSavedLANFallback() async throws {
+        var unit = SavedUnit(id: DemoFlockData.kitchenUnitId, friendlyName: "Kitchen",
+                             lastKnownEndpointURLString: "http://192.0.2.10:8080/")
+        unit.routes = [UnitRoute(urlString: "http://192.0.2.11:8080/", kind: .lan)]
+        let store = UnitStore(defaults: UserDefaults(suiteName: UUID().uuidString)!,
+                              tokenStore: InMemoryTokenStore(initial: [:]), preloadUnits: [unit])
+        let outcome = try await UnitRouteRacer.fetchStateRacing(
+            routes: PhotoKitSyncBridge.backgroundRoutes(for: unit, store: store), expectedUnitId: unit.id,
+            otherSavedUnitIds: [DemoFlockData.livingRoomUnitId], bearerToken: "test", apiClient: DemoQuackAPIClient()
+        )
+        XCTAssertEqual(outcome.route.url?.host, "192.0.2.10")
+        XCTAssertEqual(outcome.state.unit.unitId, unit.id)
+    }
+
+    func testBoundedPlaceBackfillAdvancesPastUnresolvedPhotos() {
+        let ids = (0..<25).map { String($0) }
+        XCTAssertEqual(PhotoKitSyncBridge.placeBatch(ids, offset: 0), Array(ids.prefix(20)))
+        XCTAssertEqual(PhotoKitSyncBridge.placeBatch(ids, offset: 20), Array(ids.suffix(5)) + Array(ids.prefix(15)))
+        XCTAssertEqual(PhotoKitSyncBridge.placeBatch([], offset: 20), [])
     }
 }

@@ -1439,3 +1439,183 @@ struct APIClientTests {
         #expect(unready.voiceUnreadyReason == "openai_codex_not_connected")
     }
 }
+
+extension APIClientTests {
+    @Test("Backup export, key rotation, pull token and restore preserve binary data and warnings")
+    func encryptedBackupLifecycle() async throws {
+        let archive = Data("QBK1".utf8) + Data([0, 255, 42, 0])
+        let token = UUID().uuidString
+        let originalKey = UUID().uuidString
+        let replacementKey = UUID().uuidString
+        let pullValue = UUID().uuidString
+        MockURLProtocol.setHandler { request in
+            let url = try #require(request.url)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)")
+            let body = Self.readRequestBody(request)
+            let response: Data
+            var status = 200
+            switch (request.httpMethod ?? "", url.path) {
+            case ("GET", "/api/backup/status"):
+                response = Data(#"{"recovery_key_initialized":true,"recovery_key_revealed":false,"recovery_key_locked":false,"pull_token_configured":false,"content_etag":"v1","tracked_files":3,"estimated_bytes":8}"#.utf8)
+            case ("POST", "/api/backup/recovery-key"):
+                let payload = try JSONDecoder().decode([String: JSONValue].self, from: body)
+                if payload["rotate"] == .bool(true) {
+                    #expect(payload["current_recovery_key"] == .string(originalKey))
+                    response = Data(#"{"rotated":true,"recovery_key":"\#(replacementKey)"}"#.utf8)
+                } else {
+                    #expect(payload.isEmpty)
+                    response = Data(#"{"revealed":true,"one_time_reveal":true,"recovery_key":"\#(originalKey)"}"#.utf8)
+                }
+            case ("POST", "/api/backup/pull-token"):
+                response = Data(#"{"pull_token":"\#(pullValue)"}"#.utf8)
+            case ("GET", "/api/backup/latest"):
+                #expect(url.query == "include_packs=1")
+                #expect(request.value(forHTTPHeaderField: "Accept") == "application/octet-stream")
+                response = archive
+            case ("POST", "/api/backup/restore"):
+                #expect(body == archive)
+                #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+                if request.value(forHTTPHeaderField: "X-Quack-Recovery-Key") == "wrong" {
+                    status = 400
+                    response = Data(#"{"error":"Wrong recovery key"}"#.utf8)
+                } else {
+                    #expect(request.value(forHTTPHeaderField: "X-Quack-Recovery-Key") == replacementKey)
+                    response = Data(#"{"ok":true,"summary":{"format_version":1,"created_at_unix":123,"restored_files":3,"preserved_device_local_files":1,"include_packs":true,"restart_recommended":true},"policy_downgrade_warning":true}"#.utf8)
+                }
+            default: throw URLError(.badURL)
+            }
+            return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, response)
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+        let client = makeClient()
+        let status = try await client.fetchBackupStatus(baseURL: baseURL, bearerToken: token)
+        #expect(status.recoveryKeyInitialized && !status.recoveryKeyRevealed)
+        #expect(status.trackedFiles == 3)
+        let reveal = try await client.revealRecoveryKey(baseURL: baseURL, bearerToken: token)
+        let old = try #require(reveal.resolvedKey)
+        #expect(reveal.oneTimeReveal == true)
+        let rotated = try await client.rotateRecoveryKey(baseURL: baseURL, bearerToken: token, currentRecoveryKey: old)
+        let key = try #require(rotated.resolvedKey)
+        #expect(rotated.rotated == true && old != key)
+        let pull = try await client.generateBackupPullToken(baseURL: baseURL, bearerToken: token)
+        #expect(pull.resolvedToken == pullValue)
+        let file = try await client.downloadLatestBackup(baseURL: baseURL, bearerToken: token, includePacks: true)
+        #expect(file == archive)
+        let result = try await client.restoreBackup(baseURL: baseURL, bearerToken: token, archiveData: file, recoveryKey: " \(key)\n")
+        #expect(result.ok && result.policyDowngradeWarning == true)
+        #expect(result.summary?.restoredFiles == 3)
+        #expect(result.summary?.preservedDeviceLocalFiles == 1)
+        #expect(result.summary?.restartRecommended == true)
+        await #expect(throws: QuackAPIError.httpError(statusCode: 400, message: "Wrong recovery key")) {
+            try await client.restoreBackup(baseURL: baseURL, bearerToken: token, archiveData: file, recoveryKey: "wrong")
+        }
+        let legacy = try JSONDecoder().decode(BackupRestoreResponse.self, from: Data(#"{"ok":true}"#.utf8))
+        #expect(legacy.summary == nil && legacy.policyDowngradeWarning == nil)
+    }
+
+    @Test("Only complete settings events advance controls, including revisions above Int64.max")
+    func settingsEvents() throws {
+        var parser = SettingsEventParser()
+        let lines = [
+            ": keepalive", "", "event: other", "data: {}", "", "event: settings", "data: broken", "",
+            "event: settings", #"data: {"revision":18446744073709551615,"volume":12,"#,
+            #"data: "muted":true,"brightness":70,"updated_at_unix":123}"#, ": keepalive", ""
+        ]
+        let patches = lines.compactMap { parser.consume($0) }
+        #expect(patches.count == 1)
+        let patch = try #require(patches.first)
+        #expect(patch.revision == UInt64.max)
+        #expect(patch.muted && patch.volume == 12 && patch.brightness == 70)
+        #expect(patch.advances(nil))
+        #expect(patch.advances(UInt64.max - 1))
+        #expect(!patch.advances(UInt64.max))
+        let older = DeviceControlsPatch(revision: 1, volume: 0, muted: false, brightness: 5, updatedAtUnix: 125)
+        #expect(!older.advances(patch.revision))
+    }
+
+    @Test("Live controls use the authenticated SSE endpoint and preserve 404 for polling")
+    func controlsStream() async throws {
+        MockURLProtocol.setHandler { request in
+            let url = try #require(request.url)
+            #expect(url.path == "/api/state/stream")
+            #expect(request.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+            let legacy = request.value(forHTTPHeaderField: "Authorization") == "Bearer legacy"
+            let data = Data("event: settings\r\ndata: {\"revision\":8,\"volume\":13,\"muted\":false,\"brightness\":40,\"updated_at_unix\":100}\r\n\r\n".utf8)
+            return (HTTPURLResponse(url: url, statusCode: legacy ? 404 : 200, httpVersion: nil,
+                                    headerFields: ["Content-Type": "text/event-stream"])!, data)
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+        let client = makeClient()
+        var revisions: [UInt64] = []
+        for try await update in client.streamStateUpdates(baseURL: baseURL, bearerToken: "current") {
+            revisions.append(update.revision)
+        }
+        #expect(revisions == [8])
+        await #expect(throws: QuackAPIError.httpError(statusCode: 404, message: "")) {
+            for try await _ in client.streamStateUpdates(baseURL: baseURL, bearerToken: "legacy") {}
+        }
+    }
+
+    @Test("Music availability, per-account usage and Gemini spend preserve old firmware defaults")
+    func capabilitiesAndUsage() throws {
+        let decoder = JSONDecoder()
+        let old = try decoder.decode(UnitCapabilities.self, from: Data("{}".utf8))
+        #expect(!old.stateStream && !old.photoMetadata)
+        let current = try decoder.decode(UnitCapabilities.self, from: Data(#"{"state_stream":true,"photo_metadata":true}"#.utf8))
+        #expect(current.stateStream && current.photoMetadata)
+        let spotify = try decoder.decode(MusicProviderSummary.self, from: Data(#"{"id":"spotify","available":false,"receiver_active":false,"oauth_configured":true}"#.utf8))
+        #expect(spotify.available == false && spotify.receiverActive == false && spotify.oauthConfigured == true)
+        #expect(spotify.accountLinkTitle == nil)
+        #expect(spotify.accountStatusText == "Not installed on this display")
+        let legacy = try decoder.decode(MusicProviderSummary.self, from: Data(#"{"id":"spotify"}"#.utf8))
+        #expect(legacy.available == nil && legacy.accountLinkTitle == "Link")
+        let payload = Data(#"""
+        {"monthly_budget_usd":10,"month_cost_usd":13,"budget_spend_usd":3,
+         "by_provider":{"openai_codex":{"turns":9,"audio_seconds":5.5,"billing_mode":"subscription_included"},
+                        "xai_grok":{"turns":2,"estimated_usd":10,"billing_mode":"metered"},"gemini":{"estimated_usd":3}},
+         "billing_alerts":{"gemini_credits_depleted":true,"cooldown_reason":"billing"}}
+        """#.utf8)
+        let usage = try decoder.decode(ApiUsageSnapshot.self, from: payload)
+        #expect(usage.byProvider?["openai_codex"]?.billingLabel == "Included with account")
+        #expect(usage.byProvider?["openai_codex"]?.audioSeconds == 5.5)
+        #expect(usage.byProvider?["xai_grok"]?.turns == 2)
+        #expect(usage.byProvider?["xai_grok"]?.billingLabel == "Metered · $10.00")
+        #expect(!usage.isOverBudget && usage.clampedProgress == 0.3)
+        #expect(usage.conciseUsageLine(canSetCap: true).contains("$3.00"))
+        let runtime = try decoder.decode(VoiceRuntimeStatusSnapshot.self, from: payload)
+        #expect(runtime.billingAlerts?.geminiCreditsDepleted == true)
+        #expect(usage.billingAlerts?.cooldownReason == "billing")
+    }
+
+    @Test("Member rename omits the self ID and metadata sends only the file and coarse place")
+    func memberAndPhotoMetadata() async throws {
+        MockURLProtocol.setHandler { request in
+            let url = try #require(request.url)
+            let payload = try JSONDecoder().decode([String: JSONValue].self, from: Self.readRequestBody(request))
+            #expect(request.httpMethod == "POST")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test")
+            switch url.path {
+            case "/api/pair/devices/name":
+                if payload["device_name"] == .string("Sam") {
+                    #expect(payload == ["device_name": .string("Sam")])
+                } else {
+                    #expect(payload == ["device_name": .string("Alex"), "id": .string("other")])
+                }
+            case "/api/photos/metadata":
+                #expect(payload == ["album": .string("trip"), "updates": .array([
+                    .object(["file": .string("1.jpg"), "city": .string("Paris")])
+                ])])
+            default: throw URLError(.badURL)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"ok":true,"updated":1}"#.utf8))
+        }
+        defer { MockURLProtocol.setHandler(nil) }
+        let client = makeClient()
+        try await client.renameDevice(baseURL: baseURL, bearerToken: "test", id: nil, deviceName: " Sam ")
+        try await client.renameDevice(baseURL: baseURL, bearerToken: "test", id: "other", deviceName: "Alex")
+        let count = try await client.updatePhotoMetadata(baseURL: baseURL, bearerToken: "test", albumSlug: "trip",
+                                                         updates: [.init(file: "1.jpg", city: "Paris", country: nil)])
+        #expect(count == 1)
+    }
+}

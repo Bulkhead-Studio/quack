@@ -10,6 +10,7 @@ public enum QuackSharedContainer {
     public static let appGroupInfoKey = "QuackAppGroupIdentifier"
     public static let keychainAccessGroupInfoKey = "QuackKeychainAccessGroup"
 
+    public static let memberDeviceNameDefaultsKey = "org.projectquack.companion.memberDeviceName"
     public static let savedUnitsDefaultsKey = "org.projectquack.companion.savedUnits"
     public static let savedHomesDefaultsKey = "org.projectquack.companion.savedHomes"
     public static let activeHomeDefaultsKey = "org.projectquack.companion.activeHomeId"

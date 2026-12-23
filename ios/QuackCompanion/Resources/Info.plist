@@ -5,6 +5,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).photo-sync</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).photo-refresh</string>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).calendar-sync</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
@@ -83,6 +84,7 @@
 	<array>
 		<string>audio</string>
 		<string>processing</string>
+		<string>fetch</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

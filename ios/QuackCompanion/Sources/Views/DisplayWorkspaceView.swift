@@ -429,7 +429,7 @@ struct DisplayWorkspaceView: View {
                     activeDestination = .logs
                 } label: {
                     QuackDestinationRow(
-                        title: "Logs & Voice Traces",
+                        title: "Activity Log",
                         systemImage: "doc.text.magnifyingglass",
                         iconTint: QuackTokens.Semantic.cool.color
                     )

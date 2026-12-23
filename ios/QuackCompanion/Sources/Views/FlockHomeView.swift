@@ -139,7 +139,7 @@ struct FlockHomeView: View {
                     coordinator: coordinator,
                     homeId: activeHome.id,
                     section: .ai,
-                    title: "AI (Voice & Brain)"
+                    title: "Voice & AI"
                 )
                 .environment(\.quackPalette, palette)
                 .environment(\.quackStill, isStill)

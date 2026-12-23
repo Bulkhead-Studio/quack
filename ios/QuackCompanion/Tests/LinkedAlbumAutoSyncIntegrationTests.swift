@@ -244,3 +244,79 @@ final class LinkedAlbumAutoSyncIntegrationTests: XCTestCase {
         coordinator.stopConnectivity()
     }
 }
+
+extension LinkedAlbumAutoSyncIntegrationTests {
+    func testBackgroundHandoffFinishesOrExpiresExactlyOnce() async {
+        let target = LinkedAlbumSyncTarget(unitId: "display", album: LinkedAlbum(id: "source", slug: "a", label: "A"))
+        for shouldExpire in [false, true] {
+            var started = false
+            var cancelled = false
+            var ends = 0
+            var expiration: (@MainActor @Sendable () -> Void)?
+            var resume: CheckedContinuation<Void, Never>?
+            let sync = LinkedAlbumAutoSyncCoordinator(
+                isDemoMode: false, authorizationStatus: { .authorized }, currentTargets: { [target] },
+                runSync: { _, _ in
+                    started = true
+                    await withCheckedContinuation { resume = $0 }
+                    cancelled = Task.isCancelled
+                    return !cancelled
+                },
+                onObservedAlbumIdsChanged: { _ in },
+                beginHandoff: { expire in
+                    expiration = expire
+                    return { ends += 1 }
+                }
+            )
+            sync.handleDidBecomeActive()
+            for _ in 0..<100 where !started { await Task.yield() }
+            XCTAssertTrue(started)
+            sync.handleDidEnterBackground()
+            XCTAssertNotNil(expiration)
+            XCTAssertTrue(sync.isSyncInFlight(for: target.key))
+            XCTAssertEqual(ends, 0)
+            if shouldExpire { expiration?() }
+            resume?.resume()
+            await sync.waitForIdle()
+            expiration?()
+            XCTAssertEqual(ends, 1)
+            XCTAssertEqual(cancelled, shouldExpire)
+            XCTAssertFalse(sync.isSyncInFlight(for: target.key))
+        }
+    }
+
+    func testManualHandoffReleasesOnReturnAndIgnoresStaleExpiration() {
+        let key = LinkedAlbumSyncKey(unitId: "display", albumId: "source")
+        var ends = 0
+        var expiration: (@MainActor @Sendable () -> Void)?
+        let sync = LinkedAlbumAutoSyncCoordinator(
+            isDemoMode: false, authorizationStatus: { .authorized }, currentTargets: { [] },
+            runSync: { _, _ in true }, onObservedAlbumIdsChanged: { _ in },
+            beginHandoff: { expire in expiration = expire; return { ends += 1 } }
+        )
+        sync.handleDidBecomeActive()
+        XCTAssertTrue(sync.beginManualSync(for: key))
+        sync.handleDidEnterBackground()
+        let stale = expiration
+        sync.handleDidBecomeActive()
+        XCTAssertEqual(ends, 1)
+        sync.handleDidEnterBackground()
+        stale?()
+        XCTAssertEqual(ends, 1)
+        sync.endManualSync(for: key)
+        XCTAssertEqual(ends, 2)
+    }
+
+    func testMemberNamePersistsAndClearingRestoresDeviceDefault() {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let tokens = InMemoryTokenStore(initial: [:])
+        let store = UnitStore(defaults: defaults, tokenStore: tokens)
+        let fallback = store.memberDeviceName
+        store.memberDeviceName = "  Alex \n"
+        XCTAssertEqual(UnitStore(defaults: defaults, tokenStore: tokens).memberDeviceName, "Alex")
+        store.memberDeviceName = String(repeating: "a", count: 50)
+        XCTAssertEqual(store.memberDeviceName.count, 48)
+        store.memberDeviceName = "  "
+        XCTAssertEqual(UnitStore(defaults: defaults, tokenStore: tokens).memberDeviceName, fallback)
+    }
+}

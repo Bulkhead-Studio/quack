@@ -648,6 +648,8 @@ public struct SyncSummary: Codable, Hashable, Sendable {
     public let deleted: Int
     public let failed: Int
     public let totalInAlbum: Int
+    public let backfilledFocal: Int
+    public let backfilledLocation: Int
 
     public init(
         albumSlug: String,
@@ -655,7 +657,9 @@ public struct SyncSummary: Codable, Hashable, Sendable {
         uploaded: Int,
         deleted: Int,
         failed: Int,
-        totalInAlbum: Int
+        totalInAlbum: Int,
+        backfilledFocal: Int = 0,
+        backfilledLocation: Int = 0
     ) {
         self.albumSlug = albumSlug
         self.albumLabel = albumLabel
@@ -663,6 +667,8 @@ public struct SyncSummary: Codable, Hashable, Sendable {
         self.deleted = deleted
         self.failed = failed
         self.totalInAlbum = totalInAlbum
+        self.backfilledFocal = backfilledFocal
+        self.backfilledLocation = backfilledLocation
     }
 }
 

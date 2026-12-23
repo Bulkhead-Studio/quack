@@ -74,7 +74,7 @@ private enum CollectionScanResult: Sendable {
 }
 
 private struct UncheckedSendableBGTask: @unchecked Sendable {
-    let task: BGProcessingTask
+    let task: BGTask
 }
 
 private final class PhotoRequestCancelBox: @unchecked Sendable {
@@ -166,18 +166,11 @@ public actor PhotoKitSyncBridge {
 
     private static let maxLongEdgePixels = 1600
     private static let jpegQuality: CGFloat = 0.85
-    private static let focalSupportCacheTTL: TimeInterval = 10 * 60
-
-    private struct FocalSupportCacheEntry {
-        let supported: Bool
-        let checkedAt: Date
-    }
-
     private let session: URLSession
     private var cachedAlbums: (fetchedAt: Date, albums: [PhotoAlbumInfo])?
     private var placeCache: [String: CachedCoarsePlace] = [:]
-    private var lastGeocodeAt: Date = .distantPast
-    private var focalSupportByEndpoint: [String: FocalSupportCacheEntry] = [:]
+    private var nextGeocode = ContinuousClock.now
+    private var placeOffsets: [LinkedAlbumSyncKey: Int] = [:]
     private let flightGate = AlbumSyncFlightGate()
 
     /// Reads current Photo Library authorization state without ever prompting the user.
@@ -224,41 +217,75 @@ public actor PhotoKitSyncBridge {
 
     // MARK: - Background Sync Registration & Scheduling
 
+    enum BackgroundSync: CaseIterable, Sendable {
+        case refresh, processing
+
+        var identifier: String {
+            let bundle = Bundle.main.bundleIdentifier ?? "org.projectquack.companion"
+            return self == .refresh ? "\(bundle).photo-refresh" : PhotoKitSyncBridge.backgroundTaskIdentifier
+        }
+
+        func request(now: Date, lowPower: Bool) -> BGTaskRequest {
+            switch self {
+            case .refresh:
+                let request = BGAppRefreshTaskRequest(identifier: identifier)
+                request.earliestBeginDate = now.addingTimeInterval(30 * 60)
+                return request
+            case .processing:
+                let request = BGProcessingTaskRequest(identifier: identifier)
+                request.requiresNetworkConnectivity = true
+                request.requiresExternalPower = lowPower
+                request.earliestBeginDate = now.addingTimeInterval(60 * 60)
+                return request
+            }
+        }
+
+        func submit() -> Bool {
+            do {
+                try BGTaskScheduler.shared.submit(request(now: Date(), lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled))
+                return true
+            } catch {
+                PhotoKitSyncBridge.logger.error("Could not schedule photo sync: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
+        }
+    }
+
     @discardableResult
     public nonisolated static func registerBackgroundSync() -> Bool {
-        let registered = BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: backgroundTaskIdentifier,
-            using: nil
-        ) { task in
-            guard let processingTask = task as? BGProcessingTask else {
-                task.setTaskCompleted(success: false)
-                return
+        var success = true
+        for mode in BackgroundSync.allCases {
+            let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: mode.identifier, using: nil) { task in
+                guard (mode == .refresh && task is BGAppRefreshTask) || (mode == .processing && task is BGProcessingTask) else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                handleBackgroundSyncTask(task, mode: mode)
             }
-            handleBackgroundSyncTask(processingTask)
+            if !registered { success = false }
         }
-        if !registered {
-            logger.error("Failed to register BGProcessingTask '\(backgroundTaskIdentifier, privacy: .public)'")
-        }
-        return registered
+        return success
     }
 
     @discardableResult
     public nonisolated static func scheduleBackgroundSync() -> Bool {
-        let request = BGProcessingTaskRequest(identifier: backgroundTaskIdentifier)
-        request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = true
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 4 * 60 * 60)
-        do {
-            try BGTaskScheduler.shared.submit(request)
-            return true
-        } catch {
-            logger.error("Failed to schedule photo background sync '\(backgroundTaskIdentifier, privacy: .public)': \(error.localizedDescription, privacy: .public)")
-            return false
-        }
+        let refresh = BackgroundSync.refresh.submit()
+        return BackgroundSync.processing.submit() && refresh
     }
 
-    private nonisolated static func handleBackgroundSyncTask(_ task: BGProcessingTask) {
-        _ = scheduleBackgroundSync()
+    @MainActor
+    static func backgroundRoutes(for unit: SavedUnit, store: UnitStore) -> [UnitRoute] {
+        var routes = store.orderedCandidateRoutes(for: unit)
+        for url in [unit.lastKnownEndpointURL, unit.remoteURL].compactMap({ $0 }) {
+            let route = UnitRoute(urlString: UnitRoute.normalize(url.absoluteString), kind: UnitRouteKind.classify(url: url))
+            if (!unit.pairedOverHTTPSOnly || route.isHTTPS) && !routes.contains(where: { $0.urlString == route.urlString }) {
+                routes.append(route)
+            }
+        }
+        return routes
+    }
+
+    private nonisolated static func handleBackgroundSyncTask(_ task: BGTask, mode: BackgroundSync) {
         let wrappedTask = UncheckedSendableBGTask(task: task)
 
         let syncTask = Task {
@@ -267,15 +294,12 @@ public actor PhotoKitSyncBridge {
                 return
             }
 
-            let jobs: [(unit: SavedUnit, baseURL: URL, token: String)] = await MainActor.run {
+            let jobs: [(unit: SavedUnit, routes: [UnitRoute], others: Set<String>, token: String)] = await MainActor.run {
                 let store = UnitStore()
+                let ids = Set(store.savedUnits.map(\.id))
                 return store.savedUnits.compactMap { unit in
-                    guard !unit.linkedAlbums.isEmpty,
-                          let token = store.token(for: unit.id),
-                          let url = unit.remoteURL ?? unit.lastKnownEndpointURL else {
-                        return nil
-                    }
-                    return (unit, url, token)
+                    guard !unit.linkedAlbums.isEmpty, let token = store.token(for: unit.id) else { return nil }
+                    return (unit, backgroundRoutes(for: unit, store: store), ids.subtracting([unit.id]), token)
                 }
             }
 
@@ -284,11 +308,20 @@ public actor PhotoKitSyncBridge {
                 return
             }
 
+            // Resubmit only this job. Refresh must not postpone the less frequent full pass.
+            _ = mode.submit()
             var allSucceeded = true
             for job in jobs {
                 if Task.isCancelled {
                     allSucceeded = false
                     break
+                }
+                guard let outcome = try? await UnitRouteRacer.fetchStateRacing(
+                    routes: job.routes, expectedUnitId: job.unit.id, otherSavedUnitIds: job.others,
+                    bearerToken: job.token, apiClient: QuackAPIClient.shared
+                ), outcome.state.unit.unitId == job.unit.id, let baseURL = outcome.route.url else {
+                    allSucceeded = false
+                    continue
                 }
                 for album in job.unit.linkedAlbums {
                     if Task.isCancelled {
@@ -300,8 +333,9 @@ public actor PhotoKitSyncBridge {
                         guard let summary = try await PhotoKitSyncBridge.shared.syncAlbumIfIdle(
                             album,
                             unitId: job.unit.id,
-                            baseURL: job.baseURL,
+                            baseURL: baseURL,
                             bearerToken: job.token,
+                            incremental: mode == .refresh,
                             progressHandler: { _ in }
                         ) else {
                             // Another foreground/manual sync already holds atomic single-flight ownership.
@@ -610,6 +644,7 @@ public actor PhotoKitSyncBridge {
         unitId: String,
         baseURL: URL,
         bearerToken: String,
+        incremental: Bool = false,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary? {
         let flightKey = LinkedAlbumSyncKey(unitId: unitId, albumId: album.id)
@@ -621,6 +656,7 @@ public actor PhotoKitSyncBridge {
             album, unitId: unitId, repairManifest: nil,
             baseURL: baseURL,
             bearerToken: bearerToken,
+            incremental: incremental,
             progressHandler: progressHandler
         )
     }
@@ -635,6 +671,7 @@ public actor PhotoKitSyncBridge {
         _ album: LinkedAlbum, unitId: String, repairManifest: SyncedAssetsManifest?,
         baseURL: URL,
         bearerToken: String,
+        incremental: Bool = false,
         progressHandler: @escaping @Sendable (SyncProgress) -> Void
     ) async throws -> SyncSummary {
         // This album may have been unlinked while another album held the display.
@@ -691,19 +728,27 @@ public actor PhotoKitSyncBridge {
             album: album,
             localAssetIds: localAssets.map(\.localIdentifier),
             manifest: manifest,
+            assetIdsWithLocation: Set(localAssets.lazy.filter { $0.latitude != nil && $0.longitude != nil }.map(\.localIdentifier)),
             allowDeletions: allowDeletions
         )
         let plan = delta.plan
-
-        let backfillIds: [String]
-        if album.preserveExistingPhotos || plan.assetIdsToBackfillFocal.isEmpty {
-            backfillIds = []
-        } else {
-            let supported = try await supportsFocalBackfill(baseURL: baseURL, bearerToken: bearerToken)
-            backfillIds = supported ? plan.assetIdsToBackfillFocal : []
+        let remote = Dictionary(uniqueKeysWithValues: manifest.assets.map { ($0.assetId, $0) })
+        var backfillIds: [String] = []
+        var placeIds: [String] = []
+        var backfilledFocal = 0
+        var backfilledLocation = 0
+        // Refresh runs only the photo delta. The initial repair must leave original sidecars untouched.
+        if !incremental, repairManifest == nil,
+           !plan.assetIdsToBackfillFocal.isEmpty || !plan.assetIdsToBackfillLocation.isEmpty {
+            let capabilities = try await backfillCapabilities(baseURL: baseURL, bearerToken: bearerToken)
+            if capabilities?.photoFocal == true { backfillIds = plan.assetIdsToBackfillFocal }
+            if capabilities?.photoMetadata == true {
+                let key = LinkedAlbumSyncKey(unitId: unitId, albumId: album.id)
+                placeIds = Self.placeBatch(plan.assetIdsToBackfillLocation, offset: placeOffsets[key] ?? 0)
+                placeOffsets[key] = (placeOffsets[key] ?? 0) + placeIds.count
+            }
         }
-
-        let totalWork = plan.assetIdsToUpload.count + backfillIds.count + plan.assetIdsToDelete.count
+        let totalWork = plan.assetIdsToUpload.count + backfillIds.count + placeIds.count + plan.assetIdsToDelete.count
         var processed = 0
         var uploadedCount = 0
         var failedCount = 0
@@ -809,7 +854,10 @@ public actor PhotoKitSyncBridge {
                         nextBackfillIdx += 1
                         group.addTask {
                             guard !Task.isCancelled else { return nil }
-                            guard let focal = await self.analyzeFocalForBackfill(assetId: assetId) else {
+                            guard let entry = remote[assetId],
+                                  let focal = await self.analyzeFocalForBackfill(
+                                    entry: entry, albumSlug: album.slug, baseURL: baseURL, bearerToken: bearerToken
+                                  ) else {
                                 return nil
                             }
                             return PhotoFocalUpdateItem(assetId: assetId, focal: focal)
@@ -833,12 +881,15 @@ public actor PhotoKitSyncBridge {
                         if pendingUpdates.count >= batchSize {
                             let batch = pendingUpdates
                             pendingUpdates.removeAll(keepingCapacity: true)
-                            continueBackfill = try await self.sendFocalBackfillBatch(
+                            try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: false)
+                            let updated = try await self.sendFocalBackfillBatch(
                                 batch,
                                 albumSlug: album.slug,
                                 baseURL: baseURL,
                                 bearerToken: bearerToken
                             )
+                            continueBackfill = updated != nil
+                            backfilledFocal += updated ?? 0
                             if !continueBackfill {
                                 group.cancelAll()
                                 break
@@ -865,16 +916,44 @@ public actor PhotoKitSyncBridge {
                 throw CancellationError()
             }
             if continueBackfill && !pendingUpdates.isEmpty {
-                _ = try await sendFocalBackfillBatch(
+                try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: false)
+                backfilledFocal += try await sendFocalBackfillBatch(
                     pendingUpdates,
                     albumSlug: album.slug,
                     baseURL: baseURL,
                     bearerToken: bearerToken
-                )
+                ) ?? 0
             }
         }
 
-        let summary = try await delta.finish(uploaded: uploadedCount, readManifest: readManifest) {
+        var updates: [PhotoMetadataUpdate] = []
+        for id in placeIds {
+            try Task.checkCancellation()
+            processed += 1
+            guard let asset = localById[id], let entry = remote[id] else { continue }
+            let place = await resolveCoarsePlace(latitude: asset.latitude, longitude: asset.longitude)
+            if place.city != nil || place.country != nil {
+                updates.append(PhotoMetadataUpdate(file: entry.filename, city: place.city, country: place.country))
+            }
+        }
+        if !updates.isEmpty {
+            try await Self.checkLink(album, unitId: unitId, token: bearerToken, repairing: false)
+            do {
+                backfilledLocation = try await QuackAPIClient.shared.updatePhotoMetadata(
+                    baseURL: baseURL, bearerToken: bearerToken, albumSlug: album.slug, updates: updates
+                )
+            } catch QuackAPIError.unauthorized {
+                throw PhotoSyncError.unauthorized
+            } catch {
+                try Task.checkCancellation()
+                Self.logger.warning("Place updates deferred until next sync")
+            }
+        }
+
+        let summary = try await delta.finish(
+            uploaded: uploadedCount, backfilledFocal: backfilledFocal, backfilledLocation: backfilledLocation,
+            readManifest: readManifest
+        ) {
             [processed, uploadedCount] staleId, deleted in
             guard Self.authorizationState() == .authorized else {
                 throw PhotoSyncError.albumUnavailable(album.label)
@@ -933,52 +1012,21 @@ public actor PhotoKitSyncBridge {
 
     // MARK: - HTTP Sync API
 
-    private static func focalEndpointCacheKey(for baseURL: URL) -> String {
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            return baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-        }
-        components.query = nil
-        components.fragment = nil
-        let raw = components.string ?? baseURL.absoluteString
-        return raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+    // Rotate past unresolved locations so a persistent miss cannot block the rest of an album.
+    nonisolated static func placeBatch(_ ids: [String], offset: Int) -> [String] {
+        guard !ids.isEmpty else { return [] }
+        return (0..<min(20, ids.count)).map { ids[(offset + $0) % ids.count] }
     }
 
-    private func cacheFocalBackfillSupport(_ supported: Bool, for baseURL: URL) {
-        let key = Self.focalEndpointCacheKey(for: baseURL)
-        focalSupportByEndpoint[key] = FocalSupportCacheEntry(supported: supported, checkedAt: Date())
-    }
-
-    private func supportsFocalBackfill(baseURL: URL, bearerToken: String) async throws -> Bool {
-        if Task.isCancelled {
-            throw CancellationError()
-        }
-        let key = Self.focalEndpointCacheKey(for: baseURL)
-        if let cached = focalSupportByEndpoint[key],
-           Date().timeIntervalSince(cached.checkedAt) < Self.focalSupportCacheTTL {
-            return cached.supported
-        }
+    private func backfillCapabilities(baseURL: URL, bearerToken: String) async throws -> UnitCapabilities? {
+        try Task.checkCancellation()
         do {
-            let info = try await QuackAPIClient.shared.fetchInfo(
-                baseURL: baseURL,
-                bearerToken: bearerToken
-            )
-            let supported = info.capabilities.photoFocal
-            focalSupportByEndpoint[key] = FocalSupportCacheEntry(supported: supported, checkedAt: Date())
-            if !supported {
-                Self.logger.info("Skipping focal backfill for display without photo_focal capability")
-            }
-            return supported
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            throw CancellationError()
+            return try await QuackAPIClient.shared.fetchInfo(baseURL: baseURL, bearerToken: bearerToken).capabilities
         } catch QuackAPIError.unauthorized {
             throw PhotoSyncError.unauthorized
         } catch {
-            // Transient reachability / server error: skip backfill for this sync pass without
-            // caching the endpoint as permanently unsupported.
-            Self.logger.warning("Skipping focal backfill after /api/info capability check failed: \(error.localizedDescription, privacy: .public)")
-            return false
+            try Task.checkCancellation()
+            return nil
         }
     }
 
@@ -987,40 +1035,28 @@ public actor PhotoKitSyncBridge {
         albumSlug: String,
         baseURL: URL,
         bearerToken: String
-    ) async throws -> Bool {
-        guard !batch.isEmpty else { return true }
+    ) async throws -> Int? {
+        guard !batch.isEmpty else { return 0 }
         if Task.isCancelled {
             throw CancellationError()
         }
         do {
-            _ = try await QuackAPIClient.shared.updatePhotoFocalPoints(
+            let receipt = try await QuackAPIClient.shared.updatePhotoFocalPoints(
                 baseURL: baseURL,
                 bearerToken: bearerToken,
                 albumSlug: albumSlug,
                 updates: batch
             )
-            return true
+            return receipt.ok ? receipt.updated : nil
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .cancelled {
             throw CancellationError()
         } catch QuackAPIError.unauthorized {
             throw PhotoSyncError.unauthorized
-        } catch QuackAPIError.httpError(let statusCode, _) where statusCode == 404 {
-            // Older display firmware without `/api/photos/focal`: cache unsupported and abort.
-            cacheFocalBackfillSupport(false, for: baseURL)
-            return false
-        } catch QuackAPIError.transport(let detail) {
-            // Display offline / timed out: abort remaining backfill batches for this sync pass.
-            Self.logger.warning("Focal backfill batch aborted (transport): \(detail, privacy: .public)")
-            return false
-        } catch QuackAPIError.httpError(let statusCode, let message) where statusCode >= 500 {
-            Self.logger.warning("Focal backfill batch aborted (HTTP \(statusCode)): \(message, privacy: .public)")
-            return false
         } catch {
-            // Abort remaining backfill batches for this pass instead of retrying doomed photos.
-            Self.logger.warning("Focal backfill batch failed: \(error.localizedDescription, privacy: .public)")
-            return false
+            Self.logger.warning("Photo framing deferred until next sync")
+            return nil
         }
     }
 
@@ -1153,12 +1189,14 @@ public actor PhotoKitSyncBridge {
             return hit
         }
 
-        // Gentle throttle on cache misses to stay well under Apple CLGeocoder rate limits.
-        let elapsed = Date().timeIntervalSince(lastGeocodeAt)
-        if elapsed < 0.25 {
-            try? await Task.sleep(for: .milliseconds(Int((0.25 - elapsed) * 1000)))
+        // Actor reentrancy means every sleeper must recheck the gate after waking.
+        while ContinuousClock.now < nextGeocode {
+            do { try await Task.sleep(until: nextGeocode, clock: .continuous) }
+            catch { return CachedCoarsePlace(city: nil, country: nil) }
+            if let hit = placeCache[cacheKey] { return hit }
         }
-        lastGeocodeAt = Date()
+        guard !Task.isCancelled else { return CachedCoarsePlace(city: nil, country: nil) }
+        nextGeocode = ContinuousClock.now.advanced(by: .milliseconds(1250))
 
         let coarseLocation = CLLocation(latitude: bucketLat, longitude: bucketLon)
         do {
@@ -1170,13 +1208,10 @@ public actor PhotoKitSyncBridge {
             let city = pm?.locality ?? pm?.subAdministrativeArea ?? pm?.administrativeArea
             let country = pm?.country
             let resolved = CachedCoarsePlace(city: city, country: country)
-            placeCache[cacheKey] = resolved
+            if city != nil || country != nil { placeCache[cacheKey] = resolved }
             return resolved
         } catch {
-            // Cache transient misses briefly as empty for this sync pass so uploads never stall.
-            let empty = CachedCoarsePlace(city: nil, country: nil)
-            placeCache[cacheKey] = empty
-            return empty
+            return CachedCoarsePlace(city: nil, country: nil)
         }
     }
 
@@ -1268,12 +1303,51 @@ public actor PhotoKitSyncBridge {
         }.value
     }
 
+    /// Picker-only albums have no PhotoKit link. Never request library access or prune these files.
+    func frameDisplayPhotos(unitId: String, album: AlbumSummary, baseURL: URL, bearerToken: String,
+                            stillCurrent: @MainActor @Sendable () -> Bool) async throws -> Int {
+        guard let slug = album.companionSlug, !slug.isEmpty, album.enabled, album.kind == "local_folder" else { return 0 }
+        let key = LinkedAlbumSyncKey(unitId: unitId, albumId: album.id)
+        guard let lease = await flightGate.acquire(key: key, mode: .skipIfBusy) else { return 0 }
+        defer { flightGate.release(key: key, token: lease) }
+        guard await stillCurrent() else { return 0 }
+        let manifest = try await QuackAPIClient.shared.fetchSyncedManifest(
+            baseURL: baseURL, bearerToken: bearerToken, albumSlug: slug
+        )
+        guard manifest.slug == slug, manifest.albumId == album.id else { return 0 }
+        var updates: [PhotoFocalUpdateItem] = []
+        for entry in manifest.assets.lazy.filter({ !$0.hasAuthoritativeFocal }).prefix(20) {
+            try Task.checkCancellation()
+            guard await stillCurrent() else { return 0 }
+            if let focal = await Self.displayFocal(entry, albumSlug: slug, baseURL: baseURL, bearerToken: bearerToken) {
+                updates.append(PhotoFocalUpdateItem(assetId: entry.assetId, focal: focal))
+            }
+        }
+        guard await stillCurrent(), !updates.isEmpty else { return 0 }
+        return try await sendFocalBackfillBatch(updates, albumSlug: slug, baseURL: baseURL, bearerToken: bearerToken) ?? 0
+    }
+
+    private static func displayFocal(_ entry: PhotoManifestEntry, albumSlug: String,
+                                     baseURL: URL, bearerToken: String) async -> PhotoFocalPoint? {
+        guard !Task.isCancelled, !entry.hasAuthoritativeFocal,
+              let data = try? await QuackAPIClient.shared.fetchPhotoThumb(
+                  baseURL: baseURL, bearerToken: bearerToken, albumSlug: albumSlug, filename: entry.filename
+              ), !Task.isCancelled else { return nil }
+        return await Task.detached(priority: .utility) { () -> PhotoFocalPoint? in
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            return PhotoFocalDetector.detect(imageSource: source)
+        }.value
+    }
+
     /// Lightweight 640 px thumbnail fetch + on-device Vision analysis for metadata-only focal
     /// backfills of already-synced photos (avoids fetching/re-uploading full JPEGs).
-    private func analyzeFocalForBackfill(assetId: String) async -> PhotoFocalPoint? {
-        guard !Task.isCancelled else { return nil }
+    private func analyzeFocalForBackfill(
+        entry: PhotoManifestEntry, albumSlug: String, baseURL: URL, bearerToken: String
+    ) async -> PhotoFocalPoint? {
+        guard !Task.isCancelled, !entry.hasAuthoritativeFocal else { return nil }
+        let assetId = entry.assetId
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
-            return nil
+            return await Self.displayFocal(entry, albumSlug: albumSlug, baseURL: baseURL, bearerToken: bearerToken)
         }
         let opts = PHImageRequestOptions()
         opts.isNetworkAccessAllowed = true

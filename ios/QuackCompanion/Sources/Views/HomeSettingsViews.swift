@@ -36,7 +36,7 @@ struct HomeAccountsDetailView: View {
             } else {
                 HomeEmptyDisplayStateCard(
                     homeName: home.name,
-                    subtitle: "Pair a Quack display in \(home.name) first to configure shared accounts and settings."
+                    subtitle: "Pair a display to set up \(home.name)."
                 )
                 .padding(18)
             }
@@ -71,6 +71,7 @@ struct HomePhotosDetailView: View {
                 let summary = coordinator.homeSyncSummary(for: home.id)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        QuackCoordinatorNotices(coordinator: coordinator)
                         QuackBentoCard(role: .panel, padding: 14) {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 8) {
@@ -89,7 +90,7 @@ struct HomePhotosDetailView: View {
                                     )
                                 }
 
-                                Text("Albums here belong to \(home.name). Any display set to Follow Home shows them automatically; rooms can opt into custom albums under Look & Photos.")
+                                Text("Displays that follow \(home.name) show these albums.")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
 
@@ -214,7 +215,7 @@ struct HomeDefaultsView: View {
                                 updateDefaults { $0.palette = pal }
                             }
 
-                            Text("Applied to every display in \(home.name) unless that room has a custom Look override.")
+                            Text("Rooms with a custom look keep their colors.")
                                 .font(QuackFont.caption())
                                 .foregroundStyle(palette.idleInk.color)
                         }
@@ -546,11 +547,11 @@ struct ManageHomesView: View {
                                 Image(systemName: "arrow.triangle.2.circlepath")
                                     .foregroundStyle(palette.butter.color)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(summary.unlinked.isEmpty ? "Re-verify Same-Home Sync" : "Link & Sync Displays in \(activeHome.name)")
+                                    Text(summary.unlinked.isEmpty ? "Check Display Sync" : "Link & Sync Displays in \(activeHome.name)")
                                         .foregroundStyle(palette.inkWhite.color)
                                     Text(summary.unlinked.isEmpty
                                         ? "All \(summary.total) displays share AI, Smart Home & Photos"
-                                        : "\(summary.unlinked.count) display\(summary.unlinked.count == 1 ? "" : "s") waiting to join Home mesh")
+                                        : "\(summary.unlinked.count) display\(summary.unlinked.count == 1 ? "" : "s") waiting to connect")
                                         .font(QuackFont.caption())
                                         .foregroundStyle(palette.idleInk.color)
                                 }
@@ -572,7 +573,7 @@ struct ManageHomesView: View {
                     }
 
                     Button(action: onOpenAddRemote) {
-                        Label("Add Tailscale / Remote Display", systemImage: "network")
+                        Label("Add Remote Display", systemImage: "network")
                             .foregroundStyle(palette.inkWhite.color)
                     }
                 }

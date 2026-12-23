@@ -94,10 +94,41 @@ final class DisplayWorkspacePresentationTests: XCTestCase {
             XCTAssertTrue(labels.contains { $0.contains("focus") }, "\(size): \(labels)")
             XCTAssertTrue(labels.contains { $0.contains("voice & presence") }, "\(size): \(labels)")
             XCTAssertTrue(labels.contains { $0.contains("look & photos") }, "\(size): \(labels)")
-            XCTAssertTrue(labels.contains { $0.contains("logs & voice traces") }, "\(size): \(labels)")
+            XCTAssertTrue(labels.contains { $0.contains("activity log") }, "\(size): \(labels)")
             // Clutter that used to live inline on the initial controls screen must be gone.
             XCTAssertFalse(labels.contains { $0.contains("link with tv code") || $0.contains("copy tv code") }, "\(size): \(labels)")
             XCTAssertFalse(labels.contains { $0.contains("allowed channels") || $0.contains("pinned morning") }, "\(size): \(labels)")
         }
+    }
+}
+
+extension DisplayWorkspacePresentationTests {
+    func testControlsIgnoreOldFramesAndDragging() throws {
+        let coordinator = FlockCoordinator.makeDemo()
+        let id = DemoFlockData.kitchenUnitId
+        let event = Data(#"{"revision":90000,"volume":22,"muted":true,"brightness":64,"updated_at_unix":1}"#.utf8)
+        let patch = try JSONDecoder().decode(DeviceControlsPatch.self, from: event)
+        let before = coordinator.state(for: id)
+        XCTAssertFalse(coordinator.applyControls(patch, unitId: id, after: nil, dragging: true))
+        XCTAssertEqual(coordinator.state(for: id), before)
+        XCTAssertTrue(coordinator.applyControls(patch, unitId: id, after: nil, dragging: false))
+        XCTAssertEqual(coordinator.state(for: id)?.device.volume, 22)
+        XCTAssertEqual(coordinator.state(for: id)?.settings.settings.brightness, 64)
+        XCTAssertEqual(coordinator.state(for: id)?.settings.settings.muted, true)
+        XCTAssertFalse(coordinator.applyControls(patch, unitId: id, after: 90000, dragging: false))
+        XCTAssertFalse(coordinator.applyControls(patch, unitId: id, after: 90001, dragging: false))
+    }
+
+    func testSharedLinksRetainExistingSelectionsAndUseProviderNames() async throws {
+        let coordinator = FlockCoordinator.makeDemo()
+        let unit = try XCTUnwrap(coordinator.unitStore.savedUnits.first { $0.id == DemoFlockData.kitchenUnitId })
+        let before = try XCTUnwrap(coordinator.state(for: unit.id)?.screensaver.selectedAlbums)
+        XCTAssertFalse(before.isEmpty)
+        try await coordinator.addSharedAlbum(unit: unit, label: " ", urlOrToken: "https://ha.example/google")
+        try await coordinator.addSharedAlbum(unit: unit, label: "", urlOrToken: "https://ha.example/icloud")
+        let saver = try XCTUnwrap(coordinator.state(for: unit.id)?.screensaver)
+        let added = saver.albums.suffix(2)
+        XCTAssertEqual(added.map(\.label), ["Google Photos", "iCloud Photos"])
+        XCTAssertEqual(saver.selectedAlbums, before + added.map(\.id))
     }
 }

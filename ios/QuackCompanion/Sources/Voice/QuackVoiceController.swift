@@ -59,6 +59,7 @@ final class QuackVoiceController {
 
     init(
         isDemoMode: Bool = false,
+        memberDeviceName: String? = nil,
         keyStore: QuackVoiceKeyStore = QuackVoiceKeyStore(),
         backend: (any QuackVoiceBackendProtocol)? = nil
     ) {
@@ -95,7 +96,7 @@ final class QuackVoiceController {
             wireBackendAndAudio(injected)
         } else {
             let dir = Self.resolveStateDirectory()
-            let deviceName = UIDevice.current.name
+            let deviceName = memberDeviceName ?? UnitStore().memberDeviceName
             let uid = Self.resolvePersistentMobileUnitId()
             if let rust = try? RustMobileVoiceBackend(
                 dataDirURL: dir,

@@ -629,6 +629,25 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
             if case .bool(let p) = args["paused"] { state.screensaver.paused = p } else { state.screensaver.paused.toggle() }
         case "screensaver.restore_hidden":
             state.screensaver.hiddenCount = 0
+        case "screensaver.add_album":
+            guard case .string(let label) = args["label"], case .string(let url) = args["url_or_token"] else {
+                throw QuackAPIError.conflict("Missing album link.")
+            }
+            let google = url.contains("google") || url.contains("goo.gl")
+            let album = AlbumSummary(
+                id: "demo_\(state.screensaver.albums.count)",
+                label: label.isEmpty ? (google ? "Google Photos" : "iCloud Photos") : label,
+                kind: google ? "google_photos_shared_album" : "icloud_shared_album"
+            )
+            state.screensaver.albums.append(album)
+            statesByHost[key] = state
+            return try JSONEncoder().encode(["result": ["album": album]])
+        case "screensaver.sync_now":
+            let albums = state.screensaver.albums.filter { album in
+                if case .string(let id) = args["album_id"] { return album.id == id }
+                return true
+            }
+            return try JSONEncoder().encode(["result": ["synced": albums]])
         case "screensaver.set_albums":
             if case .array(let arr) = args["album_ids"] {
                 state.screensaver.selectedAlbums = arr.compactMap { if case .string(let s) = $0 { return s } else { return nil } }

@@ -8,6 +8,7 @@ import UIKit
 
 struct ScreensaverAlbumsTab: View {
     @Environment(\.quackPalette) private var palette
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.quackStill) private var isStill
 
     @Bindable var coordinator: FlockCoordinator
@@ -32,6 +33,12 @@ struct ScreensaverAlbumsTab: View {
 
     private var phoneLinks: [LinkedAlbum] {
         coordinator.unitStore.savedUnits.first(where: { $0.id == unit.id })?.linkedAlbums ?? []
+    }
+
+    private var unlinkedAlbums: [AlbumSummary] {
+        guard scenePhase == .active, state?.isOwner == true, pendingRepair == nil, repairTask == nil else { return [] }
+        let linked = Set(phoneLinks.map(\.companionAlbumId))
+        return saver.albums.filter { $0.isCompanionUploaded && $0.enabled && !linked.contains($0.id) }
     }
 
     private var sharedFlockSlugs: Set<String> {
@@ -83,6 +90,9 @@ struct ScreensaverAlbumsTab: View {
                 await PhotoKitSyncBridge.shared.prewarmAlbumsIfAuthorized()
             }
         }
+        .task(id: unlinkedAlbums.map(\.id)) {
+            await coordinator.frameUnlinkedAlbums(unit: unit, albums: unlinkedAlbums)
+        }
         .onDisappear { repairTask?.cancel() }
         .confirmationDialog("Restore iPhone link?", isPresented: Binding(
             get: { pendingRepair != nil },
@@ -122,10 +132,8 @@ struct ScreensaverAlbumsTab: View {
         .sheet(isPresented: $showSharedLinkSheet) {
             AddSharedAlbumLinkSheet(
                 onSubmit: { label, link in
-                    Task {
-                        let ok = await coordinator.addSharedAlbum(unit: unit, label: label, urlOrToken: link)
-                        if ok { showSharedLinkSheet = false }
-                    }
+                    try await coordinator.addSharedAlbum(unit: unit, label: label, urlOrToken: link)
+                    showSharedLinkSheet = false
                 },
                 onCancel: { showSharedLinkSheet = false }
             )
@@ -410,6 +418,12 @@ struct ScreensaverAlbumsTab: View {
                         .font(QuackFont.body())
                         .foregroundStyle(palette.inkWhite.color)
                         .lineLimit(1)
+                    if let error = album.lastError?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .font(QuackFont.caption())
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     HStack(spacing: 5) {
                         Image(systemName: sourceIcon)
                             .font(.system(size: 10.5, weight: .semibold))
@@ -448,12 +462,12 @@ struct ScreensaverAlbumsTab: View {
                         Task { await coordinator.toggleFlockSharedAlbum(unit: unit, slug: slug) }
                     } label: {
                         QuackStampBadge(
-                            text: isFlockShared ? "Flock" : "Local",
+                            text: isFlockShared ? "Shared" : "Local",
                             color: isFlockShared ? QuackTokens.Semantic.ok.color : nil
                         )
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Toggle Flock sharing for \(album.label)")
+                    .accessibilityLabel("Toggle home sharing for \(album.label)")
                 }
             }
 
@@ -737,7 +751,9 @@ private struct AlbumGridTile: View {
 
 private struct AddSharedAlbumLinkSheet: View {
     @Environment(\.quackPalette) private var palette
-    let onSubmit: (String, String) -> Void
+    let onSubmit: (String, String) async throws -> Void
+    @State private var saving = false
+    @State private var failure: String?
     let onCancel: () -> Void
 
     @State private var label = ""
@@ -767,25 +783,37 @@ private struct AddSharedAlbumLinkSheet: View {
                     }
 
                     QuackActionButton(
-                        title: "Add & Sync Album",
+                        title: saving ? "Syncing…" : "Add & Sync Album",
                         tone: .butter,
                         fullWidth: true,
-                        isDisabled: link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        isLoading: saving,
+                        isDisabled: saving || link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ) {
-                        onSubmit(label, link)
+                        saving = true
+                        failure = nil
+                        Task {
+                            defer { saving = false }
+                            do { try await onSubmit(label, link) }
+                            catch { failure = error.localizedDescription }
+                        }
+                    }
+                    if let failure {
+                        QuackInlineNotice(message: failure, isError: true) { self.failure = nil }
                     }
 
                     Spacer()
                 }
                 .padding(18)
             }
+            .disabled(saving)
+            .interactiveDismissDisabled(saving)
             .navigationTitle("Add Shared Album")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onCancel) }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onCancel).disabled(saving) }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .presentationCornerRadius(QuackTokens.Radii.screen)
     }
 }

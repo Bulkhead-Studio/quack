@@ -17,6 +17,7 @@ struct PairingSheetView: View {
     let onPaired: (SavedUnit) -> Void
     let onCancel: () -> Void
 
+    @State private var name = ""
     @State private var controller: TapPairingController
 
     init(
@@ -31,6 +32,7 @@ struct PairingSheetView: View {
         self.demoAwaitingCode = demoAwaitingCode
         self.onPaired = onPaired
         self.onCancel = onCancel
+        _name = State(initialValue: coordinator.unitStore.memberDeviceName)
         _controller = State(initialValue: TapPairingController(apiClient: coordinator.apiClient))
     }
 
@@ -43,6 +45,10 @@ struct PairingSheetView: View {
                     VStack(spacing: 18) {
                         headerCard
 
+                        TextField("Your Name (optional)", text: $name)
+                            .textContentType(.name)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Your Name")
                         mainPhaseCard
 
                         QuackBentoCard(role: .panelAlt, padding: 12) {
@@ -86,6 +92,10 @@ struct PairingSheetView: View {
         }
         .onChange(of: controller.phase) { _, newPhase in
             if case .approved(let saved) = newPhase {
+                let edited = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !edited.isEmpty, edited != coordinator.unitStore.memberDeviceName {
+                    Task { await coordinator.saveMemberName(edited) }
+                }
                 onPaired(saved)
             }
         }
@@ -242,7 +252,7 @@ struct PairingSheetView: View {
     private func startRequest() {
         controller.startPairing(
             unit: unit,
-            deviceName: UIDevice.current.name,
+            deviceName: coordinator.unitStore.memberDeviceName,
             unitStore: coordinator.unitStore
         )
     }
@@ -528,7 +538,7 @@ struct QRPairingFallbackSheet: View {
             do {
                 let unit = try await helper.claimQRCode(
                     rawPayload: raw,
-                    deviceName: UIDevice.current.name,
+                    deviceName: coordinator.unitStore.memberDeviceName,
                     unitStore: coordinator.unitStore
                 )
                 guard !Task.isCancelled, !isDismissed else { return }

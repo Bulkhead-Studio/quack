@@ -23,6 +23,8 @@ struct AccountsSyncTab: View {
     var section: HomeAccountsSection = .all
     var home: QuackHome? = nil
 
+    @State private var renameTarget: PairedDeviceSummary?
+    @State private var renameDraft = ""
     @State private var editingAIProvider: AIProviderStatus?
     @State private var editingAIProviderUnit: SavedUnit?
     @State private var showLocalAIServerSheet = false
@@ -57,6 +59,7 @@ struct AccountsSyncTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                QuackCoordinatorNotices(coordinator: coordinator)
                 if let home {
                     homeSyncScopeBanner(for: home)
                 }
@@ -199,6 +202,23 @@ struct AccountsSyncTab: View {
             )
             .environment(\.quackPalette, palette)
         }
+        .alert("Rename Device", isPresented: Binding(
+            get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } }
+        ), presenting: renameTarget) { device in
+            TextField("Name", text: $renameDraft)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                let name = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task {
+                    if device.id == state?.currentDevice.id {
+                        await coordinator.saveMemberName(name)
+                    } else {
+                        await coordinator.renameDevice(unit: unit, id: device.id, name: name)
+                    }
+                }
+            }
+            .disabled(!(1...48).contains(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count))
+        }
         .sheet(isPresented: $showBackupSheet) {
             BackupRecoverySheet(
                 coordinator: coordinator,
@@ -293,10 +313,10 @@ struct AccountsSyncTab: View {
 
                 Text(
                     summary.total <= 1
-                        ? "Changes save to \(unit.friendlyName) and automatically sync when you add more displays to \(home.name)."
+                        ? "Changes save to \(unit.friendlyName)."
                         : (summary.unlinked.isEmpty
-                            ? "Changes apply directly to reachable displays in \(home.name) (primary: \(unit.friendlyName)). Cloud OAuth tokens also sync peer-to-peer over Tailscale HTTPS."
-                            : "\(summary.unlinked.count) display\(summary.unlinked.count == 1 ? "" : "s") in \(home.name) not linked yet. Link now so displays stay in sync.")
+                            ? "Linked displays in \(home.name) share these settings."
+                            : "\(summary.unlinked.count) display\(summary.unlinked.count == 1 ? "" : "s") waiting to connect.")
                 )
                 .font(QuackFont.caption())
                 .foregroundStyle(palette.idleInk.color)
@@ -462,7 +482,7 @@ struct AccountsSyncTab: View {
                 if isOwner, !ha.flockPeers.isEmpty {
                     Divider().overlay(palette.ruleTop.color)
                     HStack {
-                        QuackSectionEyebrow(title: "Flock Sync")
+                        QuackSectionEyebrow(title: "Display Sync")
                         Spacer()
                         if ha.flockRevision != nil {
                             QuackStampBadge(text: "\(synced + 1)/\(ha.flockPeers.count + 1) synced")
@@ -508,16 +528,16 @@ struct AccountsSyncTab: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(hasURL ? local.baseUrl : "Jetson Orin, vLLM, or custom OpenAI server")
+                    Text(hasURL ? local.baseUrl : "Use your own server at home")
                         .font(hasURL ? QuackFont.tabular(12.5, bold: true) : QuackFont.body())
                         .foregroundStyle(hasURL ? palette.inkWhite.color : palette.idleInk.color)
                         .lineLimit(1)
                     if let probe, probe.ok {
                         let caps = [
-                            probe.capabilities.realtime ? "Realtime WS" : nil,
-                            probe.capabilities.asr ? "ASR" : nil,
-                            probe.capabilities.chat ? "Brain" : nil,
-                            probe.capabilities.tts ? "TTS" : nil,
+                            probe.capabilities.realtime ? "Live voice" : nil,
+                            probe.capabilities.asr ? "Listening" : nil,
+                            probe.capabilities.chat ? "Chat" : nil,
+                            probe.capabilities.tts ? "Speech" : nil,
                         ].compactMap { $0 }
                         let tempSuffix = probe.tjC.map { String(format: " · %.1f°C", $0) } ?? ""
                         Text("\(caps.joined(separator: " · ")) · \(probe.models.count) models\(tempSuffix)")
@@ -525,11 +545,11 @@ struct AccountsSyncTab: View {
                             .foregroundStyle(QuackTokens.Semantic.ok.color)
                             .lineLimit(2)
                     } else if local.hasApiKey {
-                        Text("Bearer key \(local.apiKeyHint ?? "saved") · LAN \(local.allowLanHttp ? "HTTP" : "HTTPS")")
+                        Text("Server key \(local.apiKeyHint ?? "saved")")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                     } else {
-                        Text("Discovers Realtime, ASR, Brain & TTS models via /health + /v1/models.")
+                        Text("Check which voice and chat features are available.")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                     }
@@ -588,7 +608,7 @@ struct AccountsSyncTab: View {
         }
     }
 
-    // MARK: - Card 2: Voice · Real-Time Talk (System 1)
+    // MARK: - Card 2: Voice Conversations (System 1)
 
     private var voiceSystem1Card: some View {
         let currentRouting = VoiceRoutingOption.parse(state?.settings.settings.voiceProvider)
@@ -607,7 +627,7 @@ struct AccountsSyncTab: View {
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    QuackSectionEyebrow(title: "Voice · Real-Time Talk")
+                    QuackSectionEyebrow(title: "Voice Conversations")
                     Spacer()
                     QuackStampBadge(
                         text: activeBadge,
@@ -615,9 +635,16 @@ struct AccountsSyncTab: View {
                     )
                 }
 
-                if !activeRuntime.cooldownsUntil.isEmpty {
-                    let cooled = activeRuntime.cooldownsUntil.keys.sorted().joined(separator: ", ")
-                    Text("Failover cooldown active: \(cooled)")
+                if activeRuntime.billingAlerts?.geminiCreditsDepleted == true ||
+                    state?.apiUsage?.billingAlerts?.geminiCreditsDepleted == true {
+                    Label("Gemini credits ran out. Add credits or choose another voice.", systemImage: "exclamationmark.triangle.fill")
+                        .font(QuackFont.body())
+                        .foregroundStyle(QuackTokens.Semantic.warn.color)
+                        .padding(12)
+                        .background(QuackTokens.Semantic.warn.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                } else if !activeRuntime.cooldownsUntil.isEmpty {
+                    let cooled = activeRuntime.cooldownsUntil.keys.sorted().map { VoiceRoutingOption.parse($0).shortLabel }.joined(separator: ", ")
+                    Text("Temporarily unavailable · \(cooled)")
                         .font(QuackFont.caption())
                         .foregroundStyle(QuackTokens.Semantic.warn.color)
                 }
@@ -625,7 +652,7 @@ struct AccountsSyncTab: View {
                 if isOwner {
                     liveVoiceRoutingStrip
                 } else if state != nil {
-                    Text("Voice mode: \(currentRouting.displayName). Owner access is required to change Voice settings.")
+                    Text("\(currentRouting.displayName) · Only owners can change this.")
                         .font(QuackFont.caption())
                         .foregroundStyle(palette.idleInk.color)
                 }
@@ -633,7 +660,7 @@ struct AccountsSyncTab: View {
         }
     }
 
-    // MARK: - Card 3: Brain · Deep Tasks (System 2)
+    // MARK: - Card 3: Creative Tasks (System 2)
 
     private var brainSystem2Card: some View {
         let aiConfig = state?.aiConfig ?? RuntimeAiConfigSnapshot()
@@ -650,7 +677,7 @@ struct AccountsSyncTab: View {
         return QuackBentoCard(role: .panel, padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    QuackSectionEyebrow(title: "Brain · Deep Tasks")
+                    QuackSectionEyebrow(title: "Creative Tasks")
                     Spacer()
                     QuackStampBadge(
                         text: badgeText,
@@ -658,7 +685,7 @@ struct AccountsSyncTab: View {
                     )
                 }
 
-                Text("Boards, Creative Canvas, Repair, Sound Packs & History Cleanup. Hot-reloads live with zero restart.")
+                Text("Choose AI for boards, artwork and sounds.")
                     .font(QuackFont.caption())
                     .foregroundStyle(palette.idleInk.color)
 
@@ -734,10 +761,10 @@ struct AccountsSyncTab: View {
         let xai = providers.first(where: { $0.id.lowercased() == "xai_oauth" })
             ?? AIProviderStatus(id: "xai_oauth", label: "xAI Grok (Sign in with xAI)", configured: false)
         let apiKeySpecs: [(id: String, title: String, icon: String, caps: String)] = [
-            ("gemini", "Google Gemini", "brand-gemini", "Voice · Brain · Search · Images"),
-            ("openai", "OpenAI", "brand-openai", "Brain · Modular Voice"),
-            ("anthropic", "Anthropic", "brand-anthropic", "Brain (System 2)"),
-            ("openrouter", "OpenRouter", "brand-openrouter", "Brain (System 2)"),
+            ("gemini", "Google Gemini", "brand-gemini", "Voice, chat, search and images"),
+            ("openai", "OpenAI", "brand-openai", "Chat and voice"),
+            ("anthropic", "Anthropic", "brand-anthropic", "Creative tasks"),
+            ("openrouter", "OpenRouter", "brand-openrouter", "Creative tasks"),
         ]
         let anyConfigured = providers.contains(where: \.configured)
 
@@ -800,7 +827,7 @@ struct AccountsSyncTab: View {
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.id.isLight ? palette.panelAccent.color : palette.butter.color)
                             .padding(.top, 2)
-                        Text("This iPhone is paired as Member on \(unit.friendlyName). Owner access is required to edit AI providers.")
+                        Text("Only owners can change AI services.")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                             .fixedSize(horizontal: false, vertical: true)
@@ -820,6 +847,14 @@ struct AccountsSyncTab: View {
                 if let usage = state?.apiUsage {
                     Divider().overlay(palette.ruleTop.color)
                     apiUsageStrip(usage)
+                }
+                if let providers = state?.apiUsage?.byProvider ?? state?.aiConfig?.voiceRuntime.byProvider {
+                    if let chat = providers["openai_codex"] ?? providers["chatgpt"] {
+                        providerUsageRow("ChatGPT", usage: chat)
+                    }
+                    if let grok = providers["xai_grok"] ?? providers["grok"] {
+                        providerUsageRow("Grok", usage: grok)
+                    }
                 }
             }
         }
@@ -983,15 +1018,15 @@ struct AccountsSyncTab: View {
             guard !isOptionReady(currentRouting) else { return nil }
             switch currentRouting {
             case .openaiCodex:
-                return "ChatGPT is not signed in on \(unit.friendlyName). Sign in under Cloud Accounts below, or link units in Same Home Flock Sync."
+                return "Sign in to ChatGPT on \(unit.friendlyName)."
             case .xaiGrok:
-                return "xAI Grok is not signed in on \(unit.friendlyName). Sign in under Cloud Accounts below, or link units in Same Home Flock Sync."
+                return "Sign in to Grok on \(unit.friendlyName)."
             case .gemini:
-                return "Google Gemini API key is not configured on \(unit.friendlyName). Add it under Cloud Accounts below."
+                return "Add a Gemini key for \(unit.friendlyName)."
             case .localRealtime, .localModular:
-                return "No Local AI Server URL is set on \(unit.friendlyName). Configure Local AI Server above."
+                return "Enter your home server address."
             case .auto:
-                return "No voice provider is connected on \(unit.friendlyName). Set up Local AI Server or a Cloud Account."
+                return "Choose a voice service to start."
             }
         }()
 
@@ -1123,7 +1158,7 @@ struct AccountsSyncTab: View {
                         )
                     }
 
-                    QuackActionButton(title: "Pipeline", tone: .panel, compact: true, minWidth: 82) {
+                    QuackActionButton(title: "Customize", tone: .panel, compact: true, minWidth: 82) {
                         showLocalVoiceConfigSheet = true
                     }
                 }
@@ -1222,7 +1257,7 @@ struct AccountsSyncTab: View {
                 }
             }
 
-            Text("Local server, voice & Brain settings sync automatically across linked SameHome displays.")
+            Text("Linked displays share voice and AI settings.")
                 .font(QuackFont.caption())
                 .foregroundStyle(palette.idleInk.color)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1254,6 +1289,16 @@ struct AccountsSyncTab: View {
         .overlay(cellShape.strokeBorder(palette.ruleTop.color, lineWidth: 1))
     }
 
+    private func providerUsageRow(_ name: String, usage: ProviderUsage) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("\(name) · \(usage.turns ?? 0) turns")
+                .font(QuackFont.body())
+            Text(usage.billingLabel)
+                .font(QuackFont.caption())
+                .foregroundStyle(palette.idleInk.color)
+        }
+    }
+
     private func apiUsageStrip(_ usage: ApiUsageSnapshot) -> some View {
         let hasBudget = (usage.monthlyBudgetUsd ?? 0) > 0
         let barColor: Color = usage.isOverBudget
@@ -1270,7 +1315,7 @@ struct AccountsSyncTab: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("API USAGE")
+                Text(usage.byProvider == nil ? "Estimated usage" : "Gemini usage")
                     .font(QuackFont.eyebrow())
                     .tracking(0.8)
                     .foregroundStyle(palette.idleInk.color)
@@ -1309,7 +1354,7 @@ struct AccountsSyncTab: View {
                 .frame(height: 6)
             }
 
-            Text(detailLine)
+            Text(usage.byProvider == nil ? detailLine : "All services · " + detailLine)
                 .font(QuackFont.caption())
                 .foregroundStyle(palette.idleInk.color)
                 .lineLimit(1)
@@ -1341,7 +1386,7 @@ struct AccountsSyncTab: View {
                     }
                 }
 
-                let providers = state?.music.providers ?? []
+                let providers = (state?.music.providers ?? []).filter { $0.available != false || !$0.accounts.isEmpty }
                 if providers.isEmpty {
                     Text("No music providers available.")
                         .font(QuackFont.subheadline())
@@ -1362,13 +1407,14 @@ struct AccountsSyncTab: View {
                                     .lineLimit(1)
                                 Text(musicStatusSubtitle(for: provider))
                                     .font(QuackFont.caption())
-                                    .foregroundStyle(provider.isDefault ? QuackTokens.Semantic.ok.color : palette.idleInk.color)
-                                    .lineLimit(1)
+                                    .foregroundStyle(provider.available == false ? QuackTokens.Semantic.warn.color :
+                                        (provider.isDefault ? QuackTokens.Semantic.ok.color : palette.idleInk.color))
+                                    .lineLimit(2)
                             }
 
                             Spacer(minLength: 8)
 
-                            if isOwner {
+                            if isOwner && provider.available != false {
                                 HStack(spacing: 8) {
                                     if let linkTitle = musicActionLabel(for: provider) {
                                         QuackActionButton(
@@ -1404,6 +1450,7 @@ struct AccountsSyncTab: View {
     }
 
     private func musicStatusSubtitle(for provider: MusicProviderSummary) -> String {
+        if provider.available == false { return provider.accountStatusText }
         if provider.id == "apple_music" && provider.accounts.isEmpty {
             return "AirPlay from iPhone"
         }
@@ -1460,7 +1507,7 @@ struct AccountsSyncTab: View {
     private var calendarSubtitle: String {
         if unit.calendarSyncEnabled && !unit.syncedCalendarIds.isEmpty {
             let count = unit.syncedCalendarIds.count
-            let suffix = unit.shareCalendarWithLinked ? " · Flock" : " · Local"
+            let suffix = unit.shareCalendarWithLinked ? " · Shared" : " · Local"
             return "\(count) selected\(suffix)"
         }
         return "Local sync · no display sign-in"
@@ -1611,6 +1658,14 @@ struct AccountsSyncTab: View {
                         }
                         Spacer(minLength: 8)
 
+                        if isOwner || isSelf {
+                            Button("Rename") {
+                                renameTarget = dev
+                                renameDraft = dev.deviceName
+                            }
+                            .font(QuackFont.caption())
+                            .disabled(coordinator.isDemoMode)
+                        }
                         if canToggleRole || canRevoke {
                             Menu {
                                 if canToggleRole {
@@ -1619,7 +1674,7 @@ struct AccountsSyncTab: View {
                                         Task { await coordinator.setDeviceRole(unit: unit, deviceId: dev.id, role: nextRole) }
                                     } label: {
                                         Label(
-                                            dev.role == .owner ? "Change to Member" : "Make Owner (Admin)",
+                                            dev.role == .owner ? "Change to Member" : "Make Owner",
                                             systemImage: dev.role == .owner ? "person" : "person.badge.key"
                                         )
                                     }
@@ -1673,7 +1728,7 @@ struct AccountsSyncTab: View {
                                 Task { await coordinator.setDeviceRole(unit: unit, deviceId: dev.id, role: nextRole) }
                             } label: {
                                 Label(
-                                    dev.role == .owner ? "Change to Member" : "Make Owner (Admin)",
+                                    dev.role == .owner ? "Change to Member" : "Make Owner",
                                     systemImage: dev.role == .owner ? "person" : "person.badge.key"
                                 )
                             }
@@ -1719,7 +1774,7 @@ struct AccountsSyncTab: View {
                 HStack(spacing: 12) {
                     QuackIconBadge(systemImage: "lock.shield.fill", tint: palette.panelAccent.color)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Local AES-256 Archive")
+                        Text("Encrypted backup")
                             .font(QuackFont.body())
                         Text(bk?.recoveryKeyLocked == true
                              ? "Key locked · rotate with saved key"
@@ -1856,7 +1911,7 @@ private struct CalendarSyncPickerSheet: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("Share with Linked Displays")
                                             .font(QuackFont.body())
-                                        Text("Syncs birthdays across linked Flock units.")
+                                        Text("Share birthdays with linked displays.")
                                             .font(QuackFont.caption())
                                             .foregroundStyle(palette.idleInk.color)
                                     }
@@ -1962,24 +2017,31 @@ private struct BackupRecoverySheet: View {
     @State private var localNotice: String?
     @State private var localError: String?
 
+    @State private var policyWarning = false
+
+    private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !isWorking else { return }
+        isWorking = true
+        localError = nil
+        localNotice = nil
+        Task { @MainActor in
+            defer { isWorking = false }
+            do { try await action() }
+            catch { localError = error.localizedDescription }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
                 palette.screenBg.color.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if let localNotice {
-                            QuackInlineNotice(message: localNotice) { self.localNotice = nil }
-                        }
-                        if let localError {
-                            QuackInlineNotice(message: localError, isError: true) { self.localError = nil }
-                        }
-
-                        // Recovery Key & Automated Pull Token
+                        // Recovery Key & Automated Backup Token
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
-                                QuackSectionEyebrow(title: "Recovery Key & Pull Token")
-                                Text("Shown once offline. Required to restore an encrypted archive.")
+                                QuackSectionEyebrow(title: "Recovery Key & Backup Token")
+                                Text("Save your key now. It’s only shown once.")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
 
@@ -2016,24 +2078,15 @@ private struct BackupRecoverySheet: View {
 
                                 HStack(spacing: 8) {
                                     QuackActionButton(title: "Reveal Key", systemImage: "key.fill", tone: .butter, fullWidth: true, compact: true, isDisabled: isWorking) {
-                                        isWorking = true
-                                        Task {
-                                            if let res = await coordinator.revealRecoveryKey(unit: unit),
-                                               let key = res.resolvedKey {
-                                                revealedKey = key
-                                                onKeyRotated(key)
-                                            }
-                                            isWorking = false
+                                        perform {
+                                            let key = try await coordinator.revealRecoveryKey(unit: unit)
+                                            revealedKey = key
+                                            onKeyRotated(key)
                                         }
                                     }
-                                    QuackActionButton(title: "Pull Token", systemImage: "arrow.triangle.2.circlepath", tone: .panel, fullWidth: true, compact: true, isDisabled: isWorking) {
-                                        isWorking = true
-                                        Task {
-                                            if let res = await coordinator.generatePullToken(unit: unit),
-                                               let tok = res.resolvedToken {
-                                                pullToken = tok
-                                            }
-                                            isWorking = false
+                                    QuackActionButton(title: "Backup Token", systemImage: "arrow.triangle.2.circlepath", tone: .panel, fullWidth: true, compact: true, isDisabled: isWorking) {
+                                        perform {
+                                            pullToken = try await coordinator.generatePullToken(unit: unit)
                                         }
                                     }
                                 }
@@ -2043,24 +2096,21 @@ private struct BackupRecoverySheet: View {
                         // Download archive
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
-                                QuackSectionEyebrow(title: "Export Archive")
-                                Text("AES-256 encrypted `.quack-backup` snapshot.")
+                                QuackSectionEyebrow(title: "Save a Backup")
+                                Text("You’ll need your recovery key to restore it.")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                                 QuackActionButton(
-                                    title: "Download .quack-backup",
+                                    title: "Download Backup",
                                     systemImage: "arrow.down.doc",
                                     tone: .butter,
                                     fullWidth: true,
                                     isLoading: isWorking
                                 ) {
-                                    isWorking = true
-                                    Task {
-                                        if let data = await coordinator.downloadLatestBackup(unit: unit, includePacks: false) {
-                                            exportDoc = QuackBackupDocument(data: data)
-                                            showExporter = true
-                                        }
-                                        isWorking = false
+                                    perform {
+                                        let data = try await coordinator.downloadLatestBackup(unit: unit)
+                                        exportDoc = QuackBackupDocument(data: data)
+                                        showExporter = true
                                     }
                                 }
                             }
@@ -2069,28 +2119,25 @@ private struct BackupRecoverySheet: View {
                         // Rotate recovery key
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
-                                QuackSectionEyebrow(title: "Rotate Recovery Key")
+                                QuackSectionEyebrow(title: "Change Recovery Key")
                                 SecureField("Current recovery key", text: $currentKey)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .padding(12)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
                                 QuackActionButton(
-                                    title: "Rotate Key",
+                                    title: "Change Key",
                                     systemImage: "key.radiowaves.forward",
                                     tone: .sky,
                                     fullWidth: true,
                                     isDisabled: currentKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isWorking
                                 ) {
-                                    isWorking = true
-                                    Task {
-                                        if let res = await coordinator.rotateRecoveryKey(unit: unit, currentRecoveryKey: currentKey),
-                                           let key = res.resolvedKey {
-                                            currentKey = ""
-                                            onKeyRotated(key)
-                                            localNotice = "Recovery key rotated. Save the new key safely offline."
-                                        }
-                                        isWorking = false
+                                    perform {
+                                        let key = try await coordinator.rotateRecoveryKey(unit: unit, currentRecoveryKey: currentKey)
+                                        currentKey = ""
+                                        revealedKey = key
+                                        onKeyRotated(key)
+                                        localNotice = "Save your new recovery key somewhere safe."
                                     }
                                 }
                             }
@@ -2099,14 +2146,14 @@ private struct BackupRecoverySheet: View {
                         // Restore archive
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
-                                QuackSectionEyebrow(title: "Restore From Archive")
+                                QuackSectionEyebrow(title: "Restore a Backup")
                                 SecureField("Recovery key for backup file", text: $restoreKey)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .padding(12)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
                                 QuackActionButton(
-                                    title: "Choose .quack-backup to Restore",
+                                    title: "Choose Backup File",
                                     systemImage: "arrow.up.doc",
                                     tone: .panel,
                                     fullWidth: true,
@@ -2120,10 +2167,28 @@ private struct BackupRecoverySheet: View {
                     .padding(18)
                 }
             }
+            .safeAreaInset(edge: .top) {
+                VStack(spacing: 6) {
+                    if policyWarning {
+                        Label("This backup may allow more YouTube channels. Review Kids Mode.", systemImage: "exclamationmark.triangle.fill")
+                            .font(QuackFont.body())
+                            .foregroundStyle(QuackTokens.Semantic.warn.color)
+                    }
+                    if let localNotice {
+                        QuackInlineNotice(message: localNotice) { self.localNotice = nil }
+                    }
+                    if let localError {
+                        QuackInlineNotice(message: localError, isError: true) { self.localError = nil }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .background(palette.screenBg.color)
+            }
+            .interactiveDismissDisabled(isWorking)
             .navigationTitle("Backup & Recovery")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done", action: onDismiss) }
+                ToolbarItem(placement: .confirmationAction) { Button("Done", action: onDismiss).disabled(isWorking) }
             }
             .fileExporter(
                 isPresented: $showExporter,
@@ -2146,18 +2211,14 @@ private struct BackupRecoverySheet: View {
                         localError = "Unable to read the selected backup file."
                         return
                     }
-                    isWorking = true
-                    Task {
-                        let ok = await coordinator.restoreBackup(
-                            unit: unit,
-                            archiveData: archiveData,
-                            recoveryKey: restoreKey
+                    perform {
+                        let response = try await coordinator.restoreBackup(
+                            unit: unit, archiveData: archiveData, recoveryKey: restoreKey
                         )
-                        isWorking = false
-                        if ok {
-                            restoreKey = ""
-                            localNotice = "Backup restored onto \(unit.friendlyName)."
-                        }
+                        restoreKey = ""
+                        policyWarning = response.policyDowngradeWarning == true
+                        let restart = response.summary?.restartRecommended == true ? " Restart the display to apply changes." : ""
+                        localNotice = "Backup restored on \(unit.friendlyName).\(restart)"
                     }
                 case .failure(let err):
                     localError = err.localizedDescription
@@ -2416,7 +2477,7 @@ struct VoiceDeviceSignInSheet: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Sign-in code \(challenge.userCode). Tap to copy.")
 
-                            Text("Tap the button below to copy this code, open \(verificationHostDisplay), paste the code, and approve sign-in. Credentials stay on your display.")
+                            Text("Paste this code at \(verificationHostDisplay) to sign in.")
                                 .font(QuackFont.subheadline())
                                 .foregroundStyle(palette.idleInk.color)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -2520,7 +2581,7 @@ private struct HomeAssistantConnectSheet: View {
                                     HStack {
                                         QuackSectionEyebrow(title: "Detected on Home Wi-Fi")
                                         Spacer()
-                                        QuackStampBadge(text: "Bonjour", color: QuackTokens.Semantic.ok.color)
+                                        QuackStampBadge(text: "Nearby", color: QuackTokens.Semantic.ok.color)
                                     }
                                     ForEach(coordinator.haDiscovery.servers) { server in
                                         let isSelected = hassURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2572,7 +2633,7 @@ private struct HomeAssistantConnectSheet: View {
                                     .font(QuackFont.tabular(15, bold: false))
                                     .padding(12)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                                Text("Sign in via Safari. Syncs across same-home Flock displays.")
+                                Text("Sign in with Safari to connect your home.")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
                             }
@@ -2682,7 +2743,7 @@ private struct HomeAssistantConnectSheet: View {
                     }
                 }
             } message: {
-                Text("Smart Home controls turn off on this display immediately and on secure same-home Flock displays as they sync.")
+                Text("Linked displays lose smart home controls when they sync.")
             }
         }
         .presentationDetents([.large])
@@ -2750,7 +2811,7 @@ private struct ApiUsageBudgetSheet: View {
                                     QuackStampBadge(text: "Estimated")
                                 }
 
-                                Text("Track estimated spend on \(unitName) against your monthly credit allowance (e.g. $10 Google Developer Program credit).")
+                                Text("Track monthly spending on \(unitName).")
                                     .font(QuackFont.caption())
                                     .foregroundStyle(palette.idleInk.color)
 
@@ -2865,7 +2926,7 @@ private struct ApiUsageBudgetSheet: View {
                             }
                         }
 
-                        Text(usage.pricingNote ?? "Local estimate from model token/image counts. Google AI Studio API keys do not expose a live credit balance endpoint.")
+                        Text("Estimates may differ from your bill.")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
 
@@ -3003,14 +3064,14 @@ private struct LocalAIServerSheet: View {
                                     .keyboardType(.URL)
                                     .padding(12)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                                SecureField(current.hasApiKey ? "Replace Bearer key (\(current.apiKeyHint ?? "saved"))" : "Optional Bearer API key", text: $apiKey)
+                                SecureField(current.hasApiKey ? "Replace server key (\(current.apiKeyHint ?? "saved"))" : "Server key (optional)", text: $apiKey)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .padding(12)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
-                                Toggle("Allow LAN HTTP", isOn: $allowLanHttp).font(QuackFont.caption())
+                                Toggle("Allow unencrypted home connections", isOn: $allowLanHttp).font(QuackFont.caption())
                                 Toggle("Allow Tailscale (100.64/10)", isOn: $allowTailscale).font(QuackFont.caption())
-                                Toggle("Allow Loopback", isOn: $allowLoopback).font(QuackFont.caption())
+                                Toggle("Allow connections on this display", isOn: $allowLoopback).font(QuackFont.caption())
                             }
                         }
 
@@ -3061,7 +3122,7 @@ private struct LocalAIServerSheet: View {
                         }
 
                         QuackActionButton(
-                            title: "Use for Voice & Brain",
+                            title: "Use for Voice and Chat",
                             tone: .butter,
                             fullWidth: true,
                             isDisabled: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSaving
@@ -3177,8 +3238,8 @@ private struct LocalVoiceConfigSheet: View {
                     VStack(alignment: .leading, spacing: 14) {
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
-                                QuackSectionEyebrow(title: "Realtime WebSocket (/v1/realtime)")
-                                Toggle("Enable Realtime WebSocket", isOn: $rt.enabled).font(QuackFont.caption())
+                                QuackSectionEyebrow(title: "Live Voice")
+                                Toggle("Use live voice", isOn: $rt.enabled).font(QuackFont.caption())
                                 Toggle("Use shared Local AI Server", isOn: $rt.useSharedServer).font(QuackFont.caption())
                                 if !rt.useSharedServer {
                                     TextField("ws://192.0.2.50:8080/v1/realtime", text: $rt.baseUrl)
@@ -3187,7 +3248,7 @@ private struct LocalVoiceConfigSheet: View {
                                         .padding(10)
                                         .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
                                 }
-                                TextField("Realtime model", text: $rt.model)
+                                TextField("Live voice model", text: $rt.model)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .padding(10)
@@ -3199,38 +3260,38 @@ private struct LocalVoiceConfigSheet: View {
 
                         QuackBentoCard(role: .panel) {
                             VStack(alignment: .leading, spacing: 10) {
-                                QuackSectionEyebrow(title: "Modular Pipeline (ASR → Brain → TTS)")
-                                Toggle("Enable Modular Pipeline", isOn: $md.enabled).font(QuackFont.caption())
+                                QuackSectionEyebrow(title: "Custom Voice")
+                                Toggle("Use custom voice", isOn: $md.enabled).font(QuackFont.caption())
                                 Toggle("Use same local server for all 3 stages", isOn: $md.useSharedServer).font(QuackFont.caption())
-                                TextField("ASR model", text: $md.asrModel)
+                                TextField("Listening model", text: $md.asrModel)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .padding(10)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
                                 if !md.useSharedServer {
-                                    TextField("ASR base URL", text: $md.asrBaseUrl)
+                                    TextField("Listening server address", text: $md.asrBaseUrl)
                                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                                         .padding(10)
                                         .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
                                 }
-                                TextField("Voice Brain model", text: $md.llmModel)
+                                TextField("Chat model", text: $md.llmModel)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .padding(10)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
                                 if !md.useSharedServer {
-                                    TextField("Brain base URL", text: $md.llmBaseUrl)
+                                    TextField("Chat server address", text: $md.llmBaseUrl)
                                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                                         .padding(10)
                                         .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
                                 }
-                                TextField("Expressive TTS model", text: $md.ttsModel)
+                                TextField("Speech model", text: $md.ttsModel)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .padding(10)
                                     .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
                                 if !md.useSharedServer {
-                                    TextField("TTS base URL", text: $md.ttsBaseUrl)
+                                    TextField("Speech server address", text: $md.ttsBaseUrl)
                                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                                         .padding(10)
                                         .background(palette.trackBg.color, in: RoundedRectangle(cornerRadius: QuackTokens.Radii.control, style: .continuous))
@@ -3244,7 +3305,7 @@ private struct LocalVoiceConfigSheet: View {
                             }
                         }
 
-                        QuackActionButton(title: "Save Voice Pipeline", tone: .butter, fullWidth: true, isDisabled: isSaving) {
+                        QuackActionButton(title: "Save Voice Settings", tone: .butter, fullWidth: true, isDisabled: isSaving) {
                             isSaving = true
                             Task {
                                 let ok = await coordinator.updateAIVoiceConfig(
@@ -3260,7 +3321,7 @@ private struct LocalVoiceConfigSheet: View {
                     .padding(18)
                 }
             }
-            .navigationTitle("Local Voice Pipeline")
+            .navigationTitle("Home Voice Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", action: onDismiss) }
@@ -3325,7 +3386,7 @@ private struct BrainSystem2Sheet: View {
                         roleOverrideCard(title: "Creative Canvas & Repair", override: $draft.canvasOverride)
                         roleOverrideCard(title: "Sound Packs & Reasoning", override: $draft.reasoningOverride)
 
-                        QuackActionButton(title: "Save & Hot-Reload Brain", tone: .butter, fullWidth: true, isDisabled: isSaving) {
+                        QuackActionButton(title: "Save AI Settings", tone: .butter, fullWidth: true, isDisabled: isSaving) {
                             isSaving = true
                             Task {
                                 let ok = await coordinator.updateAISystem2Config(unit: unit, config: draft)
@@ -3337,7 +3398,7 @@ private struct BrainSystem2Sheet: View {
                     .padding(18)
                 }
             }
-            .navigationTitle("Brain · System 2 Roles")
+            .navigationTitle("AI for Creative Tasks")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", action: onDismiss) }

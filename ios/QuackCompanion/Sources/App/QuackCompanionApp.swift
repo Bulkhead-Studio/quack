@@ -106,8 +106,9 @@ struct QuackCompanionApp: App {
             _workspaceTabOverride = State(initialValue: route.workspaceTab)
             _showLicensesSheet = State(initialValue: route.showLicenses)
         } else {
-            _coordinator = State(initialValue: FlockCoordinator())
-            _voiceController = State(initialValue: QuackVoiceController(isDemoMode: false))
+            let live = FlockCoordinator()
+            _coordinator = State(initialValue: live)
+            _voiceController = State(initialValue: QuackVoiceController(memberDeviceName: live.unitStore.memberDeviceName))
             _selectedTab = State(initialValue: .home)
         }
     }
@@ -250,7 +251,7 @@ struct QuackCompanionApp: App {
             let live = FlockCoordinator()
             live.startConnectivity()
             coordinator = live
-            voiceController = QuackVoiceController(isDemoMode: false)
+            voiceController = QuackVoiceController(memberDeviceName: live.unitStore.memberDeviceName)
         }
     }
 

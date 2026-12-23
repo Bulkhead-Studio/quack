@@ -9,20 +9,23 @@ import Foundation
 public struct PhotoDeltaPlan: Equatable, Sendable {
     public let assetIdsToUpload: [String]
     public let assetIdsToBackfillFocal: [String]
+    public let assetIdsToBackfillLocation: [String]
     public let assetIdsToDelete: [String]
 
     public init(
         assetIdsToUpload: [String],
         assetIdsToBackfillFocal: [String] = [],
+        assetIdsToBackfillLocation: [String] = [],
         assetIdsToDelete: [String]
     ) {
         self.assetIdsToUpload = assetIdsToUpload
         self.assetIdsToBackfillFocal = assetIdsToBackfillFocal
+        self.assetIdsToBackfillLocation = assetIdsToBackfillLocation
         self.assetIdsToDelete = assetIdsToDelete
     }
 
     public var totalOperations: Int {
-        assetIdsToUpload.count + assetIdsToBackfillFocal.count + assetIdsToDelete.count
+        assetIdsToUpload.count + assetIdsToBackfillFocal.count + assetIdsToBackfillLocation.count + assetIdsToDelete.count
     }
 
     public var isUpToDate: Bool {
@@ -56,6 +59,7 @@ public struct PhotoDeltaPlan: Equatable, Sendable {
     public static func compute(
         localAssetIds: [String],
         remoteAssets: [PhotoManifestEntry],
+        assetIdsWithLocation: Set<String> = [],
         allowDeletions: Bool = true
     ) -> PhotoDeltaPlan {
         var remoteById: [String: PhotoManifestEntry] = [:]
@@ -67,13 +71,24 @@ public struct PhotoDeltaPlan: Equatable, Sendable {
         var seenLocal = Set<String>()
         var toUpload: [String] = []
         var toBackfill: [String] = []
+        var places: [String] = []
         for id in localAssetIds where seenLocal.insert(id).inserted {
             if let existing = remoteById[id] {
+                if assetIdsWithLocation.contains(id),
+                   existing.locationLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                    places.append(id)
+                }
                 if !existing.hasAuthoritativeFocal {
                     toBackfill.append(id)
                 }
             } else {
                 toUpload.append(id)
+            }
+        }
+        // Retained remote-only photos can still be framed using display thumbnails.
+        if !allowDeletions {
+            for entry in remoteAssets where !seenLocal.contains(entry.assetId) && !entry.hasAuthoritativeFocal {
+                toBackfill.append(entry.assetId)
             }
         }
         let toDelete = allowDeletions
@@ -82,6 +97,7 @@ public struct PhotoDeltaPlan: Equatable, Sendable {
         return PhotoDeltaPlan(
             assetIdsToUpload: toUpload,
             assetIdsToBackfillFocal: toBackfill,
+            assetIdsToBackfillLocation: places,
             assetIdsToDelete: toDelete
         )
     }
@@ -101,6 +117,7 @@ public struct LinkedAlbumDelta: Sendable {
         album: LinkedAlbum,
         localAssetIds: [String],
         manifest: SyncedAssetsManifest,
+        assetIdsWithLocation: Set<String> = [],
         allowDeletions: Bool
     ) throws {
         self.album = album
@@ -109,7 +126,8 @@ public struct LinkedAlbumDelta: Sendable {
         self.initialIds = try Self.assetIds(in: manifest, for: album)
         self.allowDeletions = allowDeletions && !album.preserveExistingPhotos
         self.plan = PhotoDeltaPlan.compute(
-            localAssetIds: localAssetIds, remoteAssets: manifest.assets, allowDeletions: self.allowDeletions
+            localAssetIds: localAssetIds, remoteAssets: manifest.assets,
+            assetIdsWithLocation: assetIdsWithLocation, allowDeletions: self.allowDeletions
         )
     }
 
@@ -124,6 +142,8 @@ public struct LinkedAlbumDelta: Sendable {
 
     public func finish(
         uploaded: Int,
+        backfilledFocal: Int = 0,
+        backfilledLocation: Int = 0,
         readManifest: @Sendable () async throws -> SyncedAssetsManifest,
         delete: @Sendable (_ assetId: String, _ deleted: Int) async throws -> Void
     ) async throws -> SyncSummary {
@@ -157,7 +177,8 @@ public struct LinkedAlbumDelta: Sendable {
         try Task.checkCancellation()
         return SyncSummary(
             albumSlug: album.slug, albumLabel: album.label, uploaded: uploaded, deleted: deleted,
-            failed: failed, totalInAlbum: confirmed.count
+            failed: failed, totalInAlbum: confirmed.count,
+            backfilledFocal: backfilledFocal, backfilledLocation: backfilledLocation
         )
     }
 }

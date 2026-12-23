@@ -117,7 +117,13 @@ final class FlockCoordinator {
                     }
                 },
                 photoChangeDebounceNanoseconds: photoChangeDebounceNanoseconds,
-                foregroundAntiBounceSeconds: foregroundAntiBounceSeconds
+                foregroundAntiBounceSeconds: foregroundAntiBounceSeconds,
+                beginHandoff: { expire in
+                    let app = UIApplication.shared
+                    let id = app.beginBackgroundTask(withName: "Finish photo sync", expirationHandler: expire)
+                    guard id != .invalid else { return nil }
+                    return { app.endBackgroundTask(id) }
+                }
             )
             Task { await self.hydrateDiskCache() }
         }
@@ -223,7 +229,7 @@ final class FlockCoordinator {
         do {
             let unit = try await helper.claimQRCode(
                 rawPayload: url.absoluteString,
-                deviceName: UIDevice.current.name,
+                deviceName: unitStore.memberDeviceName,
                 unitStore: unitStore
             )
             statusNotice = "Paired \(unit.friendlyName)."
@@ -294,7 +300,7 @@ final class FlockCoordinator {
         Quack iOS \(appVer) (\(buildNo)) · iOS \(UIDevice.current.systemVersion)
         Display: \(unit.friendlyName) · fw v\(unit.lastKnownVersion ?? "unknown") · rev #\(statesByUnitId[unit.id]?.settings.settings.revision ?? 0)
         Active route: \(routeSummary) · Routes: [\(routesList)]
-        Bonjour nearby: \(discovery.discoveredUnits.count) · Demo: \(isDemoMode)
+        Nearby displays: \(discovery.discoveredUnits.count) · Demo: \(isDemoMode)
         """
     }
 
@@ -385,6 +391,7 @@ final class FlockCoordinator {
         let candidates = unitStore.orderedCandidateRoutes(for: currentSaved)
         guard !candidates.isEmpty else { return }
 
+        let initialRevision = statesByUnitId[unit.id]?.settings.settings.revision
         let nextGen = (refreshGenerations[unit.id] ?? 0) &+ 1
         refreshGenerations[unit.id] = nextGen
         if !silent {
@@ -411,7 +418,7 @@ final class FlockCoordinator {
             )
             guard !Task.isCancelled, refreshGenerations[unit.id] == nextGen else { return }
 
-            let state = outcome.state
+            var state = outcome.state
             let winningURL = outcome.route.url ?? candidates.first!.url!
             let effectiveUnitId: String
             let effectiveGen: UInt64
@@ -447,6 +454,19 @@ final class FlockCoordinator {
                 winningURL
             }
 
+            // A snapshot requested before a live event must not roll its controls back.
+            if let current = statesByUnitId[effectiveUnitId],
+               current.settings.settings.revision != initialRevision,
+               current.settings.settings.revision > state.settings.settings.revision {
+                state.settings.settings.volume = current.settings.settings.volume
+                state.settings.settings.brightness = current.settings.settings.brightness
+                state.settings.settings.muted = current.settings.settings.muted
+                state.settings.settings.revision = current.settings.settings.revision
+                state.device.volume = current.device.volume
+                state.device.brightness = current.device.brightness
+                state.device.muted = current.device.muted
+                state.device.revision = current.device.revision
+            }
             statesByUnitId[effectiveUnitId] = state
             if !effectiveUnit.pairedOverHTTPSOnly || winningURL.scheme?.lowercased() == "https" {
                 unitStore.recordRouteSuccess(for: effectiveUnitId, url: winningURL, latencyMs: outcome.latencyMs)
@@ -491,11 +511,12 @@ final class FlockCoordinator {
 
             if includeSecondary, let secondaryURL = effectiveURL {
                 let ctx = (baseURL: secondaryURL, token: effectiveToken)
+                let owner = state.isOwner
                 async let eventsTask: EventBusSnapshot? = try? apiClient.fetchRecentEvents(baseURL: ctx.baseURL, bearerToken: ctx.token)
-                async let backupTask: BackupStatusSnapshot? = state.isOwner
+                async let backupTask: BackupStatusSnapshot? = owner
                     ? (try? apiClient.fetchBackupStatus(baseURL: ctx.baseURL, bearerToken: ctx.token))
                     : nil
-                async let ytPolicyTask: YouTubePolicySnapshot? = state.isOwner
+                async let ytPolicyTask: YouTubePolicySnapshot? = owner
                     ? (try? apiClient.fetchYouTubePolicy(baseURL: ctx.baseURL, bearerToken: ctx.token))
                     : nil
                 async let ytLoungeTask: YouTubeLoungeStatus? = try? apiClient.fetchYouTubeLounge(
@@ -645,6 +666,58 @@ final class FlockCoordinator {
         }
         statesByUnitId[unitId] = current
         return previous
+    }
+
+    @discardableResult
+    func applyControls(_ patch: DeviceControlsPatch, unitId: String, after revision: UInt64?, dragging: Bool) -> Bool {
+        guard !dragging, patch.advances(revision), var current = statesByUnitId[unitId],
+              patch.revision >= current.settings.settings.revision else { return false }
+        current.settings.settings.revision = patch.revision
+        current.settings.settings.volume = patch.volume
+        current.settings.settings.muted = patch.muted
+        current.settings.settings.brightness = patch.brightness
+        current.device.revision = patch.revision
+        current.device.volume = patch.volume
+        current.device.muted = patch.muted
+        current.device.brightness = patch.brightness
+        statesByUnitId[unitId] = current
+        return true
+    }
+
+    func observeControls(unit: SavedUnit, canApply: () -> Bool) async {
+        guard !isDemoMode else { return }
+        var polling = false
+        var previousRevision: UInt64?
+        while !Task.isCancelled {
+            guard let saved = unitStore.savedUnits.first(where: { $0.id == unit.id }),
+                  let ctx = connectionContext(for: saved) else { return }
+            if polling {
+                if canApply() { await refreshUnit(saved, includeSecondary: false, silent: true) }
+            } else {
+                do {
+                    let info = try await apiClient.fetchInfo(baseURL: ctx.baseURL, bearerToken: ctx.token)
+                    guard info.capabilities.stateStream else {
+                        polling = true
+                        continue
+                    }
+                    for try await patch in apiClient.streamStateUpdates(baseURL: ctx.baseURL, bearerToken: ctx.token) {
+                        try Task.checkCancellation()
+                        guard unitStore.token(for: unit.id) == ctx.token else { return }
+                        if applyControls(patch, unitId: unit.id, after: previousRevision, dragging: !canApply()) {
+                            previousRevision = patch.revision
+                        }
+                    }
+                } catch QuackAPIError.httpError(404, _) {
+                    polling = true
+                } catch QuackAPIError.unauthorized {
+                    handleError(QuackAPIError.unauthorized, for: unit.id)
+                    return
+                } catch {
+                    // A disconnected stream reconnects after a delay without polling full state.
+                }
+            }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+        }
     }
 
     func patchSettings(unit: SavedUnit, args: [String: JSONValue]) async {
@@ -819,31 +892,61 @@ final class FlockCoordinator {
         }
     }
 
-    func addSharedAlbum(unit: SavedUnit, label: String, urlOrToken: String) async -> Bool {
-        guard let ctx = connectionContext(for: unit) else { return false }
+    func addSharedAlbum(unit: SavedUnit, label: String, urlOrToken: String) async throws {
+        struct Added: Decodable {
+            struct Result: Decodable {
+                struct Album: Decodable { let id: String }
+                let album: Album
+            }
+            let result: Result
+        }
+        struct Synced: Decodable {
+            struct Result: Decodable {
+                let synced: [AlbumSummary]
+            }
+            let result: Result
+        }
+        guard let ctx = connectionContext(for: unit) else { throw QuackAPIError.invalidEndpoint }
         let cleanURL = urlOrToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanURL.isEmpty else { return false }
-        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveLabel = cleanLabel.isEmpty ? "Shared Album" : cleanLabel
-
+        guard !cleanURL.isEmpty else { throw QuackAPIError.conflict("Paste a shared album link.") }
         do {
-            _ = try await apiClient.invokeTool(
-                baseURL: ctx.baseURL,
-                bearerToken: ctx.token,
-                tool: "screensaver.add_album",
+            let data = try await apiClient.invokeTool(
+                baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "screensaver.add_album",
                 args: [
-                    "label": .string(effectiveLabel),
-                    "url_or_token": .string(cleanURL),
-                    "kind": .string("auto")
+                    "label": .string(label.trimmingCharacters(in: .whitespacesAndNewlines)),
+                    "url_or_token": .string(cleanURL), "kind": .string("auto")
                 ]
             )
-            _ = try? await apiClient.invokeTool(baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "screensaver.sync_now", args: [:])
-            statusNotice = "Added \"\(effectiveLabel)\" and started syncing."
+            let id = try JSONDecoder().decode(Added.self, from: data).result.album.id
+            guard !id.isEmpty else { throw QuackAPIError.decodingFailed("Missing album ID") }
+            var selected: [String]
+            if let cached = state(for: unit.id) {
+                selected = cached.screensaver.selectedAlbums
+            } else {
+                let current = try await apiClient.fetchState(baseURL: ctx.baseURL, bearerToken: ctx.token)
+                selected = current.screensaver.selectedAlbums
+            }
+            if !selected.isEmpty, !selected.contains(id) {
+                selected.append(id)
+                _ = try await apiClient.invokeTool(
+                    baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "screensaver.set_albums",
+                    args: ["album_ids": .array(selected.map { .string($0) })]
+                )
+            }
+            let receipt = try await apiClient.invokeTool(
+                baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "screensaver.sync_now", args: ["album_id": .string(id)]
+            )
+            let synced = try JSONDecoder().decode(Synced.self, from: receipt).result.synced
+            guard let album = synced.first(where: { $0.id == id }) else {
+                throw QuackAPIError.conflict("The display couldn’t sync this album.")
+            }
+            if let message = album.lastError, !message.isEmpty { throw QuackAPIError.conflict(message) }
+            statusNotice = "Shared album synced."
             await refreshUnit(unit, includeSecondary: false)
-            return true
         } catch {
+            await refreshUnit(unit, includeSecondary: false, silent: true)
             handleError(error, for: unit.id)
-            return false
+            throw error
         }
     }
 
@@ -876,7 +979,7 @@ final class FlockCoordinator {
         }
         do {
             _ = try await apiClient.setSharedPhotoAlbums(baseURL: ctx.baseURL, bearerToken: ctx.token, albumSlugs: shared)
-            statusNotice = "Updated Flock shared albums."
+            statusNotice = "Shared albums updated."
             await refreshUnit(unit, includeSecondary: false)
         } catch {
             handleError(error, for: unit.id)
@@ -922,6 +1025,32 @@ final class FlockCoordinator {
             current.screensaver.photoCount = current.screensaver.albums.reduce(0) { $0 + $1.photoCount }
         }
         statesByUnitId[unitId] = current
+    }
+
+    func frameUnlinkedAlbums(unit: SavedUnit, albums: [AlbumSummary]) async {
+        guard !isDemoMode, !albums.isEmpty, let ctx = connectionContext(for: unit),
+              let info = try? await apiClient.fetchInfo(baseURL: ctx.baseURL, bearerToken: ctx.token),
+              info.capabilities.photoFocal, info.unitId == unit.id else { return }
+        var changed = false
+        for album in albums {
+            guard !Task.isCancelled else { return }
+            do {
+                let count = try await PhotoKitSyncBridge.shared.frameDisplayPhotos(
+                    unitId: unit.id, album: album, baseURL: ctx.baseURL, bearerToken: ctx.token
+                ) { [weak self] in
+                    guard let self, !self.isRepairingAlbums(for: unit.id),
+                          let saved = self.unitStore.savedUnits.first(where: { $0.id == unit.id }),
+                          self.unitStore.token(for: unit.id) == ctx.token,
+                          !saved.linkedAlbums.contains(where: { $0.companionAlbumId == album.id }) else { return false }
+                    return self.state(for: unit.id)?.screensaver.albums.contains(album) == true
+                }
+                changed = changed || count > 0
+            } catch {
+                handleError(error, for: unit.id, surfaceError: false)
+                break
+            }
+        }
+        if changed && !Task.isCancelled { await refreshUnit(unit, includeSecondary: false, silent: true) }
     }
 
     func linkAndSyncAppleAlbum(unit: SavedUnit, albumInfo: PhotoAlbumInfo) async {
@@ -1197,7 +1326,7 @@ final class FlockCoordinator {
                     syncedCount: summary.totalInAlbum
                 )
             }
-            if summary.uploaded > 0 || summary.deleted > 0 {
+            if summary.uploaded > 0 || summary.deleted > 0 || summary.backfilledFocal > 0 || summary.backfilledLocation > 0 {
                 await refreshUnit(stillUnit, includeSecondary: true, silent: true)
             }
             return summary.failed == 0
@@ -1235,6 +1364,9 @@ final class FlockCoordinator {
             return
         }
         guard let ctx = connectionContext(for: unit) else { return }
+        let syncKey = LinkedAlbumSyncKey(unitId: unit.id, albumId: slug)
+        guard linkedAlbumAutoSync?.beginManualSync(for: syncKey) ?? true else { return }
+        defer { linkedAlbumAutoSync?.endManualSync(for: syncKey) }
         upsertOptimisticAlbum(unitId: unit.id, slug: slug, label: effectiveLabel, photoCount: 0)
         activeSyncByUnitId[unit.id] = SyncProgress(
             albumSlug: slug,
@@ -1884,7 +2016,7 @@ final class FlockCoordinator {
                     skippedSiblings += 1
                 }
             }
-            let verb = applyPreset != nil ? "Activated Local AI Server for Voice & Brain" : "Saved Local AI Server"
+            let verb = applyPreset != nil ? "Connected home AI" : "Saved home server"
             if skippedSiblings > 0 {
                 statusNotice = "\(verb) on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
             } else if syncedSiblings > 0 {
@@ -1968,13 +2100,13 @@ final class FlockCoordinator {
                 }
             }
             if roomOverride {
-                statusNotice = "Pinned custom voice route on \(unit.friendlyName)."
+                statusNotice = "Saved the voice for \(unit.friendlyName)."
             } else if skippedSiblings > 0 {
-                statusNotice = "Updated Voice (System 1) on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
+                statusNotice = "Updated voice on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
             } else if syncedSiblings > 0 {
-                statusNotice = "Updated Voice (System 1) across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
+                statusNotice = "Updated voice across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
             } else {
-                statusNotice = "Updated Voice (System 1) settings for \(unitStore.home(for: unit).name)."
+                statusNotice = "Updated voice settings for \(unitStore.home(for: unit).name)."
             }
             await refreshUnit(unit, includeSecondary: false, silent: true)
             return true
@@ -2022,11 +2154,11 @@ final class FlockCoordinator {
                 }
             }
             if skippedSiblings > 0 {
-                statusNotice = "Hot-reloaded Brain (System 2) on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
+                statusNotice = "Updated AI settings on \(syncedSiblings + 1) display\(syncedSiblings == 0 ? "" : "s") (\(skippedSiblings) offline)."
             } else if syncedSiblings > 0 {
-                statusNotice = "Hot-reloaded Brain (System 2) across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
+                statusNotice = "Updated AI settings across \(syncedSiblings + 1) displays in \(unitStore.home(for: unit).name)."
             } else {
-                statusNotice = "Hot-reloaded Brain (System 2) on \(unit.friendlyName)."
+                statusNotice = "Updated AI settings on \(unit.friendlyName)."
             }
             await refreshUnit(unit, includeSecondary: false, silent: true)
             return true
@@ -2417,6 +2549,34 @@ final class FlockCoordinator {
         }
     }
 
+    func saveMemberName(_ value: String) async {
+        guard !isDemoMode else { return }
+        unitStore.memberDeviceName = value
+        let name = unitStore.memberDeviceName
+        clearMessages()
+        await withTaskGroup(of: Void.self) { group in
+            for unit in unitStore.savedUnits where unitStore.hasToken(for: unit.id) {
+                group.addTask { [weak self] in
+                    await self?.renameDevice(unit: unit, id: nil, name: name)
+                }
+            }
+        }
+    }
+
+    func renameDevice(unit: SavedUnit, id: String?, name: String) async {
+        guard !Task.isCancelled, id != nil || unitStore.memberDeviceName == name else { return }
+        guard let ctx = connectionContext(for: unit) else {
+            errorMessage = "Can’t reach \(unit.friendlyName) to update the name."
+            return
+        }
+        do {
+            try await apiClient.renameDevice(baseURL: ctx.baseURL, bearerToken: ctx.token, id: id, deviceName: name)
+            await refreshUnit(unit, includeSecondary: false, silent: true)
+        } catch {
+            handleError(error, for: unit.id)
+        }
+    }
+
     func setDeviceRole(unit: SavedUnit, deviceId: String, role: DeviceRole) async {
         guard let ctx = connectionContext(for: unit) else { return }
         do {
@@ -2437,86 +2597,63 @@ final class FlockCoordinator {
         }
     }
 
-    func revealRecoveryKey(unit: SavedUnit) async -> RecoveryKeyRevealResponse? {
-        guard let ctx = connectionContext(for: unit) else { return nil }
+    private func backupRequest<T: Sendable>(
+        unit: SavedUnit, refresh: Bool = true, operation: @MainActor (URL, String) async throws -> T
+    ) async throws -> T {
+        guard let ctx = connectionContext(for: unit) else { throw QuackAPIError.invalidEndpoint }
         do {
-            let res = try await apiClient.revealRecoveryKey(baseURL: ctx.baseURL, bearerToken: ctx.token)
-            await refreshUnit(unit, includeSecondary: true)
-            return res
-        } catch QuackAPIError.recoveryKeyAlreadyRevealed(let locked, let message) {
-            statusNotice = message.isEmpty
-                ? (locked ? "Recovery key is locked after Unpair All. Rotate with your saved key." : "Recovery key was already shown once. Provide it to rotate.")
-                : message
-            return RecoveryKeyRevealResponse(revealed: false, locked: locked, message: message)
+            let result = try await operation(ctx.baseURL, ctx.token)
+            if refresh { await refreshUnit(unit, includeSecondary: true, silent: true) }
+            return result
         } catch {
-            handleError(error, for: unit.id)
-            return nil
+            handleError(error, for: unit.id, surfaceError: false)
+            throw error
         }
     }
 
-    func rotateRecoveryKey(unit: SavedUnit, currentRecoveryKey: String) async -> RecoveryKeyRevealResponse? {
-        guard let ctx = connectionContext(for: unit) else { return nil }
-        do {
-            let res = try await apiClient.rotateRecoveryKey(
-                baseURL: ctx.baseURL,
-                bearerToken: ctx.token,
-                currentRecoveryKey: currentRecoveryKey
-            )
-            statusNotice = "Rotated recovery key. Store the new key safely offline."
-            await refreshUnit(unit, includeSecondary: true)
-            return res
-        } catch {
-            handleError(error, for: unit.id)
-            return nil
-        }
-    }
-
-    func generatePullToken(unit: SavedUnit) async -> PullTokenResponse? {
-        guard let ctx = connectionContext(for: unit) else { return nil }
-        do {
-            let res = try await apiClient.generateBackupPullToken(baseURL: ctx.baseURL, bearerToken: ctx.token)
-            await refreshUnit(unit, includeSecondary: true)
-            return res
-        } catch {
-            handleError(error, for: unit.id)
-            return nil
-        }
-    }
-
-    func downloadLatestBackup(unit: SavedUnit, includePacks: Bool = false) async -> Data? {
-        guard let ctx = connectionContext(for: unit) else { return nil }
-        do {
-            return try await apiClient.downloadLatestBackup(
-                baseURL: ctx.baseURL,
-                bearerToken: ctx.token,
-                includePacks: includePacks
-            )
-        } catch {
-            handleError(error, for: unit.id)
-            return nil
-        }
-    }
-
-    func restoreBackup(unit: SavedUnit, archiveData: Data, recoveryKey: String) async -> Bool {
-        guard let ctx = connectionContext(for: unit) else { return false }
-        do {
-            let res = try await apiClient.restoreBackup(
-                baseURL: ctx.baseURL,
-                bearerToken: ctx.token,
-                archiveData: archiveData,
-                recoveryKey: recoveryKey
-            )
-            if res.ok {
-                statusNotice = "Restored encrypted backup onto \(unit.friendlyName)."
-                await refreshUnit(unit, includeSecondary: true)
-                return true
-            } else {
-                errorMessage = res.error ?? "Backup restore failed."
-                return false
+    func revealRecoveryKey(unit: SavedUnit) async throws -> String {
+        try await backupRequest(unit: unit) { url, token in
+            let response = try await apiClient.revealRecoveryKey(baseURL: url, bearerToken: token)
+            guard let key = response.resolvedKey else {
+                throw QuackAPIError.conflict(response.message ?? "The recovery key is unavailable.")
             }
-        } catch {
-            handleError(error, for: unit.id)
-            return false
+            return key
+        }
+    }
+
+    func rotateRecoveryKey(unit: SavedUnit, currentRecoveryKey: String) async throws -> String {
+        try await backupRequest(unit: unit) { url, token in
+            let response = try await apiClient.rotateRecoveryKey(
+                baseURL: url, bearerToken: token, currentRecoveryKey: currentRecoveryKey
+            )
+            guard let key = response.resolvedKey else {
+                throw QuackAPIError.conflict(response.message ?? "Couldn’t change the recovery key.")
+            }
+            return key
+        }
+    }
+
+    func generatePullToken(unit: SavedUnit) async throws -> String {
+        try await backupRequest(unit: unit) { url, token in
+            let response = try await apiClient.generateBackupPullToken(baseURL: url, bearerToken: token)
+            guard let token = response.resolvedToken else { throw QuackAPIError.conflict("No backup token returned.") }
+            return token
+        }
+    }
+
+    func downloadLatestBackup(unit: SavedUnit, includePacks: Bool = false) async throws -> Data {
+        try await backupRequest(unit: unit, refresh: false) { url, token in
+            try await apiClient.downloadLatestBackup(baseURL: url, bearerToken: token, includePacks: includePacks)
+        }
+    }
+
+    func restoreBackup(unit: SavedUnit, archiveData: Data, recoveryKey: String) async throws -> BackupRestoreResponse {
+        try await backupRequest(unit: unit) { url, token in
+            let response = try await apiClient.restoreBackup(
+                baseURL: url, bearerToken: token, archiveData: archiveData, recoveryKey: recoveryKey
+            )
+            guard response.ok else { throw QuackAPIError.conflict(response.error ?? "Backup restore failed.") }
+            return response
         }
     }
 

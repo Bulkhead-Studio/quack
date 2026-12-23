@@ -165,3 +165,40 @@ struct PhotoDeltaExecutionTests {
         }
     }
 }
+
+extension PhotoDeltaExecutionTests {
+    @Test("Only synced photos with coordinates and no caption need place updates")
+    func missingPlaces() throws {
+        let remote = try JSONDecoder().decode([PhotoManifestEntry].self, from: Data(#"""
+        [
+          {"asset_id":"located","filename":"1.jpg","sha256":"1","uploaded_at":1,"location_label":"  "},
+          {"asset_id":"screen","filename":"2.jpg","sha256":"2","uploaded_at":2},
+          {"asset_id":"done","filename":"3.jpg","sha256":"3","uploaded_at":3,"city":"Paris","country":"France","location_label":"Paris"}
+        ]
+        """#.utf8))
+        #expect(remote.last?.city == "Paris" && remote.last?.country == "France")
+        let plan = PhotoDeltaPlan.compute(localAssetIds: ["located", "located", "screen", "done", "new"],
+                                          remoteAssets: remote, assetIdsWithLocation: ["located", "done", "new"])
+        #expect(plan.assetIdsToBackfillLocation == ["located"])
+        #expect(plan.assetIdsToUpload == ["new"])
+        #expect(plan.totalOperations == 5)
+    }
+
+    @Test("Recovered links frame retained remote-only photos and preserve manual crops")
+    func recoveredFocalBackfill() async throws {
+        let recovered = LinkedAlbum(id: "source", slug: "family", label: "Family", preserveExistingPhotos: true)
+        let original = SyncedAssetsManifest(albumId: recovered.companionAlbumId, slug: recovered.slug, assets: [
+            .init(assetId: "local", filename: "a.jpg", sha256: "a", uploadedAt: 1),
+            .init(assetId: "other", filename: "b.jpg", sha256: "b", uploadedAt: 1, focalSource: "saliency"),
+            .init(assetId: "manual", filename: "c.jpg", sha256: "c", uploadedAt: 1, focalSource: "manual")
+        ])
+        let delta = try LinkedAlbumDelta(album: recovered, localAssetIds: ["local"], manifest: original,
+                                         assetIdsWithLocation: ["local"], allowDeletions: true)
+        #expect(delta.plan.assetIdsToBackfillFocal == ["local", "other"])
+        #expect(delta.plan.assetIdsToDelete.isEmpty)
+        let receipt = try await delta.finish(uploaded: 0, backfilledFocal: 2, backfilledLocation: 1,
+                                             readManifest: { original }) { _, _ in Issue.record("Unexpected deletion") }
+        #expect(receipt.backfilledFocal == 2 && receipt.backfilledLocation == 1)
+        #expect(receipt.totalInAlbum == 3 && receipt.uploaded == 0)
+    }
+}

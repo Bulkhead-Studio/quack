@@ -209,12 +209,20 @@ public final class AlbumSyncFlightGate: @unchecked Sendable {
 ///   a cached URL) retries quietly once that unit proves reachable again, while already-completed
 ///   targets skip normal refreshes.
 /// - **Stale-link cancellation:** immediately cancels pending/in-flight auto-syncs and unregisters
-///   observation when albums are unlinked, units are forgotten, or the app enters background.
+///   observation when albums are unlinked, units are forgotten, or permission is revoked.
 @MainActor
 public final class LinkedAlbumAutoSyncCoordinator {
     /// Returns `true` when the sync completed cleanly, or `false` when it failed transiently
     /// (e.g. display offline) so a subsequent reconnect can quietly retry.
     public typealias RunSyncHandler = @MainActor (LinkedAlbumSyncTarget, LinkedAlbumSyncTrigger) async -> Bool
+
+    // App-only UIKit access stays out of the extension-safe package.
+    public typealias EndHandoff = @MainActor () -> Void
+    public typealias BeginHandoff = @MainActor (@escaping @MainActor @Sendable () -> Void) -> EndHandoff?
+    private let beginHandoff: BeginHandoff
+    private var endHandoff: EndHandoff?
+    private var handoffDeadline: Task<Void, Never>?
+    private var handoffGeneration: UInt64 = 0
 
     private let isDemoMode: Bool
     private let authorizationStatus: @MainActor () -> PhotoLibraryAuthorizationState
@@ -247,8 +255,10 @@ public final class LinkedAlbumAutoSyncCoordinator {
         onObservedAlbumIdsChanged: @escaping @MainActor (Set<String>) -> Void,
         now: @escaping @MainActor () -> Date = Date.init,
         photoChangeDebounceNanoseconds: UInt64 = 1_200_000_000,
-        foregroundAntiBounceSeconds: TimeInterval = 3.0
+        foregroundAntiBounceSeconds: TimeInterval = 3.0,
+        beginHandoff: @escaping BeginHandoff = { _ in nil }
     ) {
+        self.beginHandoff = beginHandoff
         self.isDemoMode = isDemoMode
         self.authorizationStatus = authorizationStatus
         self.currentTargets = currentTargets
@@ -271,6 +281,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
             updateObserverIfNeeded([])
             return
         }
+        releaseHandoff()
         isForegroundActive = true
         syncObserverRegistration()
 
@@ -288,8 +299,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
         triggerTargets(targets, trigger: .foregroundActivation)
     }
 
-    /// Cancels foreground auto-sync work and unregisters PhotoKit observation for 0%-idle
-    /// background handoff (`BGProcessingTask` remains the background fallback).
+    /// Stop observing immediately, but let active uploads finish within the system lease.
     public func handleDidEnterBackground() {
         isForegroundActive = false
         lastForegroundCatchUpAt = nil
@@ -299,15 +309,29 @@ public final class LinkedAlbumAutoSyncCoordinator {
         pendingDebouncedAlbumIds.removeAll()
         pendingReruns.removeAll()
 
-        let tasksToCancel = activeAutoTasks.values.map(\.task)
-        activeAutoTasks.removeAll()
-        for key in inFlightKeys where !manualKeys.contains(key) {
-            inFlightKeys.remove(key)
-        }
-        for task in tasksToCancel {
-            task.cancel()
-        }
         updateObserverIfNeeded([])
+        guard !inFlightKeys.isEmpty, endHandoff == nil else { return }
+        handoffGeneration &+= 1
+        let generation = handoffGeneration
+        let expire: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, self.handoffGeneration == generation, !self.isForegroundActive else { return }
+            for entry in self.activeAutoTasks.values { entry.task.cancel() }
+            self.releaseHandoff()
+        }
+        endHandoff = beginHandoff(expire)
+        guard endHandoff != nil else { expire(); return }
+        handoffDeadline = Task {
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            expire()
+        }
+    }
+
+    private func releaseHandoff() {
+        handoffGeneration &+= 1
+        handoffDeadline?.cancel()
+        handoffDeadline = nil
+        endHandoff?()
+        endHandoff = nil
     }
 
     /// Reconciles active observation and cancels any pending/in-flight automatic sync for albums
@@ -335,6 +359,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
                 inFlightKeys.remove(key)
             }
         }
+        if inFlightKeys.isEmpty { releaseHandoff() }
         syncObserverRegistration()
     }
 
@@ -491,6 +516,7 @@ public final class LinkedAlbumAutoSyncCoordinator {
     }
 
     private func finishSync(for key: LinkedAlbumSyncKey, succeeded: Bool) {
+        if inFlightKeys.isEmpty { releaseHandoff() }
         let pending = pendingReruns.removeValue(forKey: key)
         guard !isDemoMode, isForegroundActive, authorizationStatus().allowsAutomaticSync,
               !inFlightKeys.contains(key),

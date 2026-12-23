@@ -11,6 +11,7 @@ struct DisplayQuickControls: View {
     @Bindable var coordinator: FlockCoordinator
     let unit: SavedUnit
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var brightness: Double = 80
     @State private var volume: Double = 65
     @State private var isDraggingBrightness = false
@@ -107,14 +108,10 @@ struct DisplayQuickControls: View {
         .onChange(of: settings.volume) { _, newValue in
             if !isDraggingVolume { volume = Double(newValue) }
         }
-        .task(id: unit.id) {
-            guard !coordinator.isDemoMode else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled else { return }
-                if !isDraggingBrightness && !isDraggingVolume {
-                    await coordinator.refreshUnit(unit, includeSecondary: false, silent: true)
-                }
+        .task(id: scenePhase == .active ? unit.id : nil) {
+            guard scenePhase == .active else { return }
+            await coordinator.observeControls(unit: unit) {
+                !isDraggingBrightness && !isDraggingVolume
             }
         }
     }
@@ -392,7 +389,7 @@ struct RoomVoiceSettingsView: View {
         return QuackBentoCard(role: .panel) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    QuackSectionEyebrow(title: "Voice AI Route")
+                    QuackSectionEyebrow(title: "Voice Service")
                     Spacer()
                     if let audit, audit.hasDrift {
                         QuackStampBadge(
@@ -425,10 +422,10 @@ struct RoomVoiceSettingsView: View {
                                 .padding(.top, 1)
                             Text(
                                 audit.hasDrift
-                                    ? "\(unit.friendlyName) is actually on \(audit.actualRoute.shortLabel)\(audit.isReady ? "" : " (not connected)") instead of \(home.name)'s \(audit.homeRoute?.shortLabel ?? "Home AI")."
+                                    ? "\(unit.friendlyName) uses \(audit.actualRoute.shortLabel). Sync to match \(home.name)."
                                     : (needsOAuthNote
-                                        ? "\(unit.friendlyName) is on \(audit.actualRoute.shortLabel), which isn't signed in on this display yet (cloud OAuth signs in per display unless Tailscale HTTPS sync is enabled)."
-                                        : "\(unit.friendlyName) is on \(audit.actualRoute.shortLabel), which is not connected on this display.")
+                                        ? "Sign in to \(audit.actualRoute.shortLabel) on \(unit.friendlyName)."
+                                        : "Connect \(audit.actualRoute.shortLabel) on \(unit.friendlyName).")
                             )
                             .font(QuackFont.caption())
                             .foregroundStyle(QuackTokens.Semantic.warn.color)
@@ -493,7 +490,7 @@ struct RoomVoiceSettingsView: View {
 
                             if hasLocalReady && audit.actualRoute != .localRealtime && audit.actualRoute != .localModular {
                                 let localMode = hasLocalRt ? "local_realtime" : "local_modular"
-                                let localLabel = hasLocalRt ? "Local Realtime" : "Local Modular"
+                                let localLabel = hasLocalRt ? "Live Voice" : "Custom Voice"
                                 QuackActionButton(
                                     title: "Use \(localLabel) on \(unit.friendlyName)",
                                     systemImage: "desktopcomputer",
@@ -533,7 +530,7 @@ struct RoomVoiceSettingsView: View {
                             .font(QuackFont.body())
                         Text(followingVoice
                             ? "Active on \(unit.friendlyName): \(VoiceRoutingOption.parse(settings.voiceProvider).shortLabel)"
-                            : "Pin a custom voice route just on \(unit.friendlyName)")
+                            : "Choose a voice for \(unit.friendlyName)")
                             .font(QuackFont.caption())
                             .foregroundStyle(palette.idleInk.color)
                     }
@@ -621,10 +618,10 @@ private struct ImageProviderPicker: View {
             title = "Images"
             automatic = "Auto"
             hint = switch current {
-            case .auto: "Uses this display’s configured image services. Choose Grok Imagine here to use it."
+            case .auto: "Choose Grok Imagine to use your Grok allowance."
             case .gemini: "Uses this display’s Gemini API key for pictures."
-            case .openai: "Uses a billed OpenAI API key for image generation and safety review. ChatGPT Live sign-in is separate."
-            case .xai: "Uses the connected Grok account’s image allowance on this display. Voice stays the same."
+            case .openai: "OpenAI bills images and safety checks separately from ChatGPT."
+            case .xai: "Uses your Grok image allowance. Voice stays the same."
             }
         }
         return (title, automatic, hint)
