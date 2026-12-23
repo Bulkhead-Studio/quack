@@ -1,27 +1,30 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Guy Dahan
 
-//! Grounded Web Search provider (`web.search`) backed by Gemini REST `:generateContent`
-//! with `"tools": [{"google_search": {}}]`.
+//! Grounded Web Search providers (`web.search`) with automatic failover:
+//! 1. Gemini REST `:generateContent` (`tools: [{"google_search": {}}]`)
+//! 2. xAI Responses API (`POST /v1/responses`, `tools: [{"type": "web_search"}]`) via `xai_oauth` or `XAI_API_KEY`
+//! 3. ChatGPT Codex Responses API (`POST /responses`, `tools: [{"type": "web_search"}]`) via `openai_codex` OAuth
 //!
 //! Security & runtime guarantees:
-//! - Dynamic per-call API key lookup via [`crate::companion::resolve_provider_api_key`]
-//!   (`ai-auth.json` from Phone Companion OR `GEMINI_API_KEY` env var with zero restart).
-//! - Sends `x-goog-api-key` as a sensitive HTTP header (never `?key=` in URLs) and
-//!   redacts credentials from all transport/HTTP error messages.
+//! - Dynamic per-call credential lookup via [`crate::companion::resolve_provider_api_key`],
+//!   [`crate::xai_auth`], and [`crate::codex_auth`] with zero restart.
+//! - Sensitive HTTP auth headers only (never `?key=` in URLs) and strict credential
+//!   redaction across all transport/HTTP error messages.
 //! - Shared `reqwest::Client` with `redirect::Policy::none()`, 15s default timeout,
 //!   `rustls` ring crypto provider, SSRF validation, and 512 KiB streaming body cap.
 //! - Grounding sources are strictly filtered to `https://` URLs without control chars
-//!   or embedded credentials, and all output text/titles truncate on UTF-8 boundaries.
+//!   or embedded credentials, inline markdown citations are stripped from spoken text,
+//!   and all output text/titles truncate on UTF-8 boundaries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -30,7 +33,9 @@ use crate::security::{HttpSchemePolicy, SsrfPolicy, validate_ssrf_url};
 use crate::voice::ensure_rustls_crypto_provider;
 
 pub const DEFAULT_WEB_SEARCH_MODEL: &str = "gemini-3.8-flash";
+pub const DEFAULT_XAI_WEB_SEARCH_MODEL: &str = "grok-4-1-fast-non-reasoning";
 pub const WEB_SEARCH_MODEL_ENV: &str = "QUACK_WEB_SEARCH_MODEL";
+pub const XAI_WEB_SEARCH_MODEL_ENV: &str = "QUACK_XAI_WEB_SEARCH_MODEL";
 pub const DEFAULT_WEB_SEARCH_TIMEOUT_SECS: u64 = 15;
 pub const MAX_WEB_SEARCH_BODY_BYTES: usize = 512 * 1024;
 
@@ -38,6 +43,7 @@ const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com
 const MAX_ANSWER_BYTES: usize = 1_536;
 const MAX_TITLE_BYTES: usize = 160;
 const MAX_SOURCES: usize = 6;
+const MAX_EXHAUSTED_ENTRIES: usize = 8;
 const SEARCH_RECHECK_AFTER: Duration = Duration::from_secs(15 * 60);
 pub(crate) const SEARCH_DEPLETED: &str =
     "Live search is temporarily unavailable. Do not retry or guess a current fact.";
@@ -109,6 +115,10 @@ pub struct WebSearchResult {
 #[async_trait]
 pub trait WebSearchProvider: Send + Sync {
     fn is_configured(&self) -> bool;
+    /// Whether this provider has credentials configured but is paused in a `402` cooldown.
+    fn is_depleted_cooldown(&self) -> bool {
+        false
+    }
     async fn search(&self, query: &str, lang: Option<&str>) -> Result<WebSearchResult, String>;
 }
 
@@ -359,6 +369,10 @@ impl WebSearchProvider for GeminiGroundedSearchProvider {
         self.enabled && self.resolve_api_key().is_some_and(|key| !self.cooling_down(&key))
     }
 
+    fn is_depleted_cooldown(&self) -> bool {
+        self.enabled && self.resolve_api_key().is_some_and(|key| self.cooling_down(&key))
+    }
+
     async fn search(&self, query: &str, lang: Option<&str>) -> Result<WebSearchResult, String> {
         if !self.enabled {
             return Err("web search is disabled".to_string());
@@ -485,6 +499,1242 @@ impl WebSearchProvider for GeminiGroundedSearchProvider {
     }
 }
 
+/// Grounded web search provider backed by xAI Responses API (`POST /v1/responses`)
+/// with `tools: [{"type": "web_search"}]`, authenticating via `xai_oauth` (with automatic
+/// Flock-coordinated refresh on HTTP 401) or `XAI_API_KEY`.
+pub struct XaiGroundedSearchProvider {
+    enabled: bool,
+    cfg_model: String,
+    data_dir: PathBuf,
+    api_key_override: Option<String>,
+    broker_from_owner: Option<crate::xai_auth::XaiFlockRefreshHook>,
+    on_rotated_broadcast: Option<Arc<dyn Fn() + Send + Sync>>,
+    base_url: String,
+    client: reqwest::Client,
+    api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
+    exhausted: Mutex<HashMap<String, Instant>>,
+}
+
+impl fmt::Debug for XaiGroundedSearchProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XaiGroundedSearchProvider")
+            .field("enabled", &self.enabled)
+            .field("cfg_model", &self.cfg_model)
+            .field("data_dir", &self.data_dir)
+            .field(
+                "api_key_override",
+                &self.api_key_override.as_ref().map(|_| "<redacted>"),
+            )
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+impl XaiGroundedSearchProvider {
+    pub fn new(
+        enabled: bool,
+        timeout_secs: u64,
+        base_url: Option<&str>,
+        allow_loopback: bool,
+        data_dir: impl Into<PathBuf>,
+    ) -> Result<Self, String> {
+        let raw_base = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::xai_auth::XAI_API_BASE_URL);
+        let parsed = validate_ssrf_url(raw_base, web_search_ssrf_policy(allow_loopback))
+            .map_err(|e| format!("invalid xai web_search base_url: {e}"))?;
+        let client = build_http_client(Duration::from_secs(timeout_secs.clamp(1, 30)))?;
+        Ok(Self {
+            enabled,
+            cfg_model: DEFAULT_XAI_WEB_SEARCH_MODEL.to_string(),
+            data_dir: data_dir.into(),
+            api_key_override: None,
+            broker_from_owner: None,
+            on_rotated_broadcast: None,
+            base_url: parsed.as_str().trim_end_matches('/').to_string(),
+            client,
+            api_usage: None,
+            exhausted: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key_override = Some(api_key.into());
+        self
+    }
+
+    pub fn with_api_usage(mut self, api_usage: Arc<crate::api_usage::ApiUsageStore>) -> Self {
+        self.api_usage = Some(api_usage);
+        self
+    }
+
+    pub fn with_flock_hooks(
+        mut self,
+        broker_from_owner: Option<crate::xai_auth::XaiFlockRefreshHook>,
+        on_rotated_broadcast: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        self.broker_from_owner = broker_from_owner;
+        self.on_rotated_broadcast = on_rotated_broadcast;
+        self
+    }
+
+    fn resolve_model(&self) -> Result<String, String> {
+        let env_model = std::env::var(XAI_WEB_SEARCH_MODEL_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let raw = env_model
+            .as_deref()
+            .or_else(|| {
+                let m = self.cfg_model.trim();
+                (!m.is_empty()).then_some(m)
+            })
+            .unwrap_or(DEFAULT_XAI_WEB_SEARCH_MODEL);
+        clean_model_segment(raw)
+    }
+
+    fn resolve_static_key(&self) -> Option<String> {
+        if let Some(ref override_key) = self.api_key_override {
+            let trimmed = override_key.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+        crate::companion::resolve_provider_api_key(&self.data_dir, "xai", "XAI_API_KEY")
+    }
+
+    fn cooling_down(&self, cred_id: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.exhausted.lock().unwrap();
+        guard.retain(|_, until| now < *until);
+        guard.contains_key(cred_id)
+    }
+
+    fn mark_depleted(&self, cred_id: String) {
+        let now = Instant::now();
+        let mut guard = self.exhausted.lock().unwrap();
+        guard.retain(|_, until| now < *until);
+        if guard.len() >= MAX_EXHAUSTED_ENTRIES
+            && !guard.contains_key(&cred_id)
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+        guard.insert(cred_id, now + SEARCH_RECHECK_AFTER);
+    }
+
+    fn credential_cooldown_id(token: &str) -> String {
+        crate::security::sha256_hex(token.as_bytes())
+    }
+
+    async fn resolve_bearer(&self) -> Result<(String, bool), String> {
+        if let Some(ref override_key) = self.api_key_override {
+            let trimmed = override_key.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                return Ok((trimmed.to_string(), false));
+            }
+            return Err("xai web search API key override is invalid".to_string());
+        }
+        if crate::xai_auth::has_xai_oauth_credentials(&self.data_dir) {
+            match crate::xai_auth::resolve_xai_access_token_with_flock(
+                &self.data_dir,
+                None,
+                false,
+                self.broker_from_owner.clone(),
+                self.on_rotated_broadcast.clone(),
+            )
+            .await
+            {
+                Ok(tokens) if !tokens.access_token.trim().is_empty() => {
+                    let oauth_id = Self::credential_cooldown_id(&tokens.access_token);
+                    if !self.cooling_down(&oauth_id) {
+                        return Ok((tokens.access_token, true));
+                    }
+                    if let Some(api_key) = self.resolve_static_key()
+                        && !self.cooling_down(&Self::credential_cooldown_id(&api_key))
+                    {
+                        return Ok((api_key, false));
+                    }
+                    return Ok((tokens.access_token, true));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if let Some(api_key) = self.resolve_static_key() {
+                        return Ok((api_key, false));
+                    }
+                    return Err("xai oauth token resolution failed [REDACTED]".to_string());
+                }
+            }
+        }
+        if let Some(api_key) = self.resolve_static_key() {
+            return Ok((api_key, false));
+        }
+        Err("xai web search is not configured".to_string())
+    }
+
+    async fn send_once(
+        &self,
+        endpoint: &str,
+        token: &str,
+        body: &Value,
+    ) -> Result<reqwest::Response, String> {
+        let mut auth_val = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+            .map_err(|_| "invalid xai authorization header".to_string())?;
+        auth_val.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, auth_val);
+        self.client
+            .post(endpoint)
+            .headers(headers)
+            .header(CONTENT_TYPE, "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| {
+                let kind = if e.is_timeout() {
+                    "timed out"
+                } else {
+                    "request failed"
+                };
+                redact_secret(&format!("xai web search {kind}: {e}"), Some(token))
+            })
+    }
+}
+
+#[async_trait]
+impl WebSearchProvider for XaiGroundedSearchProvider {
+    fn is_configured(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(ref override_key) = self.api_key_override {
+            let trimmed = override_key.trim();
+            return !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_control)
+                && !self.cooling_down(&Self::credential_cooldown_id(trimmed));
+        }
+        if crate::xai_auth::has_xai_oauth_credentials(&self.data_dir) {
+            let oauth_cooled = crate::xai_auth::load_xai_tokens_readonly(&self.data_dir)
+                .map(|t| Self::credential_cooldown_id(&t.access_token))
+                .is_some_and(|id| self.cooling_down(&id));
+            if !oauth_cooled {
+                return true;
+            }
+        }
+        self.resolve_static_key()
+            .is_some_and(|k| !self.cooling_down(&Self::credential_cooldown_id(&k)))
+    }
+
+    fn is_depleted_cooldown(&self) -> bool {
+        if !self.enabled || self.is_configured() {
+            return false;
+        }
+        if let Some(ref override_key) = self.api_key_override {
+            let trimmed = override_key.trim();
+            return !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_control)
+                && self.cooling_down(&Self::credential_cooldown_id(trimmed));
+        }
+        let oauth_cooled = crate::xai_auth::has_xai_oauth_credentials(&self.data_dir)
+            && crate::xai_auth::load_xai_tokens_readonly(&self.data_dir)
+                .map(|t| Self::credential_cooldown_id(&t.access_token))
+                .is_some_and(|id| self.cooling_down(&id));
+        let static_cooled = self
+            .resolve_static_key()
+            .is_some_and(|k| self.cooling_down(&Self::credential_cooldown_id(&k)));
+        oauth_cooled || static_cooled
+    }
+
+    async fn search(&self, query: &str, lang: Option<&str>) -> Result<WebSearchResult, String> {
+        if !self.enabled {
+            return Err("web search is disabled".to_string());
+        }
+        let clean_query = query.trim();
+        if clean_query.is_empty() {
+            return Err("web.search requires a non-empty query".to_string());
+        }
+        let (mut token, is_oauth) = self.resolve_bearer().await?;
+        let cred_id = Self::credential_cooldown_id(&token);
+        if self.cooling_down(&cred_id) {
+            return Err(SEARCH_DEPLETED.into());
+        }
+        let clean_model = self.resolve_model()?;
+        let endpoint = format!("{}/responses", self.base_url);
+        let body = json!({
+            "model": clean_model,
+            "instructions": build_search_system_instruction(lang),
+            "input": [{ "role": "user", "content": clean_query }],
+            "tools": [{ "type": "web_search" }],
+        });
+
+        let mut resp = self.send_once(&endpoint, &token, &body).await?;
+        if resp.status().as_u16() == 401 && is_oauth {
+            let refreshed = crate::xai_auth::resolve_xai_access_token_after_unauthorized(
+                &self.data_dir,
+                None,
+                &token,
+                self.broker_from_owner.clone(),
+                self.on_rotated_broadcast.clone(),
+            )
+            .await
+            .map_err(|_| "xai oauth refresh failed [REDACTED]".to_string())?;
+            token = refreshed.access_token;
+            if token.trim().is_empty() {
+                return Err("xai oauth refresh returned an empty token".to_string());
+            }
+            if self.cooling_down(&Self::credential_cooldown_id(&token)) {
+                return Err(SEARCH_DEPLETED.into());
+            }
+            resp = self.send_once(&endpoint, &token, &body).await?;
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            if status.as_u16() == 402 {
+                self.mark_depleted(Self::credential_cooldown_id(&token));
+                log::warn!(
+                    event = "web_search_credits_depleted",
+                    provider = "xai",
+                    retry_after_secs = SEARCH_RECHECK_AFTER.as_secs();
+                    "Paused grounded search after a payment-required response"
+                );
+                return Err(SEARCH_DEPLETED.into());
+            }
+            return Err(format!("xai web search failed: HTTP {status} [REDACTED]"));
+        }
+
+        let bytes = read_bounded_search_bytes(resp, Some(&token)).await?;
+        let payload: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("xai web search response JSON parse failed: {e}"))?;
+        let result = parse_responses_grounded_json(clean_query, &clean_model, &payload)?;
+        if let (Some(store), Some(usage)) = (&self.api_usage, result.usage.clone()) {
+            store.record(crate::api_usage::ApiUsageEvent::new(
+                "xai",
+                &result.model,
+                crate::api_usage::UsageModality::GroundedSearch,
+                usage,
+                1,
+                0,
+            ));
+        }
+        Ok(result)
+    }
+}
+
+/// Grounded web search provider backed by ChatGPT Codex OAuth Responses API
+/// (`POST /responses` with `tools: [{"type": "web_search"}]` and SSE streaming).
+pub struct CodexGroundedSearchProvider {
+    enabled: bool,
+    cfg_model: String,
+    data_dir: PathBuf,
+    token_override: Option<String>,
+    broker_from_owner: Option<crate::codex_auth::CodexFlockRefreshHook>,
+    on_rotated_broadcast: Option<Arc<dyn Fn() + Send + Sync>>,
+    base_url: String,
+    client: reqwest::Client,
+    api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
+    exhausted: Mutex<HashMap<String, Instant>>,
+}
+
+impl fmt::Debug for CodexGroundedSearchProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexGroundedSearchProvider")
+            .field("enabled", &self.enabled)
+            .field("cfg_model", &self.cfg_model)
+            .field("data_dir", &self.data_dir)
+            .field(
+                "token_override",
+                &self.token_override.as_ref().map(|_| "<redacted>"),
+            )
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+impl CodexGroundedSearchProvider {
+    pub fn new(
+        enabled: bool,
+        timeout_secs: u64,
+        base_url: Option<&str>,
+        allow_loopback: bool,
+        data_dir: impl Into<PathBuf>,
+    ) -> Result<Self, String> {
+        let raw_base = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::codex_auth::CODEX_BACKEND_BASE_URL);
+        let parsed = validate_ssrf_url(raw_base, web_search_ssrf_policy(allow_loopback))
+            .map_err(|e| format!("invalid codex web_search base_url: {e}"))?;
+        let client = build_http_client(Duration::from_secs(timeout_secs.clamp(1, 30)))?;
+        Ok(Self {
+            enabled,
+            cfg_model: crate::voice_openai_codex::DEFAULT_CODEX_BRAIN_MODEL.to_string(),
+            data_dir: data_dir.into(),
+            token_override: None,
+            broker_from_owner: None,
+            on_rotated_broadcast: None,
+            base_url: parsed.as_str().trim_end_matches('/').to_string(),
+            client,
+            api_usage: None,
+            exhausted: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn with_access_token(mut self, token: impl Into<String>) -> Self {
+        self.token_override = Some(token.into());
+        self
+    }
+
+    pub fn with_api_usage(mut self, api_usage: Arc<crate::api_usage::ApiUsageStore>) -> Self {
+        self.api_usage = Some(api_usage);
+        self
+    }
+
+    pub fn with_flock_hooks(
+        mut self,
+        broker_from_owner: Option<crate::codex_auth::CodexFlockRefreshHook>,
+        on_rotated_broadcast: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        self.broker_from_owner = broker_from_owner;
+        self.on_rotated_broadcast = on_rotated_broadcast;
+        self
+    }
+
+    fn cooling_down(&self, cred_id: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.exhausted.lock().unwrap();
+        guard.retain(|_, until| now < *until);
+        guard.contains_key(cred_id)
+    }
+
+    fn mark_depleted(&self, cred_id: String) {
+        let now = Instant::now();
+        let mut guard = self.exhausted.lock().unwrap();
+        guard.retain(|_, until| now < *until);
+        if guard.len() >= MAX_EXHAUSTED_ENTRIES
+            && !guard.contains_key(&cred_id)
+            && let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+        guard.insert(cred_id, now + SEARCH_RECHECK_AFTER);
+    }
+
+    fn credential_cooldown_id(token: &str) -> String {
+        crate::security::sha256_hex(token.as_bytes())
+    }
+
+    async fn resolve_token(&self) -> Result<(String, Option<String>, bool), String> {
+        if let Some(ref override_tok) = self.token_override {
+            let trimmed = override_tok.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                return Ok((trimmed.to_string(), None, false));
+            }
+            return Err("codex web search token override is invalid".to_string());
+        }
+        if !crate::codex_auth::has_codex_credentials(&self.data_dir) {
+            return Err("codex web search is not configured".to_string());
+        }
+        let tokens = crate::codex_auth::resolve_codex_access_token_with_flock(
+            &self.data_dir,
+            None,
+            self.broker_from_owner.clone(),
+            self.on_rotated_broadcast.clone(),
+        )
+        .await
+        .map_err(|_| "codex oauth token resolution failed [REDACTED]".to_string())?;
+        if tokens.access_token.trim().is_empty() {
+            return Err("codex oauth token is empty".to_string());
+        }
+        Ok((tokens.access_token, tokens.account_id, true))
+    }
+
+    async fn send_once(
+        &self,
+        endpoint: &str,
+        token: &str,
+        account_id: Option<&str>,
+        body: &Value,
+    ) -> Result<reqwest::Response, String> {
+        let mut headers = crate::codex_auth::codex_request_headers(token, &self.base_url)
+            .map_err(|e| format!("codex headers build failed: {e}"))?;
+        if let Some(auth) = headers.get_mut(AUTHORIZATION) {
+            auth.set_sensitive(true);
+        }
+        if !headers.contains_key("chatgpt-account-id")
+            && let Some(acct) = account_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(val) = HeaderValue::from_str(acct)
+        {
+            headers.insert(
+                reqwest::header::HeaderName::from_static("chatgpt-account-id"),
+                val,
+            );
+        }
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        self.client
+            .post(endpoint)
+            .headers(headers)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| {
+                let kind = if e.is_timeout() {
+                    "timed out"
+                } else {
+                    "request failed"
+                };
+                redact_secret(&format!("codex web search {kind}: {e}"), Some(token))
+            })
+    }
+}
+
+#[async_trait]
+impl WebSearchProvider for CodexGroundedSearchProvider {
+    fn is_configured(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if let Some(ref override_tok) = self.token_override {
+            let trimmed = override_tok.trim();
+            return !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_control)
+                && !self.cooling_down(&Self::credential_cooldown_id(trimmed));
+        }
+        if !crate::codex_auth::has_codex_credentials(&self.data_dir) {
+            return false;
+        }
+        let cooled = crate::codex_auth::load_codex_tokens_readonly(&self.data_dir)
+            .map(|t| Self::credential_cooldown_id(&t.access_token))
+            .is_some_and(|id| self.cooling_down(&id));
+        !cooled
+    }
+
+    fn is_depleted_cooldown(&self) -> bool {
+        if !self.enabled || self.is_configured() {
+            return false;
+        }
+        if let Some(ref override_tok) = self.token_override {
+            let trimmed = override_tok.trim();
+            return !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_control)
+                && self.cooling_down(&Self::credential_cooldown_id(trimmed));
+        }
+        crate::codex_auth::has_codex_credentials(&self.data_dir)
+            && crate::codex_auth::load_codex_tokens_readonly(&self.data_dir)
+                .map(|t| Self::credential_cooldown_id(&t.access_token))
+                .is_some_and(|id| self.cooling_down(&id))
+    }
+
+    async fn search(&self, query: &str, lang: Option<&str>) -> Result<WebSearchResult, String> {
+        if !self.enabled {
+            return Err("web search is disabled".to_string());
+        }
+        let clean_query = query.trim();
+        if clean_query.is_empty() {
+            return Err("web.search requires a non-empty query".to_string());
+        }
+        let (mut token, mut account_id, is_oauth) = self.resolve_token().await?;
+        if self.cooling_down(&Self::credential_cooldown_id(&token)) {
+            return Err(SEARCH_DEPLETED.into());
+        }
+        let clean_model = clean_model_segment(&self.cfg_model)?;
+        let endpoint = format!("{}/responses", self.base_url);
+        let body = json!({
+            "model": clean_model,
+            "instructions": build_search_system_instruction(lang),
+            "input": [{
+                "role": "user",
+                "content": [{ "type": "input_text", "text": clean_query }]
+            }],
+            "tools": [{ "type": "web_search" }],
+            "store": false,
+            "stream": true,
+        });
+
+        let mut resp = self
+            .send_once(&endpoint, &token, account_id.as_deref(), &body)
+            .await?;
+        if resp.status().as_u16() == 401 && is_oauth {
+            let refreshed = crate::codex_auth::resolve_codex_access_token_after_unauthorized(
+                &self.data_dir,
+                None,
+                &token,
+                self.broker_from_owner.clone(),
+                self.on_rotated_broadcast.clone(),
+            )
+            .await
+            .map_err(|_| "codex oauth refresh failed [REDACTED]".to_string())?;
+            token = refreshed.access_token;
+            account_id = refreshed.account_id;
+            if token.trim().is_empty() {
+                return Err("codex oauth refresh returned an empty token".to_string());
+            }
+            if self.cooling_down(&Self::credential_cooldown_id(&token)) {
+                return Err(SEARCH_DEPLETED.into());
+            }
+            resp = self
+                .send_once(&endpoint, &token, account_id.as_deref(), &body)
+                .await?;
+        }
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            if status.as_u16() == 402 {
+                self.mark_depleted(Self::credential_cooldown_id(&token));
+                log::warn!(
+                    event = "web_search_credits_depleted",
+                    provider = "openai_codex",
+                    retry_after_secs = SEARCH_RECHECK_AFTER.as_secs();
+                    "Paused grounded search after a payment-required response"
+                );
+                return Err(SEARCH_DEPLETED.into());
+            }
+            return Err(format!("codex web search failed: HTTP {status} [REDACTED]"));
+        }
+
+        let bytes = read_bounded_search_bytes(resp, Some(&token)).await?;
+        let raw_sse = std::str::from_utf8(&bytes)
+            .map_err(|_| "codex web search response was not valid UTF-8".to_string())?;
+        let result = parse_codex_grounded_sse(clean_query, &clean_model, raw_sse)?;
+        if let (Some(store), Some(usage)) = (&self.api_usage, result.usage.clone()) {
+            store.record(crate::api_usage::ApiUsageEvent::new(
+                "openai_codex",
+                &result.model,
+                crate::api_usage::UsageModality::GroundedSearch,
+                usage,
+                1,
+                0,
+            ));
+        }
+        Ok(result)
+    }
+}
+
+/// Ordered failover wrapper chaining multiple [`WebSearchProvider`] backends.
+///
+/// Tries each currently configured backend in priority order (`Gemini -> xAI -> Codex`),
+/// advancing automatically when an earlier provider hits depleted credits (`402`) or fails.
+pub struct FallbackWebSearchProvider {
+    providers: Vec<(&'static str, Arc<dyn WebSearchProvider>)>,
+}
+
+impl fmt::Debug for FallbackWebSearchProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.providers.iter().map(|(n, _)| *n).collect();
+        f.debug_struct("FallbackWebSearchProvider")
+            .field("providers", &names)
+            .finish()
+    }
+}
+
+impl FallbackWebSearchProvider {
+    pub fn new(providers: Vec<(&'static str, Arc<dyn WebSearchProvider>)>) -> Self {
+        Self { providers }
+    }
+
+    /// Build the default grounded web search chain: Gemini -> xAI (`xai_oauth`/`XAI_API_KEY`) -> ChatGPT Codex OAuth.
+    pub fn default_chain(
+        cfg: WebSearchConfig,
+        data_dir: impl Into<PathBuf>,
+        api_usage: Option<Arc<crate::api_usage::ApiUsageStore>>,
+        family_link: Option<Arc<crate::family_link::FamilyLinkService>>,
+        settings: Option<Arc<crate::state::SettingsStore>>,
+    ) -> Result<Self, String> {
+        let dir = data_dir.into();
+        let enabled = cfg.enabled;
+        let timeout_secs = cfg.timeout_secs;
+        let mut gemini = GeminiGroundedSearchProvider::new(cfg, &dir)?;
+        let mut xai = XaiGroundedSearchProvider::new(enabled, timeout_secs, None, false, &dir)?;
+        let mut codex =
+            CodexGroundedSearchProvider::new(enabled, timeout_secs, None, false, &dir)?;
+        if let Some(store) = api_usage {
+            gemini = gemini.with_api_usage(Arc::clone(&store));
+            xai = xai.with_api_usage(Arc::clone(&store));
+            codex = codex.with_api_usage(store);
+        }
+        if let Some(fl) = family_link {
+            let broadcast: Option<Arc<dyn Fn() + Send + Sync>> = settings.map(|st| {
+                let state_dir = dir.clone();
+                let fl_cb = Arc::clone(&fl);
+                Arc::new(move || {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let state_dir = state_dir.clone();
+                        let fl_task = Arc::clone(&fl_cb);
+                        let st_task = Arc::clone(&st);
+                        handle.spawn(async move {
+                            crate::push_local_ai_auth_to_flock(&state_dir, &fl_task, &st_task)
+                                .await;
+                        });
+                    }
+                }) as Arc<dyn Fn() + Send + Sync>
+            });
+            xai = xai.with_flock_hooks(Some(fl.build_xai_flock_refresh_hook()), broadcast.clone());
+            codex = codex.with_flock_hooks(Some(fl.build_codex_flock_refresh_hook()), broadcast);
+        }
+        Ok(Self::new(vec![
+            ("gemini", Arc::new(gemini)),
+            ("xai", Arc::new(xai)),
+            ("openai_codex", Arc::new(codex)),
+        ]))
+    }
+}
+
+#[async_trait]
+impl WebSearchProvider for FallbackWebSearchProvider {
+    fn is_configured(&self) -> bool {
+        self.providers.iter().any(|(_, p)| p.is_configured())
+    }
+
+    fn is_depleted_cooldown(&self) -> bool {
+        !self.is_configured() && self.providers.iter().any(|(_, p)| p.is_depleted_cooldown())
+    }
+
+    async fn search(&self, query: &str, lang: Option<&str>) -> Result<WebSearchResult, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err("web.search requires a non-empty query".to_string());
+        }
+        let mut attempted = 0usize;
+        let mut depleted_count = 0usize;
+        let mut last_non_depleted_err: Option<String> = None;
+        let mut last_err: Option<String> = None;
+
+        for (name, provider) in &self.providers {
+            if !provider.is_configured() {
+                continue;
+            }
+            attempted += 1;
+            match provider.search(trimmed, lang).await {
+                Ok(result) => {
+                    log::info!(
+                        event = "web_search_completed",
+                        provider = *name,
+                        source_count = result.sources.len() as u64;
+                        "Completed grounded web search"
+                    );
+                    return Ok(result);
+                }
+                Err(err) => {
+                    let is_depleted = err == SEARCH_DEPLETED;
+                    if is_depleted {
+                        depleted_count += 1;
+                    } else {
+                        last_non_depleted_err = Some(err.clone());
+                    }
+                    log::warn!(
+                        event = "web_search_provider_fallback",
+                        provider = *name,
+                        depleted = is_depleted;
+                        "Grounded web search provider failed; trying next configured provider"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if attempted == 0 {
+            if self.is_depleted_cooldown() {
+                return Err(SEARCH_DEPLETED.into());
+            }
+            return Err("web search is not configured".to_string());
+        }
+        if depleted_count == attempted {
+            return Err(SEARCH_DEPLETED.into());
+        }
+        Err(last_non_depleted_err
+            .or(last_err)
+            .unwrap_or_else(|| "web search failed".to_string()))
+    }
+}
+
+fn web_search_ssrf_policy(allow_loopback: bool) -> SsrfPolicy {
+    SsrfPolicy {
+        scheme: if allow_loopback {
+            HttpSchemePolicy::HttpsOrLoopbackHttp
+        } else {
+            HttpSchemePolicy::HttpsOnly
+        },
+        allow_loopback,
+        allow_private_lan: false,
+        allow_cgnat: false,
+        allow_query_or_fragment: false,
+        block_local_tld: !allow_loopback,
+        block_internal_tld: true,
+        block_env_placeholders: true,
+    }
+}
+
+async fn read_bounded_search_bytes(
+    mut resp: reqwest::Response,
+    secret: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_WEB_SEARCH_BODY_BYTES as u64)
+    {
+        return Err(format!(
+            "web search response exceeded {} bytes",
+            MAX_WEB_SEARCH_BODY_BYTES
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        let kind = if e.is_timeout() {
+            "timed out"
+        } else {
+            "read failed"
+        };
+        redact_secret(&format!("web search {kind}: {e}"), secret)
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_WEB_SEARCH_BODY_BYTES {
+            return Err(format!(
+                "web search response exceeded {} bytes",
+                MAX_WEB_SEARCH_BODY_BYTES
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn push_grounded_source(
+    sources: &mut Vec<WebSearchSource>,
+    seen_urls: &mut HashSet<String>,
+    raw_url: &str,
+    raw_title: Option<&str>,
+) {
+    if sources.len() >= MAX_SOURCES {
+        return;
+    }
+    let Some(clean_url) = sanitize_https_source_url(raw_url) else {
+        return;
+    };
+    if !seen_urls.insert(clean_url.clone()) {
+        return;
+    }
+    let sanitized_title = sanitize_text(raw_title.unwrap_or(""), usize::MAX)
+        .replace(['\n', '\t', '\r'], " ");
+    let trimmed_title = sanitized_title.trim();
+    let is_numeric_marker = !trimmed_title.is_empty()
+        && trimmed_title.bytes().all(|b| b.is_ascii_digit());
+    let fallback_host = reqwest::Url::parse(&clean_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "Source".to_string());
+    let title_base = if trimmed_title.is_empty() || is_numeric_marker {
+        fallback_host
+    } else {
+        trimmed_title.to_string()
+    };
+    let title = truncate_utf8_bytes(&title_base, MAX_TITLE_BYTES);
+    sources.push(WebSearchSource {
+        title,
+        url: clean_url,
+    });
+}
+
+/// Find the closing `)` of a markdown URL starting right after `(` while allowing
+/// balanced parentheses inside Wikipedia-style URLs (e.g. `https://en.wikipedia.org/wiki/Foo_(bar)`).
+fn find_markdown_url_close(s: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() || ch.is_control() {
+            return None;
+        }
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strip inline markdown links (`[[1]](https://...)`, `[1](https://...)`, `[label](https://...)`)
+/// and bare numeric citation markers (`[1]`, `[2]`) so voice models never read URLs or brackets aloud.
+pub(crate) fn strip_inline_citations(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Handle `[[1]](url)` double-bracket markdown citations emitted by xAI Responses.
+        // Restrict `inner` to a short local numeric citation label so an unclosed `[[`
+        // earlier in the sentence can never swallow text up to a later citation.
+        if bytes[i..].starts_with(b"[[")
+            && let Some(close_inner) = raw[i + 2..].find("]](")
+        {
+            let inner = raw[i + 2..i + 2 + close_inner].trim();
+            let valid_citation_label = !inner.is_empty()
+                && inner.len() <= 16
+                && !inner.contains(['[', ']'])
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b',' | b' ' | b'-'))
+                && inner.bytes().any(|b| b.is_ascii_digit());
+            if valid_citation_label {
+                let url_start = i + 2 + close_inner + 3;
+                if let Some(close_paren) = find_markdown_url_close(&raw[url_start..]) {
+                    let url_slice = &raw[url_start..url_start + close_paren];
+                    if url_slice.starts_with("http://") || url_slice.starts_with("https://") {
+                        i = url_start + close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Handle `[label](https://...)` markdown links and bare `[1]` / `[1, 2]` markers.
+        if bytes[i] == b'['
+            && let Some(close_br) = raw[i + 1..].find(']')
+        {
+            let label = &raw[i + 1..i + 1 + close_br];
+            let after_br = i + 1 + close_br + 1;
+            if !label.contains('[')
+                && after_br < bytes.len()
+                && bytes[after_br] == b'('
+                && let Some(close_paren) = find_markdown_url_close(&raw[after_br + 1..])
+            {
+                let url_slice = &raw[after_br + 1..after_br + 1 + close_paren];
+                if url_slice.starts_with("http://") || url_slice.starts_with("https://") {
+                    let numeric_or_empty = label.trim().is_empty()
+                        || label
+                            .trim()
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b' ' | b'-'));
+                    if !numeric_or_empty {
+                        out.push_str(label.trim());
+                    }
+                    i = after_br + 1 + close_paren + 1;
+                    continue;
+                }
+            }
+            let trimmed_label = label.trim();
+            if !trimmed_label.is_empty()
+                && trimmed_label
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b',' | b' ' | b'-'))
+                && trimmed_label.bytes().any(|b| b.is_ascii_digit())
+            {
+                i = after_br;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .replace(" .", ".")
+        .replace(" ,", ",")
+        .replace(" !", "!")
+        .replace(" ?", "?")
+}
+
+fn harvest_responses_output_items(
+    output: &[Value],
+    text_parts: &mut Vec<String>,
+    sources: &mut Vec<WebSearchSource>,
+    seen_urls: &mut HashSet<String>,
+    saw_web_search_call: &mut bool,
+    saw_any_search_call_item: &mut bool,
+) {
+    for item in output {
+        let item_type = item.get("type").and_then(Value::as_str);
+        if item_type == Some("web_search_call") {
+            *saw_any_search_call_item = true;
+            let status = item.get("status").and_then(Value::as_str);
+            if matches!(status, None | Some("completed")) {
+                *saw_web_search_call = true;
+            }
+            continue;
+        }
+        if item_type != Some("message") {
+            continue;
+        }
+        let Some(contents) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in contents {
+            if part.get("type").and_then(Value::as_str) != Some("output_text") {
+                continue;
+            }
+            if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                let t = txt.trim();
+                if !t.is_empty() {
+                    text_parts.push(t.to_string());
+                }
+            }
+            if let Some(anns) = part.get("annotations").and_then(Value::as_array) {
+                for ann in anns {
+                    if ann.get("type").and_then(Value::as_str) == Some("url_citation")
+                        && let Some(url) = ann.get("url").and_then(Value::as_str)
+                    {
+                        push_grounded_source(
+                            sources,
+                            seen_urls,
+                            url,
+                            ann.get("title").and_then(Value::as_str),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_responses_grounded_json(
+    query: &str,
+    default_model: &str,
+    payload: &Value,
+) -> Result<WebSearchResult, String> {
+    if payload.get("error").is_some_and(|e| !e.is_null()) {
+        return Err("web search response returned an error [REDACTED]".to_string());
+    }
+    if payload.get("incomplete_details").is_some_and(|v| !v.is_null()) {
+        return Err("web search response was incomplete".to_string());
+    }
+    if let Some(status) = payload.get("status").and_then(Value::as_str)
+        && !matches!(status, "completed")
+    {
+        return Err(format!("web search response ended with status '{status}'"));
+    }
+    let mut text_parts = Vec::new();
+    let mut sources = Vec::new();
+    let mut seen_urls = HashSet::new();
+    let mut saw_web_search_call = false;
+    let mut saw_any_search_call_item = false;
+    if let Some(output) = payload.get("output").and_then(Value::as_array) {
+        harvest_responses_output_items(
+            output,
+            &mut text_parts,
+            &mut sources,
+            &mut seen_urls,
+            &mut saw_web_search_call,
+            &mut saw_any_search_call_item,
+        );
+    }
+    if !saw_any_search_call_item
+        && payload
+            .pointer("/usage/server_side_tool_usage_details/web_search_calls")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    {
+        saw_web_search_call = true;
+    }
+    if text_parts.is_empty()
+        && let Some(txt) = payload.get("output_text").and_then(Value::as_str)
+    {
+        let t = txt.trim();
+        if !t.is_empty() {
+            text_parts.push(t.to_string());
+        }
+    }
+
+    if !saw_web_search_call && sources.is_empty() {
+        return Err("web search returned an ungrounded answer".to_string());
+    }
+
+    let joined = strip_inline_citations(&text_parts.join(" "));
+    let cleaned = sanitize_text(&joined, usize::MAX);
+    let answer = truncate_utf8_bytes(cleaned.trim(), MAX_ANSWER_BYTES);
+    if answer.is_empty() {
+        return Err("web search returned an empty answer".to_string());
+    }
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_model)
+        .to_string();
+    let usage = payload
+        .get("usage")
+        .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage);
+
+    Ok(WebSearchResult {
+        query: query.to_string(),
+        answer,
+        sources,
+        model,
+        usage,
+    })
+}
+
+fn parse_codex_grounded_sse(
+    query: &str,
+    default_model: &str,
+    raw_sse: &str,
+) -> Result<WebSearchResult, String> {
+    let mut delta_buf = String::new();
+    let mut done_parts: Vec<String> = Vec::new();
+    let mut completed_parts: Vec<String> = Vec::new();
+    let mut sources = Vec::new();
+    let mut seen_urls = HashSet::new();
+    let mut model = default_model.to_string();
+    let mut usage = None;
+    let mut saw_web_search_call = false;
+    let mut saw_terminal_completed = false;
+
+    let normalized = raw_sse.replace("\r\n", "\n");
+    for frame in normalized.split("\n\n") {
+        let mut data_lines = Vec::new();
+        for line in frame.lines() {
+            if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.strip_prefix(' ').unwrap_or(d));
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let data = data_lines.join("\n");
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "[DONE]" {
+            break;
+        }
+        let ev: Value = serde_json::from_str(trimmed)
+            .map_err(|_| "codex web search returned malformed SSE event".to_string())?;
+        match ev.get("type").and_then(Value::as_str) {
+            Some("error" | "response.failed" | "response.incomplete") => {
+                return Err("codex web search response failed or incomplete [REDACTED]".to_string());
+            }
+            Some("response.web_search_call.completed") => {
+                saw_web_search_call = true;
+            }
+            Some("response.output_item.done") => {
+                if let Some(item) = ev.get("item")
+                    && item.get("type").and_then(Value::as_str) == Some("web_search_call")
+                    && matches!(
+                        item.get("status").and_then(Value::as_str),
+                        None | Some("completed")
+                    )
+                {
+                    saw_web_search_call = true;
+                }
+            }
+            Some("response.output_text.delta") => {
+                if let Some(d) = ev.get("delta").and_then(Value::as_str) {
+                    delta_buf.push_str(d);
+                }
+            }
+            Some("response.output_text.done") => {
+                if let Some(txt) = ev.get("text").and_then(Value::as_str) {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        done_parts.push(t.to_string());
+                    }
+                }
+            }
+            Some("response.output_text.annotation.added") => {
+                if let Some(ann) = ev.get("annotation")
+                    && ann.get("type").and_then(Value::as_str) == Some("url_citation")
+                    && let Some(url) = ann.get("url").and_then(Value::as_str)
+                {
+                    push_grounded_source(
+                        &mut sources,
+                        &mut seen_urls,
+                        url,
+                        ann.get("title").and_then(Value::as_str),
+                    );
+                }
+            }
+            Some("response.completed" | "response.done") => {
+                let Some(resp) = ev.get("response").and_then(Value::as_object) else {
+                    return Err(
+                        "codex web search terminal event missing response object".to_string()
+                    );
+                };
+                if resp.get("error").is_some_and(|e| !e.is_null()) {
+                    return Err("codex web search response returned an error [REDACTED]".to_string());
+                }
+                if resp.get("incomplete_details").is_some_and(|v| !v.is_null()) {
+                    return Err("codex web search response was incomplete".to_string());
+                }
+                if let Some(status) = resp.get("status").and_then(Value::as_str)
+                    && status != "completed"
+                {
+                    return Err(format!(
+                        "codex web search response ended with status '{status}'"
+                    ));
+                }
+                if let Some(m) = resp
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    model = m.to_string();
+                }
+                if let Some(u) = resp
+                    .get("usage")
+                    .and_then(crate::api_usage::TurnTokenUsage::from_openai_usage)
+                {
+                    usage = Some(u);
+                }
+                if let Some(output) = resp.get("output").and_then(Value::as_array) {
+                    let mut ignored_any_item = false;
+                    harvest_responses_output_items(
+                        output,
+                        &mut completed_parts,
+                        &mut sources,
+                        &mut seen_urls,
+                        &mut saw_web_search_call,
+                        &mut ignored_any_item,
+                    );
+                }
+                saw_terminal_completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_terminal_completed {
+        return Err("codex web search stream truncated before completion".to_string());
+    }
+    if !saw_web_search_call && sources.is_empty() {
+        return Err("codex web search returned an ungrounded answer".to_string());
+    }
+
+    let raw_answer = if !done_parts.is_empty() {
+        done_parts.join(" ")
+    } else if !completed_parts.is_empty() {
+        completed_parts.join(" ")
+    } else {
+        delta_buf
+    };
+    let joined = strip_inline_citations(&raw_answer);
+    let cleaned = sanitize_text(&joined, usize::MAX);
+    let answer = truncate_utf8_bytes(cleaned.trim(), MAX_ANSWER_BYTES);
+    if answer.is_empty() {
+        return Err("codex web search returned an empty answer".to_string());
+    }
+
+    Ok(WebSearchResult {
+        query: query.to_string(),
+        answer,
+        sources,
+        model,
+        usage,
+    })
+}
+
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     ensure_rustls_crypto_provider();
     reqwest::Client::builder()
@@ -520,7 +1770,7 @@ fn build_search_system_instruction(lang: Option<&str>) -> String {
         None => "Reply in the exact same language as the user's query.".to_string(),
     };
     format!(
-        "You answer questions for a family-safe household smart display using Google Search grounding. \
+        "You answer questions for a family-safe household smart display using grounded web search. \
 {lang_rule} \
 Give a crisp, natural spoken answer in 1 to 3 plain sentences. \
 Do not include markdown, bullet points, asterisks, citations like [1], or raw URLs read aloud. \
@@ -674,7 +1924,14 @@ fn redact_secret(msg: &str, secret: Option<&str>) -> String {
         Some(s) => msg.replace(s, "[REDACTED]"),
         None => msg.to_string(),
     };
-    for prefix in ["?key=", "&key=", "x-goog-api-key: ", "x-goog-api-key="] {
+    for prefix in [
+        "?key=",
+        "&key=",
+        "x-goog-api-key: ",
+        "x-goog-api-key=",
+        "Bearer ",
+        "authorization: ",
+    ] {
         let mut from = 0;
         while let Some(rel) = out[from..].find(prefix) {
             let start = from + rel + prefix.len();
@@ -1196,5 +2453,613 @@ mod tests {
         assert_eq!(summary.models.len(), 1);
         assert_eq!(summary.models[0].provider, "gemini");
         assert_eq!(summary.models[0].model, "gemini-3.8-flash");
+    }
+
+    #[tokio::test]
+    async fn web_search_fails_over_from_depleted_gemini_to_xai_and_codex_and_strips_citations() {
+        // 1. Depleted Gemini (HTTP 402) fails over seamlessly to xAI Responses web_search,
+        // stripping `[[1]](https://...)` inline links and filtering sources to HTTPS-only.
+        let gem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gem_addr = gem_listener.local_addr().unwrap();
+        let gem_srv = tokio::spawn(async move {
+            let (mut stream, _) = gem_listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let body = r#"{"error":{"message":"prepayment credits depleted"}}"#;
+            let reply = format!(
+                "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let xai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let xai_addr = xai_listener.local_addr().unwrap();
+        let xai_srv = tokio::spawn(async move {
+            let (mut stream, _) = xai_listener.accept().await.unwrap();
+            let (req_line, headers, body) = read_http_request(&mut stream).await;
+            assert_eq!(req_line, "POST /responses HTTP/1.1");
+            assert_eq!(
+                headers.get("authorization").map(String::as_str),
+                Some("Bearer fixture-xai")
+            );
+            let req_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req_json["tools"], json!([{ "type": "web_search" }]));
+
+            let resp_json = json!({
+                "model": "grok-4.3",
+                "output": [
+                    { "type": "web_search_call", "status": "completed" },
+                    {
+                        "type": "message",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "Spain won the 2026 World Cup.[[1]](https://en.wikipedia.org/wiki/World_Cup_(2026)) Check [Sports](https://sports.example/final) [2].",
+                            "annotations": [
+                                { "type": "url_citation", "title": "1", "url": "https://en.wikipedia.org/wiki/World_Cup" },
+                                { "type": "url_citation", "title": "Sports Final", "url": "https://sports.example/final" },
+                                { "type": "url_citation", "title": "Bad HTTP", "url": "http://insecure.example/x" }
+                            ]
+                        }]
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 42,
+                    "input_tokens_details": { "cached_tokens": 100 }
+                }
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_json.len(),
+                resp_json
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::api_usage::ApiUsageStore::open(dir.path()).unwrap());
+        let gemini = GeminiGroundedSearchProvider::new(
+            WebSearchConfig {
+                enabled: true,
+                base_url: Some(format!("http://{gem_addr}")),
+                allow_loopback: true,
+                ..Default::default()
+            },
+            dir.path(),
+        )
+        .unwrap()
+        .with_api_key("AIza-depleted");
+        let xai = XaiGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{xai_addr}")),
+            true,
+            dir.path(),
+        )
+        .unwrap()
+        .with_api_key("fixture-xai")
+        .with_api_usage(Arc::clone(&store));
+
+        let fallback = FallbackWebSearchProvider::new(vec![
+            ("gemini", Arc::new(gemini)),
+            ("xai", Arc::new(xai)),
+        ]);
+        assert!(fallback.is_configured());
+        let res = fallback
+            .search("Who won the 2026 World Cup?", Some("en"))
+            .await
+            .unwrap();
+        gem_srv.await.unwrap();
+        xai_srv.await.unwrap();
+
+        assert_eq!(res.answer, "Spain won the 2026 World Cup. Check Sports.");
+        assert_eq!(res.model, "grok-4.3");
+        assert_eq!(res.sources.len(), 2);
+        assert_eq!(res.sources[0].title, "en.wikipedia.org");
+        assert_eq!(res.sources[0].url, "https://en.wikipedia.org/wiki/World_Cup");
+        assert_eq!(res.sources[1].title, "Sports Final");
+        assert_eq!(store.summary().models[0].provider, "xai");
+
+        // 2. When xAI also returns HTTP 402, FallbackWebSearchProvider fails over to Codex SSE.
+        let xai_402_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let xai_402_addr = xai_402_listener.local_addr().unwrap();
+        let xai_402_srv = tokio::spawn(async move {
+            let (mut stream, _) = xai_402_listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            let body = r#"{"error":"credits exhausted"}"#;
+            let reply = format!(
+                "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let codex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let codex_addr = codex_listener.local_addr().unwrap();
+        let codex_srv = tokio::spawn(async move {
+            let (mut stream, _) = codex_listener.accept().await.unwrap();
+            let (req_line, headers, body) = read_http_request(&mut stream).await;
+            assert_eq!(req_line, "POST /responses HTTP/1.1");
+            assert_eq!(
+                headers.get("authorization").map(String::as_str),
+                Some("Bearer fixture-codex")
+            );
+            let req_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req_json["tools"], json!([{ "type": "web_search" }]));
+            assert_eq!(req_json["stream"], true);
+            assert_eq!(req_json["store"], false);
+
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Tokyo is \"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"the capital of Japan.[1]\"}\n\n",
+                "data: {\"type\":\"response.output_text.annotation.added\",\"annotation\":{\"type\":\"url_citation\",\"title\":\"Japan Guide\",\"url\":\"https://example.org/japan\"}}\n\n",
+                "data: {\"type\":\"response.output_text.done\",\"text\":\"Tokyo is the capital of Japan.[1]\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-sol\",\"usage\":{\"input_tokens\":210,\"output_tokens\":18}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let xai_depleted = XaiGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{xai_402_addr}")),
+            true,
+            dir.path(),
+        )
+        .unwrap()
+        .with_api_key("xai-depleted-tok");
+        let codex = CodexGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{codex_addr}")),
+            true,
+            dir.path(),
+        )
+        .unwrap()
+        .with_access_token("fixture-codex");
+        let chain2 = FallbackWebSearchProvider::new(vec![
+            ("xai", Arc::new(xai_depleted)),
+            ("openai_codex", Arc::new(codex)),
+        ]);
+        let res2 = chain2
+            .search("What is the capital of Japan?", Some("en"))
+            .await
+            .unwrap();
+        xai_402_srv.await.unwrap();
+        codex_srv.await.unwrap();
+
+        assert_eq!(res2.answer, "Tokyo is the capital of Japan.");
+        assert_eq!(res2.model, "gpt-6.2-sol");
+        assert_eq!(res2.sources.len(), 1);
+        assert_eq!(res2.sources[0].title, "Japan Guide");
+        assert_eq!(res2.usage.unwrap().input_tokens, 210);
+
+        // 3. SSRF guards apply equally to xAI and Codex providers.
+        assert!(
+            XaiGroundedSearchProvider::new(true, 10, Some("http://127.0.0.1:8080"), false, dir.path())
+                .is_err()
+        );
+        assert!(
+            CodexGroundedSearchProvider::new(true, 10, Some("http://example.com"), false, dir.path())
+                .is_err()
+        );
+
+        // 4. Malformed double-bracket text must never swallow prose up to a later citation.
+        assert_eq!(
+            strip_inline_citations(
+                "[[unfinished text followed by [[1]](https://example.org/a_(b))"
+            ),
+            "[[unfinished text followed by"
+        );
+
+        // 5. Truncated/incomplete/malformed/ungrounded SSE & JSON responses must be rejected.
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}\n\n"
+            )
+            .is_err(),
+            "truncated SSE without terminal completion must fail"
+        );
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                concat!(
+                    "data: {\"type\":\"response.web_search_call.completed\"}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}\n\n",
+                    "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n\n"
+                )
+            )
+            .is_err(),
+            "response.incomplete must fail"
+        );
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                concat!(
+                    "data: {bad-json\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                )
+            )
+            .is_err(),
+            "malformed SSE event JSON must fail"
+        );
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                concat!(
+                    "data: {\"type\":\"response.output_text.done\",\"text\":\"Guessed answer.\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                )
+            )
+            .is_err(),
+            "answer without web_search_call or url_citation must fail as ungrounded"
+        );
+        assert!(
+            parse_responses_grounded_json(
+                "q",
+                "grok-4.3",
+                &json!({
+                    "output": [{
+                        "type": "message",
+                        "content": [{ "type": "output_text", "text": "Guessed from memory." }]
+                    }]
+                })
+            )
+            .is_err(),
+            "xAI answer without web_search_call or url_citation must fail as ungrounded"
+        );
+        assert!(
+            parse_responses_grounded_json(
+                "q",
+                "grok-4.3",
+                &json!({
+                    "status": "completed",
+                    "usage": { "server_side_tool_usage_details": { "web_search_calls": 1 } },
+                    "output": [
+                        { "type": "web_search_call", "status": "failed" },
+                        {
+                            "type": "message",
+                            "content": [{ "type": "output_text", "text": "Guessed after failed search." }]
+                        }
+                    ]
+                })
+            )
+            .is_err(),
+            "failed web_search_call must not pass via usage counter alone"
+        );
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                concat!(
+                    "data: {\"type\":\"response.web_search_call.completed\"}\n\n",
+                    "data: {\"type\":\"response.output_text.done\",\"text\":\"Partial.\"}\n\n",
+                    "data: {\"type\":\"response.completed\"}\n\n"
+                )
+            )
+            .is_err(),
+            "response.completed without response object must fail"
+        );
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                concat!(
+                    "data: {\"type\":\"response.web_search_call.completed\"}\n\n",
+                    "data: {\"type\":\"response.output_text.done\",\"text\":\"Partial.\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"error\":{\"message\":\"boom\"}}}\n\n"
+                )
+            )
+            .is_err(),
+            "response.completed carrying response.error must fail"
+        );
+        assert!(
+            parse_responses_grounded_json(
+                "q",
+                "grok-4.3",
+                &json!({
+                    "status": "completed",
+                    "incomplete_details": { "reason": "max_output_tokens" },
+                    "output": [
+                        { "type": "web_search_call", "status": "completed" },
+                        { "type": "message", "content": [{ "type": "output_text", "text": "Cut off." }] }
+                    ]
+                })
+            )
+            .is_err(),
+            "xAI response carrying incomplete_details must fail"
+        );
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                concat!(
+                    "data: {\"type\":\"response.web_search_call.completed\"}\n\n",
+                    "data: {\"type\":\"response.output_text.done\",\"text\":\"Cut off.\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+                )
+            )
+            .is_err(),
+            "codex response carrying incomplete_details must fail"
+        );
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                concat!(
+                    "data: {\"type\":\"response.output_text.done\",\"text\":\"Ungrounded.\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                    "data: {\"type\":\"response.web_search_call.completed\"}\n\n"
+                )
+            )
+            .is_err(),
+            "grounding arriving after response.completed must not validate earlier answer"
+        );
+        assert!(
+            parse_codex_grounded_sse(
+                "q",
+                "gpt-6.2-sol",
+                concat!(
+                    "data: {\"type\":\"response.output_text.done\",\"text\":\"Early.\"}\n\n",
+                    "data: [DONE]\n\n",
+                    "data: {\"type\":\"response.web_search_call.completed\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                )
+            )
+            .is_err(),
+            "events after [DONE] must be ignored"
+        );
+
+        // 6. Mixed errors: HTTP 500 -> 402 must return the ordinary error, NOT SEARCH_DEPLETED;
+        //    402 -> 402 returns SEARCH_DEPLETED.
+        struct StubErr(&'static str);
+        #[async_trait]
+        impl WebSearchProvider for StubErr {
+            fn is_configured(&self) -> bool {
+                true
+            }
+            async fn search(&self, _: &str, _: Option<&str>) -> Result<WebSearchResult, String> {
+                Err(self.0.to_string())
+            }
+        }
+        let mixed_500_402 = FallbackWebSearchProvider::new(vec![
+            ("gemini", Arc::new(StubErr("web search failed: HTTP 500 [REDACTED]"))),
+            ("xai", Arc::new(StubErr(SEARCH_DEPLETED))),
+        ]);
+        let mixed_err = mixed_500_402.search("q", None).await.unwrap_err();
+        assert_ne!(mixed_err, SEARCH_DEPLETED);
+        assert!(mixed_err.contains("HTTP 500"));
+
+        let all_402 = FallbackWebSearchProvider::new(vec![
+            ("gemini", Arc::new(StubErr(SEARCH_DEPLETED))),
+            ("xai", Arc::new(StubErr(SEARCH_DEPLETED))),
+        ]);
+        assert_eq!(all_402.search("q", None).await.unwrap_err(), SEARCH_DEPLETED);
+
+        // Cooldown preservation: when every configured provider is already paused in 402
+        // cooldown (`is_configured() == false`), the chain still reports SEARCH_DEPLETED
+        // rather than silently degrading to "web search is not configured".
+        struct StubCooled;
+        #[async_trait]
+        impl WebSearchProvider for StubCooled {
+            fn is_configured(&self) -> bool {
+                false
+            }
+            fn is_depleted_cooldown(&self) -> bool {
+                true
+            }
+            async fn search(&self, _: &str, _: Option<&str>) -> Result<WebSearchResult, String> {
+                Err(SEARCH_DEPLETED.into())
+            }
+        }
+        let all_cooled = FallbackWebSearchProvider::new(vec![
+            ("gemini", Arc::new(StubCooled)),
+            ("xai", Arc::new(UnconfiguredWebSearchProvider)),
+        ]);
+        assert!(!all_cooled.is_configured());
+        assert!(all_cooled.is_depleted_cooldown());
+        assert_eq!(
+            all_cooled.search("q", None).await.unwrap_err(),
+            SEARCH_DEPLETED
+        );
+
+        // 7. Simultaneous OAuth 402 + static key 402 keep independent cooldowns (neither unblocks the other).
+        let dual_dir = tempfile::tempdir().unwrap();
+        let future_exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        crate::xai_auth::save_xai_tokens(
+            dual_dir.path(),
+            &crate::xai_auth::XaiOAuthTokens {
+                access_token: "example-oauth".into(),
+                refresh_token: Some("example-ref".into()),
+                expires_at: Some(future_exp),
+                token_endpoint: None,
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+        crate::ai_auth_store::save_provider_credential(
+            dual_dir.path(),
+            "xai",
+            crate::ai_auth_store::StoredAuthCredential {
+                credential: "example-key".into(),
+                source: "api_key".into(),
+                updated_at: 1,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let dual_402 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dual_addr = dual_402.local_addr().unwrap();
+        let dual_srv = tokio::spawn(async move {
+            for expected in ["Bearer example-oauth", "Bearer example-key"] {
+                let (mut stream, _) = dual_402.accept().await.unwrap();
+                let (_, headers, _) = read_http_request(&mut stream).await;
+                assert_eq!(headers.get("authorization").map(String::as_str), Some(expected));
+                let body = r#"{"error":"depleted"}"#;
+                let reply = format!(
+                    "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let dual_xai = XaiGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{dual_addr}")),
+            true,
+            dual_dir.path(),
+        )
+        .unwrap();
+        assert!(dual_xai.is_configured());
+        assert_eq!(dual_xai.search("q", None).await.unwrap_err(), SEARCH_DEPLETED);
+        assert!(dual_xai.is_configured(), "static key must remain eligible after OAuth 402");
+        assert_eq!(dual_xai.search("q", None).await.unwrap_err(), SEARCH_DEPLETED);
+        assert!(!dual_xai.is_configured(), "both OAuth and static key must stay cooled after dual 402");
+        dual_srv.await.unwrap();
+
+        // 8. OAuth 401 refresh retry invokes Flock broker hook and succeeds on second attempt.
+        let ref_dir = tempfile::tempdir().unwrap();
+        crate::xai_auth::save_xai_tokens(
+            ref_dir.path(),
+            &crate::xai_auth::XaiOAuthTokens {
+                access_token: "example-stale".into(),
+                refresh_token: Some("ref-1".into()),
+                expires_at: Some(future_exp),
+                token_endpoint: None,
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+        let ref_api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ref_addr = ref_api.local_addr().unwrap();
+        let ref_srv = tokio::spawn(async move {
+            let (mut s1, _) = ref_api.accept().await.unwrap();
+            let (_, h1, _) = read_http_request(&mut s1).await;
+            assert_eq!(h1.get("authorization").map(String::as_str), Some("Bearer example-stale"));
+            let b1 = r#"{"error":"expired"}"#;
+            s1.write_all(format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b1.len(), b1).as_bytes()).await.unwrap();
+
+            let (mut s2, _) = ref_api.accept().await.unwrap();
+            let (_, h2, _) = read_http_request(&mut s2).await;
+            assert_eq!(h2.get("authorization").map(String::as_str), Some("Bearer example-fresh"));
+            let b2 = json!({
+                "model": "grok-4.3",
+                "output": [
+                    { "type": "web_search_call", "status": "completed" },
+                    { "type": "message", "content": [{ "type": "output_text", "text": "Refreshed answer.", "annotations": [{ "type": "url_citation", "title": "Ref", "url": "https://example.org/ref" }] }] }
+                ]
+            }).to_string();
+            s2.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b2.len(), b2).as_bytes()).await.unwrap();
+        });
+        let broker_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let broker_calls_cb = Arc::clone(&broker_calls);
+        let broker: crate::xai_auth::XaiFlockRefreshHook = Arc::new(move |_state_dir, force, failed| {
+            let calls = Arc::clone(&broker_calls_cb);
+            Box::pin(async move {
+                if force {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(failed.as_deref(), Some("example-stale"));
+                    let fresh = crate::xai_auth::XaiOAuthTokens {
+                        access_token: "example-fresh".into(),
+                        refresh_token: Some("ref-2".into()),
+                        expires_at: Some(future_exp),
+                        token_endpoint: None,
+                        owner_unit_id: None,
+                    };
+                    return crate::ai_auth_store::FlockRefreshOutcome::Brokered((fresh, None));
+                }
+                crate::ai_auth_store::FlockRefreshOutcome::LocalOwner
+            })
+        });
+        let ref_xai = XaiGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{ref_addr}")),
+            true,
+            ref_dir.path(),
+        )
+        .unwrap()
+        .with_flock_hooks(Some(broker), None);
+        let ref_res = ref_xai.search("refresh check", None).await.unwrap();
+        ref_srv.await.unwrap();
+        assert_eq!(ref_res.answer, "Refreshed answer.");
+        assert_eq!(broker_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 9. A 401 refresh that resolves to an already-cooled token must return SEARCH_DEPLETED
+        //    without sending a second HTTP request.
+        let cooled_ref_dir = tempfile::tempdir().unwrap();
+        crate::xai_auth::save_xai_tokens(
+            cooled_ref_dir.path(),
+            &crate::xai_auth::XaiOAuthTokens {
+                access_token: "example-t1".into(),
+                refresh_token: Some("ref-t1".into()),
+                expires_at: Some(future_exp),
+                token_endpoint: None,
+                owner_unit_id: None,
+            },
+        )
+        .unwrap();
+        let cooled_api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cooled_addr = cooled_api.local_addr().unwrap();
+        let cooled_srv = tokio::spawn(async move {
+            let (mut s1, _) = cooled_api.accept().await.unwrap();
+            let (_, h1, _) = read_http_request(&mut s1).await;
+            assert_eq!(h1.get("authorization").map(String::as_str), Some("Bearer example-t1"));
+            let b1 = r#"{"error":"expired"}"#;
+            s1.write_all(format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b1.len(), b1).as_bytes()).await.unwrap();
+        });
+        let cooled_broker: crate::xai_auth::XaiFlockRefreshHook =
+            Arc::new(move |_state_dir, force, _failed| {
+                Box::pin(async move {
+                    if force {
+                        let t2 = crate::xai_auth::XaiOAuthTokens {
+                            access_token: "example-t2".into(),
+                            refresh_token: Some("ref-t2".into()),
+                            expires_at: Some(future_exp),
+                            token_endpoint: None,
+                            owner_unit_id: None,
+                        };
+                        return crate::ai_auth_store::FlockRefreshOutcome::Brokered((t2, None));
+                    }
+                    crate::ai_auth_store::FlockRefreshOutcome::LocalOwner
+                })
+            });
+        let cooled_xai = XaiGroundedSearchProvider::new(
+            true,
+            10,
+            Some(&format!("http://{cooled_addr}")),
+            true,
+            cooled_ref_dir.path(),
+        )
+        .unwrap()
+        .with_flock_hooks(Some(cooled_broker), None);
+        cooled_xai.mark_depleted(XaiGroundedSearchProvider::credential_cooldown_id("example-t2"));
+        assert_eq!(
+            cooled_xai.search("cooled refresh", None).await.unwrap_err(),
+            SEARCH_DEPLETED
+        );
+        cooled_srv.await.unwrap();
     }
 }

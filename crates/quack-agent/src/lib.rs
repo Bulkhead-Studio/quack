@@ -256,15 +256,16 @@ pub use voice_xai_grok::{
 pub use weather::{
     AutoLocationWeatherProvider, DailyForecast, DiscoveredLocation, GeocodedPlace, HourlyForecast,
     OpenMeteoWeatherProvider, WeatherConfig, WeatherProvider, WeatherService, WeatherSnapshot,
-    WeatherSourceConfig, fetch_weather_for_place, geocode_place, parse_geojs_location,
-    parse_ha_config_location, parse_open_meteo_geocoding_json, parse_open_meteo_json,
-    wmo_code_to_condition,
+    WeatherSourceConfig, fetch_weather_for_place, geocode_place, geocoding_candidates,
+    parse_geojs_location, parse_ha_config_location, parse_open_meteo_geocoding_json,
+    parse_open_meteo_json, wmo_code_to_condition,
 };
 pub use web_search::{
-    DEFAULT_WEB_SEARCH_MODEL, DEFAULT_WEB_SEARCH_TIMEOUT_SECS, FixtureWebSearchProvider,
+    CodexGroundedSearchProvider, DEFAULT_WEB_SEARCH_MODEL, DEFAULT_WEB_SEARCH_TIMEOUT_SECS,
+    DEFAULT_XAI_WEB_SEARCH_MODEL, FallbackWebSearchProvider, FixtureWebSearchProvider,
     GeminiGroundedSearchProvider, MAX_WEB_SEARCH_BODY_BYTES, UnconfiguredWebSearchProvider,
     WEB_SEARCH_MODEL_ENV, WebSearchConfig, WebSearchProvider, WebSearchResult, WebSearchService,
-    WebSearchSource,
+    WebSearchSource, XAI_WEB_SEARCH_MODEL_ENV, XaiGroundedSearchProvider,
 };
 pub use xai_auth::{
     XAI_API_BASE_URL, XAI_AUTH_PROVIDER_ID, XAI_OAUTH_CLIENT_ID, XAI_OAUTH_ISSUER, XAI_OAUTH_SCOPE,

@@ -1253,32 +1253,68 @@ pub struct GeocodedPlace {
     pub display_name: String,
 }
 
-/// Pure parser turning an Open-Meteo `/v1/search` JSON response into a [`GeocodedPlace`].
-pub fn parse_open_meteo_geocoding_json(raw: &Value) -> Result<GeocodedPlace, String> {
-    let first = raw
-        .get("results")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_object)
-        .ok_or_else(|| "Location not found".to_string())?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GeocodeLookupError {
+    NotFound,
+    Malformed(String),
+}
+
+impl GeocodeLookupError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound => "Location not found".to_string(),
+            Self::Malformed(msg) => msg,
+        }
+    }
+}
+
+fn parse_open_meteo_geocoding_value(raw: &Value) -> Result<GeocodedPlace, GeocodeLookupError> {
+    if !raw.is_object() {
+        return Err(GeocodeLookupError::Malformed(
+            "invalid Open-Meteo geocoding payload: expected object".to_string(),
+        ));
+    }
+
+    let first = match raw.get("results") {
+        None => return Err(GeocodeLookupError::NotFound),
+        Some(Value::Array(arr)) if arr.is_empty() => return Err(GeocodeLookupError::NotFound),
+        Some(Value::Array(arr)) => arr[0].as_object().ok_or_else(|| {
+            GeocodeLookupError::Malformed("malformed entry in geocoding response".to_string())
+        })?,
+        Some(_) => {
+            return Err(GeocodeLookupError::Malformed(
+                "malformed results field in geocoding response".to_string(),
+            ));
+        }
+    };
 
     let name = first
         .get("name")
         .and_then(Value::as_str)
         .map(|s| sanitize_text(s.trim(), 64))
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Location not found".to_string())?;
+        .ok_or_else(|| {
+            GeocodeLookupError::Malformed(
+                "missing location name in geocoding response".to_string(),
+            )
+        })?;
 
     let latitude = first
         .get("latitude")
         .and_then(Value::as_f64)
-        .ok_or_else(|| "invalid coordinates in geocoding response".to_string())?;
+        .ok_or_else(|| {
+            GeocodeLookupError::Malformed("invalid coordinates in geocoding response".to_string())
+        })?;
     let longitude = first
         .get("longitude")
         .and_then(Value::as_f64)
-        .ok_or_else(|| "invalid coordinates in geocoding response".to_string())?;
+        .ok_or_else(|| {
+            GeocodeLookupError::Malformed("invalid coordinates in geocoding response".to_string())
+        })?;
     if !valid_coordinates(latitude, longitude) {
-        return Err("invalid coordinates in geocoding response".to_string());
+        return Err(GeocodeLookupError::Malformed(
+            "invalid coordinates in geocoding response".to_string(),
+        ));
     }
 
     let admin1 = first
@@ -1313,39 +1349,94 @@ pub fn parse_open_meteo_geocoding_json(raw: &Value) -> Result<GeocodedPlace, Str
     })
 }
 
-/// Geocode a city or place query anywhere in the world via Open-Meteo Geocoding API.
-pub async fn geocode_place(query: &str) -> Result<GeocodedPlace, String> {
-    let q = query.trim();
-    if q.is_empty() {
+/// Pure parser turning an Open-Meteo `/v1/search` JSON response into a [`GeocodedPlace`].
+pub fn parse_open_meteo_geocoding_json(raw: &Value) -> Result<GeocodedPlace, String> {
+    parse_open_meteo_geocoding_value(raw).map_err(GeocodeLookupError::into_message)
+}
+
+/// Build ordered `(name, language)` geocoding candidates for Open-Meteo.
+///
+/// Open-Meteo's `language` parameter controls localized name indexing (`"תל אביב"` and
+/// `"Москва"` return empty under `language=en`), so match the query's script first.
+/// For Hebrew queries beginning with a locative preposition (`ב` / `ל`, e.g. `"בתל אביב"`),
+/// keep the untouched name first so genuine `ב`-initial cities (`"באר שבע"`, `"בת ים"`)
+/// resolve directly, then fall back to the prefix-stripped form if empty.
+pub fn geocoding_candidates(query: &str) -> Result<Vec<(String, &'static str)>, String> {
+    let normalized = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
         return Err("location query must not be empty".to_string());
     }
-    if q.chars().count() > 100 {
+    if normalized.chars().count() > 100 {
         return Err("location query must be at most 100 characters".to_string());
     }
+    let primary = match crate::classify_transcript_script(&normalized) {
+        crate::TranscriptClass::He => "he",
+        crate::TranscriptClass::Ru => "ru",
+        _ => "en",
+    };
+    let mut out = vec![(normalized.clone(), primary)];
+    if primary == "he"
+        && let Some(first) = normalized.chars().next()
+        && matches!(first, 'ב' | 'ל')
+    {
+        let stripped = normalized[first.len_utf8()..].trim_start();
+        let he_chars = stripped
+            .chars()
+            .filter(|c| ('\u{0590}'..='\u{05FF}').contains(c))
+            .count();
+        if he_chars >= 2 && stripped != normalized {
+            out.push((stripped.to_string(), "he"));
+        }
+    }
+    if primary != "en" {
+        out.push((normalized, "en"));
+    }
+    Ok(out)
+}
+
+async fn geocode_place_with_endpoint(
+    endpoint: &str,
+    query: &str,
+) -> Result<GeocodedPlace, String> {
+    let candidates = geocoding_candidates(query)?;
 
     ensure_rustls_crypto_provider();
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(GEOCODING_TIMEOUT)
         .build()
         .map_err(|e| format!("failed to build geocoding HTTP client: {e}"))?;
 
-    let resp = client
-        .get(OPEN_METEO_GEOCODING_ENDPOINT)
-        .query(&[
-            ("name", q),
-            ("count", "1"),
-            ("language", "en"),
-            ("format", "json"),
-        ])
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| format!("Open-Meteo geocoding request failed: {e}"))?;
+    for (name, lang) in candidates {
+        let resp = client
+            .get(endpoint)
+            .query(&[
+                ("name", name.as_str()),
+                ("count", "1"),
+                ("language", lang),
+                ("format", "json"),
+            ])
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("Open-Meteo geocoding request failed: {e}"))?;
 
-    let bytes = read_bounded_bytes(resp, GEOCODING_MAX_BYTES).await?;
-    let raw: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid Open-Meteo geocoding JSON payload: {e}"))?;
-    parse_open_meteo_geocoding_json(&raw)
+        let bytes = read_bounded_bytes(resp, GEOCODING_MAX_BYTES).await?;
+        let raw: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid Open-Meteo geocoding JSON payload: {e}"))?;
+        match parse_open_meteo_geocoding_value(&raw) {
+            Ok(place) => return Ok(place),
+            Err(GeocodeLookupError::NotFound) => continue,
+            Err(err) => return Err(err.into_message()),
+        }
+    }
+
+    Err("Location not found".to_string())
+}
+
+/// Geocode a city or place query anywhere in the world via Open-Meteo Geocoding API.
+pub async fn geocode_place(query: &str) -> Result<GeocodedPlace, String> {
+    geocode_place_with_endpoint(OPEN_METEO_GEOCODING_ENDPOINT, query).await
 }
 
 /// Resolve any world place and fetch its live weather forecast via Open-Meteo.
@@ -2124,5 +2215,277 @@ mod tests {
         assert_eq!(svc.home_override(), Some(pinned));
         svc.set_home_override(None);
         assert!(svc.home_override().is_none());
+    }
+
+    #[tokio::test]
+    async fn geocode_place_uses_script_language_and_hebrew_locative_prefix_fallback() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // Pure candidate ordering checks (Hebrew `ב`/`ל`-initial cities stay intact first).
+        assert_eq!(
+            geocoding_candidates("תל אביב").unwrap(),
+            vec![("תל אביב".to_string(), "he"), ("תל אביב".to_string(), "en")]
+        );
+        assert_eq!(
+            geocoding_candidates("בתל אביב").unwrap(),
+            vec![
+                ("בתל אביב".to_string(), "he"),
+                ("תל אביב".to_string(), "he"),
+                ("בתל אביב".to_string(), "en"),
+            ]
+        );
+        assert_eq!(
+            geocoding_candidates("באר שבע").unwrap(),
+            vec![
+                ("באר שבע".to_string(), "he"),
+                ("אר שבע".to_string(), "he"),
+                ("באר שבע".to_string(), "en"),
+            ]
+        );
+        assert_eq!(
+            geocoding_candidates("בת ים").unwrap(),
+            vec![
+                ("בת ים".to_string(), "he"),
+                ("ת ים".to_string(), "he"),
+                ("בת ים".to_string(), "en"),
+            ]
+        );
+        assert_eq!(
+            geocoding_candidates("לוד").unwrap(),
+            vec![
+                ("לוד".to_string(), "he"),
+                ("וד".to_string(), "he"),
+                ("לוד".to_string(), "en"),
+            ]
+        );
+        assert_eq!(
+            geocoding_candidates("לירושלים").unwrap(),
+            vec![
+                ("לירושלים".to_string(), "he"),
+                ("ירושלים".to_string(), "he"),
+                ("לירושלים".to_string(), "en"),
+            ]
+        );
+        assert_eq!(
+            geocoding_candidates("Москва").unwrap(),
+            vec![("Москва".to_string(), "ru"), ("Москва".to_string(), "en")]
+        );
+        assert_eq!(
+            geocoding_candidates("London").unwrap(),
+            vec![("London".to_string(), "en")]
+        );
+        assert!(geocoding_candidates("   ").is_err());
+        assert!(geocoding_candidates(&"א".repeat(101)).is_err());
+
+        // Loopback Open-Meteo stub with bounded shutdown and ordered request recording.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_requests);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let mut reader = BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let parsed = reqwest::Url::parse(&format!("http://127.0.0.1{path}")).unwrap();
+                let mut name = String::new();
+                let mut lang = String::new();
+                for (k, v) in parsed.query_pairs() {
+                    if k == "name" {
+                        name = v.into_owned();
+                    } else if k == "language" {
+                        lang = v.into_owned();
+                    }
+                }
+                seen_srv.lock().unwrap().push((name.clone(), lang.clone()));
+
+                let (status, body) = match (name.as_str(), lang.as_str()) {
+                    ("תל אביב", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [{
+                                "name": "תל אביב-יפו",
+                                "country": "ישראל",
+                                "country_code": "IL",
+                                "latitude": 32.0853,
+                                "longitude": 34.7818
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    ("באר שבע", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [{
+                                "name": "באר שבע",
+                                "country": "ישראל",
+                                "country_code": "IL",
+                                "latitude": 31.2518,
+                                "longitude": 34.7913
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    ("בת ים", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [{
+                                "name": "בת ים",
+                                "country": "ישראל",
+                                "country_code": "IL",
+                                "latitude": 32.0171,
+                                "longitude": 34.7454
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    ("לוד", "he") => (
+                        "200 OK",
+                        json!({
+                            "results": [{
+                                "name": "לוד",
+                                "country": "ישראל",
+                                "country_code": "IL",
+                                "latitude": 31.9514,
+                                "longitude": 34.8953
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    ("Москва", "ru") => (
+                        "200 OK",
+                        json!({
+                            "results": [{
+                                "name": "Москва",
+                                "country": "Россия",
+                                "country_code": "RU",
+                                "latitude": 55.7558,
+                                "longitude": 37.6173
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    ("בחיפה", "he") => ("200 OK", json!({ "results": [{}] }).to_string()),
+                    ("בצפת", "he") => ("200 OK", json!({ "results": null }).to_string()),
+                    ("בירושלים", "he") => ("500 Internal Server Error", "upstream error".to_string()),
+                    _ => ("200 OK", json!({}).to_string()),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let endpoint = format!("http://{addr}/v1/search");
+        let take_requests = || std::mem::take(&mut *seen_requests.lock().unwrap());
+
+        // 1. `"בתל אביב"` misses attempt #1, strips `ב`, and resolves `"תל אביב"` under `language=he`.
+        let tlv = geocode_place_with_endpoint(&endpoint, "בתל אביב")
+            .await
+            .expect("Hebrew locative prefix must resolve");
+        assert_eq!(tlv.country_code.as_deref(), Some("IL"));
+        assert_eq!(
+            take_requests(),
+            vec![
+                ("בתל אביב".to_string(), "he".to_string()),
+                ("תל אביב".to_string(), "he".to_string()),
+            ]
+        );
+
+        // 2. Genuine `ב`/`ל`-initial cities resolve directly on attempt #1 without stripping.
+        for expected in ["באר שבע", "בת ים", "לוד"] {
+            let place = geocode_place_with_endpoint(&endpoint, expected)
+                .await
+                .unwrap_or_else(|e| panic!("{expected} must resolve directly: {e}"));
+            assert_eq!(place.name, expected);
+            assert_eq!(
+                take_requests(),
+                vec![(expected.to_string(), "he".to_string())]
+            );
+        }
+
+        // 3. `"Москва"` resolves on attempt #1 under `language=ru`.
+        let msk = geocode_place_with_endpoint(&endpoint, "Москва")
+            .await
+            .expect("Russian city must resolve under language=ru");
+        assert_eq!(msk.country_code.as_deref(), Some("RU"));
+        assert_eq!(take_requests(), vec![("Москва".to_string(), "ru".to_string())]);
+
+        // 4. Unknown Hebrew place returns clean "Location not found" after trying all 3 candidates.
+        let err = geocode_place_with_endpoint(&endpoint, "בעיר שלא קיימת")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Location not found");
+        assert_eq!(
+            take_requests(),
+            vec![
+                ("בעיר שלא קיימת".to_string(), "he".to_string()),
+                ("עיר שלא קיימת".to_string(), "he".to_string()),
+                ("בעיר שלא קיימת".to_string(), "en".to_string()),
+            ]
+        );
+
+        // 5. Malformed non-empty result payload (`[{}]`) and explicit `null` results both
+        //    abort immediately without retrying the prefix-stripped name.
+        let malformed_err = geocode_place_with_endpoint(&endpoint, "בחיפה")
+            .await
+            .unwrap_err();
+        assert!(
+            malformed_err.contains("missing location name"),
+            "unexpected malformed error: {malformed_err}"
+        );
+        assert_eq!(take_requests(), vec![("בחיפה".to_string(), "he".to_string())]);
+
+        let null_results_err = geocode_place_with_endpoint(&endpoint, "בצפת")
+            .await
+            .unwrap_err();
+        assert!(
+            null_results_err.contains("malformed results field"),
+            "unexpected null-results error: {null_results_err}"
+        );
+        assert_eq!(take_requests(), vec![("בצפת".to_string(), "he".to_string())]);
+
+        // 6. Transport HTTP 500 aborts immediately without retrying stripped name.
+        let http_err = geocode_place_with_endpoint(&endpoint, "בירושלים")
+            .await
+            .unwrap_err();
+        assert!(
+            http_err.contains("Open-Meteo geocoding request failed"),
+            "unexpected HTTP error: {http_err}"
+        );
+        assert_eq!(
+            take_requests(),
+            vec![("בירושלים".to_string(), "he".to_string())]
+        );
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("geocoding stub shutdown must not hang")
+            .unwrap();
     }
 }

@@ -220,6 +220,8 @@ FAMILY_CASES = {
         "voice_replay::spike_tests::dialogue_silence_can_release_a_reading_without_a_provider_endpoint",
         "health::tests::numeric_temperature_units_do_not_switch_the_reply_language",
         "voice::lookup::tests::clock_boundaries_and_signed_temperatures_are_grounded",
+        "weather::tests::geocode_place_uses_script_language_and_hebrew_locative_prefix_fallback",
+        "web_search::tests::web_search_fails_over_from_depleted_gemini_to_xai_and_codex_and_strips_citations",
         "voice_openai_codex::tests::ownership::lookup_follows_the_speaker_through_corrections_and_late_handoffs",
         "voice_openai_codex::tests::timer::timer_retry_after_later_weather_reading_is_ignored",
         "voice_xai_grok::tests::clock_and_weather_always_use_live_grok_voice_with_zero_local_tts",

@@ -64,8 +64,8 @@ use crate::voice_facade::{REQUEST_RESTART_TOOL, resolve_voice_facade_call};
 use crate::voice_inbox::VoiceInbox;
 use crate::weather::{WeatherConfig, WeatherService};
 use crate::web_search::{
-    GeminiGroundedSearchProvider, UnconfiguredWebSearchProvider, WebSearchConfig,
-    WebSearchProvider, WebSearchService,
+    FallbackWebSearchProvider, GeminiGroundedSearchProvider, UnconfiguredWebSearchProvider,
+    WebSearchConfig, WebSearchProvider, WebSearchService,
 };
 
 /// Max age of the cached Home entity listing reused by [`QuackRuntime::prompt_preview`].
@@ -2206,10 +2206,17 @@ impl QuackRuntime {
         let weather = Arc::new(WeatherService::new(cfg.weather));
         let web_search_provider: Arc<dyn WebSearchProvider> = match cfg.web_search_provider {
             Some(provider) => provider,
-            None if cfg.web_search.enabled => Arc::new(
+            None if cfg.web_search.enabled && cfg.web_search.base_url.is_some() => Arc::new(
                 GeminiGroundedSearchProvider::new(cfg.web_search, &cfg.data_dir)?
                     .with_api_usage(Arc::clone(&api_usage)),
             ),
+            None if cfg.web_search.enabled => Arc::new(FallbackWebSearchProvider::default_chain(
+                cfg.web_search,
+                &cfg.data_dir,
+                Some(Arc::clone(&api_usage)),
+                Some(Arc::clone(&family_link)),
+                Some(Arc::clone(&settings)),
+            )?),
             None => Arc::new(UnconfiguredWebSearchProvider),
         };
         let web_search = Arc::new(WebSearchService::new(web_search_provider));
