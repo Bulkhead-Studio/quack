@@ -283,6 +283,16 @@ impl ScreensaverSourceConfig {
         }
     }
 
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::IcloudSharedAlbum { token: a, .. }, Self::IcloudSharedAlbum { token: b, .. })
+            | (Self::GooglePhotosSharedAlbum { share_url: a, .. }, Self::GooglePhotosSharedAlbum { share_url: b, .. })
+            | (Self::HttpPlugin { endpoint: a, .. }, Self::HttpPlugin { endpoint: b, .. }) => a == b,
+            (Self::LocalFolder { path: a, .. }, Self::LocalFolder { path: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
     pub fn label(&self) -> &str {
         match self {
             Self::IcloudSharedAlbum { label, .. }
@@ -2852,7 +2862,7 @@ impl LocalFolderPhotoProvider {
                 let fx = m.focal_x.and_then(sanitize_focal_coord)?;
                 let fy = m.focal_y.and_then(sanitize_focal_coord)?;
                 let src = sanitize_focal_source(m.focal_source.as_deref())
-                    .unwrap_or_else(|| FOCAL_SOURCE_MANUAL.to_string());
+                    .unwrap_or_else(|| FOCAL_SOURCE_SALIENCY.to_string());
                 Some((fx, fy, src))
             }) {
                 Some((fx, fy, src)) => (Some(fx), Some(fy), Some(src)),
@@ -3721,6 +3731,7 @@ pub struct PhotoScheduler {
     last_motion_preset: Option<usize>,
     history: Vec<SlidePresentation>,
     history_index: Option<usize>,
+    upcoming: Option<(bool, String, SlidePresentation)>,
 }
 
 impl Default for PhotoScheduler {
@@ -3751,6 +3762,7 @@ impl PhotoScheduler {
             last_motion_preset: None,
             history: Vec::new(),
             history_index: None,
+            upcoming: None,
         }
     }
 
@@ -3795,6 +3807,7 @@ impl PhotoScheduler {
         on_this_day_priority: bool,
         ref_ymd: Option<(i32, u32, u32)>,
     ) {
+        self.upcoming = None;
         let preserved_current = self.current_presentation().cloned();
         let selected_set: HashSet<&str> = selected_albums.iter().map(String::as_str).collect();
         let target_ymd = ref_ymd.unwrap_or_else(today_ymd);
@@ -4072,7 +4085,7 @@ impl PhotoScheduler {
         self.queue.extend(ordered);
     }
 
-    fn pop_next_index(&mut self, portrait_screen: bool, style: &str) -> Option<usize> {
+    fn peek_next_index(&mut self, portrait_screen: bool, style: &str) -> Option<usize> {
         if self.pool.is_empty() {
             return None;
         }
@@ -4092,20 +4105,20 @@ impl PhotoScheduler {
                         let c = &self.pool[self.queue[i]];
                         c.years_ago.is_some() && !is_landscape_candidate(c)
                     }) {
-                        return self.queue.remove(pos);
+                        return self.queue.get(pos).copied();
                     }
                 } else if let Some(pos) =
                     (1..look_limit).find(|&i| !is_landscape_candidate(&self.pool[self.queue[i]]))
                 {
-                    return self.queue.remove(pos);
+                    return self.queue.get(pos).copied();
                 }
             }
         }
-        self.queue.pop_front()
+        self.queue.front().copied()
     }
 
-    fn take_diptych_partner(
-        &mut self,
+    fn diptych_partner(
+        &self,
         primary: &ScheduledPhotoCandidate,
         want_portrait: bool,
         want_landscape: bool,
@@ -4142,7 +4155,7 @@ impl PhotoScheduler {
                 best = Some((q_pos, otd_rank, same_album_rank, date_diff));
             }
         }
-        best.and_then(|(pos, _, _, _)| self.queue.remove(pos))
+        best.map(|(pos, _, _, _)| self.queue[pos])
     }
 
     fn compute_ken_burns_motion(
@@ -4265,17 +4278,17 @@ impl PhotoScheduler {
         let secondary_cand = if !portrait_screen {
             if norm_style == "diptych" {
                 let want_p = is_portrait_candidate(&primary_cand);
-                self.take_diptych_partner(&primary_cand, want_p, false)
-                    .or_else(|| self.take_diptych_partner(&primary_cand, false, false))
+                self.diptych_partner(&primary_cand, want_p, false)
+                    .or_else(|| self.diptych_partner(&primary_cand, false, false))
                     .map(|i| self.pool[i].clone())
             } else if norm_style == "memories" && is_portrait_candidate(&primary_cand) {
-                self.take_diptych_partner(&primary_cand, true, false)
+                self.diptych_partner(&primary_cand, true, false)
                     .map(|i| self.pool[i].clone())
             } else {
                 None
             }
         } else if norm_style == "diptych" && is_landscape_candidate(&primary_cand) {
-            self.take_diptych_partner(&primary_cand, false, true)
+            self.diptych_partner(&primary_cand, false, true)
                 .map(|i| self.pool[i].clone())
         } else {
             None
@@ -4288,17 +4301,57 @@ impl PhotoScheduler {
         } else {
             "single".to_string()
         };
-        let pres = SlidePresentation {
-            layout,
-            primary,
-            secondary,
-        };
+        SlidePresentation { layout, primary, secondary }
+    }
+
+    fn commit_presentation(&mut self, pres: SlidePresentation) -> SlidePresentation {
+        // Reserve the actual photos only on commit. Discarding lookahead on rotation,
+        // style change or stop must never skip either half of a pair in the shuffle bag.
+        for photo in std::iter::once(&pres.primary).chain(pres.secondary.as_ref()) {
+            if let Some(pos) = self.queue.iter().position(|&i| {
+                self.pool[i].album_id == photo.album_id && self.pool[i].guid == photo.guid
+            }) {
+                self.queue.remove(pos);
+            }
+        }
         self.history.push(pres.clone());
         if self.history.len() > MAX_HISTORY_SLIDES {
             self.history.remove(0);
         }
         self.history_index = Some(self.history.len() - 1);
         pres
+    }
+
+    fn draw_presentation(&mut self, portrait: bool, style: &str) -> Option<SlidePresentation> {
+        let idx = self.peek_next_index(portrait, style)?;
+        Some(self.build_presentation_from_primary(self.pool[idx].clone(), portrait, style))
+    }
+
+    pub fn peek_prev_presentation(&self) -> Option<SlidePresentation> {
+        self.history_index
+            .filter(|&i| i > 0)
+            .and_then(|i| self.history.get(i - 1).cloned())
+    }
+
+    pub fn ensure_next_presentation(
+        &mut self,
+        portrait_screen: bool,
+        default_style: &str,
+    ) -> Option<SlidePresentation> {
+        let style = default_style.trim().to_ascii_lowercase();
+        if self.upcoming.as_ref().is_some_and(|(portrait, st, _)| {
+            *portrait != portrait_screen || *st != style
+        }) {
+            self.upcoming = None;
+        }
+        if let Some(next) = self.history_index.and_then(|i| self.history.get(i + 1)) {
+            return Some(next.clone());
+        }
+        if self.upcoming.is_none() {
+            let pres = self.draw_presentation(portrait_screen, &style)?;
+            self.upcoming = Some((portrait_screen, style, pres));
+        }
+        self.upcoming.as_ref().map(|(_, _, pres)| pres.clone())
     }
 
     pub fn next_presentation(
@@ -4312,11 +4365,12 @@ impl PhotoScheduler {
             self.history_index = Some(pos + 1);
             return self.history.get(pos + 1).cloned();
         }
-
-        let norm_style = style.trim().to_ascii_lowercase();
-        let primary_idx = self.pop_next_index(portrait_screen, &norm_style)?;
-        let primary_cand = self.pool[primary_idx].clone();
-        Some(self.build_presentation_from_primary(primary_cand, portrait_screen, &norm_style))
+        let style = style.trim().to_ascii_lowercase();
+        let next = match self.upcoming.take() {
+            Some((portrait, st, pres)) if portrait == portrait_screen && st == style => pres,
+            _ => self.draw_presentation(portrait_screen, &style)?,
+        };
+        Some(self.commit_presentation(next))
     }
 
     pub fn present_guid(
@@ -4328,12 +4382,11 @@ impl PhotoScheduler {
         let Some(primary_idx) = self.pool.iter().position(|c| c.guid == guid) else {
             return self.next_presentation(portrait_screen, style);
         };
-        if let Some(q_pos) = self.queue.iter().position(|&idx| idx == primary_idx) {
-            self.queue.remove(q_pos);
-        }
+        self.upcoming = None;
         let primary_cand = self.pool[primary_idx].clone();
         let norm_style = style.trim().to_ascii_lowercase();
-        Some(self.build_presentation_from_primary(primary_cand, portrait_screen, &norm_style))
+        let pres = self.build_presentation_from_primary(primary_cand, portrait_screen, &norm_style);
+        Some(self.commit_presentation(pres))
     }
 
     pub fn prev_presentation(&mut self) -> Option<SlidePresentation> {
@@ -4357,6 +4410,12 @@ impl PhotoScheduler {
         focal_y: f32,
         focal_source: &str,
     ) {
+        if self.upcoming.as_ref().is_some_and(|(_, _, pres)| {
+            std::iter::once(&pres.primary).chain(pres.secondary.as_ref())
+                .any(|p| p.album_id == album_id && p.guid == guid)
+        }) {
+            self.upcoming = None;
+        }
         for cand in &mut self.pool {
             if cand.album_id == album_id && cand.guid == guid {
                 cand.asset_path = asset_path.to_path_buf();
@@ -4421,6 +4480,7 @@ impl PhotoScheduler {
         focal_y: f32,
         focal_source: &str,
     ) -> bool {
+        self.upcoming = None;
         let mut updated = false;
         for cand in &mut self.pool {
             if cand.album_id == album_id && cand.guid == guid {
@@ -4474,7 +4534,10 @@ impl PhotoScheduler {
         if let Some(idx) = self.history_index
             && idx < self.history.len()
         {
-            self.history[idx] = pres;
+            if self.history[idx] != pres {
+                self.upcoming = None;
+                self.history[idx] = pres;
+            }
         }
     }
 }
@@ -5846,9 +5909,40 @@ impl ScreensaverService {
         url_or_token: &str,
         kind: Option<&str>,
     ) -> Result<AlbumSummary, ScreensaverError> {
-        let source = Self::album_source(label, url_or_token, kind)?;
-        let id = source.id().to_string();
-        self.persist_album(source)?;
+        let mut source = Self::album_source(label, url_or_token, kind)?;
+        let base = make_album_id(source.label());
+        let id = {
+            // Serialize allocation with persistence. A repeated submission must find its
+            // own source even if a lower-numbered album has since been deleted.
+            let mut dynamic = self.dynamic_albums.lock().unwrap();
+            let sources = self.config.sources.iter().chain(dynamic.iter()).chain(&self.demo_sources);
+            let existing = sources.clone().find(|other| {
+                other.label() == source.label() && other.same_source(&source)
+            });
+            if let Some(existing) = existing {
+                existing.id().to_string()
+            } else {
+                let taken: HashSet<_> = sources.map(ScreensaverSourceConfig::id).collect();
+                let mut id = base.clone();
+                let mut suffix = 2;
+                while taken.contains(id.as_str()) {
+                    id = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+                match &mut source {
+                    ScreensaverSourceConfig::IcloudSharedAlbum { id: key, .. }
+                    | ScreensaverSourceConfig::GooglePhotosSharedAlbum { id: key, .. }
+                    | ScreensaverSourceConfig::LocalFolder { id: key, .. }
+                    | ScreensaverSourceConfig::HttpPlugin { id: key, .. } => *key = id.clone(),
+                }
+                let mut updated = dynamic.clone();
+                updated.push(source);
+                save_dynamic_albums(&self.albums_file, &updated)?;
+                *dynamic = updated;
+                id
+            }
+        };
+        self.sync_album_metadata_rows()?;
         self.list_albums()?
             .into_iter()
             .find(|a| a.id == id)
@@ -5873,7 +5967,13 @@ impl ScreensaverService {
             raw_label
         };
 
-        let id = make_album_id(&clean_label);
+        // QR imports stage the manifest and assets before persistence and need a fresh
+        // identifier for rollback. Direct add_album allocates the final ID under lock.
+        let id = format!(
+            "{}-{}",
+            make_album_id(&clean_label),
+            &sha256_hex(Uuid::new_v4().as_bytes())[..6],
+        );
         Ok(match kind_str.as_str() {
             "icloud" | "icloud_shared_album" => {
                 let token = parse_icloud_shared_album_token(url_or_token)?;
@@ -6148,6 +6248,9 @@ impl ScreensaverService {
             let mut pb = self.playback.lock().unwrap();
             pb.active = true;
             pb.paused = false;
+            if style.is_some() || pb.style_override.is_some() {
+                pb.scheduler.upcoming = None;
+            }
             pb.style_override = style.map(|s| s.trim().to_ascii_lowercase());
             if album_id.is_none()
                 && style.is_none()
@@ -6170,6 +6273,7 @@ impl ScreensaverService {
             pb.active = false;
             pb.paused = false;
             pb.style_override = None;
+            pb.scheduler.upcoming = None;
         }
         self.flush_shown_timestamps();
     }
@@ -6271,6 +6375,97 @@ impl ScreensaverService {
         Ok(matched_rows)
     }
 
+    /// Backfill coarse locations by album and GUID or exact local filename. Read the
+    /// index once per album, never the JPEGs. Only publish after the transaction commits.
+    pub fn update_photo_locations(
+        &self,
+        updates: &[(String, String, Option<String>, Option<String>)],
+    ) -> usize {
+        let mut by_album = HashMap::<&str, HashMap<&str, String>>::new();
+        for (album, key, city, country) in updates {
+            let label = resolve_meta_location(None, None, city.as_deref(), country.as_deref());
+            if !key.is_empty() && !label.is_empty() {
+                by_album.entry(album).or_default().insert(key, label);
+            }
+        }
+        if by_album.is_empty() {
+            return 0;
+        }
+        let mut matched = HashMap::<&str, HashMap<String, String>>::new();
+        let result = (|| -> rusqlite::Result<()> {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction()?;
+            {
+                let mut read = tx.prepare("SELECT guid, local_path FROM photos WHERE album_id = ?1")?;
+                let mut write = tx.prepare(
+                    "UPDATE photos SET location_label = ?1 WHERE album_id = ?2 AND guid = ?3",
+                )?;
+                for (album, labels) in by_album {
+                    let mut rows = read.query([album])?;
+                    while let Some(row) = rows.next()? {
+                        let guid: String = row.get(0)?;
+                        let path: Option<String> = row.get(1)?;
+                        let label = labels.get(guid.as_str()).or_else(|| {
+                            let name = Path::new(path.as_deref()?).file_name()?.to_str()?;
+                            labels.get(name)
+                        });
+                        if let Some(label) = label {
+                            matched.entry(album).or_default().insert(guid, label.clone());
+                        }
+                    }
+                    if let Some(photos) = matched.get(album) {
+                        for (guid, label) in photos {
+                            write.execute(params![label, album, guid])?;
+                        }
+                    }
+                }
+            }
+            tx.commit()
+        })();
+        if result.is_err() {
+            tracing::warn!(event = "screensaver_location_update_failed", "location batch rolled back");
+            return 0;
+        }
+        let count = matched.values().map(HashMap::len).sum::<usize>();
+        if count == 0 {
+            return 0;
+        }
+        let lookup = |album: &str, guid: &str| matched.get(album)?.get(guid);
+        let mut pb = self.playback.lock().unwrap();
+        let scheduler = &mut pb.scheduler;
+        for candidate in &mut scheduler.pool {
+            if let Some(label) = lookup(&candidate.album_id, &candidate.guid) {
+                candidate.location_label.clone_from(label);
+            }
+        }
+        for pres in &mut scheduler.history {
+            for photo in std::iter::once(&mut pres.primary).chain(pres.secondary.as_mut()) {
+                if let Some(label) = lookup(&photo.album_id, &photo.guid) {
+                    photo.location_label.clone_from(label);
+                }
+            }
+        }
+        scheduler.upcoming = None;
+        tracing::info!(event = "screensaver_locations_updated", count, "photo locations updated");
+        count
+    }
+
+    /// Resolve both directions under one lock, without recording either as shown.
+    pub fn peek_neighbors(
+        &self,
+        portrait_screen: bool,
+        default_style: &str,
+    ) -> (Option<SlidePresentation>, Option<SlidePresentation>) {
+        let mut pb = self.playback.lock().unwrap();
+        let style = pb.style_override.clone();
+        (
+            pb.scheduler.peek_prev_presentation(),
+            pb.scheduler.ensure_next_presentation(
+                portrait_screen, style.as_deref().unwrap_or(default_style),
+            ),
+        )
+    }
+
     pub fn next_slide(&self, portrait_screen: bool, default_style: &str) -> Option<SlidePresentation> {
         let slide = {
             let mut pb = self.playback.lock().unwrap();
@@ -6309,6 +6504,7 @@ impl ScreensaverService {
         let slide = {
             let mut pb = self.playback.lock().unwrap();
             pb.style_override = None;
+            pb.scheduler.upcoming = None;
             if !pb.active {
                 return None;
             }
@@ -6695,6 +6891,43 @@ impl ScreensaverService {
         Ok(removed)
     }
 
+    /// Speculative work must never choose a fallback, mark a photo shown, or replace
+    /// the active slide. Only patch a reservation that still matches the original.
+    pub async fn hydrate_neighbor_slide(
+        &self,
+        mut pres: SlidePresentation,
+    ) -> Option<SlidePresentation> {
+        let original = pres.clone();
+        for photo in std::iter::once(&mut pres.primary).chain(pres.secondary.as_mut()) {
+            if !photo.asset_path.is_file() {
+                let result = self.hydrate_slide_photo(photo).await;
+                if photo.asset_path.starts_with(&self.assets_dir) {
+                    let protect = [
+                        (original.primary.album_id.as_str(), original.primary.guid.as_str()),
+                        (photo.album_id.as_str(), photo.guid.as_str()),
+                    ];
+                    let _ = self.enforce_cache_budget_protecting(&protect);
+                }
+                result.ok()?;
+            }
+        }
+        if pres != original {
+            let mut pb = self.playback.lock().unwrap();
+            let scheduler = &mut pb.scheduler;
+            if let Some((_, _, next)) = &mut scheduler.upcoming
+                && *next == original
+            {
+                *next = pres.clone();
+            }
+            for (idx, entry) in scheduler.history.iter_mut().enumerate() {
+                if Some(idx) != scheduler.history_index && *entry == original {
+                    *entry = pres.clone();
+                }
+            }
+        }
+        Some(pres)
+    }
+
     pub async fn hydrate_slide(
         &self,
         mut pres: SlidePresentation,
@@ -6949,7 +7182,7 @@ impl ScreensaverService {
                 )
             {
                 let src = sanitize_focal_source(meta.focal_source.as_deref())
-                    .unwrap_or_else(|| FOCAL_SOURCE_MANUAL.to_string());
+                    .unwrap_or_else(|| FOCAL_SOURCE_SALIENCY.to_string());
                 eff_fx = fx;
                 eff_fy = fy;
                 eff_src = src.clone();
@@ -7558,9 +7791,7 @@ fn make_album_id(label: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let base = if slug.is_empty() { "album" } else { &slug };
-    let suffix = &sha256_hex(Uuid::new_v4().as_bytes())[..6];
-    format!("{base}-{suffix}")
+    if slug.is_empty() { "album".into() } else { slug }
 }
 
 fn load_dynamic_albums(path: &Path) -> Result<Vec<ScreensaverSourceConfig>, ScreensaverError> {
@@ -9380,6 +9611,178 @@ mod tests {
         assert_eq!(bytes, b"IMG");
         assert!(!saw_auth.load(std::sync::atomic::Ordering::SeqCst));
         server.await.unwrap();
+    }
+
+    fn indexed_portraits(dir: &Path) -> ScreensaverService {
+        let photos = dir.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        for i in 0..6 {
+            std::fs::write(
+                photos.join(format!("frame-{i}.jpg")),
+                make_test_jpeg(48, 72, [20 + i * 30, 40, 80]),
+            ).unwrap();
+        }
+        let cfg = ScreensaverConfig {
+            sources: vec![ScreensaverSourceConfig::LocalFolder {
+                id: "portraits".into(),
+                label: "Portraits".into(),
+                path: photos,
+                enabled: true,
+                priority: 10,
+            }],
+            ..Default::default()
+        };
+        let svc = ScreensaverService::new(cfg, dir, &dir.join("cache"), false).unwrap();
+        svc.sync_local_sources_blocking().unwrap();
+        svc.rebuild_scheduler("alternate").unwrap();
+        svc
+    }
+
+    #[tokio::test]
+    async fn neighbor_lookahead_replays_exact_pairs_and_never_counts_as_shown() {
+        let dir = tempdir().unwrap();
+        let svc = indexed_portraits(dir.path());
+        let first = svc.start(None, Some("diptych"), false, "classic", "alternate")
+            .unwrap().unwrap();
+        svc.flush_shown_timestamps();
+        let (prev, next) = svc.peek_neighbors(false, "classic");
+        assert!(prev.is_none());
+        let next = next.unwrap();
+        assert!(next.secondary.is_some());
+        assert_eq!(svc.peek_neighbors(false, "classic").1.as_ref(), Some(&next));
+        // Force a disk-cache lookup for a path missing from the reservation. Hydration
+        // must repair that reservation without replacing the current presentation.
+        let cold = {
+            let mut pb = svc.playback.lock().unwrap();
+            let (_, _, reserved) = pb.scheduler.upcoming.as_mut().unwrap();
+            reserved.primary.asset_path.clear();
+            reserved.clone()
+        };
+        assert_eq!(svc.hydrate_neighbor_slide(cold).await.as_ref(), Some(&next));
+        assert_eq!(svc.peek_neighbors(false, "classic").1.as_ref(), Some(&next));
+        assert_eq!(svc.current_presentation().as_ref(), Some(&first));
+        assert!(svc.dirty_shown.lock().unwrap().is_empty());
+        assert_eq!(svc.next_slide(false, "classic").as_ref(), Some(&next));
+        assert_eq!(svc.dirty_shown.lock().unwrap().len(), 2);
+        svc.flush_shown_timestamps();
+        let (back, upcoming) = svc.peek_neighbors(false, "classic");
+        assert_eq!(back.as_ref(), Some(&first));
+        assert!(svc.dirty_shown.lock().unwrap().is_empty());
+        assert_eq!(svc.prev_slide(), back);
+        assert_eq!(svc.peek_neighbors(false, "classic").1.as_ref(), Some(&next));
+        assert_eq!(svc.next_slide(false, "classic"), Some(next));
+        assert_eq!(svc.next_slide(false, "classic"), upcoming);
+
+        // A speculative miss must never pick a different photo or advance playback.
+        let current = svc.current_presentation().unwrap();
+        let mut missing = current.clone();
+        missing.primary.asset_path = dir.path().join("missing.jpg");
+        missing.primary.guid = "unknown".into();
+        svc.flush_shown_timestamps();
+        assert!(svc.hydrate_neighbor_slide(missing).await.is_none());
+        assert_eq!(svc.current_presentation(), Some(current));
+        assert!(svc.dirty_shown.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn neighbor_reservation_respects_orientation_style_catalog_and_hide() {
+        let dir = tempdir().unwrap();
+        let svc = indexed_portraits(dir.path());
+        let first = svc.start(None, None, false, "classic", "alternate").unwrap().unwrap();
+        let pair = svc.peek_neighbors(false, " Memories ").1.unwrap();
+        assert!(pair.secondary.is_some());
+        let portrait = svc.peek_neighbors(true, "memories").1.unwrap();
+        assert!(portrait.secondary.is_none());
+        assert_eq!(portrait.primary.guid, pair.primary.guid);
+        let single = svc.peek_neighbors(false, "classic").1.unwrap();
+        assert!(single.secondary.is_none());
+        assert_eq!(single.primary.guid, pair.primary.guid);
+        assert_eq!(svc.current_presentation(), Some(first));
+        assert_eq!(svc.next_slide(false, " CLASSIC "), Some(single));
+        svc.peek_neighbors(false, "classic");
+        svc.apply_style_change(false, "diptych").unwrap();
+        assert!(svc.playback.lock().unwrap().scheduler.upcoming.is_none());
+        svc.peek_neighbors(false, "diptych");
+        svc.rebuild_scheduler("shuffle").unwrap();
+        assert!(svc.playback.lock().unwrap().scheduler.upcoming.is_none());
+        svc.peek_neighbors(false, "classic");
+        svc.hide_current_slot_with_on_this_day("primary", false, "classic", "shuffle", true).unwrap();
+        assert!(svc.playback.lock().unwrap().scheduler.upcoming.is_none());
+        svc.peek_neighbors(false, "classic");
+        svc.unhide_last_with_on_this_day(false, "classic", "shuffle", true).unwrap();
+        assert!(svc.playback.lock().unwrap().scheduler.upcoming.is_none());
+        svc.peek_neighbors(false, "classic");
+        svc.stop();
+        assert!(svc.playback.lock().unwrap().scheduler.upcoming.is_none());
+    }
+
+    #[test]
+    fn location_backfill_matches_guid_and_filename_and_refreshes_both_history_slots() {
+        let dir = tempdir().unwrap();
+        let svc = indexed_portraits(dir.path());
+        let slide = svc.start(None, None, false, "diptych", "alternate").unwrap().unwrap();
+        let secondary = slide.secondary.as_ref().unwrap();
+        let filename: String = svc.db.lock().unwrap().query_row(
+            "SELECT local_path FROM photos WHERE album_id = ?1 AND guid = ?2",
+            params![secondary.album_id, secondary.guid], |row| row.get(0),
+        ).unwrap();
+        let name = Path::new(&filename).file_name().unwrap().to_str().unwrap();
+        std::fs::remove_file(&filename).unwrap();
+        svc.peek_neighbors(false, "diptych");
+        let updates = [
+            ("portraits".into(), slide.primary.guid.clone(), Some(" Rome ".into()), Some("Italy".into())),
+            ("portraits".into(), name.into(), None, Some("Spain".into())),
+            ("wrong".into(), name.into(), None, Some("France".into())),
+            ("portraits".into(), slide.primary.guid.clone(), Some("32.0853, 34.7818".into()), None),
+        ];
+        assert_eq!(svc.update_photo_locations(&updates), 2);
+        let updated = svc.current_presentation().unwrap();
+        assert_eq!(updated.primary.location_label, "Rome, Italy");
+        assert_eq!(updated.secondary.as_ref().unwrap().location_label, "Spain");
+        assert!(svc.playback.lock().unwrap().scheduler.upcoming.is_none());
+        svc.next_slide(false, "diptych").unwrap();
+        assert_eq!(svc.prev_slide(), Some(updated));
+        let rows = svc.load_rotation_candidates(false).unwrap().photos;
+        assert!(rows.iter().any(|(_, c)| c.guid == slide.primary.guid && c.location_label == "Rome, Italy"));
+        assert!(rows.iter().any(|(_, c)| c.guid == secondary.guid && c.location_label == "Spain"));
+    }
+
+    #[test]
+    fn legacy_sidecar_coordinates_are_eligible_for_vision_backfill() {
+        let dir = tempdir().unwrap();
+        for (name, source) in [("legacy", None), ("manual", Some("manual"))] {
+            std::fs::write(dir.path().join(format!("{name}.jpg")), make_test_jpeg(48, 72, [40, 60, 80])).unwrap();
+            let mut meta = json!({ "focal_x": 0.3, "focal_y": 0.2 });
+            if let Some(src) = source {
+                meta["focal_source"] = json!(src);
+            }
+            std::fs::write(dir.path().join(format!("{name}.jpg.json")), meta.to_string()).unwrap();
+        }
+        let provider = LocalFolderPhotoProvider::new("local", "Local", dir.path().to_path_buf(), 10);
+        let photos = provider.scan_sync().unwrap().assets;
+        assert_eq!(photos.len(), 2);
+        assert_eq!(photos[0].focal_source.as_deref(), Some(FOCAL_SOURCE_SALIENCY));
+        assert!(!is_client_authoritative_focal_source(photos[0].focal_source.as_deref().unwrap()));
+        assert_eq!(photos[1].focal_source.as_deref(), Some(FOCAL_SOURCE_MANUAL));
+    }
+
+    #[test]
+    fn unnamed_shared_albums_keep_distinct_sources_and_stable_retry_ids() {
+        let dir = tempdir().unwrap();
+        let svc = ScreensaverService::new(
+            ScreensaverConfig::default(), dir.path(), &dir.path().join("cache"), false,
+        ).unwrap();
+        let add = |input| svc.add_album("", input, Some("icloud")).unwrap().id;
+        let first = add("ExampleAlbumOne");
+        let second = add("ExampleAlbumTwo");
+        assert_eq!(second, format!("{first}-2"));
+        assert_eq!(add("ExampleAlbumThree"), format!("{first}-3"));
+        assert_eq!(add("https://www.icloud.com/sharedalbum/#ExampleAlbumTwo"), second);
+        assert_eq!(svc.all_sources().len(), 3);
+        assert_eq!(add("ExampleAlbumOne"), first);
+        svc.remove_album(&first).unwrap();
+        assert_eq!(add("ExampleAlbumTwo"), second);
+        assert_eq!(svc.all_sources().len(), 2);
     }
 
     #[test]

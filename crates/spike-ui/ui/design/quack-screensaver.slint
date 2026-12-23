@@ -255,6 +255,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
     in property <int> slide-gen: 0;
     in property <ScreensaverSlideSlot> slot-a;
     in property <ScreensaverSlideSlot> slot-b;
+    in property <ScreensaverSlideSlot> slot-prev;
+    in property <ScreensaverSlideSlot> slot-next;
     in property <string> toast-message: "";
     in property <bool> toast-undoable: false;
     in property <length> top-inset: 0px;
@@ -279,7 +281,52 @@ export component QuackScreensaverOverlay inherits Rectangle {
 
     property <bool> portrait: root.width < (root.height + root.top-inset);
     property <bool> swiping: false;
-    property <bool> moved-away: false;
+    property <int> commit-dir: 0;
+    property <int> gesture-gen: 0;
+    property <bool> snapping: true;
+    property <length> drag-x: root.gesture-gen != root.slide-gen ? 0px
+        : root.commit-dir != 0 ? root.width * root.commit-dir : root.drag-dx;
+    animate drag-x {
+        duration: root.is-still || root.swiping || root.snapping || root.gesture-gen != root.slide-gen
+            ? 0ms : root.commit-dir != 0 ? 210ms : 180ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    out property <bool> browsing: root.swiping || root.commit-dir != 0 || root.drag-x != 0px;
+
+    function reset-drag() {
+        glide.running = false;
+        commit-timeout.running = false;
+        root.snapping = true;
+        root.swiping = false;
+        root.drag-dx = 0px;
+        root.drag-dy = 0px;
+        root.commit-dir = 0;
+    }
+
+    function commit-swipe() {
+        // Hold the neighbor at center until Rust publishes the new generation.
+        commit-timeout.running = true;
+        if (root.commit-dir < 0) {
+            root.next-clicked();
+        } else if (root.commit-dir > 0) {
+            root.prev-clicked();
+        }
+    }
+
+    glide := Timer {
+        interval: 210ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.commit-swipe();
+        }
+    }
+    // Release a rejected/boundary navigation even if no new generation arrives.
+    commit-timeout := Timer {
+        interval: 1500ms;
+        running: false;
+        triggered => { root.reset-drag(); }
+    }
     property <length> last-dx: 0px;
     property <length> last-dy: 0px;
     property <length> drag-dx: 0px;
@@ -295,7 +342,8 @@ export component QuackScreensaverOverlay inherits Rectangle {
 
     out property <bool> qa-screensaver-settled: !root.active
         ? root.open-progress <= 0.001
-        : (root.open-progress >= 0.999
+        : (!root.swiping && root.drag-x == 0px && root.commit-dir == 0 && !glide.running
+            && root.open-progress >= 0.999
             && (root.active-slot == 0
                 ? root.slot-a.image.width > 0 && root.slot-b-opacity <= 0.001
                 : root.slot-b.image.width > 0 && root.slot-b-opacity >= 0.999));
@@ -332,6 +380,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
         : root.ui-lang == "ru" ? "Фото" : "Photos";
 
     changed active => {
+        root.reset-drag();
         if (root.active) {
             if (root.active-slot == 0) {
                 root.slot-a-t = 0.0;
@@ -352,7 +401,10 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
+    changed portrait => { root.reset-drag(); }
+    changed is-night => { root.reset-drag(); }
     changed slide-gen => {
+        root.reset-drag();
         if (root.active-slot == 0) {
             root.slot-a-t = 0.0;
         } else {
@@ -399,16 +451,42 @@ export component QuackScreensaverOverlay inherits Rectangle {
         opacity: root.backdrop-opacity;
     }
 
-    // Clipped photo stage with subtle 1.05 -> 1.00 settle-in scale and damped drag feedback.
+    // Only the exposed neighbor participates in rendering. Match its opening crop
+    // to motion-t = 0 on the active slide for a seamless handoff.
+    if root.drag-x > 0px && root.slot-prev.image.width > 0: ScreensaverSlotView {
+        x: root.drag-x - root.width;
+        y: 0px;
+        slot: root.slot-prev;
+        slot-opacity: 1.0;
+        open-progress: root.open-progress;
+        portrait: root.portrait;
+        night: root.is-night;
+        still: root.is-still;
+        style: root.style;
+        top-inset: root.top-inset;
+    }
+    if root.drag-x < 0px && root.slot-next.image.width > 0: ScreensaverSlotView {
+        x: root.drag-x + root.width;
+        y: 0px;
+        slot: root.slot-next;
+        slot-opacity: 1.0;
+        open-progress: root.open-progress;
+        portrait: root.portrait;
+        night: root.is-night;
+        still: root.is-still;
+        style: root.style;
+        top-inset: root.top-inset;
+    }
+
+    // The A/B crossfade stays inside the active page of the carousel.
     Rectangle {
-        x: root.is-still ? 0px : clamp(root.drag-dx * 0.22, -48px, 48px);
+        x: root.drag-x;
         y: root.is-still ? 0px : clamp(root.drag-dy * 0.22, -56px, 0px);
         width: parent.width;
         height: parent.height;
         clip: true;
         transform-scale: root.is-still ? 1.0 : (1.05 - 0.05 * root.open-progress);
 
-        animate x { duration: (root.is-still || root.swiping) ? 0ms : 180ms; easing: ease-out; }
         animate y { duration: (root.is-still || root.swiping) ? 0ms : 180ms; easing: ease-out; }
 
         ScreensaverSlotView {
@@ -497,19 +575,17 @@ export component QuackScreensaverOverlay inherits Rectangle {
     // - Horizontal swipe left/right (with ThinkSmart release-jump resilience) navigates next/prev
     // - Tap right/left edge jumps next/prev; tap center toggles minimal top HUD
     TouchArea {
-        enabled: root.active;
+        enabled: root.active && root.commit-dir == 0;
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
-                root.swiping = false;
-                root.moved-away = false;
+                root.reset-drag();
+                root.gesture-gen = root.slide-gen;
                 root.last-dx = 0px;
                 root.last-dy = 0px;
-                root.drag-dx = 0px;
-                root.drag-dy = 0px;
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
                 let raw-dx = self.mouse-x - self.pressed-x;
                 let raw-dy = self.mouse-y - self.pressed-y;
@@ -522,9 +598,20 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     hud-timer.running = false;
                     root.hud-visible = false;
                     root.exit-clicked();
-                } else if (abs(eff-dx) > 40px && abs(eff-dx) >= abs(eff-dy)) {
+                } else if (abs(eff-dx) > max(40px, root.width * 0.14) && abs(eff-dx) >= abs(eff-dy)) {
                     Feedback.tap();
-                    if (eff-dx < 0px) {
+                    let ready = eff-dx < 0px ? root.slot-next.image.width > 0 : root.slot-prev.image.width > 0;
+                    if (ready) {
+                        root.swiping = false;
+                        root.snapping = false;
+                        root.commit-dir = eff-dx < 0px ? -1 : 1;
+                        if (root.is-still) {
+                            root.commit-swipe();
+                        } else {
+                            glide.running = true;
+                        }
+                    } else if (eff-dx < 0px) {
+                        // Cold navigation is still allowed. Never glide into an empty page.
                         root.next-clicked();
                     } else {
                         root.prev-clicked();
@@ -552,7 +639,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
                     }
                 }
                 root.swiping = false;
-                root.moved-away = false;
+                root.snapping = false;
                 root.last-dx = 0px;
                 root.last-dy = 0px;
                 root.drag-dx = 0px;
@@ -567,13 +654,13 @@ export component QuackScreensaverOverlay inherits Rectangle {
                 root.last-dy = dy;
                 if (abs(dx) > 16px || abs(dy) > 16px) {
                     root.swiping = true;
-                    root.moved-away = true;
                 }
                 if (abs(dx) >= abs(dy)) {
-                    root.drag-dx = dx;
+                    let missing = dx > 0px ? root.slot-prev.image.width == 0 : root.slot-next.image.width == 0;
+                    root.drag-dx = clamp(missing ? dx * 0.25 : dx, -root.width, root.width);
                     root.drag-dy = 0px;
-                } else if (dy < 0px && self.pressed-y >= parent.height * 0.35) {
-                    root.drag-dy = dy;
+                } else {
+                    root.drag-dy = dy < 0px && self.pressed-y >= parent.height * 0.35 ? dy : 0px;
                     root.drag-dx = 0px;
                 }
             }
@@ -1114,6 +1201,49 @@ component ScreensaverHiddenRow inherits Rectangle {
     }
 }
 
+component ScreensaverOverlayToggle inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> enabled-touch;
+    in property <bool> still;
+    callback toggled(bool);
+
+    height: 72px;
+    background: row-touch.pressed ? Theme.raised-bg : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        if (root.enabled-touch) { root.toggled(!root.checked); }
+    }
+
+    Rectangle { x: 20px; y: 0px; width: parent.width - 40px; height: 1px; background: Theme.rule-top; }
+    Text {
+        x: 20px;
+        width: parent.width - 108px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.label;
+        font-size: 20px;
+        font-weight: 600;
+        color: Theme.ink-white;
+    }
+    row-touch := TouchArea {
+        enabled: root.enabled-touch;
+        clicked => {
+            Feedback.tap();
+            root.toggled(!root.checked);
+        }
+    }
+    QuackToggleSwitch {
+        x: parent.width - 76px;
+        y: (parent.height - self.height) / 2;
+        checked: root.checked;
+        enabled: root.enabled-touch;
+        still: root.still;
+        toggled(en) => { root.toggled(en); }
+    }
+}
+
 export component QuackScreensaverSetupOverlay inherits Rectangle {
     in property <bool> sleep;
     in-out property <bool> open: false;
@@ -1123,6 +1253,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     in-out property <string> style: "memories";
     in-out property <string> mix-mode: "alternate";
     in-out property <bool> on-this-day: true;
+    in-out property <bool> show-clock: true;
+    in-out property <bool> show-caption: true;
     in property <[ScreensaverAlbumRow]> albums: [];
     in property <int> hidden-count: 0;
     in property <bool> syncing: false;
@@ -1139,6 +1271,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     callback style-changed(string);
     callback mix-mode-changed(string);
     callback on-this-day-changed(bool);
+    callback show-clock-changed(bool);
+    callback show-caption-changed(bool);
     callback album-toggled(string);
     callback album-removed(string);
     callback restore-hidden();
@@ -1153,6 +1287,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     property <length> pad-x: root.portrait ? 32px : 48px;
     property <length> col-w: root.portrait ? root.width - 64px : (root.width - 96px - 28px) / 2;
     property <length> hidden-extra-h: root.hidden-count > 0 ? 78px : 0px;
+    property <length> settings-h: 321px + 16px + 419px;
     property <float> open-amt: root.open ? 1.0 : 0.0;
     animate open-amt {
         duration: (root.is-still || root.orient-snapping) ? 0ms : 220ms;
@@ -1164,7 +1299,15 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     width: 100%;
     height: 100%;
     background: transparent;
-    visible: root.open-amt > 0.01;
+    visible: root.open || root.open-amt > 0.001;
+
+    changed open => {
+        if (root.open) {
+            body.content-y = 0px;
+            settings-column.content-y = 0px;
+            root.add-photos-show-qr = false;
+        }
+    }
 
     Rectangle {
         x: 0px;
@@ -1176,12 +1319,13 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     }
 
     TouchArea {
-        enabled: root.open;
+        enabled: root.open || root.open-amt > 0.001;
     }
 
     Rectangle {
         x: 0px;
         y: (1.0 - root.open-amt) * 18px;
+        opacity: root.open-amt;
         width: parent.width;
         height: parent.height;
 
@@ -1277,28 +1421,32 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
             background: Theme.rule-top;
         }
 
-        Flickable {
+        body := Flickable {
             x: 0px;
             y: 92px;
             width: parent.width;
             height: parent.height - 106px;
             content-width: parent.width;
+            interactive: root.body-touch && root.portrait && self.content-height > self.height;
             content-height: root.portrait
-                ? max(self.height, 692px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
+                ? max(self.height, root.settings-h + 80px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)
                 : self.height;
 
-            // ---- Left / Top Section ----
-            Rectangle {
+            // Landscape columns scroll independently. Portrait has one continuous body.
+            settings-column := Flickable {
                 x: root.pad-x;
                 y: 0px;
                 width: root.col-w;
-                height: 612px;
+                height: root.portrait ? root.settings-h : parent.height;
+                content-width: root.col-w;
+                content-height: max(self.height, root.settings-h);
+                interactive: root.body-touch && !root.portrait && self.content-height > self.height;
 
                 Rectangle {
                     x: 0px;
                     y: 0px;
                     width: parent.width;
-                    height: 177px;
+                    height: 321px;
                     border-radius: Grid.tile-radius;
                     background: Theme.panel;
                     border-width: 1px;
@@ -1368,8 +1516,6 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         y: 89px;
                         width: parent.width;
                         height: 88px;
-                        border-bottom-left-radius: Grid.tile-radius;
-                        border-bottom-right-radius: Grid.tile-radius;
                         background: on-this-day-touch.pressed ? Theme.raised-bg : transparent;
 
                         on-this-day-touch := TouchArea {
@@ -1413,11 +1559,37 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             }
                         }
                     }
+
+                    ScreensaverOverlayToggle {
+                        y: 177px;
+                        width: parent.width;
+                        label: "Clock overlay";
+                        checked: root.show-clock;
+                        enabled-touch: root.body-touch;
+                        still: root.is-still;
+                        toggled(en) => {
+                            root.show-clock = en;
+                            root.show-clock-changed(en);
+                        }
+                    }
+
+                    ScreensaverOverlayToggle {
+                        y: 249px;
+                        width: parent.width;
+                        label: "Caption & place";
+                        checked: root.show-caption;
+                        enabled-touch: root.body-touch;
+                        still: root.is-still;
+                        toggled(en) => {
+                            root.show-caption = en;
+                            root.show-caption-changed(en);
+                        }
+                    }
                 }
 
                 Rectangle {
                     x: 0px;
-                    y: 193px;
+                    y: 337px;
                     width: parent.width;
                     height: 419px;
                     border-radius: Grid.tile-radius;
@@ -1506,22 +1678,32 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                         Text {
                             x: 20px;
                             y: 14px;
-                            text: "STYLE";
+                            text: "LAYOUT";
                             font-size: 13px;
                             font-weight: 700;
                             letter-spacing: 1.2px;
+                            color: Theme.idle-ink;
+                        }
+                        Text {
+                            x: 112px;
+                            y: 13px;
+                            width: parent.width - 132px;
+                            horizontal-alignment: right;
+                            text: root.style == "classic" ? "1 photo full screen"
+                                : root.style == "diptych" ? "Always 2 side-by-side" : "Smart portrait pairs";
+                            font-size: 15px;
                             color: Theme.idle-ink;
                         }
                         ScreensaverSegmentBar {
                             x: 18px;
                             y: 44px;
                             width: parent.width - 36px;
-                            options: ["Memories", "Diptych", "Classic"];
-                            selected: root.style == "diptych" ? 1 : root.style == "classic" ? 2 : 0;
+                            options: ["Auto", "Single", "Split"];
+                            selected: root.style == "classic" ? 1 : root.style == "diptych" ? 2 : 0;
                             still: root.is-still;
                             enabled-touch: root.body-touch;
                             picked(i) => {
-                                root.style = i == 1 ? "diptych" : i == 2 ? "classic" : "memories";
+                                root.style = i == 1 ? "classic" : i == 2 ? "diptych" : "memories";
                                 root.style-changed(root.style);
                             }
                         }
@@ -1564,7 +1746,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
             // ---- Right / Bottom Section: Albums ----
             Rectangle {
                 x: root.portrait ? root.pad-x : root.pad-x + root.col-w + 28px;
-                y: root.portrait ? 636px : 0px;
+                y: root.portrait ? root.settings-h + 24px : 0px;
                 width: root.col-w;
                 height: root.portrait
                     ? (56px + (root.albums.length > 0 ? root.albums.length * 78px + 20px : 240px) + root.hidden-extra-h)

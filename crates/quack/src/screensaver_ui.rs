@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 
 use crate::core::Phase;
 use crate::quack_bridge::QuackApplianceController;
-use crate::ui::{Screen, ScreensaverAlbumView, ScreensaverSlideSlotView};
+use crate::ui::{NeighborDir, Screen, ScreensaverAlbumView, ScreensaverSlideSlotView};
 
 const SINGLE_MAX_EDGE: u32 = 1440;
 const DIPTYCH_MAX_EDGE: u32 = 960;
@@ -39,6 +39,7 @@ const UNATTENDED_KEN_BURNS_HOLD: Duration = Duration::from_secs(120);
 pub struct SlideKey {
     layout: String,
     primary_guid: String,
+    primary_location: String,
     primary_preset: usize,
     primary_focal_q: (u16, u16),
     secondary_guid: Option<String>,
@@ -62,6 +63,7 @@ impl SlideKey {
         Self {
             layout: pres.layout.clone(),
             primary_guid: pres.primary.guid.clone(),
+            primary_location: pres.primary.location_label.clone(),
             primary_preset: pres.primary.motion.preset_index,
             primary_focal_q: quantize_focal(pres.primary.focal_x, pres.primary.focal_y),
             secondary_guid: pres.secondary.as_ref().map(|s| s.guid.clone()),
@@ -181,6 +183,8 @@ fn lock_cache(cache: &SharedPixelCache) -> std::sync::MutexGuard<'_, DecodedPixe
 
 pub enum ScreensaverWorkerMsg {
     SlideReady(DecodedSlide),
+    NeighborReady { dir: NeighborDir, slide: DecodedSlide },
+    PrefetchFinished,
     SlideEmpty {
         activate: bool,
     },
@@ -209,6 +213,9 @@ pub struct ScreensaverUiState {
     tx: mpsc::UnboundedSender<ScreensaverWorkerMsg>,
     rx: mpsc::UnboundedReceiver<ScreensaverWorkerMsg>,
     decode_in_flight: bool,
+    prefetch_in_flight: bool,
+    prefetch_pending: bool,
+    neighbors: Option<[Option<SlidePresentation>; 2]>,
     last_requested_slide_key: Option<SlideKey>,
     active: bool,
     paused: bool,
@@ -247,6 +254,9 @@ impl ScreensaverUiState {
             tx,
             rx,
             decode_in_flight: false,
+            prefetch_in_flight: false,
+            prefetch_pending: false,
+            neighbors: None,
             last_requested_slide_key: None,
             active: false,
             paused: false,
@@ -310,6 +320,7 @@ impl ScreensaverUiState {
             self.exited_at = Some(Instant::now());
             self.slots_cleared = false;
             self.last_requested_slide_key = None;
+            self.clear_neighbors(screen);
             self.started_on_page = None;
             self.started_active_app = None;
             self.toast_until = None;
@@ -354,6 +365,86 @@ impl ScreensaverUiState {
         })
     }
 
+    fn clear_neighbors(&mut self, screen: &impl Screen) {
+        self.prefetch_pending = false;
+        if self.neighbors.take().is_some() {
+            for dir in [NeighborDir::Prev, NeighborDir::Next] {
+                screen.set_screensaver_neighbor_slot(dir, &ScreensaverSlideSlotView::default());
+            }
+        }
+    }
+
+    fn publish_neighbor(&self, screen: &impl Screen, dir: NeighborDir, slide: DecodedSlide) {
+        self.cache_decoded_slide(&slide);
+        log::debug!(
+            event = "screensaver_neighbor_ready",
+            next = (dir == NeighborDir::Next),
+            cache_hit = slide.cache_hit;
+            "screensaver neighbor published"
+        );
+        let slot = slide_slot_from_decoded(slide.presentation, slide.primary, slide.secondary);
+        screen.set_screensaver_neighbor_slot(dir, &slot);
+    }
+
+    fn refresh_neighbors(
+        &mut self,
+        controller: &Arc<QuackApplianceController>,
+        screen: &impl Screen,
+        portrait: bool,
+        style: &str,
+    ) {
+        let svc = &controller.runtime().ctx.screensaver;
+        let (prev, next) = svc.peek_neighbors(portrait, style);
+        let plan = [prev, next];
+        if self.neighbors.as_ref() == Some(&plan)
+            && (!self.prefetch_pending || self.prefetch_in_flight)
+        {
+            return;
+        }
+        let mut cold = Vec::new();
+        for (dir, pres) in [NeighborDir::Prev, NeighborDir::Next].into_iter().zip(&plan) {
+            if let Some(slide) = pres.as_ref().and_then(|p| self.lookup_cached_slide(p)) {
+                self.publish_neighbor(screen, dir, slide);
+            } else {
+                screen.set_screensaver_neighbor_slot(dir, &ScreensaverSlideSlotView::default());
+                if let Some(pres) = pres {
+                    cold.push((dir, pres.clone()));
+                }
+            }
+        }
+        self.neighbors = Some(plan);
+        // Bound speculative work to a single batch. A newer slide can publish cached
+        // neighbors now and queue its misses without blocking foreground navigation.
+        self.prefetch_pending = !cold.is_empty() && self.prefetch_in_flight;
+        if cold.is_empty() || self.prefetch_in_flight {
+            return;
+        }
+        self.prefetch_in_flight = true;
+        let svc = Arc::clone(svc);
+        let cache = Arc::clone(&self.decoded_cache);
+        let tx = self.tx.clone();
+        let dirty = controller.ui_dirty_flag();
+        controller.tokio_handle().spawn(async move {
+            for (dir, pres) in cold {
+                let Some(hydrated) = svc.hydrate_neighbor_slide(pres).await else {
+                    continue;
+                };
+                let pixels = Arc::clone(&cache);
+                if let Ok(slide) = tokio::task::spawn_blocking(move || {
+                    decode_slide(&pixels, hydrated, false)
+                }).await
+                    && slide.primary.is_some()
+                    && (slide.presentation.secondary.is_none() || slide.secondary.is_some())
+                {
+                    let _ = tx.send(ScreensaverWorkerMsg::NeighborReady { dir, slide });
+                    dirty.store(true, Ordering::Release);
+                }
+            }
+            let _ = tx.send(ScreensaverWorkerMsg::PrefetchFinished);
+            dirty.store(true, Ordering::Release);
+        });
+    }
+
     fn publish_decoded_slide(
         &mut self,
         screen: &impl Screen,
@@ -380,8 +471,16 @@ impl ScreensaverUiState {
         screen.set_screensaver_slot(target_slot, &slot_view);
         self.active_slot = target_slot;
         self.slide_gen = self.slide_gen.wrapping_add(1);
+        // Edge taps, Hide and setup changes have no glide and retain the manual fade.
+        let instant_cut = decoded.manual && screen.screensaver_browsing();
+        screen.set_screensaver_transition_ms(if instant_cut {
+            0
+        } else if decoded.manual {
+            320
+        } else {
+            650
+        });
         if decoded.manual {
-            screen.set_screensaver_transition_ms(320);
             let now = Instant::now();
             self.last_activity_at = now;
             self.motion_activity_at = now;
@@ -401,6 +500,7 @@ impl ScreensaverUiState {
         }
         log::info!(
             event = "screensaver_slide_ready",
+            instant_cut = instant_cut,
             manual = decoded.manual,
             cache_hit = cache_hit,
             layout = layout.as_str(),
@@ -516,9 +616,26 @@ impl ScreensaverUiState {
         }
 
         // 1. Drain completed off-UI-thread slide decodes and QR code renders.
+        let previous_gen = self.slide_gen;
         let mut cached_status: Option<serde_json::Value> = None;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                ScreensaverWorkerMsg::PrefetchFinished => self.prefetch_in_flight = false,
+                ScreensaverWorkerMsg::NeighborReady { dir, slide } => {
+                    if !self.active || self.neighbors.is_none() || screen.screensaver_night() {
+                        continue;
+                    }
+                    // Active navigation or a catalog refresh may have overtaken this worker.
+                    let (prev, next) = controller.runtime().ctx.screensaver
+                        .peek_neighbors(portrait, &settings.screensaver_style);
+                    let expected = match dir {
+                        NeighborDir::Prev => prev,
+                        NeighborDir::Next => next,
+                    };
+                    if expected.as_ref() == Some(&slide.presentation) {
+                        self.publish_neighbor(screen, dir, slide);
+                    }
+                }
                 ScreensaverWorkerMsg::SlideReady(decoded) => {
                     self.decode_in_flight = false;
                     if self.active && screen.screensaver_night() && !decoded.manual {
@@ -591,9 +708,10 @@ impl ScreensaverUiState {
 
         // 2. Keep SQLite album counts and focal scans off the tray gesture. Suppression,
         // worker draining and cleanup still run. Leave a refresh due on dismissal.
+        let sync_due = dirty || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL;
         if control_open && self.active_qr_session_id.is_none() {
             self.last_service_poll = Instant::now() - SERVICE_POLL_INTERVAL;
-        } else if dirty || self.last_service_poll.elapsed() >= SERVICE_POLL_INTERVAL {
+        } else if sync_due {
             self.last_service_poll = Instant::now();
             self.sync_from_service(
                 controller,
@@ -603,6 +721,16 @@ impl ScreensaverUiState {
                 suppressed_now,
                 cached_status,
             );
+        }
+
+        if screen.screensaver_night() {
+            // Night freezes the active photo but must drop speculative image references.
+            self.clear_neighbors(screen);
+        } else if self.active && !self.decode_in_flight && self.last_requested_slide_key.is_some()
+            && (self.slide_gen != previous_gen || sync_due || self.neighbors.is_none()
+                || (self.prefetch_pending && !self.prefetch_in_flight))
+        {
+            self.refresh_neighbors(controller, screen, portrait, &settings.screensaver_style);
         }
 
         // 2b. Pause ambient Ken Burns motion once unattended after activation (without pausing
@@ -632,6 +760,7 @@ impl ScreensaverUiState {
         let slide_secs = settings.screensaver_slide_seconds.max(5);
         if self.active
             && !self.paused
+            && !screen.screensaver_browsing()
             && !screen.screensaver_night()
             && !self.decode_in_flight
             && self.slide_started_at.elapsed() >= Duration::from_secs(u64::from(slide_secs))
@@ -676,7 +805,7 @@ impl ScreensaverUiState {
             );
         }
 
-        // 6. Free ~8 MiB RGBA textures 450 ms after the exit transition finishes.
+        // 6. Release the active crossfade textures after the exit transition.
         if !self.active
             && !self.slots_cleared
             && self
@@ -869,7 +998,8 @@ impl ScreensaverUiState {
                 let manual_pending = self.manual_scrub_flag.load(Ordering::Acquire) || style_changed;
                 let frozen = self.active && screen.screensaver_night() && !manual_pending;
                 if !frozen && Some(&key) != self.last_requested_slide_key.as_ref() && !self.decode_in_flight {
-                    let manual = self.manual_scrub_flag.swap(false, Ordering::AcqRel) || style_changed;
+                    let manual = self.manual_scrub_flag.swap(false, Ordering::AcqRel)
+                        || style_changed || screen.screensaver_browsing();
                     if let Some(mut cached) = self.lookup_cached_slide(&pres) {
                         cached.manual = manual;
                         self.publish_decoded_slide(screen, settings, cached);
@@ -1150,6 +1280,18 @@ pub fn wire_screensaver_callbacks(
         let c = Arc::clone(&controller);
         screen.on_quack_screensaver_enabled_changed(move |enabled| {
             c.invoke_touch("settings.patch", json!({ "screensaver_enabled": enabled }));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_show_clock_changed(move |enabled| {
+            c.invoke_touch("settings.patch", json!({ "screensaver_show_clock": enabled }));
+        });
+    }
+    {
+        let c = Arc::clone(&controller);
+        screen.on_quack_screensaver_show_caption_changed(move |enabled| {
+            c.invoke_touch("settings.patch", json!({ "screensaver_show_caption": enabled }));
         });
     }
     {
@@ -1833,6 +1975,99 @@ mod tests {
         saver.deactivate(screen);
         assert!(!saver.active);
         assert!(saver.lookup_cached_slide(&back).is_some());
+    }
+
+    #[cfg(feature = "fbdev")]
+    #[test]
+    fn prefetch_warms_both_neighbors_and_manual_next_cuts_without_waiting_for_workers() {
+        use crate::config::Config;
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::QuackRuntimeConfig;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.state_dir = temp.path().display().to_string();
+        config.audio.backend = "null".into();
+        let mut runtime = QuackRuntimeConfig::new(temp.path());
+        runtime.screensaver_demo_fixtures = true;
+        runtime.screensaver_cache_dir = Some(temp.path().join("photos"));
+        let controller =
+            QuackApplianceController::from_config_with_override(&config, Some(runtime)).unwrap();
+        let display = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &display.screen;
+        let mut saver = ScreensaverUiState::new();
+        let svc = &controller.runtime().ctx.screensaver;
+        Screen::set_state(screen, "home");
+        Screen::set_page(screen, "home");
+        Screen::set_still(screen, true);
+        Screen::set_night(screen, false, "", false);
+        let first = svc.start(None, Some("classic"), false, "classic", "alternate")
+            .unwrap().unwrap();
+        let active = svc.next_slide(false, "classic").unwrap();
+        let next = svc.peek_neighbors(false, "classic").1.unwrap();
+        let settings = controller.runtime().ctx.settings.get();
+        let decoded = decode_slide(&saver.decoded_cache, active.clone(), false);
+        saver.publish_decoded_slide(screen, &settings, decoded);
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert!(saver.prefetch_in_flight && !saver.decode_in_flight);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while saver.prefetch_in_flight && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            saver.poll(&controller, screen, Phase::Home, false, false);
+        }
+        assert!(!saver.prefetch_in_flight);
+        assert_eq!(svc.current_presentation(), Some(active.clone()));
+        assert_eq!(screen.get_quack_screensaver_slide_gen(), 1);
+        assert!(screen.get_quack_screensaver_slot_prev().image.size().width > 0);
+        assert!(screen.get_quack_screensaver_slot_next().image.size().width > 0);
+        let stale = saver.lookup_cached_slide(&first).expect("previous preloaded");
+        assert!(saver.lookup_cached_slide(&next).unwrap().cache_hit);
+        {
+            let cache = lock_cache(&saver.decoded_cache);
+            assert!(cache.bytes() <= DECODED_PHOTO_CACHE_MAX_BYTES);
+            assert!(cache.len() <= DECODED_PHOTO_CACHE_CAPACITY);
+        }
+
+        // A second speculative job and its stale completion cannot gate or publish over Next.
+        saver.prefetch_in_flight = true;
+        let navigation = Arc::clone(svc);
+        let scrub = saver.manual_scrub_flag();
+        Screen::on_quack_screensaver_next(screen, move || {
+            scrub.store(true, Ordering::Release);
+            navigation.next_slide(false, "classic").unwrap();
+        });
+        use slint::LogicalPosition;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        slint::platform::update_timers_and_animations();
+        let window = screen.window();
+        let _ = window.take_snapshot().unwrap();
+        let button = PointerEventButton::Left;
+        let position = LogicalPosition::new(960.0, 400.0);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        let position = LogicalPosition::new(320.0, 400.0);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(screen.screensaver_browsing());
+        assert_eq!(svc.current_presentation().as_ref(), Some(&next));
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert!(!saver.decode_in_flight);
+        assert_eq!(screen.get_quack_screensaver_slide_gen(), 2);
+        assert_eq!(screen.get_quack_screensaver_transition_ms(), 0);
+        assert_eq!(saver.last_requested_slide_key, Some(SlideKey::from_presentation(&next)));
+        let previous_image = screen.get_quack_screensaver_slot_prev().image;
+        saver.tx.send(ScreensaverWorkerMsg::NeighborReady {
+            dir: NeighborDir::Prev, slide: stale,
+        }).unwrap();
+        saver.poll(&controller, screen, Phase::Home, false, false);
+        assert_eq!(screen.get_quack_screensaver_slot_prev().image, previous_image);
+        assert_eq!(screen.get_quack_screensaver_slide_gen(), 2);
+        assert_eq!(svc.current_presentation(), Some(next));
+        Screen::set_night(screen, true, "", false);
+        saver.poll(&controller, screen, Phase::Home, false, true);
+        assert_eq!(screen.get_quack_screensaver_slot_prev().image.size().width, 0);
+        assert_eq!(screen.get_quack_screensaver_slot_next().image.size().width, 0);
+        assert_eq!(screen.get_quack_screensaver_slide_gen(), 2);
     }
 
     fn fixture_photo(dir: &Path, guid: &str, preset: usize, focal_y: f32) -> SlidePhoto {

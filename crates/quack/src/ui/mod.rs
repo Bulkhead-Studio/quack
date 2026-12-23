@@ -435,6 +435,12 @@ pub struct ScreensaverAlbumView {
     pub removable: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeighborDir {
+    Prev,
+    Next,
+}
+
 /// One decoded slide slot (single full-bleed or Smart Diptych) in `QuackScreensaverOverlay`.
 #[derive(Debug, Clone)]
 pub struct ScreensaverSlideSlotView {
@@ -1072,6 +1078,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_screensaver_setup_open(&self, open: bool);
     fn get_quack_screensaver_setup_open(&self) -> bool;
     fn set_screensaver_slot(&self, slot_index: i32, slot: &ScreensaverSlideSlotView);
+    fn set_screensaver_neighbor_slot(&self, dir: NeighborDir, slot: &ScreensaverSlideSlotView);
+    fn screensaver_browsing(&self) -> bool;
     fn set_screensaver_active_slot(&self, slot_index: i32);
     fn set_screensaver_slide_gen(&self, slide_gen: i32);
     fn set_screensaver_transition_ms(&self, ms: i32);
@@ -1094,6 +1102,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_screensaver_idle_seconds_changed(&self, f: impl Fn(i32) + 'static);
     fn on_quack_screensaver_style_changed(&self, f: impl Fn(String) + 'static);
     fn on_quack_screensaver_mix_mode_changed(&self, f: impl Fn(String) + 'static);
+    fn on_quack_screensaver_show_clock_changed(&self, f: impl Fn(bool) + 'static);
+    fn on_quack_screensaver_show_caption_changed(&self, f: impl Fn(bool) + 'static);
     fn on_quack_screensaver_on_this_day_changed(&self, f: impl Fn(bool) + 'static);
     fn on_quack_screensaver_album_toggled(&self, f: impl Fn(String) + 'static);
     fn on_quack_screensaver_album_removed(&self, f: impl Fn(String) + 'static);
@@ -1335,6 +1345,29 @@ macro_rules! impl_screen {
         fn sync_night_palette(screen: &$m::CompanionWindow) {
             use slint::Global as _;
             $m::Theme::get(screen).set_is_night(screen.get_night_palette());
+        }
+
+        impl From<&ScreensaverSlideSlotView> for $m::ScreensaverSlideSlot {
+            fn from(slot: &ScreensaverSlideSlotView) -> Self {
+                Self {
+                    image: slot.image.clone(),
+                    image_secondary: slot.image_secondary.clone(),
+                    diptych: slot.diptych,
+                    caption: slot.caption.as_str().into(),
+                    album_label: slot.album_label.as_str().into(),
+                    memory_badge: slot.memory_badge.as_str().into(),
+                    focal_x: slot.focal_x,
+                    focal_y: slot.focal_y,
+                    focal_x_secondary: slot.focal_x_secondary,
+                    focal_y_secondary: slot.focal_y_secondary,
+                    start_scale: slot.start_scale,
+                    end_scale: slot.end_scale,
+                    start_x: slot.start_x,
+                    end_x: slot.end_x,
+                    start_y: slot.start_y,
+                    end_y: slot.end_y,
+                }
+            }
         }
 
         impl Screen for $m::CompanionWindow {
@@ -3667,29 +3700,21 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::get_quack_screensaver_setup_open(self)
             }
             fn set_screensaver_slot(&self, slot_index: i32, slot: &ScreensaverSlideSlotView) {
-                let s = $m::ScreensaverSlideSlot {
-                    image: slot.image.clone(),
-                    image_secondary: slot.image_secondary.clone(),
-                    diptych: slot.diptych,
-                    caption: slot.caption.as_str().into(),
-                    album_label: slot.album_label.as_str().into(),
-                    memory_badge: slot.memory_badge.as_str().into(),
-                    focal_x: slot.focal_x,
-                    focal_y: slot.focal_y,
-                    focal_x_secondary: slot.focal_x_secondary,
-                    focal_y_secondary: slot.focal_y_secondary,
-                    start_scale: slot.start_scale,
-                    end_scale: slot.end_scale,
-                    start_x: slot.start_x,
-                    end_x: slot.end_x,
-                    start_y: slot.start_y,
-                    end_y: slot.end_y,
-                };
+                let s = slot.into();
                 if slot_index == 0 {
                     $m::CompanionWindow::set_quack_screensaver_slot_a(self, s);
                 } else {
                     $m::CompanionWindow::set_quack_screensaver_slot_b(self, s);
                 }
+            }
+            fn set_screensaver_neighbor_slot(&self, dir: NeighborDir, slot: &ScreensaverSlideSlotView) {
+                match dir {
+                    NeighborDir::Prev => $m::CompanionWindow::set_quack_screensaver_slot_prev(self, slot.into()),
+                    NeighborDir::Next => $m::CompanionWindow::set_quack_screensaver_slot_next(self, slot.into()),
+                }
+            }
+            fn screensaver_browsing(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_browsing(self)
             }
             fn set_screensaver_active_slot(&self, slot_index: i32) {
                 $m::CompanionWindow::set_quack_screensaver_active_slot(self, slot_index)
@@ -3703,6 +3728,8 @@ macro_rules! impl_screen {
             fn clear_screensaver_slots(&self) {
                 $m::CompanionWindow::set_quack_screensaver_slot_a(self, $m::ScreensaverSlideSlot::default());
                 $m::CompanionWindow::set_quack_screensaver_slot_b(self, $m::ScreensaverSlideSlot::default());
+                $m::CompanionWindow::set_quack_screensaver_slot_prev(self, $m::ScreensaverSlideSlot::default());
+                $m::CompanionWindow::set_quack_screensaver_slot_next(self, $m::ScreensaverSlideSlot::default());
             }
             fn set_screensaver_albums(&self, albums: &[ScreensaverAlbumView]) {
                 let rows: Vec<$m::ScreensaverAlbumRow> = albums
@@ -3771,6 +3798,12 @@ macro_rules! impl_screen {
             }
             fn on_quack_screensaver_mix_mode_changed(&self, f: impl Fn(String) + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_mix_mode_changed(self, move |s| f(s.into()))
+            }
+            fn on_quack_screensaver_show_clock_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_show_clock_changed(self, f)
+            }
+            fn on_quack_screensaver_show_caption_changed(&self, f: impl Fn(bool) + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_show_caption_changed(self, f)
             }
             fn on_quack_screensaver_on_this_day_changed(&self, f: impl Fn(bool) + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_on_this_day_changed(self, f)

@@ -5778,6 +5778,207 @@ fn brightness_hud_and_screensaver_empty_caption_render_landscape_and_portrait() 
 }
 
 #[test]
+fn screensaver_follows_finger_then_hands_off_without_a_second_fade() {
+    use quack::ui::{NeighborDir, ScreensaverSlideSlotView};
+    use slint::LogicalPosition;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let fb = prepared.fb_window().unwrap();
+    let w = &prepared.screen;
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "home");
+    Screen::set_night(w, false, "", false);
+    Screen::set_screensaver_settings(
+        w, true, "Enabled", false, false, "classic", 18, 60, "shuffle", false, 18_000,
+    );
+    let solid = |[r, g, b]: [u8; 3]| {
+        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(64, 64);
+        pixels.make_mut_slice().fill(Rgba8Pixel { r, g, b, a: 255 });
+        ScreensaverSlideSlotView { image: Image::from_rgba8(pixels), ..Default::default() }
+    };
+    let red = [200, 24, 32];
+    let green = [24, 200, 32];
+    let blue = [32, 24, 200];
+    let nav = Rc::new(Cell::new(0));
+    let next = nav.clone();
+    Screen::on_quack_screensaver_next(w, move || next.set(next.get() + 1));
+    let prev = nav.clone();
+    Screen::on_quack_screensaver_prev(w, move || prev.set(prev.get() - 1));
+    for (width, height) in [(1280u32, 800u32), (800, 1280)] {
+        w.set_still(true);
+        fb.set_size(slint::PhysicalSize::new(width, height));
+        Screen::set_screensaver_slot(w, 0, &solid(red));
+        Screen::set_screensaver_neighbor_slot(w, NeighborDir::Next, &solid(green));
+        Screen::set_screensaver_active_slot(w, 0);
+        Screen::set_screensaver_transition_ms(w, 0);
+        Screen::set_screensaver_active(w, true);
+        slint::platform::update_timers_and_animations();
+        let _ = w.window().take_snapshot().unwrap();
+        let x = width as f32 / 2.0;
+        let y = height as f32 / 2.0;
+        let button = PointerEventButton::Left;
+        let drag = |dx: f32| {
+            let position = LogicalPosition::new(x, y);
+            w.window().dispatch_event(WindowEvent::PointerMoved { position });
+            w.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            let position = LogicalPosition::new(x + dx, y);
+            w.window().dispatch_event(WindowEvent::PointerMoved { position });
+            slint::platform::update_timers_and_animations();
+            assert!(w.get_quack_screensaver_browsing());
+            assert!(!w.get_qa_transitions_settled());
+            w.window().take_snapshot().unwrap()
+        };
+        let release = |dx: f32| {
+            w.window().dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(x + dx, y), button,
+            });
+            slint::platform::update_timers_and_animations();
+        };
+        // At a boundary, a 64px pull exposes only 16px of backdrop.
+        Screen::set_screensaver_neighbor_slot(w, NeighborDir::Prev, &Default::default());
+        let boundary = drag(64.0);
+        assert_rgb(&boundary, 12, y as usize, [0, 0, 0]);
+        assert_rgb(&boundary, 20, y as usize, red);
+        release(64.0);
+        assert_eq!(nav.get(), 0);
+        Screen::set_screensaver_neighbor_slot(w, NeighborDir::Prev, &solid(blue));
+        // Under threshold, the exposed strip returns home without issuing navigation.
+        let frame = drag(64.0);
+        assert_rgb(&frame, 62, y as usize, blue);
+        assert_rgb(&frame, 66, y as usize, red);
+        release(64.0);
+        assert_eq!(nav.get(), 0);
+        assert!(!w.get_quack_screensaver_browsing());
+
+        w.set_still(false);
+        let distance = width / 4;
+        let frame = drag(-(distance as f32));
+        let seam = (width - distance) as usize;
+        assert_rgb(&frame, seam - 2, y as usize, red);
+        assert_rgb(&frame, seam + 2, y as usize, green);
+        release(-2.0); // ThinkSmart release jumps back to the press point.
+        assert_eq!(nav.get(), 0, "commit must wait for the glide");
+        assert!(w.get_quack_screensaver_browsing());
+        let _ = w.window().take_snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(245));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(nav.get(), 1);
+        assert_rgb(&w.window().take_snapshot().unwrap(), 20, y as usize, green);
+        Screen::set_screensaver_slot(w, 1, &solid(green));
+        Screen::set_screensaver_active_slot(w, 1);
+        Screen::set_screensaver_slide_gen(w, w.get_quack_screensaver_slide_gen() + 1);
+        slint::platform::update_timers_and_animations();
+        assert!(!w.get_quack_screensaver_browsing());
+        let committed = w.window().take_snapshot().unwrap();
+        for sample in [20, width as usize / 2, width as usize - 20] {
+            assert_rgb(&committed, sample, y as usize, green);
+        }
+
+        w.set_still(true);
+        let frame = drag(distance as f32);
+        assert_rgb(&frame, distance as usize - 2, y as usize, blue);
+        assert_rgb(&frame, distance as usize + 2, y as usize, green);
+        release(distance as f32);
+        assert_eq!(nav.get(), 0, "reduced motion commits Previous immediately");
+        Screen::set_screensaver_active(w, false);
+        Screen::clear_screensaver_slots(w);
+        slint::platform::update_timers_and_animations();
+        assert_eq!(w.get_quack_screensaver_slot_prev().image.size().width, 0);
+        assert_eq!(w.get_quack_screensaver_slot_next().image.size().width, 0);
+    }
+}
+
+#[test]
+fn screensaver_setup_layout_and_display_options_landscape_and_portrait() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+    let fb = prepared.fb_window().unwrap();
+    let w = &prepared.screen;
+    let out = qa_output_dir(&repo_root());
+    std::fs::create_dir_all(&out).unwrap();
+    Screen::set_state(w, "home");
+    Screen::set_page(w, "home");
+    Screen::set_night(w, false, "", false);
+    let events = Rc::new(RefCell::new(Vec::<String>::new()));
+    let layouts = events.clone();
+    Screen::on_quack_screensaver_style_changed(w, move |style| layouts.borrow_mut().push(style));
+    let clocks = events.clone();
+    Screen::on_quack_screensaver_show_clock_changed(w, move |en| {
+        clocks.borrow_mut().push(format!("clock={en}"));
+    });
+    let captions = events.clone();
+    Screen::on_quack_screensaver_show_caption_changed(w, move |en| {
+        captions.borrow_mut().push(format!("caption={en}"));
+    });
+
+    for (label, width, height) in [("landscape", 1280u32, 800u32), ("portrait", 800, 1280)] {
+        w.set_still(true);
+        fb.set_size(slint::PhysicalSize::new(width, height));
+        Screen::set_screensaver_settings(
+            w, true, "Enabled", true, true, "memories", 18, 60, "shuffle", false, 18_000,
+        );
+        Screen::set_screensaver_setup_open(w, true);
+        slint::platform::update_timers_and_animations();
+        let capture = |style: &str| {
+            render_and_save_at_size(
+                w, &out, &format!("screensaver-setup-{label}-{style}.png"), (width, height),
+            );
+        };
+        capture("initial");
+        let tap = |name: &str| {
+            let (tree, _) = w.qa_ui_tree();
+            let control = tree["elements"].as_array().unwrap().iter().rev()
+                .find(|el| el["role"] == "Button" && el["label"] == name)
+                .unwrap_or_else(|| panic!("{label} setup missing {name}"));
+            let bounds = &control["bounds"];
+            let top = bounds[1].as_f64().unwrap();
+            assert!(top >= 92.0 && top + bounds[3].as_f64().unwrap() <= f64::from(height) - 14.0);
+            lane_b_dispatch_tap(
+                w.window(), control["center"][0].as_f64().unwrap() as f32,
+                control["center"][1].as_f64().unwrap() as f32,
+            );
+        };
+        for (name, wire) in [("Single", "classic"), ("Split", "diptych"), ("Auto", "memories")] {
+            tap(name);
+            assert_eq!(w.get_quack_screensaver_style().as_str(), wire);
+            capture(wire);
+        }
+        tap("Clock overlay");
+        assert!(!w.get_quack_screensaver_show_clock());
+        assert!(w.get_quack_screensaver_show_caption());
+        tap("Caption & place");
+        assert!(!w.get_quack_screensaver_show_caption());
+        tap("Clock overlay");
+        tap("Caption & place");
+        assert!(w.get_quack_screensaver_show_clock() && w.get_quack_screensaver_show_caption());
+        assert_eq!(events.take(), [
+            "classic", "diptych", "memories", "clock=false", "caption=false", "clock=true", "caption=true",
+        ]);
+        if width > height {
+            lane_b_dispatch_swipe(w.window(), 300.0, 650.0, 300.0, 440.0, 12);
+            std::thread::sleep(Duration::from_millis(400));
+            slint::platform::update_timers_and_animations();
+            capture("scrolled");
+            tap("Alternate");
+            assert_eq!(w.get_quack_screensaver_mix_mode().as_str(), "alternate");
+        }
+        w.set_still(false);
+        slint::platform::update_timers_and_animations();
+        Screen::set_screensaver_setup_open(w, false);
+        let closing = w.window().take_snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(260));
+        slint::platform::update_timers_and_animations();
+        let closed = w.window().take_snapshot().unwrap();
+        assert!(closing.as_bytes() != closed.as_bytes(), "setup must remain mounted for exit");
+    }
+}
+
+#[test]
 fn screensaver_focal_crop_keeps_offcenter_subjects_framed_single_and_diptych() {
     use quack::ui::ScreensaverSlideSlotView;
 

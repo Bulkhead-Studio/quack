@@ -627,6 +627,9 @@ export component CompanionWindow inherits Window {
     in property <int> quack-screensaver-slide-gen: 0;
     in property <ScreensaverSlideSlot> quack-screensaver-slot-a;
     in property <ScreensaverSlideSlot> quack-screensaver-slot-b;
+    in property <ScreensaverSlideSlot> quack-screensaver-slot-prev;
+    in property <ScreensaverSlideSlot> quack-screensaver-slot-next;
+    out property <bool> quack-screensaver-browsing: screensaver-overlay.browsing;
     in property <[ScreensaverAlbumRow]> quack-screensaver-albums: [];
     in property <int> quack-screensaver-hidden-count: 0;
     in property <bool> quack-screensaver-syncing: false;
@@ -647,6 +650,8 @@ export component CompanionWindow inherits Window {
     callback quack-screensaver-idle-seconds-changed(int);
     callback quack-screensaver-style-changed(string);
     callback quack-screensaver-mix-mode-changed(string);
+    callback quack-screensaver-show-clock-changed(bool);
+    callback quack-screensaver-show-caption-changed(bool);
     callback quack-screensaver-on-this-day-changed(bool);
     callback quack-screensaver-album-toggled(string);
     callback quack-screensaver-album-removed(string);
@@ -5245,6 +5250,8 @@ export component CompanionWindow inherits Window {
         slide-gen: root.quack-screensaver-slide-gen;
         slot-a: root.quack-screensaver-slot-a;
         slot-b: root.quack-screensaver-slot-b;
+        slot-prev: root.quack-screensaver-slot-prev;
+        slot-next: root.quack-screensaver-slot-next;
         toast-message: root.quack-screensaver-toast;
         toast-undoable: root.quack-screensaver-toast-undoable;
         exit-clicked => {
@@ -5779,7 +5786,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Photo Screen Saver Setup & Zero-Typing iCloud QR Link overlay ----
-    if root.quack-screensaver-setup-open && root.desk: QuackScreensaverSetupOverlay {
+    if root.desk: QuackScreensaverSetupOverlay {
         sleep: root.quack-focus-mode == "sleep";
         x: 0;
         y: 0;
@@ -5791,6 +5798,8 @@ export component CompanionWindow inherits Window {
         idle-seconds <=> root.quack-screensaver-idle-seconds;
         style <=> root.quack-screensaver-style;
         mix-mode <=> root.quack-screensaver-mix-mode;
+        show-clock <=> root.quack-screensaver-show-clock;
+        show-caption <=> root.quack-screensaver-show-caption;
         on-this-day <=> root.quack-screensaver-on-this-day;
         albums: root.quack-screensaver-albums;
         hidden-count: root.quack-screensaver-hidden-count;
@@ -5814,6 +5823,12 @@ export component CompanionWindow inherits Window {
         }
         mix-mode-changed(m) => {
             root.quack-screensaver-mix-mode-changed(m);
+        }
+        show-clock-changed(en) => {
+            root.quack-screensaver-show-clock-changed(en);
+        }
+        show-caption-changed(en) => {
+            root.quack-screensaver-show-caption-changed(en);
         }
         on-this-day-changed(en) => {
             root.quack-screensaver-on-this-day-changed(en);
