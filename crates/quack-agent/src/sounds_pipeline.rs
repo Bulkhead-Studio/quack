@@ -223,8 +223,10 @@ pub trait VisualProvider: Send + Sync {
         _query: &str,
         _blocked_pii_names: &[String],
         _cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<crate::cloud_media::WebPhotoAsset, String> {
-        Err(SoundCreateFailure::VisualUnconfigured.code().into())
+    ) -> Result<crate::cloud_media::WebPhotoAsset, crate::cloud_media::WebPhotoFailure> {
+        Err(crate::cloud_media::WebPhotoFailure::SearchMiss(
+            SoundCreateFailure::VisualUnconfigured,
+        ))
     }
 
     async fn fetch_visual(
@@ -1796,38 +1798,42 @@ impl SoundsPipeline {
 
     /// Look up a family-safe real-world web photo for immediate transient Canvas display.
     /// Never writes to disk, Sound Packs, staging, or remix provenance.
-    pub async fn search_web_photo(
+    async fn search_web_photo_detailed(
         &self,
         query: &str,
         blocked_pii_names: &[String],
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<TransientWebPhoto, SoundCreateFailure> {
+    ) -> Result<TransientWebPhoto, crate::cloud_media::WebPhotoFailure> {
+        use crate::cloud_media::WebPhotoFailure;
         use SoundCreateFailure::*;
         if cancelled() {
-            return Err(Cancelled);
+            return Err(WebPhotoFailure::Cancelled);
         }
         let safe_query = crate::policy::sanitize_for_cloud_visual(query, blocked_pii_names)
-            .map_err(|_| PolicyBlocked)?;
-        let result = self
+            .map_err(|_| WebPhotoFailure::PolicyBlocked)?;
+        if !crate::cloud_media::web_photo::is_visual_metadata_family_safe(&safe_query) {
+            return Err(WebPhotoFailure::PolicyBlocked);
+        }
+        let web = self
             .visual_provider
             .fetch_web_photo(&safe_query, blocked_pii_names, cancelled)
-            .await;
+            .await?;
         if cancelled() {
-            return Err(Cancelled);
+            return Err(WebPhotoFailure::Cancelled);
         }
-        let web = result.map_err(|err| SoundCreateFailure::visual(&err))?;
         if web.asset.generated
             || web.asset.bytes.len() > crate::cloud_media::MAX_VISUAL_BODY_BYTES
             || image::guess_format(&web.asset.bytes).ok() != Some(ImageFormat::Jpeg)
         {
-            return Err(VisualRejected);
+            return Err(WebPhotoFailure::SearchMiss(VisualRejected));
         }
-        let (width, height) = validate_visual_bytes(&web.asset.bytes).map_err(|_| VisualRejected)?;
+        let (width, height) = validate_visual_bytes(&web.asset.bytes)
+            .map_err(|_| WebPhotoFailure::SearchMiss(VisualRejected))?;
         if (width, height) != (MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT) {
-            return Err(VisualRejected);
+            return Err(WebPhotoFailure::SearchMiss(VisualRejected));
         }
         if cancelled() {
-            return Err(Cancelled);
+            return Err(WebPhotoFailure::Cancelled);
         }
         Ok(TransientWebPhoto {
             bytes: web.asset.bytes,
@@ -1840,9 +1846,20 @@ impl SoundsPipeline {
         })
     }
 
+    pub async fn search_web_photo(
+        &self,
+        query: &str,
+        blocked_pii_names: &[String],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<TransientWebPhoto, SoundCreateFailure> {
+        self.search_web_photo_detailed(query, blocked_pii_names, cancelled)
+            .await
+            .map_err(crate::cloud_media::WebPhotoFailure::into_sound_failure)
+    }
+
     /// Look up a real-world web photo first (`$0`, `<1.5 s`), gracefully falling back to
     /// configured AI image generation on genuine lookup misses (never on `PolicyBlocked`,
-    /// `Cancelled`, or exhausted credits/quotas).
+    /// `Cancelled`, or a failing/paused `VisualCritic`).
     pub(crate) async fn search_web_photo_or_generate(
         &self,
         query: &str,
@@ -1850,8 +1867,12 @@ impl SoundsPipeline {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<crate::canvas::picture::RenderedPicture, SoundCreateFailure> {
         use crate::canvas::picture::{PictureSourceTier, RenderedPicture};
+        use crate::cloud_media::WebPhotoFailure;
         use SoundCreateFailure::*;
-        match self.search_web_photo(query, blocked_pii_names, cancelled).await {
+        match self
+            .search_web_photo_detailed(query, blocked_pii_names, cancelled)
+            .await
+        {
             Ok(photo) => Ok(RenderedPicture {
                 bytes: photo.bytes,
                 source_tier: match photo.tier {
@@ -1864,10 +1885,10 @@ impl SoundsPipeline {
                 },
                 critic_reviewed: photo.critic_reviewed,
             }),
-            Err(
-                reason @ (Cancelled | PolicyBlocked | VisualCreditsDepleted | VisualQuotaExceeded),
-            ) => Err(reason),
-            Err(photo_miss) => {
+            Err(WebPhotoFailure::Cancelled) => Err(Cancelled),
+            Err(WebPhotoFailure::PolicyBlocked) => Err(PolicyBlocked),
+            Err(WebPhotoFailure::CriticFailed(reason)) => Err(reason),
+            Err(WebPhotoFailure::SearchMiss(photo_miss)) => {
                 log::info!(
                     event = "canvas_photo_ai_fallback",
                     trigger_reason = photo_miss.code();

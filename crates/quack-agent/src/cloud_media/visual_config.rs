@@ -55,6 +55,7 @@ pub(super) struct ConfiguredVisuals {
     pub pinned_openai: Option<Arc<dyn VisualCritic>>,
     pub requires_critic: bool,
     pub critic_disabled_by_env: bool,
+    pub critic_init_failed: bool,
     pub reload_failed: bool,
     pub account_ids: [Option<String>; 4],
 }
@@ -139,6 +140,7 @@ impl ConfiguredVisuals {
             // Disabling a service never substitutes for approving its output.
             requires_critic: gemini.is_some() || openai.is_some(),
             critic_disabled_by_env: !review_enabled,
+            critic_init_failed: false,
             reload_failed: false,
             ..Default::default()
         };
@@ -180,8 +182,11 @@ impl ConfiguredVisuals {
                     Ok(critic) => routes
                         .critics
                         .push(Arc::new(critic.with_api_usage(usage.clone()))),
-                    Err(_) => log::warn!(event = "visual_critic_unconfigured", provider = "gemini";
-                        "Invalid Gemini reviewer configuration"),
+                    Err(_) => {
+                        routes.critic_init_failed = true;
+                        log::warn!(event = "visual_critic_unconfigured", provider = "gemini";
+                            "Invalid Gemini reviewer configuration");
+                    }
                 }
             }
         }
@@ -215,8 +220,9 @@ impl ConfiguredVisuals {
                         }
                         Ok(critic) => routes.critics.push(Arc::new(critic)),
                         Err(_) => {
+                            routes.critic_init_failed = true;
                             log::warn!(event = "visual_critic_unconfigured", provider = "openai-images";
-                            "Invalid OpenAI reviewer configuration")
+                            "Invalid OpenAI reviewer configuration");
                         }
                     }
                 }

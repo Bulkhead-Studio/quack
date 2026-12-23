@@ -71,6 +71,11 @@ fn explicit_openai_can_review_without_gemini_and_auto_does_not_buy_a_reviewer() 
         chain.blocked(&gemini),
         Some(SoundCreateFailure::VisualCreditsDepleted)
     );
+    // If VisualCritic initialization fails for a configured account, transient web photo search
+    // must fail closed (`blocked_by_config = true`) instead of serving unreviewed Tier 1 photos.
+    chain.configured.lock().unwrap().critic_init_failed = true;
+    let (_, blocked_by_config) = chain.web_photo_routes(ImageProviderChoice::Auto);
+    assert!(blocked_by_config);
 }
 
 struct Routes {
@@ -496,7 +501,11 @@ impl ChainedVisualProvider {
             .filter(|critic| pin.allows(critic.service()))
             .cloned()
             .collect();
-        let blocked_by_config = configured.reload_failed || configured.critic_disabled_by_env;
+        let blocked_by_config = configured.reload_failed
+            || configured.critic_disabled_by_env
+            || configured.critic_init_failed
+            || (critics.is_empty()
+                && (!configured.critics.is_empty() || pin != ImageProviderChoice::Auto));
         (
             Routes {
                 providers,
@@ -513,19 +522,24 @@ impl ChainedVisualProvider {
         blocked_pii_names: &[String],
         pin: ImageProviderChoice,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<WebPhotoAsset, String> {
+    ) -> Result<WebPhotoAsset, WebPhotoFailure> {
         use SoundCreateFailure::*;
-        check_media_cancelled(cancelled)?;
+        if cancelled() {
+            return Err(WebPhotoFailure::Cancelled);
+        }
         let started = Instant::now();
         let (routes, blocked_by_config) = self.web_photo_routes(pin);
-        if blocked_by_config || routes.providers.is_empty() {
-            return Err(VisualUnconfigured.code().into());
+        if blocked_by_config {
+            return Err(WebPhotoFailure::CriticFailed(VisualUnconfigured));
+        }
+        if routes.providers.is_empty() {
+            return Err(WebPhotoFailure::SearchMiss(VisualUnconfigured));
         }
         // If a VisualCritic IS configured, never bypass it during a billing/quota pause.
         if !routes.critics.is_empty()
             && let Some(reason) = self.all_paused(routes.critics.iter().map(|c| c.service()))
         {
-            return Err(reason.code().into());
+            return Err(WebPhotoFailure::CriticFailed(reason));
         }
         let hint = MediaFetchHint {
             search_query: Some(query.to_owned()),
@@ -535,7 +549,9 @@ impl ChainedVisualProvider {
         };
         let mut failure: Option<SoundCreateFailure> = None;
         for (name, provider) in &routes.providers {
-            check_media_cancelled(cancelled)?;
+            if cancelled() {
+                return Err(WebPhotoFailure::Cancelled);
+            }
             let Some(tier) = web_photo::web_photo_tier(name) else {
                 continue;
             };
@@ -558,18 +574,18 @@ impl ChainedVisualProvider {
                 if let Some(paused_reason) =
                     self.all_paused(routes.critics.iter().map(|c| c.service()))
                 {
-                    return Err(paused_reason.code().into());
+                    return Err(WebPhotoFailure::CriticFailed(paused_reason));
                 }
             }
             if !routes.critics.is_empty()
                 && let Some(paused_reason) =
                     self.all_paused(routes.critics.iter().map(|c| c.service()))
             {
-                return Err(paused_reason.code().into());
+                return Err(WebPhotoFailure::CriticFailed(paused_reason));
             }
             let account = service(name);
-            if let Some(paused_reason) = self.paused(account) {
-                remember(&mut failure, paused_reason);
+            if self.paused(account).is_some() {
+                remember(&mut failure, VisualUnavailable);
                 continue;
             }
             let attempt_started = Instant::now();
@@ -580,7 +596,9 @@ impl ChainedVisualProvider {
             if let Err(reason) = result {
                 self.pause(account, reason);
             }
-            check_media_cancelled(cancelled)?;
+            if cancelled() {
+                return Err(WebPhotoFailure::Cancelled);
+            }
             let asset = match result {
                 Ok(asset)
                     if !asset.generated
@@ -593,7 +611,7 @@ impl ChainedVisualProvider {
                     remember(&mut failure, VisualRejected);
                     continue;
                 }
-                Err(Cancelled) => return Err(Cancelled.code().into()),
+                Err(Cancelled) => return Err(WebPhotoFailure::Cancelled),
                 Err(PolicyBlocked) => {
                     let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
                     log::warn!(
@@ -604,7 +622,7 @@ impl ChainedVisualProvider {
                         elapsed_ms;
                         "Web photo provider blocked query by safety policy"
                     );
-                    return Err(PolicyBlocked.code().into());
+                    return Err(WebPhotoFailure::PolicyBlocked);
                 }
                 Err(reason) => {
                     let elapsed_ms = attempt_started.elapsed().as_millis() as u64;
@@ -616,8 +634,16 @@ impl ChainedVisualProvider {
                         elapsed_ms;
                         "Web photo provider returned no usable candidate"
                     );
-                    if reason != VisualUnavailable || tier != WebPhotoTier::Tier1Curated {
-                        remember(&mut failure, reason);
+                    // Search-provider billing/quota limits pause that catalog for 15m but must
+                    // NOT block graceful fallback to a healthy configured AI image account.
+                    let recorded = if matches!(reason, VisualCreditsDepleted | VisualQuotaExceeded)
+                    {
+                        VisualUnavailable
+                    } else {
+                        reason
+                    };
+                    if recorded != VisualUnavailable || tier != WebPhotoTier::Tier1Curated {
+                        remember(&mut failure, recorded);
                     }
                     continue;
                 }
@@ -651,7 +677,9 @@ impl ChainedVisualProvider {
                     cancelled,
                 )
                 .await;
-            check_media_cancelled(cancelled)?;
+            if cancelled() {
+                return Err(WebPhotoFailure::Cancelled);
+            }
             match verdict {
                 Ok(Some(v)) if v.family_safe && v.subject_match => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -680,7 +708,7 @@ impl ChainedVisualProvider {
                         "VisualCritic rejected web photo for child safety"
                     );
                     // Fail closed immediately on unsafe content; never escalate to Tier 2 or AI.
-                    return Err(PolicyBlocked.code().into());
+                    return Err(WebPhotoFailure::PolicyBlocked);
                 }
                 Ok(Some(_)) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -697,8 +725,10 @@ impl ChainedVisualProvider {
                 }
                 Ok(None) => {
                     // Should not happen with non-empty critics; fail closed defensively.
-                    return Err(VisualRejected.code().into());
+                    return Err(WebPhotoFailure::CriticFailed(VisualRejected));
                 }
+                Err(Cancelled) => return Err(WebPhotoFailure::Cancelled),
+                Err(PolicyBlocked) => return Err(WebPhotoFailure::PolicyBlocked),
                 Err(reason) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     log::warn!(
@@ -709,12 +739,16 @@ impl ChainedVisualProvider {
                         elapsed_ms;
                         "VisualCritic unavailable during web photo review (failing closed)"
                     );
-                    return Err(reason.code().into());
+                    return Err(WebPhotoFailure::CriticFailed(reason));
                 }
             }
         }
-        check_media_cancelled(cancelled)?;
-        Err(failure.unwrap_or(VisualUnavailable).code().into())
+        if cancelled() {
+            return Err(WebPhotoFailure::Cancelled);
+        }
+        Err(WebPhotoFailure::SearchMiss(
+            failure.unwrap_or(VisualUnavailable),
+        ))
     }
 }
 
@@ -758,8 +792,10 @@ impl VisualProvider for ChainedVisualProvider {
         self.cooldowns
             .lock()
             .unwrap()
-            .values()
-            .any(|(until, _)| Instant::now() < *until)
+            .iter()
+            .any(|(account, (until, _))| {
+                !web_photo::is_transient_canvas_only_provider(account) && Instant::now() < *until
+            })
     }
 
     async fn fetch_generated_visual(
@@ -786,27 +822,32 @@ impl VisualProvider for ChainedVisualProvider {
         query: &str,
         blocked_pii_names: &[String],
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<WebPhotoAsset, String> {
+    ) -> Result<WebPhotoAsset, WebPhotoFailure> {
         let safe_query = crate::policy::sanitize_for_cloud_visual(query, blocked_pii_names)
-            .map_err(|_| SoundCreateFailure::PolicyBlocked.code())?;
+            .map_err(|_| WebPhotoFailure::PolicyBlocked)?;
+        if !web_photo::is_visual_metadata_family_safe(&safe_query) {
+            return Err(WebPhotoFailure::PolicyBlocked);
+        }
         let revision = self.revision.load(Ordering::Acquire);
         let pin = (self.selection)();
         let stop = || cancelled() || self.revision.load(Ordering::Acquire) != revision;
         let operation = async {
             let _guard = self.issuance.lock().await;
             if (self.selection)() != pin {
-                return Err("cancelled".into());
+                return Err(WebPhotoFailure::Cancelled);
             }
             self.request_web_photo(&safe_query, blocked_pii_names, pin, &stop)
                 .await
         };
         let result = tokio::select! {
             biased;
-            _ = wait_for_media_cancellation(&stop) => Err("cancelled".into()),
+            _ = wait_for_media_cancellation(&stop) => Err(WebPhotoFailure::Cancelled),
             result = tokio::time::timeout(Duration::from_secs(16), operation) =>
-                result.unwrap_or_else(|_| Err(SoundCreateFailure::TimedOut.code().into())),
+                result.unwrap_or(Err(WebPhotoFailure::SearchMiss(SoundCreateFailure::TimedOut))),
         };
-        check_media_cancelled(&stop)?;
+        if stop() {
+            return Err(WebPhotoFailure::Cancelled);
+        }
         result
     }
 

@@ -52,7 +52,7 @@ use visual::{
 pub use visual_chain::ChainedVisualProvider;
 pub use web_photo::{
     DEFAULT_BRAVE_IMAGES_ENDPOINT, DEFAULT_OPENVERSE_IMAGES_ENDPOINT,
-    DEFAULT_PEXELS_SEARCH_ENDPOINT, WebPhotoAsset, WebPhotoTier,
+    DEFAULT_PEXELS_SEARCH_ENDPOINT, WebPhotoAsset, WebPhotoFailure, WebPhotoTier,
 };
 pub use xai::verify_xai_image_access;
 
@@ -2998,8 +2998,10 @@ fn pick_wikimedia_landscape_image_urls(v: &Value, max_results: usize) -> Vec<Str
     let Some(pages) = v.pointer("/query/pages").and_then(Value::as_object) else {
         return Vec::new();
     };
+    let mut ranked_pages: Vec<&Value> = pages.values().collect();
+    ranked_pages.sort_by_key(|page| page.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX));
     let mut urls = Vec::new();
-    for page in pages.values() {
+    for page in ranked_pages {
         if !web_photo::is_wikimedia_page_safe(page) {
             continue;
         }

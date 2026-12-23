@@ -1980,22 +1980,61 @@ def check_safe_web_image_search_contract(root: pathlib.Path) -> list[str]:
                 "crates/quack-agent/src/cloud_media/web_photo.rs: Brave image search must "
                 'hardcode `("safesearch", "strict")` in production code'
             )
-        if not re.search(r"Policy::none\s*\(\s*\)", src):
+        builder_matches = list(re.finditer(r"reqwest::Client::builder\s*\(\s*\)", src))
+        if not builder_matches or not re.search(r"Policy::none\s*\(\s*\)", src):
             errs.append(
                 "crates/quack-agent/src/cloud_media/web_photo.rs: outbound search/download HTTP client "
                 "must enforce `redirect::Policy::none()` (with manual per-hop SSRF re-validation)"
             )
+        else:
+            for m in builder_matches:
+                window = src[m.start() : m.start() + 360]
+                if not re.search(r"\.redirect\s*\(\s*reqwest::redirect::Policy::none\s*\(\s*\)\s*\)", window):
+                    errs.append(
+                        f"crates/quack-agent/src/cloud_media/web_photo.rs:{_line_of(src, m.start())}: "
+                        "every `reqwest::Client::builder()` in web_photo.rs must enforce "
+                        "`.redirect(reqwest::redirect::Policy::none())`"
+                    )
 
     visual_chain_rs = root / "crates" / "quack-agent" / "src" / "cloud_media" / "visual_chain.rs"
     if visual_chain_rs.is_file():
         src = _read_rust_prod_code(visual_chain_rs)
-        if "WebPhotoTier::Tier2GeneralWeb" in src and not re.search(
-            r"WebPhotoTier::Tier2GeneralWeb[\s\S]{0,240}routes\.critics\.is_empty\(\)",
+        if "WebPhotoTier::Tier2GeneralWeb" in src:
+            if not re.search(
+                r"WebPhotoTier::Tier2GeneralWeb[\s\S]{0,240}routes\.critics\.is_empty\(\)",
+                src,
+            ):
+                errs.append(
+                    "crates/quack-agent/src/cloud_media/visual_chain.rs: Tier 2 general-web photo search "
+                    "must fail closed when `routes.critics.is_empty()`"
+                )
+            if "!web_photo::is_transient_canvas_only_provider(" not in src:
+                errs.append(
+                    "crates/quack-agent/src/cloud_media/visual_chain.rs: Sound Pack `routes()` must "
+                    "exclude transient Canvas-only web photo providers via `!web_photo::is_transient_canvas_only_provider(...)`"
+                )
+
+    policy_rs = root / "crates" / "quack-agent" / "src" / "policy.rs"
+    if policy_rs.is_file():
+        src = _read_rust_prod_code(policy_rs)
+        prov_m = re.search(
+            r"pub fn is_trusted_non_personal_visual_provenance\b[\s\S]{0,2600}?\n\}",
             src,
-        ):
+        )
+        if prov_m and re.search(r'"(?:brave|brave-web)"', prov_m.group(0)):
             errs.append(
-                "crates/quack-agent/src/cloud_media/visual_chain.rs: Tier 2 general-web photo search "
-                "must fail closed when `routes.critics.is_empty()`"
+                "crates/quack-agent/src/policy.rs: general-web Brave image search provenance "
+                "(`brave`, `brave-web`) must NEVER be added to "
+                "`is_trusted_non_personal_visual_provenance`"
+            )
+        gen_m = re.search(
+            r"pub enum GeneratedVisualSource\b[\s\S]{0,1800}?\n\}",
+            src,
+        )
+        if gen_m and re.search(r'"(?:brave|brave-web|openverse|pexels)"', gen_m.group(0)):
+            errs.append(
+                "crates/quack-agent/src/policy.rs: transient web photo providers "
+                "must NEVER be added to `GeneratedVisualSource`"
             )
     return errs
 
@@ -3008,6 +3047,7 @@ def run_self_test() -> int:
                 ),
                 _write_file(
                     r / "crates/quack-agent/src/cloud_media/visual_chain.rs",
+                    'fn routes() { let _ = !web_photo::is_transient_canvas_only_provider(name); }\n'
                     'fn g() { if tier == WebPhotoTier::Tier2GeneralWeb { if routes.critics.is_empty() { return; } } }\n',
                 ),
             ),
@@ -3140,9 +3180,42 @@ def run_self_test() -> int:
             check_safe_web_image_search_contract,
             lambda r: _write_file(
                 r / "crates/quack-agent/src/cloud_media/web_photo.rs",
-                'fn q() { let _ = [("mature", "false")]; let _ = Policy::none(); }\n',
+                'fn q() { let _ = [("mature", "false")]; let _ = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()); }\n',
             ),
             'hardcode `("safesearch", "strict")`',
+        ),
+        (
+            "safe_web_image_search_requires_every_client_no_redirect",
+            check_safe_web_image_search_contract,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/cloud_media/web_photo.rs",
+                'fn q() {\n'
+                '    let _ = [("mature", "false"), ("safesearch", "strict")];\n'
+                '    let _ = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());\n'
+                '    let _ = reqwest::Client::builder().build();\n'
+                '}\n',
+            ),
+            "every `reqwest::Client::builder()` in web_photo.rs",
+        ),
+        (
+            "safe_web_image_search_excludes_transient_from_sound_packs",
+            check_safe_web_image_search_contract,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/cloud_media/visual_chain.rs",
+                'fn g() { if tier == WebPhotoTier::Tier2GeneralWeb { if routes.critics.is_empty() { return; } } }\n',
+            ),
+            "exclude transient Canvas-only web photo providers",
+        ),
+        (
+            "safe_web_image_search_forbids_brave_remix_provenance",
+            check_safe_web_image_search_contract,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                'pub fn is_trusted_non_personal_visual_provenance(p: Option<&str>) -> bool {\n'
+                '    ["brave-web"].iter().any(|x| p == Some(*x))\n'
+                '}\n',
+            ),
+            "must NEVER be added to `is_trusted_non_personal_visual_provenance`",
         ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:

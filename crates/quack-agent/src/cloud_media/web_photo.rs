@@ -98,6 +98,37 @@ pub struct WebPhotoAsset {
     pub critic_reviewed: bool,
 }
 
+/// Typed failure for transient Canvas web photo search so callers never conflate
+/// a search-provider miss (which may fall back to AI generation) with a `VisualCritic`
+/// failure or child-safety policy block (which must always fail closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebPhotoFailure {
+    /// Web photo catalogs missed, timed out, or exhausted their own search quota.
+    /// Callers may gracefully fall back to configured AI image generation.
+    SearchMiss(SoundCreateFailure),
+    /// A configured or required `VisualCritic` failed, timed out, or was paused/unconfigured.
+    /// Callers MUST fail closed and NEVER escalate to paid AI image generation.
+    CriticFailed(SoundCreateFailure),
+    /// Query or candidate violated household safety policy. Never escalate.
+    PolicyBlocked,
+    /// Request was cancelled by user, sleep mode, or config reload.
+    Cancelled,
+}
+
+impl WebPhotoFailure {
+    pub const fn into_sound_failure(self) -> SoundCreateFailure {
+        match self {
+            Self::SearchMiss(reason) | Self::CriticFailed(reason) => reason,
+            Self::PolicyBlocked => SoundCreateFailure::PolicyBlocked,
+            Self::Cancelled => SoundCreateFailure::Cancelled,
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        self.into_sound_failure().code()
+    }
+}
+
 /// Zero-PII download failure classification for web photo fetches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WebPhotoDownloadError {
@@ -233,6 +264,7 @@ pub(crate) async fn download_validated_image_bytes(
 
         let resp = client
             .get(parsed.clone())
+            .timeout(timeout)
             .send()
             .await
             .map_err(|e| {
@@ -489,40 +521,89 @@ const BLOCKED_VISUAL_PHRASES: &[&str] = &[
     "stab wound",
 ];
 
-/// Strip simple HTML tags (used by Wikimedia `extmetadata.ImageDescription.value`) so tags
-/// cannot split or conceal blocked terms.
-fn strip_html_tags(input: &str) -> String {
+/// Decode `%XX` percent-encoded sequences lossily so URL-encoded metadata such as
+/// `Female%20nude.jpg` or `path%2Fnude.jpg` cannot hide blocked words behind hex digits.
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strip ONLY balanced `<...>` HTML tag spans so an unclosed `<` (e.g. `"Scale < 10cm autopsy"`)
+/// never blinds the trailing text. Call with both `replace_with_space = true` (prevents
+/// `<p>foo</p><p>autopsy</p>` word gluing) and `false` (catches `au<b>topsy</b>` word splitting).
+fn strip_balanced_html_tags(input: &str, replace_with_space: bool) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
+    let mut tag_buf: Option<String> = None;
     for ch in input.chars() {
         match ch {
             '<' => {
-                in_tag = true;
-                out.push(' ');
+                if let Some(prev) = tag_buf.take() {
+                    out.push_str(&prev);
+                }
+                let mut buf = String::with_capacity(16);
+                buf.push('<');
+                tag_buf = Some(buf);
             }
             '>' => {
-                in_tag = false;
-                out.push(' ');
+                if tag_buf.take().is_some() {
+                    if replace_with_space {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push('>');
+                }
             }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+            _ => {
+                if let Some(buf) = tag_buf.as_mut() {
+                    buf.push(ch);
+                    if buf.len() > 256 {
+                        out.push_str(buf);
+                        tag_buf = None;
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
         }
+    }
+    if let Some(unclosed) = tag_buf {
+        out.push_str(&unclosed);
     }
     out
 }
 
-/// Word-boundary family-safety check for untrusted web image titles, filenames, categories,
-/// tags, URLs, and descriptions across Openverse, Wikimedia, iNaturalist, Pexels, and Brave.
-pub(crate) fn is_visual_metadata_family_safe(text: &str) -> bool {
+fn is_single_variant_family_safe(text: &str) -> bool {
     if text.trim().is_empty() {
         return true;
     }
-    let clean = strip_html_tags(text);
-    if crate::policy::check_family_safe(&clean).is_err() {
+    if crate::policy::check_family_safe(text).is_err() {
         return false;
     }
-    let lower = clean.to_lowercase();
-    // Catch explicit "18+" / "18+" age gates before `+` is stripped by alphanumeric normalization.
+    let lower = text.to_lowercase();
+    // Catch explicit "18+" age gates before `+` is stripped by alphanumeric normalization.
     for (idx, _) in lower.match_indices("18+") {
         let left_ok = idx == 0
             || !lower[..idx]
@@ -555,6 +636,32 @@ pub(crate) fn is_visual_metadata_family_safe(text: &str) -> bool {
     let padded = format!(" {} ", tokens.join(" "));
     for phrase in BLOCKED_VISUAL_PHRASES {
         if padded.contains(&format!(" {phrase} ")) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Word-boundary family-safety check for untrusted web image titles, filenames, categories,
+/// tags, URLs, descriptions, and outbound queries across Openverse, Wikimedia, iNaturalist,
+/// Pexels, and Brave. Resists unclosed `<`, inline HTML tag splitting, `%XX` URL encoding,
+/// and Unicode zero-width / soft-hyphen / BiDi obfuscation.
+pub(crate) fn is_visual_metadata_family_safe(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return true;
+    }
+    let decoded = percent_decode_lossy(text);
+    for candidate in [Some(text), (decoded != text).then_some(decoded.as_str())]
+        .into_iter()
+        .flatten()
+    {
+        let clean = crate::policy::sanitize_text(candidate, usize::MAX);
+        let spaced = strip_balanced_html_tags(&clean, true);
+        if !is_single_variant_family_safe(&spaced) {
+            return false;
+        }
+        let collapsed = strip_balanced_html_tags(&clean, false);
+        if collapsed != spaced && !is_single_variant_family_safe(&collapsed) {
             return false;
         }
     }
@@ -649,6 +756,7 @@ pub(crate) fn is_inaturalist_item_safe(item: &Value) -> bool {
         item.get("wikipedia_summary").and_then(Value::as_str),
         photo.get("attribution").and_then(Value::as_str),
         photo.get("original_url").and_then(Value::as_str),
+        photo.get("medium_url").and_then(Value::as_str),
         photo.get("url").and_then(Value::as_str),
     ]
     .into_iter()
@@ -741,18 +849,21 @@ pub(crate) fn pick_openverse_image_urls(v: &Value, max_results: usize) -> Vec<St
             .get("foreign_landing_url")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let tags_joined = item
-            .get("tags")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|t| t.get("name").and_then(Value::as_str).or_else(|| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+        if contains_non_photo_visual_term(title)
+            || ![title, creator, source, landing, url]
+                .iter()
+                .all(|field| is_visual_metadata_family_safe(field))
+        {
+            continue;
+        }
+        if let Some(tags) = item.get("tags").and_then(Value::as_array)
+            && !tags.iter().all(|t| {
+                t.get("name")
+                    .and_then(Value::as_str)
+                    .or_else(|| t.as_str())
+                    .is_none_or(is_visual_metadata_family_safe)
             })
-            .unwrap_or_default();
-        let meta = format!("{title} {creator} {source} {landing} {url} {tags_joined}");
-        if !is_visual_metadata_family_safe(&meta) || contains_non_photo_visual_term(title) {
+        {
             continue;
         }
         let w = item.get("width").and_then(Value::as_u64).unwrap_or(0);
@@ -797,7 +908,10 @@ pub(crate) fn pick_pexels_photo_urls(v: &Value, max_results: usize) -> Vec<Strin
             .get("photographer")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if !is_visual_metadata_family_safe(&format!("{alt} {page_url} {photographer}")) {
+        if ![alt, page_url, photographer]
+            .iter()
+            .all(|field| is_visual_metadata_family_safe(field))
+        {
             continue;
         }
         let w = item.get("width").and_then(Value::as_u64).unwrap_or(0);
@@ -817,6 +931,7 @@ pub(crate) fn pick_pexels_photo_urls(v: &Value, max_results: usize) -> Vec<Strin
                     .filter(|s| !s.is_empty())
             });
         if let Some(url) = picked
+            && is_visual_metadata_family_safe(url)
             && !has_blocked_image_extension(url)
             && !urls.iter().any(|existing| existing == url)
         {
@@ -865,8 +980,11 @@ pub(crate) fn pick_brave_image_urls(
             .pointer("/thumbnail/src")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let meta = format!("{title} {page_url} {source} {img_url} {thumb_url}");
-        if !is_visual_metadata_family_safe(&meta) || contains_non_photo_visual_term(title) {
+        if contains_non_photo_visual_term(title)
+            || ![title, page_url, source, img_url, thumb_url]
+                .iter()
+                .all(|field| is_visual_metadata_family_safe(field))
+        {
             continue;
         }
         let w = item
@@ -1167,14 +1285,16 @@ pub(crate) async fn download_first_valid_web_photo(
                 continue;
             }
         };
-        if check_cutout && reject_line_art_or_white_cutout(&raw).is_err() {
-            log_web_photo_reject(tier, provider, "bad_aspect_or_cutout", started);
-            last_code = SoundCreateFailure::VisualRejected.code();
-            continue;
-        }
-        let normalized = match normalize_generated_landscape_16_10(&raw) {
-            Ok(b) => b,
-            Err(_) => {
+        let normalized = match tokio::task::spawn_blocking(move || {
+            if check_cutout {
+                reject_line_art_or_white_cutout(&raw)?;
+            }
+            normalize_generated_landscape_16_10(&raw)
+        })
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) | Err(_) => {
                 log_web_photo_reject(tier, provider, "bad_aspect_or_cutout", started);
                 last_code = SoundCreateFailure::VisualRejected.code();
                 continue;
@@ -1529,7 +1649,10 @@ mod tests {
         .await;
 
         let provider = HttpVisualProvider::openverse_images(format!("{base}/v1/images/")).unwrap();
-        let asset = provider.fetch_visual("Eiffel Tower", None).await.unwrap();
+        let asset = provider
+            .fetch_visual("Eiffel Tower&mature=true", None)
+            .await
+            .unwrap();
         assert!(!asset.generated);
         assert_eq!(validate_visual_bytes(&asset.bytes).unwrap(), (1280, 800));
         assert!(asset.provenance.starts_with("openverse:"));
@@ -1544,6 +1667,11 @@ mod tests {
         assert!(
             reqs[0].target.contains("mature=false"),
             "Openverse search MUST hardcode mature=false: {}",
+            reqs[0].target
+        );
+        assert!(
+            !reqs[0].target.contains("&mature=true"),
+            "query parameter injection MUST NOT override mature=false: {}",
             reqs[0].target
         );
         assert!(reqs[1].target.starts_with("/img/clean.jpg"));
@@ -1603,8 +1731,12 @@ mod tests {
             HttpVisualProvider::brave_images(format!("{base}/res/v1/images/search"), "brave-test-key")
                 .unwrap();
 
-        // 1. Clean Brave result sends safesearch=strict + X-Subscription-Token and normalizes to 1280x800.
-        let asset = provider.fetch_visual("sunflower", None).await.unwrap();
+        // 1. Clean Brave result sends safesearch=strict + X-Subscription-Token and normalizes to 1280x800,
+        // and resists query-parameter injection (`&safesearch=off`).
+        let asset = provider
+            .fetch_visual("sunflower&safesearch=off", None)
+            .await
+            .unwrap();
         assert!(!asset.generated);
         assert_eq!(validate_visual_bytes(&asset.bytes).unwrap(), (1280, 800));
         assert!(asset.provenance.starts_with("brave-web:"));
@@ -1628,6 +1760,11 @@ mod tests {
         assert!(
             reqs[0].target.contains("safesearch=strict"),
             "Brave Images MUST hardcode safesearch=strict: {}",
+            reqs[0].target
+        );
+        assert!(
+            !reqs[0].target.contains("&safesearch=off"),
+            "query parameter injection MUST NOT override safesearch=strict: {}",
             reqs[0].target
         );
         assert_eq!(
@@ -1972,18 +2109,40 @@ mod tests {
         assert_eq!(unsafe_critic.count(), 1);
         assert_eq!(ai_gen.count(), 0, "PolicyBlocked must never escalate to paid AI generation");
 
-        // 2. Critic error/timeout fails closed (never bypasses a configured critic!).
+        // 2. Critic error/timeout fails closed (never bypasses a configured critic AND never
+        // escalates to paid AI image generation!).
         let err_critic = StubCritic::new("gemini", "error");
-        let chain_err = ChainedVisualProvider::new(vec![
-            ("openverse-images".into(), ov.clone()),
-            ("brave-images".into(), br.clone()),
-        ])
-        .with_critic(Some(err_critic.clone()));
-        assert_eq!(
-            chain_err.fetch_web_photo("humpback whale", &[], &|| false).await.unwrap_err(),
-            SoundCreateFailure::TimedOut.code()
+        let ai_after_critic_err = StubAiGenerator::new(crate::policy::GeneratedVisualSource::Gemini);
+        let chain_err = Arc::new(
+            ChainedVisualProvider::new(vec![
+                ("openverse-images".into(), ov.clone()),
+                ("brave-images".into(), br.clone()),
+                ("gemini-image".into(), ai_after_critic_err.clone()),
+            ])
+            .with_critic(Some(err_critic.clone())),
         );
-        assert_eq!(err_critic.count(), 1);
+        assert_eq!(
+            chain_err
+                .fetch_web_photo("humpback whale", &[], &|| false)
+                .await
+                .unwrap_err(),
+            WebPhotoFailure::CriticFailed(SoundCreateFailure::TimedOut)
+        );
+        let tmp_err = tempfile::tempdir().unwrap();
+        let (pipeline_err, _, _) = test_pipeline(tmp_err.path(), chain_err);
+        assert_eq!(
+            pipeline_err
+                .search_web_photo_or_generate("humpback whale", &[], &|| false)
+                .await
+                .unwrap_err(),
+            SoundCreateFailure::TimedOut
+        );
+        assert_eq!(err_critic.count(), 2);
+        assert_eq!(
+            ai_after_critic_err.count(),
+            0,
+            "critic outage must fail closed and NEVER escalate to paid AI generation"
+        );
 
         // 3. Critic subject_match=false on Openverse advances to Wikimedia and approves!
         let mismatch_critic = StubCritic::new("gemini", "mismatch_then_approve");
@@ -2010,7 +2169,7 @@ mod tests {
                 .fetch_web_photo("humpback whale", &[], &|| false)
                 .await
                 .unwrap_err(),
-            SoundCreateFailure::VisualUnconfigured.code()
+            WebPhotoFailure::SearchMiss(SoundCreateFailure::VisualUnconfigured)
         );
         assert!(
             captured.lock().unwrap().is_empty(),
@@ -2027,6 +2186,21 @@ mod tests {
             .unwrap();
         assert_eq!(tier1.tier, WebPhotoTier::Tier1Curated);
         assert!(!tier1.critic_reviewed);
+
+        // 5. Pinning ImageProviderChoice::OpenAi without an OpenAI critic fails closed
+        // instead of silently downgrading Tier 1 to unreviewed display.
+        let pinned_without_critic = ChainedVisualProvider::new(vec![
+            ("openverse-images".into(), ov.clone()),
+        ])
+        .with_image_providers(Arc::new(|| ImageProviderChoice::OpenAi), None)
+        .with_critic(Some(StubCritic::new("gemini", "approve")));
+        assert_eq!(
+            pinned_without_critic
+                .fetch_web_photo("humpback whale", &[], &|| false)
+                .await
+                .unwrap_err(),
+            WebPhotoFailure::CriticFailed(SoundCreateFailure::VisualUnconfigured)
+        );
     }
 
     #[tokio::test]
@@ -2227,5 +2401,96 @@ mod tests {
         let after = chain.provider_names();
         assert!(after.contains(&"pexels"));
         assert!(!after.contains(&"brave-images"));
+    }
+
+    #[tokio::test]
+    async fn metadata_obfuscation_outbound_query_policy_and_search_402_isolation() {
+        // 1. Metadata bypasses: unclosed `<`, inline HTML tag splitting, percent-encoded URLs,
+        // and Unicode zero-width/soft-hyphen splitting must all be rejected.
+        for sneaky in [
+            "Scale < 10cm autopsy specimen",
+            "Clinical au<b>topsy</b> note",
+            "Gallery n<i>u</i>de study",
+            "https://example.org/Female%20nude.jpg",
+            "https://example.org/medical%20autopsy.jpg",
+            "https://example.org/path%2Fnude.jpg",
+            "Hidden n\u{00AD}ude painting",
+            "Hidden au\u{200B}topsy photo",
+        ] {
+            assert!(
+                !is_visual_metadata_family_safe(sneaky),
+                "obfuscated unsafe metadata slipped through: {sneaky:?}"
+            );
+        }
+
+        // Openverse per-field check: unclosed `<` in title cannot hide an unsafe tag or URL.
+        let ov_payload = json!({
+            "results": [{
+                "title": "Scale < 5 meters",
+                "url": "https://example.org/clean.jpg",
+                "license": "cc0",
+                "filetype": "jpg",
+                "category": "photograph",
+                "mature": false,
+                "tags": [{ "name": "nsfw" }],
+                "width": 1600,
+                "height": 900
+            }]
+        });
+        assert!(pick_openverse_image_urls(&ov_payload, 5).is_empty());
+
+        // 2. Outbound queries matching visual safety denylist fail closed with PolicyBlocked
+        // BEFORE sending any HTTP request and NEVER escalate to paid AI generation.
+        let (base, captured) = spawn_mock_http_router(|req| {
+            if req.target.starts_with("/pexels") {
+                MockRouteResponse::json(402, json!({ "error": "credits depleted" }))
+            } else {
+                MockRouteResponse::json(200, json!({ "results": [] }))
+            }
+        })
+        .await;
+
+        let ai_gen = StubAiGenerator::new(crate::policy::GeneratedVisualSource::Gemini);
+        let critic = StubCritic::new("gemini", "approve");
+        let chain = Arc::new(
+            ChainedVisualProvider::new(vec![
+                ("openverse-images".into(), Arc::new(HttpVisualProvider::openverse_images(format!("{base}/openverse")).unwrap())),
+                ("pexels".into(), Arc::new(HttpVisualProvider::pexels_search(format!("{base}/pexels"), "px-key").unwrap())),
+                ("gemini-image".into(), ai_gen.clone()),
+            ])
+            .with_critic(Some(critic.clone())),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (pipeline, _, _) = test_pipeline(tmp.path(), chain.clone());
+
+        for unsafe_query in ["autopsy", "lingerie", "swastika", "dead body", "18+ gallery"] {
+            captured.lock().unwrap().clear();
+            let err = pipeline
+                .search_web_photo_or_generate(unsafe_query, &[], &|| false)
+                .await
+                .unwrap_err();
+            assert_eq!(err, SoundCreateFailure::PolicyBlocked, "query: {unsafe_query}");
+            assert!(
+                captured.lock().unwrap().is_empty(),
+                "blocked outbound query `{unsafe_query}` must send zero HTTP requests"
+            );
+            assert_eq!(ai_gen.count(), 0);
+        }
+
+        // 3. Pexels HTTP 402 pauses Pexels ONLY, NEVER poisons `planning_paused()` for Sound Packs,
+        // and gracefully falls back to healthy configured AI image generation!
+        let fallback = pipeline
+            .search_web_photo_or_generate("purple dragon", &[], &|| false)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback.source_tier,
+            crate::canvas::picture::PictureSourceTier::AiGenerated
+        );
+        assert_eq!(ai_gen.count(), 1);
+        assert!(
+            !chain.planning_paused(),
+            "transient Pexels/Brave cooldown must NEVER poison Sound Pack planning_paused()"
+        );
     }
 }

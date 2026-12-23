@@ -248,6 +248,7 @@ FAMILY_CASES = {
         "cloud_media::web_photo::tests::ssrf_private_ip_redirect_bad_content_type_and_oversize_body_rejected",
         "cloud_media::web_photo::tests::visual_critic_fail_closed_and_tier_policy_boundaries",
         "cloud_media::web_photo::tests::web_photo_full_failover_chain_openverse_wikimedia_inaturalist_pexels_brave_ai_fallback",
+        "cloud_media::web_photo::tests::metadata_obfuscation_outbound_query_policy_and_search_402_isolation",
         "canvas::tests::canvas_show_photo_tier_routes_cleanly_ignores_null_args_and_blocks_conflicts",
     ),
     "music-media": (

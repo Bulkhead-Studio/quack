@@ -116,7 +116,7 @@ pub use cloud_media::{
     AudioBackend, DEFAULT_BRAVE_IMAGES_ENDPOINT, DEFAULT_CLOUD_MEDIA_TIMEOUT,
     DEFAULT_OPENVERSE_IMAGES_ENDPOINT, DEFAULT_PEXELS_SEARCH_ENDPOINT, HttpAudioProvider,
     HttpVisualProvider, MAX_AUDIO_BODY_BYTES, MAX_VISUAL_BODY_BYTES, VisualBackend, WebPhotoAsset,
-    WebPhotoTier,
+    WebPhotoFailure, WebPhotoTier,
 };
 pub use codex_auth::{
     CODEX_AUTH_PROVIDER_ID, CODEX_BACKEND_BASE_URL, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_ISSUER,
