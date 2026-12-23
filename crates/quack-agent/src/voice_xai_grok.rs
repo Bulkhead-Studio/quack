@@ -49,10 +49,12 @@ pub const GROK_LIVE_VOICES: &[&str] = &["ara", "eve", "rex", "sal", "leo"];
 
 const CLIENT_SECRET_TTL_SECS: u64 = 300;
 const CLIENT_SECRET_MIN_REMAINING: Duration = Duration::from_secs(45);
-// xAI server_vad adds ~530 ms of internal end-of-speech hangover on top of
-// `silence_duration_ms`; 240 ms yields ~770 ms real silence (preserving 650 ms pauses
-// with +120 ms headroom while avoiding 1,000 ms local EOS fallback stalls).
-const END_OF_TURN_SILENCE_MS: u32 = 240;
+// WHY: xAI server_vad adds ~530 ms of internal end-of-speech hangover on top of
+// `silence_duration_ms`. Paired 5-trial family runs proved 240 ms (~770 ms real
+// silence) prematurely split 800–900 ms mid-utterance pauses (`paused-en`, `paused-ru`);
+// 380 ms (~910 ms real silence) keeps 15/15 paused compound requests intact while
+// staying below the 1,000 ms local EOS fallback timer.
+const END_OF_TURN_SILENCE_MS: u32 = 380;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -204,7 +206,7 @@ pub fn build_grok_voice_instructions(base_instruction: &str) -> String {
     let grok_discipline = "\
 GROK VOICE STYLE & TOOL DISCIPLINE:
 - First distinguish quoted words, pretend play and corrections from real commands. During a call-and-response game, even an apparent command can be the cue. Say the agreed answer with NO tool call. Respect requests for voice only.
-- When asked to say or repeat specific words or a number (e.g. \"say ...\", \"תגיד ...\", \"скажи ...\"), speak ONLY those exact words with NO tool call and NO follow-up question.
+- When asked to say or repeat specific words or a number (e.g. \"say ...\", \"תגיד ...\", \"скажи ...\"), speak ONLY those exact words with NO tool call (never call `conversation_end`) and stay ready for follow-up.
 - For a timer control use the timer ID from the most recent successful receipt. A pause, resume, cancellation or status check never starts a new timer. Ask about an ambiguous duration or target. Do not guess a unit or repeat a failed change.
 - Match each new request independently and switch languages immediately mid-session (including between Hebrew, Russian, and English). On tool results obey `reply_lang` strictly for that single result: he means Hebrew, ru means Russian, en means English. Speak numbers, units and times in that language and ignore the language of field names.
 - Use a warm, lively voice. Give the answer first in one short sentence unless asked for detail.
@@ -636,6 +638,15 @@ enum ResponseLifecycle {
 /// 3. Server barge-in (`input_audio_buffer.speech_started`), local `interrupt()` (including during
 ///    the `response.create -> response.created` RTT), or aborted `response.done` retires stale
 ///    responses cleanly without swallowing subsequent legitimate responses.
+fn pcm24k_has_nonzero_sample(pcm: &[u8]) -> bool {
+    pcm.chunks_exact(2)
+        .any(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]) != 0)
+}
+
+fn is_conversation_end_tool_name(name: &str) -> bool {
+    matches!(name, "conversation_end" | "conversation.end")
+}
+
 #[derive(Debug, Default)]
 struct GrokToolBatchState {
     lifecycle: ResponseLifecycle,
@@ -652,6 +663,8 @@ struct GrokToolBatchState {
     arm_pre_play_hold: bool,
     pre_play_hold: Option<PrePlaySpeechHold>,
     suppress_pre_play_for_response: bool,
+    response_emitted_voiced_audio: bool,
+    dropped_conv_end_in_response: bool,
     last_sound_intro_reject_reason: Option<&'static str>,
     pre_play_speech_suppressed: bool,
     stale_input_transcript_dropped: u16,
@@ -686,6 +699,8 @@ impl GrokToolBatchState {
         self.first_buffered_tool_at = None;
         self.continuation = None;
         self.suppress_pre_play_for_response = false;
+        self.response_emitted_voiced_audio = false;
+        self.dropped_conv_end_in_response = false;
     }
 
     fn live_response_in_progress(&self) -> bool {
@@ -988,6 +1003,8 @@ impl GrokToolBatchState {
         self.lifecycle = ResponseLifecycle::Idle;
         self.pending_retired_anon_dones = 0;
         self.suppress_pre_play_for_response = false;
+        self.response_emitted_voiced_audio = false;
+        self.dropped_conv_end_in_response = false;
         let flushed = std::mem::take(&mut self.buffered_tool_calls);
         if let Some(first_at) = self.first_buffered_tool_at.take()
             && !flushed.is_empty()
@@ -2593,6 +2610,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         }
                     }
                     let mut events = Vec::with_capacity(raw_events.len() + 1);
+                    let mut dropped_conv_end_ids: Vec<String> = Vec::new();
                     {
                         let mut batch = self.tool_batch.lock().unwrap();
                         if let (Some(intro), Some(frame)) = (&mut batch.sound, parsed.as_ref()) {
@@ -2661,10 +2679,38 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                                             .push(pass_through);
                                         if let Err(flushed) = push_res {
                                             let _ = batch.pre_play_hold.take();
+                                            if flushed.iter().any(|e| {
+                                                matches!(
+                                                    e,
+                                                    VoiceEvent::AudioPcm24k(pcm)
+                                                        if pcm24k_has_nonzero_sample(pcm)
+                                                )
+                                            }) {
+                                                batch.response_emitted_voiced_audio = true;
+                                            }
                                             events.extend(flushed);
                                         }
                                     }
+                                } else if batch.response_emitted_voiced_audio
+                                    && matches!(
+                                        &pass_through,
+                                        VoiceEvent::ToolCall { name, .. }
+                                            if is_conversation_end_tool_name(name)
+                                    )
+                                {
+                                    if let VoiceEvent::ToolCall { call_id, .. } = pass_through {
+                                        batch.unanswered_call_ids.retain(|id| id != &call_id);
+                                        batch.dropped_conv_end_in_response = true;
+                                        dropped_conv_end_ids.push(call_id);
+                                    }
                                 } else {
+                                    if matches!(
+                                        &pass_through,
+                                        VoiceEvent::AudioPcm24k(pcm)
+                                            if pcm24k_has_nonzero_sample(pcm)
+                                    ) {
+                                        batch.response_emitted_voiced_audio = true;
+                                    }
                                     events.push(pass_through);
                                 }
                             } else {
@@ -2723,6 +2769,8 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             let mut asr = self.input_asr.lock().unwrap();
                             let locally_aborted = batch.is_aborted();
                             let held_pre_play = batch.pre_play_hold.take();
+                            let emitted_voiced = batch.response_emitted_voiced_audio;
+                            let mut dropped_conv_end = batch.dropped_conv_end_in_response;
                             if let Some(intro) = batch.sound.take() {
                                 batch.remember_retired_id(response_id);
                                 if !locally_aborted && let Some(frame) = &parsed {
@@ -2737,7 +2785,8 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                                     is_tool_subturn = false;
                                 }
                             }
-                            let (flushed, ready, was_aborted) = batch.on_response_done(aborted);
+                            let (mut flushed, mut ready, was_aborted) =
+                                batch.on_response_done(aborted);
                             let has_sound_tool = flushed.iter().any(|event| {
                                 matches!(
                                     event,
@@ -2768,6 +2817,46 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                             } else {
                                 Vec::new()
                             };
+                            let spoke_voiced = emitted_voiced
+                                || released_pre_play.iter().any(|e| {
+                                    matches!(
+                                        e,
+                                        VoiceEvent::AudioPcm24k(pcm)
+                                            if pcm24k_has_nonzero_sample(pcm)
+                                    )
+                                });
+                            if !locally_aborted && !was_aborted && spoke_voiced {
+                                let mut kept = Vec::with_capacity(flushed.len());
+                                for call in flushed {
+                                    if let VoiceEvent::ToolCall {
+                                        ref call_id,
+                                        ref name,
+                                        ..
+                                    } = call
+                                        && is_conversation_end_tool_name(name)
+                                    {
+                                        batch.unanswered_call_ids.retain(|id| id != call_id);
+                                        dropped_conv_end_ids.push(call_id.clone());
+                                        dropped_conv_end = true;
+                                        continue;
+                                    }
+                                    kept.push(call);
+                                }
+                                flushed = kept;
+                                if ready.is_none() && dropped_conv_end {
+                                    ready = batch.take_ready_continuation();
+                                }
+                            }
+                            if !locally_aborted
+                                && !was_aborted
+                                && dropped_conv_end
+                                && flushed.is_empty()
+                            {
+                                is_tool_subturn = false;
+                                if !events.iter().any(|e| matches!(e, VoiceEvent::TurnComplete)) {
+                                    events.push(VoiceEvent::TurnComplete);
+                                }
+                            }
                             asr.on_response_done(was_aborted, !was_aborted && !is_tool_subturn);
                             (flushed, released_pre_play, ready, was_aborted, locally_aborted)
                         };
@@ -2790,6 +2879,24 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         if ready.is_some() {
                             events.retain(|e| !matches!(e, VoiceEvent::TurnComplete));
                             self.continue_reply(ready).await?;
+                        }
+                    }
+                    if !dropped_conv_end_ids.is_empty() {
+                        log::info!(
+                            event = "xai_grok_spurious_conversation_end_dropped",
+                            count = dropped_conv_end_ids.len() as u64;
+                            "Dropped conversation_end emitted after spoken audio in the same Grok response"
+                        );
+                        for call_id in dropped_conv_end_ids {
+                            let frame = json!({
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "function_call_output",
+                                    "call_id": call_id,
+                                    "output": "{\"conversation_ended\":false,\"status\":\"ignored_after_speech\"}",
+                                }
+                            });
+                            self.send_json(&frame).await?;
                         }
                     }
                     // If a provider starts its response with no later final,
@@ -6813,6 +6920,92 @@ mod tests {
                 assert!(session.take_pre_play_speech_suppressed());
             }
             other => panic!("trailing audio after late sounds.play leaked: {other:?}"),
+        }
+        session.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drops_spurious_conversation_end_after_voiced_speech_but_keeps_silent_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let voiced_pcm = BASE64_STANDARD.encode(vec![0u8, 8, 0, 8, 0, 8]);
+        let zero_pcm = BASE64_STANDARD.encode(vec![0u8; 16]);
+        let server = tokio::spawn(async move {
+            let mut ws = accept_grok_loopback(listener).await;
+            send_grok_frames(
+                &mut ws,
+                &[
+                    // Turn 1: voiced speech followed by spurious conversation_end(done) in same response.
+                    json!({"type": "response.created", "response": {"id": "r_voiced_end"}}),
+                    json!({"type": "response.output_audio.delta", "response_id": "r_voiced_end", "delta": voiced_pcm}),
+                    json!({"type": "response.output_audio_transcript.delta", "response_id": "r_voiced_end", "delta": "Пять."}),
+                    json!({
+                        "type": "response.function_call_arguments.done",
+                        "response_id": "r_voiced_end",
+                        "call_id": "fc_spurious_end",
+                        "name": "conversation_end",
+                        "arguments": "{\"reason\":\"done\"}"
+                    }),
+                    json!({"type": "response.done", "response": {"id": "r_voiced_end", "status": "completed", "output": [{"type": "function_call"}]}}),
+                ],
+            )
+            .await;
+
+            // Client must balance the server conversation with function_call_output and NO response.create.
+            let ack = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let ack_json: Value = serde_json::from_str(&ack).unwrap();
+            assert_eq!(ack_json["type"], "conversation.item.create");
+            assert_eq!(ack_json["item"]["type"], "function_call_output");
+            assert_eq!(ack_json["item"]["call_id"], "fc_spurious_end");
+
+            // Turn 2: silent (all-zero PCM only) conversation_end(done) MUST pass through intact.
+            send_grok_frames(
+                &mut ws,
+                &[
+                    json!({"type": "response.created", "response": {"id": "r_silent_end"}}),
+                    json!({"type": "response.output_audio.delta", "response_id": "r_silent_end", "delta": zero_pcm}),
+                    json!({
+                        "type": "response.function_call_arguments.done",
+                        "response_id": "r_silent_end",
+                        "call_id": "fc_real_bye",
+                        "name": "conversation_end",
+                        "arguments": "{\"reason\":\"done\"}"
+                    }),
+                    json!({"type": "response.done", "response": {"id": "r_silent_end", "status": "completed", "output": [{"type": "function_call"}]}}),
+                ],
+            )
+            .await;
+            // Ensure no unexpected response.create arrived between Turn 1 ack and close.
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Ok(txt) = msg.into_text()
+                    && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                {
+                    assert_ne!(
+                        val["type"], "response.create",
+                        "spurious conversation_end ack must not trigger response.create"
+                    );
+                }
+            }
+        });
+
+        let session = connect_grok_loopback(addr).await;
+        assert!(matches!(next_ev(&session).await, VoiceEvent::AudioPcm24k(_)));
+        assert!(matches!(next_ev(&session).await, VoiceEvent::OutputTranscript(t) if t == "Пять."));
+        assert!(
+            matches!(next_ev(&session).await, VoiceEvent::TurnComplete),
+            "Turn 1 must complete cleanly without emitting spurious conversation_end"
+        );
+
+        // Turn 2: zero-PCM audio still allows silent conversation_end through.
+        assert!(matches!(next_ev(&session).await, VoiceEvent::AudioPcm24k(_)));
+        match next_ev(&session).await {
+            VoiceEvent::ToolCall { call_id, name, arguments } => {
+                assert_eq!(call_id, "fc_real_bye");
+                assert_eq!(name, "conversation_end");
+                assert_eq!(arguments["reason"], "done");
+            }
+            other => panic!("expected silent conversation_end ToolCall, got {other:?}"),
         }
         session.close().await.unwrap();
         server.await.unwrap();
