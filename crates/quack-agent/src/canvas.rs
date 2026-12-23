@@ -1214,7 +1214,7 @@ impl CanvasSessionSnapshot {
             let quiz_hint = match self.payload.as_ref() {
                 Some(FastPackPayload::ChoiceQuiz(q)) => q
                     .rounds
-                    .get(self.round_index)
+                    .get(self.round_index as usize)
                     .map(|r| r.hint.trim())
                     .filter(|s| !s.is_empty()),
                 _ => None,
