@@ -14,6 +14,76 @@ use uuid::Uuid;
 
 pub const VOICE_CLAIM_TTL: Duration = Duration::from_secs(6);
 const MAX_RECENTLY_CLOSED_TURNS: usize = 32;
+pub const WAKE_BID_WINDOW_MS: u64 = 1_500;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerWakeBid {
+    pub bid_id: String,
+    pub device_id: String,
+    pub detected_at_unix_ms: u64,
+    pub score: f32,
+    pub margin: f32,
+    pub pre_agc_rms_dbfs: f32,
+    pub snr_db: f32,
+}
+
+impl PeerWakeBid {
+    pub fn new(device_id: String, score: f32, margin: f32, pre_agc_rms_dbfs: f32, snr_db: f32) -> Self {
+        Self {
+            bid_id: Uuid::new_v4().to_string(),
+            device_id,
+            detected_at_unix_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+            score,
+            margin,
+            pre_agc_rms_dbfs,
+            snr_db,
+        }
+    }
+
+    pub(crate) fn valid_for(&self, device_id: &str) -> bool {
+        self.device_id == device_id && !device_id.is_empty()
+            && (1..=64).contains(&self.bid_id.len())
+            && self.bid_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && [self.score, self.margin, self.pre_agc_rms_dbfs, self.snr_db].iter().all(|v| v.is_finite())
+    }
+
+    fn proximity(&self) -> f32 {
+        0.6 * self.snr_db.clamp(-10.0, 40.0)
+            + 25.0 * self.margin.clamp(0.0, 1.5)
+            + 0.4 * (self.pre_agc_rms_dbfs + 60.0).clamp(0.0, 60.0)
+    }
+
+    fn competes(&self, other: &Self) -> bool {
+        self.detected_at_unix_ms.abs_diff(other.detected_at_unix_ms) <= WAKE_BID_WINDOW_MS
+    }
+
+    fn beats(&self, other: &Self) -> bool {
+        self.proximity() > other.proximity()
+            || (self.proximity() == other.proximity() && self.device_id < other.device_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeBidDecision {
+    AcceptPeer,
+    LocalWins,
+    LocalBusy,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerWakeBidDecision {
+    pub decision: WakeBidDecision,
+    pub winner_device_id: String,
+    pub local_bid: Option<PeerWakeBid>,
+}
+
+struct DisplayLease {
+    device_id: String,
+    bid_id: String,
+    until: Instant,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +139,10 @@ struct RoomState {
     phase: WakePhaseSnapshot,
     starting_local: bool,
     peer: Option<PeerTurn>,
+    local_bid: Option<(PeerWakeBid, Instant)>,
+    display: Option<DisplayLease>,
+    // A request can reach this display before its detector publishes the same wake.
+    pending_bid: Option<(PeerWakeBid, Instant)>,
     // A Stop can overtake Acquire on the LAN. Fence recently closed turns through
     // the retry window, including Stop for an acquisition still in flight.
     closed: VecDeque<PeerTurn>,
@@ -90,6 +164,15 @@ impl RoomState {
     }
 
     fn expire(&mut self, now: Instant) {
+        if self.display.as_ref().is_some_and(|lease| lease.until <= now) {
+            self.display = None;
+        }
+        if self.pending_bid.as_ref().is_some_and(|(_, until)| *until < now) {
+            self.pending_bid = None;
+        }
+        if self.local_bid.as_ref().is_some_and(|(_, until)| *until < now) {
+            self.local_bid = None;
+        }
         while self.closed.front().is_some_and(|turn| turn.until <= now) {
             self.closed.pop_front();
         }
@@ -97,6 +180,21 @@ impl RoomState {
             let expired = self.peer.take().expect("checked active peer");
             self.close(&expired.device, expired.id, now);
         }
+    }
+
+    fn yield_to(&mut self, device_id: &str, bid_id: &str, now: Instant) {
+        if self.display.as_ref().is_some_and(|d| d.device_id == device_id && d.bid_id == bid_id) {
+            return;
+        }
+        self.display = Some(DisplayLease {
+            device_id: device_id.to_owned(),
+            bid_id: bid_id.to_owned(),
+            until: now + VOICE_CLAIM_TTL,
+        });
+    }
+
+    fn busy(&self) -> bool {
+        self.starting_local || self.phase.is_voice_active() || self.peer.is_some()
     }
 
     fn apply_claim_at(
@@ -125,6 +223,7 @@ impl RoomState {
             return owns;
         }
         if action != VoiceClaimAction::Acquire
+            || self.display.is_some()
             || self.starting_local
             || self.phase.is_voice_active()
             || self.closed.iter().any(|turn| turn.matches(device, id))
@@ -161,10 +260,112 @@ impl Drop for LocalVoiceAdmission<'_> {
 }
 
 impl WakeArbitrationTracker {
+    /// Register before dispatching requests. A previously granted lease fences late detections.
+    pub fn register_local_bid(&self, bid: &PeerWakeBid) -> bool {
+        let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        room.expire(now);
+        if room.busy() || room.display.is_some() || !bid.valid_for(&bid.device_id) {
+            return false;
+        }
+        room.local_bid = Some((bid.clone(), now + Duration::from_millis(WAKE_BID_WINDOW_MS)));
+        if let Some((peer, _)) = room.pending_bid.take()
+            && peer.competes(bid) && peer.beats(bid)
+        {
+            room.yield_to(&peer.device_id, &peer.bid_id, now);
+            return false;
+        }
+        true
+    }
+
+    /// The transport binds the bid to its authenticated same-home unit before admission.
+    pub fn decide_peer_wake(&self, local_id: &str, peer: &PeerWakeBid) -> PeerWakeBidDecision {
+        let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        room.expire(now);
+        let local_bid = room.local_bid.as_ref().map(|(bid, _)| bid.clone());
+        let decision = if room.busy() {
+            WakeBidDecision::LocalBusy
+        } else if local_bid.as_ref().is_some_and(|local| local.competes(peer) && local.beats(peer)) {
+            WakeBidDecision::LocalWins
+        } else {
+            // Non-overlapping detections are independent. Never suppress a different local turn.
+            if local_bid.as_ref().is_some_and(|local| local.competes(peer)) {
+                room.yield_to(&peer.device_id, &peer.bid_id, now);
+            } else if room.pending_bid.as_ref().is_none_or(|(other, _)| {
+                !other.competes(peer) || peer.beats(other)
+            }) {
+                room.pending_bid = Some((peer.clone(), now + Duration::from_millis(WAKE_BID_WINDOW_MS)));
+            }
+            WakeBidDecision::AcceptPeer
+        };
+        PeerWakeBidDecision {
+            decision,
+            winner_device_id: if decision == WakeBidDecision::AcceptPeer {
+                peer.device_id.clone()
+            } else {
+                local_id.to_owned()
+            },
+            local_bid,
+        }
+    }
+
+    /// Ignore delayed replies from previous elections. A busy peer may have started
+    /// from a tap and have no acoustic bid, so use our request ID for its lease.
+    pub(crate) fn apply_peer_decision(
+        &self,
+        local: &PeerWakeBid,
+        peer_id: &str,
+        reply: &PeerWakeBidDecision,
+    ) {
+        if reply.winner_device_id != peer_id {
+            return;
+        }
+        let bid_id = match reply.decision {
+            WakeBidDecision::AcceptPeer => return,
+            WakeBidDecision::LocalBusy => &local.bid_id,
+            WakeBidDecision::LocalWins => {
+                let Some(winner) = reply.local_bid.as_ref().filter(|bid| {
+                    bid.valid_for(peer_id) && bid.competes(local) && bid.beats(local)
+                }) else {
+                    return;
+                };
+                &winner.bid_id
+            }
+        };
+        let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        room.expire(now);
+        if room.local_bid.as_ref().is_some_and(|(bid, _)| bid == local) {
+            room.yield_to(peer_id, bid_id, now);
+        }
+    }
+
+    pub(crate) fn local_bid_won(&self, local: &PeerWakeBid) -> bool {
+        let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        room.expire(Instant::now());
+        !room.busy() && room.display.is_none()
+            && room.local_bid.as_ref().is_some_and(|(bid, _)| bid == local)
+    }
+
+    pub fn release_peer_wake(&self, device_id: &str, bid_id: &str) -> bool {
+        let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        room.expire(Instant::now());
+        if room.pending_bid.as_ref().is_some_and(|(p, _)| p.device_id == device_id && p.bid_id == bid_id) {
+            room.pending_bid = None;
+            return true;
+        }
+        if room.display.as_ref().is_some_and(|d| d.device_id == device_id && d.bid_id == bid_id) {
+            room.display = None;
+            return true;
+        }
+        false
+    }
+
     pub fn try_begin_local(&self) -> Option<LocalVoiceAdmission<'_>> {
         let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
         room.expire(Instant::now());
-        if room.peer.is_some() || room.starting_local {
+        if room.peer.is_some() || room.starting_local || room.display.is_some() {
             return None;
         }
         room.starting_local = true;
@@ -228,6 +429,90 @@ pub struct MobileSyncBundle {
 mod tests {
     use super::*;
     use VoiceClaimAction::*;
+
+    fn election_pair(kitchen: &PeerWakeBid, office: &PeerWakeBid, winner: &str) {
+        let a = WakeArbitrationTracker::default();
+        let b = WakeArbitrationTracker::default();
+        assert!(a.register_local_bid(kitchen));
+        assert!(b.register_local_bid(office));
+        let at_a = a.decide_peer_wake(&kitchen.device_id, office);
+        let at_b = b.decide_peer_wake(&office.device_id, kitchen);
+        assert_eq!(at_a.winner_device_id, winner);
+        assert_eq!(at_b.winner_device_id, winner);
+        a.apply_peer_decision(kitchen, &office.device_id, &at_b);
+        b.apply_peer_decision(office, &kitchen.device_id, &at_a);
+        assert_eq!(a.local_bid_won(kitchen), winner == kitchen.device_id);
+        assert_eq!(b.local_bid_won(office), winner == office.device_id);
+        assert_ne!(a.try_begin_local().is_some(), b.try_begin_local().is_some());
+    }
+
+    #[test]
+    fn proximity_and_exact_ties_agree_in_both_directions() {
+        let kitchen = PeerWakeBid::new("kitchen".into(), 0.7, 0.6, -22.0, 26.0);
+        let mut office = PeerWakeBid::new("office".into(), 0.9, 0.3, -47.0, 8.0);
+        office.detected_at_unix_ms = kitchen.detected_at_unix_ms + WAKE_BID_WINDOW_MS;
+        election_pair(&kitchen, &office, "kitchen");
+        election_pair(&office, &kitchen, "kitchen");
+        office.pre_agc_rms_dbfs = kitchen.pre_agc_rms_dbfs;
+        office.margin = kitchen.margin;
+        office.snr_db = kitchen.snr_db;
+        election_pair(&kitchen, &office, "kitchen");
+        office.device_id = "den".into();
+        election_pair(&kitchen, &office, "den");
+    }
+
+    #[test]
+    fn independent_bids_and_busy_phases_preserve_admission() {
+        let room = WakeArbitrationTracker::default();
+        let local = PeerWakeBid::new("office".into(), 0.8, 0.3, -47.0, 8.0);
+        let mut peer = PeerWakeBid::new("kitchen".into(), 0.7, 0.6, -22.0, 26.0);
+        peer.detected_at_unix_ms = local.detected_at_unix_ms + WAKE_BID_WINDOW_MS + 1;
+        assert!(room.register_local_bid(&local));
+        assert_eq!(room.decide_peer_wake("office", &peer).decision, WakeBidDecision::AcceptPeer);
+        assert!(room.try_begin_local().is_some());
+        for phase in [WakePhaseSnapshot::Listening, WakePhaseSnapshot::Thinking, WakePhaseSnapshot::Speaking] {
+            room.set_phase(phase);
+            let result = room.decide_peer_wake("office", &peer);
+            assert_eq!(result.decision, WakeBidDecision::LocalBusy);
+            assert_eq!(result.winner_device_id, "office");
+            let sender = WakeArbitrationTracker::default();
+            assert!(sender.register_local_bid(&peer));
+            sender.apply_peer_decision(&peer, "office", &result);
+            assert!(sender.try_begin_local().is_none());
+        }
+    }
+
+    #[test]
+    fn early_peer_bid_does_not_override_a_stronger_or_unrelated_local_wake() {
+        let room = WakeArbitrationTracker::default();
+        let local = PeerWakeBid::new("kitchen".into(), 0.7, 0.6, -22.0, 26.0);
+        let peer = PeerWakeBid::new("office".into(), 0.8, 0.3, -47.0, 8.0);
+        room.decide_peer_wake("kitchen", &peer);
+        assert!(room.register_local_bid(&local));
+        assert_eq!(room.decide_peer_wake("kitchen", &peer).decision, WakeBidDecision::LocalWins);
+        let other = WakeArbitrationTracker::default();
+        other.decide_peer_wake("office", &local);
+        let mut later = peer;
+        later.detected_at_unix_ms = local.detected_at_unix_ms + WAKE_BID_WINDOW_MS + 1;
+        assert!(other.register_local_bid(&later));
+    }
+
+    #[test]
+    fn display_lease_expires_or_releases_only_for_the_matching_bid() {
+        let room = WakeArbitrationTracker::default();
+        let peer = PeerWakeBid::new("kitchen".into(), 0.7, 0.6, -22.0, 26.0);
+        let local = PeerWakeBid::new("office".into(), 0.8, 0.3, -47.0, 8.0);
+        room.decide_peer_wake("office", &peer);
+        assert!(!room.register_local_bid(&local));
+        assert!(!room.release_peer_wake("kitchen", "old"));
+        assert!(room.try_begin_local().is_none());
+        assert!(!room.apply_claim("phone", Uuid::new_v4(), Acquire));
+        assert!(room.release_peer_wake("kitchen", &peer.bid_id));
+        assert!(room.try_begin_local().is_some());
+        room.decide_peer_wake("office", &peer);
+        room.state.lock().unwrap().expire(Instant::now() + VOICE_CLAIM_TTL);
+        assert!(room.try_begin_local().is_some());
+    }
 
     #[test]
     fn voice_claim_expiration_and_reordered_messages_keep_the_room_available() {

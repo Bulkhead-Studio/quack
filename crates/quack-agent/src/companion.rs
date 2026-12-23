@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, oneshot};
 
 use crate::backup::{
     self, BackupOptions, BackupStatus, ExportedBackup, MAX_BACKUP_ARCHIVE_BYTES,
@@ -49,6 +49,7 @@ use crate::home_ha::{
     exchange_ha_oauth_code, load_stored_ha_auth, lock_ha_auth_file, refresh_ha_oauth_token,
     refresh_ha_oauth_token_sync, revoke_ha_oauth_token, verify_ha_token,
 };
+use crate::mobile_priority::{PeerWakeBid, WAKE_BID_WINDOW_MS};
 use crate::music::{
     AccountLinkChallenge, AuthMethod, MusicAccount, MusicProviderKind, OAuthRefreshConfig,
     build_spotify_pkce_url, generate_pkce_verifier, pkce_s256_challenge,
@@ -59,7 +60,7 @@ use crate::screensaver::{
     FOCAL_SOURCE_VISION_ATTENTION, FOCAL_SOURCE_VISION_DEFAULT, FOCAL_SOURCE_VISION_FACE,
     LocalPhotoMeta, PhotoFocalUpdate, QR_LINK_MAX_BODY_BYTES, QR_LINK_PATH, handle_qr_link,
     is_client_authoritative_focal_source, local_folder_photo_guid, parse_focal_header,
-    process_and_strip_photo, sanitize_focal_coord, sanitize_focal_source,
+    process_and_strip_photo, sanitize_coarse_location, sanitize_focal_coord, sanitize_focal_source,
 };
 use crate::state::{
     FocusMode, LocaleConfig, MAX_SPOKEN_LANGUAGES, normalize_lang_list, normalize_lang_tag,
@@ -79,6 +80,8 @@ const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const UPLOAD_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKUP_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_CONNS: usize = 24;
+const MAX_SSE_CONNS: usize = 6;
+const SSE_KEEPALIVE: Duration = Duration::from_secs(20);
 
 const QR_PAIR_TTL_SECS: u64 = 300;
 const TAP_PAIR_TTL_SECS: u64 = 120;
@@ -278,6 +281,10 @@ pub enum DeviceRole {
 pub struct PairedDeviceSummary {
     pub id: String,
     pub device_name: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub display_label: String,
     pub client_kind: String, // "web" | "ios"
     #[serde(default)]
     pub role: DeviceRole,
@@ -315,11 +322,44 @@ struct StoredSessionRecord {
     id: String,
     token_sha256: String,
     device_name: String,
+    #[serde(default)]
+    display_name: Option<String>,
     client_kind: String,
     #[serde(default)]
     role: DeviceRole,
     paired_at: u64,
     last_seen_at: u64,
+}
+
+impl StoredSessionRecord {
+    fn summary(&self) -> PairedDeviceSummary {
+        PairedDeviceSummary {
+            id: self.id.clone(),
+            device_name: self.device_name.clone(),
+            display_name: self.display_name.clone(),
+            display_label: self.display_name.as_ref().unwrap_or(&self.device_name).clone(),
+            client_kind: self.client_kind.clone(),
+            role: self.role,
+            paired_at: self.paired_at,
+            last_seen_at: self.last_seen_at,
+        }
+    }
+}
+
+fn printable_name(raw: &str, limit: usize) -> Option<String> {
+    if raw.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return None;
+    }
+    let name = sanitize_text(raw.trim(), limit).trim().to_owned();
+    (1..=limit).contains(&name.chars().count()).then_some(name)
+}
+
+fn pairing_display_name(payload: &Value) -> Result<Option<String>, HttpResponse> {
+    match payload.get("display_name") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_str().and_then(|s| printable_name(s, 40)).map(Some)
+            .ok_or_else(|| HttpResponse::json("400 Bad Request", json!({"error": "invalid display name"}))),
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -337,6 +377,7 @@ struct QrPairingState {
 #[derive(Debug, Clone)]
 struct PendingTapInternal {
     request_id: String,
+    display_name: Option<String>,
     device_name: String,
     client_kind: String,
     languages: Vec<String>,
@@ -394,6 +435,13 @@ struct CompanionPhotoManifestEntry {
     filename: String,
     sha256: String,
     uploaded_at: u64,
+    // Derived from sidecars at read time. Do not cache stale captions on disk.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    location_label: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    city: Option<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    country: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focal_x: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -423,7 +471,26 @@ struct CachedEndpointProbe {
     probing: bool,
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct CompanionLiveEvent {
+    revision: u64,
+    volume: u8,
+    muted: bool,
+    brightness: u8,
+    updated_at_unix: u64,
+}
+
+impl CompanionLiveEvent {
+    fn frame(self) -> String {
+        format!("event: settings\ndata: {}\n\n", json!(self))
+    }
+}
+
 struct CompanionState {
+    streams: Semaphore,
+    stream_started: tokio::sync::Notify,
+    events: broadcast::Sender<CompanionLiveEvent>,
+    latest: Mutex<Option<CompanionLiveEvent>>,
     runtime: Arc<QuackRuntime>,
     config: CompanionConfig,
     local_addr: SocketAddr,
@@ -469,6 +536,11 @@ pub struct CompanionServerHandle {
 }
 
 impl CompanionServerHandle {
+    /// Publish display-side controls immediately, including changes outside SettingsStore.
+    pub fn broadcast_controls_snapshot(&self, volume: u8, muted: bool, brightness: u8) {
+        self.state.controls_snapshot(Some((volume, muted, brightness)));
+    }
+
     pub async fn sync_home_assistant_flock(&self) {
         sync_ha_flock(&self.state).await;
         sync_ai_auth_flock(&self.state).await;
@@ -622,6 +694,10 @@ pub async fn start_companion_server(
 
     let loaded_sessions = load_sessions(&sessions_path)?;
     let state = Arc::new(CompanionState {
+        streams: Semaphore::new(MAX_SSE_CONNS),
+        stream_started: tokio::sync::Notify::new(),
+        events: broadcast::channel(64).0,
+        latest: Mutex::new(None),
         runtime,
         config,
         local_addr,
@@ -681,8 +757,16 @@ pub async fn start_companion_server(
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
     tokio::spawn(async move {
+        // SettingsStore has no observer. Catch external patches once per server while
+        // subscribed. Companion writes and physical controls publish synchronously.
+        let mut refresh = tokio::time::interval(Duration::from_millis(50));
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = srv_state.stream_started.notified() => {}
+                _ = refresh.tick(), if srv_state.events.receiver_count() != 0 => {
+                    srv_state.controls_snapshot(None);
+                }
                 _ = &mut shutdown_rx => {
                     break;
                 }
@@ -705,8 +789,7 @@ pub async fn start_companion_server(
                     };
                     let conn_state = Arc::clone(&srv_state);
                     tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = handle_connection(conn_state, stream, peer).await;
+                        let _ = handle_connection(conn_state, stream, peer, permit).await;
                     });
                 }
             }
@@ -721,6 +804,25 @@ pub async fn start_companion_server(
 }
 
 impl CompanionState {
+    fn controls_snapshot(&self, controls: Option<(u8, bool, u8)>) {
+        let mut latest = self.latest.lock().unwrap();
+        let settings = self.runtime.ctx.settings.get();
+        if controls.is_none() && latest.is_some_and(|e| e.revision == settings.revision) {
+            return;
+        }
+        let (volume, muted, brightness) =
+            controls.unwrap_or((settings.volume, settings.muted, settings.brightness));
+        let event = CompanionLiveEvent {
+            revision: settings.revision,
+            volume,
+            muted,
+            brightness,
+            updated_at_unix: now_epoch_u64(),
+        };
+        *latest = Some(event);
+        let _ = self.events.send(event);
+    }
+
     fn mark_ui_dirty(&self) {
         if let Some(flag) = &self.config.ui_dirty {
             flag.store(true, Ordering::SeqCst);
@@ -841,14 +943,7 @@ impl CompanionState {
             .lock()
             .unwrap()
             .iter()
-            .map(|s| PairedDeviceSummary {
-                id: s.id.clone(),
-                device_name: s.device_name.clone(),
-                client_kind: s.client_kind.clone(),
-                role: s.role,
-                paired_at: s.paired_at,
-                last_seen_at: s.last_seen_at,
-            })
+            .map(StoredSessionRecord::summary)
             .collect()
     }
 
@@ -922,14 +1017,7 @@ impl CompanionState {
             }
         }
         guard[pos].role = role;
-        let summary = PairedDeviceSummary {
-            id: guard[pos].id.clone(),
-            device_name: guard[pos].device_name.clone(),
-            client_kind: guard[pos].client_kind.clone(),
-            role: guard[pos].role,
-            paired_at: guard[pos].paired_at,
-            last_seen_at: guard[pos].last_seen_at,
-        };
+        let summary = guard[pos].summary();
         save_sessions(&self.sessions_path, &guard)?;
         Ok(Ok(Some(summary)))
     }
@@ -959,7 +1047,12 @@ impl CompanionState {
         );
     }
 
-    fn mint_session(&self, device_name: &str, client_kind: &str) -> Result<(String, PairedDeviceSummary), String> {
+    fn mint_session(
+        &self,
+        device_name: &str,
+        client_kind: &str,
+        display_name: Option<String>,
+    ) -> Result<(String, PairedDeviceSummary), String> {
         let raw_token = csprng_hex(32)?;
         let token_hash = sha256_hex(raw_token.as_bytes());
         let now = now_epoch_u64();
@@ -982,27 +1075,22 @@ impl CompanionState {
             DeviceRole::Owner
         };
         let record = StoredSessionRecord {
-            id: id.clone(),
+            id,
             token_sha256: token_hash,
-            device_name: device_name.clone(),
-            client_kind: client_kind.clone(),
+            device_name,
+            display_name,
+            client_kind,
             role,
             paired_at: now,
             last_seen_at: now,
         };
+        let summary = record.summary();
         guard.push(record);
-        save_sessions(&self.sessions_path, &guard)?;
-        Ok((
-            raw_token,
-            PairedDeviceSummary {
-                id,
-                device_name,
-                client_kind,
-                role,
-                paired_at: now,
-                last_seen_at: now,
-            },
-        ))
+        if let Err(err) = save_sessions(&self.sessions_path, &guard) {
+            guard.pop();
+            return Err(err);
+        }
+        Ok((raw_token, summary))
     }
 
     fn authenticate_token(&self, token: &str) -> Option<AuthenticatedDevice> {
@@ -1192,10 +1280,60 @@ async fn write_read_request_error(
     res
 }
 
+async fn stream_settings(
+    state: &CompanionState,
+    mut stream: TcpStream,
+    device_id: &str,
+    request_permit: tokio::sync::OwnedSemaphorePermit,
+) -> std::io::Result<()> {
+    let Ok(_permit) = state.streams.try_acquire() else {
+        return write_json_error(&mut stream, "429 Too Many Requests", "stream limit reached", true).await;
+    };
+    drop(request_permit);
+    stream.set_nodelay(true)?;
+    let mut frame = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\
+         X-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+    );
+    // Subscribe under the snapshot lock so no older frame can follow the initial one.
+    state.controls_snapshot(None);
+    let (mut rx, initial) = {
+        let latest = state.latest.lock().unwrap();
+        (state.events.subscribe(), latest.expect("initialized snapshot"))
+    };
+    state.stream_started.notify_one();
+    frame.push_str(&initial.frame());
+    let mut byte = [0u8; 1];
+    loop {
+        if !state.running.load(Ordering::SeqCst)
+            || !state.sessions.lock().unwrap().iter().any(|s| s.id == device_id)
+        {
+            return Ok(());
+        }
+        tokio::time::timeout(DEFAULT_IO_TIMEOUT, stream.write_all(frame.as_bytes()))
+            .await.map_err(|_| std::io::ErrorKind::TimedOut)??;
+        frame = tokio::select! {
+            _ = stream.read(&mut byte) => return Ok(()),
+            _ = tokio::time::sleep(SSE_KEEPALIVE) => ": keepalive\n\n".to_owned(),
+            result = rx.recv() => match result {
+                Ok(event) => event.frame(),
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let latest = state.latest.lock().unwrap();
+                    rx = state.events.subscribe();
+                    latest.expect("initialized snapshot").frame()
+                }
+            }
+        };
+    }
+}
+
 async fn handle_connection(
     state: Arc<CompanionState>,
     stream: TcpStream,
     peer: SocketAddr,
+    request_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let head = match read_http_head(&mut reader).await {
@@ -1260,6 +1398,7 @@ async fn handle_connection(
             | ("GET", "/api/link/photo")
             | ("POST", "/api/link/note")
             | ("POST", "/api/link/focus")
+            | ("POST", "/api/link/wake-bid")
             | ("POST", "/api/link/media-transfer")
             | ("POST", "/api/link/ha")
             | ("POST", "/api/link/ai-auth")
@@ -1290,7 +1429,7 @@ async fn handle_connection(
                 let mut stream = reader.into_inner();
                 return write_json_error(&mut stream, "403 Forbidden", "secure same-home link required", true).await;
             }
-            if head.path == "/api/link/youtube-policy"
+            if matches!(head.path.as_str(), "/api/link/youtube-policy" | "/api/link/wake-bid")
                 && !authenticated_peer
                     .as_ref()
                     .is_some_and(|linked| linked.scope == LinkScope::SameHome)
@@ -1299,7 +1438,7 @@ async fn handle_connection(
                 return write_json_error(
                     &mut stream,
                     "403 Forbidden",
-                    "youtube policy sync requires same_home scope",
+                    "same_home scope required",
                     true,
                 )
                 .await;
@@ -1349,6 +1488,13 @@ async fn handle_connection(
                 )
                 .await;
             };
+            if head.method == "GET" && head.path == "/api/state/stream" {
+                let mut stream = reader.into_inner();
+                if head.chunked || head.content_length.unwrap_or(0) != 0 {
+                    return write_json_error(&mut stream, "400 Bad Request", "unexpected body", true).await;
+                }
+                return stream_settings(&state, stream, &dev.id, request_permit).await;
+            }
             if is_owner_only_route(&head.method, &head.path) && dev.role != DeviceRole::Owner {
                 let mut stream = reader.into_inner();
                 return write_json_error(
@@ -1540,6 +1686,8 @@ async fn read_http_body(
         MAX_BACKUP_RESTORE_BODY
     } else if is_photo_upload {
         MAX_UPLOAD_BODY
+    } else if head.path == "/api/link/wake-bid" {
+        4096
     } else if head.path == QR_LINK_PATH {
         QR_LINK_MAX_BODY_BYTES
     } else {
@@ -1916,6 +2064,8 @@ async fn dispatch_request(
                 "capabilities": {
                     "photos": true,
                     "photo_focal": true,
+                    "state_stream": true,
+                    "photo_metadata": true,
                     "oauth": true,
                     "tools": true,
                     "backup": true,
@@ -1988,6 +2138,27 @@ async fn dispatch_request(
             };
             return handle_link_note(state, req, &auth_peer);
         }
+        ("POST", "/api/link/wake-bid") => {
+            let Some(linked) = authenticate_peer_bearer(state, req) else {
+                return HttpResponse::json("401 Unauthorized", json!({"error": "peer authentication required"}));
+            };
+            let Ok(bid) = serde_json::from_slice::<PeerWakeBid>(&req.body) else {
+                return HttpResponse::json("400 Bad Request", json!({"error": "invalid wake bid"}));
+            };
+            let ctx = &state.runtime.ctx;
+            let local = ctx.family_link.unit_id();
+            if linked.scope != LinkScope::SameHome || linked.unit_id != bid.device_id || local == bid.device_id {
+                return HttpResponse::json("403 Forbidden", json!({"error": "same-home unit required"}));
+            }
+            let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+            if !bid.valid_for(&linked.unit_id) || now.abs_diff(bid.detected_at_unix_ms) > WAKE_BID_WINDOW_MS {
+                return HttpResponse::json("400 Bad Request", json!({"error": "invalid or stale wake bid"}));
+            }
+            let reply = ctx.wake_arbitration.decide_peer_wake(&local, &bid);
+            let accepted = reply.winner_device_id == bid.device_id;
+            log::info!(event = "peer_wake_bid", accepted; "decided display wake bid");
+            return HttpResponse::json("200 OK", json!(reply));
+        }
         ("POST", "/api/link/focus") => {
             let Some(auth_peer) = authenticate_peer_bearer(state, req) else {
                 return HttpResponse::json(
@@ -2050,7 +2221,9 @@ async fn dispatch_request(
         ("GET", "/api/state") => handle_get_state(state, &device).await,
         ("POST", "/api/voice/claim") => handle_voice_claim(state, req, &device),
         ("GET", "/api/mobile/sync-bundle") => handle_mobile_sync_bundle(state),
-        ("POST", "/api/tool") => handle_post_tool(state, req, &device).await,
+        ("POST", "/api/tool" | "/api/settings" | "/api/volume" | "/api/brightness") => {
+            handle_post_tool(state, req, &device).await
+        }
         ("GET", "/api/family/events") => handle_family_events_list(state),
         ("POST", "/api/family/events") => handle_family_events_add(state, req),
         ("DELETE", "/api/family/events") => handle_family_events_delete(state, req),
@@ -2087,6 +2260,7 @@ async fn dispatch_request(
             let devices = state.paired_device_summaries();
             HttpResponse::json("200 OK", json!({ "devices": devices }))
         }
+        ("POST", "/api/pair/devices/name") => handle_pair_device_name(state, req, &device),
         ("POST", "/api/pair/devices/role") => handle_pair_device_role(state, req),
         ("DELETE", "/api/pair/devices") => {
             let params = parse_query(&req.query);
@@ -2171,6 +2345,7 @@ async fn dispatch_request(
         ("GET", "/api/photos/synced") => handle_photos_synced(state, req).await,
         ("GET", "/api/photos/thumb") => handle_photos_thumb(state, req).await,
         ("POST", "/api/photos/upload") => handle_photos_upload(state, req).await,
+        ("POST", "/api/photos/metadata") => handle_photos_metadata(state, req).await,
         ("POST", "/api/photos/focal") => handle_photos_focal(state, req).await,
         ("DELETE", "/api/photos/upload") => handle_photos_delete(state, req).await,
         ("GET", "/api/auth/status") => {
@@ -2370,6 +2545,10 @@ async fn handle_pair_claim(
             .and_then(Value::as_str)
             .unwrap_or("web")
     };
+    let display_name = match pairing_display_name(&payload) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
     let languages = extract_pairing_languages(&payload, &req.headers);
     let time_zone = extract_pairing_time_zone(&payload);
 
@@ -2396,7 +2575,7 @@ async fn handle_pair_claim(
         return HttpResponse::json("401 Unauthorized", json!({ "error": "invalid or expired pairing code" }));
     }
 
-    let (token, device) = match state.mint_session(device_name, client_kind) {
+    let (token, device) = match state.mint_session(device_name, client_kind, display_name) {
         Ok(res) => res,
         Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
     };
@@ -2470,6 +2649,10 @@ async fn handle_pair_request(
     } else {
         "web".to_string()
     };
+    let display_name = match pairing_display_name(&payload) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
     let languages = extract_pairing_languages(&payload, &req.headers);
     let time_zone = extract_pairing_time_zone(&payload);
 
@@ -2500,6 +2683,7 @@ async fn handle_pair_request(
             );
         }
         *guard = Some(PendingTapInternal {
+            display_name,
             request_id: request_id.clone(),
             device_name,
             client_kind,
@@ -2552,6 +2736,7 @@ async fn handle_pair_status(
         Denied,
         Pending(u64),
         Approved {
+            display_name: Option<String>,
             device_name: String,
             client_kind: String,
             languages: Vec<String>,
@@ -2576,6 +2761,7 @@ async fn handle_pair_status(
                     PollOutcome::Denied
                 } else if entry.approved {
                     let info = PollOutcome::Approved {
+                        display_name: entry.display_name.clone(),
                         device_name: entry.device_name.clone(),
                         client_kind: entry.client_kind.clone(),
                         languages: entry.languages.clone(),
@@ -2607,6 +2793,7 @@ async fn handle_pair_status(
             HttpResponse::json("200 OK", json!({ "status": "pending", "expires_at": expires_at }))
         }
         PollOutcome::Approved {
+            display_name,
             device_name,
             client_kind,
             mut languages,
@@ -2614,7 +2801,7 @@ async fn handle_pair_status(
         } => {
             let ios_native = is_ios_native(&req.headers);
             let effective_kind = if ios_native { "ios" } else { client_kind.as_str() };
-            let (token, device) = match state.mint_session(&device_name, effective_kind) {
+            let (token, device) = match state.mint_session(&device_name, effective_kind, display_name) {
                 Ok(r) => r,
                 Err(e) => return HttpResponse::json("500 Internal Server Error", json!({ "error": e })),
             };
@@ -2790,6 +2977,7 @@ async fn handle_get_state(
         build_ha_status_redacted(state)
     };
     let paired_devices = state.paired_device_summaries();
+    let current = paired_devices.iter().find(|d| d.id == device.id);
     let fl = &state.runtime.ctx.family_link;
     let today = Local::now().date_naive();
     let now_unix = now_epoch_u64();
@@ -2821,6 +3009,8 @@ async fn handle_get_state(
             "current_device": {
                 "id": device.id,
                 "device_name": device.device_name,
+                "display_name": current.and_then(|d| d.display_name.as_deref()),
+                "display_label": current.map(|d| d.display_label.as_str()).unwrap_or(&device.device_name),
                 "role": device.role,
             },
             "paired_devices": paired_devices,
@@ -2986,6 +3176,27 @@ async fn handle_post_tool(
     let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
     };
+    let payload = match req.path.as_str() {
+        "/api/settings" if payload.is_object() => json!({"tool": "settings.patch", "args": payload}),
+        "/api/settings" => return HttpResponse::json("400 Bad Request", json!({"error": "invalid settings"})),
+        "/api/volume" | "/api/brightness" => {
+            let field = req.path.trim_start_matches("/api/");
+            let mut args = json!({});
+            if let Some(value) = payload.get(field).and_then(Value::as_u64).filter(|v| *v <= 100) {
+                args[field] = json!(value);
+            } else if payload.get(field).is_some() || field != "volume" || !payload["muted"].is_boolean() {
+                return HttpResponse::json("400 Bad Request", json!({"error": "invalid percentage"}));
+            }
+            if field == "volume" && let Some(muted) = payload.get("muted") {
+                if !muted.is_boolean() {
+                    return HttpResponse::json("400 Bad Request", json!({"error": "invalid muted"}));
+                }
+                args["muted"] = muted.clone();
+            }
+            json!({"tool": "settings.patch", "args": args})
+        }
+        _ => payload,
+    };
     let Some(tool_name) = payload.get("tool").and_then(Value::as_str) else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "missing tool field" }));
     };
@@ -3043,6 +3254,9 @@ async fn handle_post_tool(
         .invoke(CallerPrincipal::TouchUi, canonical_tool, args)
         .await;
     if res.ok {
+        if matches!(canonical_tool, "settings.patch" | "settings.undo" | "focus.set") {
+            state.controls_snapshot(None);
+        }
         if touches_voice_prefs {
             let unit_id = state.runtime.ctx.family_link.unit_id();
             {
@@ -3174,21 +3388,28 @@ async fn handle_photos_synced(state: &Arc<CompanionState>, req: &ParsedRequest) 
     match load_photo_manifest(&manifest_path, &album_id, &slug) {
         Ok(mut m) => {
             for entry in &mut m.assets {
-                if entry.focal_source.is_none()
-                    && is_valid_photo_filename(&entry.filename)
+                if is_valid_photo_filename(&entry.filename)
                     && let Some(meta_path) =
                         resolve_contained_album_file(&album_dir, &format!("{}.json", entry.filename))
                     && let Ok(raw) = std::fs::read_to_string(&meta_path)
                     && let Ok(meta) = serde_json::from_str::<LocalPhotoMeta>(&raw)
-                    && let (Some(fx), Some(fy)) = (
-                        meta.focal_x.and_then(sanitize_focal_coord),
-                        meta.focal_y.and_then(sanitize_focal_coord),
-                    )
                 {
-                    entry.focal_x = Some(fx);
-                    entry.focal_y = Some(fy);
-                    entry.focal_source = sanitize_focal_source(meta.focal_source.as_deref())
-                        .or_else(|| Some(FOCAL_SOURCE_MANUAL.to_string()));
+                    let coarse = |s: Option<&str>| s.map(sanitize_coarse_location).filter(|v| !v.is_empty());
+                    entry.city = coarse(meta.city.as_deref());
+                    entry.country = coarse(meta.country.as_deref());
+                    entry.location_label = coarse(meta.location_label.as_deref())
+                        .or_else(|| coarse(meta.location.as_deref()));
+                    if entry.focal_source.is_none()
+                        && let (Some(fx), Some(fy)) = (
+                            meta.focal_x.and_then(sanitize_focal_coord),
+                            meta.focal_y.and_then(sanitize_focal_coord),
+                        )
+                    {
+                        entry.focal_x = Some(fx);
+                        entry.focal_y = Some(fy);
+                        entry.focal_source = sanitize_focal_source(meta.focal_source.as_deref())
+                            .or_else(|| Some(FOCAL_SOURCE_SALIENCY.to_owned()));
+                    }
                 }
             }
             HttpResponse::json("200 OK", serde_json::to_value(m).unwrap())
@@ -3416,6 +3637,9 @@ async fn handle_photos_upload(state: &Arc<CompanionState>, req: &ParsedRequest) 
         filename: filename.clone(),
         sha256: processed.sha256.clone(),
         uploaded_at: now_epoch_u64(),
+        location_label: None,
+        city: None,
+        country: None,
         focal_x: Some(effective_focal_x),
         focal_y: Some(effective_focal_y),
         focal_source: Some(effective_focal_source.clone()),
@@ -3488,6 +3712,96 @@ struct FocalBackfillRequest {
 }
 
 const MAX_FOCAL_BACKFILL_BATCH: usize = 200;
+
+#[derive(Deserialize)]
+struct PhotoMetadataBatch {
+    album: String,
+    updates: Vec<PhotoMetadataUpdate>,
+}
+
+#[derive(Deserialize)]
+struct PhotoMetadataUpdate {
+    file: String,
+    city: Option<String>,
+    country: Option<String>,
+}
+
+async fn handle_photos_metadata(state: &CompanionState, req: &ParsedRequest) -> HttpResponse {
+    let Ok(batch) = serde_json::from_slice::<PhotoMetadataBatch>(&req.body) else {
+        return HttpResponse::json("400 Bad Request", json!({"error": "invalid metadata batch"}));
+    };
+    let Ok(slug) = validate_album_slug(&batch.album) else {
+        return HttpResponse::json("400 Bad Request", json!({"error": "invalid album"}));
+    };
+    if batch.updates.len() > MAX_FOCAL_BACKFILL_BATCH
+        || batch.updates.iter().any(|item| !is_valid_photo_filename(&item.file))
+    {
+        return HttpResponse::json("400 Bad Request", json!({"error": "invalid batch size or filename"}));
+    }
+    let album_id = format!("companion_{slug}");
+    let _guard = state.photos_lock.lock().await;
+    let Ok(dir) = canonical_album_dir(&state.photos_root, &slug, false) else {
+        return HttpResponse::json("400 Bad Request", json!({"error": "invalid album path"}));
+    };
+    let Some(path) = resolve_contained_album_file(&dir, "manifest.json") else {
+        return HttpResponse::json("404 Not Found", json!({"error": "album not found"}));
+    };
+    let Ok(manifest) = load_photo_manifest(&path, &album_id, &slug) else {
+        return HttpResponse::json("500 Internal Server Error", json!({"error": "invalid manifest"}));
+    };
+    let (mut updated, mut unchanged, mut skipped) = (0usize, 0usize, 0usize);
+    for item in batch.updates {
+        if !manifest.assets.iter().any(|a| a.filename == item.file)
+            || resolve_contained_album_file(&dir, &item.file).is_none()
+        {
+            skipped += 1;
+            continue;
+        }
+        let name = format!("{}.json", item.file);
+        let path = dir.join(&name);
+        // Preserve unknown fields and never replace a malformed or symlinked sidecar.
+        let mut meta = match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+            _ => {
+                let Some(Value::Object(meta)) = resolve_contained_album_file(&dir, &name)
+                    .and_then(|p| std::fs::read(p).ok())
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                else {
+                    skipped += 1;
+                    continue;
+                };
+                meta
+            }
+        };
+        let mut changed = false;
+        for (key, value) in [("city", item.city), ("country", item.country)] {
+            if let Some(place) = value.as_deref().map(sanitize_coarse_location)
+                && !place.is_empty()
+                && meta.get(key).and_then(Value::as_str) != Some(place.as_str())
+            {
+                meta.insert(key.into(), Value::String(place));
+                changed = true;
+            }
+        }
+        if !changed {
+            unchanged += 1;
+        } else if let Ok(bytes) = serde_json::to_vec_pretty(&meta)
+            && write_file_atomic_0600(&path, &bytes).is_ok()
+        {
+            updated += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    if updated > 0 {
+        state.mark_ui_dirty();
+    }
+    log::info!(event = "screensaver_photo_metadata_backfill", updated, unchanged, skipped;
+        "processed photo metadata");
+    HttpResponse::json("200 OK", json!({
+        "ok": true, "album_id": album_id, "updated": updated, "unchanged": unchanged, "skipped": skipped,
+    }))
+}
 
 async fn handle_photos_focal(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
     let payload: FocalBackfillRequest = match serde_json::from_slice(&req.body) {
@@ -8555,6 +8869,56 @@ struct PairDeviceRoleRequest {
     role: DeviceRole,
 }
 
+fn handle_pair_device_name(
+    state: &CompanionState,
+    req: &ParsedRequest,
+    caller: &AuthenticatedDevice,
+) -> HttpResponse {
+    let bad_request = || HttpResponse::json("400 Bad Request", json!({"error": "invalid name or id"}));
+    let Ok(payload) = serde_json::from_slice::<Value>(&req.body) else {
+        return bad_request();
+    };
+    let id = match payload.get("id") {
+        None => caller.id.as_str(),
+        Some(Value::String(id)) if !id.trim().is_empty() => id.trim(),
+        _ => return bad_request(),
+    };
+    let mut sessions = state.sessions.lock().unwrap();
+    let Some(current) = sessions.iter().find(|s| s.id == caller.id) else {
+        return HttpResponse::json("401 Unauthorized", json!({"error": "device revoked"}));
+    };
+    if current.role != DeviceRole::Owner && current.id != id {
+        return HttpResponse::json("403 Forbidden", json!({"error": "owner role required"}));
+    }
+    let Some(pos) = sessions.iter().position(|s| s.id == id) else {
+        return HttpResponse::json("404 Not Found", json!({"error": "device not found"}));
+    };
+    let mut updated = sessions[pos].clone();
+    if let Some(value) = payload.get("device_name") {
+        let Some(name) = value.as_str().and_then(|s| printable_name(s, 48)) else {
+            return bad_request();
+        };
+        updated.device_name = name;
+    } else if payload.get("display_name").is_none() {
+        return bad_request();
+    }
+    if payload.get("display_name").is_some() {
+        updated.display_name = match pairing_display_name(&payload) {
+            Ok(name) => name,
+            Err(response) => return response,
+        };
+    }
+    let previous = std::mem::replace(&mut sessions[pos], updated);
+    if save_sessions(&state.sessions_path, &sessions).is_err() {
+        sessions[pos] = previous;
+        return HttpResponse::json("500 Internal Server Error", json!({"error": "save failed"}));
+    }
+    let device = sessions[pos].summary();
+    drop(sessions);
+    state.mark_ui_dirty();
+    HttpResponse::json("200 OK", json!({"updated": true, "device": device}))
+}
+
 fn handle_pair_device_role(state: &Arc<CompanionState>, req: &ParsedRequest) -> HttpResponse {
     let Ok(payload) = serde_json::from_slice::<PairDeviceRoleRequest>(&req.body) else {
         return HttpResponse::json("400 Bad Request", json!({ "error": "invalid json" }));
@@ -9238,6 +9602,124 @@ mod tests {
         body["token"].as_str().unwrap().to_string()
     }
 
+    async fn next_settings_frame(reader: &mut BufReader<TcpStream>) -> Value {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut line = String::new();
+            reader.read_line_bounded(&mut line, 1024).await.unwrap();
+            assert_eq!(line, "event: settings\n");
+            line.clear();
+            reader.read_line_bounded(&mut line, 1024).await.unwrap();
+            let value = serde_json::from_str::<Value>(line.strip_prefix("data: ").unwrap()).unwrap();
+            line.clear();
+            reader.read_line_bounded(&mut line, 1024).await.unwrap();
+            assert_eq!(line, "\n");
+            value
+        }).await.expect("expected immediate settings frame")
+    }
+
+    #[tokio::test]
+    async fn settings_stream_auth_snapshot_updates_capacity_and_revocation() {
+        let dir = tempdir().unwrap();
+        let (rt, handle, _) = spawn_test_server(dir.path()).await;
+        let client = reqwest::Client::new();
+        let addr = handle.local_addr();
+        let base = format!("http://{addr}");
+        let url = format!("{base}/api/state/stream");
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+        let owner = pair_via_qr(&handle, &client).await;
+        let member = pair_via_qr(&handle, &client).await;
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(format!(
+            "GET /api/state/stream HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {member}\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(tcp);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            let mut line = String::new();
+            assert!(reader.read_line_bounded(&mut line, 1024).await.unwrap() > 0);
+            headers.push_str(&line);
+        }
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(headers.contains("Content-Type: text/event-stream"));
+        assert!(headers.contains("X-Accel-Buffering: no"));
+        let first = next_settings_frame(&mut reader).await;
+        assert_eq!(first["revision"], rt.ctx.settings.get().revision);
+        assert_eq!(first["volume"], rt.ctx.settings.get().volume);
+        for (path, body, key, expected) in [
+            ("tool", json!({"tool": "settings.patch", "args": {"muted": true}}), "muted", json!(true)),
+            ("volume", json!({"volume": 34}), "volume", json!(34)),
+            ("brightness", json!({"brightness": 71}), "brightness", json!(71)),
+            ("settings", json!({"night_mode": true, "brightness": 65}), "brightness", json!(65)),
+        ] {
+            let response = client.post(format!("{base}/api/{path}")).bearer_auth(&member)
+                .json(&body).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let event = next_settings_frame(&mut reader).await;
+            assert_eq!(event[key], expected);
+            assert_eq!(event["revision"], rt.ctx.settings.get().revision);
+            assert!(event["updated_at_unix"].is_u64());
+        }
+        rt.ctx.settings.patch(crate::state::SettingsPatch {
+            volume: Some(18),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(next_settings_frame(&mut reader).await["volume"], 18);
+        handle.broadcast_controls_snapshot(17, false, 43);
+        assert_eq!(next_settings_frame(&mut reader).await["volume"], 17);
+        let mut streams = Vec::new();
+        for _ in 1..MAX_SSE_CONNS {
+            let stream = client.get(&url).bearer_auth(&owner).send().await.unwrap();
+            assert_eq!(stream.status(), 200);
+            streams.push(stream);
+        }
+        assert_eq!(client.get(&url).bearer_auth(&owner).send().await.unwrap().status(), 429);
+        let id = handle.state.authenticate_token(&member).unwrap().id;
+        handle.state.revoke_device(&id).unwrap();
+        handle.broadcast_controls_snapshot(50, false, 50);
+        let mut byte = [0u8; 1];
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), reader.read(&mut byte)).await.unwrap().unwrap(), 0);
+        assert_eq!(client.get(&url).bearer_auth(&owner).send().await.unwrap().status(), 200);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn device_and_personal_names_are_durable_and_scoped() {
+        let dir = tempdir().unwrap();
+        let (_, handle, dirty) = spawn_test_server(dir.path()).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{}", handle.local_addr());
+        let owner = pair_via_qr(&handle, &client).await;
+        let owner_id = handle.state.authenticate_token(&owner).unwrap().id;
+        let member = pair_via_qr(&handle, &client).await;
+        let id = handle.state.authenticate_token(&member).unwrap().id;
+        let url = format!("{base}/api/pair/devices/name");
+        let rename = |token: &str, value: Value| client.post(&url).bearer_auth(token).json(&value);
+        dirty.store(false, Ordering::SeqCst);
+        let renamed: Value = rename(&member, json!({"device_name":"  Office phone  "}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(renamed["device"]["display_label"], "Office phone");
+        assert!(dirty.load(Ordering::SeqCst));
+        assert_eq!(rename(&member, json!({"id":owner_id,"device_name":"Other"}))
+            .send().await.unwrap().status(), 403);
+        assert_eq!(rename(&member, json!({"id":id,"display_name":"  Jo  "}))
+            .send().await.unwrap().status(), 200);
+        assert_eq!(rename(&owner, json!({"id":id,"device_name":"iPhone","display_name":"  Sam "}))
+            .send().await.unwrap().status(), 200);
+        for bad in [json!({"device_name":"   "}), json!({"device_name":"x".repeat(49)}),
+            json!({"display_name":"x".repeat(41)}), json!({"display_name":"a\nb"}),
+            json!({"device_name":"a\u{0000}b"})] {
+            assert_eq!(rename(&member, bad).send().await.unwrap().status(), 400);
+        }
+        let stored = load_sessions(&handle.state.sessions_path).unwrap();
+        let saved = stored.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(saved.device_name, "iPhone");
+        assert_eq!(saved.display_name.as_deref(), Some("Sam"));
+        let list: Value = client.get(format!("{base}/api/pair/devices")).bearer_auth(&member)
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(list["devices"][1]["display_label"], "Sam");
+        handle.shutdown();
+    }
+
     #[tokio::test]
     async fn mdns_fqdn_sanitizes_and_strips_tld() {
         let expected = format!("kitchen.{MDNS_TLD}");
@@ -9263,6 +9745,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info["name"], "Kitchen");
+        assert_eq!(info["capabilities"]["state_stream"], true);
+        assert_eq!(info["capabilities"]["photo_metadata"], true);
         assert_eq!(info["paired"], false);
         assert!(info.get("entities").is_none());
 
@@ -9337,7 +9821,7 @@ mod tests {
         // First claim succeeds, sets HttpOnly SameSite=Strict cookie, omits token for web client.
         let resp = client
             .post(format!("{base}/api/pair/claim"))
-            .json(&json!({ "code": code, "device_name": "Safari" }))
+            .json(&json!({ "code": code, "device_name": "Safari", "display_name": "  Sam  " }))
             .send()
             .await
             .unwrap();
@@ -9356,6 +9840,8 @@ mod tests {
         let raw_tok = cookie_pair.split('=').nth(1).unwrap().to_string();
         let body: Value = resp.json().await.unwrap();
         assert!(body.get("token").is_none());
+        assert_eq!(body["device"]["display_name"], "Sam");
+        assert_eq!(body["device"]["device_name"], "Safari");
         assert!(dirty.load(Ordering::SeqCst));
 
         // Second claim with the same QR code MUST fail with 401.
@@ -9411,7 +9897,7 @@ mod tests {
         // 1. Request tap approval.
         let req_resp: Value = client
             .post(format!("{base}/api/pair/request"))
-            .json(&json!({ "device_name": "Living Room Phone" }))
+            .json(&json!({ "device_name": "Living Room Phone", "display_name": "  Jo  " }))
             .send()
             .await
             .unwrap()
@@ -9461,6 +9947,7 @@ mod tests {
         assert_eq!(approved.status().as_u16(), 200);
         let approved_json: Value = approved.json().await.unwrap();
         assert_eq!(approved_json["status"], "approved");
+        assert_eq!(approved_json["device"]["display_label"], "Jo");
         assert!(approved_json["token"].as_str().is_some());
 
         // Re-polling consumed request fails.
@@ -10771,6 +11258,9 @@ mod tests {
             assert_eq!(r.status().as_u16(), 401, "peer token must get 401 on POST {path}");
         }
 
+        assert_eq!(client.post(format!("{base_a}/api/link/wake-bid"))
+            .header("Authorization", &peer_auth).json(&json!({})).send().await.unwrap().status(), 403);
+
         // FamilyHome peer MUST receive 403 Forbidden on POST /api/link/focus.
         let focus_forbidden = client
             .post(format!("{base_a}/api/link/focus"))
@@ -11105,6 +11595,20 @@ mod tests {
         let peer_tok =
             read_outbound_token(&dir_b.path().join("runtime"), &rt_a.ctx.family_link.unit_id());
         let peer_auth = bearer_header(&peer_tok);
+
+        let url = format!("{base_a}/api/link/wake-bid");
+        let kitchen = PeerWakeBid::new(rt_a.ctx.family_link.unit_id(), 0.9, 0.8, -15.0, 30.0);
+        let bedroom = PeerWakeBid::new(rt_b.ctx.family_link.unit_id(), 0.8, 0.2, -45.0, 8.0);
+        assert_eq!(client.post(&url).json(&bedroom).send().await.unwrap().status(), 401);
+        assert_eq!(client.post(&url).bearer_auth(&tok_a).json(&bedroom).send().await.unwrap().status(), 401);
+        assert_eq!(client.post(&url).bearer_auth(&peer_tok).json(&kitchen).send().await.unwrap().status(), 403);
+        let mut stale = bedroom.clone();
+        stale.detected_at_unix_ms = 0;
+        assert_eq!(client.post(&url).bearer_auth(&peer_tok).json(&stale).send().await.unwrap().status(), 400);
+        assert!(rt_a.ctx.wake_arbitration.register_local_bid(&kitchen));
+        assert!(!rt_b.ctx.family_link.arbitrate_wake_with_peers(&rt_b.ctx.wake_arbitration, &bedroom).await);
+        assert!(rt_b.ctx.wake_arbitration.try_begin_local().is_none());
+        assert!(rt_a.ctx.wake_arbitration.try_begin_local().is_some());
 
         // SameHome peer CAN update Focus via POST /api/link/focus.
         let focus_resp = client
@@ -14226,6 +14730,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn photo_location_backfill_preserves_legacy_sidecars_and_rejects_path_escapes() {
+        let dir = tempdir().unwrap();
+        let (_, handle, _) = spawn_test_server(dir.path()).await;
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let token = pair_via_qr(&handle, &client).await;
+        let album = handle.state.photos_root.join("legacy");
+        std::fs::create_dir_all(&album).unwrap();
+        let sha = "a".repeat(64);
+        let file = format!("{sha}.jpg");
+        let path = album.join(format!("{file}.json"));
+        std::fs::write(album.join(&file), b"fixture").unwrap();
+        std::fs::write(album.join("manifest.json"), json!({
+            "album_id": "companion_legacy", "slug": "legacy",
+            "assets": [{"filename": file, "asset_id": "asset", "sha256": sha, "uploaded_at": 1}]
+        }).to_string()).unwrap();
+        std::fs::write(&path, json!({
+            "focal_x": 0.3, "focal_y": 0.4, "caption": "Park", "future_field": 17
+        }).to_string()).unwrap();
+        let url = format!("{base}/api/photos/metadata");
+        let payload = json!({"album":"legacy", "updates":[{"file":file,"city":" Kyoto ","country":"Japan"}]});
+        assert_eq!(client.post(&url).json(&payload).send().await.unwrap().status(), 401);
+        let post = |body: &Value| client.post(&url).bearer_auth(&token).json(body);
+        assert_eq!(post(&json!({"album":"legacy","updates":[{"file":"../escape.jpg","city":"Kyoto"}]}))
+            .send().await.unwrap().status(), 400);
+        for expected in ["updated", "unchanged"] {
+            let result: Value = post(&payload).send().await.unwrap().json().await.unwrap();
+            assert_eq!(result[expected], 1);
+        }
+        let meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(meta["caption"], "Park");
+        assert_eq!(meta["future_field"], 17);
+        let synced: Value = client.get(format!("{base}/api/photos/synced?album=legacy"))
+            .bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        let item = &synced["assets"][0];
+        assert_eq!(item["city"], "Kyoto");
+        assert_eq!(item["country"], "Japan");
+        assert_eq!(item["focal_source"], FOCAL_SOURCE_SALIENCY);
+        #[cfg(unix)]
+        {
+            let sentinel = dir.path().join("outside.json");
+            std::fs::rename(&path, &sentinel).unwrap();
+            std::os::unix::fs::symlink(&sentinel, &path).unwrap();
+            let result: Value = post(&payload).send().await.unwrap().json().await.unwrap();
+            assert_eq!(result["skipped"], 1);
+            assert!(path.is_symlink());
+        }
+        handle.shutdown();
+    }
+
+    #[tokio::test]
     async fn photo_upload_persists_vision_focal_headers_and_backfill_endpoint_is_idempotent() {
         let dir = tempdir().unwrap();
         let (rt, handle, _dirty) = spawn_test_server(dir.path()).await;
@@ -14638,6 +15193,8 @@ mod tests {
         assert_eq!(owner_state["api_usage"]["monthly_budget_usd"], 10.0);
         assert_eq!(owner_state["api_usage"]["budget_reset_day"], 15);
         assert_eq!(owner_state["api_usage"]["month"]["turns"], 4);
+        assert_eq!(owner_state["api_usage"]["by_provider"]["gemini"]["turns"], 4);
+        assert_eq!(owner_state["api_usage"]["billing_alerts"]["gemini_credits_depleted"], false);
 
         let owner_usage = client
             .get(format!("{base}/api/usage"))

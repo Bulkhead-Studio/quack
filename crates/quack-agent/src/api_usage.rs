@@ -34,7 +34,7 @@ const MAX_RETAINED_DAYS: i64 = 90;
 
 /// User-facing honesty note explaining that spend figures are local estimates.
 pub const PRICING_ESTIMATE_NOTE: &str =
-    "Local estimate from model token/image counts (pinned rates; API keys have no live billing balance endpoint).";
+    "Local estimate from tokens, images and audio duration. Subscription turns add no metered spend. The credit cap applies to Gemini.";
 
 /// High-level workload category for structured telemetry and pricing fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -248,14 +248,19 @@ impl TurnTokenUsage {
         let cached_tokens = usage_val
             .pointer("/prompt_tokens_details/cached_tokens")
             .or_else(|| usage_val.pointer("/input_tokens_details/cached_tokens"))
+            .or_else(|| usage_val.pointer("/input_token_details/cached_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let audio_input_tokens = usage_val
             .pointer("/prompt_tokens_details/audio_tokens")
+            .or_else(|| usage_val.pointer("/input_tokens_details/audio_tokens"))
+            .or_else(|| usage_val.pointer("/input_token_details/audio_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let audio_output_tokens = usage_val
             .pointer("/completion_tokens_details/audio_tokens")
+            .or_else(|| usage_val.pointer("/output_tokens_details/audio_tokens"))
+            .or_else(|| usage_val.pointer("/output_token_details/audio_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let image_output_tokens = usage_val
@@ -330,9 +335,38 @@ fn read_u64_any(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> u64 {
     0
 }
 
+/// Billing follows the credential used for the request, independently of model name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingMode {
+    #[default]
+    Metered,
+    SubscriptionIncluded,
+}
+
+impl BillingMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Metered => "metered",
+            Self::SubscriptionIncluded => "subscription_included",
+        }
+    }
+}
+
+fn provider_group(provider: &str) -> &str {
+    match provider {
+        "google" | "gemini_live" => "gemini",
+        "openai" | "codex" | "chatgpt" => "openai_codex",
+        "xai" | "grok" => "xai_grok",
+        other => other,
+    }
+}
+
 /// One recorded API usage event (voice turn, grounded search, image generation, or reasoning call).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ApiUsageEvent {
+    pub billing_mode: BillingMode,
+    pub audio_seconds: f64,
     pub provider: String,
     pub model: String,
     pub modality: UsageModality,
@@ -350,8 +384,17 @@ impl ApiUsageEvent {
         turns: u64,
         image_generations: u64,
     ) -> Self {
+        let provider = normalize_provider(&provider.into());
+        // These are the signed-in bridge identifiers. API-key clients use openai/xai
+        // or select Metered explicitly via record_turn_event.
+        let billing_mode = match provider.as_str() {
+            "openai_codex" | "codex" | "chatgpt" | "xai_grok" => BillingMode::SubscriptionIncluded,
+            _ => BillingMode::Metered,
+        };
         Self {
-            provider: normalize_provider(&provider.into()),
+            billing_mode,
+            audio_seconds: 0.0,
+            provider,
             model: normalize_model_id(&model.into()),
             modality,
             tokens,
@@ -362,6 +405,7 @@ impl ApiUsageEvent {
 
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty() && self.turns == 0 && self.image_generations == 0
+            && !(self.audio_seconds.is_finite() && self.audio_seconds > 0.0)
     }
 }
 
@@ -382,8 +426,48 @@ pub struct ModelPricing {
     pub per_image_usd: f64,
 }
 
+const fn token_rates(model: &'static str, input: f64, cached: f64, output: f64) -> ModelPricing {
+    ModelPricing {
+        model_prefix: model,
+        text_input_per_1m: input,
+        audio_input_per_1m: input,
+        cached_input_per_1m: cached,
+        text_output_per_1m: output,
+        audio_output_per_1m: output,
+        image_output_per_1m: 0.0,
+        per_image_usd: 0.0,
+    }
+}
+
+impl ModelPricing {
+    /// Live sessions are duration-priced. Use family rates for signed-in aliases
+    /// only when an API-key caller explicitly selects metered billing.
+    pub fn audio_usd_per_minute(self) -> Option<f64> {
+        match self.model_prefix {
+            "gpt-live-1.2-codex" | "gpt-live-1.1-codex" | "gpt-live-1.2" | "codex" => Some(0.05),
+            "grok-voice-latest" | "xai_grok" => Some(0.08),
+            _ => None,
+        }
+    }
+}
+
 /// Pinned per-model estimated pricing table (ordered most-specific prefix first).
 pub const MODEL_PRICING: &[ModelPricing] = &[
+    // Standard short-context rates and speech-to-speech minutes (December 2026).
+    // https://developers.openai.com/api/docs/pricing/ and https://docs.grok.com/developers/pricing
+    token_rates("gpt-live-1.2-codex", 0.0, 0.0, 0.0),
+    token_rates("gpt-live-1.1-codex", 0.0, 0.0, 0.0),
+    token_rates("gpt-live-1.2", 0.0, 0.0, 0.0),
+    token_rates("gpt-6-luna", 0.10, 0.01, 0.50),
+    token_rates("gpt-6.2-sol", 2.00, 0.10, 10.00),
+    token_rates("gpt-6.3-astra", 8.00, 0.40, 40.00),
+    token_rates("codex", 0.0, 0.0, 0.0),
+    token_rates("grok-voice-latest", 0.0, 0.0, 0.0),
+    token_rates("grok-4.3", 1.25, 0.20, 2.50),
+    // Historical estimates for retired aliases, which have no current listed tariff.
+    token_rates("grok-4-fast", 0.20, 0.05, 0.50),
+    token_rates("grok-2-vision", 2.00, 2.00, 10.00),
+    token_rates("xai_grok", 0.0, 0.0, 0.0),
     // --- Gemini Live native audio ---
     ModelPricing {
         model_prefix: "gemini-4-live",
@@ -659,6 +743,9 @@ pub fn lookup_model_pricing(model: &str) -> ModelPricing {
 
 /// Compute estimated USD cost for a single API usage event using [`MODEL_PRICING`].
 pub fn estimate_event_cost_usd(event: &ApiUsageEvent) -> f64 {
+    if event.billing_mode == BillingMode::SubscriptionIncluded {
+        return 0.0;
+    }
     let provider = normalize_provider(&event.provider);
     if matches!(
         provider.as_str(),
@@ -667,6 +754,9 @@ pub fn estimate_event_cost_usd(event: &ApiUsageEvent) -> f64 {
         return 0.0;
     }
     let pricing = lookup_model_pricing(&event.model);
+    if let Some(rate) = pricing.audio_usd_per_minute() {
+        return round_micro_usd(event.audio_seconds * rate / 60.0);
+    }
     let t = &event.tokens;
 
     let cached = t.cached_tokens.min(t.input_tokens);
@@ -780,6 +870,10 @@ pub fn billing_cycle_bounds(today: NaiveDate, reset_day: u8) -> (NaiveDate, Naiv
 /// Per-provider/model usage breakdown within a bucket or billing month.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelUsageStats {
+    #[serde(default)]
+    pub billing_mode: BillingMode,
+    #[serde(default)]
+    pub audio_seconds: f64,
     pub provider: String,
     pub model: String,
     #[serde(default)]
@@ -816,6 +910,7 @@ impl ModelUsageStats {
             .audio_output_tokens
             .saturating_add(event.tokens.audio_output_tokens);
         self.turns = self.turns.saturating_add(event.turns);
+        self.audio_seconds += event.audio_seconds;
         self.image_generations = self
             .image_generations
             .saturating_add(event.image_generations);
@@ -833,6 +928,7 @@ impl ModelUsageStats {
             .audio_output_tokens
             .saturating_add(other.audio_output_tokens);
         self.turns = self.turns.saturating_add(other.turns);
+        self.audio_seconds += other.audio_seconds;
         self.image_generations = self
             .image_generations
             .saturating_add(other.image_generations);
@@ -844,6 +940,8 @@ impl ModelUsageStats {
 /// Summary totals for a single window (today, billing month, or all-time).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageTotalsSummary {
+    #[serde(default)]
+    pub audio_seconds: f64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
@@ -856,6 +954,8 @@ pub struct UsageTotalsSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct UsageBucket {
+    #[serde(default)]
+    audio_seconds: f64,
     #[serde(default)]
     input_tokens: u64,
     #[serde(default)]
@@ -892,16 +992,21 @@ impl UsageBucket {
             .audio_output_tokens
             .saturating_add(event.tokens.audio_output_tokens);
         self.turns = self.turns.saturating_add(event.turns);
+        self.audio_seconds += event.audio_seconds;
         self.image_generations = self
             .image_generations
             .saturating_add(event.image_generations);
         self.estimated_cost_usd = round_micro_usd(self.estimated_cost_usd + cost_usd);
 
-        let key = format!("{}/{}", event.provider, event.model);
+        let mut key = format!("{}/{}", event.provider, event.model);
+        if event.billing_mode == BillingMode::SubscriptionIncluded {
+            key.push_str("/subscription_included");
+        }
         let entry = self
             .by_model
             .entry(key)
             .or_insert_with(|| ModelUsageStats {
+                billing_mode: event.billing_mode,
                 provider: event.provider.clone(),
                 model: event.model.clone(),
                 ..Default::default()
@@ -920,6 +1025,7 @@ impl UsageBucket {
             .audio_output_tokens
             .saturating_add(other.audio_output_tokens);
         self.turns = self.turns.saturating_add(other.turns);
+        self.audio_seconds += other.audio_seconds;
         self.image_generations = self
             .image_generations
             .saturating_add(other.image_generations);
@@ -930,6 +1036,7 @@ impl UsageBucket {
                 .by_model
                 .entry(key.clone())
                 .or_insert_with(|| ModelUsageStats {
+                    billing_mode: stats.billing_mode,
                     provider: stats.provider.clone(),
                     model: stats.model.clone(),
                     ..Default::default()
@@ -940,6 +1047,7 @@ impl UsageBucket {
 
     fn to_totals(&self) -> UsageTotalsSummary {
         UsageTotalsSummary {
+            audio_seconds: self.audio_seconds,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             cached_tokens: self.cached_tokens,
@@ -952,6 +1060,52 @@ impl UsageBucket {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub turns: u64,
+    pub audio_seconds: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub audio_input_tokens: u64,
+    pub audio_output_tokens: u64,
+    pub estimated_usd: f64,
+    pub billing_mode: String,
+}
+
+impl ProviderUsage {
+    fn add_model(&mut self, model: &ModelUsageStats) {
+        self.turns = self.turns.saturating_add(model.turns);
+        self.audio_seconds += model.audio_seconds;
+        self.input_tokens = self.input_tokens.saturating_add(model.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(model.output_tokens);
+        self.audio_input_tokens = self.audio_input_tokens.saturating_add(model.audio_input_tokens);
+        self.audio_output_tokens = self.audio_output_tokens.saturating_add(model.audio_output_tokens);
+        self.estimated_usd = round_micro_usd(self.estimated_usd + model.estimated_cost_usd);
+        let mode = model.billing_mode.as_str();
+        if self.billing_mode.is_empty() {
+            self.billing_mode = mode.into();
+        } else if self.billing_mode != mode {
+            self.billing_mode = "mixed".into();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BillingDepletion {
+    pub depleted_at_unix: u64,
+    pub cooldown_until_unix: u64,
+    pub cooldown_reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BillingAlerts {
+    pub gemini_credits_depleted: bool,
+    pub depleted_at_unix: Option<u64>,
+    pub cooldown_reason: Option<String>,
+    pub cooldown_until_unix: Option<u64>,
+    pub by_provider: BTreeMap<String, BillingDepletion>,
+}
+
 fn default_schema_version() -> u32 {
     1
 }
@@ -962,6 +1116,8 @@ fn default_budget_reset_day() -> u8 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedApiUsage {
+    #[serde(default)]
+    depletions: BTreeMap<String, BillingDepletion>,
     #[serde(default = "default_schema_version")]
     version: u32,
     #[serde(default)]
@@ -980,6 +1136,7 @@ impl Default for PersistedApiUsage {
     fn default() -> Self {
         Self {
             version: 1,
+            depletions: BTreeMap::new(),
             monthly_budget_usd: None,
             budget_reset_day: DEFAULT_BUDGET_RESET_DAY,
             days: BTreeMap::new(),
@@ -992,7 +1149,13 @@ impl Default for PersistedApiUsage {
 /// Complete API usage & credit budget snapshot exposed in `/api/state`, `/api/usage`, and `device.diagnostics`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiUsageSummary {
-    /// Always `true`: local estimate from token/image counts.
+    #[serde(default)]
+    pub by_provider: BTreeMap<String, ProviderUsage>,
+    #[serde(default)]
+    pub billing_alerts: BillingAlerts,
+    #[serde(default)]
+    pub budget_spend_usd: f64,
+    /// Estimates use tokens, generated images and billable session duration.
     pub estimated: bool,
     pub pricing_note: String,
     pub today_key: String,
@@ -1015,12 +1178,23 @@ pub struct ApiUsageSummary {
 impl ApiUsageSummary {
     /// Compact read-only usage/remaining line for on-device Quack Settings.
     pub fn format_on_device_line(&self, ui_lang: &str) -> String {
-        let spent = format_usd(self.month_cost_usd);
         let lang = crate::state::normalize_lang_tag(ui_lang);
+        if self.billing_alerts.gemini_credits_depleted {
+            return match lang.as_str() {
+                "he" => "הקרדיטים של Gemini אזלו",
+                "ru" => "Кредиты Gemini исчерпаны",
+                _ => "Gemini credits depleted",
+            }.to_owned();
+        }
+        let spent = format_usd(if self.monthly_budget_usd.is_some() {
+            self.budget_spend_usd
+        } else {
+            self.month_cost_usd
+        });
         if let Some(budget) = self.monthly_budget_usd {
             let cap = format_compact_cap_usd(budget);
-            if self.month_cost_usd > budget {
-                let over = format_usd(self.month_cost_usd - budget);
+            if self.budget_spend_usd > budget {
+                let over = format_usd(self.budget_spend_usd - budget);
                 return match lang.as_str() {
                     "he" => format!("משוער {spent} / {cap} · חריגה {over}"),
                     "ru" => format!("~{spent} / {cap} · +{over}"),
@@ -1052,7 +1226,7 @@ impl ApiUsageSummary {
     /// Whether current billing-month estimated spend exceeds the configured monthly cap.
     pub fn is_over_budget(&self) -> bool {
         self.monthly_budget_usd
-            .is_some_and(|cap| self.month_cost_usd > cap)
+            .is_some_and(|cap| self.budget_spend_usd > cap)
     }
 }
 
@@ -1199,12 +1373,77 @@ impl ApiUsageStore {
         self.record_at(event, today, now_unix)
     }
 
+    /// Record exactly one completed live turn, including duration-only or count-only turns.
+    pub fn record_turn_event(
+        &self,
+        provider: &str,
+        model: &str,
+        billing_mode: BillingMode,
+        tokens: TurnTokenUsage,
+        audio_seconds: f64,
+    ) -> f64 {
+        let mut event = ApiUsageEvent::new(provider, model, UsageModality::VoiceLive, tokens, 1, 0);
+        event.billing_mode = billing_mode;
+        event.audio_seconds = audio_seconds;
+        self.record(event)
+    }
+
+    /// Store only a diagnostic code. Provider error bodies can contain credentials or user text.
+    pub fn record_provider_billing_depleted(
+        &self,
+        provider: &str,
+        reason: &str,
+        cooldown_until_unix: u64,
+    ) -> Result<(), String> {
+        let now = Utc::now().timestamp().max(0) as u64;
+        let code = match reason.trim() {
+            "http_402" | "payment_required" | "credits_depleted" | "gemini_credits_depleted"
+            | "insufficient_quota" | "billing_depleted" => reason.trim(),
+            _ => "billing_depleted",
+        };
+        self.set_depletion(provider, (cooldown_until_unix > now).then(|| BillingDepletion {
+            depleted_at_unix: now,
+            cooldown_until_unix,
+            cooldown_reason: code.into(),
+        }))
+    }
+
+    pub fn clear_provider_billing_depleted(&self, provider: &str) -> Result<(), String> {
+        self.set_depletion(provider, None)
+    }
+
+    fn set_depletion(&self, provider: &str, alert: Option<BillingDepletion>) -> Result<(), String> {
+        let normalized = normalize_provider(provider);
+        let key = provider_group(&normalized);
+        if !matches!(key, "gemini" | "openai_codex" | "xai_grok") {
+            return Err("unsupported billing provider".into());
+        }
+        let depleted = alert.is_some();
+        {
+            let mut guard = self.persist.inner.lock().unwrap();
+            if let Some(value) = alert {
+                guard.data.depletions.insert(key.to_owned(), value);
+            } else if guard.data.depletions.remove(key).is_none() {
+                return Ok(());
+            }
+            guard.data.updated_at_unix = Some(Utc::now().timestamp().max(0) as u64);
+            guard.rev = guard.rev.wrapping_add(1);
+        }
+        log::info!(event = "api_billing_alert", provider = key, depleted; "updated provider billing alert");
+        self.flush_sync()
+    }
+
     /// Deterministic recording entry point for tests across midnight/month boundaries.
     pub fn record_at(&self, event: ApiUsageEvent, today: NaiveDate, now_unix: u64) -> f64 {
         if event.is_empty() {
             return 0.0;
         }
         let event = ApiUsageEvent {
+            audio_seconds: if event.audio_seconds.is_finite() && event.audio_seconds > 0.0 {
+                event.audio_seconds
+            } else {
+                0.0
+            },
             provider: normalize_provider(&event.provider),
             model: normalize_model_id(&event.model),
             ..event
@@ -1223,6 +1462,9 @@ impl ApiUsageStore {
                 .or_default()
                 .add_event(&event, cost_usd);
             guard.data.all_time.add_event(&event, cost_usd);
+            guard.data.depletions.retain(|key, alert| {
+                alert.cooldown_until_unix > now_unix && key != provider_group(&event.provider)
+            });
             guard.data.updated_at_unix = Some(now_unix);
 
             // Retain bounded recent daily buckets while keeping `all_time` cumulative forever.
@@ -1254,6 +1496,8 @@ impl ApiUsageStore {
             provider = event.provider.as_str(),
             model = event.model.as_str(),
             modality = event.modality.as_str(),
+            billing_mode = event.billing_mode.as_str(),
+            audio_seconds = event.audio_seconds,
             input_tokens = event.tokens.input_tokens,
             output_tokens = event.tokens.output_tokens,
             cached_tokens = event.tokens.cached_tokens,
@@ -1381,18 +1625,43 @@ fn compute_summary_from_state(state: &PersistedApiUsage, today: NaiveDate) -> Ap
             .then_with(|| a.model.cmp(&b.model))
     });
 
+    let mut by_provider = BTreeMap::<String, ProviderUsage>::new();
+    for model in &models {
+        by_provider.entry(provider_group(&model.provider).to_owned()).or_default().add_model(model);
+    }
+    for key in ["gemini", "openai_codex", "xai_grok"] {
+        by_provider.entry(key.into()).or_insert_with(|| ProviderUsage {
+            billing_mode: "unused".into(),
+            ..Default::default()
+        });
+    }
+    let budget_spend_usd = by_provider["gemini"].estimated_usd;
+    let now = Utc::now().timestamp().max(0) as u64;
+    let mut active = state.depletions.clone();
+    active.retain(|_, alert| alert.cooldown_until_unix > now);
+    let gemini = active.get("gemini");
+    let billing_alerts = BillingAlerts {
+        gemini_credits_depleted: gemini.is_some(),
+        depleted_at_unix: gemini.map(|a| a.depleted_at_unix),
+        cooldown_reason: gemini.map(|a| a.cooldown_reason.clone()),
+        cooldown_until_unix: gemini.map(|a| a.cooldown_until_unix),
+        by_provider: active,
+    };
     let remaining_budget_usd = state
         .monthly_budget_usd
-        .map(|cap| round_micro_usd((cap - month_totals.estimated_cost_usd).max(0.0)));
+        .map(|cap| round_micro_usd((cap - budget_spend_usd).max(0.0)));
     let budget_used_ratio = state.monthly_budget_usd.and_then(|cap| {
         if cap > 0.0 {
-            Some(round_micro_usd(month_totals.estimated_cost_usd / cap))
+            Some(round_micro_usd(budget_spend_usd / cap))
         } else {
             None
         }
     });
 
     ApiUsageSummary {
+        by_provider,
+        budget_spend_usd,
+        billing_alerts,
         estimated: true,
         pricing_note: PRICING_ESTIMATE_NOTE.to_string(),
         today_key,
@@ -1418,6 +1687,102 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn signed_in_live_turns_keep_duration_and_realtime_tokens_without_spend() {
+        let dir = tempdir().unwrap();
+        let store = ApiUsageStore::open(dir.path()).unwrap();
+        store.set_budget(Some(1.0), None).unwrap();
+        let tokens = TurnTokenUsage::from_openai_usage(&json!({
+            "input_tokens": 300, "output_tokens": 120,
+            "input_token_details": {"audio_tokens": 240, "cached_tokens": 10},
+            "output_token_details": {"audio_tokens": 100}
+        })).unwrap();
+        assert_eq!(tokens.cached_tokens, 10);
+        assert_eq!(tokens.text_output_tokens, 20);
+        for (provider, model) in [("openai_codex", "gpt-live-1.2-codex"), ("xai_grok", "grok-voice-latest")] {
+            assert_eq!(store.record_turn_event(provider, model, BillingMode::SubscriptionIncluded,
+                tokens.clone(), 3.25), 0.0);
+            assert_eq!(store.record_turn_event(provider, model, BillingMode::SubscriptionIncluded,
+                TurnTokenUsage::default(), 0.0), 0.0);
+            let mut duration_only = ApiUsageEvent::new(provider, model, UsageModality::VoiceLive,
+                TurnTokenUsage::default(), 0, 0);
+            duration_only.audio_seconds = 1.5;
+            assert_eq!(store.record(duration_only), 0.0);
+        }
+        let summary = ApiUsageStore::open(dir.path()).unwrap().summary();
+        assert_eq!(summary.month.turns, 4);
+        assert_eq!(summary.month.audio_seconds, 9.5);
+        assert_eq!(summary.month_cost_usd, 0.0);
+        assert_eq!(summary.remaining_budget_usd, Some(1.0));
+        for provider in ["openai_codex", "xai_grok"] {
+            let stats = &summary.by_provider[provider];
+            assert_eq!(stats.billing_mode, "subscription_included");
+            assert_eq!(stats.turns, 2);
+            assert_eq!(stats.audio_seconds, 4.75);
+            assert_eq!(stats.audio_input_tokens, 240);
+            assert_eq!(stats.audio_output_tokens, 100);
+            assert_eq!(stats.estimated_usd, 0.0);
+        }
+    }
+
+    #[test]
+    fn metered_live_minutes_do_not_consume_gemini_credits_or_double_bill_tokens() {
+        let dir = tempdir().unwrap();
+        let store = ApiUsageStore::open(dir.path()).unwrap();
+        store.set_budget(Some(0.10), None).unwrap();
+        for model in ["gpt-live-1.2-codex", "gpt-live-1.1-codex", "gpt-live-1.2", "codex",
+            "gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra", "grok-voice-latest", "grok-4.3",
+            "grok-4-fast", "grok-2-vision", "xai_grok"] {
+            assert_eq!(lookup_model_pricing(model).model_prefix, model);
+        }
+        let tokens = TurnTokenUsage { input_tokens: 1_000_000, ..Default::default() };
+        for (provider, model, price) in [
+            ("openai_codex", "gpt-live-1.2", 0.05), ("xai_grok", "grok-voice-latest", 0.08),
+        ] {
+            assert_eq!(store.record_turn_event(provider, model, BillingMode::Metered, tokens.clone(), 60.0), price);
+            assert_eq!(store.record_turn_event(provider, model, BillingMode::SubscriptionIncluded,
+                tokens.clone(), 60.0), 0.0);
+        }
+        let summary = store.summary();
+        assert_eq!(summary.by_provider["xai_grok"].billing_mode, "mixed");
+        assert_eq!(summary.by_provider["openai_codex"].estimated_usd, 0.05);
+        assert_eq!(summary.month_cost_usd, 0.13);
+        assert_eq!(summary.budget_used_ratio, Some(0.0));
+        assert!(!summary.is_over_budget());
+        assert_eq!(summary.remaining_budget_usd, Some(0.10));
+        store.record(ApiUsageEvent::new("gemini", "imagen-4.0-generate-001",
+            UsageModality::ImageGen, TurnTokenUsage::default(), 0, 1));
+        assert_eq!(store.summary().remaining_budget_usd, Some(0.06));
+    }
+
+    #[test]
+    fn billing_alerts_survive_restart_expire_and_clear_only_on_matching_success() {
+        let dir = tempdir().unwrap();
+        let open = || ApiUsageStore::open(dir.path()).unwrap();
+        let now = Utc::now().timestamp() as u64;
+        open().record_provider_billing_depleted("gemini", "http_402", now + 900).unwrap();
+        let store = open();
+        let alerts = store.summary().billing_alerts;
+        assert!(alerts.gemini_credits_depleted);
+        assert_eq!(store.summary().format_on_device_line("en"), "Gemini credits depleted");
+        assert_eq!(alerts.cooldown_reason.as_deref(), Some("http_402"));
+        assert_eq!(alerts.cooldown_until_unix, Some(now + 900));
+        assert!(alerts.depleted_at_unix.is_some());
+        store.record_turn_event("xai_grok", "grok-voice-latest", BillingMode::SubscriptionIncluded,
+            TurnTokenUsage::default(), 2.0);
+        assert!(open().summary().billing_alerts.gemini_credits_depleted);
+        store.record_turn_event("gemini", "gemini-4-live", BillingMode::Metered,
+            TurnTokenUsage::default(), 0.0);
+        assert!(!open().summary().billing_alerts.gemini_credits_depleted);
+        store.record_provider_billing_depleted("gemini", "untrusted provider body", now + 900).unwrap();
+        assert!(!std::fs::read_to_string(store.path()).unwrap().contains("untrusted provider body"));
+        store.persist.inner.lock().unwrap().data.depletions.get_mut("gemini").unwrap()
+            .cooldown_until_unix = now - 1;
+        assert!(!store.summary().billing_alerts.gemini_credits_depleted);
+        store.clear_provider_billing_depleted("gemini").unwrap();
+        assert!(!open().summary().billing_alerts.gemini_credits_depleted);
+    }
 
     #[test]
     fn parses_gemini_live_and_rest_usage_metadata_with_modalities() {

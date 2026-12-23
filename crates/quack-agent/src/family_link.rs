@@ -38,6 +38,7 @@ use crate::backup::{
 };
 use crate::calendar_ical::NextCalendarEvent;
 use crate::home_ha::StoredHaAuth;
+use crate::mobile_priority::{PeerWakeBid, PeerWakeBidDecision, WakeArbitrationTracker};
 use crate::policy::sanitize_text;
 use crate::screensaver::{
     DEFAULT_MAX_LONG_EDGE, LocalPhotoMeta, ScreensaverService, process_and_strip_photo,
@@ -46,6 +47,7 @@ use crate::screensaver::{
 use crate::state::{FocusMode, SoundPackEntry, SoundPackTomlManifest};
 use crate::voice::ensure_rustls_crypto_provider;
 
+pub const WAKE_ELECTION_TIMEOUT: Duration = Duration::from_millis(180);
 const LINKED_UNITS_FILE: &str = "linked-units.json";
 const FAMILY_EVENTS_FILE: &str = "family-events.json";
 const LINKED_PHOTOS_DIR: &str = "linked-photos";
@@ -2730,6 +2732,60 @@ impl FamilyLinkService {
         reports
     }
 
+    /// Call before acquiring local admission. One deadline covers all same-home peers,
+    /// including connection setup and bounded response reads. Dropping pending futures
+    /// cancels outstanding requests. Only affirmative, authenticated losses suppress wake.
+    pub async fn arbitrate_wake_with_peers(
+        &self,
+        tracker: &WakeArbitrationTracker,
+        bid: &PeerWakeBid,
+    ) -> bool {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        // Reserve the final 10 ms for scheduler jitter, cancellation and admission.
+        let deadline = tokio::time::Instant::now() + WAKE_ELECTION_TIMEOUT - Duration::from_millis(10);
+        let peers: Vec<_> = {
+            // Never wait behind link persistence on the wake path.
+            let Ok(state) = self.link_state.try_lock() else {
+                return tracker.register_local_bid(bid);
+            };
+            if !bid.valid_for(&state.unit_id) || !tracker.register_local_bid(bid) {
+                return false;
+            }
+            state.peers.iter().filter(|p| p.scope == LinkScope::SameHome)
+                .filter_map(|p| Some((p.unit_id.clone(), p.peer_url.clone()?, p.outbound_token.clone()?)))
+                .collect()
+        };
+        let mut pending = FuturesUnordered::new();
+        for (id, base, token) in peers {
+            pending.push(async move {
+                let url = validate_peer_url(&base, LinkScope::SameHome, self.allow_loopback_http_for_tests).ok()?;
+                let endpoint = format!("{}/api/link/wake-bid", url.as_str().trim_end_matches('/'));
+                let response = self.ha_http.post(endpoint)
+                    .timeout(WAKE_ELECTION_TIMEOUT)
+                    .bearer_auth(token)
+                    .json(bid)
+                    .send().await.ok()?;
+                if response.status() != reqwest::StatusCode::OK {
+                    return None;
+                }
+                let bytes = read_response_capped(response, 4096).await.ok()?;
+                let decision = serde_json::from_slice::<PeerWakeBidDecision>(&bytes).ok()?;
+                Some((id, decision))
+            });
+        }
+        let mut replies = 0usize;
+        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, pending.next()).await {
+            if let Some((id, decision)) = result {
+                tracker.apply_peer_decision(bid, &id, &decision);
+                replies += 1;
+            }
+        }
+        let won = tracker.local_bid_won(bid);
+        log::info!(event = "wake_election", replies, won; "finished display wake election");
+        won
+    }
+
     /// Push a `FocusMode` change to all `SameHome` peers with `sync_focus == true`.
     pub async fn push_focus_to_same_home_peers(&self, mode: FocusMode) -> usize {
         let targets: Vec<(String, String)> = {
@@ -5027,6 +5083,33 @@ mod tests {
         });
         peer_b.persist_link_state_locked(&st).unwrap();
         peer_id
+    }
+
+    #[tokio::test]
+    async fn wake_election_offline_and_stalled_peers_share_one_deadline() {
+        let dir = tempdir().unwrap();
+        let service = FamilyLinkService::new(dir.path().join("local"), "Office".into(), true);
+        let mut stalled = Vec::new();
+        for i in 0..3 {
+            let other = FamilyLinkService::new(dir.path().join(format!("peer{i}")), "Peer".into(), true);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            link_local_test_peers(&other, &service, &url, LinkScope::SameHome);
+            if i != 0 {
+                stalled.push(listener);
+            }
+        }
+        let tracker = WakeArbitrationTracker::default();
+        let bid = PeerWakeBid::new(service.unit_id(), 0.8, 0.4, -24.0, 20.0);
+        assert_eq!(WAKE_ELECTION_TIMEOUT, Duration::from_millis(180));
+        let won = tokio::time::timeout(
+            WAKE_ELECTION_TIMEOUT,
+            service.arbitrate_wake_with_peers(&tracker, &bid),
+        ).await.expect("offline peers must not exceed the wake deadline");
+        assert!(won && tracker.try_begin_local().is_some());
+        for listener in stalled {
+            tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
