@@ -1169,16 +1169,88 @@ pub fn extract_sound_lead_in_response(name: &str, val: &Value) -> Option<String>
     Some(format_sound_lead_in(title, reply_lang))
 }
 
+/// Returns true when `sentence` contains only generic filler/acknowledgement words that do not
+/// name any sound subject (e.g. "Sure!", "Here we go!", "Listen!", "בטח!", "Вот!"). Shared
+/// between Grok live sound intro gating (`sound.rs`) and bridge pre-tool sound handling (`voice.rs`).
+pub fn is_sound_filler_phrase(sentence: &str) -> bool {
+    let mut saw_token = false;
+    let mut cur = String::new();
+    let is_filler_tok = |tok: &str| {
+        matches!(
+            tok,
+            "sure" | "ok" | "okay" | "yes" | "yeah" | "yep" | "alright" | "all" | "right" | "of"
+                | "course" | "got" | "it" | "is" | "be" | "there" | "that" | "s" | "great"
+                | "cool" | "absolutely" | "no" | "problem" | "done" | "listen" | "hear" | "to"
+                | "this" | "one" | "hey" | "here" | "we" | "go" | "you" | "are"
+                | "בטח" | "בסדר" | "כמובן" | "אוקיי" | "אוקי" | "סבבה" | "כן"
+                | "טוב" | "מעולה" | "בשמחה" | "בוצע" | "הנה" | "זה" | "זהו" | "הקשיבו" | "הקשב"
+                | "הקשיבי" | "תקשיבו" | "שימו" | "לב"
+                | "конечно" | "хорошо" | "да" | "ладно" | "окей" | "отлично" | "готово"
+                | "сейчас" | "пожалуйста" | "вот" | "это" | "слушай" | "слушайте" | "послушай"
+                | "послушайте" | "внимание"
+        )
+    };
+    for ch in sentence.chars() {
+        if ('\u{0591}'..='\u{05C7}').contains(&ch) {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            saw_token = true;
+            if !is_filler_tok(&cur) {
+                return false;
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        saw_token = true;
+        if !is_filler_tok(&cur) {
+            return false;
+        }
+    }
+    let _ = saw_token;
+    true
+}
+
+/// Returns true when a succeeded media/music stop or pause tool result can yield its
+/// spoken acknowledgement to a sibling playing Sound Pack in the same tool batch
+/// (e.g. "Stop the music and play a cow sound" -> `[media.stop, sounds.play]` -> `SoundLeadIn`),
+/// while still speaking normally when invoked alone or paired with non-sound tools.
+pub fn is_media_stop_companion_for_sound(name: &str, val: &Value) -> bool {
+    if val.get("ok").and_then(Value::as_bool) == Some(false)
+        || val.get("error").is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    match name {
+        "media.stop" | "media_stop" => true,
+        "music" | "music.control" | "youtube.stop" | "youtube_stop" => {
+            let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+            let action = val.get("action").and_then(Value::as_str).unwrap_or("");
+            matches!(status, "stopped" | "paused")
+                || matches!(action, "stop" | "pause")
+                || val.get("stopped").and_then(Value::as_bool) == Some(true)
+                || val.get("paused").and_then(Value::as_bool) == Some(true)
+        }
+        _ => false,
+    }
+}
+
 /// Classify a settled batch of `(call_id, tool_name, output)` responses into one uniform reply plan:
 /// - `Silent` iff every response is an explicit silent acknowledgement.
 /// - `SoundLeadIn` iff the batch contains at least one playing Sound Pack and every other sibling
-///   (if any) is strictly silent (no substantive non-sound tools that need combined speech).
-/// - `Continue` for every other case (queries, compound tool batches, misses, errors).
+///   (if any) is strictly silent or a succeeded media-stop companion (`media.stop` / `music` pause/stop).
+/// - `Continue` for every other case (queries, compound tool batches, solo media stop, misses, errors).
 pub fn classify_tool_response_batch(answered: &[(String, String, Value)]) -> ToolReplyPlan {
     if answered.is_empty() {
         return ToolReplyPlan::Silent;
     }
     let mut sound_lead_in: Option<String> = None;
+    let mut saw_media_stop_companion = false;
     for (_, name, val) in answered {
         if is_silent_tool_response_payload(val) {
             continue;
@@ -1187,10 +1259,15 @@ pub fn classify_tool_response_batch(answered: &[(String, String, Value)]) -> Too
             sound_lead_in = Some(lead);
             continue;
         }
+        if is_media_stop_companion_for_sound(name, val) {
+            saw_media_stop_companion = true;
+            continue;
+        }
         return ToolReplyPlan::Continue;
     }
     match sound_lead_in {
         Some(text) => ToolReplyPlan::SoundLeadIn { text },
+        None if saw_media_stop_companion => ToolReplyPlan::Continue,
         None => ToolReplyPlan::Silent,
     }
 }
@@ -6370,6 +6447,87 @@ mod tests {
             "status": "ok",
             "temp_c": 22
         })));
+    }
+
+    #[test]
+    fn media_stop_companion_yields_to_sound_lead_in_without_silencing_solo_stop() {
+        let cow = json!({
+            "status": "playing",
+            "reply_lang": "en",
+            "lead_in": "Here's a cow.",
+            "presentation": { "playing": true, "presentation_id": 7, "title": "Cow" }
+        });
+        let stop_ok = json!({ "ok": true, "stopped": true, "stopped_music": true });
+        let music_paused = json!({
+            "action": "pause",
+            "now_playing": { "paused": true, "playing": false }
+        });
+        let music_play = json!({
+            "action": "play",
+            "now_playing": { "paused": false, "playing": true }
+        });
+        let music_lyrics_while_paused = json!({
+            "action": "lyrics",
+            "lyrics": "la la",
+            "now_playing": { "paused": true, "playing": false }
+        });
+        let stop_err = json!({ "ok": false, "error": "backend_offline" });
+        let timer_ok = json!({ "ok": true, "status": "set", "timer": { "id": "timer-1" } });
+
+        assert_eq!(
+            classify_tool_response_batch(&[
+                ("c1".into(), "media_stop".into(), stop_ok.clone()),
+                ("c2".into(), "sounds".into(), cow.clone()),
+            ]),
+            ToolReplyPlan::SoundLeadIn {
+                text: "Here's a cow.".into()
+            }
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[
+                ("c1".into(), "music.control".into(), music_paused),
+                ("c2".into(), "sounds.play".into(), cow.clone()),
+            ]),
+            ToolReplyPlan::SoundLeadIn {
+                text: "Here's a cow.".into()
+            }
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[
+                ("c1".into(), "music.control".into(), music_play),
+                ("c2".into(), "sounds.play".into(), cow.clone()),
+            ]),
+            ToolReplyPlan::Continue
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[
+                ("c1".into(), "music".into(), music_lyrics_while_paused),
+                ("c2".into(), "sounds".into(), cow.clone()),
+            ]),
+            ToolReplyPlan::Continue
+        );
+        assert!(is_sound_filler_phrase("Here we go!"));
+        assert!(is_sound_filler_phrase("Here it is!"));
+        assert!(is_sound_filler_phrase("Sure!"));
+        assert!(!is_sound_filler_phrase("Here's a cow."));
+        assert_eq!(
+            classify_tool_response_batch(&[("c1".into(), "media.stop".into(), stop_ok.clone())]),
+            ToolReplyPlan::Continue
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[
+                ("c1".into(), "media.stop".into(), stop_ok),
+                ("c2".into(), "timer.set".into(), timer_ok),
+            ]),
+            ToolReplyPlan::Continue
+        );
+        assert_eq!(
+            classify_tool_response_batch(&[
+                ("c1".into(), "media.stop".into(), stop_err),
+                ("c2".into(), "sounds.play".into(), cow),
+            ]),
+            ToolReplyPlan::Continue
+        );
     }
 
     #[tokio::test]

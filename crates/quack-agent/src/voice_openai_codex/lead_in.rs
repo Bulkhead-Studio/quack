@@ -26,8 +26,11 @@ pub(super) struct LeadIn {
     caption_at: Option<Instant>,
     /// Which of the last five packets were loud, newest first.
     loud: u8,
+    faint_mode: bool,
     spoke_at: Option<Instant>,
     pre_roll: Vec<i16>,
+    dropped_packets: u32,
+    peak_power: u64,
 }
 
 impl LeadIn {
@@ -41,25 +44,69 @@ impl LeadIn {
         self.caption_at = Some(now);
     }
 
+    /// Voiced speech at 24 kHz has strong lag-1 sample correlation (r1 >= 0.50);
+    /// broadband Opus comfort hiss is uncorrelated (r1 ~ 0.0).
+    fn is_voiced_correlated(pcm: &[i16]) -> bool {
+        if pcm.len() < 2 {
+            return false;
+        }
+        let mut num = 0i64;
+        let mut den = 0i64;
+        for pair in pcm.windows(2) {
+            let a = i64::from(pair[0]);
+            let b = i64::from(pair[1]);
+            num += a * b;
+            den += a * a;
+        }
+        den > 0 && num * 2 >= den
+    }
+
     /// Audio to play now. Noise before the first word is not.
     pub fn hear(&mut self, pcm: &[i16], now: Instant) -> Option<Vec<i16>> {
         let faint = self.caption_began.is_some_and(|at| now >= at + FAINT_AFTER);
-        let floor = if self.spoke_at.is_none() && faint { FAINT_SPEECH_POWER } else { SPEECH_POWER };
+        let use_faint_floor = self.faint_mode || (self.spoke_at.is_none() && faint);
+        let floor = if use_faint_floor { FAINT_SPEECH_POWER } else { SPEECH_POWER };
         let power = pcm.iter().map(|&s| (i64::from(s) * i64::from(s)) as u64).sum::<u64>();
-        let loud = power / pcm.len().max(1) as u64 >= floor;
+        let mean_power = power / pcm.len().max(1) as u64;
+        let loud = if mean_power >= SPEECH_POWER {
+            true
+        } else if use_faint_floor && mean_power >= floor {
+            Self::is_voiced_correlated(pcm)
+        } else {
+            false
+        };
         self.loud = (self.loud << 1 | u8::from(loud)) & 0b1_1111;
         // One click is not a word, and one soft packet does not end it.
         let needed = if self.spoke_at.is_some() { 2 } else { 3 };
         if loud && self.loud.count_ones() >= needed {
+            if self.spoke_at.is_none() && mean_power < SPEECH_POWER {
+                self.faint_mode = true;
+            }
             self.spoke_at = Some(now);
         }
         self.pre_roll.extend_from_slice(pcm);
         if self.spoke_at.is_none() {
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
+            self.peak_power = self.peak_power.max(mean_power);
             let extra = self.pre_roll.len().saturating_sub(PRE_ROLL_SAMPLES);
             self.pre_roll.drain(..extra);
             return None;
         }
         Some(std::mem::take(&mut self.pre_roll))
+    }
+
+    /// Zero-PII stats when a Sound Pack lead-in closed without ever crossing the speech floor.
+    pub fn silent_drop_stats(&self) -> Option<(u32, f32)> {
+        if self.spoke_at.is_some() || self.dropped_packets == 0 {
+            return None;
+        }
+        let rms = (self.peak_power as f64).sqrt();
+        let dbfs = if rms > 0.0 {
+            (20.0 * (rms / 32_768.0).log10()) as f32
+        } else {
+            -120.0
+        };
+        Some((self.dropped_packets, dbfs))
     }
 
     fn is_complete(&self) -> bool {
@@ -140,5 +187,71 @@ mod tests {
         let (played, now) = feed(&mut lead_in, start, &[-44.0; 40]);
         assert_eq!(played, 0);
         assert!(feed(&mut lead_in, now, &[-44.0; 10]).0 >= 10);
+    }
+
+    /// 20 ms broadband white-noise hiss packet at `db` dBFS (zero harmonic speech structure).
+    fn hiss_packet(db: f32, seed: &mut u64) -> [i16; 480] {
+        let target_rms = 32_768.0 * 10f32.powf(db / 20.0);
+        let mut raw = [0.0f32; 480];
+        let mut sum_sq = 0.0f64;
+        for slot in &mut raw {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = ((*seed >> 32) as i32 as f32) / (i32::MAX as f32);
+            *slot = v;
+            sum_sq += f64::from(v) * f64::from(v);
+        }
+        let scale = target_rms / ((sum_sq / 480.0).sqrt() as f32).max(1e-6);
+        let mut out = [0i16; 480];
+        for (o, r) in out.iter_mut().zip(raw) {
+            *o = (r * scale).clamp(-32_768.0, 32_767.0) as i16;
+        }
+        out
+    }
+
+    /// 20 ms voiced 220 Hz sine-wave packet at `db` dBFS.
+    fn voice_packet(db: f32, packet_idx: usize) -> [i16; 480] {
+        let amp = 32_768.0 * 10f32.powf(db / 20.0) * std::f32::consts::SQRT_2;
+        let mut out = [0i16; 480];
+        for (i, o) in out.iter_mut().enumerate() {
+            let t = (packet_idx * 480 + i) as f32 / 24_000.0;
+            *o = (amp * (2.0 * std::f32::consts::PI * 220.0 * t).sin())
+                .clamp(-32_768.0, 32_767.0) as i16;
+        }
+        out
+    }
+
+    #[test]
+    fn sustained_hiss_after_faint_after_is_rejected_and_faint_speech_keeps_faint_floor() {
+        // 1. Stationary -43 dBFS broadband hiss after FAINT_AFTER (800 ms) must NEVER trigger speech.
+        let start = Instant::now();
+        let mut hiss_lead = LeadIn::new("Here's a cow.");
+        hiss_lead.caption("Here's a cow.", start);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut now = start;
+        let mut played_hiss = 0usize;
+        for _ in 0..55 {
+            let pkt = hiss_packet(-43.0, &mut seed);
+            played_hiss += hiss_lead.hear(&pkt, now).map_or(0, |p| p.len() / 480);
+            now += Duration::from_millis(20);
+        }
+        assert_eq!(played_hiss, 0, "stationary -43 dBFS broadband hiss must not count as faint speech");
+        assert!(hiss_lead.silent_drop_stats().is_some());
+
+        // 2. Genuine continuous -44 dBFS voiced speech keeps updating `spoke_at` past packet 3
+        //    instead of snapping the floor back up to -36 dBFS and closing 300 ms early.
+        let mut faint_lead = LeadIn::new("Here's a cow.");
+        faint_lead.caption("Here's a cow.", start);
+        let mut now = start;
+        for i in 0..70 {
+            let pkt = voice_packet(-44.0, i);
+            let _ = faint_lead.hear(&pkt, now);
+            now += Duration::from_millis(20);
+        }
+        let last_voice = now - Duration::from_millis(20);
+        assert_eq!(
+            faint_lead.over_at(),
+            Some(last_voice + QUIET_CLOSE),
+            "continuous faint voice must keep advancing spoke_at past initial detection"
+        );
     }
 }

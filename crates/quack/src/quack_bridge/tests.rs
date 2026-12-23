@@ -3101,7 +3101,7 @@ mod voice_canvas_tests {
         session.push(VoiceEvent::SessionReady);
         session.push(VoiceEvent::InputTranscriptComplete(Some("What sound does a duck make?".into())));
         session.push(VoiceEvent::OutputTranscript("Here's a duck!".into()));
-        session.push(VoiceEvent::AudioPcm24k(vec![0u8; 960]));
+        session.push(VoiceEvent::AudioPcm24k(vec![1u8; 960]));
         session.push(VoiceEvent::ToolCall {
             call_id: "snd-1".into(),
             name: "sounds".into(),

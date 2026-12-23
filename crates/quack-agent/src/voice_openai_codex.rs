@@ -4412,12 +4412,21 @@ async fn run_webrtc_pump(
                 if now >= due
                     && last_seen_interrupt_epoch == interrupt_epoch.load(Ordering::Acquire)
                 {
-                    if assistant_stream.lead_in.is_some() && let Some(at) = assistant_stream.audio_at {
-                        log::info!(
-                            event = "codex_sound_lead_in_quiet_close",
-                            since_audio_ms = now.saturating_duration_since(at).as_millis() as u64;
-                            "Closed Sound Pack lead-in after downlink quiet"
-                        );
+                    if let Some(lead_in) = assistant_stream.lead_in.as_ref() {
+                        if let Some(at) = assistant_stream.audio_at {
+                            log::info!(
+                                event = "codex_sound_lead_in_quiet_close",
+                                since_audio_ms = now.saturating_duration_since(at).as_millis() as u64;
+                                "Closed Sound Pack lead-in after downlink quiet"
+                            );
+                        } else if let Some((dropped_packets, peak_dbfs)) = lead_in.silent_drop_stats() {
+                            log::warn!(
+                                event = "codex_sound_lead_in_silent",
+                                dropped_packets = dropped_packets,
+                                peak_dbfs = peak_dbfs as f64;
+                                "Sound Pack lead-in closed without audible speech"
+                            );
+                        }
                     }
                     assistant_turn_open = false;
                     assistant_stream = AssistantStream::default();

@@ -373,6 +373,11 @@ fn only_asks_to_stop(heard: &str, finalized: bool) -> bool {
             | ["shut", "up"]
             | ["עצור" | "תעצור" | "תפסיק" | "תפסיקי" | "די" | "שקט" | "מספיק"]
             | ["תפסיק", "את", "זה"]
+            | [
+                "עצור" | "תעצור" | "תעצר" | "עצרי" | "תעצרי",
+                "את",
+                "המוזיקה" | "המוסיקה" | "השיר",
+            ]
             | ["стоп" | "хватит" | "тихо" | "останови" | "остановись" | "выключи" | "замолчи"]
     )
 }
@@ -4267,6 +4272,7 @@ impl QuackApplianceController {
             // Tracks unblocked voice audio played in the current turn; cleared if `discard_tool_speech!`
             // aborts rejected tool-syntax audio so aborted speech never authorizes a pending Sound Pack.
             let mut sound_announced_audio = false;
+            let mut voiced_pre_tool_audio = false;
             // WHY: ChatGPT streams speech in real time. When the model ends the conversation in the
             // middle of its own sentence, the rest is still on its way and is not a repetition.
             const SAME_REPLY_GAP: Duration = Duration::from_millis(300);
@@ -4397,7 +4403,18 @@ impl QuackApplianceController {
                         let pcm = $bytes;
                         if !pcm.is_empty() {
                             reply_audio_at = Some(Instant::now());
-                            sound_announced_audio = true;
+                            let has_voiced_pcm = pcm.chunks_exact(2).any(|b| b != [0, 0]);
+                            if has_voiced_pcm {
+                                if !tool_completed_in_turn
+                                    && !answer.trim().is_empty()
+                                    && !is_pre_tool_sound_filler(&answer)
+                                {
+                                    voiced_pre_tool_audio = true;
+                                }
+                                if pending_sound.is_some() {
+                                    sound_announced_audio = true;
+                                }
+                            }
                             if audio_drain_rx.is_some() || turn_complete_pending {
                                 abort_active_voice_playback(
                                     &mut audio_drain_task, &mut audio_drain_rx,
@@ -4446,6 +4463,7 @@ impl QuackApplianceController {
                             );
                         }
                         sound_announced_audio = false;
+                        voiced_pre_tool_audio = false;
                         if !answer.is_empty() {
                             answer.clear();
                             dialogue(DialogueUpdate::Answer(String::new()));
@@ -4497,13 +4515,14 @@ impl QuackApplianceController {
                             pending_sound_release_cap
                                 .get_or_insert_with(|| now + Duration::from_millis(5_000));
                             // Grok generates warm live agentic intros (`sound::MAX_WAIT = 3_200 ms`)
-                            // inside the five-second cap; keep the tighter 2_400 ms budget for
-                            // Codex/modular/silent providers so silent fallbacks never add 1 s lag.
+                            // inside the five-second cap; keep a crisp 1_400 ms initial budget for
+                            // Codex/modular/silent providers (extended automatically up to 5 s as
+                            // soon as captions arrive) so silent hangs recover inside the 2.2 s SLA.
                             let sound_release_ms =
                                 if session.backend_name() == "xai-grok-realtime-ws" {
                                     3_400
                                 } else {
-                                    2_400
+                                    1_400
                                 };
                             pending_sound_release_deadline
                                 .get_or_insert_with(|| now + Duration::from_millis(sound_release_ms));
@@ -5345,23 +5364,42 @@ impl QuackApplianceController {
                             if late {
                                 draining_sound = Some(id);
                             } else {
-                                pending_sound = Some(id);
-                                // Pause mic uplink immediately once a sole Sound Pack is queued so
-                                // high-gain far-field AGC2 echo during the brief lead-in ("Here's a
-                                // duck!") never leaks into Gemini Live and cancels the pending sound.
-                                // If Gemini already spoke a pre-tool lead-in, also suppress any
-                                // duplicate post-tool lead-in. Never arm while other tools are still
-                                // in flight (compound requests like "play lion and turn off light").
-                                if in_flight_tools.is_empty()
-                                    && !session.has_pending_batch_siblings(&[completed.call_id.as_str()])
-                                    && !turn_had_non_launch_tool
-                                    && !turn_had_non_sound_tool
+                                // Check whether un-flushed opening audio held rejected tool syntax
+                                // before clearing generic filler so tool_speech_blocked is never lost.
+                                if opening_guard.tool_speech.blocked()
+                                    || opening_guard.tool_speech.partial()
                                 {
-                                    if timer.trace.audio_chunks_pre_tool > 0 {
-                                        suppress_post_tool_sound_audio = true;
+                                    discard_tool_speech!();
+                                    opening_guard.reset();
+                                } else {
+                                    let substantive_pre_tool_intro = !timer.trace.tool_speech_blocked
+                                        && timer.trace.audio_chunks_pre_tool > 0
+                                        && voiced_pre_tool_audio
+                                        && !answer.trim().is_empty()
+                                        && !is_pre_tool_sound_filler(&answer);
+                                    if substantive_pre_tool_intro {
+                                        sound_announced_audio = true;
+                                    } else {
+                                        // Discard un-flushed generic pre-tool filler ("Sure!") so
+                                        // it cannot flush post-tool and impersonate the real intro.
+                                        opening_guard.reset();
                                     }
-                                    let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                    // Pause mic uplink immediately once a sole Sound Pack is queued.
+                                    // Suppress duplicate post-tool lead-in ONLY when pre-tool speech
+                                    // already delivered a substantive sound introduction (never for
+                                    // generic filler like "Sure!").
+                                    if in_flight_tools.is_empty()
+                                        && !session.has_pending_batch_siblings(&[completed.call_id.as_str()])
+                                        && !turn_had_non_launch_tool
+                                        && !turn_had_non_sound_tool
+                                    {
+                                        if substantive_pre_tool_intro {
+                                            suppress_post_tool_sound_audio = true;
+                                        }
+                                        let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                                    }
                                 }
+                                pending_sound = Some(id);
                             }
                             voice_sound = Some(id);
                             if !late {
@@ -5389,6 +5427,7 @@ impl QuackApplianceController {
                                 if in_flight_tools.is_empty()
                                     && !session.has_pending_batch_siblings(&[completed.call_id.as_str()])
                                     && !turn_had_non_launch_tool
+                                    && pending_sound.is_none()
                                     && timer.trace.audio_chunks_pre_tool > 0
                                 {
                                     suppress_post_tool_action_audio = true;
@@ -7587,6 +7626,7 @@ impl QuackApplianceController {
                             suppress_post_tool_sound_audio = false;
                             finishing_reply = false;
                             sound_announced_audio = false;
+                            voiced_pre_tool_audio = false;
                             suppress_post_tool_chime_audio = false;
                             suppress_post_tool_noise_output = false;
                             post_tool_output_suppressed = false;
@@ -7769,6 +7809,8 @@ impl QuackApplianceController {
                                     && session.announce(&sound_introduction).await.unwrap_or(false)
                                 {
                                     reintroduced_sound = Some(id);
+                                    suppress_post_tool_sound_audio = false;
+                                    suppress_post_tool_action_audio = false;
                                     let until = tokio::time::Instant::now() + SOUND_REINTRODUCTION_WAIT;
                                     pending_sound_release_deadline = Some(until);
                                     pending_sound_release_cap = Some(until + SOUND_REINTRODUCTION_WAIT);
@@ -7984,6 +8026,7 @@ impl QuackApplianceController {
                             suppress_post_tool_sound_audio = false;
                             finishing_reply = false;
                             sound_announced_audio = false;
+                            voiced_pre_tool_audio = false;
                             suppress_post_tool_action_audio = false;
                             let turn_had_action_launch =
                                 std::mem::take(&mut turn_had_clean_action_launch);
@@ -8200,8 +8243,39 @@ impl QuackApplianceController {
                             let _ = runtime.ctx.pack_index.mark_played(&presentation.pack_id, now);
                             let _ = runtime.ctx.youtube.stop();
                             let _ = runtime.ctx.settings.set_active_app("sounds");
-                            let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
-                            sound_boundary.store(id, Ordering::Release);
+                            let intro = quack_agent::voice::format_sound_lead_in(
+                                &presentation.title,
+                                Some(&request.lang),
+                            );
+                            if !cancel_bg.load(Ordering::Acquire)
+                                && session.announce(&intro).await.unwrap_or(false)
+                            {
+                                pending_sound = Some(id);
+                                sound_introduction = intro;
+                                reintroduced_sound = Some(id);
+                                sound_announced_audio = false;
+                                voiced_pre_tool_audio = false;
+                                // Grant explicit prompt admission so PendingRecognition and
+                                // follow-up guards do not discard the authorized announcement.
+                                proactive_prompt_sent_in_turn = true;
+                                admission = Admission::Heard;
+                                suppress_post_tool_sound_audio = false;
+                                suppress_post_tool_action_audio = false;
+                                sound_post_turn_fence = false;
+                                pending_recognition = PendingRecognition::default();
+                                opening_guard.reset();
+                                let until = tokio::time::Instant::now() + SOUND_REINTRODUCTION_WAIT;
+                                pending_sound_release_deadline = Some(until);
+                                pending_sound_release_cap = Some(until + SOUND_REINTRODUCTION_WAIT);
+                                let _ = core_tx.send(CoreEvent::QuackVoicePauseMic);
+                            } else {
+                                runtime.ctx.withdraw_sound(id);
+                                log::warn!(
+                                    event = "quack_voice_async_sound_unannounced",
+                                    turn_id = turn_id;
+                                    "Withdrew async Sound Pack audio because no announcement channel was available"
+                                );
+                            }
                             ui_dirty.mark();
                         }
                     }
@@ -8876,6 +8950,30 @@ fn is_pre_tool_query_filler_exact(text: &str) -> bool {
         .collect();
     (1..=2).contains(&parts.len())
         && parts.iter().all(|p| PRE_TOOL_QUERY_FILLERS.contains(p))
+}
+
+/// Generic pre-tool acknowledgement/filler phrases that do NOT name any sound subject and
+/// must never satisfy sound announcement checks or suppress the real post-tool introduction.
+fn is_pre_tool_sound_filler(text: &str) -> bool {
+    if quack_agent::voice::is_sound_filler_phrase(text) {
+        return true;
+    }
+    let Some(lower) = normalize_query_filler_text(text) else {
+        return text.trim().is_empty();
+    };
+    if is_pre_tool_query_filler_exact(&lower) {
+        return true;
+    }
+    let parts: Vec<&str> = lower
+        .split([',', '…', '!'])
+        .map(|p| p.trim().trim_matches(|c: char| matches!(c, '.' | '!' | '?')))
+        .filter(|p| !p.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.len() <= 2
+        && parts.iter().all(|p| {
+            quack_agent::voice::is_sound_filler_phrase(p) || PRE_TOOL_QUERY_FILLERS.contains(p)
+        })
 }
 
 const OPENING_AUDIO_GUARD_BYTES: usize = 24_000 * 2 * 280 / 1_000;
@@ -18201,6 +18299,142 @@ mod capture_tests {
             "server-initiated Interrupted must clear voice_audio_playing immediately"
         );
         handle.cancel(&controller);
+    }
+
+    #[cfg(all(feature = "qa", feature = "fbdev"))]
+    #[test]
+    fn pre_tool_filler_speech_neither_suppresses_announcement_nor_authorizes_unannounced_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let packs_dir = dir.path().join("packs");
+        std::fs::create_dir_all(packs_dir.join("cow")).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([240, 200, 40, 255]))
+            .save(packs_dir.join("cow/visual.png"))
+            .unwrap();
+        audio::wav::write_mono(&packs_dir.join("cow/cow-take-1.wav"), 24_000, &vec![1_200i16; 12_000])
+            .unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.allow_media_fixtures = true;
+        rt_cfg.packs_dir = Some(packs_dir);
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+
+        // Part A: pre-tool filler ("Sure!") + sounds.play(cow) + real post-tool announcement ("Here's a cow.").
+        // Real post-tool announcement MUST NOT be muted as a duplicate lead-in.
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscript("What sound does a cow make?".into()));
+        session.push_ok(VoiceEvent::OutputTranscript("Sure!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![40u8; 9_600]));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "c_cow_1".into(),
+            name: "sounds".into(),
+            arguments: json!({"action": "play", "subject": "cow", "lang": "en"}),
+        });
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.tool_response_count.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            let _ = player.render_frames(480, 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+        session.push_ok(VoiceEvent::OutputTranscript("Here's a cow.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![60u8; 9_600]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        let wait_boundary = Instant::now() + Duration::from_secs(3);
+        while controller.voice_sound_boundary.load(Ordering::Acquire) == 0
+            && Instant::now() < wait_boundary
+        {
+            let _ = player.render_frames(480, 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let trace_a = controller
+            .runtime()
+            .ctx
+            .traces
+            .snapshot(10)
+            .recent_turns
+            .into_iter()
+            .find(|t| t.tools.iter().any(|x| x.tool == "sounds.play"))
+            .expect("expected sounds.play trace");
+        assert!(
+            !trace_a.duplicate_leadin_suppressed,
+            "pre-tool filler must NOT suppress the real post-tool announcement"
+        );
+        assert!(
+            trace_a.audio_chunks_post_tool > 0,
+            "real post-tool announcement audio must be played"
+        );
+        handle.cancel(&controller);
+        controller.voice_sound_boundary.store(0, Ordering::Release);
+
+        // Part B: pre-tool filler ("Sure!") + sounds.play(cow) + NO post-tool audio -> TurnComplete.
+        // Pre-tool filler must NOT authorize releasing an unannounced recording!
+        let player2 = audio::Player::headless(48_000);
+        let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
+        let (ui_tx2, _ui_rx2) = std::sync::mpsc::channel();
+        let session2 = Arc::new(ScriptedResultVoiceSession::new());
+        session2.push_ok(VoiceEvent::SessionReady);
+        session2.push_ok(VoiceEvent::InputTranscript("What sound does a cow make?".into()));
+        session2.push_ok(VoiceEvent::OutputTranscript("Sure!".into()));
+        session2.push_ok(VoiceEvent::AudioPcm24k(vec![40u8; 9_600]));
+        session2.push_ok(VoiceEvent::ToolCall {
+            call_id: "c_cow_2".into(),
+            name: "sounds".into(),
+            arguments: json!({"action": "play", "subject": "cow", "lang": "en"}),
+        });
+        controller.inject_qa_voice(session2.clone());
+        let handle2 = controller
+            .start_live_voice_turn(player2.clone(), core_tx2, ui_tx2, None)
+            .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while session2.tool_response_count.load(Ordering::Acquire) == 0 && Instant::now() < deadline2 {
+            let _ = player2.render_frames(480, 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session2.tool_response_count.load(Ordering::Acquire), 1);
+        session2.push_ok(VoiceEvent::TurnComplete);
+        let settle = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < settle {
+            let _ = player2.render_frames(480, 1);
+            if controller
+                .runtime()
+                .ctx
+                .traces
+                .snapshot(10)
+                .recent_turns
+                .iter()
+                .any(|t| t.error_kind.as_deref() == Some("sound_unannounced"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            controller.voice_sound_boundary.load(Ordering::Acquire),
+            0,
+            "pre-tool filler speech must never release an unannounced sound"
+        );
+        assert!(
+            controller
+                .runtime()
+                .ctx
+                .traces
+                .snapshot(10)
+                .recent_turns
+                .iter()
+                .any(|t| t.error_kind.as_deref() == Some("sound_unannounced")),
+            "unannounced sound after pre-tool filler must withdraw with sound_unannounced"
+        );
+        handle2.cancel(&controller);
     }
 
     #[cfg(feature = "qa")]

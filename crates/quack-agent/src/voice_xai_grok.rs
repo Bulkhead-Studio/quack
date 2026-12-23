@@ -49,8 +49,10 @@ pub const GROK_LIVE_VOICES: &[&str] = &["ara", "eve", "rex", "sal", "leo"];
 
 const CLIENT_SECRET_TTL_SECS: u64 = 300;
 const CLIENT_SECRET_MIN_REMAINING: Duration = Duration::from_secs(45);
-// Keep a short hesitation inside a request while leaving budget for tool execution.
-const END_OF_TURN_SILENCE_MS: u32 = 380;
+// xAI server_vad adds ~530 ms of internal end-of-speech hangover on top of
+// `silence_duration_ms`; 240 ms yields ~770 ms real silence (preserving 650 ms pauses
+// with +120 ms headroom while avoiding 1,000 ms local EOS fallback stalls).
+const END_OF_TURN_SILENCE_MS: u32 = 240;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const SETUP_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -202,6 +204,7 @@ pub fn build_grok_voice_instructions(base_instruction: &str) -> String {
     let grok_discipline = "\
 GROK VOICE STYLE & TOOL DISCIPLINE:
 - First distinguish quoted words, pretend play and corrections from real commands. During a call-and-response game, even an apparent command can be the cue. Say the agreed answer with NO tool call. Respect requests for voice only.
+- When asked to say or repeat specific words or a number (e.g. \"say ...\", \"תגיד ...\", \"скажи ...\"), speak ONLY those exact words with NO tool call and NO follow-up question.
 - For a timer control use the timer ID from the most recent successful receipt. A pause, resume, cancellation or status check never starts a new timer. Ask about an ambiguous duration or target. Do not guess a unit or repeat a failed change.
 - Match each new request independently and switch languages immediately mid-session (including between Hebrew, Russian, and English). On tool results obey `reply_lang` strictly for that single result: he means Hebrew, ru means Russian, en means English. Speak numbers, units and times in that language and ignore the language of field names.
 - Use a warm, lively voice. Give the answer first in one short sentence unless asked for detail.
@@ -209,7 +212,7 @@ GROK VOICE STYLE & TOOL DISCIPLINE:
 - Launching `canvas_show` automatically stops active music or media; never pair `media_stop` with `canvas_show`.
 - For weather, give only current temperature and sky plus today's high/low in Celsius/metric unless the user explicitly asked for Fahrenheit or a multi-day forecast; never recite a multi-day essay.
 - Avoid sign-offs and filler such as \"Enjoy!\", \"תהנו!\" or \"שימו לב!\".
-- For any requested sound, call `sounds(action=\"play\")` silently first with English `subject` (use `sounds(action=\"search\")` only for open browsing). When a `sounds` result has a playing status, say one brief, warm, natural 2–5 word phrase in `reply_lang` naming `subject` (and `variant` if present), varying your phrasing rather than repeating a fixed script, as a single phrase with no second sentence, no sign-off, and no sound imitation—the device plays the real recording next. Never describe the picture, repeat the tool call, or speak JSON or tool details.";
+- For any requested sound, call `sounds(action=\"play\")` silently first with English `subject` (use `sounds(action=\"search\")` only for open browsing). When a `sounds` result has status `playing`, `replaying`, or `playing_alternate`: if `say` is present, speak ONLY those exact words; otherwise say one brief, warm, natural 2–5 word phrase in `reply_lang` naming `subject` (and `variant` if present), varying your phrasing rather than repeating a fixed script, as a single phrase with no second sentence, no sign-off, and no sound imitation—never say \"I replayed it\" without naming `subject`, because the device plays the real recording next. Never describe the picture, repeat the tool call, or speak JSON or tool details.";
     let trimmed = base_instruction.trim();
     format!("{}\n\n{grok_discipline}\n\n{trimmed}", crate::prompt::LIVE_TURN_RULES)
 }
@@ -575,9 +578,38 @@ fn continue_frame() -> Value {
 /// One reply with its own instructions. The session's return with the next one.
 fn say_frame(phrase: &str) -> Value {
     json!({"type": "response.create", "response": {
+        "modalities": ["audio", "text"],
         "instructions": crate::voice::say_exactly(phrase),
         "tool_choice": "none",
     }})
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchContinuation {
+    Silent,
+    MediaStopOnly,
+    SoundLeadIn { text: String },
+    Continue,
+}
+
+impl From<ToolReplyPlan> for BatchContinuation {
+    fn from(plan: ToolReplyPlan) -> Self {
+        match plan {
+            ToolReplyPlan::Silent => Self::Silent,
+            ToolReplyPlan::SoundLeadIn { text } => Self::SoundLeadIn { text },
+            ToolReplyPlan::Continue => Self::Continue,
+        }
+    }
+}
+
+impl BatchContinuation {
+    fn into_plan(self) -> ToolReplyPlan {
+        match self {
+            Self::Silent => ToolReplyPlan::Silent,
+            Self::MediaStopOnly | Self::Continue => ToolReplyPlan::Continue,
+            Self::SoundLeadIn { text } => ToolReplyPlan::SoundLeadIn { text },
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -614,8 +646,9 @@ struct GrokToolBatchState {
     buffered_tool_calls: Vec<VoiceEvent>,
     first_buffered_tool_at: Option<Instant>,
     last_tool_buffer_wait_ms: Option<u64>,
-    continuation: Option<ToolReplyPlan>,
+    continuation: Option<BatchContinuation>,
     sound: Option<sound::Introduction>,
+    last_sound_lang: Option<String>,
     arm_pre_play_hold: bool,
     pre_play_hold: Option<PrePlaySpeechHold>,
     suppress_pre_play_for_response: bool,
@@ -884,11 +917,21 @@ impl GrokToolBatchState {
     }
 
     /// Fold sibling results in order. A substantive question always needs
-    /// the provider. A silent acknowledgement never displaces a sound.
+    /// the provider. A silent acknowledgement or succeeded media-stop companion
+    /// never displaces a playing sound introduction.
+    #[cfg(test)]
     fn record_responses(
         &mut self,
         call_ids: &[String],
         plan: ToolReplyPlan,
+    ) -> Option<(ToolReplyPlan, u64)> {
+        self.record_continuation(call_ids, BatchContinuation::from(plan))
+    }
+
+    fn record_continuation(
+        &mut self,
+        call_ids: &[String],
+        next: BatchContinuation,
     ) -> Option<(ToolReplyPlan, u64)> {
         if !self
             .unanswered_call_ids
@@ -897,10 +940,29 @@ impl GrokToolBatchState {
         {
             return None; // Interrupted, already settled, or superseded while sending.
         }
-        self.continuation = Some(match (self.continuation.take(), plan) {
-            (Some(ToolReplyPlan::Continue), _) => ToolReplyPlan::Continue,
-            (Some(previous), ToolReplyPlan::Silent) => previous,
-            (_, plan) => plan,
+        self.continuation = Some(match (self.continuation.take(), next) {
+            (Some(BatchContinuation::Continue), _) | (_, BatchContinuation::Continue) => {
+                BatchContinuation::Continue
+            }
+            (Some(BatchContinuation::SoundLeadIn { text }), BatchContinuation::Silent | BatchContinuation::MediaStopOnly) => {
+                BatchContinuation::SoundLeadIn { text }
+            }
+            (Some(BatchContinuation::Silent | BatchContinuation::MediaStopOnly) | None, BatchContinuation::SoundLeadIn { text }) => {
+                BatchContinuation::SoundLeadIn { text }
+            }
+            (Some(BatchContinuation::SoundLeadIn { .. }), BatchContinuation::SoundLeadIn { text }) => {
+                BatchContinuation::SoundLeadIn { text }
+            }
+            (Some(BatchContinuation::MediaStopOnly), BatchContinuation::Silent)
+            | (Some(BatchContinuation::Silent) | None, BatchContinuation::MediaStopOnly) => {
+                BatchContinuation::MediaStopOnly
+            }
+            (Some(BatchContinuation::MediaStopOnly), BatchContinuation::MediaStopOnly) => {
+                BatchContinuation::MediaStopOnly
+            }
+            (Some(BatchContinuation::Silent) | None, BatchContinuation::Silent) => {
+                BatchContinuation::Silent
+            }
         });
         self.settle_cancelled(call_ids)
     }
@@ -949,7 +1011,7 @@ impl GrokToolBatchState {
         }
         self.continuation
             .take()
-            .map(|plan| (plan, self.interrupt_epoch))
+            .map(|c| (c.into_plan(), self.interrupt_epoch))
     }
 
     fn has_pending_siblings(&self, call_ids: &[&str]) -> bool {
@@ -988,9 +1050,31 @@ fn extract_response_id(parsed: &Value) -> Option<&str> {
     })
 }
 
+fn sanitize_turn_detection_summary(td: &Value) -> Option<String> {
+    if let Some(td_obj) = td.as_object() {
+        let td_type = match td_obj.get("type").and_then(Value::as_str) {
+            Some("server_vad") => "server_vad",
+            Some("semantic_vad") => "semantic_vad",
+            Some("none") => "none",
+            _ => "other",
+        };
+        let sil = td_obj.get("silence_duration_ms").and_then(Value::as_u64);
+        let thr = td_obj.get("threshold").and_then(Value::as_f64);
+        let cr = td_obj.get("create_response").and_then(Value::as_bool);
+        Some(format!(
+            "type={td_type},silence_ms={sil:?},threshold={thr:?},create_response={cr:?}"
+        ))
+    } else if td.is_null() {
+        Some("null".to_string())
+    } else {
+        None
+    }
+}
+
 struct GrokWsConnectTiming {
     ws_connect_ms: u64,
     session_update_ms: u64,
+    echoed_turn_detection: Option<String>,
 }
 
 async fn connect_grok_websocket(
@@ -1207,14 +1291,16 @@ impl GrokRealtimeVoiceSession {
         // (zero idle WebSockets — HTTP client_secret only).
         spawn_xai_client_secret_refill(norm_base, active_token.access_token);
 
+        let td_summary = timing.echoed_turn_detection.as_deref().unwrap_or("none");
         log::info!(
             event = "xai_grok_connect_timing",
             token_ms = token_ms,
             mint_ms = mint_ms,
             mint_cache_hit = mint_cache_hit,
             ws_connect_ms = timing.ws_connect_ms,
-            session_update_ms = timing.session_update_ms;
-            "Grok Voice Realtime session connected"
+            session_update_ms = timing.session_update_ms,
+            echoed_turn_detection = td_summary;
+            "Grok Voice Realtime session connected (turn_detection={td_summary})"
         );
         Ok(session)
     }
@@ -1263,11 +1349,20 @@ impl GrokRealtimeVoiceSession {
         // Gate connect() on `session.updated` (mirrors Gemini Live `setupComplete`).
         let mut queued = VecDeque::new();
         let mut seen_tools = HashSet::new();
+        let mut echoed_turn_detection: Option<String> = None;
         let setup_res = tokio::time::timeout(opts.setup_timeout, async {
             let setup_tool_in_resp = AtomicBool::new(false);
             while let Some(frame) = source.next().await {
                 match frame {
                     Ok(Message::Text(text)) => {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&text)
+                            && parsed.get("type").and_then(Value::as_str) == Some("session.updated")
+                            && let Some(td) = parsed
+                                .pointer("/session/turn_detection")
+                                .or_else(|| parsed.pointer("/session/audio/input/turn_detection"))
+                        {
+                            echoed_turn_detection = sanitize_turn_detection_summary(td);
+                        }
                         let parsed_events = parse_grok_frame_with_state(
                             &text,
                             &mut seen_tools,
@@ -1334,6 +1429,7 @@ impl GrokRealtimeVoiceSession {
                     GrokWsConnectTiming {
                         ws_connect_ms,
                         session_update_ms,
+                        echoed_turn_detection,
                     },
                 ))
             }
@@ -1391,9 +1487,10 @@ impl GrokRealtimeVoiceSession {
             }
             ToolReplyPlan::Silent => {}
             ToolReplyPlan::SoundLeadIn { text } => {
+                let fallback_lang = self.tool_batch.lock().unwrap().last_sound_lang.take();
                 let (frame, intro) = match sound::Introduction::scripted(&text) {
                     Some(intro) => (say_frame(&text), intro),
-                    None => (continue_frame(), sound::Introduction::new(None)),
+                    None => (continue_frame(), sound::Introduction::new(fallback_lang)),
                 };
                 return self.send_response_create(frame, Some(epoch), Some(intro)).await;
             }
@@ -2091,14 +2188,29 @@ impl VoiceSession for GrokRealtimeVoiceSession {
             if !silent && is_sound_search_response(&name, &resp_val) {
                 saw_sound_search = true;
             }
+            let sound_reply_lang = resp_val
+                .get("reply_lang")
+                .and_then(Value::as_str)
+                .map(crate::state::normalize_lang_tag)
+                .filter(|s| !s.is_empty());
+            let media_stop_companion =
+                !silent && crate::voice::is_media_stop_companion_for_sound(&name, &resp_val);
             let (frame, plan) =
                 receipt::function_call_output_frame(&call_id, &name, resp_val, silent);
             self.send_json(&frame).await?;
             let mut batch = self.tool_batch.lock().unwrap();
+            if matches!(plan, ToolReplyPlan::SoundLeadIn { .. }) {
+                batch.last_sound_lang = sound_reply_lang;
+            }
             if saw_sound_search && matches!(plan, ToolReplyPlan::Continue) {
                 batch.arm_pre_play_hold = true;
             }
-            ready = batch.record_responses(&[call_id], plan);
+            let next_cont = if media_stop_companion && matches!(plan, ToolReplyPlan::Continue) {
+                BatchContinuation::MediaStopOnly
+            } else {
+                BatchContinuation::from(plan)
+            };
+            ready = batch.record_continuation(&[call_id], next_cont);
         }
         self.continue_reply(ready).await
     }
@@ -2130,7 +2242,20 @@ impl VoiceSession for GrokRealtimeVoiceSession {
         let Some(intro) = sound::Introduction::scripted(phrase) else {
             return Ok(false);
         };
-        self.send_response_create(say_frame(phrase), None, Some(intro)).await?;
+        let Some(prompt) = crate::voice::say_exactly(phrase) else {
+            return Ok(false);
+        };
+        self.send_json(&json!({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": prompt }],
+            },
+        }))
+        .await?;
+        self.send_response_create(say_frame(phrase), None, Some(intro))
+            .await?;
         Ok(true)
     }
 
@@ -2180,7 +2305,7 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                 return Ok(Some(ev));
             }
             let now = Instant::now();
-            let (wait_until, flushed_pre_play) = {
+            let (wait_until, flushed_pre_play, sound_timed_out) = {
                 let mut batch = self.tool_batch.lock().unwrap();
                 let mut asr = self.input_asr.lock().unwrap();
                 if asr.fallback_at().is_some_and(|at| at <= now)
@@ -2191,9 +2316,10 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                 let wait = asr.fallback_at().map_or(deadline, |at| deadline.min(at));
                 let intro = batch.sound.as_ref();
                 let heard = intro.is_some_and(sound::Introduction::was_heard);
+                let mut timed_out = false;
                 let wait = if let Some(due) = intro.and_then(sound::Introduction::deadline) {
                     if now >= due {
-                        // Retire all late output, even if the server omitted response.done.
+                        // Retire all late output and cancel on server so follow-up announce() never collides.
                         if !heard {
                             batch.last_sound_intro_reject_reason = Some("deadline_expired");
                         }
@@ -2202,13 +2328,17 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                         self.assistant_speaking.store(false, Ordering::Release);
                         self.tool_call_in_response.store(false, Ordering::Release);
                         log::info!(event = "xai_grok_sound_timeout"; "Expired live sound introduction");
-                        return Ok(Some(VoiceEvent::TurnComplete));
+                        timed_out = true;
+                        wait
+                    } else {
+                        wait.min(due)
                     }
-                    wait.min(due)
                 } else {
                     wait
                 };
-                if let Some(hold_deadline) = batch.pre_play_hold.as_ref().and_then(|h| h.deadline) {
+                if timed_out {
+                    (wait, None, true)
+                } else if let Some(hold_deadline) = batch.pre_play_hold.as_ref().and_then(|h| h.deadline) {
                     if now >= hold_deadline {
                         let hold = batch.pre_play_hold.take().unwrap();
                         let has_buffered_sound_call = batch.buffered_tool_calls.iter().any(|ev| {
@@ -2226,19 +2356,23 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                                     "Suppressed pre-play Grok speech emitted before sounds tool call"
                                 );
                             }
-                            (wait, None)
+                            (wait, None, false)
                         } else if !hold.events.is_empty() {
-                            (wait, Some(hold.events))
+                            (wait, Some(hold.events), false)
                         } else {
-                            (wait, None)
+                            (wait, None, false)
                         }
                     } else {
-                        (wait.min(hold_deadline), None)
+                        (wait.min(hold_deadline), None, false)
                     }
                 } else {
-                    (wait, None)
+                    (wait, None, false)
                 }
             };
+            if sound_timed_out {
+                let _ = self.send_json(&json!({ "type": "response.cancel" })).await;
+                return Ok(Some(VoiceEvent::TurnComplete));
+            }
             if let Some(flushed) = flushed_pre_play {
                 let mut iter = flushed.into_iter();
                 if let Some(first) = iter.next() {
@@ -2760,6 +2894,19 @@ mod tests {
         assert_eq!(
             realtime_ws_url("https://api.x.ai/v1", "models/gemini-4-live"),
             "wss://api.x.ai/v1/realtime?model=grok-voice-latest"
+        );
+        // Provider-controlled turn_detection.type strings are restricted to a closed tag set.
+        let safe_td = sanitize_turn_detection_summary(&json!({
+            "type": "private-sentinel-token",
+            "silence_duration_ms": 240
+        }))
+        .unwrap();
+        assert!(safe_td.starts_with("type=other,"), "{safe_td}");
+        assert!(!safe_td.contains("private-sentinel-token"));
+        assert_eq!(
+            sanitize_turn_detection_summary(&json!({"type": "server_vad", "silence_duration_ms": 240}))
+                .as_deref(),
+            Some("type=server_vad,silence_ms=Some(240),threshold=None,create_response=None")
         );
     }
 
@@ -4664,6 +4811,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn split_media_stop_and_sound_batch_preserves_sound_lead_in() {
+        let mut state = GrokToolBatchState::default();
+        state.unanswered_call_ids = vec!["stop".into(), "cow".into()];
+        assert_eq!(
+            state.record_continuation(&["stop".into()], BatchContinuation::MediaStopOnly),
+            None
+        );
+        assert_eq!(
+            state.record_continuation(
+                &["cow".into()],
+                BatchContinuation::SoundLeadIn {
+                    text: "Here's a cow.".into(),
+                },
+            ),
+            Some((
+                ToolReplyPlan::SoundLeadIn {
+                    text: "Here's a cow.".into(),
+                },
+                0
+            ))
+        );
+        let mut solo = GrokToolBatchState::default();
+        solo.unanswered_call_ids = vec!["stop".into()];
+        assert_eq!(
+            solo.record_continuation(&["stop".into()], BatchContinuation::MediaStopOnly),
+            Some((ToolReplyPlan::Continue, 0))
+        );
+    }
+
     #[tokio::test]
     async fn clock_and_weather_always_use_live_grok_voice_with_zero_local_tts() {
         use VoiceEvent::*;
@@ -5016,8 +5193,19 @@ mod tests {
         assert_eq!(session.take_sound_intro_rejection(), Some("empty"));
 
         assert!(session.announce("הנה פרה.").await.unwrap());
+        let item_msg: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(item_msg["type"], "conversation.item.create");
+        assert_eq!(item_msg["item"]["role"], "user");
+        assert!(
+            item_msg["item"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("הנה פרה.")
+        );
         let asked: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(asked["type"], "response.create");
+        assert_eq!(asked["response"]["modalities"], json!(["audio", "text"]));
         assert_eq!(asked["response"]["tool_choice"], "none");
         assert!(asked["response"]["instructions"].as_str().unwrap().ends_with("הנה פרה."));
         send_grok_frames(&mut ws, &[

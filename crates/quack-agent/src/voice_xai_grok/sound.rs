@@ -294,19 +294,7 @@ pub fn validate_intro_caption(
 
 /// Nothing here names a thing, as in the first half of "Sure! Here's a cow."
 fn is_filler(sentence: &str) -> bool {
-    extract_alnum_tokens(sentence).iter().all(|token| {
-        matches!(
-            token.as_str(),
-            "sure" | "ok" | "okay" | "yes" | "yeah" | "yep" | "alright" | "all" | "right" | "of"
-                | "course" | "got" | "it" | "great" | "cool" | "absolutely" | "no" | "problem"
-                | "done" | "listen" | "hear" | "to" | "this" | "one" | "hey" | "here" | "we" | "go"
-                | "you" | "are" | "בטח" | "בסדר" | "כמובן" | "אוקיי" | "אוקי" | "סבבה" | "כן"
-                | "טוב" | "מעולה" | "בשמחה" | "בוצע" | "הנה" | "זה" | "הקשיבו" | "הקשב"
-                | "הקשיבי" | "תקשיבו" | "שימו" | "לב" | "конечно" | "хорошо" | "да" | "ладно"
-                | "окей" | "отлично" | "готово" | "сейчас" | "пожалуйста" | "вот" | "слушай"
-                | "слушайте" | "послушай" | "послушайте" | "внимание"
-        )
-    })
+    crate::voice::is_sound_filler_phrase(sentence)
 }
 
 /// Where the first complete sentence ends, including its punctuation. An ellipsis is a pause
@@ -391,9 +379,14 @@ pub(super) struct Introduction {
     caption: String,
     /// Audio that belongs to no accepted sentence yet.
     held: Vec<u8>,
+    /// Leading all-zero PCM buffered after judgement until a non-zero sample confirms
+    /// voiced audio arrived (prevents emitting silent PCM that could falsely satisfy
+    /// bridge announcement checks).
+    leading_silence: Vec<u8>,
     /// The accepted words, until their first audio leaves.
     announcing: Option<String>,
     spoken_bytes: usize,
+    voiced_pcm: bool,
     gap: Gap,
     /// More words followed the accepted sentence, so any audio after a gap is theirs.
     more_words: bool,
@@ -420,8 +413,10 @@ impl Introduction {
             stage: Stage::Waiting,
             caption: String::new(),
             held: Vec::new(),
+            leading_silence: Vec::new(),
             announcing: None,
             spoken_bytes: 0,
+            voiced_pcm: false,
             gap: Gap::default(),
             more_words: false,
             refused: 0,
@@ -461,7 +456,7 @@ impl Introduction {
     }
 
     pub(super) fn was_heard(&self) -> bool {
-        self.spoken_bytes > 0
+        self.spoken_bytes > 0 && self.voiced_pcm
     }
 
     /// Replace the frame's speech with whatever may play now.
@@ -562,6 +557,9 @@ impl Introduction {
     }
 
     fn play(&mut self, mut pcm: Vec<u8>, events: &mut Vec<VoiceEvent>) {
+        if self.rejected {
+            return;
+        }
         match self.stage {
             Stage::Over => return,
             Stage::Waiting => {
@@ -573,16 +571,37 @@ impl Introduction {
                 return;
             }
             Stage::Speaking if !self.held.is_empty() => {
-                self.held.extend_from_slice(&pcm);
+                let remaining = MAX_PCM_BYTES
+                    .saturating_sub(self.spoken_bytes)
+                    .saturating_sub(self.held.len())
+                    & !1;
+                if remaining == 0 {
+                    self.end(events);
+                    return;
+                }
+                if pcm.len() >= remaining {
+                    self.held.extend_from_slice(&pcm[..remaining]);
+                    self.end(events);
+                } else {
+                    self.held.extend_from_slice(&pcm);
+                }
                 return;
             }
             Stage::Speaking => {}
         }
         let mut finished = false;
         if let Some(at) = self.gap.resumes_at(&pcm) {
-            let next = pcm.split_off(at);
+            let mut next = pcm.split_off(at);
             finished = self.more_words;
             if !finished {
+                let remaining_after = MAX_PCM_BYTES
+                    .saturating_sub(self.spoken_bytes)
+                    .saturating_sub(pcm.len())
+                    & !1;
+                if next.len() > remaining_after {
+                    next.truncate(remaining_after);
+                    finished = true;
+                }
                 self.held = next;
             }
         }
@@ -591,14 +610,54 @@ impl Introduction {
             finished = true;
         }
         if !pcm.is_empty() {
-            self.spoken_bytes += pcm.len();
-            if let Some(words) = self.announcing.take() {
-                events.push(VoiceEvent::OutputTranscript(words));
+            let chunk_voiced = pcm.chunks_exact(2).any(|b| b != [0, 0]);
+            if !self.voiced_pcm && !chunk_voiced {
+                let remaining = MAX_PCM_BYTES
+                    .saturating_sub(self.spoken_bytes)
+                    .saturating_sub(self.held.len())
+                    .saturating_sub(self.leading_silence.len())
+                    & !1;
+                if pcm.len() > remaining {
+                    pcm.truncate(remaining);
+                    finished = true;
+                }
+                self.leading_silence.extend_from_slice(&pcm);
+            } else {
+                if !self.voiced_pcm {
+                    if !self.leading_silence.is_empty() {
+                        let mut combined = std::mem::take(&mut self.leading_silence);
+                        let cap = MAX_PCM_BYTES.saturating_sub(self.spoken_bytes) & !1;
+                        combined.extend_from_slice(&pcm);
+                        if combined.len() > cap {
+                            combined.truncate(cap);
+                            finished = true;
+                        }
+                        pcm = combined;
+                    }
+                    // Verify voiced samples survive truncation before marking voiced or emitting.
+                    // Once leading silence fills MAX_PCM_BYTES without any surviving voiced sample,
+                    // latch `rejected` permanently so later packets cannot reset the cap.
+                    if !pcm.chunks_exact(2).any(|b| b != [0, 0]) {
+                        self.held.clear();
+                        if finished {
+                            self.rejected = true;
+                            self.end(events);
+                        }
+                        return;
+                    }
+                    self.voiced_pcm = true;
+                }
+                self.spoken_bytes += pcm.len();
+                if let Some(words) = self.announcing.take() {
+                    events.push(VoiceEvent::OutputTranscript(words));
+                }
+                events.push(VoiceEvent::AudioPcm24k(pcm));
             }
-            events.push(VoiceEvent::AudioPcm24k(pcm));
         }
         if finished {
-            self.held.clear();
+            if self.spoken_bytes >= MAX_PCM_BYTES {
+                self.held.clear();
+            }
             self.end(events);
         }
     }
@@ -610,11 +669,32 @@ impl Introduction {
         }
         if !self.held.is_empty() {
             // A long pause inside the only sentence. Everything held is its ending.
-            let rest = std::mem::take(&mut self.held);
-            self.spoken_bytes += rest.len();
-            events.push(VoiceEvent::AudioPcm24k(rest));
+            let mut rest = std::mem::take(&mut self.held);
+            let rest_voiced = rest.chunks_exact(2).any(|b| b != [0, 0]);
+            if self.voiced_pcm || rest_voiced {
+                if !self.voiced_pcm && !self.leading_silence.is_empty() {
+                    let mut combined = std::mem::take(&mut self.leading_silence);
+                    combined.extend_from_slice(&rest);
+                    rest = combined;
+                }
+                let remaining = MAX_PCM_BYTES.saturating_sub(self.spoken_bytes) & !1;
+                if rest.len() > remaining {
+                    rest.truncate(remaining);
+                }
+                if self.voiced_pcm || rest.chunks_exact(2).any(|b| b != [0, 0]) {
+                    self.voiced_pcm = true;
+                    if !rest.is_empty() {
+                        self.spoken_bytes += rest.len();
+                        if let Some(words) = self.announcing.take() {
+                            events.push(VoiceEvent::OutputTranscript(words));
+                        }
+                        events.push(VoiceEvent::AudioPcm24k(rest));
+                    }
+                }
+            }
         }
-        if self.spoken_bytes > 0 {
+        self.leading_silence.clear();
+        if self.spoken_bytes > 0 && self.voiced_pcm {
             self.stage = Stage::Over;
             events.push(VoiceEvent::TurnComplete);
         }
@@ -690,14 +770,15 @@ impl Introduction {
         };
         let expired = self.deadline().is_some_and(|at| Instant::now() >= at);
         let odd_pcm = self.stage == Stage::Waiting && self.held.len() % 2 != 0;
-        if status == "completed" && !expired && !odd_pcm {
+        if status == "completed" && !expired && !odd_pcm && !self.rejected {
             self.judge(true, events);
+            self.end(events);
         }
-        self.end(events);
-        let reject_reason = if self.stage == Stage::Over {
-            None
-        } else if status != "completed" {
+        let already_over = self.stage == Stage::Over;
+        let reject_reason = if status != "completed" {
             Some("incomplete_status")
+        } else if already_over {
+            None
         } else if self.tool_speech {
             Some("tool_speech")
         } else if self.rejected {
@@ -711,7 +792,7 @@ impl Introduction {
         } else {
             Some("empty")
         };
-        if reject_reason.is_some() {
+        if reject_reason.is_some() && !already_over {
             if self.tool_speech {
                 events.push(VoiceEvent::ToolSpeechBlocked);
             }
@@ -910,5 +991,104 @@ mod tests {
         assert!(matches!(events.as_slice(), [VoiceEvent::ToolSpeechBlocked, VoiceEvent::TurnComplete]));
         let cut = Introduction::new(Some("en".into())).finish(&json!({"response":{"status":"failed"}}), &mut Vec::new());
         assert_eq!(cut.reject_reason, Some("incomplete_status"));
+    }
+
+    #[test]
+    fn zero_pcm_or_failed_response_never_settles_as_released() {
+        // 1. Valid caption + all-zero PCM must emit ZERO AudioPcm24k / OutputTranscript frames
+        //    and be rejected (never satisfying downstream bridge announcement checks).
+        let mut silent_intro = Introduction::new(Some("en".into()));
+        let mut silent_out = Vec::new();
+        for (frame, event) in [words("Here's a cow!"), audio(vec![0u8; 9_600])] {
+            let mut evs = vec![event];
+            silent_intro.hold(&frame, &mut evs);
+            silent_out.extend(evs);
+        }
+        let silent_settled =
+            silent_intro.finish(&json!({"response":{"status":"completed"}}), &mut silent_out);
+        assert!(!silent_settled.released);
+        assert_eq!(silent_settled.reject_reason, Some("empty_or_odd_pcm"));
+        assert!(
+            !silent_out
+                .iter()
+                .any(|e| matches!(e, VoiceEvent::AudioPcm24k(_) | VoiceEvent::OutputTranscript(_))),
+            "all-zero PCM must never emit AudioPcm24k or OutputTranscript: {silent_out:?}"
+        );
+
+        // 1b. MAX_PCM_BYTES (168,000) of leading zero bytes followed by multiple voiced PCM
+        //     packets must latch rejection permanently and emit ZERO audio.
+        let mut trunc_intro = Introduction::new(Some("en".into()));
+        let mut trunc_out = Vec::new();
+        for (frame, event) in [
+            words("Here's a cow!"),
+            audio(vec![0u8; MAX_PCM_BYTES]),
+            audio(sentence(3_000, 100)),
+            audio(sentence(4_000, 200)),
+        ] {
+            let mut evs = vec![event];
+            trunc_intro.hold(&frame, &mut evs);
+            trunc_out.extend(evs);
+        }
+        let trunc_settled =
+            trunc_intro.finish(&json!({"response":{"status":"completed"}}), &mut trunc_out);
+        assert!(!trunc_settled.released);
+        assert!(
+            !trunc_out
+                .iter()
+                .any(|e| matches!(e, VoiceEvent::AudioPcm24k(_) | VoiceEvent::OutputTranscript(_))),
+            "truncated leading-silence audio must never emit silent PCM: {trunc_out:?}"
+        );
+
+        // 2. Valid caption + voiced audio followed by `response.audio.done` and then a failed
+        //    `response.done` must report `incomplete_status` without duplicating TurnComplete.
+        let mut intro = Introduction::new(Some("en".into()));
+        let mut out = Vec::new();
+        for (frame, event) in [words("Here's a cow."), audio(sentence(3_000, 300))] {
+            let mut events = vec![event];
+            intro.hold(&frame, &mut events);
+            out.extend(events);
+        }
+        let mut done_ev = Vec::new();
+        intro.hold(&json!({"type":"response.audio.done"}), &mut done_ev);
+        out.extend(done_ev);
+        let settled = intro.finish(&json!({"response":{"status":"failed"}}), &mut out);
+        assert!(!settled.released, "failed response.done after audio.done must not settle as released");
+        assert_eq!(settled.reject_reason, Some("incomplete_status"));
+        assert_eq!(
+            out.iter().filter(|e| matches!(e, VoiceEvent::TurnComplete)).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn post_pause_held_audio_still_enforces_max_pcm_bytes() {
+        // After a >= 200 ms gap moves audio into `self.held`, subsequent packets + end() must
+        // still enforce MAX_PCM_BYTES (3.5 s).
+        let mut intro = Introduction::new(Some("en".into()));
+        let mut out = Vec::new();
+        let pause_and_first = [sentence(3_000, 400), sentence(4_000, 400)].concat();
+        let huge_tail = sentence(5_000, 4_500);
+        for (frame, event) in [
+            words("Listen... a lion!"),
+            audio(pause_and_first),
+            audio(huge_tail),
+        ] {
+            let mut events = vec![event];
+            intro.hold(&frame, &mut events);
+            out.extend(events);
+        }
+        let settled = intro.finish(&json!({"response":{"status":"completed"}}), &mut out);
+        assert!(settled.released);
+        let total_pcm_bytes: usize = out
+            .iter()
+            .filter_map(|e| match e {
+                VoiceEvent::AudioPcm24k(b) => Some(b.len()),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            total_pcm_bytes <= MAX_PCM_BYTES,
+            "post-pause held audio exceeded MAX_PCM_BYTES: {total_pcm_bytes} > {MAX_PCM_BYTES}"
+        );
     }
 }

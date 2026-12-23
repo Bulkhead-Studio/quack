@@ -62,7 +62,7 @@ struct Evidence {
     support: u8,
     near: u8,
     periodic: u8,
-    gap: bool,
+    gap: u8,
     voiced: bool,
 }
 
@@ -104,18 +104,50 @@ fn periodic(samples: &[i16; WINDOW]) -> bool {
 
 impl Evidence {
     fn observe(&mut self, probability: f32, rms: f32, floor: f32, min_speech_ms: u32) -> bool {
+        self.observe_mode(probability, rms, floor, min_speech_ms, false)
+    }
+
+    fn observe_mode(
+        &mut self,
+        probability: f32,
+        rms: f32,
+        floor: f32,
+        min_speech_ms: u32,
+        quiet_followup: bool,
+    ) -> bool {
         let above_floor = rms.is_finite() && rms >= floor;
         self.support =
             (self.support << 1) | u8::from(above_floor && probability >= SUPPORT_CONFIDENCE);
         self.near = (self.near << 1) | u8::from(above_floor && rms >= NEAR_SPEECH_DBFS);
-        self.voiced = probability >= MIN_CONFIDENCE && above_floor;
+        // Active speaker playback/echo-tail keeps the strict 0.90 barge-in gate so residual
+        // TTS/media echo never self-interrupts; quiet-room post-media follow-up listening
+        // (zero speaker audio for > 500 ms) uses Silero's 0.62 speech gate plus the +4.5 dB
+        // above-floor RMS and 260 ms sustained duration requirements so crisp adult follow-ups
+        // ("Again!", "עוד פעם!") never drop on 0.70–0.88 unstressed syllables.
+        let min_conf = if quiet_followup {
+            SUPPORT_CONFIDENCE
+        } else {
+            MIN_CONFIDENCE
+        };
+        self.voiced = probability >= min_conf && above_floor;
+        // In quiet-room post-media follow-up mode (zero speaker echo tail), bridge a brief
+        // plosive stop consonant inside a short command (e.g. English "Again!" [uh - /g/ - gain]
+        // with <= 64 ms gap after >= 64 ms, or Hebrew "עוד פעם!" with <= 96 ms gap after
+        // >= 128 ms) while keeping echo-tail, barge-in, and baby grunts/clinks strictly bounded.
+        let max_gap = if quiet_followup && self.streak >= 128 {
+            3
+        } else if quiet_followup && self.streak >= 64 {
+            2
+        } else {
+            1
+        };
         if self.voiced {
             self.streak = self.streak.saturating_add(WINDOW_MS);
-            self.gap = false;
-        } else if self.gap {
+            self.gap = 0;
+        } else if self.gap >= max_gap {
             self.streak = 0;
         } else {
-            self.gap = true;
+            self.gap = self.gap.saturating_add(1);
         }
         self.voiced && self.streak >= min_speech_ms
     }
@@ -171,6 +203,7 @@ impl Stream {
         playback: bool,
         tts_harmonic: bool,
         noisy_room: bool,
+        quiet_followup: bool,
         min_speech_ms: u32,
         mut update: VadFrameUpdate,
     ) -> Option<VadFrameUpdate> {
@@ -204,8 +237,13 @@ impl Stream {
                     self.evidence.periodic =
                         (self.evidence.periodic << 1 | u8::from(voiced)) & 0b1_1111;
                 }
-                update.barge_in_triggered |=
-                    self.evidence.observe(probability, rms, gate, min_speech_ms);
+                update.barge_in_triggered |= self.evidence.observe_mode(
+                    probability,
+                    rms,
+                    gate,
+                    min_speech_ms,
+                    quiet_followup,
+                );
                 update.peak_prob = update.peak_prob.max(probability);
             }
         }
@@ -364,6 +402,7 @@ impl RoomVad {
         );
         let tts_harmonic = matches!(mode, RefineMode::Armed { tts: true });
         let followup = matches!(mode, RefineMode::Followup { .. });
+        let quiet_followup = matches!(mode, RefineMode::Followup { echo_tail: false });
         if let Some(stream) = self.stream.as_mut() {
             if let Some(mut verified) = stream.feed(
                 samples,
@@ -371,6 +410,7 @@ impl RoomVad {
                 playback_guards,
                 tts_harmonic,
                 noisy_room,
+                quiet_followup,
                 MIN_SPEECH_MS,
                 update,
             ) {
@@ -655,6 +695,37 @@ mod tests {
             (vad.noise_floor_dbfs() - -34.0).abs() < 0.01,
             "feed_media_barge_in must freeze downward noise-floor adaptation during playback"
         );
+    }
+
+    #[test]
+    fn quiet_followup_confirms_unstressed_adult_speech_while_echo_tail_keeps_strict_gate() {
+        // Adult "Again!" in a quiet room: unstressed syllable (0.76) -> brief /g/ dip ->
+        // stressed vowel (0.96) -> trailing nasal (0.74). Quiet follow-up confirms >= 260 ms
+        // while echo-tail / barge-in stays strict at 0.90 and < 260 ms bursts never confirm.
+        let probs = [0.76, 0.80, 0.20, 0.20, 0.96, 0.97, 0.94, 0.84, 0.78, 0.74, 0.70];
+        let mut quiet = Evidence::default();
+        let mut echo = Evidence::default();
+        for p in probs {
+            quiet.observe_mode(p, -24.0, -45.0, MIN_SPEECH_MS, true);
+            echo.observe_mode(p, -24.0, -45.0, MIN_SPEECH_MS, false);
+        }
+        assert!(quiet.streak >= 260, "quiet followup streak={}", quiet.streak);
+        assert!(echo.streak < 260, "echo_tail must stay strict at 0.90 (streak={})", echo.streak);
+
+        // Echo-tail follow-up must keep max_gap=1: 4 qualifying windows + 3 silent windows +
+        // 5 qualifying windows must reset across the silence and stay at 160 ms (< 260 ms).
+        let mut echo_gap = Evidence::default();
+        for p in [0.96, 0.96, 0.96, 0.96, 0.0, 0.0, 0.0, 0.96, 0.96, 0.96, 0.96, 0.96] {
+            echo_gap.observe_mode(p, -24.0, -45.0, MIN_SPEECH_MS, false);
+        }
+        assert_eq!(echo_gap.streak, 160);
+
+        // Short 96 ms baby grunt + silence still resets cleanly below 260 ms.
+        let mut grunt = Evidence::default();
+        for p in [0.95, 0.92, 0.85, 0.10, 0.10, 0.10, 0.10] {
+            grunt.observe_mode(p, -24.0, -45.0, MIN_SPEECH_MS, true);
+        }
+        assert_eq!(grunt.streak, 0);
     }
 }
 

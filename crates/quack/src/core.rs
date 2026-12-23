@@ -1597,6 +1597,9 @@ pub struct Core {
     /// (`followup == true && !followup_speech_confirmed`) until neural VAD confirms `>= 260 ms`
     /// of sustained human speech.
     followup_preroll: VecDeque<(CaptureFrame, bool)>,
+    followup_peak_sustained_ms: u32,
+    followup_peak_prob: f32,
+    followup_peak_rms_dbfs: f32,
     /// Bidirectional pre-speech (`320 ms` ring) & post-speech (`560 ms` hold + `40 ms` lookback)
     /// noise-floor gate that replaces ambient room noise with digital silence (`0i16`) during
     /// `Phase::Listening` so Gemini Live closes turns promptly in noisy kitchens.
@@ -1848,6 +1851,9 @@ impl Core {
             vad: crate::room_vad::RoomVad::new(audio::VadConfig::for_speaking_barge_in()),
             speaking_barge_in_preroll: VecDeque::with_capacity(50),
             followup_preroll: VecDeque::with_capacity(FOLLOWUP_RING_FRAMES),
+            followup_peak_sustained_ms: 0,
+            followup_peak_prob: 0.0,
+            followup_peak_rms_dbfs: f32::NEG_INFINITY,
             listening_gate: ListeningAudioGate::new(),
             quack_pending_ready: VecDeque::new(),
             enroll_active: false,
@@ -2456,7 +2462,7 @@ impl Core {
             self.phase = p;
             self.thinking_render_started_at = None;
             self.speaking_barge_in_preroll.clear();
-            self.followup_preroll.clear();
+            self.clear_followup_preroll();
             self.listening_gate.reset();
             self.summary.phases.push(p);
             if p.in_conversation() && self.wave.is_empty() {
@@ -2465,6 +2471,13 @@ impl Core {
         }
         self.sync_mic_guards();
         self.ui(UiCommand::View(p));
+    }
+
+    fn clear_followup_preroll(&mut self) {
+        self.followup_preroll.clear();
+        self.followup_peak_sustained_ms = 0;
+        self.followup_peak_prob = 0.0;
+        self.followup_peak_rms_dbfs = f32::NEG_INFINITY;
     }
 
     fn reset_vad_for_listening(&mut self) {
@@ -2691,7 +2704,7 @@ impl Core {
         self.d.mic.request_reset();
         self.vad.reset();
         self.listening_gate.reset();
-        self.followup_preroll.clear();
+        self.clear_followup_preroll();
         self.wave.clear();
         let p = self.idle_phase();
         self.set_phase(p);
@@ -2738,7 +2751,7 @@ impl Core {
                 if replayed > 0 {
                     let _ = self.listening_gate.mark_speech_seen(false);
                 }
-                self.followup_preroll.clear();
+                self.clear_followup_preroll();
                 self.set_mic_stream();
                 self.sync_mic_guards();
                 self.set_phase(Phase::Listening);
@@ -3134,7 +3147,7 @@ impl Core {
                     .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
                 self.reset_vad_for_listening();
                 self.listening_gate.reset();
-                self.followup_preroll.clear();
+                self.clear_followup_preroll();
                 self.set_mic_stream();
                 self.wave.clear();
                 self.set_phase(Phase::Listening);
@@ -3461,7 +3474,7 @@ impl Core {
                     self.duplex.start_listening_for(Instant::now(), true);
                     self.reset_vad_for_listening();
                     self.listening_gate.reset();
-                    self.followup_preroll.clear();
+                    self.clear_followup_preroll();
                     self.set_mic_stream();
                     self.sync_mic_guards();
                     if self.should_play_wake_chime(VoiceTrigger::Wake) {
@@ -3488,7 +3501,7 @@ impl Core {
                 self.mic_pause_started_at = None;
                 self.vad.reset();
                 self.listening_gate.reset();
-                self.followup_preroll.clear();
+                self.clear_followup_preroll();
                 self.wave.clear();
                 self.set_mic_stream();
                 self.sync_mic_guards();
@@ -3541,7 +3554,7 @@ impl Core {
                     self.duplex.on_interrupted(now);
                     self.vad.reset();
                     self.listening_gate.reset();
-                    self.followup_preroll.clear();
+                    self.clear_followup_preroll();
                     self.speaking_barge_in_preroll.clear();
                     self.wave.clear();
                     self.set_mic_stream();
@@ -3705,7 +3718,7 @@ impl Core {
                     }
                     self.vad.reset();
                     self.listening_gate.reset();
-                    self.followup_preroll.clear();
+                    self.clear_followup_preroll();
                     self.wave.clear();
                     self.set_mic_stream();
                     self.set_phase(Phase::Listening);
@@ -3724,6 +3737,13 @@ impl Core {
                     self.followup_preroll.pop_front();
                 }
                 let update = self.vad.feed_followup(&f.samples, aec_playback_active);
+                self.followup_peak_sustained_ms =
+                    self.followup_peak_sustained_ms.max(update.sustained_speech_ms);
+                self.followup_peak_prob = self.followup_peak_prob.max(update.peak_prob);
+                if f.level.rms_dbfs.is_finite() {
+                    self.followup_peak_rms_dbfs =
+                        self.followup_peak_rms_dbfs.max(f.level.rms_dbfs);
+                }
                 self.followup_preroll.push_back((f.clone(), self.vad.followup_candidate()));
                 let _ = self.duplex.on_vad_frame(now, update, self.cfg.aec_enabled);
                 if self.duplex.is_followup_speech_confirmed() {
@@ -3850,7 +3870,7 @@ impl Core {
                     if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
                         self.reset_vad_for_listening();
                         self.listening_gate.reset();
-                        self.followup_preroll.clear();
+                        self.clear_followup_preroll();
                         if has_voice {
                             log::info!(
                                 event = "quack_sound_finished",
@@ -3875,7 +3895,7 @@ impl Core {
                     if self.duplex.on_media_finished(id, Instant::now(), has_voice) {
                         self.reset_vad_for_listening();
                         self.listening_gate.reset();
-                        self.followup_preroll.clear();
+                        self.clear_followup_preroll();
                         if has_voice {
                             self.mic_pause_started_at = None;
                             self.set_mic_stream();
@@ -4245,7 +4265,7 @@ impl Core {
         self.duplex.resume_followup(Instant::now(), media_origin);
         self.reset_vad_for_listening();
         self.listening_gate.reset();
-        self.followup_preroll.clear();
+        self.clear_followup_preroll();
         self.set_mic_stream();
         self.wave.clear();
         self.set_phase(Phase::Listening);
@@ -4278,7 +4298,7 @@ impl Core {
         self.duplex.reset_idle();
         self.vad.reset();
         self.listening_gate.reset();
-        self.followup_preroll.clear();
+        self.clear_followup_preroll();
         self.go_idle();
     }
 
@@ -4298,7 +4318,7 @@ impl Core {
         self.duplex.reset_idle();
         self.vad.reset();
         self.listening_gate.reset();
-        self.followup_preroll.clear();
+        self.clear_followup_preroll();
         self.sync_mic_guards();
         if let Some(handle) = self.quack_voice.take() {
             self.emit_wake_feedback_for_session(
@@ -5197,9 +5217,20 @@ impl Core {
             } else {
                 log::info!(
                     event = "quack_followup_idle_timeout",
-                    media_origin = self.duplex.is_media_origin_followup();
-                    "Quack multi-turn follow-up timed out quietly"
+                    media_origin = self.duplex.is_media_origin_followup(),
+                    peak_ms = self.followup_peak_sustained_ms as u64,
+                    peak_prob = self.followup_peak_prob as f64,
+                    peak_rms_dbfs = self.followup_peak_rms_dbfs as f64,
+                    noise_floor_dbfs = self.vad.noise_floor_dbfs() as f64;
+                    "Quack multi-turn follow-up timed out quietly (peak_ms={}, peak_prob={:.2}, peak_rms={:.1}dBFS, floor={:.1}dBFS)",
+                    self.followup_peak_sustained_ms,
+                    self.followup_peak_prob,
+                    self.followup_peak_rms_dbfs,
+                    self.vad.noise_floor_dbfs()
                 );
+                self.followup_peak_sustained_ms = 0;
+                self.followup_peak_prob = 0.0;
+                self.followup_peak_rms_dbfs = f32::NEG_INFINITY;
                 !self.duplex.is_followup() || self.listening_gate.is_speech_seen()
             };
             let should_auto_recover = speech_seen_without_reply

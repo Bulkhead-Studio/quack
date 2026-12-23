@@ -193,6 +193,9 @@ fn sound_intro_receipt(name: &str, data: &Value) -> Option<(String, String)> {
     {
         payload["variant"] = json!(variant);
     }
+    if !words.is_empty() {
+        payload["say"] = json!(words);
+    }
     if let Some(cue) = scoped_sound_intro_language_cue(lang.as_deref()) {
         payload["spoken_language"] = json!(cue);
     }
@@ -342,6 +345,7 @@ mod tests {
         assert_eq!(value["status"], "playing");
         assert_eq!(value["reply_lang"], "he");
         assert_eq!(value["subject"], "טיגריס");
+        assert_eq!(value["say"], "הנה טיגריס.");
         let cue = value["spoken_language"].as_str().unwrap();
         assert!(cue.contains("בעברית"));
         assert!(!cue.contains("שעות"));
@@ -419,6 +423,16 @@ mod tests {
         }
 
         // Silent/deduplicated sound results stay silent.
+        let replay = json!({
+            "status": "replaying",
+            "reply_lang": "he",
+            "presentation": {"playing": true, "presentation_id": 5, "title": "פרה"},
+        });
+        let (_, replay_val) = sent("sounds.replay", replay, false);
+        assert_eq!(replay_val["status"], "replaying");
+        assert_eq!(replay_val["subject"], "פרה");
+        assert_eq!(replay_val["say"], "הנה פרה.");
+
         let silent_sound = json!({
             "status": "playing_alternate",
             "reply_lang": "en",
