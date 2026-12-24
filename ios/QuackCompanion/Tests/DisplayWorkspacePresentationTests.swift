@@ -179,6 +179,10 @@ extension DisplayWorkspacePresentationTests {
                     if mode == "timeout" {
                         throw URLError(.timedOut)
                     }
+                    if mode == "http_400" {
+                        let bad = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                        return (bad, Data(#"{"error":"Shared album URL unreachable"}"#.utf8))
+                    }
                     return (ok, Data(#"{"result":{"synced":[{"id":"icloud-bad","label":"Bad Album","kind":"icloud","enabled":true,"cached_count":0,"last_error":"Album link expired"}]}}"#.utf8))
                 default:
                     return (ok, Data(#"{"ok":true}"#.utf8))
@@ -211,7 +215,7 @@ extension DisplayWorkspacePresentationTests {
 
         // 1. Transport timeout on screensaver.sync_now after add+select succeeds must NOT throw.
         try await coordinator.addSharedAlbum(unit: unit, label: "Big Family Album", urlOrToken: "https://ha.example/icloud-big")
-        XCTAssertEqual(coordinator.statusNotice, "Album added. Photos are still syncing.")
+        XCTAssertEqual(coordinator.statusNotice, "Album added. Photos will appear after the next sync.")
         XCTAssertEqual(coordinator.state(for: unit.id)?.screensaver.selectedAlbums, ["existing-1", "icloud-big"])
 
         // 2. Negative control: an explicit server sync error (`last_error`) must still throw.
@@ -221,6 +225,15 @@ extension DisplayWorkspacePresentationTests {
             XCTFail("Expected explicit display sync error to throw")
         } catch QuackAPIError.conflict(let message) {
             XCTAssertEqual(message, "Album link expired")
+        }
+
+        // 3. Negative control: HTTP 400 from screensaver.sync_now must also surface and throw.
+        stubState.withLock { stubState.syncMode = "http_400" }
+        do {
+            try await coordinator.addSharedAlbum(unit: unit, label: "Bad Album", urlOrToken: "https://ha.example/icloud-bad")
+            XCTFail("Expected HTTP 400 tool failure to throw")
+        } catch QuackAPIError.httpError(let code, _) {
+            XCTAssertEqual(code, 400)
         }
     }
 

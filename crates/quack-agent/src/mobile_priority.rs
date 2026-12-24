@@ -601,4 +601,27 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn local_bid_won_succeeds_during_recovery_active_phase_when_no_peer_or_yield() {
+        let room = WakeArbitrationTracker::default();
+        room.set_phase(WakePhaseSnapshot::Listening);
+        let bid = PeerWakeBid {
+            bid_id: "bid-recovery-1".to_string(),
+            device_id: "unit-kitchen".to_string(),
+            detected_at_unix_ms: 1_750_000_000_000,
+            margin: 0.45,
+            pre_agc_rms_dbfs: -28.0,
+            snr_db: 24.0,
+            tie_breaker: 1,
+        };
+        assert!(
+            room.register_local_bid(&bid),
+            "recovery wake during leftover Listening phase must register when no phone/startup lock is held"
+        );
+        assert!(
+            room.local_bid_won(&bid),
+            "local_bid_won must permit recovery wake during leftover Listening phase without peer yield"
+        );
+    }
 }

@@ -1479,7 +1479,8 @@ impl ApiUsageStore {
             guard.data.all_time.add_event(&event, cost_usd);
             guard.data.depletions.retain(|key, alert| {
                 alert.cooldown_until_unix > now_unix
-                    && (event.turns == 0 || key != provider_group(&event.provider))
+                    && ((event.turns == 0 && event.image_generations == 0)
+                        || key != provider_group(&event.provider))
             });
             guard.data.updated_at_unix = Some(now_unix);
 
@@ -2293,6 +2294,25 @@ mod tests {
         assert!(
             !recovered.billing_alerts.by_provider.contains_key("openai_codex"),
             "completed turn must clear prior depletion alert"
+        );
+
+        // 5. Successful image generation (`turns = 0, image_generations = 1`) also clears
+        //    a provider's depletion alert after top-up.
+        store
+            .record_provider_billing_depleted("gemini", "http_402", now + 900)
+            .unwrap();
+        assert!(store.summary().billing_alerts.gemini_credits_depleted);
+        store.record(ApiUsageEvent::new(
+            "gemini",
+            "imagen-4.0-generate-001",
+            UsageModality::ImageGen,
+            TurnTokenUsage::default(),
+            0,
+            1,
+        ));
+        assert!(
+            !store.summary().billing_alerts.gemini_credits_depleted,
+            "successful image generation must clear prior Gemini depletion alert"
         );
     }
 }

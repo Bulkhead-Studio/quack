@@ -43,7 +43,6 @@ pub struct SlideKey {
     primary_preset: usize,
     primary_focal_q: (u16, u16),
     secondary_guid: Option<String>,
-    secondary_location: Option<String>,
     secondary_preset: Option<usize>,
     secondary_focal_q: Option<(u16, u16)>,
 }
@@ -68,7 +67,6 @@ impl SlideKey {
             primary_preset: pres.primary.motion.preset_index,
             primary_focal_q: quantize_focal(pres.primary.focal_x, pres.primary.focal_y),
             secondary_guid: pres.secondary.as_ref().map(|s| s.guid.clone()),
-            secondary_location: pres.secondary.as_ref().map(|s| s.location_label.clone()),
             secondary_preset: pres.secondary.as_ref().map(|s| s.motion.preset_index),
             secondary_focal_q: pres
                 .secondary

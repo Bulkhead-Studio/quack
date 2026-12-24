@@ -719,19 +719,23 @@ final class FlockCoordinator {
                             !$0.isEmpty && $0 != prev?.settings.settings.focusMode
                         } ?? false
                         if applyControls(patch, unitId: unit.id, after: previousRevision, dragging: !canApply()) {
+                            let skippedRevisions = previousRevision.map { patch.revision > $0 &+ 1 } ?? false
                             let hadPrevious = previousRevision != nil
                             previousRevision = patch.revision
-                            if hadPrevious && (controlsUnchanged || focusChanged) && canApply() {
+                            if hadPrevious && (controlsUnchanged || focusChanged || skippedRevisions) && canApply() {
                                 await refreshUnit(saved, includeSecondary: false, silent: true)
                             }
                         }
                     }
+                } catch is CancellationError {
+                    return
                 } catch QuackAPIError.httpError(404, _), QuackAPIError.rateLimited {
                     polling = true
                 } catch QuackAPIError.unauthorized {
                     handleError(QuackAPIError.unauthorized, for: unit.id)
                     return
                 } catch {
+                    guard !Task.isCancelled else { return }
                     // Re-race routes & refresh full state only when the live stream fails.
                     if canApply() {
                         await refreshUnit(saved, includeSecondary: false, silent: true)
@@ -961,7 +965,7 @@ final class FlockCoordinator {
                     baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "screensaver.sync_now", args: ["album_id": .string(id)]
                 )
             } catch QuackAPIError.transport {
-                statusNotice = "Album added. Photos are still syncing."
+                statusNotice = "Album added. Photos will appear after the next sync."
                 await refreshUnit(unit, includeSecondary: false, silent: true)
                 return
             }

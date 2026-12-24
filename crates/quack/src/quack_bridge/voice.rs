@@ -8838,7 +8838,7 @@ impl QuackApplianceController {
                 &mut timer,
                 active_usage_provider,
                 &voice_model_id,
-                false,
+                closed_for_silent_ack && outcome_ok,
             );
             if !outcome_ok {
                 publish_terminal_error(&timer.trace);

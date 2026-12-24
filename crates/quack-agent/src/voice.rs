@@ -1911,7 +1911,6 @@ pub fn is_billing_depleted_error(msg: &str) -> bool {
             "billing_depleted",
             "insufficient_quota",
             "insufficient quota",
-            "exceeded your current quota",
         ]
         .iter()
         .any(|&reason| lower.contains(reason))
@@ -6489,7 +6488,6 @@ mod tests {
             "402 payment required",
             "closed (1011:Your prepayment credits are depleted)",
             "insufficient_quota: check billing",
-            "You exceeded your current quota, please check your plan",
             "credit balance is too low",
         ] {
             assert!(
@@ -6502,6 +6500,9 @@ mod tests {
             "HTTP 403 Forbidden: invalid API key",
             "HTTP 429 Too Many Requests",
             "HTTP 429 RESOURCE_EXHAUSTED",
+            "HTTP 429 RESOURCE_EXHAUSTED: You exceeded your current quota, please check your plan and billing details.",
+            "closed (1011:You exceeded your current quota, see /rate-limits)",
+            "You exceeded your current quota, please check your plan",
             "error code: rate_limit_exceeded",
             "permission_denied for project",
             "request id 402 failed after 402ms",

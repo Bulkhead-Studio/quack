@@ -1959,6 +1959,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     stream_hangover_carry_ms = 0;
                     stream_silence_ms = 0;
                     utterance_rms.clear();
+                    pre_agc_utterance_rms.clear();
                     if let Some(m) = &mut manager {
                         m.soft_reset();
                     }
@@ -2235,6 +2236,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             stream_audio_ms = None;
                             wake_vad.reset();
                             utterance_rms.clear();
+                            pre_agc_utterance_rms.clear();
                             recent.clear();
                             if let Some(tx) = &enroll_tx {
                                 // Never block capture thread during enrollment.
@@ -2245,6 +2247,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             stream_audio_ms = None;
                             wake_vad.reset();
                             utterance_rms.clear();
+                            pre_agc_utterance_rms.clear();
                             recent.clear();
                         }
                     }
