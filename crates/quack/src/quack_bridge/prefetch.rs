@@ -20,6 +20,7 @@ struct PrefetchDebounceState {
     pending: Option<(SpeculativePlayIntent, Instant)>,
     last_dispatched_norm: String,
     dispatched_count: u64,
+    in_flight: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Non-mutating background prefetcher overlapping ASR end-of-speech with music catalog lookup.
@@ -42,11 +43,20 @@ impl SpeculativeMusicPrefetcher {
         let mut st = self.state.lock().unwrap();
         st.pending = None;
         st.last_dispatched_norm.clear();
+        if let Some(task) = st.in_flight.take() {
+            task.abort();
+        }
     }
 
     pub fn on_partial_transcript(&self, partial: &str, now: Instant) {
-        self.state.lock().unwrap().pending =
-            extract_speculative_play_intent(partial).map(|intent| (intent, now));
+        let mut st = self.state.lock().unwrap();
+        st.pending = extract_speculative_play_intent(partial).map(|intent| (intent, now));
+        if st.pending.is_none() {
+            st.last_dispatched_norm.clear();
+            if let Some(task) = st.in_flight.take() {
+                task.abort();
+            }
+        }
     }
 
     /// Fire once after the partial query stabilizes for at least 150 ms.
@@ -65,8 +75,15 @@ impl SpeculativeMusicPrefetcher {
     pub fn on_transcript_complete(&self, full_transcript: &str) -> bool {
         let mut st = self.state.lock().unwrap();
         st.pending = None;
-        extract_speculative_play_intent(full_transcript)
-            .is_some_and(|intent| self.dispatch(&mut st, intent))
+        if let Some(intent) = extract_speculative_play_intent(full_transcript) {
+            self.dispatch(&mut st, intent)
+        } else {
+            st.last_dispatched_norm.clear();
+            if let Some(task) = st.in_flight.take() {
+                task.abort();
+            }
+            false
+        }
     }
 
     fn dispatch(&self, st: &mut PrefetchDebounceState, intent: SpeculativePlayIntent) -> bool {
@@ -78,14 +95,17 @@ impl SpeculativeMusicPrefetcher {
         if norm == st.last_dispatched_norm {
             return false;
         }
+        if let Some(prev) = st.in_flight.take() {
+            prev.abort();
+        }
         st.last_dispatched_norm = norm;
         st.dispatched_count += 1;
         let music = Arc::clone(&self.music);
-        self.handle.spawn(async move {
+        st.in_flight = Some(self.handle.spawn(async move {
             music
                 .prefetch_search(&intent.query, intent.provider_hint.as_deref())
                 .await;
-        });
+        }));
         true
     }
 
@@ -194,5 +214,11 @@ mod tests {
                 .get("midnight kitchen jazz", "spotify", None, Instant::now())
                 .is_some()
         );
+
+        // Switching to an explicit YouTube video suffix withdraws pending/in-flight music prefetch.
+        pre.on_partial_transcript("play Five Little Ducks", t0);
+        assert!(pre.poll(t0 + Duration::from_millis(160)));
+        assert!(!pre.on_transcript_complete("play Five Little Ducks on YouTube, please?"));
+        assert!(pre.state.lock().unwrap().in_flight.is_none());
     }
 }

@@ -5396,10 +5396,11 @@ impl MusicService {
         Ok((provider, account))
     }
 
-    /// Kick off a strictly read-only, non-blocking, bounded audio stream pre-warm
-    /// for a confident YouTube Music candidate so `YouTubeService::stream_cache`
-    /// is warm before `music.play` executes.
-    fn spawn_speculative_stream_warm(&self, provider: &dyn MusicProvider, top: &MusicTrack) {
+    /// Strictly read-only, bounded audio stream pre-warm for a confident YouTube Music
+    /// candidate so `YouTubeService::stream_cache` is warm before `music.play` executes.
+    /// Awaited inline inside `prefetch_search` (after releasing `flight_lock`) so aborting
+    /// a superseded speculative prefetch task also cancels in-flight stream resolution.
+    async fn warm_speculative_stream(&self, provider: &dyn MusicProvider, top: &MusicTrack) {
         if provider.kind() != MusicProviderKind::YouTubeMusic
             || !self.is_track_allowed_by_policy(top)
             || self.resolve_pinned_ogg_for_track(top).is_some()
@@ -5416,14 +5417,11 @@ impl MusicService {
         else {
             return;
         };
-        let vid = vid.to_string();
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(4),
-                resolver.resolve_audio_stream(&vid),
-            )
-            .await;
-        });
+        let _ = tokio::time::timeout(
+            Duration::from_secs(4),
+            resolver.resolve_audio_stream(vid),
+        )
+        .await;
     }
 
     /// Strictly read-only speculative catalog prefetch during streaming partial ASR.
@@ -5470,7 +5468,8 @@ impl MusicService {
                 vec![top.clone()],
                 Instant::now(),
             );
-            self.spawn_speculative_stream_warm(provider.as_ref(), &top);
+            drop(_flight_guard);
+            self.warm_speculative_stream(provider.as_ref(), &top).await;
             return;
         }
         let Ok(fresh_acc) = self.ensure_fresh_account(provider.as_ref(), account).await else {
@@ -5507,7 +5506,8 @@ impl MusicService {
             tracks,
             Instant::now(),
         );
-        self.spawn_speculative_stream_warm(provider.as_ref(), &top);
+        drop(_flight_guard);
+        self.warm_speculative_stream(provider.as_ref(), &top).await;
     }
 
     /// Search one provider (if specified) or fan out concurrently (`2.5 s` timeout/provider) across
@@ -13561,5 +13561,180 @@ mod tests {
             "TrackMemoryCache hit in prefetch_search must not issue a live search"
         );
         assert_eq!(svc.playback_session_epoch(), epoch);
+    }
+
+    #[tokio::test]
+    async fn prefetch_search_abort_cancels_in_flight_stream_prewarm() {
+        use std::sync::atomic::{AtomicBool, Ordering as StdOrdering};
+
+        struct CancelProbe {
+            dropped: Arc<AtomicBool>,
+            dropped_notify: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for CancelProbe {
+            fn drop(&mut self) {
+                self.dropped.store(true, StdOrdering::SeqCst);
+                self.dropped_notify.notify_waiters();
+            }
+        }
+
+        struct HangingResolver {
+            started: Arc<AtomicBool>,
+            started_notify: Arc<tokio::sync::Notify>,
+            dropped: Arc<AtomicBool>,
+            dropped_notify: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl YouTubeAudioStreamResolver for HangingResolver {
+            async fn resolve_audio_stream(
+                &self,
+                _video_id: &str,
+            ) -> Result<ResolvedAudioStream, String> {
+                let _probe = CancelProbe {
+                    dropped: Arc::clone(&self.dropped),
+                    dropped_notify: Arc::clone(&self.dropped_notify),
+                };
+                self.started.store(true, StdOrdering::SeqCst);
+                self.started_notify.notify_waiters();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            async fn resolve_radio_mix(
+                &self,
+                _video_id: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, String> {
+                Ok(vec![])
+            }
+        }
+
+        struct StaticCatalog(Vec<MusicTrack>);
+        #[async_trait]
+        impl MusicProvider for StaticCatalog {
+            fn id(&self) -> &str {
+                "youtube_music"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::YouTubeMusic
+            }
+            fn display_name(&self) -> &str {
+                "YouTube Music"
+            }
+            fn priority(&self) -> u8 {
+                10
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities::default()
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "test".into(),
+                    service_type: "test".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(self.0.clone())
+            }
+            async fn play(
+                &self,
+                _track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                panic!("prefetch_search must never call provider.play()")
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Arc::new(MusicService::with_providers(
+            vec![Arc::new(StaticCatalog(vec![catalog_track(
+                "qkAbort0001",
+                "Lantern",
+                "Mira Vale",
+            )]))],
+            Arc::new(MusicAccountStore::open(dir.path()).unwrap()),
+            None,
+            None,
+        ));
+        let started = Arc::new(AtomicBool::new(false));
+        let started_notify = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_notify = Arc::new(tokio::sync::Notify::new());
+        svc.attach_youtube_audio_resolver(Arc::new(HangingResolver {
+            started: Arc::clone(&started),
+            started_notify: Arc::clone(&started_notify),
+            dropped: Arc::clone(&dropped),
+            dropped_notify: Arc::clone(&dropped_notify),
+        }));
+
+        let svc_task = Arc::clone(&svc);
+        let handle = tokio::spawn(async move {
+            svc_task
+                .prefetch_search("Lantern by Mira Vale", Some("youtube_music"))
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !started.load(StdOrdering::SeqCst) {
+                started_notify.notified().await;
+            }
+        })
+        .await
+        .expect("stream prewarm should start");
+
+        // Search cache is already published and flight_lock is released so join_search is unblocked.
+        assert!(
+            svc.prefetch_cache()
+                .get("Lantern by Mira Vale", "youtube_music", None, Instant::now())
+                .is_some()
+        );
+        let flight = svc
+            .prefetch_cache()
+            .flight_lock("Lantern by Mira Vale", "youtube_music", None);
+        assert!(
+            flight.try_lock().is_ok(),
+            "flight_lock must be dropped before inline stream prewarm awaits"
+        );
+
+        // Aborting the outer speculative prefetch handle must immediately cancel stream resolution.
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(StdOrdering::SeqCst) {
+                dropped_notify.notified().await;
+            }
+        })
+        .await
+        .expect("aborting prefetch_search must cancel in-flight resolve_audio_stream");
     }
 }

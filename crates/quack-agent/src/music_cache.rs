@@ -354,9 +354,41 @@ pub struct SpeculativePlayIntent {
     pub provider_hint: Option<String>,
 }
 
+fn is_explicit_youtube_video_target(query: &str) -> bool {
+    let lower = query.trim().to_lowercase();
+    let trimmed = lower
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\'' | '…'))
+        .trim_end();
+    const VIDEO_SUFFIXES: &[&str] = &[
+        " on youtube",
+        " on yt",
+        " in youtube",
+        " from youtube",
+        " ביוטיוב",
+        " ביוטוב",
+        " ב-youtube",
+        " בyoutube",
+        " ב-yt",
+        " על יוטיוב",
+        " מיוטיוב",
+        " באפליקציית יוטיוב",
+        " на ютубе",
+        " на ютьюбе",
+        " на ютуб",
+        " на youtube",
+        " в ютубе",
+        " в ютуб",
+        " в youtube",
+        " с ютуба",
+        " с youtube",
+    ];
+    VIDEO_SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix))
+}
+
 /// Extract a read-only music search query from streaming EN/HE/RU partial transcripts once at
 /// least 2 non-filler content words follow the play verb (`"play bohemian rhapsody"` ->
-/// `Some("bohemian rhapsody")`). Returns `None` for single-word tails or ambient sleep sounds.
+/// `Some("bohemian rhapsody")`). Returns `None` for single-word tails, explicit YouTube-video
+/// targets (`"on YouTube"`), or ambient sleep sounds.
 pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<SpeculativePlayIntent> {
     let mut intent = extract_play_intent(partial_transcript)?;
     // A final command can have a single target. A streaming prefix needs more evidence.
@@ -367,6 +399,12 @@ pub fn extract_speculative_play_intent(partial_transcript: &str) -> Option<Specu
         .nth(1)
         .is_none()
     {
+        return None;
+    }
+    // Explicit YouTube video requests ("... on YouTube", distinct from "on YouTube Music")
+    // route to `youtube.play`, not `music.play`; skip music prefetch so we do not issue
+    // wasted `WEB_REMIX` searches or `VISIONOS` stream resolves.
+    if intent.provider_hint.is_none() && is_explicit_youtube_video_target(&intent.query) {
         return None;
     }
     // Match the key used for confirmed playback. An explicit song credit
@@ -437,7 +475,7 @@ pub(crate) fn playback_target(s: &str) -> Option<&str> {
 pub(crate) fn extract_play_intent(transcript: &str) -> Option<SpeculativePlayIntent> {
     let mut s = transcript
         .trim()
-        .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\''));
+        .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\'' | '…'));
     if s.is_empty() {
         return None;
     }
@@ -475,7 +513,11 @@ pub(crate) fn extract_play_intent(transcript: &str) -> Option<SpeculativePlayInt
         if cleaned.to_lowercase().ends_with(polite) {
             let new_len = cleaned.len() - polite.len();
             cleaned.truncate(new_len);
-            cleaned = cleaned.trim().to_string();
+            cleaned = cleaned
+                .trim()
+                .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\'' | '…'))
+                .trim()
+                .to_string();
         }
     }
 
@@ -661,6 +703,40 @@ mod tests {
         assert!(cache.get("clair  de lune", "spotify", Some("acc-a"), t0 + Duration::from_secs(2)).is_some());
         assert!(cache.get("clair de lune", "spotify", Some("acc-b"), t0 + Duration::from_secs(2)).is_none());
         assert!(cache.get("clair de lune", "spotify", Some("acc-a"), t0 + Duration::from_secs(11)).is_none());
+    }
+
+    #[test]
+    fn speculative_prefetch_skips_explicit_youtube_video_requests_but_keeps_youtube_music() {
+        for video_req in [
+            "Can you play the song Little Lantern on YouTube, please?",
+            "Play Five Little Ducks on YouTube…",
+            "Play Five Little Ducks in YouTube",
+            "Play Harbor Light by Silver Valley on YT",
+            "תנגן מוזיקה שקטה ביוטיוב בבקשה",
+            "תנגן מוזיקה שקטה ב-YouTube",
+            "תנגן מוזיקה שקטה מיוטיוב",
+            "Включи Синий трактор на ютубе пожалуйста",
+            "Включи Синий трактор на Ютуб",
+            "Включи Синий трактор на ютьюбе",
+            "Включи Синий трактор на YouTube",
+        ] {
+            assert!(
+                extract_play_intent(video_req).is_some(),
+                "final play intent recognizer must still see {video_req}"
+            );
+            assert!(
+                extract_speculative_play_intent(video_req).is_none(),
+                "music prefetcher must skip explicit YouTube video request: {video_req}"
+            );
+        }
+
+        let ytm = extract_speculative_play_intent("Play Five Little Ducks on YouTube Music, please?").unwrap();
+        assert_eq!(ytm.query, "Five Little Ducks");
+        assert_eq!(ytm.provider_hint.as_deref(), Some("youtube_music"));
+
+        let ytm_he = extract_speculative_play_intent("תנגן מוזיקה שקטה ביוטיוב מיוזיק, בבקשה").unwrap();
+        assert_eq!(ytm_he.query, "מוזיקה שקטה");
+        assert_eq!(ytm_he.provider_hint.as_deref(), Some("youtube_music"));
     }
 
     #[test]

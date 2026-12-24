@@ -92,6 +92,10 @@ pub const DEFAULT_YOUTUBE_MUSIC_INNERTUBE_BASE_URL: &str = "https://music.youtub
 pub const DEFAULT_YOUTUBE_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_YOUTUBE_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_INNERTUBE_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// Universal `/youtubei/v1/search` responses occasionally exceed 4.5 MiB when YouTube returns
+/// expanded shelves; keep a dedicated 8 MiB ceiling for search while leaving `/player` and `/next`
+/// at [`MAX_INNERTUBE_JSON_BYTES`].
+pub const MAX_INNERTUBE_SEARCH_JSON_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_YOUTUBE_REDIRECTS: usize = 3;
 pub const YOUTUBE_WEB_CLIENT_VERSION: &str = "2.20260601.00.00";
 pub const YOUTUBE_WEB_CLIENT_ID: &str = "1";
@@ -974,35 +978,185 @@ pub(crate) async fn query_innertube_search(
         ("X-YouTube-Client-Name", YOUTUBE_WEB_CLIENT_ID),
         ("X-YouTube-Client-Version", YOUTUBE_WEB_CLIENT_VERSION),
     ];
+    // WHY: Passing YouTube's `Type: Video` filter (`params: "EgIQAQ%3D%3D"`) routes
+    // `/youtubei/v1/search` through the filtered-search backend, disabling universal
+    // phonetic/semantic query recovery and degrading canonical ranking on speech-misheard
+    // queries. Omit `params`, extract primary organic non-Short video results locally
+    // (skipping ads, Shorts carousels, standalone Shorts, sidebars, and non-organic shelves),
+    // use the 2-page continuation budget, and only issue a single deduplicated filtered backfill
+    // when Shorts filtering or continuation truncation leaves fewer than `limit` videos.
+    let q_words = innertube_search_words(q);
     let mut body = serde_json::json!({
         "context": context,
-        "query": q,
-        "params": "EgIQAQ%3D%3D"
+        "query": q
     });
     let mut out = Vec::with_capacity(limit);
     let mut seen = HashSet::new();
+    let mut deferred_pages: Vec<Value> = Vec::new();
+    let mut pages_fetched = 0usize;
+    let mut spell_correction_applied = false;
+    let mut spell_correction_suggested = false;
+    let mut shorts_skipped = 0usize;
+    let mut had_more_continuation = false;
     for page in 0..2 {
-        let resp = post_json_with_safe_redirects(
+        let page_result: Result<Value, String> = async {
+            let resp = post_json_with_safe_redirects(
+                client,
+                &url,
+                &body,
+                "Mozilla/5.0",
+                &headers,
+                allow_loopback,
+                "youtube innertube search",
+            )
+            .await?;
+            if !resp.status().is_success() {
+                return Err(format!("youtube innertube search HTTP {}", resp.status()));
+            }
+            read_bounded_json(resp, MAX_INNERTUBE_SEARCH_JSON_BYTES, "youtube innertube search")
+                .await
+        }
+        .await;
+        let val = match page_result {
+            Ok(v) => v,
+            Err(err) => {
+                if page == 0 || (out.is_empty() && deferred_pages.is_empty()) {
+                    log::info!(
+                        event = "yt_search",
+                        ok = false,
+                        query_words = q_words.len(),
+                        pages = pages_fetched,
+                        candidates = 0usize,
+                        top_title_hits = 0usize,
+                        top_channel_hits = 0usize,
+                        top_duration_secs = 0u64,
+                        spell_correction_applied = false,
+                        spell_correction_suggested = false,
+                        shorts_skipped = shorts_skipped,
+                        backfill = false,
+                        shelf_fallback = false;
+                        "YouTube Innertube search failed"
+                    );
+                    return Err(err);
+                }
+                break;
+            }
+        };
+        pages_fetched += 1;
+        if page == 0 {
+            let (applied, suggested) = detect_innertube_spell_correction(&val, 0);
+            spell_correction_applied = applied;
+            spell_correction_suggested = suggested;
+        }
+        collect_innertube_search_videos_depth(
+            &val,
+            limit,
+            0,
+            false,
+            &mut seen,
+            &mut out,
+            &mut shorts_skipped,
+        );
+        let next_token = if out.len() >= limit {
+            None
+        } else {
+            search_continuation(&val, 0).map(ToString::to_string)
+        };
+        if out.is_empty() {
+            deferred_pages.push(val);
+        } else if !deferred_pages.is_empty() {
+            deferred_pages.clear();
+        }
+        if page == 1 {
+            had_more_continuation = next_token.is_some();
+            break;
+        }
+        let Some(token) = next_token else { break };
+        body = serde_json::json!({"context": context, "continuation": token});
+    }
+    let mut backfill = false;
+    if out.len() < limit && (shorts_skipped > 0 || had_more_continuation) {
+        let backfill_body = serde_json::json!({
+            "context": context,
+            "query": q,
+            "params": "EgIQAQ%3D%3D"
+        });
+        if let Ok(resp) = post_json_with_safe_redirects(
             client,
             &url,
-            &body,
+            &backfill_body,
             "Mozilla/5.0",
             &headers,
             allow_loopback,
-            "youtube innertube search",
+            "youtube innertube search backfill",
         )
-        .await?;
-        if !resp.status().is_success() {
-            return Err(format!("youtube innertube search HTTP {}", resp.status()));
+        .await
+            && resp.status().is_success()
+            && let Ok(val) = read_bounded_json(
+                resp,
+                MAX_INNERTUBE_SEARCH_JSON_BYTES,
+                "youtube innertube search backfill",
+            )
+            .await
+        {
+            pages_fetched += 1;
+            let before = out.len();
+            collect_innertube_search_videos_depth(
+                &val,
+                limit,
+                0,
+                false,
+                &mut seen,
+                &mut out,
+                &mut shorts_skipped,
+            );
+            backfill = out.len() > before;
         }
-        let val = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES, "youtube innertube search").await?;
-        collect_innertube_videos_depth(&val, limit, 0, &mut seen, &mut out);
-        if page == 1 || out.len() >= limit {
-            break;
-        }
-        let Some(token) = search_continuation(&val, 0) else { break };
-        body = serde_json::json!({"context": context, "continuation": token});
     }
+    let mut shelf_fallback = false;
+    if out.is_empty() && !deferred_pages.is_empty() {
+        // Deferred pages were already scanned in the organic pass; avoid double-counting Shorts.
+        let mut fallback_shorts_ignored = 0usize;
+        for page_val in &deferred_pages {
+            collect_innertube_search_videos_depth(
+                page_val,
+                limit,
+                0,
+                true,
+                &mut seen,
+                &mut out,
+                &mut fallback_shorts_ignored,
+            );
+            if out.len() >= limit {
+                break;
+            }
+        }
+        shelf_fallback = !out.is_empty();
+    }
+    let (top_title_hits, top_channel_hits) = out.first().map_or((0, 0), |top| {
+        let top_title = innertube_search_words(&top.title);
+        let top_channel = innertube_search_words(&top.channel);
+        (
+            q_words.iter().filter(|w| top_title.contains(w)).count(),
+            q_words.iter().filter(|w| top_channel.contains(w)).count(),
+        )
+    });
+    log::info!(
+        event = "yt_search",
+        ok = true,
+        query_words = q_words.len(),
+        pages = pages_fetched,
+        candidates = out.len(),
+        top_title_hits = top_title_hits,
+        top_channel_hits = top_channel_hits,
+        top_duration_secs = out.first().map_or(0, |v| v.duration_secs),
+        spell_correction_applied = spell_correction_applied,
+        spell_correction_suggested = spell_correction_suggested,
+        shorts_skipped = shorts_skipped,
+        backfill = backfill,
+        shelf_fallback = shelf_fallback;
+        "Completed YouTube Innertube search"
+    );
     Ok(out)
 }
 
@@ -1356,7 +1510,8 @@ fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| crate::youtube_policy::is_valid_channel_id(id))
-        .map(ToString::to_string);
+        .map(ToString::to_string)
+        .or_else(|| extract_lockup_metadata_channel_id(obj));
     let thumb_url = obj
         .pointer("/contentImage/thumbnailViewModel/image/sources")
         .and_then(Value::as_array)
@@ -1373,6 +1528,189 @@ fn parse_innertube_lockup_view_model(obj: &Value) -> Option<YouTubeVideo> {
     })
 }
 
+/// Extract the owner channel ID strictly from the primary channel slot (`metadataRows[0].metadataParts[0]`).
+/// Fails closed (`None`) on secondary rows/parts, nonzero `startIndex`, or multi-channel collaborator runs so
+/// Kids Mode can never inherit an unrelated collaborator's allowlisted channel ID.
+fn extract_lockup_metadata_channel_id(obj: &Value) -> Option<String> {
+    let runs = obj
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text/commandRuns")
+        .and_then(Value::as_array)?;
+    let first = runs.first()?;
+    if first
+        .get("startIndex")
+        .and_then(Value::as_u64)
+        .is_some_and(|idx| idx != 0)
+    {
+        return None;
+    }
+    let owner_id = first
+        .pointer("/onTap/innertubeCommand/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| crate::youtube_policy::is_valid_channel_id(id))?;
+    // Fail closed if another commandRun in the same text names a different channel (collaborator).
+    for extra in runs.iter().skip(1) {
+        if let Some(other) = extra
+            .pointer("/onTap/innertubeCommand/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| crate::youtube_policy::is_valid_channel_id(id))
+            && other != owner_id
+        {
+            return None;
+        }
+    }
+    Some(owner_id.to_string())
+}
+
+fn is_shorts_video_renderer(obj: &Value) -> bool {
+    if obj.pointer("/navigationEndpoint/reelWatchEndpoint").is_some() {
+        return true;
+    }
+    if obj
+        .pointer("/navigationEndpoint/commandMetadata/webCommandMetadata/url")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.starts_with("/shorts/"))
+    {
+        return true;
+    }
+    if let Some(overlays) = obj.get("thumbnailOverlays").and_then(Value::as_array) {
+        for overlay in overlays {
+            let style = overlay
+                .pointer("/thumbnailOverlayTimeStatusRenderer/style")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if style.eq_ignore_ascii_case("SHORTS") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_shorts_lockup_view_model(obj: &Value) -> bool {
+    if obj
+        .pointer("/rendererContext/commandContext/onTap/innertubeCommand/reelWatchEndpoint")
+        .is_some()
+    {
+        return true;
+    }
+    if obj
+        .pointer("/rendererContext/commandContext/onTap/innertubeCommand/commandMetadata/webCommandMetadata/url")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.starts_with("/shorts/"))
+    {
+        return true;
+    }
+    let overlays = obj
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for overlay in std::iter::once(obj).chain(overlays) {
+        if overlay
+            .pointer("/thumbnailOverlayTimeStatusRenderer/style")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("SHORTS"))
+        {
+            return true;
+        }
+        for path in [
+            "/thumbnailBottomOverlayViewModel/badges",
+            "/thumbnailOverlayBadgeViewModel/thumbnailBadges",
+        ] {
+            if let Some(badges) = overlay.pointer(path).and_then(Value::as_array) {
+                for badge in badges {
+                    let badge = badge.get("thumbnailBadgeViewModel").unwrap_or(badge);
+                    let style = badge
+                        .get("badgeStyle")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if style.to_ascii_uppercase().contains("SHORTS") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Containers in `/youtubei/v1/search` responses that must never contribute playable search results
+/// (sponsored ads, Shorts carousels, and right-hand sidebar panels).
+const INNERTUBE_SEARCH_BLOCKED_CONTAINERS: &[&str] = &[
+    "adSlotRenderer",
+    "promotedSparklesWebRenderer",
+    "inFeedAdLayoutRenderer",
+    "promotedVideoRenderer",
+    "searchPyvRenderer",
+    "reelShelfRenderer",
+    "gridShelfViewModel",
+    "secondaryContents",
+];
+
+/// Non-organic horizontal/topic shelves in universal `/youtubei/v1/search` responses
+/// ("Latest from ...", "People also watched", "For you", artist `- Topic` header cards).
+/// Skipped during the primary organic search pass so they never displace YouTube's top ranked
+/// videos; consulted only if organic extraction across fetched pages finds zero videos.
+const INNERTUBE_SEARCH_DEFERRED_CONTAINERS: &[&str] = &[
+    "shelfRenderer",
+    "officialCardViewModel",
+    "horizontalCardListRenderer",
+    "watchCardSectionSequenceRenderer",
+];
+
+fn innertube_search_words(raw: &str) -> Vec<String> {
+    raw.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Return `(applied, suggested)` spell-correction flags from a `/youtubei/v1/search` response.
+fn detect_innertube_spell_correction(val: &Value, depth: usize) -> (bool, bool) {
+    if depth >= MAX_INNERTUBE_JSON_DEPTH {
+        return (false, false);
+    }
+    match val {
+        Value::Object(map) => {
+            let mut applied = map.contains_key("showingResultsForRenderer")
+                || map.contains_key("includingResultsForRenderer");
+            let mut suggested = map.contains_key("didYouMeanRenderer");
+            if applied && suggested {
+                return (true, true);
+            }
+            for (k, child) in map {
+                if INNERTUBE_SEARCH_BLOCKED_CONTAINERS.contains(&k.as_str()) {
+                    continue;
+                }
+                let (a, s) = detect_innertube_spell_correction(child, depth + 1);
+                applied |= a;
+                suggested |= s;
+                if applied && suggested {
+                    return (true, true);
+                }
+            }
+            (applied, suggested)
+        }
+        Value::Array(items) => {
+            let mut applied = false;
+            let mut suggested = false;
+            for child in items {
+                let (a, s) = detect_innertube_spell_correction(child, depth + 1);
+                applied |= a;
+                suggested |= s;
+                if applied && suggested {
+                    return (true, true);
+                }
+            }
+            (applied, suggested)
+        }
+        _ => (false, false),
+    }
+}
+
 fn search_continuation(val: &Value, depth: usize) -> Option<&str> {
     if depth >= MAX_INNERTUBE_JSON_DEPTH {
         return None;
@@ -1382,9 +1720,107 @@ fn search_continuation(val: &Value, depth: usize) -> Option<&str> {
             .and_then(|item| item.pointer("/continuationEndpoint/continuationCommand/token"))
             .and_then(Value::as_str)
             .filter(|token| !token.is_empty())
-            .or_else(|| map.values().find_map(|child| search_continuation(child, depth + 1))),
+            .or_else(|| {
+                map.iter().find_map(|(k, child)| {
+                    if INNERTUBE_SEARCH_BLOCKED_CONTAINERS.contains(&k.as_str()) {
+                        None
+                    } else {
+                        search_continuation(child, depth + 1)
+                    }
+                })
+            }),
         Value::Array(items) => items.iter().find_map(|child| search_continuation(child, depth + 1)),
         _ => None,
+    }
+}
+
+fn collect_innertube_search_videos_depth(
+    val: &Value,
+    limit: usize,
+    depth: usize,
+    include_deferred_shelves: bool,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<YouTubeVideo>,
+    shorts_skipped: &mut usize,
+) {
+    if out.len() >= limit || depth >= MAX_INNERTUBE_JSON_DEPTH {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for renderer_key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer"] {
+                if let Some(renderer) = map.get(renderer_key) {
+                    if is_shorts_video_renderer(renderer) {
+                        *shorts_skipped += 1;
+                        continue;
+                    }
+                    if let Some(video) = parse_innertube_video_renderer(renderer)
+                        && seen.insert(video.video_id.clone())
+                    {
+                        out.push(video);
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(lockup) = map.get("lockupViewModel") {
+                if is_shorts_lockup_view_model(lockup) {
+                    *shorts_skipped += 1;
+                } else if let Some(video) = parse_innertube_lockup_view_model(lockup)
+                    && seen.insert(video.video_id.clone())
+                {
+                    out.push(video);
+                    if out.len() >= limit {
+                        return;
+                    }
+                }
+            }
+            for (k, child) in map {
+                if matches!(k.as_str(), "reelShelfRenderer" | "gridShelfViewModel") {
+                    *shorts_skipped += 1;
+                    continue;
+                }
+                if matches!(
+                    k.as_str(),
+                    "videoRenderer" | "gridVideoRenderer" | "compactVideoRenderer" | "lockupViewModel"
+                ) || INNERTUBE_SEARCH_BLOCKED_CONTAINERS.contains(&k.as_str())
+                    || (!include_deferred_shelves
+                        && INNERTUBE_SEARCH_DEFERRED_CONTAINERS.contains(&k.as_str()))
+                {
+                    continue;
+                }
+                collect_innertube_search_videos_depth(
+                    child,
+                    limit,
+                    depth + 1,
+                    include_deferred_shelves,
+                    seen,
+                    out,
+                    shorts_skipped,
+                );
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_innertube_search_videos_depth(
+                    child,
+                    limit,
+                    depth + 1,
+                    include_deferred_shelves,
+                    seen,
+                    out,
+                    shorts_skipped,
+                );
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -8995,7 +9431,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn innertube_video_filter_and_one_continuation_fill_twelve_unique_cards() {
+    async fn innertube_universal_search_omits_video_filter_and_one_continuation_fills_twelve_unique_cards() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -9018,24 +9454,62 @@ mod tests {
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 if page == 0 {
                     assert_eq!(body["query"], "birds");
-                    assert_eq!(body["params"], "EgIQAQ%3D%3D");
+                    assert!(
+                        body.get("params").is_none(),
+                        "universal Innertube search must omit filtered params (EgIQAQ%3D%3D disables phonetic/semantic recovery)"
+                    );
                     context = body["context"].clone();
                 } else {
                     assert_eq!(body, serde_json::json!({"context": context, "continuation": "page2"}));
                 }
-                // The second page repeats one ID and offers another continuation.
+                // Page 0 mixes non-organic containers (ad, Shorts grid, Latest-from shelf,
+                // artist Topic card, playlist lockup) before organic videos; page 1 repeats
+                // one ID and offers another continuation.
                 let range = if page == 0 { 0..7 } else { 6..16 };
-                let mut items: Vec<_> = range.map(|i| serde_json::json!({
+                let mut items: Vec<Value> = if page == 0 {
+                    vec![
+                        serde_json::json!({"adSlotRenderer": {"videoRenderer": {
+                            "videoId": "adSkip00001", "title": {"simpleText": "Sponsored"}, "lengthText": {"simpleText": "0:30"}
+                        }}}),
+                        serde_json::json!({"officialCardViewModel": {"contents": [{"lockupViewModel": {
+                            "contentId": "topicCd0001", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                            "metadata": {"lockupMetadataViewModel": {"title": {"content": "Static Topic Card"}}}
+                        }}]}}),
+                        serde_json::json!({"shelfRenderer": {"title": {"simpleText": "Latest from Birds"}, "content": {"videoRenderer": {
+                            "videoId": "shelfVid001", "title": {"simpleText": "Unrelated Podcast"}, "lengthText": {"simpleText": "1:30:00"}
+                        }}}}),
+                        serde_json::json!({"gridShelfViewModel": {"contents": [{"lockupViewModel": {
+                            "contentId": "shortVd0001", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                            "metadata": {"lockupMetadataViewModel": {"title": {"content": "Bird Short"}}}
+                        }}]}}),
+                        serde_json::json!({"lockupViewModel": {
+                            "contentId": "RDplaylist1", "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                            "metadata": {"lockupMetadataViewModel": {"title": {"content": "Mix - Birds"}}}
+                        }}),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                items.extend(range.map(|i| serde_json::json!({
                     "videoRenderer": {
                         "videoId": format!("vid{i:08}"),
                         "title": {"simpleText": "Birds"},
                         "lengthText": {"simpleText": "1:23"}
                     }
-                })).collect();
+                })));
                 items.push(serde_json::json!({"continuationItemRenderer": {
                     "continuationEndpoint": {"continuationCommand": {"token": "page2"}}
                 }}));
-                let payload = serde_json::json!({"contents": items}).to_string();
+                let payload = serde_json::json!({
+                    "contents": {
+                        "twoColumnSearchResultsRenderer": {
+                            "primaryContents": {"sectionListRenderer": {"contents": items}},
+                            "secondaryContents": {"videoRenderer": {
+                                "videoId": "sidebar0001", "title": {"simpleText": "Sidebar"}, "lengthText": {"simpleText": "9:00"}
+                            }}
+                        }
+                    }
+                }).to_string();
                 let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
                 reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
             }
@@ -9044,7 +9518,365 @@ mod tests {
         let hits = provider.search("birds", 12).await.unwrap();
         assert_eq!(hits.len(), 12);
         server.await.unwrap();
+        assert_eq!(hits[0].video_id, "vid00000000");
         assert_eq!(hits.last().unwrap().video_id, "vid00000011");
+        assert!(hits.iter().all(|v| !matches!(
+            v.video_id.as_str(),
+            "adSkip00001" | "topicCd0001" | "shelfVid001" | "shortVd0001" | "sidebar0001"
+        )));
+    }
+
+    #[tokio::test]
+    async fn innertube_search_falls_back_to_deferred_shelves_only_when_organic_empty_and_never_ads_or_shorts() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" { break; }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = len.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).await.unwrap();
+            let payload = serde_json::json!({
+                "contents": {
+                    "twoColumnSearchResultsRenderer": {
+                        "primaryContents": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {"adSlotRenderer": {"videoRenderer": {
+                                        "videoId": "adOnly00001", "title": {"simpleText": "Ad"}, "lengthText": {"simpleText": "0:30"}
+                                    }}},
+                                    {"reelShelfRenderer": {"videoRenderer": {
+                                        "videoId": "shortOnly01", "title": {"simpleText": "Short"}, "lengthText": {"simpleText": "0:45"}
+                                    }}},
+                                    {"shelfRenderer": {"title": {"simpleText": "Catalog"}, "content": {"videoRenderer": {
+                                        "videoId": "shelfFall01", "title": {"simpleText": "Fallback Song"}, "lengthText": {"simpleText": "3:12"}
+                                    }}}}
+                                ]
+                            }
+                        },
+                        "secondaryContents": {"videoRenderer": {
+                            "videoId": "sideOnly001", "title": {"simpleText": "Sidebar"}, "lengthText": {"simpleText": "4:00"}
+                        }}
+                    }
+                }
+            }).to_string();
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+            reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        });
+        let provider = HttpYouTubeInnertubeProvider::new(base, None).unwrap();
+        let hits = provider.search("fallback melody", 5).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].video_id, "shelfFall01");
+        assert_eq!(hits[0].duration_secs, 192);
+    }
+
+    #[tokio::test]
+    async fn innertube_search_rejects_standalone_shorts_over_60s_and_backfills_deduplicated_videos() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut req_idx = 0usize;
+            while req_idx < 2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = len.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let payload = if req_idx == 0 {
+                    assert!(body.get("params").is_none());
+                    serde_json::json!({
+                        "contents": {
+                            "twoColumnSearchResultsRenderer": {
+                                "primaryContents": {
+                                    "sectionListRenderer": {
+                                        "contents": [{
+                                            "itemSectionRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "videoRenderer": {
+                                                            "videoId": "shrtLong001",
+                                                            "title": {"simpleText": "Bare Short Over 60s"},
+                                                            "lengthText": {"simpleText": "1:31"},
+                                                            "navigationEndpoint": {
+                                                                "reelWatchEndpoint": {"videoId": "shrtLong001"},
+                                                                "commandMetadata": {"webCommandMetadata": {"url": "/shorts/shrtLong001"}}
+                                                            },
+                                                            "thumbnailOverlays": [{
+                                                                "thumbnailOverlayTimeStatusRenderer": {"style": "SHORTS", "text": {"simpleText": "SHORTS"}}
+                                                            }]
+                                                        }
+                                                    },
+                                                    {
+                                                        "videoRenderer": {
+                                                            "videoId": "univKeep001",
+                                                            "title": {"simpleText": "Canonical Universal Hit"},
+                                                            "lengthText": {"simpleText": "3:05"}
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                } else {
+                    assert_eq!(body["params"], "EgIQAQ%3D%3D");
+                    serde_json::json!({
+                        "contents": {
+                            "twoColumnSearchResultsRenderer": {
+                                "primaryContents": {
+                                    "sectionListRenderer": {
+                                        "contents": [{
+                                            "itemSectionRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "videoRenderer": {
+                                                            "videoId": "univKeep001",
+                                                            "title": {"simpleText": "Duplicate"},
+                                                            "lengthText": {"simpleText": "3:05"}
+                                                        }
+                                                    },
+                                                    {
+                                                        "videoRenderer": {
+                                                            "videoId": "backFill002",
+                                                            "title": {"simpleText": "Backfill Regular Video"},
+                                                            "lengthText": {"simpleText": "4:20"}
+                                                        }
+                                                    },
+                                                    {
+                                                        "videoRenderer": {
+                                                            "videoId": "backFill003",
+                                                            "title": {"simpleText": "Backfill Third Video"},
+                                                            "lengthText": {"simpleText": "5:10"}
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                req_idx += 1;
+            }
+        });
+        let provider = HttpYouTubeInnertubeProvider::new(base, None).unwrap();
+        let hits = provider.search("cat clips", 3).await.unwrap();
+        server.await.unwrap();
+        let ids: Vec<&str> = hits.iter().map(|v| v.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["univKeep001", "backFill002", "backFill003"]);
+    }
+
+    #[tokio::test]
+    async fn innertube_search_handles_over_2mib_response_and_preserves_page0_on_page1_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let padding = "x".repeat(2_400_000);
+            for page in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = len.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).await.unwrap();
+                let reply = if page == 0 {
+                    let payload = serde_json::json!({
+                        "trackingPadding": padding,
+                        "contents": [{
+                            "videoRenderer": {
+                                "videoId": "largeOk0001",
+                                "title": {"simpleText": "Five Little Ducks"},
+                                "lengthText": {"simpleText": "2:54"}
+                            }
+                        }, {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {"continuationCommand": {"token": "failPage2"}}
+                            }
+                        }]
+                    })
+                    .to_string();
+                    assert!(payload.len() > MAX_INNERTUBE_JSON_BYTES);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                } else {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                };
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let provider = HttpYouTubeInnertubeProvider::new(base, None).unwrap();
+        let hits = provider.search("five little ducks", 12).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].video_id, "largeOk0001");
+    }
+
+    #[test]
+    fn lockup_metadata_command_runs_extract_channel_id_and_spell_correction_flags_are_distinct() {
+        let lockup = serde_json::json!({
+            "contentId": "mYlZ5aDZxFs",
+            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+            "metadata": {
+                "lockupMetadataViewModel": {
+                    "title": {"content": "Official Card Episode"},
+                    "metadata": {
+                        "contentMetadataViewModel": {
+                            "metadataRows": [{
+                                "metadataParts": [{
+                                    "text": {
+                                        "content": "Kids Public Channel",
+                                        "commandRuns": [{
+                                            "onTap": {
+                                                "innertubeCommand": {
+                                                    "browseEndpoint": {"browseId": "UCrNnk0wFBnCS1awGjq_ijGQ"}
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }]
+                        }
+                    }
+                }
+            },
+            "contentImage": {
+                "thumbnailViewModel": {
+                    "overlays": [{
+                        "thumbnailBottomOverlayViewModel": {
+                            "badges": [{"thumbnailBadgeViewModel": {"text": "4:05"}}]
+                        }
+                    }]
+                }
+            }
+        });
+        let parsed = parse_innertube_lockup_view_model(&lockup).expect("parse official-card lockup");
+        assert_eq!(parsed.video_id, "mYlZ5aDZxFs");
+        assert_eq!(parsed.channel, "Kids Public Channel");
+        assert_eq!(parsed.channel_id.as_deref(), Some("UCrNnk0wFBnCS1awGjq_ijGQ"));
+        assert_eq!(parsed.duration_secs, 245);
+
+        // Kids Mode negative controls: secondary row, secondary part, nonzero startIndex, or
+        // multi-channel collaborator commandRuns must NEVER inherit a collaborator's channel ID.
+        for bad_rows in [
+            serde_json::json!([
+                {"metadataParts": [{"text": {"content": "Unknown Uploader"}}]},
+                {"metadataParts": [{"text": {"content": "Featured", "commandRuns": [
+                    {"onTap": {"innertubeCommand": {"browseEndpoint": {"browseId": "UCrNnk0wFBnCS1awGjq_ijGQ"}}}}
+                ]}}]}
+            ]),
+            serde_json::json!([
+                {"metadataParts": [
+                    {"text": {"content": "Unknown Uploader"}},
+                    {"text": {"content": "Collaborator", "commandRuns": [
+                        {"onTap": {"innertubeCommand": {"browseEndpoint": {"browseId": "UCrNnk0wFBnCS1awGjq_ijGQ"}}}}
+                    ]}}
+                ]}
+            ]),
+            serde_json::json!([
+                {"metadataParts": [{"text": {"content": "Unknown feat. Kids", "commandRuns": [
+                    {"startIndex": 14, "onTap": {"innertubeCommand": {"browseEndpoint": {"browseId": "UCrNnk0wFBnCS1awGjq_ijGQ"}}}}
+                ]}}]}
+            ]),
+            serde_json::json!([
+                {"metadataParts": [{"text": {"content": "Channel A & Channel B", "commandRuns": [
+                    {"startIndex": 0, "onTap": {"innertubeCommand": {"browseEndpoint": {"browseId": "UCrNnk0wFBnCS1awGjq_ijGQ"}}}},
+                    {"startIndex": 12, "onTap": {"innertubeCommand": {"browseEndpoint": {"browseId": "UCotherChannel0000000001"}}}}
+                ]}}]}
+            ]),
+        ] {
+            let mut collab = lockup.clone();
+            collab["metadata"]["lockupMetadataViewModel"]["metadata"]["contentMetadataViewModel"]["metadataRows"] = bad_rows;
+            let p = parse_innertube_lockup_view_model(&collab).unwrap();
+            assert_eq!(p.channel_id, None, "must fail closed on non-owner channel metadata");
+        }
+
+        // Overlay-only Short lockup (>60s, time-status style=SHORTS) must be rejected in search.
+        let short_lockup = serde_json::json!({
+            "lockupViewModel": {
+                "contentId": "shrtLock001",
+                "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata": {"lockupMetadataViewModel": {"title": {"content": "Long Overlay Short"}}},
+                "contentImage": {
+                    "thumbnailViewModel": {
+                        "overlays": [{
+                            "thumbnailOverlayTimeStatusRenderer": {
+                                "style": "SHORTS",
+                                "text": {"simpleText": "1:31"}
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut shorts_skipped = 0usize;
+        collect_innertube_search_videos_depth(
+            &short_lockup,
+            5,
+            0,
+            false,
+            &mut seen,
+            &mut out,
+            &mut shorts_skipped,
+        );
+        assert!(out.is_empty());
+        assert_eq!(shorts_skipped, 1);
+
+        assert_eq!(
+            detect_innertube_spell_correction(&serde_json::json!({"showingResultsForRenderer": {}}), 0),
+            (true, false)
+        );
+        assert_eq!(
+            detect_innertube_spell_correction(&serde_json::json!({"includingResultsForRenderer": {}}), 0),
+            (true, false)
+        );
+        assert_eq!(
+            detect_innertube_spell_correction(&serde_json::json!({"didYouMeanRenderer": {}}), 0),
+            (false, true)
+        );
     }
 
     #[tokio::test]
