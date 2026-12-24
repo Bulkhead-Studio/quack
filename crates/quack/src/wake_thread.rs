@@ -4941,7 +4941,7 @@ mod tests {
             "expected wake detection on fixture"
         );
         let reported = mic
-            .last_wake_utterance_rms_dbfs()
+            .take_last_wake_utterance_rms_dbfs()
             .expect("wake thread must publish pre-AGC utterance peak RMS");
         assert!(
             post_agc_peak - pre_agc_peak >= 12.0,

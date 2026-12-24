@@ -2232,8 +2232,8 @@ mod tests {
 
     #[test]
     fn trailing_zero_turn_flush_preserves_turn_count_and_billing_depletion_alert() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ApiUsageStore::load(dir.path().to_path_buf());
+        let dir = tempdir().unwrap();
+        let store = ApiUsageStore::open(dir.path()).unwrap();
         let now = Utc::now().timestamp().max(0) as u64;
 
         // 1. Completed Codex turn records 1 turn and 4.0 audio seconds.
@@ -2267,15 +2267,14 @@ mod tests {
 
         let snap = store.summary();
         let codex = snap
-            .providers
-            .iter()
-            .find(|p| p.provider == "openai_codex")
+            .by_provider
+            .get("openai_codex")
             .expect("openai_codex provider bucket present");
-        assert_eq!(codex.month.turns, 1, "trailing flush must not double-count turns");
-        assert!((codex.month.audio_seconds - 5.5).abs() < 1e-6);
-        assert_eq!(codex.month.input_tokens, 120);
+        assert_eq!(codex.turns, 1, "trailing flush must not double-count turns");
+        assert!((codex.audio_seconds - 5.5).abs() < 1e-6);
+        assert_eq!(codex.input_tokens, 120);
         assert!(
-            codex.billing_alert.is_some(),
+            snap.billing_alerts.by_provider.contains_key("openai_codex"),
             "trailing turns=0 flush must not erase a billing depletion alert"
         );
 
@@ -2289,14 +2288,10 @@ mod tests {
             1,
         );
         let recovered = store.summary();
-        let codex_after = recovered
-            .providers
-            .iter()
-            .find(|p| p.provider == "openai_codex")
-            .unwrap();
-        assert_eq!(codex_after.month.turns, 2);
+        let codex_after = recovered.by_provider.get("openai_codex").unwrap();
+        assert_eq!(codex_after.turns, 2);
         assert!(
-            codex_after.billing_alert.is_none(),
+            !recovered.billing_alerts.by_provider.contains_key("openai_codex"),
             "completed turn must clear prior depletion alert"
         );
     }

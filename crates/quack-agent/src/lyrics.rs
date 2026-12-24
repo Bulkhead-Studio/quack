@@ -1968,7 +1968,7 @@ async fn fetch_lyrics_inner(
     let allow_title_only_fallback = generic_artist || strict_unmatched_fallback;
     if allow_title_only_fallback {
         let title_only_allow_plain = if strict_unmatched_fallback { false } else { allow_plain };
-        let matches_title_only_guard = |found: &TrackLyrics| -> bool {
+        let matches_title_only_guard = |found: &SyncedLyrics| -> bool {
             if !strict_unmatched_fallback {
                 return true;
             }
