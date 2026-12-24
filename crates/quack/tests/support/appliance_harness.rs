@@ -394,7 +394,7 @@ impl Appliance {
     pub fn call(&self, name: &str, args: Value) -> Value {
         let result = self
             .controller
-            .invoke_sync(CallerPrincipal::ExternalMcp, name, args);
+            .invoke_sync(CallerPrincipal::MaintainerCli, name, args);
         assert!(result.ok, "{name}: {}", result.output);
         result.output
     }

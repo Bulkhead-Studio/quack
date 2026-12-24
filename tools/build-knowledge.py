@@ -292,10 +292,21 @@ def extract_crates(repo_root: pathlib.Path) -> list[dict[str, Any]]:
     return crates
 
 
+_CFG_TEST_MOD_RE = re.compile(
+    r"^#\[cfg\(test\)\]\s*\n(?:#\[[^\n]*\]\s*\n)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+",
+    re.MULTILINE,
+)
+
+
+def strip_cfg_test_mod(src: str) -> str:
+    """Drop the trailing top-level `#[cfg(test)] mod ...` block without truncating on inline test helpers."""
+    return _CFG_TEST_MOD_RE.split(src, maxsplit=1)[0]
+
+
 def extract_voice_facade_tools(repo_root: pathlib.Path) -> list[dict[str, Any]]:
     rel_path = "crates/quack-agent/src/voice_facade.rs"
     src = read_text_lf(repo_root / rel_path)
-    head = src.split("#[cfg(test)]", 1)[0]
+    head = strip_cfg_test_mod(src)
     pat = re.compile(
         r'ToolDefinition::new\(\s*"([^"]+)"\s*\)\s*\.with_description\(\s*"((?:[^"\\]|\\.)*)"\s*\)',
         re.DOTALL,
@@ -317,7 +328,7 @@ def extract_voice_facade_tools(repo_root: pathlib.Path) -> list[dict[str, Any]]:
 def extract_canonical_tools(repo_root: pathlib.Path) -> list[dict[str, Any]]:
     rel_path = "crates/quack-agent/src/tools.rs"
     src = read_text_lf(repo_root / rel_path)
-    head = src.split("#[cfg(test)]", 1)[0]
+    head = strip_cfg_test_mod(src)
     pat = re.compile(
         r'FunctionTool::new\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"',
         re.DOTALL,
