@@ -131,7 +131,7 @@ impl QuackUiDriver {
     pub(super) fn invoke_qa_restore(&self, tool: &str, args: Value) {
         let res = self
             .controller
-            .invoke_sync(CallerPrincipal::ExternalMcp, tool, args);
+            .invoke_sync(CallerPrincipal::MaintainerCli, tool, args);
         if !res.ok {
             log::warn!("qa.lease release {tool} failed: {}", res.output);
         }

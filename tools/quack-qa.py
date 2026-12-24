@@ -2940,7 +2940,7 @@ def _rust_json_macro_to_python(raw: str, spoken_langs: list[str]) -> dict[str, A
 
 
 def load_live_voice_facade_schema() -> list[dict[str, Any]]:
-    """Load exact live 21-tool VoiceFacade schema via `quackctl` or live `voice_facade.rs` source."""
+    """Load exact live 20-tool VoiceFacade schema via `quackctl` or live `voice_facade.rs` source."""
     quackctl = shutil.which("quackctl") or str(Path.home() / ".cache" / "quack-bin" / "quackctl")
     if quackctl and Path(quackctl).is_file() and os.access(quackctl, os.X_OK):
         try:
@@ -4789,7 +4789,7 @@ def run_self_test() -> dict[str, Any]:
             and d_res["deltas"]["ttfa_p95_ms_delta"] == -600
             and "session.mp4" in triage_html
             and "localStorage" in triage_html
-            and len(facade_tools) == 21
+            and len(facade_tools) == 20
         )
         gates.append(
             GateResult(

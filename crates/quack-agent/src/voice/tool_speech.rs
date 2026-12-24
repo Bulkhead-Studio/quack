@@ -24,6 +24,8 @@ const TOOLS: &[&str] = &[
     "canvas_show",
     "canvas_interact",
     "canvas_close",
+    "screen_act",
+    "screen",
     "family",
     "conversation_end",
     "memory",

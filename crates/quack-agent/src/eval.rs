@@ -1661,28 +1661,28 @@ pub fn default_facade_ab_cases() -> Vec<FacadeAbCase> {
             false,
         ),
         ab_case(
-            "ab_canvas_interact_erupt",
+            "ab_screen_act_highlight",
             "en",
-            "Make the volcano erupt",
-            "canvas_interact",
-            json!({ "command": "erupt" }),
-            json!({ "command": "erupt" }),
-            "canvas.interact",
+            "Highlight the volcano diagram",
+            "screen_act",
+            json!({ "id": "highlight" }),
+            json!({ "id": "highlight" }),
+            "screen.act",
             true,
-            None,
+            Some("done"),
             None,
             false,
         ),
         ab_case(
-            "ab_canvas_close",
+            "ab_screen_act_close",
             "en",
             "Close the game",
-            "canvas_close",
-            json!({}),
-            json!({}),
-            "canvas.close",
+            "screen_act",
+            json!({ "id": "close" }),
+            json!({ "id": "close" }),
+            "screen.act",
             true,
-            None,
+            Some("done"),
             None,
             false,
         ),
@@ -2074,6 +2074,24 @@ pub async fn run_facade_ab_eval() -> Result<FacadeAbReport, String> {
 
         let (granular_ok, facade_ok, case_parity) =
             if rt_facade.resolve_tool(&canon_tool).is_some() {
+                if canon_tool == "screen.act" {
+                    for rt in [&rt_granular, &rt_facade] {
+                        let snap = rt.ctx.canvas.snapshot();
+                        if snap.active {
+                            rt.ctx
+                                .canvas
+                                .set_render_state(snap.session_id, snap.round_id, "wpe_live");
+                            rt.ctx.observe_screen(
+                                crate::screen_context::ScreenObservation::new(
+                                    "clock",
+                                    "canvas",
+                                    vec![],
+                                    rt.ctx.canvas.presentation_key(),
+                                ),
+                            );
+                        }
+                    }
+                }
                 // Mirror the live voice boundary (`voice.rs`), which strips untrusted model-supplied
                 // `"confirmed"` before invoking `CallerPrincipal::FamilyVoice`.
                 let mut g_args = case.granular_args.clone();
@@ -2298,7 +2316,7 @@ mod tests {
         );
         assert!(report.policy_parity_ok);
         assert!(report.total >= 24);
-        assert_eq!(report.facade_metrics.tool_count, 20);
+        assert_eq!(report.facade_metrics.tool_count, 19);
         assert!(
             report.facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "facade schema {} > {}",

@@ -248,3 +248,128 @@ fn noisy_kitchen_60ms_mid_word_dip_triggers_under_320ms_while_pure_noise_stays_s
         "60 ms mid-word dip must preserve evidence and trigger <= 320 ms, got {ms} ms"
     );
 }
+
+/// Empirical Silero v6.3 long-silence and residual-playback drift audit (Issue #86).
+///
+/// Feeds 0 s (baseline), 15 s, 60 s, and 120 s of continuous `-50 dBFS` room bed and `-20 dBFS`
+/// broadband residual playback through live `SileroVad` (`RoomVad`) before injecting a real
+/// double-talk speech burst. Asserts 0 false triggers across every soak and `<= 400 ms` barge-in
+/// trigger latency so any LSTM recurrent-state drift is caught deterministically at `0 dB`.
+#[test]
+fn silero_v6_3_long_silence_and_residual_playback_soak_preserves_barge_in_under_400ms() {
+    let audio = phrase();
+    let all_frames: Vec<&[i16]> = audio.chunks_exact(FRAME_SAMPLES).collect();
+    let (mut best_start, mut best_len) = (0usize, 0usize);
+    let (mut cur_start, mut cur_len) = (0usize, 0usize);
+    for (idx, c) in all_frames.iter().enumerate() {
+        if Level::of(c).rms_dbfs > -26.0 {
+            if cur_len == 0 {
+                cur_start = idx;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    assert!(
+        best_len >= 16,
+        "need >= 320 ms real speech burst, got {} ms",
+        best_len * 20
+    );
+    let speech_frames = &all_frames[best_start..best_start + best_len];
+    let scale_frame = |src: &[i16], target_dbfs: f64| -> [i16; FRAME_SAMPLES] {
+        let sq: f64 = src.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let cur = (sq / src.len().max(1) as f64).sqrt().max(1.0);
+        let target = 10.0f64.powf(target_dbfs / 20.0) * 32768.0;
+        let gain = target / cur;
+        std::array::from_fn(|i| (f64::from(src[i]) * gain).round().clamp(-32768.0, 32767.0) as i16)
+    };
+
+    let make_noise = |seed: u64, target_dbfs: f64| {
+        let mut rng = seed;
+        // Uniform [-1, 1] has RMS = 1/sqrt(3); scale peak so RMS matches target_dbfs.
+        let peak = 10.0f64.powf(target_dbfs / 20.0) * 32768.0 * 3.0f64.sqrt();
+        move || -> [i16; FRAME_SAMPLES] {
+            std::array::from_fn(|_| {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                let u = ((rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f64
+                    / (1u64 << 24) as f64)
+                    * 2.0
+                    - 1.0;
+                (u * peak).round().clamp(-32768.0, 32767.0) as i16
+            })
+        }
+    };
+
+    let mut vad_tts = RoomVad::new(VadConfig::for_speaking_barge_in());
+    let mut vad_media = RoomVad::new(VadConfig::for_media_barge_in());
+    assert!(vad_tts.is_recurrent() && vad_media.is_recurrent(), "audit requires Silero v6.3");
+
+    for (label, media_mode, bed_dbfs, speech_dbfs) in [
+        ("room_bed_-50dbfs_tts", false, -50.0, -18.0),
+        ("room_bed_-50dbfs_media", true, -50.0, -18.0),
+        ("residual_-20dbfs_media", true, -20.0, -10.0),
+    ] {
+        let vad = if media_mode { &mut vad_media } else { &mut vad_tts };
+        for soak_secs in [0usize, 15, 60, 120] {
+            vad.reset();
+            vad.seed_noise_floor_dbfs(-50.0);
+            let mut next_bed = make_noise(0x51e0_0001u64 ^ (soak_secs as u64), bed_dbfs);
+
+            // Feed soak_secs of continuous room bed / residual playback (50 frames/sec @ 20 ms).
+            let soak_frames = soak_secs * 50;
+            let mut soak_false_triggers = 0usize;
+            for _ in 0..soak_frames {
+                let frame = next_bed();
+                let upd = if media_mode {
+                    vad.feed_media_barge_in(&frame)
+                } else {
+                    vad.feed_armed(&frame, true)
+                };
+                if upd.barge_in_triggered {
+                    soak_false_triggers += 1;
+                }
+            }
+            assert_eq!(
+                soak_false_triggers, 0,
+                "{label} soak={soak_secs}s produced {soak_false_triggers} false triggers"
+            );
+
+            // Inject real speech burst over the same bed and measure trigger latency & peak prob.
+            let mut hit_ms = None;
+            let mut peak_prob: f32 = 0.0;
+            for tick in 0..30usize {
+                let bed = next_bed();
+                let sp = scale_frame(speech_frames[tick % speech_frames.len()], speech_dbfs);
+                let mixed: [i16; FRAME_SAMPLES] =
+                    std::array::from_fn(|i| sp[i].saturating_add(bed[i]));
+                let upd = if media_mode {
+                    vad.feed_media_barge_in(&mixed)
+                } else {
+                    vad.feed_armed(&mixed, true)
+                };
+                peak_prob = peak_prob.max(upd.peak_prob);
+                if upd.barge_in_triggered {
+                    hit_ms = Some((tick + 1) * 20);
+                    break;
+                }
+            }
+            eprintln!(
+                "silero_v6_3_soak scenario={label} soak_secs={soak_secs} hit_ms={hit_ms:?} peak_prob={peak_prob:.4}"
+            );
+            let ms = hit_ms.unwrap_or_else(|| {
+                panic!("{label} soak={soak_secs}s failed to trigger barge-in (peak_prob={peak_prob:.4})")
+            });
+            assert!(
+                ms <= 400,
+                "{label} soak={soak_secs}s exceeded 400 ms barge-in target: {ms} ms (peak_prob={peak_prob:.4})"
+            );
+        }
+    }
+}

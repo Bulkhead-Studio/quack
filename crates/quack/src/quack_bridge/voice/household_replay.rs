@@ -2143,8 +2143,8 @@ fn game_speech_commits_only_the_visible_answer_in_en_he_ru() {
         session.push_ok(VoiceEvent::InputSpeechEnded);
         session.push_ok(VoiceEvent::ToolCall {
             call_id: "early".into(),
-            name: "canvas_interact".into(),
-            arguments: json!({"command":"choose_branch","args":{"index":0}}),
+            name: "screen_act".into(),
+            arguments: json!({ "id": "e1" }),
         });
         session.push_ok(VoiceEvent::OutputTranscript("Left".into()));
         session.push_ok(VoiceEvent::AudioPcm24k(vec![71; 4_800]));
@@ -2368,8 +2368,8 @@ fn game_spoken_answer_cannot_spill_onto_a_new_question_after_touch() {
     )));
     session.push_ok(VoiceEvent::ToolCall {
         call_id: "late".into(),
-        name: "canvas_interact".into(),
-        arguments: json!({"command":"select_answer","args":{"index":2}}),
+        name: "screen_act".into(),
+        arguments: json!({ "id": "e3" }),
     });
     assert!(wait_until(DEADLINE, || session
         .tool_response_count
@@ -2381,8 +2381,8 @@ fn game_spoken_answer_cannot_spill_onto_a_new_question_after_touch() {
     );
     session.push_ok(VoiceEvent::ToolCall {
         call_id: "late-next".into(),
-        name: "canvas_interact".into(),
-        arguments: json!({"command":"next_round"}),
+        name: "screen_act".into(),
+        arguments: json!({ "id": "next_round" }),
     });
     assert!(wait_until(DEADLINE, || session
         .tool_response_count
@@ -2517,8 +2517,8 @@ fn game_spoken_choice_commits_during_draining_followup_reply_in_en_he_ru() {
             session.push_ok(VoiceEvent::InputSpeechEnded);
             session.push_ok(VoiceEvent::ToolCall {
                 call_id: "wrong-guess".into(),
-                name: "canvas_interact".into(),
-                arguments: json!({"command":"choose_branch","args":{"index":0}}),
+                name: "screen_act".into(),
+                arguments: json!({ "id": "e1" }),
             });
             session.push_ok(VoiceEvent::InputTranscriptComplete(Some(answer.into())));
             assert!(

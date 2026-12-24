@@ -701,10 +701,12 @@ mod tests {
         let mut cfg = QuackRuntimeConfig::new(dir.path());
         cfg.home_adapter = Some(Arc::new(MockHomeAdapter::sample_household()));
         let rt = QuackRuntime::new(cfg).unwrap();
-        for tool in rt.list_tools(CallerPrincipal::ExternalMcp) {
-            if let Some(schema) = tool.parameters_schema() {
-                assert_gemini_safe_schema(&schema, tool.name(), true)
-                    .unwrap_or_else(|e| panic!("schema check failed for {}: {e}", tool.name()));
+        for principal in [CallerPrincipal::MaintainerCli, CallerPrincipal::ExternalMcp] {
+            for tool in rt.list_tools(principal) {
+                if let Some(schema) = tool.parameters_schema() {
+                    assert_gemini_safe_schema(&schema, tool.name(), true)
+                        .unwrap_or_else(|e| panic!("schema check failed for {}: {e}", tool.name()));
+                }
             }
         }
     }
@@ -714,7 +716,70 @@ mod tests {
         let dir = tempdir().unwrap();
         let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
 
-        // 1. Stdio round-trip (initialize + notifications/initialized + tools/list + tools/call)
+        // 0. Default ReadOnly ExternalMcp exposes `screen.look` + read-only queries and denies `sounds.play`.
+        let ro_list = handle_message(
+            &rt,
+            CallerPrincipal::ExternalMcp,
+            &json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list" }),
+        )
+        .await
+        .unwrap();
+        let ro_names: Vec<&str> = ro_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(ro_names.contains(&"screen.look"));
+        assert!(!ro_names.contains(&"screen.act"));
+        assert!(!ro_names.contains(&"sounds.play"));
+        let ro_denied = handle_message(
+            &rt,
+            CallerPrincipal::ExternalMcp,
+            &json!({ "jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": { "name": "sounds.play", "arguments": { "subject": "duck" } } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ro_denied["result"]["isError"], true);
+        assert_eq!(ro_denied["result"]["structuredContent"]["code"], "quack.policy.mcp_read_only");
+
+        // 0b. `screen.look` over MCP returns redacted affordances on non-private surfaces and refuses private ones.
+        rt.ctx.observe_screen(crate::screen_context::ScreenObservation::new(
+            "apps",
+            "",
+            vec!["Weather".into()],
+            Default::default(),
+        ));
+        let look_ok = handle_message(
+            &rt,
+            CallerPrincipal::ExternalMcp,
+            &json!({ "jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": { "name": "screen.look", "arguments": {} } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(look_ok["result"]["isError"], false);
+        assert_eq!(look_ok["result"]["structuredContent"]["affordances"][0]["id"], "e1");
+        rt.ctx.observe_screen(crate::screen_context::ScreenObservation::new(
+            "clock",
+            "photos",
+            vec!["Secret".into()],
+            Default::default(),
+        ));
+        let look_priv = handle_message(
+            &rt,
+            CallerPrincipal::ExternalMcp,
+            &json!({ "jsonrpc": "2.0", "id": 103, "method": "tools/call", "params": { "name": "screen.look", "arguments": {} } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(look_priv["result"]["isError"], true);
+        assert_eq!(look_priv["result"]["structuredContent"]["code"], "quack.screen.private_surface");
+
+        // 1. Explicit opt-in scope enables `sounds.play` and `screen.act` for stdio/HTTP round-trip.
+        rt.ctx.set_mcp_scope(crate::policy::McpClientScope::with_tools([
+            "sounds.play",
+            "screen.act",
+        ]));
         let input = concat!(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n",
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
@@ -732,7 +797,15 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 3, "notification must produce no response");
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-11-25");
-        assert!(lines[1]["result"]["tools"].as_array().unwrap().len() >= 19);
+        let listed_names: Vec<&str> = lines[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(listed_names.contains(&"screen.look"));
+        assert!(listed_names.contains(&"screen.act"));
+        assert!(listed_names.contains(&"sounds.play"));
         assert_eq!(lines[2]["result"]["isError"], false);
         assert_eq!(lines[2]["result"]["structuredContent"]["status"], "playing");
 

@@ -135,7 +135,9 @@ pub fn story_effect(name: &str, args: &Value, heard: &str) -> bool {
             spoken_story(heard)
         }
         "canvas_show" | "canvas_interact" | "canvas_close" | "canvas.show" | "canvas.interact"
-        | "canvas.close" | "app_open" | "app.open" => narration(heard).is_some(),
+        | "canvas.close" | "screen_act" | "screen.act" | "app_open" | "app.open" => {
+            narration(heard).is_some()
+        }
         _ => false,
     }
 }

@@ -516,6 +516,7 @@ struct ModularShared {
     events: Mutex<VecDeque<VoiceEvent>>,
     events_notify: Notify,
     pending_tools: std::sync::Mutex<PendingToolBatch>,
+    prefetcher: std::sync::RwLock<Option<Arc<crate::voice::prefetch::PausePartialPrefetcher>>>,
     active_task: Mutex<Option<AbortHandle>>,
     turn_gen: AtomicU64,
     closed: AtomicBool,
@@ -645,6 +646,9 @@ impl ModularShared {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
+        if let Some(pre) = self.prefetcher.read().ok().and_then(|g| g.clone()) {
+            pre.reconcile_final(text);
+        }
         if text.is_empty() || is_standalone_meta_asr_phrase(text) {
             log::debug!(
                 event = "modular_asr_empty_suppressed";
@@ -1282,6 +1286,7 @@ impl ModularVoiceSession {
             events: Mutex::new(initial_events),
             events_notify: Notify::new(),
             pending_tools: std::sync::Mutex::new(PendingToolBatch::default()),
+            prefetcher: std::sync::RwLock::new(None),
             active_task: Mutex::new(None),
             turn_gen: AtomicU64::new(1),
             closed: AtomicBool::new(false),
@@ -1293,6 +1298,33 @@ impl ModularVoiceSession {
             silence_trigger_bytes,
             manual_vad: cfg.manual_vad,
         })
+    }
+
+    /// Attach a strictly read-only pause-partial candidate prefetcher (`pack_index` + `music` cache).
+    pub fn attach_prefetcher(
+        &self,
+        prefetcher: Arc<crate::voice::prefetch::PausePartialPrefetcher>,
+    ) {
+        if let Ok(mut slot) = self.shared.prefetcher.write() {
+            *slot = Some(prefetcher);
+        }
+    }
+
+    /// Feed an interim partial transcript into the read-only pause-partial prefetcher.
+    pub fn on_pause_partial(&self, partial: &str) {
+        if let Some(pre) = self.shared.prefetcher.read().ok().and_then(|g| g.clone()) {
+            pre.on_partial(partial, Instant::now());
+        }
+    }
+
+    /// Poll the read-only pause-partial prefetcher once `PAUSE_PARTIAL_STABLE_MS` has elapsed.
+    pub fn poll_pause_partial(&self) -> bool {
+        self.shared
+            .prefetcher
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|pre| pre.poll_stable(Instant::now()))
     }
 
     async fn trigger_asr(&self, pcm: Vec<u8>) {
@@ -1563,6 +1595,9 @@ impl VoiceSession for ModularVoiceSession {
     }
 
     async fn interrupt(&self) -> Result<(), String> {
+        if let Some(pre) = self.shared.prefetcher.read().ok().and_then(|g| g.clone()) {
+            pre.reset();
+        }
         self.shared.abort_active_task().await;
         self.capture.lock().await.clear();
         self.shared.events.lock().await.clear();
@@ -2032,5 +2067,57 @@ mod tests {
         assert!(tool_msgs.iter().any(|m| {
             m["tool_call_id"] == "t2" && m["content"].as_str().is_some_and(|s| s.contains("cancelled"))
         }));
+    }
+
+    #[tokio::test]
+    async fn modular_pause_partial_prefetch_warms_read_only_and_discards_on_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = crate::tools::QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(
+            dir.path().join("rt"),
+        ))
+        .unwrap();
+        let opts = ModularVoiceConnectOptions {
+            asr_base_url: "http://127.0.0.1:9".into(),
+            llm_base_url: "http://127.0.0.1:9".into(),
+            tts_base_url: "http://127.0.0.1:9".into(),
+            allow_loopback: true,
+            ..Default::default()
+        };
+        let cfg = VoiceSessionConfig {
+            model: "local".into(),
+            system_instruction: "Test".into(),
+            voice: "alloy".into(),
+            tools: vec![],
+            manual_vad: true,
+        };
+        let sess = ModularVoiceSession::connect(cfg, opts).await.unwrap();
+        sess.attach_prefetcher(Arc::clone(&rt.ctx.voice_prefetch));
+        sess.on_pause_partial("duck");
+        assert!(!sess.poll_pause_partial(), "must wait >= 200 ms before warming");
+        tokio::time::sleep(Duration::from_millis(215)).await;
+        assert!(sess.poll_pause_partial());
+        assert!(rt.ctx.sounds.active().is_none(), "must never initiate playback");
+        // Calling sounds.search consumes the warm entry as a hit.
+        let search = rt
+            .invoke(
+                crate::policy::CallerPrincipal::FamilyVoice,
+                "sounds.search",
+                json!({ "query": "duck" }),
+            )
+            .await;
+        assert!(search.ok, "{:?}", search.output);
+        assert_eq!(rt.ctx.voice_prefetch.stats().hits, 1);
+        // Local interrupt clears any newly warmed speculative state.
+        sess.on_pause_partial("cow");
+        tokio::time::sleep(Duration::from_millis(215)).await;
+        assert!(sess.poll_pause_partial());
+        sess.interrupt().await.unwrap();
+        assert!(
+            rt.ctx
+                .voice_prefetch
+                .take_pack_hit("cow", 20, Instant::now())
+                .is_none()
+        );
+        sess.close().await.unwrap();
     }
 }

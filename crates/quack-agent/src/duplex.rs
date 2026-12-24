@@ -131,6 +131,12 @@ impl ToolTurnOutcome {
                         || output["template_kind"] == "board"
                         || (canonical_tool == "canvas.show" && args["template_kind"] == "board"))
             }
+            "screen.act" => {
+                output["status"] == "done"
+                    && (output["result"]["closed"]["was_active"] == true
+                        || output["result"]["template_kind"] == "board"
+                        || output["result"]["session"]["template_kind"] == "board")
+            }
             _ => false,
         };
         let target_entity_id = match canonical_tool {

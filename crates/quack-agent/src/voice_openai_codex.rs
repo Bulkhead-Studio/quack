@@ -776,8 +776,7 @@ pub(crate) fn enrich_realtime_tool_description(name: &str, raw: Option<&str>) ->
         "calendar_next" => "Read the next upcoming event from the linked household calendar.".to_string(),
         "jobs" => "List, cancel, dismiss, or clear background generation jobs.".to_string(),
         "canvas_show" => "Display a quiz, memory game, interactive story, board, creative canvas, real-world photo (tier=photo, short English brief naming only the subject, 1-4 words), or AI drawing (tier=image).".to_string(),
-        "canvas_interact" => "Send a command or choice to the currently displayed interactive board or game.".to_string(),
-        "canvas_close" => "Close the currently displayed interactive board, game, or creative canvas.".to_string(),
+        "screen_act" => "Interact with a visible on-screen [e1..e16] affordance (or exact label/command) on the active board, game, or UI screen, or close it.".to_string(),
         "family" => "Check upcoming family events/birthdays, add birthdays, or send/dismiss household notes.".to_string(),
         "conversation_end" => "End the voice turn silently with reason 'done' or 'not_addressed' (alone on background noise/side-talk).".to_string(),
         _ => desc.to_string(),
@@ -1931,11 +1930,22 @@ pub struct OpenAiCodexLiveSession {
     has_vendor_delegation_id: Arc<AtomicBool>,
     usage_seconds_reported: Arc<AtomicU64>,
     usage_seconds_drained: AtomicU64,
+    prefetcher: Arc<std::sync::RwLock<Option<Arc<crate::voice::prefetch::PausePartialPrefetcher>>>>,
     call_id: String,
     pump_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl OpenAiCodexLiveSession {
+    /// Attach a strictly read-only pause-partial candidate prefetcher (`pack_index` + `music` cache).
+    pub fn attach_prefetcher(
+        &self,
+        prefetcher: Arc<crate::voice::prefetch::PausePartialPrefetcher>,
+    ) {
+        if let Ok(mut slot) = self.prefetcher.write() {
+            *slot = Some(prefetcher);
+        }
+    }
+
     /// Returns the vendor session ID returned by `POST /live/sessions`.
     pub fn call_id(&self) -> &str {
         &self.call_id
@@ -2083,6 +2093,9 @@ impl OpenAiCodexLiveSession {
         let attested_model = Arc::new(std::sync::Mutex::new(None));
         let has_vendor_delegation_id = Arc::new(AtomicBool::new(false));
         let usage_seconds_reported = Arc::new(AtomicU64::new(0));
+        let prefetcher: Arc<
+            std::sync::RwLock<Option<Arc<crate::voice::prefetch::PausePartialPrefetcher>>>,
+        > = Arc::new(std::sync::RwLock::new(None));
 
         let reasoning = Arc::clone(&brain_client.reasoning);
         let uplink_rtp_write_errors = Arc::new(AtomicU64::new(0));
@@ -2097,6 +2110,7 @@ impl OpenAiCodexLiveSession {
         let pump_usage_seconds = Arc::clone(&usage_seconds_reported);
         let pump_uplink_errors = Arc::clone(&uplink_rtp_write_errors);
         let pump_empty_delegations = Arc::clone(&empty_delegation_requests);
+        let pump_prefetcher = Arc::clone(&prefetcher);
         let pump_handle = tokio::spawn(run_webrtc_pump(
             rtc,
             udp,
@@ -2115,6 +2129,7 @@ impl OpenAiCodexLiveSession {
             pump_usage_seconds,
             pump_uplink_errors,
             pump_empty_delegations,
+            pump_prefetcher,
         ));
 
         // Gate connect() on SessionReady (mirrors TungsteniteGeminiLiveSession::setupComplete).
@@ -2151,6 +2166,7 @@ impl OpenAiCodexLiveSession {
                 has_vendor_delegation_id,
                 usage_seconds_reported,
                 usage_seconds_drained: AtomicU64::new(0),
+                prefetcher,
                 call_id,
                 pump_handle: Mutex::new(Some(pump_handle)),
             }),
@@ -2242,6 +2258,7 @@ async fn run_webrtc_pump(
     usage_seconds_reported: Arc<AtomicU64>,
     uplink_rtp_write_errors: Arc<AtomicU64>,
     empty_delegation_requests: Arc<AtomicU64>,
+    prefetcher: Arc<std::sync::RwLock<Option<Arc<crate::voice::prefetch::PausePartialPrefetcher>>>>,
 ) {
     let mut encoder = match OpusEncoder::new(16_000, 1, OpusApplication::Voip) {
         Ok(e) => e,
@@ -2496,6 +2513,9 @@ async fn run_webrtc_pump(
     };
 
     'pump: loop {
+        if let Some(pre) = prefetcher.read().ok().and_then(|g| g.clone()) {
+            pre.poll_stable(Instant::now());
+        }
         // 1. Drain all str0m outputs until next Timeout.
         let next_timeout = loop {
             // Synchronize any atomic local barge-in interrupt BEFORE processing queued str0m
@@ -2503,6 +2523,9 @@ async fn run_webrtc_pump(
             let latest_epoch = interrupt_epoch.load(Ordering::Acquire);
             if latest_epoch != last_seen_interrupt_epoch {
                 last_seen_interrupt_epoch = latest_epoch;
+                if let Some(pre) = prefetcher.read().ok().and_then(|g| g.clone()) {
+                    pre.reset();
+                }
                 timer_focus = Default::default();
                 sound_focus = Default::default();
                 settled_input = Default::default();
@@ -2765,6 +2788,11 @@ async fn run_webrtc_pump(
                                     if let Some(delta) = delta.and_then(Value::as_str)
                                         && pending_user.push_delta(delta)
                                     {
+                                        if let Some(pre) =
+                                            prefetcher.read().ok().and_then(|g| g.clone())
+                                        {
+                                            pre.on_partial(&pending_user.text, Instant::now());
+                                        }
                                         if had_guarded_endpoint && pending_user.endpoint.is_none() {
                                             revoked_local_endpoint_in_turn = true;
                                         }
@@ -3238,6 +3266,11 @@ async fn run_webrtc_pump(
                                             );
                                         }
                                         let effective_user = pending_user.finish(transcript.as_deref());
+                                        if let Some(pre) =
+                                            prefetcher.read().ok().and_then(|g| g.clone())
+                                        {
+                                            pre.reconcile_final(effective_user.unwrap_or(""));
+                                        }
                                         let incoming_norm =
                                             effective_user.map(normalize_utterance_key).unwrap_or_default();
                                         // A matching raw prefix cannot override a changed final

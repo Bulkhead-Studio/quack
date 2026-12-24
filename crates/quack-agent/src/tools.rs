@@ -44,7 +44,10 @@ use crate::jobs::{JobRegistry, JobStatus};
 use crate::music::{MusicConfig, MusicService, MusicTransportAction};
 use crate::pack_index::{PackIndex, PackRecord, multilingual_aliases_for, normalize_exact_phrase};
 use crate::youtube::YouTubeService;
-use crate::policy::{CallerPrincipal, Gate, QuackToolContext, SafetyConfig, build_policy_manager};
+use crate::policy::{
+    ApprovalSource, CallerPrincipal, Gate, HardwareApprovalStore, McpClientScope,
+    QuackToolContext, SafetyConfig, build_policy_manager_with_mcp_guards,
+};
 use crate::prompt::{HouseholdMemory, PromptAssembler, PromptContextSnapshot};
 use crate::screensaver::{ScreensaverConfig, ScreensaverService};
 use crate::session::SessionManager;
@@ -101,6 +104,7 @@ pub struct RuntimeContext {
     pub sounds: Arc<SoundsCatalog>,
     pub ambient: Arc<AmbientController>,
     pub pack_index: Arc<PackIndex>,
+    pub voice_prefetch: Arc<crate::voice::prefetch::PausePartialPrefetcher>,
     pub sounds_pipeline: Arc<SoundsPipeline>,
     pub characters: Arc<CharacterCatalog>,
     pub character_pipeline: Arc<CharacterPipeline>,
@@ -131,6 +135,9 @@ pub struct RuntimeContext {
     home_config_generation: AtomicU64,
     allow_loopback_http: bool,
     pub safety: Arc<Mutex<SafetyConfig>>,
+    pub mcp_scope: Arc<Mutex<McpClientScope>>,
+    pub hardware_approvals: Arc<HardwareApprovalStore>,
+    pub second_opinion: Arc<std::sync::RwLock<Option<Arc<crate::decisions::DecisionSelector>>>>,
     pub sessions: Arc<SessionManager>,
     pub traces: Arc<TraceStore>,
     pub wake_telemetry: Arc<crate::trace::WakeTelemetryStore>,
@@ -521,6 +528,37 @@ impl RuntimeContext {
 
     pub fn set_orientation_snapshot(&self, snap: DisplayOrientationSnapshot) {
         *self.orientation_status.write().unwrap() = snap;
+    }
+
+    /// Replace the active [`McpClientScope`] governing `CallerPrincipal::ExternalMcp`.
+    pub fn set_mcp_scope(&self, scope: McpClientScope) {
+        *self.mcp_scope.lock().unwrap() = scope;
+    }
+
+    /// Snapshot the active [`McpClientScope`] governing `CallerPrincipal::ExternalMcp`.
+    pub fn mcp_scope(&self) -> McpClientScope {
+        self.mcp_scope.lock().unwrap().clone()
+    }
+
+    /// Mint a single-use hardware/Owner-Companion approval token for a risky `ExternalMcp` tool.
+    /// Rejects [`ApprovalSource::SpokenVoice`] unconditionally.
+    pub fn grant_hardware_approval(
+        &self,
+        source: ApprovalSource,
+        tool_name: &str,
+        ttl: Duration,
+    ) -> Result<String, &'static str> {
+        self.hardware_approvals.grant(source, tool_name, ttl)
+    }
+
+    /// Enable or disable the optional asymmetric local `SecondOpinion` veto on `ExternalMcp` writes.
+    pub fn set_second_opinion(
+        &self,
+        selector: Option<Arc<crate::decisions::DecisionSelector>>,
+    ) {
+        if let Ok(mut slot) = self.second_opinion.write() {
+            *slot = selector;
+        }
     }
 
     pub fn live_surface_state(&self) -> LiveScreenSurfaceState {
@@ -2272,7 +2310,40 @@ impl QuackRuntime {
         )?);
         cameras_state.attach_preset_store(preset_store);
 
-        let plugins = build_policy_manager(safety.clone(), traces.clone());
+        let mcp_scope = Arc::new(Mutex::new(McpClientScope::read_only()));
+        let hardware_approvals = Arc::new(HardwareApprovalStore::default());
+        let second_opinion: Arc<
+            std::sync::RwLock<Option<Arc<crate::decisions::DecisionSelector>>>,
+        > = Arc::new(std::sync::RwLock::new(None));
+        let policy_ctx_slot: Arc<std::sync::OnceLock<std::sync::Weak<RuntimeContext>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let screen_reader: crate::policy::UntrustedScreenReader = {
+            let slot = Arc::clone(&policy_ctx_slot);
+            Arc::new(move || {
+                let ctx = slot.get().and_then(std::sync::Weak::upgrade)?;
+                let snap = crate::screen_context::VisibleScreenSnapshot::capture(
+                    &ctx,
+                    &ctx.settings.get(),
+                );
+                let untrusted_delta = if snap.private {
+                    format!("foreground={} (personal_redacted)", snap.foreground)
+                } else {
+                    snap.delta()
+                };
+                Some(crate::policy::ScreenGuardSnapshot {
+                    private: snap.private,
+                    untrusted_delta,
+                })
+            })
+        };
+        let plugins = build_policy_manager_with_mcp_guards(
+            safety.clone(),
+            traces.clone(),
+            Arc::clone(&mcp_scope),
+            Arc::clone(&hardware_approvals),
+            Arc::clone(&second_opinion),
+            Some(screen_reader),
+        );
         let camera_aggregator = Arc::new(std::sync::RwLock::new(None));
         let voice_inbox = Arc::new(VoiceInbox::new());
         let canvas_packs_dir = cfg
@@ -2302,6 +2373,14 @@ impl QuackRuntime {
             canvas.set_focus_reader(Arc::new(move || settings_reader.get().focus_mode));
         }
 
+        let voice_prefetch = {
+            let sounds_rev = Arc::clone(&sounds);
+            Arc::new(crate::voice::prefetch::PausePartialPrefetcher::new(
+                Arc::clone(&pack_index),
+                Arc::new(move || sounds_rev.packs_revision()),
+            ))
+        };
+
         let runtime_ctx = Arc::new(RuntimeContext {
             speaker_volume: Default::default(),
             voice_memory: match cfg.voice_memory_helper {
@@ -2318,6 +2397,7 @@ impl QuackRuntime {
             sounds,
             ambient: Arc::new(AmbientController::new()),
             pack_index,
+            voice_prefetch,
             sounds_pipeline,
             characters,
             character_pipeline,
@@ -2347,6 +2427,9 @@ impl QuackRuntime {
             home_config_generation: AtomicU64::new(0),
             allow_loopback_http: cfg.allow_loopback_link_http,
             safety,
+            mcp_scope,
+            hardware_approvals,
+            second_opinion,
             sessions,
             traces,
             wake_telemetry,
@@ -2380,6 +2463,7 @@ impl QuackRuntime {
             voice_runtime_status: std::sync::RwLock::new(VoiceRuntimeStatus::default()),
             ai_flock_sync_hook: std::sync::RwLock::new(None),
         });
+        let _ = policy_ctx_slot.set(Arc::downgrade(&runtime_ctx));
         let _ = cfg.visual_runtime.set(Arc::downgrade(&runtime_ctx));
         runtime_ctx
             .canvas
@@ -2440,17 +2524,34 @@ impl QuackRuntime {
         if principal == CallerPrincipal::FamilyPeer {
             return Vec::new();
         }
+        let mcp_scope = (principal == CallerPrincipal::ExternalMcp).then(|| self.ctx.mcp_scope());
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         self.tools
             .values()
             .filter(|t| {
                 if t.name() == "memory" && (principal != CallerPrincipal::FamilyVoice || !self.ctx.voice_memory.room_listening()) {
                     return false;
                 }
-                if t.name() == REQUEST_RESTART_TOOL && principal != CallerPrincipal::FamilyVoice {
+                if t.name() == REQUEST_RESTART_TOOL
+                    && principal != CallerPrincipal::FamilyVoice
+                    && !mcp_scope.as_ref().is_some_and(|s| {
+                        !s.read_only
+                            && !s.is_expired(now_unix)
+                            && s.allowed_tools.contains(REQUEST_RESTART_TOOL)
+                    })
+                {
                     return false;
                 }
                 if t.name().starts_with("home.") && !self.home_configured() {
                     return false;
+                }
+                if let Some(ref scope) = mcp_scope {
+                    return scope
+                        .check_tool(t.name(), t.is_read_only(), now_unix)
+                        .is_ok();
                 }
                 if !principal.is_maintainer() && crate::policy::maintainer_only_tool(t.name()) {
                     return false;
@@ -2581,6 +2682,38 @@ impl QuackRuntime {
                 };
                 (Some("search".into()), Some(status.into()))
             }
+            Some("screen.act") => {
+                let role = result
+                    .output
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .filter(|r| {
+                        matches!(
+                            *r,
+                            "button" | "toggle" | "item" | "step" | "slider" | "media" | "close"
+                        )
+                    })
+                    .map(str::to_owned);
+                let status = if result.ok {
+                    match result.output.get("status").and_then(Value::as_str) {
+                        Some("done") => "done",
+                        Some("noop") => "noop",
+                        Some("confirmation_required") => "confirmation_required",
+                        Some("touch_confirmation_required") => "touch_confirmation_required",
+                        _ => "ok",
+                    }
+                } else {
+                    match result.output.get("code").and_then(Value::as_str) {
+                        Some("quack.screen.stale_generation") => "stale",
+                        Some("quack.screen.private_surface") => "private_refused",
+                        Some("quack.screen.risk_never") => "risk_never",
+                        Some("quack.screen.target_not_found") => "not_found",
+                        Some("quack.screen.ambiguous_target") => "ambiguous",
+                        _ => "error",
+                    }
+                };
+                (role, Some(status.into()))
+            }
             Some("memory" | "family") | None => (None, None),
             Some(_) => {
                 let st = result
@@ -2635,6 +2768,20 @@ impl QuackRuntime {
     /// Invoke any tool through the single `adk-plugin` policy pipeline (`before_tool_call` ->
     /// `Tool::execute` -> `after_tool_call`).
     pub async fn invoke(
+        &self,
+        principal: CallerPrincipal,
+        name: &str,
+        args: Value,
+    ) -> ToolInvocationResult {
+        crate::policy::CURRENT_MCP_SECOND_OPINION_ESCALATED
+            .scope(
+                std::sync::atomic::AtomicBool::new(false),
+                self.invoke_inner(principal, name, args),
+            )
+            .await
+    }
+
+    async fn invoke_inner(
         &self,
         principal: CallerPrincipal,
         name: &str,
@@ -2707,6 +2854,25 @@ impl QuackRuntime {
             }
         };
 
+        // ExternalMcp `canvas.interact` must refuse private foreground surfaces just like `screen.act`.
+        if principal == CallerPrincipal::ExternalMcp && canonical_name == "canvas.interact" {
+            let screen = crate::screen_context::VisibleScreenSnapshot::capture(
+                &self.ctx,
+                &self.ctx.settings.get(),
+            );
+            if screen.private {
+                return ToolInvocationResult {
+                    tool: canonical_name,
+                    ok: false,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    output: json!({
+                        "code": "quack.screen.private_surface",
+                        "error": "Refused canvas interaction on private surface (personal_redacted)",
+                    }),
+                };
+            }
+        }
+
         // Recheck foreground after policy awaits. A previous tool receipt is not proof
         // that the board is still installed or visible under the current overlay.
         if principal == CallerPrincipal::FamilyVoice
@@ -2767,6 +2933,16 @@ impl QuackRuntime {
                 {
                     map.entry("action".to_string())
                         .or_insert_with(|| json!(action));
+                }
+                if canonical_name == "screen.act"
+                    && e.code == "quack.screen.stale_generation"
+                    && let Some(map) = err_obj.as_object_mut()
+                {
+                    map.insert("stale".into(), json!(true));
+                    map.insert(
+                        "current_screen_gen".into(),
+                        json!(self.ctx.screen_generation()),
+                    );
                 }
                 (false, err_obj)
             }
@@ -5776,6 +5952,15 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .and_then(Value::as_u64)
                         .unwrap_or(20)
                         .clamp(1, 200) as usize;
+                    if category.is_none()
+                        && sort == crate::pack_index::PackSort::PinnedFirst
+                        && source == crate::pack_index::PackSourceFilter::All
+                        && let Some(ref q) = query
+                        && let Some(cached) =
+                            c.voice_prefetch.take_pack_hit(q, limit, Instant::now())
+                    {
+                        return Ok(serde_json::to_value(cached).unwrap());
+                    }
                     let resp = c
                         .pack_index
                         .query_library(&crate::pack_index::PackLibraryQuery {
@@ -10927,6 +11112,560 @@ fn register_core_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
             }
         })));
     }
+
+    // screen.look (read-only privacy-redacted ScreenAffordances snapshot)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "screen.look",
+            "Read privacy-redacted interactive affordances (e1..e16) and monotonic screen_gen for the current non-private foreground screen.",
+            move |_tctx, _args| {
+                let c = c.clone();
+                async move {
+                    let snapshot = crate::screen_context::VisibleScreenSnapshot::capture(
+                        &c,
+                        &c.settings.get(),
+                    );
+                    let view = snapshot.look_view().map_err(|_| {
+                        AdkError::new(
+                            ErrorComponent::Guardrail,
+                            ErrorCategory::Forbidden,
+                            "quack.screen.private_surface",
+                            "Screen surface is private (personal_redacted)",
+                        )
+                    })?;
+                    serde_json::to_value(view).map_err(|e| tool_err(e.to_string()))
+                }
+            },
+        )
+        .with_read_only(true)
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {}
+        })));
+    }
+
+    // screen.act (unified thin open verb acting on live non-private ScreenAffordances)
+    {
+        let c = ctx.clone();
+        add(FunctionTool::new(
+            "screen.act",
+            "Interact with a visible non-private screen affordance (e1..e16 or exact label/command) with staleness fencing, RiskTier gates, and no-op verification.",
+            move |tctx, args| {
+                let c = c.clone();
+                async move {
+                    use crate::screen_context::{AffordanceTarget, RiskTier, VisibleScreenSnapshot};
+
+                    let principal = CallerPrincipal::from_user_id(tctx.user_id());
+                    let snapshot = VisibleScreenSnapshot::capture(&c, &c.settings.get());
+                    if snapshot.private {
+                        log::info!(
+                            event = "quack_screen_act",
+                            foreground = snapshot.foreground.as_str(),
+                            role = "none",
+                            outcome = "private_refused",
+                            stale = false,
+                            noop = false;
+                            "Refused screen.act on private surface"
+                        );
+                        return Err(AdkError::new(
+                            ErrorComponent::Guardrail,
+                            ErrorCategory::Forbidden,
+                            "quack.screen.private_surface",
+                            "Refused screen action on private surface (personal_redacted)",
+                        ));
+                    }
+
+                    if let Some(expected_gen) = args.get("screen_gen").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    }) && expected_gen != snapshot.screen_gen
+                    {
+                        log::info!(
+                            event = "quack_screen_act",
+                            foreground = snapshot.foreground.as_str(),
+                            role = "none",
+                            outcome = "stale",
+                            stale = true,
+                            noop = false;
+                            "Rejected stale screen_gen on screen.act"
+                        );
+                        return Err(AdkError::new(
+                            ErrorComponent::Tool,
+                            ErrorCategory::InvalidInput,
+                            "quack.screen.stale_generation",
+                            format!(
+                                "Stale screen_gen {expected_gen} (current {}); re-read visible affordances",
+                                snapshot.screen_gen
+                            ),
+                        ));
+                    }
+
+                    let target_selector = args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| tool_err("screen.act requires non-empty id"))?;
+                    let requested_action = args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let requested_value = args
+                        .get("value")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                .or_else(|| v.as_bool().map(|b| b.to_string()))
+                        })
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    let aff = match snapshot.find_affordance(target_selector) {
+                        Ok(found) => found.clone(),
+                        Err("ambiguous_target") => {
+                            log::info!(
+                                event = "quack_screen_act",
+                                foreground = snapshot.foreground.as_str(),
+                                role = "none",
+                                outcome = "ambiguous",
+                                stale = false,
+                                noop = false;
+                                "Ambiguous screen.act target"
+                            );
+                            return Err(AdkError::new(
+                                ErrorComponent::Tool,
+                                ErrorCategory::InvalidInput,
+                                "quack.screen.ambiguous_target",
+                                "Multiple visible affordances match; specify an exact e1..e16 id",
+                            ));
+                        }
+                        Err(_) => {
+                            log::info!(
+                                event = "quack_screen_act",
+                                foreground = snapshot.foreground.as_str(),
+                                role = "none",
+                                outcome = "not_found",
+                                stale = false,
+                                noop = false;
+                                "Unknown screen.act target"
+                            );
+                            return Err(AdkError::new(
+                                ErrorComponent::Tool,
+                                ErrorCategory::InvalidInput,
+                                "quack.screen.target_not_found",
+                                "Target affordance is not visible on the current screen",
+                            ));
+                        }
+                    };
+
+                    // Enforce `action: "close"` strictly: never activate or toggle a non-close
+                    // target when the caller explicitly asked to close/dismiss.
+                    if requested_action.as_deref() == Some("close") {
+                        let supports_close = matches!(
+                            aff.target,
+                            AffordanceTarget::CanvasClose { .. }
+                                | AffordanceTarget::SoundControl { action: "close" }
+                                | AffordanceTarget::MusicControl { action: "stop" }
+                                | AffordanceTarget::TimerControl { action: "cancel", .. }
+                        );
+                        if !supports_close {
+                            return Err(AdkError::new(
+                                ErrorComponent::Tool,
+                                ErrorCategory::InvalidInput,
+                                "quack.screen.invalid_action",
+                                "Action 'close' is only valid on a close, stop, or cancel affordance",
+                            ));
+                        }
+                    }
+
+                    // Enforce RiskTier strictly in Rust (never from WPE/untrusted labels).
+                    let second_opinion_escalated = principal == CallerPrincipal::ExternalMcp
+                        && crate::policy::is_current_mcp_second_opinion_escalated();
+                    match aff.risk {
+                        RiskTier::Never => {
+                            log::info!(
+                                event = "quack_screen_act",
+                                foreground = snapshot.foreground.as_str(),
+                                role = aff.role.as_str(),
+                                outcome = "risk_never",
+                                stale = false,
+                                noop = false;
+                                "Blocked RiskTier::Never affordance"
+                            );
+                            return Err(AdkError::new(
+                                ErrorComponent::Guardrail,
+                                ErrorCategory::Forbidden,
+                                "quack.screen.risk_never",
+                                "This affordance is forbidden by device safety policy",
+                            ));
+                        }
+                        RiskTier::Confirm if principal == CallerPrincipal::FamilyVoice => {
+                            let confirmed = args
+                                .get("confirmed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if !confirmed {
+                                log::info!(
+                                    event = "quack_screen_act",
+                                    foreground = snapshot.foreground.as_str(),
+                                    role = aff.role.as_str(),
+                                    outcome = "confirmation_required",
+                                    stale = false,
+                                    noop = false;
+                                    "Confirmation required for screen.act affordance"
+                                );
+                                return Ok(json!({
+                                    "status": "confirmation_required",
+                                    "changed": false,
+                                    "id": aff.id,
+                                    "role": aff.role,
+                                    "risk": "confirm",
+                                    "screen_gen": snapshot.screen_gen,
+                                    "reason": "Confirmation-tier affordance requires explicit confirmation",
+                                }));
+                            }
+                        }
+                        RiskTier::Confirm | RiskTier::Safe
+                            if principal == CallerPrincipal::ExternalMcp
+                                && (aff.risk == RiskTier::Confirm || second_opinion_escalated) =>
+                        {
+                            // ExternalMcp confirmation-tier affordances and SecondOpinion
+                            // escalations consume a single physical touch / Owner Companion token
+                            // once AFTER private-surface, screen_gen, target, and Never checks.
+                            let token = args
+                                .get("approval_token")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let approved = c.hardware_approvals.consume(token, "screen.act");
+                            if !approved {
+                                log::info!(
+                                    event = "quack_screen_act",
+                                    foreground = snapshot.foreground.as_str(),
+                                    role = aff.role.as_str(),
+                                    outcome = "touch_confirmation_required",
+                                    stale = false,
+                                    noop = false;
+                                    "Hardware touch approval required for ExternalMcp screen.act"
+                                );
+                                return Ok(json!({
+                                    "status": "touch_confirmation_required",
+                                    "changed": false,
+                                    "id": aff.id,
+                                    "role": aff.role,
+                                    "risk": if aff.risk == RiskTier::Confirm { "confirm" } else { "safe" },
+                                    "escalated_by": if second_opinion_escalated { "second_opinion" } else { "affordance_risk" },
+                                    "screen_gen": snapshot.screen_gen,
+                                    "approval_channels": ["touch_ui", "owner_companion"],
+                                    "reason": "ExternalMcp confirmation-tier affordance requires physical tap or Owner Companion approval",
+                                }));
+                            }
+                        }
+                        RiskTier::Confirm | RiskTier::Safe => {}
+                    }
+
+                    let pre_fp = VisibleScreenSnapshot::state_fingerprint(&c);
+
+                    let inner_result = if let AffordanceTarget::MusicControl { action } = &aff.target
+                    {
+                        if c.screen_generation() != snapshot.screen_gen {
+                            return Err(AdkError::new(
+                                ErrorComponent::Tool,
+                                ErrorCategory::InvalidInput,
+                                "quack.screen.stale_generation",
+                                "Screen changed before screen.act executed; re-read visible affordances",
+                            ));
+                        }
+                        match *action {
+                            "lyrics" => {
+                                let np = c.music.toggle_lyrics();
+                                json!({ "lyrics_visible": np.lyrics_visible })
+                            }
+                            other => {
+                                let act = match other {
+                                    "pause" => MusicTransportAction::Pause,
+                                    "resume" => MusicTransportAction::Play,
+                                    "next" => MusicTransportAction::Next,
+                                    "previous" => MusicTransportAction::Previous,
+                                    "stop" => MusicTransportAction::Stop,
+                                    _ => MusicTransportAction::Toggle,
+                                };
+                                let np = c
+                                    .music
+                                    .control(act, None)
+                                    .await
+                                    .map_err(|e| tool_err(e.to_string()))?;
+                                json!({ "action": other, "playing": np.playing, "paused": np.paused })
+                            }
+                        }
+                    } else {
+                        c.with_screen_generation(snapshot.screen_gen, || -> Result<Value, AdkError> {
+                            match &aff.target {
+                                AffordanceTarget::BoardRow { session_id, row_id } => {
+                                    match requested_action.as_deref() {
+                                        Some("patch") => {
+                                            let val = requested_value.as_deref().ok_or_else(|| {
+                                                tool_err("board row patch requires value")
+                                            })?;
+                                            c.canvas
+                                                .interact_for_session_id(
+                                                    *session_id,
+                                                    "board_patch",
+                                                    json!({ "id": row_id, "value": val }),
+                                                    None,
+                                                )
+                                                .map_err(tool_err)
+                                        }
+                                        Some("set") => {
+                                            let desired = match requested_value
+                                                .as_deref()
+                                                .map(|s| s.to_ascii_lowercase())
+                                                .as_deref()
+                                            {
+                                                Some("false" | "off" | "unchecked" | "0") => false,
+                                                Some("true" | "on" | "checked" | "1") => true,
+                                                _ => {
+                                                    return Err(tool_err(
+                                                        "board row set requires boolean value",
+                                                    ));
+                                                }
+                                            };
+                                            c.canvas
+                                                .interact_for_session_id(
+                                                    *session_id,
+                                                    "check",
+                                                    json!({ "id": row_id, "checked": desired }),
+                                                    None,
+                                                )
+                                                .map_err(tool_err)
+                                        }
+                                        _ => {
+                                            let desired = aff.state != "checked";
+                                            c.canvas
+                                                .interact_for_session_id(
+                                                    *session_id,
+                                                    "check",
+                                                    json!({ "id": row_id, "checked": desired }),
+                                                    None,
+                                                )
+                                                .map_err(tool_err)
+                                        }
+                                    }
+                                }
+                                AffordanceTarget::BoardAction {
+                                    session_id,
+                                    command,
+                                } => {
+                                    let cmd_args = if command == "scale" {
+                                        if let Some(raw) = requested_value.as_deref() {
+                                            let factor: u64 = raw
+                                                .trim()
+                                                .trim_end_matches(['x', 'X'])
+                                                .parse()
+                                                .map_err(|_| {
+                                                    tool_err("board scale requires integer factor 1..=8")
+                                                })?;
+                                            json!({ "value": factor })
+                                        } else {
+                                            json!({})
+                                        }
+                                    } else if command == "units" {
+                                        if let Some(raw) = requested_value.as_deref() {
+                                            let low = raw.trim().to_ascii_lowercase();
+                                            let mapped = match low.as_str() {
+                                                "alt" | "alternate" => "alternate",
+                                                "default" | "primary" => "primary",
+                                                other => other,
+                                            };
+                                            json!({ "value": mapped })
+                                        } else {
+                                            json!({})
+                                        }
+                                    } else {
+                                        json!({})
+                                    };
+                                    c.canvas
+                                        .interact_for_session_id(*session_id, command, cmd_args, None)
+                                        .map_err(tool_err)
+                                }
+                                AffordanceTarget::CanvasChoice {
+                                    session_id,
+                                    round_id,
+                                    command,
+                                    default_args,
+                                } => {
+                                    let mut cmd_args = default_args.clone();
+                                    if let Some(val) = requested_value.as_deref()
+                                        && let Some(obj) = cmd_args.as_object_mut()
+                                    {
+                                        obj.insert("value".into(), json!(val));
+                                    }
+                                    c.canvas
+                                        .interact_for_session_id(
+                                            *session_id,
+                                            command,
+                                            cmd_args,
+                                            Some(*round_id),
+                                        )
+                                        .map_err(tool_err)
+                                }
+                                AffordanceTarget::CanvasResume { session_id } => c
+                                    .canvas
+                                    .interact_for_session_id(*session_id, "resume", json!({}), None)
+                                    .map_err(tool_err),
+                                AffordanceTarget::CanvasClose { session_id } => {
+                                    let closed = c
+                                        .canvas
+                                        .close_if_session(*session_id)
+                                        .map_err(tool_err)?;
+                                    Ok(json!({ "closed": closed }))
+                                }
+                                AffordanceTarget::SoundControl { action } => match *action {
+                                    "replay" => {
+                                        let pid = c.sessions.begin_presentation();
+                                        let pres = c
+                                            .commit_sound_over_youtube(false, || c.sounds.replay(pid))
+                                            .map_err(tool_err)?;
+                                        Ok(json!({ "status": "replaying", "pack_id": pres.pack_id }))
+                                    }
+                                    "different" => {
+                                        let pid = c.sessions.begin_presentation();
+                                        let lang = c.locale().ui_language;
+                                        let (pres, _) = c
+                                            .commit_sound_over_youtube(false, || {
+                                                c.sounds.different_with_options(pid, false, &lang)
+                                            })
+                                            .map_err(tool_err)?;
+                                        Ok(json!({ "status": "playing", "pack_id": pres.pack_id }))
+                                    }
+                                    "close" => {
+                                        let (stopped, _) = c.sounds.close();
+                                        Ok(json!({ "closed": stopped }))
+                                    }
+                                    _ => Ok(json!({})),
+                                },
+                                AffordanceTarget::SoundPack { pack_id } => {
+                                    let Some(entry) = c.sounds.get_pack(pack_id) else {
+                                        return Err(tool_err(
+                                            "visible sound pack is no longer installed",
+                                        ));
+                                    };
+                                    let pid = c.sessions.begin_presentation();
+                                    let lang = c.locale().ui_language;
+                                    let strict_disk = c.strict_disk_packs();
+                                    let played = c
+                                        .commit_sound_over_youtube_opt(true, || {
+                                            c.sounds.play_pack_entry_with_image_if(
+                                                pid,
+                                                entry,
+                                                &lang,
+                                                "sounds",
+                                                strict_disk,
+                                                None,
+                                                || true,
+                                            )
+                                        })
+                                        .map_err(tool_err)?;
+                                    Ok(json!({ "playing": played.is_some(), "pack_id": pack_id }))
+                                }
+                                AffordanceTarget::MusicControl { .. } => unreachable!(),
+                                AffordanceTarget::YouTubeControl { action } => {
+                                    let pb = c.youtube.control(action, None).map_err(tool_err)?;
+                                    Ok(json!({ "action": action, "playback": pb }))
+                                }
+                                AffordanceTarget::TimerControl { timer_id, action } => match *action
+                                {
+                                    "pause" => {
+                                        let t = c.timers.pause(timer_id).map_err(tool_err)?;
+                                        Ok(json!({ "timer": t }))
+                                    }
+                                    "resume" => {
+                                        let t = c.timers.resume(timer_id).map_err(tool_err)?;
+                                        Ok(json!({ "timer": t }))
+                                    }
+                                    "cancel" => {
+                                        let cancelled =
+                                            c.timers.cancel(timer_id).map_err(tool_err)?;
+                                        Ok(json!({ "cancelled": cancelled }))
+                                    }
+                                    _ => Ok(json!({})),
+                                },
+                                AffordanceTarget::OpenApp { app } => {
+                                    let settings = c.settings.set_active_app(app).map_err(tool_err)?;
+                                    Ok(json!({ "active_app": settings.active_app }))
+                                }
+                                AffordanceTarget::SelectOption { .. } => {
+                                    Ok(json!({ "unhandled_option": true }))
+                                }
+                            }
+                        })
+                        .ok_or_else(|| {
+                            AdkError::new(
+                                ErrorComponent::Tool,
+                                ErrorCategory::InvalidInput,
+                                "quack.screen.stale_generation",
+                                "Screen changed before screen.act executed; re-read visible affordances",
+                            )
+                        })??
+                    };
+
+                    let post_fp = VisibleScreenSnapshot::state_fingerprint(&c);
+                    let post_gen = c.screen_generation();
+                    let changed = post_fp != pre_fp;
+                    if !changed {
+                        log::info!(
+                            event = "quack_screen_act",
+                            foreground = snapshot.foreground.as_str(),
+                            role = aff.role.as_str(),
+                            outcome = "noop",
+                            stale = false,
+                            noop = true;
+                            "screen.act produced no observable state change"
+                        );
+                        return Ok(json!({
+                            "status": "noop",
+                            "changed": false,
+                            "id": aff.id,
+                            "role": aff.role,
+                            "screen_gen": post_gen,
+                            "reason": "Action produced no observable state change",
+                            "result": inner_result,
+                        }));
+                    }
+
+                    log::info!(
+                        event = "quack_screen_act",
+                        foreground = snapshot.foreground.as_str(),
+                        role = aff.role.as_str(),
+                        outcome = "done",
+                        stale = false,
+                        noop = false;
+                        "screen.act completed with verified state change"
+                    );
+                    Ok(json!({
+                        "status": "done",
+                        "changed": true,
+                        "id": aff.id,
+                        "role": aff.role,
+                        "screen_gen": post_gen,
+                        "result": inner_result,
+                    }))
+                }
+            },
+        )
+        .with_parameters_schema_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Visible affordance ID (e1..e16) or unique label/command." },
+                "action": { "type": "string", "enum": ["activate", "toggle", "set", "close", "patch"] },
+                "value": { "type": "string", "description": "Optional value for slider, toggle, or patch." },
+                "screen_gen": { "type": "integer", "description": "Optional screen generation fence from affordances(gen=N)." }
+            },
+            "required": ["id"]
+        })));
+    }
 }
 
 fn register_home_tools(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<RuntimeContext>) {
@@ -12028,9 +12767,16 @@ mod tests {
             .invoke(CallerPrincipal::FamilyVoice, "canvas_show", show)
             .await;
         assert!(board.ok, "{:?}", board.output);
-        let patch=rt.invoke(CallerPrincipal::FamilyVoice,"canvas_interact",json!({
-            "command":"board_patch","args":{"id":"flour","target":"label","value":"Wholemeal flour"}
-        })).await;
+        let patch = rt
+            .invoke(
+                CallerPrincipal::FamilyVoice,
+                "canvas.interact",
+                json!({
+                    "command": "board_patch",
+                    "args": { "id": "flour", "label": "Wholemeal flour" }
+                }),
+            )
+            .await;
         assert!(patch.ok, "{:?}", patch.output);
         assert!(patch.output.to_string().contains("Wholemeal flour"));
         let (sid, rid, ..) = rt.ctx.canvas.presentation_key();
@@ -12078,38 +12824,42 @@ mod tests {
                 canvas.presentation_key(),
             ));
         };
-        let check = json!({"command":"check","args":{"id":"flour"}});
+        let check = json!({ "id": "flour", "action": "set", "value": "true" });
         for overlay in ["photos", "confirmation", "cameras"] {
             observe(overlay);
-            let blocked = rt.invoke(voice, "canvas_interact", check.clone()).await;
+            let blocked = rt.invoke(voice, "screen_act", check.clone()).await;
             assert!(!blocked.ok && !blocked.output.to_string().contains("flour"));
-            assert!(!rt.invoke(voice, "canvas_close", json!({})).await.ok);
-        }
-        for _ in 0..2 {
-            observe("canvas");
-            assert!(rt.invoke(voice, "canvas_interact", check.clone()).await.ok);
-            assert!(canvas.snapshot().progress.checked.contains("flour"));
+            assert!(!rt.invoke(voice, "screen_act", json!({ "id": "close", "action": "close" })).await.ok);
         }
         observe("canvas");
-        assert!(
-            rt.invoke(
+        let first_check = rt.invoke(voice, "screen_act", check.clone()).await;
+        assert!(first_check.ok && first_check.output["status"] == "done");
+        assert!(canvas.snapshot().progress.checked.contains("flour"));
+        observe("canvas");
+        let second_check = rt.invoke(voice, "screen_act", check.clone()).await;
+        assert!(second_check.ok && second_check.output["status"] == "noop");
+        assert!(canvas.snapshot().progress.checked.contains("flour"));
+        observe("canvas");
+        let scaled = rt
+            .invoke(
                 voice,
-                "canvas_interact",
-                json!({"command":"scale","args":{"value":"2"}})
+                "screen_act",
+                json!({ "id": "scale", "action": "set", "value": "2" }),
             )
-            .await
-            .ok
-        );
+            .await;
+        assert!(scaled.ok && scaled.output["status"] == "done", "{:?}", scaled.output);
         observe("canvas");
         let patch = rt
             .invoke(
                 voice,
-                "canvas_interact",
-                json!({"command":"board_patch","args":{
-            "id":"flour","target":"value","value":"300 g"}}),
+                "screen_act",
+                json!({ "id": "flour", "action": "patch", "value": "300 g" }),
             )
             .await;
-        assert_eq!(patch.output["board"]["rows"][0][2], "300 g");
+        assert!(patch.ok, "{:?}", patch.output);
+        assert_eq!(patch.output["status"], "done");
+        assert_eq!(patch.output["changed"], true);
+        assert_eq!(patch.output["result"]["board"]["rows"][0][2], "300 g");
     }
 
     #[tokio::test]
@@ -12964,7 +13714,7 @@ mod tests {
 
         let patched = rt
             .invoke(
-                CallerPrincipal::ExternalMcp,
+                CallerPrincipal::MaintainerCli,
                 "settings.patch",
                 json!({ "orientation_mode": "landscape" }),
             )
@@ -12974,14 +13724,14 @@ mod tests {
 
         assert!(!rt.invoke(CallerPrincipal::TouchUi, "settings.undo", json!({})).await.ok);
         let undone = rt
-            .invoke(CallerPrincipal::ExternalMcp, "settings.undo", json!({}))
+            .invoke(CallerPrincipal::MaintainerCli, "settings.undo", json!({}))
             .await;
         assert!(undone.ok, "{:?}", undone.output);
         assert_eq!(rt.ctx.settings.get().orientation_mode, OrientationMode::Portrait);
 
         let back_auto = rt
             .invoke(
-                CallerPrincipal::ExternalMcp,
+                CallerPrincipal::MaintainerCli,
                 "display.orientation_set",
                 json!({ "mode": "auto" }),
             )
@@ -14033,14 +14783,26 @@ mod tests {
             )
             .await;
         assert_eq!(opened.output["active_app"], "airplay");
-        for principal in [CallerPrincipal::MaintainerCli, CallerPrincipal::ExternalMcp] {
-            assert!(
-                rt.list_tools(principal)
-                    .iter()
-                    .any(|t| t.name() == "character.create")
-            );
-            assert!(rt.invoke(principal, "character.list", json!({})).await.ok);
-        }
+        assert!(
+            rt.list_tools(CallerPrincipal::MaintainerCli)
+                .iter()
+                .any(|t| t.name() == "character.create")
+        );
+        assert!(
+            rt.invoke(CallerPrincipal::MaintainerCli, "character.list", json!({}))
+                .await
+                .ok
+        );
+        assert!(
+            !rt.list_tools(CallerPrincipal::ExternalMcp)
+                .iter()
+                .any(|t| t.name() == "character.create")
+        );
+        assert!(
+            !rt.invoke(CallerPrincipal::ExternalMcp, "character.list", json!({}))
+                .await
+                .ok
+        );
     }
 
     #[tokio::test]
@@ -18491,7 +19253,9 @@ duration_ms = 3200
             blocked_music_yt.output
         );
 
-        // 2. ExternalMcp cannot bypass Kids Mode on youtube.play or music.play.
+        // 2. Even explicitly scoped ExternalMcp cannot bypass Kids Mode on youtube.play or music.play.
+        rt.ctx
+            .set_mcp_scope(McpClientScope::with_domains(["youtube", "music"]));
         let mcp_yt_blocked = rt
             .invoke(
                 CallerPrincipal::ExternalMcp,

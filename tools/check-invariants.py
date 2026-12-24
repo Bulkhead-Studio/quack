@@ -1484,36 +1484,183 @@ def _extract_rust_brace_block(src: str, open_pos: int) -> tuple[str, int] | None
 
 
 def check_voice_facade_schema_cap(root: pathlib.Path) -> list[str]:
-    """Enforce VoiceFacade `MAX_FACADE_SCHEMA_BYTES <= 6800` in production Rust code."""
+    """Enforce VoiceFacade `MAX_FACADE_SCHEMA_BYTES <= 6400` and `MAX_FACADE_TOOL_COUNT <= 20`."""
     errs: list[str] = []
     p = root / "crates" / "quack-agent" / "src" / "voice_facade.rs"
     if not p.is_file():
         return errs
     src = _read_rust_prod_code(p)
-    pat = re.compile(r"\bconst\s+MAX_FACADE_SCHEMA_BYTES\s*:\s*[^=]+=\s*([^;]+);")
-    matches = list(pat.finditer(src))
-    if not matches:
-        errs.append(
-            "crates/quack-agent/src/voice_facade.rs: missing `const MAX_FACADE_SCHEMA_BYTES` ceiling (must be <= 6800)"
-        )
-        return errs
     int_pat = re.compile(r"^([0-9][0-9_]*)(?:_?(?:usize|u8|u16|u32|u64|u128|isize|i8|i16|i32|i64|i128))?$")
-    for m in matches:
-        line_no = _line_of(src, m.start())
-        raw_val = m.group(1).strip()
-        im = int_pat.match(raw_val)
-        if not im:
+
+    for const_name, cap in (
+        ("MAX_FACADE_SCHEMA_BYTES", 6400),
+        ("MAX_FACADE_TOOL_COUNT", 20),
+    ):
+        pat = re.compile(rf"\bconst\s+{const_name}\s*:\s*[^=]+=\s*([^;]+);")
+        matches = list(pat.finditer(src))
+        if not matches:
             errs.append(
-                f"crates/quack-agent/src/voice_facade.rs:{line_no}: MAX_FACADE_SCHEMA_BYTES must be an integer literal <= 6800 "
-                f"(found `{raw_val}`)"
+                f"crates/quack-agent/src/voice_facade.rs: missing `const {const_name}` ceiling (must be <= {cap})"
             )
             continue
-        val = int(im.group(1).replace("_", ""))
-        if val > 6800:
+        for m in matches:
+            line_no = _line_of(src, m.start())
+            raw_val = m.group(1).strip()
+            im = int_pat.match(raw_val)
+            if not im:
+                errs.append(
+                    f"crates/quack-agent/src/voice_facade.rs:{line_no}: {const_name} must be an integer literal <= {cap} "
+                    f"(found `{raw_val}`)"
+                )
+                continue
+            val = int(im.group(1).replace("_", ""))
+            if val > cap:
+                errs.append(
+                    f"crates/quack-agent/src/voice_facade.rs:{line_no}: {const_name}={val} exceeds {cap} VoiceFacade ceiling "
+                    "(consolidate onto screen_act/trim schemas instead of raising the cap)"
+                )
+    return errs
+
+
+def check_external_mcp_least_privilege_and_second_opinion(root: pathlib.Path) -> list[str]:
+    """Enforce ExternalMcp absence from `is_maintainer()`, read-only default scope, spoken-approval
+    ban, and strictly asymmetric `SecondOpinion` non-override."""
+    errs: list[str] = []
+    p = root / "crates" / "quack-agent" / "src" / "policy.rs"
+    if not p.is_file():
+        return errs
+    src = _read_rust_prod_code(p)
+
+    # 1. `fn is_maintainer` must strictly allow ONLY `MaintainerCli` (no ExternalMcp, `!`, `|`, `_`).
+    im_match = re.search(r"\bfn\s+is_maintainer\s*\([^)]*\)\s*->\s*bool\s*\{", src)
+    if not im_match:
+        errs.append("crates/quack-agent/src/policy.rs: missing `fn is_maintainer(&self) -> bool`")
+    else:
+        block = _extract_rust_brace_block(src, im_match.end() - 1)
+        if block is None:
             errs.append(
-                f"crates/quack-agent/src/voice_facade.rs:{line_no}: MAX_FACADE_SCHEMA_BYTES={val} exceeds 6800 byte VoiceFacade ceiling "
-                "(trim tool schemas/descriptions instead of raising the cap)"
+                f"crates/quack-agent/src/policy.rs:{_line_of(src, im_match.start())}: "
+                "unterminated `fn is_maintainer` block"
             )
+        else:
+            collapsed = re.sub(r"\s+", " ", block[0][1:-1]).strip()
+            allowed_exact = {
+                "matches!(self, Self::MaintainerCli)",
+                "matches!(self, CallerPrincipal::MaintainerCli)",
+                "matches!(*self, Self::MaintainerCli)",
+                "matches!(*self, CallerPrincipal::MaintainerCli)",
+            }
+            if collapsed not in allowed_exact:
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, im_match.start())}: "
+                    "CallerPrincipal::is_maintainer() must strictly equal `matches!(self, Self::MaintainerCli)` "
+                    "(ExternalMcp must NEVER have maintainer privilege)"
+                )
+
+    # 2. `enum SecondOpinionVerdict` must not have an Allow/Approve override variant.
+    enum_match = re.search(r"\benum\s+SecondOpinionVerdict\s*\{", src)
+    if not enum_match:
+        errs.append("crates/quack-agent/src/policy.rs: missing `enum SecondOpinionVerdict`")
+    else:
+        eblock = _extract_rust_brace_block(src, enum_match.end() - 1)
+        if eblock is None:
+            errs.append(
+                f"crates/quack-agent/src/policy.rs:{_line_of(src, enum_match.start())}: "
+                "unterminated `enum SecondOpinionVerdict` block"
+            )
+        elif re.search(r"\b(?:Allow|Approve|Bypass|Override)\b", eblock[0]):
+            errs.append(
+                f"crates/quack-agent/src/policy.rs:{_line_of(src, enum_match.start())}: "
+                "SecondOpinionVerdict must be strictly asymmetric (cannot define Allow/Approve/Bypass)"
+            )
+
+    # 3. `combine_deterministic_gate_with_second_opinion` must preserve Gate::Never & Gate::Confirm
+    #    and never produce Gate::Allow outside the `Gate::Allow` arm (blocks tuple arms & multi-line).
+    comb_match = re.search(
+        r"\bfn\s+combine_deterministic_gate_with_second_opinion\s*\([^)]*\)\s*->\s*Gate\s*\{",
+        src,
+    )
+    if not comb_match:
+        errs.append(
+            "crates/quack-agent/src/policy.rs: missing `fn combine_deterministic_gate_with_second_opinion`"
+        )
+    else:
+        cblock = _extract_rust_brace_block(src, comb_match.end() - 1)
+        if cblock is None:
+            errs.append(
+                f"crates/quack-agent/src/policy.rs:{_line_of(src, comb_match.start())}: "
+                "unterminated `fn combine_deterministic_gate_with_second_opinion` block"
+            )
+        else:
+            body = cblock[0]
+            inner_collapsed = re.sub(r"\s+", " ", body[1:-1]).strip()
+            if not re.match(r"^match\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", inner_collapsed):
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, comb_match.start())}: "
+                    "combine_deterministic_gate_with_second_opinion body must start directly with `match <gate> {` "
+                    "(no prelude `let`/`if`/`return` aliasing)"
+                )
+            if re.search(r"\b(?:let|use|return)\b", inner_collapsed):
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, comb_match.start())}: "
+                    "combine_deterministic_gate_with_second_opinion must not use `let`/`use`/`return` aliases"
+                )
+            if not re.search(r"Gate::Never\s*=>\s*Gate::Never", body):
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, comb_match.start())}: "
+                    "combine_deterministic_gate_with_second_opinion must preserve `Gate::Never => Gate::Never`"
+                )
+            if not re.search(r"Gate::Confirm\s*=>\s*Gate::Confirm", body):
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, comb_match.start())}: "
+                    "combine_deterministic_gate_with_second_opinion must preserve `Gate::Confirm => Gate::Confirm`"
+                )
+            if re.search(r"Gate::(?:Confirm|Never)[\s\S]*?=>[\s\S]*?Gate::Allow", re.sub(r"Gate::Allow[\s\S]*", "", body)):
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, comb_match.start())}: "
+                    "SecondOpinion cannot return Gate::Allow over Gate::Confirm or Gate::Never"
+                )
+            if len(re.findall(r"\bGate::Allow\b", body)) > 2:
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, comb_match.start())}: "
+                    "SecondOpinion combiner may only mention Gate::Allow in the Gate::Allow arm"
+                )
+
+    # 4. `HardwareApprovalStore::grant` must unconditionally reject `ApprovalSource::SpokenVoice`.
+    if "struct HardwareApprovalStore" in src or "enum ApprovalSource" in src:
+        grant_match = re.search(r"\bfn\s+grant\s*\([^)]*\)\s*->[^{]+\{", src)
+        if not grant_match:
+            errs.append(
+                "crates/quack-agent/src/policy.rs: HardwareApprovalStore missing `fn grant`"
+            )
+        else:
+            gblock = _extract_rust_brace_block(src, grant_match.end() - 1)
+            if gblock is None or not re.search(
+                r"ApprovalSource::SpokenVoice[\s\S]{0,120}Err\s*\(", gblock[0]
+            ):
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, grant_match.start())}: "
+                    "HardwareApprovalStore::grant must reject ApprovalSource::SpokenVoice"
+                )
+
+    # 5. `McpClientScope::default()` must delegate to `Self::read_only()` with `read_only: true`.
+    if "struct McpClientScope" in src:
+        if not re.search(
+            r"impl\s+Default\s+for\s+McpClientScope[\s\S]{0,140}Self::read_only\s*\(\s*\)", src
+        ):
+            errs.append(
+                "crates/quack-agent/src/policy.rs: McpClientScope must implement Default via Self::read_only() (no #[derive(Default)])"
+            )
+        ro_match = re.search(r"\bfn\s+read_only\s*\(\s*\)\s*->\s*Self\s*\{", src)
+        if not ro_match:
+            errs.append("crates/quack-agent/src/policy.rs: McpClientScope missing `fn read_only() -> Self`")
+        else:
+            rblock = _extract_rust_brace_block(src, ro_match.end() - 1)
+            if rblock is None or not re.search(r"\bread_only\s*:\s*true\b", rblock[0]):
+                errs.append(
+                    f"crates/quack-agent/src/policy.rs:{_line_of(src, ro_match.start())}: "
+                    "McpClientScope::read_only() must set `read_only: true`"
+                )
     return errs
 
 
@@ -1655,6 +1802,7 @@ def check_ai_http_clients_no_redirect_and_ssrf(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     targets: tuple[tuple[str, bool], ...] = (
         ("crates/quack-agent/src/system2.rs", True),
+        ("crates/quack-agent/src/decisions.rs", True),
         ("crates/quack-agent/src/ai_config.rs", False),
         ("crates/quack-agent/src/voice_modular.rs", False),
     )
@@ -2069,6 +2217,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("unreplayed_backends", check_unreplayed_backends),
     ("eval_harnesses_selftest", check_eval_harnesses_selftest),
     ("voice_facade_schema_cap", check_voice_facade_schema_cap),
+    ("external_mcp_least_privilege_and_second_opinion", check_external_mcp_least_privilege_and_second_opinion),
     ("no_media_decoder_stderr_null", check_no_media_decoder_stderr_null),
     ("idle_gate_respects_music_paused", check_idle_gate_respects_music_paused),
     ("video_player_url_and_protocol_whitelist", check_video_player_url_and_protocol_whitelist),
@@ -2617,16 +2766,25 @@ def run_self_test() -> int:
             check_voice_facade_schema_cap,
             lambda r: _write_file(
                 r / "crates/quack-agent/src/voice_facade.rs",
-                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 7_200;\n",
+                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;\npub const MAX_FACADE_TOOL_COUNT: usize = 20;\n",
             ),
-            "exceeds 6800",
+            "exceeds 6400",
+        ),
+        (
+            "voice_facade_tool_count_exceeded",
+            check_voice_facade_schema_cap,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/voice_facade.rs",
+                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_400;\npub const MAX_FACADE_TOOL_COUNT: usize = 21;\n",
+            ),
+            "exceeds 20",
         ),
         (
             "voice_facade_schema_cap_missing",
             check_voice_facade_schema_cap,
             lambda r: _write_file(
                 r / "crates/quack-agent/src/voice_facade.rs",
-                "// pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;\npub fn defs() {}\n",
+                "// pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_400;\npub const MAX_FACADE_TOOL_COUNT: usize = 20;\npub fn defs() {}\n",
             ),
             "missing `const MAX_FACADE_SCHEMA_BYTES`",
         ),
@@ -2635,9 +2793,146 @@ def run_self_test() -> int:
             check_voice_facade_schema_cap,
             lambda r: _write_file(
                 r / "crates/quack-agent/src/voice_facade.rs",
-                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800 + 200;\n",
+                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_200 + 200;\npub const MAX_FACADE_TOOL_COUNT: usize = 20;\n",
             ),
-            "must be an integer literal <= 6800",
+            "must be an integer literal <= 6400",
+        ),
+        (
+            "external_mcp_in_is_maintainer_forbidden",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli | Self::ExternalMcp) } }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match d { Gate::Never => Gate::Never, Gate::Confirm => Gate::Confirm, Gate::Allow => Gate::Allow }\n"
+                "}\n",
+            ),
+            "ExternalMcp must NEVER have maintainer privilege",
+        ),
+        (
+            "second_opinion_cannot_override_confirm",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli) } }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match d { Gate::Never => Gate::Never, Gate::Confirm => Gate::Allow, Gate::Allow => Gate::Allow }\n"
+                "}\n",
+            ),
+            "must preserve `Gate::Confirm => Gate::Confirm`",
+        ),
+        (
+            "second_opinion_verdict_allow_variant_forbidden",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli) } }\n"
+                "pub enum SecondOpinionVerdict { Allow, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match d { Gate::Never => Gate::Never, Gate::Confirm => Gate::Confirm, Gate::Allow => Gate::Allow }\n"
+                "}\n",
+            ),
+            "cannot define Allow/Approve/Bypass",
+        ),
+        (
+            "external_mcp_is_maintainer_negation_bypass",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { !matches!(self, Self::FamilyVoice) } }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match d { Gate::Never => Gate::Never, Gate::Confirm => Gate::Confirm, Gate::Allow => Gate::Allow }\n"
+                "}\n",
+            ),
+            "must strictly equal `matches!(self, Self::MaintainerCli)`",
+        ),
+        (
+            "second_opinion_tuple_arm_override_bypass",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli) } }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match (d, s) {\n"
+                "        (Gate::Never, _) => Gate::Never,\n"
+                "        (Gate::Confirm, SecondOpinionVerdict::NoObjection) => Gate::Allow,\n"
+                "        (Gate::Confirm, _) => Gate::Confirm,\n"
+                "        (Gate::Allow, SecondOpinionVerdict::NoObjection) => Gate::Allow,\n"
+                "        (Gate::Allow, _) => Gate::Confirm,\n"
+                "    }\n"
+                "}\n",
+            ),
+            "Gate::Never => Gate::Never",
+        ),
+        (
+            "second_opinion_multiline_confirm_override_bypass",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli) } }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match d {\n"
+                "        Gate::Never => Gate::Never,\n"
+                "        Gate::Confirm if s == SecondOpinionVerdict::NoObjection => {\n"
+                "            Gate::Allow\n"
+                "        }\n"
+                "        Gate::Confirm => Gate::Confirm,\n"
+                "        Gate::Allow => Gate::Allow,\n"
+                "    }\n"
+                "}\n",
+            ),
+            "SecondOpinion combiner may only mention Gate::Allow in the Gate::Allow arm",
+        ),
+        (
+            "second_opinion_let_alias_bypass",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli) } }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    let ok = Gate::Allow;\n"
+                "    if d == Gate::Confirm && s == SecondOpinionVerdict::NoObjection { return ok; }\n"
+                "    match d { Gate::Never => Gate::Never, Gate::Confirm => Gate::Confirm, Gate::Allow => Gate::Allow }\n"
+                "}\n",
+            ),
+            "must start directly with `match <gate> {`",
+        ),
+        (
+            "hardware_approval_spoken_voice_removal_bypass",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli) } }\n"
+                "pub enum ApprovalSource { TouchUi, OwnerCompanion, SpokenVoice }\n"
+                "pub struct HardwareApprovalStore;\n"
+                "impl HardwareApprovalStore { pub fn grant(&self, _source: ApprovalSource) -> Result<String, &'static str> { Ok(String::new()) } }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match d { Gate::Never => Gate::Never, Gate::Confirm => Gate::Confirm, Gate::Allow => Gate::Allow }\n"
+                "}\n",
+            ),
+            "HardwareApprovalStore::grant must reject ApprovalSource::SpokenVoice",
+        ),
+        (
+            "mcp_client_scope_derive_default_bypass",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli) } }\n"
+                "#[derive(Default)]\n"
+                "pub struct McpClientScope { pub read_only: bool }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match d { Gate::Never => Gate::Never, Gate::Confirm => Gate::Confirm, Gate::Allow => Gate::Allow }\n"
+                "}\n",
+            ),
+            "McpClientScope must implement Default via Self::read_only()",
         ),
         (
             "no_media_decoder_stderr_null_youtube",
@@ -2863,7 +3158,29 @@ def run_self_test() -> int:
             check_voice_facade_schema_cap,
             lambda r: _write_file(
                 r / "crates/quack-agent/src/voice_facade.rs",
-                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;\n",
+                "pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_400;\npub const MAX_FACADE_TOOL_COUNT: usize = 20;\n",
+            ),
+        ),
+        (
+            "external_mcp_least_privilege_and_second_opinion_ok",
+            check_external_mcp_least_privilege_and_second_opinion,
+            lambda r: _write_file(
+                r / "crates/quack-agent/src/policy.rs",
+                "impl CallerPrincipal { pub fn is_maintainer(&self) -> bool { matches!(self, Self::MaintainerCli) } }\n"
+                "pub struct McpClientScope { pub read_only: bool }\n"
+                "impl McpClientScope { pub fn read_only() -> Self { Self { read_only: true } } }\n"
+                "impl Default for McpClientScope { fn default() -> Self { Self::read_only() } }\n"
+                "pub enum ApprovalSource { TouchUi, OwnerCompanion, SpokenVoice }\n"
+                "pub struct HardwareApprovalStore;\n"
+                "impl HardwareApprovalStore { pub fn grant(&self, source: ApprovalSource) -> Result<String, &'static str> { if source == ApprovalSource::SpokenVoice { return Err(\"nope\"); } Ok(String::new()) } }\n"
+                "pub enum SecondOpinionVerdict { NoObjection, EscalateToConfirm }\n"
+                "pub fn combine_deterministic_gate_with_second_opinion(d: Gate, s: SecondOpinionVerdict) -> Gate {\n"
+                "    match d {\n"
+                "        Gate::Never => Gate::Never,\n"
+                "        Gate::Confirm => Gate::Confirm,\n"
+                "        Gate::Allow => match s { SecondOpinionVerdict::NoObjection => Gate::Allow, SecondOpinionVerdict::EscalateToConfirm => Gate::Confirm },\n"
+                "    }\n"
+                "}\n",
             ),
         ),
         (

@@ -1382,8 +1382,22 @@ async fn mcp_ai_status_and_configure_reflect_across_companion_and_enforce_policy
         })
         .unwrap();
 
-    // 3. ExternalMcp tools/list exposes ai.status & ai.configure, and ai.status reports exact mismatch
-    //    while redacting secrets.
+    // 3. Default ReadOnly ExternalMcp is denied maintainer AI tools; explicitly scoped
+    //    ExternalMcp + physical TouchUi hardware approval (or MaintainerCli) exposes and runs them.
+    let ro_list = handle_payload(
+        &rt,
+        CallerPrincipal::ExternalMcp,
+        &json!({ "jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {} }),
+    )
+    .await
+    .unwrap();
+    let ro_tools = ro_list["result"]["tools"].as_array().unwrap();
+    assert!(!ro_tools.iter().any(|t| t["name"] == "ai.configure"));
+
+    rt.ctx.set_mcp_scope(quack_agent::McpClientScope::with_tools([
+        "ai.status",
+        "ai.configure",
+    ]));
     let list_resp = handle_payload(
         &rt,
         CallerPrincipal::ExternalMcp,
@@ -1434,14 +1448,50 @@ async fn mcp_ai_status_and_configure_reflect_across_companion_and_enforce_policy
         json!({ "local_server_url": imds_url }),
     ] {
         let bad = rt
-            .invoke(CallerPrincipal::ExternalMcp, "ai.configure", bad_args)
+            .invoke(CallerPrincipal::MaintainerCli, "ai.configure", bad_args)
             .await;
         assert!(!bad.ok, "unsafe ai.configure payload must be rejected");
     }
 
-    // 5. Fix mismatch via MCP room override -> local_realtime without bumping shared ai-config rev.
+    // 5. Scoped ExternalMcp without hardware touch approval is gated (`touch_confirmation_required`),
+    //    and succeeds once a TouchUi hardware approval token is granted.
+    let unapproved_resp = handle_payload(
+        &rt,
+        CallerPrincipal::ExternalMcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "ai.configure",
+                "arguments": {
+                    "voice_provider": "local_realtime",
+                    "room_override": true,
+                    "confirmed": true
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let unapproved_json: Value = serde_json::from_str(
+        unapproved_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unapproved_json["status"], "touch_confirmation_required");
+
     let shared_rev_before = load_ai_config_readonly(&state_dir).revision.clone();
     let mut rx = rt.ctx.events.subscribe();
+    let hw_tok1 = rt
+        .ctx
+        .grant_hardware_approval(
+            quack_agent::ApprovalSource::TouchUi,
+            "ai.configure",
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
     let cfg_resp = handle_payload(
         &rt,
         CallerPrincipal::ExternalMcp,
@@ -1453,7 +1503,8 @@ async fn mcp_ai_status_and_configure_reflect_across_companion_and_enforce_policy
                 "name": "ai.configure",
                 "arguments": {
                     "voice_provider": "local_realtime",
-                    "room_override": true
+                    "room_override": true,
+                    "approval_token": hw_tok1
                 }
             }
         }),
@@ -1512,6 +1563,14 @@ async fn mcp_ai_status_and_configure_reflect_across_companion_and_enforce_policy
     //    bumps shared ai-config + voice_prefs_revision, and reloads System 2.
     let voice_rev_before = read_ai_auth_readonly(&state_dir).unwrap().voice_prefs_revision;
     let s2_rev_before = rt.ctx.system2.config_revision();
+    let hw_tok2 = rt
+        .ctx
+        .grant_hardware_approval(
+            quack_agent::ApprovalSource::OwnerCompanion,
+            "ai.configure",
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
     let follow_res = rt
         .invoke(
             CallerPrincipal::ExternalMcp,
@@ -1519,7 +1578,8 @@ async fn mcp_ai_status_and_configure_reflect_across_companion_and_enforce_policy
             json!({
                 "voice_provider": "auto",
                 "room_override": false,
-                "system2_preset": "local_server"
+                "system2_preset": "local_server",
+                "approval_token": hw_tok2
             }),
         )
         .await;

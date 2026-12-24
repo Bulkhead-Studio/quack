@@ -55,7 +55,7 @@ impl ActivityInput {
             }
             if let Some((command, args)) = snap.resolve_spoken_choice(text) {
                 return Some(ActivityAction {
-                    tool: "canvas_interact",
+                    tool: "canvas.interact",
                     args: json!({"command": command, "args": args, "session_id": session, "round_id": round}),
                 });
             }
@@ -80,7 +80,11 @@ impl ActivityInput {
     /// Do not let a second, inferred selection override the spoken move, or
     /// turn an ambiguous answer into a guess. Non-game boards keep their API.
     pub fn speculative_game_move(self, name: &str) -> bool {
-        self.presented() && matches!(name, "canvas_interact" | "canvas.interact")
+        self.presented()
+            && matches!(
+                name,
+                "canvas_interact" | "canvas.interact" | "screen_act" | "screen.act"
+            )
     }
 }
 

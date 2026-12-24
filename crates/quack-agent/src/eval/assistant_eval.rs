@@ -93,13 +93,13 @@ fn build_semantics_runtime(dir: &std::path::Path) -> Arc<QuackRuntime> {
 fn grok_and_gpt_live_declarations_cover_all_21_families_and_gate_conditional_domains() {
     let dir = tempdir().unwrap();
 
-    // 1. Minimal unconfigured runtime: 16 unconditional families required; all 5 conditional
+    // 1. Minimal unconfigured runtime: 15 unconditional families required; all 5 conditional
     //    domains + maintainer-only tools are forbidden across Grok & GPT Live payloads.
     let mut min_cfg = QuackRuntimeConfig::new(dir.path().join("minimal"));
     min_cfg.web_search.enabled = false;
     let rt_min = QuackRuntime::new(min_cfg).unwrap();
     let min_defs = voice_facade_tool_definitions(&rt_min);
-    assert_eq!(min_defs.len(), 16);
+    assert_eq!(min_defs.len(), 15);
 
     let min_grok = to_grok_realtime_tools(&min_defs);
     let min_gpt = to_responses_tools(&min_defs);
@@ -120,17 +120,17 @@ fn grok_and_gpt_live_declarations_cover_all_21_families_and_gate_conditional_dom
         ("local_rt_session", local_rt_session["session"]["tools"].as_array().unwrap().as_slice()),
     ] {
         let names = tool_names(list);
-        assert_eq!(names.len(), 16, "{label}: unexpected tool count");
+        assert_eq!(names.len(), 15, "{label}: unexpected tool count");
         for required in [
             "sounds", "cameras", "photos", "timer", "device_control", "app_open", "weather",
-            "media_stop", "clock_now", "calendar_next", "jobs", "canvas_show", "canvas_interact",
-            "canvas_close", "family", "conversation_end",
+            "media_stop", "clock_now", "calendar_next", "jobs", "canvas_show", "screen_act",
+            "family", "conversation_end",
         ] {
             assert!(names.contains(required), "{label}: missing unconditional '{required}'");
         }
         for forbidden in [
             "music", "youtube", "home_control", "web_search", "memory", "character",
-            "display_orientation_set",
+            "display_orientation_set", "canvas_interact", "canvas_close",
         ] {
             assert!(!names.contains(forbidden), "{label}: leaked forbidden '{forbidden}'");
         }
@@ -139,7 +139,7 @@ fn grok_and_gpt_live_declarations_cover_all_21_families_and_gate_conditional_dom
     // 2. Room-only memory narrows `memory` strictly to `plays` and `variety` for Grok & GPT Live.
     rt_min.ctx.voice_memory.configure("room").unwrap();
     let room_defs = voice_facade_tool_definitions(&rt_min);
-    assert_eq!(room_defs.len(), 17);
+    assert_eq!(room_defs.len(), 16);
     for (label, list) in [
         ("grok_room", to_grok_realtime_tools(&room_defs)),
         ("gpt_room", to_responses_tools(&room_defs)),
@@ -152,18 +152,18 @@ fn grok_and_gpt_live_declarations_cover_all_21_families_and_gate_conditional_dom
         }
     }
 
-    // 3. Full 21-tool runtime: wire cap, enriched Grok/GPT descriptions, ChatGPT Live delegation
-    //    contract, EN/HE/RU lang enum, and 21/21 declared-family completeness gate.
+    // 3. Full 20-tool runtime: wire cap, enriched Grok/GPT descriptions, ChatGPT Live delegation
+    //    contract, EN/HE/RU lang enum, and 20/20 declared-family completeness gate.
     let full_dir = dir.path().join("full");
     write_file_atomic_durable(&full_dir.join("rt/voice-learning-consent"), b"enabled", 0o600)
         .unwrap();
     let rt_full = build_semantics_runtime(&full_dir);
     let full_defs = voice_facade_tool_definitions(&rt_full);
-    assert_eq!(full_defs.len(), 21);
+    assert_eq!(full_defs.len(), 20);
     let metrics = measure_tool_definitions(&full_defs);
     assert!(
         metrics.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
-        "21-tool schema {} > {}",
+        "20-tool schema {} > {}",
         metrics.schema_bytes,
         MAX_FACADE_SCHEMA_BYTES
     );
@@ -172,7 +172,7 @@ fn grok_and_gpt_live_declarations_cover_all_21_families_and_gate_conditional_dom
         ("grok_full", to_grok_realtime_tools(&full_defs)),
         ("gpt_full", to_responses_tools(&full_defs)),
     ] {
-        assert_eq!(list.len(), 21, "{label}: expected 21 tools");
+        assert_eq!(list.len(), 20, "{label}: expected 20 tools");
         for item in &list {
             let name = item["name"].as_str().unwrap_or("");
             let desc = item["description"].as_str().unwrap_or("");
@@ -388,14 +388,17 @@ async fn argument_semantics_and_corrections_preserve_truthful_side_effects() {
     assert!(c_noise.ok && c_noise.output["preserve_resume"] == true && c_noise.output["resume_token_cleared"] == false);
     assert!(!voice(&rt, "conversation_end", json!({ "reason": "maybe" })).await.ok);
 
-    // 8. Canvas board_patch allowlist, music/youtube arg guards, and jobs cancel/clear side effects.
+    // 8. screen_act resolution & confirmed stripping, music/youtube arg guards, and jobs cancel/clear side effects.
     let (pt, pa) = resolve_voice_facade_call(
-        "canvas_interact",
-        json!({ "command": "board_patch", "args": { "id": "row1", "target": "value", "value": "42" } }),
+        "screen_act",
+        json!({ "id": "e1", "action": "patch", "value": "42", "screen_gen": 3, "confirmed": true }),
     )
     .unwrap();
-    assert_eq!((pt.as_str(), pa["args"].clone()), ("canvas.interact", json!({ "id": "row1", "value": "42" })));
-    assert!(resolve_voice_facade_call("canvas_interact", json!({ "command": "board_patch", "args": { "id": "row1", "target": "script", "value": "x" } })).is_err());
+    assert_eq!(
+        (pt.as_str(), pa),
+        ("screen.act", json!({ "id": "e1", "action": "patch", "value": "42", "screen_gen": 3 }))
+    );
+    assert!(resolve_voice_facade_call("screen_act", json!({ "id": "e1", "action": "exec" })).is_err());
     let (_, explicit_play) = resolve_voice_facade_call("music", json!({ "action": "play", "query": "Exact track", "discover": true })).unwrap();
     assert!(explicit_play.get("discover").is_none());
     assert!(resolve_voice_facade_call("music", json!({ "action": "seek", "position_secs": -1 })).is_err());

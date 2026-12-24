@@ -11,6 +11,7 @@
 pub mod activity;
 pub(crate) mod countdown;
 pub(crate) mod lookup;
+pub mod prefetch;
 pub mod room;
 pub mod spoken;
 mod timer_effects;
@@ -4184,7 +4185,7 @@ mod tests {
         let rt_unconfigured = QuackRuntime::new(unconfigured_cfg).unwrap();
         let unconf_defs = voice_tool_definitions(&rt_unconfigured);
         let unconf_names: Vec<&str> = unconf_defs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(unconf_names.len(), 16);
+        assert_eq!(unconf_names.len(), 15);
         assert!(!unconf_names.contains(&"home_control"));
         assert!(!unconf_names.contains(&"youtube"));
         assert!(!unconf_names.contains(&"music"));
@@ -4209,7 +4210,7 @@ mod tests {
         let rt_no_ha = QuackRuntime::new(cfg).unwrap();
         let facade_defs = voice_tool_definitions(&rt_no_ha);
         let facade_metrics = crate::voice_facade::measure_tool_definitions(&facade_defs);
-        assert_eq!(facade_metrics.tool_count, 18);
+        assert_eq!(facade_metrics.tool_count, 17);
         assert!(
             facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "facade schema too large: {} > {}",
@@ -4232,8 +4233,7 @@ mod tests {
             "calendar_next",
             "jobs",
             "canvas_show",
-            "canvas_interact",
-            "canvas_close",
+            "screen_act",
             "conversation_end",
         ] {
             assert!(
@@ -4241,6 +4241,8 @@ mod tests {
                 "voice_tool_definitions missing '{required}'; got: {facade_names:?}"
             );
         }
+        assert!(!facade_names.contains(&"canvas_interact"));
+        assert!(!facade_names.contains(&"canvas_close"));
         assert!(!facade_names.contains(&"character"));
         assert!(!facade_names.contains(&"home_control"));
         assert!(!facade_names.contains(&"agent_turn"));
@@ -4368,7 +4370,7 @@ mod tests {
         let rt_ha = QuackRuntime::new(cfg_ha).unwrap();
         let ha_facade_defs = voice_tool_definitions(&rt_ha);
         let ha_facade_metrics = crate::voice_facade::measure_tool_definitions(&ha_facade_defs);
-        assert_eq!(ha_facade_metrics.tool_count, 19);
+        assert_eq!(ha_facade_metrics.tool_count, 18);
         assert!(
             ha_facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,
             "HA facade schema too large: {} > {}",
@@ -4391,7 +4393,7 @@ mod tests {
         let rt_ws = QuackRuntime::new(cfg_ws).unwrap();
         let ws_facade_defs = voice_tool_definitions(&rt_ws);
         let ws_facade_metrics = crate::voice_facade::measure_tool_definitions(&ws_facade_defs);
-        assert_eq!(ws_facade_metrics.tool_count, 20);
+        assert_eq!(ws_facade_metrics.tool_count, 19);
         assert!(ws_facade_defs.iter().any(|d| d.name == "web_search"));
         assert!(
             ws_facade_metrics.schema_bytes <= crate::voice_facade::MAX_FACADE_SCHEMA_BYTES,

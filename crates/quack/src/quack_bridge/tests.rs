@@ -113,7 +113,18 @@ mod tests {
         );
         Screen::set_state(screen, "home");
         driver.poll(screen, phase);
-        assert_eq!(runtime.live_screen_context_delta(), updated);
+        let restored = runtime.live_screen_context_delta();
+        let strip_gen = |s: &str| {
+            if let Some(pos) = s.find("affordances(gen=")
+                && let Some(end) = s[pos..].find(")=")
+            {
+                format!("{}affordances(gen=*){}", &s[..pos], &s[pos + end + 1..])
+            } else {
+                s.to_string()
+            }
+        };
+        assert_ne!(restored, updated, "dismissing an overlay must advance monotonic screen_gen");
+        assert_eq!(strip_gen(&restored), strip_gen(&updated));
     }
 
     #[test]
@@ -1680,8 +1691,8 @@ mod voice_canvas_tests {
         });
         session.push(VoiceEvent::ToolCall {
             call_id: String::new(),
-            name: "canvas_close".into(),
-            arguments: json!({}),
+            name: "screen_act".into(),
+            arguments: json!({ "id": "close", "action": "close" }),
         });
         session.push(VoiceEvent::GoAway { time_left_ms: Some(1500) });
         session.push(VoiceEvent::ToolCallCancelled(vec!["unused".into()]));
@@ -3686,8 +3697,8 @@ mod voice_canvas_tests {
         session.push(VoiceEvent::InputTranscript("   ".into()));
         session.push(VoiceEvent::ToolCall {
             call_id: "c-canvas".into(),
-            name: "canvas_interact".into(),
-            arguments: json!({ "command": "next_round" }),
+            name: "screen_act".into(),
+            arguments: json!({ "id": "next_round" }),
         });
         session.push(VoiceEvent::ToolCall {
             call_id: "c-end".into(),
@@ -4086,8 +4097,8 @@ mod voice_canvas_tests {
         session.push(VoiceEvent::ResumeToken("tok-canvas-misfire-dirty".into()));
         session.push(VoiceEvent::ToolCall {
             call_id: "c-canvas-alone".into(),
-            name: "canvas_interact".into(),
-            arguments: json!({ "command": "next_round" }),
+            name: "screen_act".into(),
+            arguments: json!({ "id": "next_round" }),
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && session.tool_responses().is_empty() {
@@ -4733,7 +4744,7 @@ mod startup_welcome_tests {
 
         // Restoring after flush_touch_queue must never be overwritten by stale drag entries.
         let restore = controller.invoke_sync(
-            CallerPrincipal::ExternalMcp,
+            CallerPrincipal::MaintainerCli,
             "settings.patch",
             json!({ "volume": 55 }),
         );

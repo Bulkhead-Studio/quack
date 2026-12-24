@@ -50,7 +50,10 @@ impl ToolDefinition {
 }
 
 /// Hard upper bound on compact `functionDeclarations` JSON wire bytes for the Voice Facade.
-pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_800;
+pub const MAX_FACADE_SCHEMA_BYTES: usize = 6_400;
+
+/// Hard upper bound on declared Voice Facade tool count (consolidated onto `screen_act`).
+pub const MAX_FACADE_TOOL_COUNT: usize = 20;
 
 /// Wire-footprint metrics for a set of Realtime `ToolDefinition` declarations.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,14 +87,14 @@ pub fn measure_tool_definitions(defs: &[ToolDefinition]) -> VoiceToolMetrics {
     }
 }
 
-/// Build the consolidated Gemini Live `ToolDefinition` list (up to 21 with HA + web_search + memory).
+/// Build the consolidated Gemini Live `ToolDefinition` list (up to 20 with HA + web_search + memory).
 ///
 /// All parameter schemas strictly conform to Gemini Live's JSON Schema subset (no `oneOf`,
 /// `anyOf`, `allOf`, `additionalProperties`, `$schema`, or `default`; `enum` only on strings).
 pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefinition> {
     let mut spoken_langs = runtime.ctx.locale().normalized().spoken_languages;
     spoken_langs.truncate(crate::state::MAX_SPOKEN_LANGUAGES);
-    let mut defs = Vec::with_capacity(21);
+    let mut defs = Vec::with_capacity(MAX_FACADE_TOOL_COUNT);
 
     defs.push(
         ToolDefinition::new("sounds")
@@ -101,7 +104,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                 "properties": {
                     "action": { "type": "string", "enum": ["play", "search", "ambient", "remix", "replay", "different", "close", "create"] },
                     "subject": { "type": "string" },
-                    "qualifier": { "type": "string", "description": "Subtype/remix." },
+                    "qualifier": { "type": "string" },
                     "category": { "type": "string" },
                     "ambient_bed": { "type": "string" },
                     "sleep_mins": { "type": "integer" },
@@ -312,7 +315,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Board, game, photo, or draw.")
+            .with_description("Canvas.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -329,32 +332,18 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     );
 
     defs.push(
-        ToolDefinition::new("canvas_interact")
-            .with_description("Board or game command.")
+        ToolDefinition::new("screen_act")
+            .with_description("Act on [e1..e16] or close.")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string" },
-                    "args": {
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string" },
-                            "choice_id": { "type": "string" },
-                            "index": { "type": "integer" },
-                            "target": { "type": "string" },
-                            "value": { "type": "string" }
-                        }
-                    },
-                    "round_id": { "type": "integer" }
+                    "id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["activate", "toggle", "set", "close", "patch"] },
+                    "value": { "type": "string" },
+                    "screen_gen": { "type": "integer" }
                 },
-                "required": ["command"]
+                "required": ["id"]
             })),
-    );
-
-    defs.push(
-        ToolDefinition::new("canvas_close")
-            .with_description("Close.")
-            .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
@@ -1152,22 +1141,28 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             }
             Ok(("canvas.show".into(), clean))
         }
-        "canvas_interact" => {
-            let mut clean = strip_confirmed(args);
-            if clean["command"] == "board_patch" && clean["args"]["target"].is_string() {
-                let fields = &clean["args"];
-                let target = fields["target"].as_str().unwrap();
-                if !matches!(
-                    target,
-                    "label" | "value" | "alternate" | "heading" | "body" | "detail"
-                ) {
-                    return Err("invalid patch field".into());
+        "screen_act" => {
+            let obj = as_object_clean(args)?;
+            let id = non_empty_str(&obj, "id")
+                .ok_or_else(|| "screen_act requires id".to_string())?;
+            let mut out = Map::new();
+            out.insert("id".into(), json!(id));
+            if let Some(action) = non_empty_str(&obj, "action") {
+                let norm = action.to_ascii_lowercase();
+                if !matches!(norm.as_str(), "activate" | "toggle" | "set" | "close" | "patch") {
+                    return Err(format!("unsupported screen_act action '{action}'"));
                 }
-                clean["args"] = json!({"id":fields["id"], (target):fields["value"]});
+                out.insert("action".into(), json!(norm));
             }
-            Ok(("canvas.interact".into(), clean))
+            copy_opt_str(&mut out, &obj, "value");
+            if let Some(screen_gen) = obj.get("screen_gen").and_then(parse_i64_value) {
+                if screen_gen < 0 {
+                    return Err("screen_act screen_gen must be >= 0".into());
+                }
+                out.insert("screen_gen".into(), json!(screen_gen as u64));
+            }
+            Ok(("screen.act".into(), Value::Object(out)))
         }
-        "canvas_close" => Ok(("canvas.close".into(), json!({}))),
         "family" => Ok(("family".into(), strip_confirmed(args))),
         "memory" => Ok(("memory".into(), strip_confirmed(args))),
         "conversation_end" => {
@@ -1469,17 +1464,20 @@ mod tests {
         cfg_no_ha.web_search.enabled = false;
         let rt_no_ha = QuackRuntime::new(cfg_no_ha).unwrap();
         let defs_no_ha = voice_facade_tool_definitions(&rt_no_ha);
-        assert_eq!(defs_no_ha.len(), 16);
+        assert_eq!(defs_no_ha.len(), 15);
         assert!(!defs_no_ha.iter().any(|d| d.name == "character"));
         assert!(!defs_no_ha.iter().any(|d| d.name == "home_control"));
         assert!(!defs_no_ha.iter().any(|d| d.name == "youtube"));
         assert!(!defs_no_ha.iter().any(|d| d.name == "music"));
         assert!(!defs_no_ha.iter().any(|d| d.name == "web_search"));
+        assert!(!defs_no_ha.iter().any(|d| d.name == "canvas_interact"));
+        assert!(!defs_no_ha.iter().any(|d| d.name == "canvas_close"));
+        assert!(defs_no_ha.iter().any(|d| d.name == "screen_act"));
         assert!(defs_no_ha.iter().any(|d| d.name == "media_stop"));
         assert!(defs_no_ha.iter().any(|d| d.name == "family"));
         assert!(defs_no_ha.iter().any(|d| d.name == "weather"));
         let metrics_no_ha = measure_tool_definitions(&defs_no_ha);
-        assert_eq!(metrics_no_ha.tool_count, 16);
+        assert_eq!(metrics_no_ha.tool_count, 15);
         assert!(
             metrics_no_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
             "no-HA schema_bytes {} > {}",
@@ -1492,19 +1490,20 @@ mod tests {
         cfg_media_no_ha.web_search.enabled = false;
         let rt_media_no_ha = QuackRuntime::new(cfg_media_no_ha).unwrap();
         let defs_media_no_ha = voice_facade_tool_definitions(&rt_media_no_ha);
-        assert_eq!(defs_media_no_ha.len(), 18);
+        assert_eq!(defs_media_no_ha.len(), 17);
         assert!(defs_media_no_ha.iter().any(|d| d.name == "youtube"));
         assert!(defs_media_no_ha.iter().any(|d| d.name == "music"));
 
         let rt_ha = build_full_test_runtime(dir.path());
         let defs_ha = voice_facade_tool_definitions(&rt_ha);
-        assert_eq!(defs_ha.len(), 19);
+        assert_eq!(defs_ha.len(), 18);
+        assert!(defs_ha.len() <= MAX_FACADE_TOOL_COUNT);
         assert!(defs_ha.iter().any(|d| d.name == "home_control"));
         assert!(defs_ha.iter().any(|d| d.name == "family"));
         assert!(defs_ha.iter().any(|d| d.name == "weather"));
 
         let metrics_ha = measure_tool_definitions(&defs_ha);
-        assert_eq!(metrics_ha.tool_count, 19);
+        assert_eq!(metrics_ha.tool_count, 18);
         assert_eq!(metrics_ha.estimated_tokens, metrics_ha.schema_bytes.div_ceil(4));
         assert!(
             metrics_ha.schema_bytes <= MAX_FACADE_SCHEMA_BYTES,
@@ -1624,20 +1623,25 @@ mod tests {
             ("jobs", json!({ "action": "list" }), "jobs.list"),
             ("jobs", json!({ "action": "cancel", "job_id": pending_job_id }), "jobs.cancel"),
             ("canvas_show", json!({ "brief": "Animal sound quiz", "tier": "template", "template": "choice_quiz" }), "canvas.show"),
-            ("canvas_interact", json!({ "command": "next", "args": { "target": "round", "value": "2" }, "round_id": 1 }), "canvas.interact"),
-            ("canvas_close", json!({}), "canvas.close"),
+            ("screen_act", json!({ "id": "next_round" }), "screen.act"),
+            ("screen_act", json!({ "id": "close" }), "screen.act"),
             ("conversation_end", json!({}), "conversation.end"),
         ];
 
-        for (facade_name, mut facade_args, expected_canon) in cases {
+        for (facade_name, facade_args, expected_canon) in cases {
             if facade_name == "canvas_show" {
                 crate::canvas::tests::install_sounds(dir.path(), &rt.ctx.canvas);
-            } else if facade_name == "canvas_interact" {
+            } else if facade_name == "screen_act" {
                 let snap = rt.ctx.canvas.snapshot();
                 rt.ctx
                     .canvas
                     .set_render_state(snap.session_id, snap.round_id, "native");
-                facade_args["session_id"] = json!(snap.session_id);
+                rt.ctx.observe_screen(crate::screen_context::ScreenObservation::new(
+                    "clock",
+                    "canvas",
+                    vec![],
+                    rt.ctx.canvas.presentation_key(),
+                ));
             }
             let (canon, canon_args) =
                 resolve_voice_facade_call(facade_name, facade_args.clone()).unwrap_or_else(|e| {
@@ -1881,7 +1885,7 @@ mod tests {
         let defs = voice_facade_tool_definitions(&rt);
         assert!(defs.iter().any(|d| d.name == "web_search"));
         assert!(defs.iter().any(|d| d.name == "memory"));
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 20);
         let app = defs.iter().find(|d| d.name == "app_open").unwrap();
         let names = app.parameters.as_ref().unwrap()["properties"]["app"]["enum"].as_array().unwrap();
         assert!(names.contains(&json!("games")));
@@ -2003,13 +2007,16 @@ mod tests {
         assert!(resolve_voice_facade_call("sounds", json!({ "action": "remix" })).is_err());
 
         let (tool, args) = resolve_voice_facade_call(
-            "canvas_interact",
-            json!({ "command": "select_answer", "args": { "id": "duck" }, "round_id": 2 }),
+            "screen_act",
+            json!({ "id": "e1", "action": "activate", "value": "duck", "screen_gen": 2, "confirmed": true }),
         )
         .unwrap();
-        assert_eq!(tool, "canvas.interact");
-        assert_eq!(args["command"], "select_answer");
-        assert_eq!(args["args"]["id"], "duck");
+        assert_eq!(tool, "screen.act");
+        assert_eq!(args["id"], "e1");
+        assert_eq!(args["action"], "activate");
+        assert_eq!(args["value"], "duck");
+        assert_eq!(args["screen_gen"], 2);
+        assert!(args.get("confirmed").is_none());
     }
 
     #[test]
@@ -2078,7 +2085,7 @@ mod tests {
             follow_spoken_language: true,
         });
         let defs = voice_facade_tool_definitions(&rt);
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 20);
         let music = defs.iter().find(|d| d.name == "music").unwrap();
         let actions = music.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
             .as_array()
@@ -2175,7 +2182,7 @@ mod tests {
             follow_spoken_language: true,
         });
         let defs = voice_facade_tool_definitions(&rt);
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 20);
         let yt_def = defs.iter().find(|d| d.name == "youtube").unwrap();
         let actions = yt_def.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
             .as_array()
@@ -2263,7 +2270,7 @@ mod tests {
             follow_spoken_language: true,
         });
         let defs = voice_facade_tool_definitions(&rt);
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 20);
         let yt_def = defs.iter().find(|d| d.name == "youtube").unwrap();
         let actions = yt_def.parameters.as_ref().unwrap()["properties"]["action"]["enum"]
             .as_array()

@@ -173,7 +173,7 @@ def summarize_call(call):
     """Bound the diagnostic vocabulary even with a malformed child report."""
     args = call["arguments"]
     known = ("music", "sounds", "weather", "clock_now", "timer", "media_stop", "conversation_end",
-             "web_search", "youtube", "canvas_show", "canvas_interact", "canvas_close", "device_control")
+             "web_search", "youtube", "canvas_show", "canvas_interact", "canvas_close", "screen_act", "device_control")
     row = dict(name=call["name"] if call["name"] in known else "other")
     for key, options in (("action", ("play", "resume", "stop", "pause", "replay", "different", "set",
                                     "cancel", "add_secs", "list", "get", "show", "create", "discover", "search", "ambient")),

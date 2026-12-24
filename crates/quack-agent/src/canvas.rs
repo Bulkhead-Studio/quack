@@ -2547,12 +2547,34 @@ impl CanvasService {
         self.interact_for_session(command, args, round_id, None)
     }
 
+    /// Execute a canvas command fenced strictly to `expected_session_id` under the canvas lock.
+    pub fn interact_for_session_id(
+        &self,
+        expected_session_id: u64,
+        command: &str,
+        args: Value,
+        round_id: Option<u64>,
+    ) -> Result<Value, String> {
+        self.interact_for_session_with_id(command, args, round_id, None, Some(expected_session_id))
+    }
+
     fn interact_for_session(
         &self,
         command: &str,
         args: Value,
         round_id: Option<u64>,
         expected_session: Option<PresentedSession>,
+    ) -> Result<Value, String> {
+        self.interact_for_session_with_id(command, args, round_id, expected_session, None)
+    }
+
+    fn interact_for_session_with_id(
+        &self,
+        command: &str,
+        args: Value,
+        round_id: Option<u64>,
+        expected_session: Option<PresentedSession>,
+        expected_session_id: Option<u64>,
     ) -> Result<Value, String> {
         self.ensure_not_sleep()?;
         let cmd = command.trim().to_ascii_lowercase();
@@ -2567,6 +2589,11 @@ impl CanvasService {
 
         let result_json = {
             let mut inner = self.inner.lock().unwrap();
+            if let Some(sid) = expected_session_id
+                && inner.snapshot.session_id != sid
+            {
+                return Err("stale canvas session".into());
+            }
             if expected_session.is_some_and(|expected| match expected {
                 PresentedSession::Board(id) => {
                     id != inner.snapshot.session_id
@@ -3157,6 +3184,15 @@ impl CanvasService {
     /// Close the active Canvas stage, cancel pending Canvas jobs, and free HTML/payload buffers (`0 MiB` idle).
     pub fn close(&self) -> Value {
         self.close_locked(&mut self.inner.lock().unwrap())
+    }
+
+    /// Close the active Canvas only if its `session_id` still matches `expected_session_id`.
+    pub fn close_if_session(&self, expected_session_id: u64) -> Result<Value, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.snapshot.session_id != expected_session_id {
+            return Err("stale canvas session".into());
+        }
+        Ok(self.close_locked(&mut inner))
     }
 
     fn close_locked(&self, inner: &mut CanvasSessionInner) -> Value {

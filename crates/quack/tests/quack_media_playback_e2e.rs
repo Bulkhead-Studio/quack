@@ -2753,7 +2753,9 @@ async fn media_playback_e2e_kids_mode_security_boundaries_and_pinned_budget() {
         .await;
     assert!(!bedtime_video_still_blocked.ok);
 
-    // 11c. CallerPrincipal::ExternalMcp cannot bypass Kids Mode.
+    // 11c. Even explicitly scoped CallerPrincipal::ExternalMcp cannot bypass Kids Mode.
+    rt.ctx
+        .set_mcp_scope(quack_agent::McpClientScope::with_domains(["youtube", "music"]));
     clock_hour.store(14, Ordering::Release);
     for (tool, args) in [
         ("youtube.play", json!({ "video_id": "dQw4w9WgXcQ" })),

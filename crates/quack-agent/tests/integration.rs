@@ -199,23 +199,41 @@ async fn mcp_http_principal_enforcement_and_schema_hygiene() {
     let rt = QuackRuntime::new(cfg).unwrap();
 
     // Every registered tool must pass Gemini schema safety.
-    for tool in rt.list_tools(CallerPrincipal::ExternalMcp) {
+    for tool in rt.list_tools(CallerPrincipal::MaintainerCli) {
         if let Some(schema) = tool.parameters_schema() {
             assert_gemini_safe_schema(&schema, tool.name(), true).unwrap();
         }
     }
 
-    // Serve over Streamable HTTP as ExternalMcp.
+    // Default read-only ExternalMcp cannot call maintainer-only `agent.turn`.
+    let denied_turn = handle_message(
+        &rt,
+        CallerPrincipal::ExternalMcp,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "tools/call",
+            "params": {
+                "name": "agent.turn",
+                "arguments": { "text": "כבה את האור במטבח" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied_turn["result"]["isError"], true, "{denied_turn}");
+
+    // Serve over Streamable HTTP as MaintainerCli.
     let (listener, addr) = bind_http("127.0.0.1:0").await.unwrap();
     let srv_rt = rt.clone();
     let srv = tokio::spawn(async move {
-        let _ = serve_http(srv_rt, CallerPrincipal::ExternalMcp, listener, vec![]).await;
+        let _ = serve_http(srv_rt, CallerPrincipal::MaintainerCli, listener, vec![]).await;
     });
 
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/mcp");
 
-    // ExternalMcp can call agent.turn.
+    // MaintainerCli over MCP can call agent.turn.
     let turn: Value = client
         .post(&url)
         .json(&json!({
@@ -429,10 +447,10 @@ async fn dynamic_character_list_set_undo_and_mcp_exposure() {
     assert_eq!(undo.output["settings"]["active_character_id"], "alfred");
     assert_eq!(undo.output["settings"]["character_visible"], true);
 
-    // 5. MCP exposes both `character.list` and `character.set`.
+    // 5. Maintainer MCP exposes `character.list` and `character.set` (default ExternalMcp does not).
     let mcp_list = handle_message(
         &rt,
-        CallerPrincipal::ExternalMcp,
+        CallerPrincipal::MaintainerCli,
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
     )
     .await
@@ -867,10 +885,10 @@ async fn character_set_enabled_rotation_undo_cli_and_mcp() {
     assert_eq!(rt.ctx.settings.get().character_visible, false);
     assert_eq!(rt.ctx.characters.loaded_ram_bytes(), 0);
 
-    // 5. MCP exposes `character.set_enabled` and `character.create` and executes `character.set_enabled`.
+    // 5. Maintainer MCP exposes `character.set_enabled` and `character.create` and executes `character.set_enabled`.
     let mcp_list = handle_message(
         &rt,
-        CallerPrincipal::ExternalMcp,
+        CallerPrincipal::MaintainerCli,
         &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
     )
     .await
@@ -886,7 +904,7 @@ async fn character_set_enabled_rotation_undo_cli_and_mcp() {
 
     let mcp_call = handle_message(
         &rt,
-        CallerPrincipal::ExternalMcp,
+        CallerPrincipal::MaintainerCli,
         &json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -1205,7 +1223,9 @@ async fn unified_jobs_list_and_cancel_across_pipelines_voice_mcp_and_cli() {
     assert!(turn_list.ok, "{:?}", turn_list.output);
     assert_eq!(turn_list.output["tool_calls"][0]["name"], "jobs.list");
 
-    // 5. Verify inbound MCP exposes `jobs.list` and `jobs.cancel` and executes `jobs.list`.
+    // 5. Verify scoped inbound MCP exposes `jobs.list` and `jobs.cancel` and executes `jobs.list`.
+    rt.ctx
+        .set_mcp_scope(quack_agent::McpClientScope::with_domains(["jobs"]));
     let mcp_list = handle_message(
         &rt,
         CallerPrincipal::ExternalMcp,

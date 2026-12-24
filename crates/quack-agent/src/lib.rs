@@ -190,7 +190,14 @@ pub use music_pinned::{
     PinnedMusicEntry, ensure_ogg_opus_bytes,
 };
 pub use pack_index::{PackIndex, PackRecord, PackSearchHit, PackSearchResponse};
-pub use policy::{CallerPrincipal, Gate, SafetyConfig};
+pub use policy::{
+    ApprovalSource, CallerPrincipal, Gate, HardwareApprovalStore, McpClientScope, SafetyConfig,
+    SecondOpinionVerdict, combine_deterministic_gate_with_second_opinion, evaluate_second_opinion,
+};
+pub use screen_context::{
+    AffordanceRole, MAX_SCREEN_AFFORDANCES, RiskTier, ScreenAffordance, ScreenLookView,
+    ScreenObservation, VisibleScreenSnapshot,
+};
 pub use screensaver::{
     AlbumSummary, GooglePhotosSharedAlbumProvider, GoogleSharedPhotoEntry, HttpPluginPhotoProvider,
     IcloudSharedAlbumProvider, KenBurnsMotion, LocalFolderPhotoProvider, PhotoAsset, PhotoManifest,
@@ -225,8 +232,8 @@ pub use voice::{
     run_live_spike, voice_tool_definitions,
 };
 pub use voice_facade::{
-    MAX_FACADE_SCHEMA_BYTES, ToolDefinition, VoiceToolMetrics, measure_tool_definitions,
-    resolve_voice_facade_call, voice_facade_tool_definitions,
+    MAX_FACADE_SCHEMA_BYTES, MAX_FACADE_TOOL_COUNT, ToolDefinition, VoiceToolMetrics,
+    measure_tool_definitions, resolve_voice_facade_call, voice_facade_tool_definitions,
 };
 pub use voice_inbox::{CanvasStateSnapshot, DEFAULT_PROMPT_DEBOUNCE, VoiceInbox, VoiceInboxEvent};
 pub use voice_modular::{

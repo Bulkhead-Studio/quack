@@ -552,9 +552,9 @@ fn domain_reply_already_spoken(
 /// words naming only the general subject) while preserving full metadata in `# Live Device State`
 /// and Screen Eyes for follow-up visual Q&A.
 fn shape_tool_response_for_voice(tool: &str, mut output: Value) -> Value {
-    if matches!(tool, "canvas.show" | "canvas.interact") {
+    if matches!(tool, "canvas.show" | "canvas.interact" | "screen.act") {
         // The tool acknowledges a mutation. Only an installed frame proves visibility.
-        for path in ["/board", "/session/board"] {
+        for path in ["/board", "/session/board", "/result/board", "/result/session/board"] {
             if let Some(board) = output.pointer_mut(path) {
                 *board = Value::String(quack_agent::screen_context::board_content(board));
             }
@@ -1039,9 +1039,29 @@ impl TurnToolLoopGuard {
 
     /// Return an honest receipt for an already committed, pending, failed, or excess call.
     fn check_and_record(&mut self, canonical_tool: &str, canonical_args: &Value) -> Option<Value> {
-        // Guard against a model hallucinating `sounds.close` or `canvas.close` milliseconds after
-        // launching `sounds.play` or `canvas.show` in the exact same provider turn, which would
-        // destroy the presentation it just started and provoke a duplicate spoken intro.
+        // Guard against a model hallucinating `sounds.close`, `canvas.close`, or `screen.act(close)`
+        // milliseconds after launching `sounds.play` or `canvas.show` in the exact same provider turn,
+        // which would destroy the presentation it just started and provoke a duplicate spoken intro.
+        let is_screen_act_close = canonical_tool == "screen.act"
+            && (canonical_args
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("close"))
+                || canonical_args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.trim().eq_ignore_ascii_case("close")));
+        if is_screen_act_close
+            && [
+                launch_tool_family("sounds.play"),
+                launch_tool_family("canvas.show"),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|family| self.launches.contains_key(family))
+        {
+            return Some(already_applied_launch_receipt());
+        }
         let conflicting_launch_family = match canonical_tool {
             "sounds.close" => launch_tool_family("sounds.play"),
             "canvas.close" => launch_tool_family("canvas.show"),
@@ -3468,6 +3488,7 @@ impl QuackApplianceController {
                                         model = voice_model_id.as_str();
                                         "live voice connected via Local Modular Pipeline"
                                     );
+                                    sess.attach_prefetcher(Arc::clone(&runtime.ctx.voice_prefetch));
                                     connected_session = Some(Arc::new(sess));
                                     break;
                                 }
@@ -3576,6 +3597,7 @@ impl QuackApplianceController {
                                         model = voice_model_id.as_str();
                                         "live voice connected via Sign in with ChatGPT"
                                     );
+                                    sess.attach_prefetcher(Arc::clone(&runtime.ctx.voice_prefetch));
                                     connected_session = Some(Arc::new(sess));
                                     break;
                                 }
@@ -5704,12 +5726,14 @@ impl QuackApplianceController {
                         let is_inactive_canvas_misfire = !late
                             && matches!(
                                 completed.res.tool.as_str(),
-                                "canvas.interact" | "canvas.close"
+                                "canvas.interact" | "canvas.close" | "screen.act"
                             )
                             && is_canvas_inactive(&runtime)
                             && !has_sanitized_user_speech(&runtime, &heard)
                             && (!completed.res.ok
                                 || completed.res.output.get("was_active")
+                                    == Some(&Value::Bool(false))
+                                || completed.res.output.pointer("/result/closed/was_active")
                                     == Some(&Value::Bool(false)));
                         if !late {
                             tool_completed_in_turn = true;
@@ -7371,7 +7395,7 @@ impl QuackApplianceController {
                             side_talk = None;
                             let inactive_canvas_misfire = matches!(
                                 canonical_tool.as_str(),
-                                "canvas.interact" | "canvas.close"
+                                "canvas.interact" | "canvas.close" | "screen.act"
                             ) && in_flight_tools.is_empty()
                                 && !succeeded_domain_tool_in_turn
                                 && is_canvas_inactive(&runtime)
