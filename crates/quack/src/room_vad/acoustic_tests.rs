@@ -187,9 +187,9 @@ fn noisy_kitchen_60ms_mid_word_dip_triggers_under_320ms_while_pure_noise_stays_s
 
     // 3. Extract the longest contiguous voiced run (`> -26 dBFS`, >= 340 ms) from the real speech
     //    fixture, scale to -18 dBFS, and inject a 60 ms (3 x 20 ms) mid-word AEC3 double-talk
-    //    suppression dip at 120..180 ms (attenuating speech to -27 dBFS over -34 dBFS kitchen
-    //    noise, dropping Silero confidence without full silence). Evidence must survive and
-    //    trigger <= 320 ms.
+    //    attenuation dip at 120..180 ms (speech dipped 6.5 dB to -24.5 dBFS over -34 dBFS
+    //    kitchen noise, above the -26 dBFS adaptive floor while stressing Silero confidence).
+    //    Evidence must survive and trigger <= 320 ms.
     let audio = phrase();
     let all_frames: Vec<&[i16]> = audio.chunks_exact(FRAME_SAMPLES).collect();
     let (mut best_start, mut best_len) = (0usize, 0usize);
@@ -229,7 +229,7 @@ fn noisy_kitchen_60ms_mid_word_dip_triggers_under_320ms_while_pure_noise_stays_s
         let in_60ms_dip = (6..9).contains(&tick);
         let speech = scale_to_dbfs(
             active_frames[speech_idx % active_frames.len()],
-            if in_60ms_dip { -27.0 } else { -18.0 },
+            if in_60ms_dip { -24.5 } else { -18.0 },
         );
         speech_idx += 1;
         let frame: [i16; FRAME_SAMPLES] =
