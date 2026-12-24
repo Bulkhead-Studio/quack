@@ -617,11 +617,16 @@ impl ScreensaverUiState {
 
         // 1. Drain completed off-UI-thread slide decodes and QR code renders.
         let previous_gen = self.slide_gen;
+        let mut drained_prefetch = false;
         let mut cached_status: Option<serde_json::Value> = None;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                ScreensaverWorkerMsg::PrefetchFinished => self.prefetch_in_flight = false,
+                ScreensaverWorkerMsg::PrefetchFinished => {
+                    self.prefetch_in_flight = false;
+                    drained_prefetch = true;
+                }
                 ScreensaverWorkerMsg::NeighborReady { dir, slide } => {
+                    drained_prefetch = true;
                     if !self.active || self.neighbors.is_none() || screen.screensaver_night() {
                         continue;
                     }
@@ -719,6 +724,7 @@ impl ScreensaverUiState {
                 &settings,
                 portrait,
                 suppressed_now,
+                drained_prefetch,
                 cached_status,
             );
         }
@@ -824,6 +830,7 @@ impl ScreensaverUiState {
         settings: &quack_agent::state::DeviceSettings,
         portrait: bool,
         suppressed_now: bool,
+        drained_prefetch: bool,
         cached_status: Option<serde_json::Value>,
     ) {
         let svc = &controller.runtime().ctx.screensaver;
@@ -831,6 +838,7 @@ impl ScreensaverUiState {
         let svc_active = status["active"].as_bool().unwrap_or(false);
         let svc_paused = status["paused"].as_bool().unwrap_or(false);
         let hidden_count = status["hidden_count"].as_u64().unwrap_or(0) as usize;
+        let hidden_changed = svc_active && hidden_count != self.last_hidden_count;
         screen.set_screensaver_hidden_count(hidden_count as i32);
         if svc_active {
             if hidden_count > self.last_hidden_count {
@@ -999,7 +1007,9 @@ impl ScreensaverUiState {
                 let frozen = self.active && screen.screensaver_night() && !manual_pending;
                 if !frozen && Some(&key) != self.last_requested_slide_key.as_ref() && !self.decode_in_flight {
                     let manual = self.manual_scrub_flag.swap(false, Ordering::AcqRel)
-                        || style_changed || screen.screensaver_browsing();
+                        || style_changed
+                        || hidden_changed
+                        || screen.screensaver_browsing();
                     if let Some(mut cached) = self.lookup_cached_slide(&pres) {
                         cached.manual = manual;
                         self.publish_decoded_slide(screen, settings, cached);
@@ -1027,6 +1037,7 @@ impl ScreensaverUiState {
                     }
                 } else if !screen.screensaver_night()
                     && !self.decode_in_flight
+                    && !drained_prefetch
                     && Some(&key) == self.last_requested_slide_key.as_ref()
                     && self.manual_scrub_flag.swap(false, Ordering::AcqRel)
                 {

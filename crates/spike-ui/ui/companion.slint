@@ -625,6 +625,11 @@ export component CompanionWindow inherits Window {
     in-out property <bool> quack-screensaver-enabled: false;
     in property <string> quack-screensaver-summary: "Off";
     in-out property <bool> quack-screensaver-setup-open: false;
+    property <float> quack-screensaver-setup-open-amt: root.quack-screensaver-setup-open ? 1.0 : 0.0;
+    animate quack-screensaver-setup-open-amt {
+        duration: (root.quiet-motion || root.orient-snapping) ? 0ms : 220ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
     in-out property <bool> quack-screensaver-show-clock: true;
     in-out property <bool> quack-screensaver-show-caption: true;
     in-out property <string> quack-screensaver-style: "memories";
@@ -5872,7 +5877,8 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Photo Screen Saver Setup & Zero-Typing iCloud QR Link overlay ----
-    if root.desk: QuackScreensaverSetupOverlay {
+    if root.desk && (root.quack-screensaver-setup-open || root.quack-screensaver-setup-open-amt > 0.001): QuackScreensaverSetupOverlay {
+        open-amt: root.quack-screensaver-setup-open-amt;
         sleep: root.quack-focus-mode == "sleep";
         x: 0;
         y: 0;

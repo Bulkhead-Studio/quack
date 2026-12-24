@@ -12697,40 +12697,8 @@ mod tests {
             core_tx,
         );
 
-        // 1. Quiet nearby bedroom (-55 dBFS floor, -22 dBFS measured wake -> +33 dB SNR, margin 0.40)
-        //    must beat a noisy distant kitchen (-34 dBFS floor, -24 dBFS RMS -> +10 dB SNR, margin 0.10).
-        let weak_kitchen_bid = quack_agent::mobile_priority::PeerWakeBid::new(
-            peer_rt.ctx.family_link.unit_id(),
-            0.95,
-            0.10,
-            -24.0,
-            10.0,
-        );
-        assert!(peer_rt.ctx.wake_arbitration.register_local_bid(weak_kitchen_bid));
-        mic.set_ambient_noise_floor_dbfs(-55.0);
-        mic.set_last_wake_utterance_rms_dbfs(-22.0);
-        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
-        voice.push(quack_agent::voice::VoiceEvent::SessionReady);
-        quack.inject_qa_voice(voice);
-        let nearby_det = wakeword::Detection {
-            name: "hey_quack".into(),
-            probability: 1.25,
-            at_samples: 0,
-            at: Instant::now(),
-        };
-        core.start_conversation(
-            VoiceTrigger::Wake,
-            None,
-            Some(DetectedWake::Legacy(&nearby_det)),
-        );
-        assert!(
-            core.quack_voice.is_some(),
-            "quiet nearby display with real measured RMS/SNR must win over noisy distant peer"
-        );
-        core.end_conversation(None);
-
-        // 2. Conversely, noisy distant local display (-34 dBFS floor, -32 dBFS wake -> +2 dB SNR,
-        //    margin 0.10) must yield to a strong nearby peer (-20 dBFS RMS, +34 dB SNR, margin 0.45),
+        // 1. Noisy distant local display (-34 dBFS floor, -32 dBFS wake -> +2 dB SNR, margin 0.10)
+        //    must yield to a strong nearby peer (-20 dBFS RMS, +34 dB SNR, margin 0.45),
         //    AND an explicit Talk tap during the yield lease must still start immediately.
         let strong_peer_bid = quack_agent::mobile_priority::PeerWakeBid::new(
             peer_rt.ctx.family_link.unit_id(),
@@ -12739,18 +12707,17 @@ mod tests {
             -20.0,
             34.0,
         );
-        peer_rt.ctx.wake_arbitration.release_peer_wake();
-        assert!(peer_rt.ctx.wake_arbitration.register_local_bid(strong_peer_bid));
+        assert!(peer_rt.ctx.wake_arbitration.register_local_bid(&strong_peer_bid));
         mic.set_ambient_noise_floor_dbfs(-34.0);
         mic.set_last_wake_utterance_rms_dbfs(-32.0);
-        let voice2 = Arc::new(crate::quack_qa::ScriptedVoice::default());
-        voice2.push(quack_agent::voice::VoiceEvent::SessionReady);
-        quack.inject_qa_voice(voice2);
+        let voice1 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice1.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(voice1);
         let distant_det = wakeword::Detection {
             name: "hey_quack".into(),
             probability: 0.95,
             at_samples: 0,
-            at: Instant::now(),
+            at: Duration::ZERO,
         };
         core.start_conversation(
             VoiceTrigger::Wake,
@@ -12766,19 +12733,53 @@ mod tests {
                 .runtime()
                 .ctx
                 .wake_telemetry
-                .snapshot_since(0)
+                .recent(16)
                 .iter()
                 .any(|e| e.kind == "peer_wake_yielded"),
             "yielding wake must record peer_wake_yielded telemetry"
         );
 
-        let voice3 = Arc::new(crate::quack_qa::ScriptedVoice::default());
-        voice3.push(quack_agent::voice::VoiceEvent::SessionReady);
-        quack.inject_qa_voice(voice3);
+        let voice2 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice2.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(voice2);
         core.handle(CoreEvent::Ui(UiEvent::Talk));
         assert!(
             core.quack_voice.is_some(),
             "explicit Talk tap must bypass peer display yield lease"
+        );
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert!(core.quack_voice.is_none());
+
+        // 2. Conversely, quiet nearby bedroom (-55 dBFS floor, -22 dBFS measured wake -> +33 dB SNR,
+        //    margin 0.40) must beat a noisy distant kitchen (-34 dBFS floor, -24 dBFS RMS -> +10 dB
+        //    SNR, margin 0.10).
+        let weak_kitchen_bid = quack_agent::mobile_priority::PeerWakeBid::new(
+            peer_rt.ctx.family_link.unit_id(),
+            0.95,
+            0.10,
+            -24.0,
+            10.0,
+        );
+        assert!(peer_rt.ctx.wake_arbitration.register_local_bid(&weak_kitchen_bid));
+        mic.set_ambient_noise_floor_dbfs(-55.0);
+        mic.set_last_wake_utterance_rms_dbfs(-22.0);
+        let voice3 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        voice3.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(voice3);
+        let nearby_det = wakeword::Detection {
+            name: "hey_quack".into(),
+            probability: 1.25,
+            at_samples: 0,
+            at: Duration::ZERO,
+        };
+        core.start_conversation(
+            VoiceTrigger::Wake,
+            None,
+            Some(DetectedWake::Legacy(&nearby_det)),
+        );
+        assert!(
+            core.quack_voice.is_some(),
+            "quiet nearby display with real measured RMS/SNR must win over noisy distant peer"
         );
         peer_handle.shutdown();
     }

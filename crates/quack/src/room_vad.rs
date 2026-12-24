@@ -26,7 +26,7 @@ const PEAK_MARGIN_DB: f32 = 10.;
 const RESET_SAMPLES: usize = 80 * 16;
 const NOISY_TTS_MIN_SUPPORT_WINDOWS: u32 = 6;
 const MEDIA_MIN_SUPPORT_WINDOWS: u32 = 7;
-const NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS: u32 = 5;
+const NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS: u32 = NOISY_TTS_MIN_SUPPORT_WINDOWS;
 const NOISY_CORROBORATED_MIN_SUSTAINED_MS: u32 = 208;
 const FOLLOWUP_FLOOR_DBFS: f32 = -45.0;
 const FOLLOWUP_MARGIN_DB: f32 = 4.5;
@@ -66,6 +66,7 @@ pub(crate) fn phrase_frames(voiced: impl DoubleEndedIterator<Item = bool>) -> us
 #[derive(Default)]
 struct Evidence {
     streak: u32,
+    windows_since_reset: u32,
     support: u8,
     high_conf: u8,
     near: u8,
@@ -111,6 +112,7 @@ fn periodic(samples: &[i16; WINDOW]) -> bool {
 }
 
 impl Evidence {
+    #[cfg(test)]
     fn observe(&mut self, probability: f32, rms: f32, floor: f32, min_speech_ms: u32) -> bool {
         self.observe_mode(probability, rms, floor, min_speech_ms, false)
     }
@@ -123,6 +125,7 @@ impl Evidence {
         min_speech_ms: u32,
         quiet_followup: bool,
     ) -> bool {
+        self.windows_since_reset = self.windows_since_reset.saturating_add(1);
         let above_floor = rms.is_finite() && rms >= floor;
         self.support =
             (self.support << 1) | u8::from(above_floor && probability >= SUPPORT_CONFIDENCE);
@@ -193,12 +196,15 @@ impl Evidence {
 
     /// Strong near-field harmonic rescue for noisy-room TTS barge-in when an AEC3 echo-boundary
     /// dip drops 1–2 Silero windows below `MIN_CONFIDENCE`. Requires `>= 208 ms` sustained
-    /// first-stage speech (excluding `<= 160 ms` transients), `>= 3` near-field windows, `>= 3`
-    /// periodic windows, `>= 5/8` above-floor Silero support windows ending on speech, and
-    /// high-confidence Silero agreement so steady kitchen noise and self-echo stay rejected.
+    /// first-stage speech, `>= 6` post-reset windows (`>= 192 ms` since any noisy-room silence
+    /// wipe, preventing a `140 ms` transient burst after a `120 ms` gap from inheriting prior
+    /// first-stage hangover), `>= 3` near-field windows, `>= 3` periodic windows, `>= 6/8`
+    /// above-floor Silero support windows ending on speech, and high-confidence Silero agreement
+    /// so steady kitchen noise and self-echo stay rejected.
     fn noisy_corroborated(&self, base: VadFrameUpdate, peak_prob: f32) -> bool {
         self.corroborated(base)
             && base.sustained_speech_ms >= NOISY_CORROBORATED_MIN_SUSTAINED_MS
+            && self.windows_since_reset >= NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS
             && self.near.count_ones() >= 3
             && self.periodic.count_ones() >= 3
             && (self.support & 1 != 0)
@@ -822,23 +828,30 @@ mod tests {
         }
 
         // 3. Noisy-room corroborated rescue requires >= 208 ms sustained first-stage speech,
-        //    >= 3 near windows, >= 3 periodic windows, and >= 5/8 support windows ending voiced.
+        //    >= 6 post-reset windows, >= 3 near windows, >= 3 periodic windows, and >= 6/8
+        //    support windows ending voiced (rejecting <= 5-window 140-160 ms transient bursts).
         let mut rescued = Evidence {
             periodic: 0b1_0111,
             ..Default::default()
         };
-        for p in [0.95, 0.94, 0.40, 0.80, 0.78, 0.84] {
-            rescued.observe(p, -18.0, -26.0, MIN_SPEECH_MS);
-        }
-        assert_eq!(rescued.support.count_ones(), 5);
-        assert_eq!(rescued.high_conf.count_ones(), 2);
         let sustained = VadFrameUpdate {
             peak_prob: 0.95,
             sustained_speech_ms: 208,
             barge_in_streak_ms: 96,
             ..Default::default()
         };
-        assert!(rescued.noisy_corroborated(sustained, 0.84));
+        for p in [0.95, 0.94, 0.40, 0.80, 0.78, 0.84] {
+            rescued.observe(p, -18.0, -26.0, MIN_SPEECH_MS);
+        }
+        assert_eq!(rescued.support.count_ones(), 5);
+        assert!(
+            !rescued.noisy_corroborated(sustained, 0.84),
+            "5/8 support windows (160 ms) must not trigger noisy-room corroborated rescue"
+        );
+        rescued.observe(0.82, -18.0, -26.0, MIN_SPEECH_MS);
+        assert_eq!(rescued.support.count_ones(), 6);
+        assert_eq!(rescued.high_conf.count_ones(), 2);
+        assert!(rescued.noisy_corroborated(sustained, 0.82));
         // 140-160 ms transient burst (< 208 ms sustained) MUST be rejected.
         assert!(!rescued.noisy_corroborated(
             VadFrameUpdate {

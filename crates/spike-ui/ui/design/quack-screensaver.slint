@@ -1289,11 +1289,7 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     property <length> col-w: root.portrait ? root.width - 64px : (root.width - 96px - 28px) / 2;
     property <length> hidden-extra-h: root.hidden-count > 0 ? 78px : 0px;
     property <length> settings-h: 321px + 16px + 419px;
-    property <float> open-amt: root.open ? 1.0 : 0.0;
-    animate open-amt {
-        duration: (root.is-still || root.orient-snapping) ? 0ms : 220ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
+    in property <float> open-amt: root.open ? 1.0 : 0.0;
 
     property <bool> body-touch: root.open && !root.qr-open;
 

@@ -138,7 +138,10 @@ fn tap_element(screen: &CompanionWindow, element: ElementHandle) {
 
 fn settle(screen: &CompanionWindow, component: &str) {
     let _ = items(screen, component).first().expect("page shell").is_visible();
-    tick(600);
+    for _ in 0..25 {
+        tick(24);
+        let _ = screen.get_qa_transitions_settled();
+    }
 }
 
 fn open_grid_app(screen: &CompanionWindow, label: &str, width: f32, height: f32) {
