@@ -20,8 +20,8 @@ pub(super) enum Source {
 }
 
 pub(super) fn search_limit(kind: MusicProviderKind) -> usize {
-    // WEB_REMIX ranks album-browse rows ahead of direct hits before truncation.
-    // Retain the full bounded shortlist for the title/artist check.
+    // WEB_REMIX general and song-index responses can place direct hits and
+    // fallback album tracks across up to 20 rows before selection filtering.
     match kind {
         MusicProviderKind::YouTubeMusic => 20,
         _ => 5,
@@ -43,6 +43,13 @@ enum Match {
     ExactPair,
     SeparatedPair,
     Identifier,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TitleAgreement {
+    Plural,
+    Normalized,
+    Exact,
 }
 
 pub(super) fn words(raw: &str) -> Vec<String> {
@@ -115,6 +122,250 @@ fn recording_words(raw: &str) -> Vec<String> {
 /// commas; normalize literal `"&"` in titles to `"and"` so spoken titles match.
 fn title_words(raw: &str) -> Vec<String> {
     words(&raw.replace('&', " and "))
+}
+
+fn is_english_article(word: &str) -> bool {
+    matches!(word, "the" | "a" | "an")
+}
+
+fn canonical_cardinal(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "0" | "zero" => "0",
+        "1" | "one" => "1",
+        "2" | "two" => "2",
+        "3" | "three" => "3",
+        "4" | "four" => "4",
+        "5" | "five" => "5",
+        "6" | "six" => "6",
+        "7" | "seven" => "7",
+        "8" | "eight" => "8",
+        "9" | "nine" => "9",
+        "10" | "ten" => "10",
+        "11" | "eleven" => "11",
+        "12" | "twelve" => "12",
+        "13" | "thirteen" => "13",
+        "14" | "fourteen" => "14",
+        "15" | "fifteen" => "15",
+        "16" | "sixteen" => "16",
+        "17" | "seventeen" => "17",
+        "18" | "eighteen" => "18",
+        "19" | "nineteen" => "19",
+        "20" | "twenty" => "20",
+        _ => return None,
+    })
+}
+
+fn is_non_noun_inflection_word(word: &str) -> bool {
+    matches!(
+        word,
+        "your"
+            | "our"
+            | "their"
+            | "her"
+            | "him"
+            | "his"
+            | "its"
+            | "this"
+            | "that"
+            | "who"
+            | "what"
+            | "when"
+            | "where"
+            | "how"
+            | "why"
+            | "here"
+            | "there"
+            | "then"
+            | "than"
+            | "with"
+            | "from"
+            | "for"
+            | "not"
+            | "but"
+            | "all"
+            | "any"
+            | "out"
+            | "off"
+            | "now"
+            | "too"
+            | "yes"
+            | "yet"
+    )
+}
+
+fn english_singular_plural_match(a: &str, b: &str) -> bool {
+    if a == b
+        || !a.bytes().all(|c| c.is_ascii_alphabetic())
+        || !b.bytes().all(|c| c.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.len() < 3 || short.len() == long.len() || is_non_noun_inflection_word(short) {
+        return false;
+    }
+    if long.len() == short.len() + 1
+        && long.starts_with(short)
+        && long.ends_with('s')
+        && !short.ends_with('s')
+    {
+        return true;
+    }
+    if let Some(stem) = short.strip_suffix('y')
+        && !stem.is_empty()
+        && !matches!(stem.as_bytes().last(), Some(b'a' | b'e' | b'i' | b'o' | b'u'))
+        && long.len() == stem.len() + 3
+        && long.starts_with(stem)
+        && long.ends_with("ies")
+    {
+        return true;
+    }
+    long.len() == short.len() + 2
+        && long.starts_with(short)
+        && long.ends_with("es")
+        && (short.ends_with('s')
+            || short.ends_with('x')
+            || short.ends_with('z')
+            || short.ends_with("ch")
+            || short.ends_with("sh"))
+}
+
+/// Compare two title token sequences. Multi-word titles (`>= 2` core words)
+/// tolerate English articles ("The Wheels on the Bus" vs "Wheels on the Bus"),
+/// strictly medial `"n"` <-> `"and"` ("Hot N Cold" vs "Hot and Cold"), small
+/// English cardinals ("Five" vs "5"), and at most one regular English
+/// singular/plural noun inflection ("Hop Little Bunny" vs "Hop Little Bunnies").
+/// Single-core-word titles stay exact, and a trailing article is never dropped
+/// so an adjacent artist name like "The Band" or "The Beatles" cannot lose its
+/// leading article to the title.
+fn title_agreement(asked: &[String], listed: &[String]) -> Option<TitleAgreement> {
+    if asked == listed {
+        return Some(TitleAgreement::Exact);
+    }
+    if (asked.last().is_some_and(|w| is_english_article(w))
+        || listed.last().is_some_and(|w| is_english_article(w)))
+        && asked.last() != listed.last()
+    {
+        return None;
+    }
+    let asked_core = without_articles(asked);
+    let listed_core = without_articles(listed);
+    if asked_core.len() < 2 || asked_core.len() != listed_core.len() {
+        return None;
+    }
+    let core_len = asked_core.len();
+    let mut exact_or_equiv = 0usize;
+    let mut plural_diffs = 0usize;
+    for (i, (&a, &b)) in asked_core.iter().zip(listed_core.iter()).enumerate() {
+        let medial_n_and =
+            i > 0 && i + 1 < core_len && matches!((a, b), ("n", "and") | ("and", "n"));
+        if a == b
+            || medial_n_and
+            || (canonical_cardinal(a).is_some() && canonical_cardinal(a) == canonical_cardinal(b))
+        {
+            exact_or_equiv += 1;
+        } else if english_singular_plural_match(a, b) {
+            plural_diffs += 1;
+            if plural_diffs > 1 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    (exact_or_equiv >= 1).then_some(if plural_diffs > 0 {
+        TitleAgreement::Plural
+    } else {
+        TitleAgreement::Normalized
+    })
+}
+
+fn titles_agree(asked: &[String], listed: &[String]) -> bool {
+    title_agreement(asked, listed).is_some()
+}
+
+fn is_allowlisted_benign_edition(inner_words: &[String], artist_words: &[String]) -> bool {
+    let refs: Vec<&str> = inner_words.iter().map(String::as_str).collect();
+    if matches!(
+        refs.as_slice(),
+        ["album", "version"]
+            | ["single", "version"]
+            | ["radio", "version"]
+            | ["radio", "edit"]
+            | ["original", "version"]
+            | ["studio", "version"]
+            | ["original", "studio", "version"]
+            | ["full", "version"]
+            | ["clean", "version"]
+            | ["explicit", "version"]
+            | ["dance", "party", "version"]
+            | ["party", "version"]
+            | ["movie", "version"]
+            | ["film", "version"]
+            | ["tv", "version"]
+            | ["kids", "version"]
+            | ["children", "version"]
+            | ["childrens", "version"]
+            | ["album", "edit"]
+            | ["single", "edit"]
+            | ["original", "edit"]
+            | ["deluxe", "edition"]
+            | ["special", "edition"]
+            | ["anniversary", "edition"]
+            | ["expanded", "edition"]
+            | ["standard", "edition"]
+            | ["international", "edition"]
+            | ["international", "version"]
+            | ["הגרסה", "המלאה"]
+            | ["גרסה", "מלאה"]
+            | ["גרסת", "אלבום"]
+            | ["גרסת", "רדיו"]
+            | ["גרסה", "מקורית"]
+            | ["הגרסה", "המקורית"]
+            | ["полная", "версия"]
+            | ["альбомная", "версия"]
+            | ["радиоверсия"]
+            | ["оригинальная", "версия"]
+    ) {
+        return true;
+    }
+    // Performer-owned re-recording tag such as `(Taylor's Version)` when the
+    // possessive stem matches a token of the track's own artist credit.
+    if let [possessive, "version"] = refs.as_slice()
+        && let Some(stem) = possessive.strip_suffix('s')
+        && stem.chars().count() >= 3
+        && artist_words.iter().any(|w| w == stem)
+    {
+        return true;
+    }
+    false
+}
+
+/// Strip a single trailing allowlisted benign edition parenthetical such as
+/// `(Dance Party Version)` or `(Taylor's Version)` for artist-verified fallback
+/// matching after strict catalog/song-index lookups find no plain original.
+fn strip_benign_edition_parenthetical<'a>(raw: &'a str, artist_words: &[String]) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    let (open_ch, close_ch) = if trimmed.ends_with(')') {
+        ('(', ')')
+    } else if trimmed.ends_with(']') {
+        ('[', ']')
+    } else {
+        return None;
+    };
+    let open = trimmed.rfind(open_ch)?;
+    let head = trimmed[..open].trim();
+    let inner = trimmed[open + open_ch.len_utf8()..trimmed.len() - close_ch.len_utf8()].trim();
+    if head.is_empty() || inner.is_empty() || inner.contains([open_ch, close_ch]) {
+        return None;
+    }
+    let inner_words = words(inner);
+    if inner_words.iter().any(|w| version(w).is_some())
+        || !is_allowlisted_benign_edition(&inner_words, artist_words)
+    {
+        return None;
+    }
+    Some(head)
 }
 
 /// True when `candidate` introduces zero extra `version()` tags beyond `baseline`
@@ -294,61 +545,94 @@ fn titles_for<'a>(query: &'a [String], artist: &[String]) -> impl Iterator<Item 
         .filter(|title| !title.is_empty() && title.len() < query.len())
 }
 
-fn complete_pair(
+fn complete_pair_with_agreement(
     query: &[String],
     title: &[String],
     artist: &[String],
     require_link: bool,
-) -> Option<Match> {
+) -> Option<(Match, TitleAgreement)> {
     // INVARIANT: never use the same occurrence for both title and artist. Only
     // collapse a doubled single-word title after a complete artist match.
     if title.is_empty() || artist.is_empty() {
         return None;
     }
+    let mut best: Option<(Match, TitleAgreement)> = None;
     for requested in titles_for(query, artist) {
         let separated = requested.len() + artist.len() < query.len();
         if require_link && !separated {
             continue;
         }
-        if requested == title {
-            return Some(if separated {
-                Match::SeparatedPair
-            } else {
-                Match::ExactPair
-            });
-        }
-        if matches!((requested, title), ([a, b], [c]) | ([c], [a, b]) if a == b && b == c) {
-            return Some(Match::RepeatedTitle);
+        let candidate = if let Some(agreement) = title_agreement(requested, title) {
+            Some((
+                if separated {
+                    Match::SeparatedPair
+                } else {
+                    Match::ExactPair
+                },
+                agreement,
+            ))
+        } else if matches!((requested, title), ([a, b], [c]) | ([c], [a, b]) if a == b && b == c) {
+            Some((Match::RepeatedTitle, TitleAgreement::Exact))
+        } else {
+            None
+        };
+        if let Some((q, agr)) = candidate
+            && best.is_none_or(|(bq, bagr)| (q, agr) > (bq, bagr))
+        {
+            best = Some((q, agr));
         }
     }
-    None
+    best
 }
 
-fn fields(query: &[String], title: &[String], artist: &[String], require_link: bool) -> Match {
+fn fields_with_agreement(
+    query: &[String],
+    title: &[String],
+    artist: &[String],
+    require_link: bool,
+    allow_spoken_title: bool,
+) -> (Match, TitleAgreement) {
     if query.is_empty() || title.is_empty() {
-        return Match::Broad;
+        return (Match::Broad, TitleAgreement::Exact);
     }
-    if let Some(quality) = complete_pair(query, title, artist, require_link) {
-        return quality;
+    if let Some((quality, agreement)) =
+        complete_pair_with_agreement(query, title, artist, require_link)
+    {
+        return (quality, agreement);
     }
     // The artist field may contain multiple credits or a bilingual channel name.
-    if query.strip_prefix(title).is_some_and(|rest| {
+    let mut best_pair_agr: Option<TitleAgreement> = None;
+    for end in 1..query.len() {
+        let head = &query[..end];
+        let Some(agreement) = title_agreement(head, title) else {
+            continue;
+        };
+        let rest = &query[end..];
         let credit = after_link(rest);
-        (!require_link || credit.len() < rest.len()) && artist_matches(artist, credit)
-    }) || (!require_link
-        && query
-            .strip_suffix(title)
-            .is_some_and(|rest| artist_matches(artist, rest)))
-    {
-        Match::TitleAndArtist
-    } else if query == title {
-        Match::Title
+        if (!require_link || credit.len() < rest.len()) && artist_matches(artist, credit) {
+            best_pair_agr = Some(best_pair_agr.map_or(agreement, |prev| prev.max(agreement)));
+        }
+    }
+    if !require_link {
+        for start in 1..query.len() {
+            let tail = &query[start..];
+            if let Some(agreement) = title_agreement(tail, title)
+                && artist_matches(artist, &query[..start])
+            {
+                best_pair_agr = Some(best_pair_agr.map_or(agreement, |prev| prev.max(agreement)));
+            }
+        }
+    }
+    if let Some(agreement) = best_pair_agr {
+        (Match::TitleAndArtist, agreement)
+    } else if query == title || (allow_spoken_title && titles_agree(query, title)) {
+        (Match::Title, TitleAgreement::Exact)
     } else if query == artist {
-        Match::Artist
+        (Match::Artist, TitleAgreement::Exact)
     } else if artist_matches(artist, query) {
-        Match::ArtistPhrase
+        (Match::ArtistPhrase, TitleAgreement::Exact)
     } else {
-        Match::Broad
+        (Match::Broad, TitleAgreement::Exact)
     }
 }
 
@@ -609,57 +893,94 @@ pub(crate) fn unqualified_artist_name(credit: &str) -> Option<Vec<String>> {
 
 /// A label can upload "Artist — Title" under its own channel. Match the two
 /// explicit credits instead of treating the channel as the performer.
-fn embedded(query: &[String], raw: &str, requested: Option<&str>, require_link: bool) -> bool {
+fn embedded(
+    query: &[String],
+    raw: &str,
+    requested: Option<&str>,
+    require_link: bool,
+) -> Option<TitleAgreement> {
+    let mut best: Option<TitleAgreement> = None;
+    let mut record = |agr: TitleAgreement| {
+        best = Some(best.map_or(agr, |prev| prev.max(agr)));
+    };
     // Karaoke uploads can name the performer in parentheses instead.
     if let Some(label) = requested
         && let Some((main, credit)) = raw.split_once(['(', '['])
     {
         let credit = recording_words(&credit.to_lowercase().replace("originally performed by", ""));
         if let Some(artist) = strip_version(&credit, label)
-            && complete_pair(query, &words(main), aligned_credit(query, artist), require_link).is_some()
+            && let Some((_, agr)) = complete_pair_with_agreement(
+                query,
+                &words(main),
+                aligned_credit(query, artist),
+                require_link,
+            )
         {
-            return true;
+            record(agr);
         }
     }
-    let pair = |title: &[String], artist: &[String]| {
+    let pair = |title: &[String], artist: &[String]| -> Option<TitleAgreement> {
         let artist = aligned_credit(query, artist);
-        complete_pair(query, title, artist, require_link).is_some()
-            || requested
-                .and_then(|v| strip_version(title, v))
-                .is_some_and(|song| complete_pair(query, song, artist, require_link).is_some())
+        let direct = complete_pair_with_agreement(query, title, artist, require_link).map(|(_, a)| a);
+        let stripped = requested
+            .and_then(|v| strip_version(title, v))
+            .and_then(|song| complete_pair_with_agreement(query, song, artist, require_link))
+            .map(|(_, a)| a);
+        match (direct, stripped) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     };
-    SEPARATORS.iter().any(|sep| {
-        raw.split_once(sep).is_some_and(|(a, b)| {
+    for sep in SEPARATORS {
+        if let Some((a, b)) = raw.split_once(sep) {
             let a_title = title_words(&normalize_lyrics_text(a));
             let b_title = title_words(&normalize_lyrics_text(b));
             let a_artist = recording_words(a);
             let b_artist = recording_words(b);
-            pair(&a_title, &b_artist) || pair(&b_title, &a_artist)
-        })
-    })
+            if let Some(agr) = pair(&a_title, &b_artist) {
+                record(agr);
+            }
+            if let Some(agr) = pair(&b_title, &a_artist) {
+                record(agr);
+            }
+        }
+    }
+    best
 }
 
 /// Apply the same credit boundaries to literal and version-qualified requests.
+/// Returns `(match_quality, title_agreement)` so exact/normalized titles by the
+/// same artist always outrank plural-inflected variants.
 fn credit_match(
     query: &[String],
     title: &[String],
     artist: &[String],
     credits: &[Vec<String>],
     require_link: bool,
-) -> Match {
+    allow_spoken_title: bool,
+) -> (Match, TitleAgreement) {
+    let better = |cur: (Match, TitleAgreement), next: (Match, TitleAgreement)| {
+        if next > cur { next } else { cur }
+    };
     let aligned = aligned_credit(query, artist);
-    let mut evidence = fields(query, title, aligned, require_link);
+    let mut evidence = fields_with_agreement(query, title, aligned, require_link, allow_spoken_title);
     // An explicit co-credit counts as a performer. A substring of an
     // unrelated longer band name is never an alternate performer.
     for component in credits
         .iter()
         .filter(|name| *name != artist && !name.iter().any(|w| joiner(w)))
     {
-        evidence = evidence.max(fields(query, title, component, require_link).min(Match::TitleAndArtist));
+        let (q, agr) =
+            fields_with_agreement(query, title, component, require_link, allow_spoken_title);
+        evidence = better(evidence, (q.min(Match::TitleAndArtist), agr));
     }
     // Video titles sometimes repeat the channel credit without a dash.
-    if titles_for(title, artist).any(|song| complete_pair(query, song, aligned, require_link).is_some()) {
-        evidence = evidence.max(Match::EmbeddedCredits);
+    if let Some(agr) = titles_for(title, artist)
+        .filter_map(|song| complete_pair_with_agreement(query, song, aligned, require_link))
+        .map(|(_, agr)| agr)
+        .max()
+    {
+        evidence = better(evidence, (Match::EmbeddedCredits, agr));
     }
     evidence
 }
@@ -667,19 +988,39 @@ fn credit_match(
 /// Return suitable candidates in confidence order, preserving provider order on ties.
 /// Pins and durable history are not search results for an open-ended request.
 pub(super) fn ranked(query: &str, source: Source, tracks: Vec<MusicTrack>) -> Vec<MusicTrack> {
+    ranked_inner(query, source, tracks, false)
+}
+
+/// Strict variant used when earlier parallel stages (such as `Source::Songs`
+/// racing `Source::Catalog`) must not settle on a plural-inflected pair before
+/// the other index is checked for an exact title.
+pub(super) fn ranked_without_plural_pairs(
+    query: &str,
+    source: Source,
+    tracks: Vec<MusicTrack>,
+) -> Vec<MusicTrack> {
+    ranked_inner(query, source, tracks, true)
+}
+
+fn ranked_inner(
+    query: &str,
+    source: Source,
+    tracks: Vec<MusicTrack>,
+    reject_plural_pairs: bool,
+) -> Vec<MusicTrack> {
     if tracks.is_empty() && !matches!(source, Source::Catalog) {
         return tracks;
     }
     let raw = query.trim();
     let stripped = super::request::strip_song_wrappers(raw);
     if stripped != raw && !tracks.is_empty() {
-        let direct = ranked_pass(raw, source, tracks.clone(), false);
+        let direct = ranked_pass(raw, source, tracks.clone(), false, reject_plural_pairs);
         if !direct.is_empty() {
-            return ranked_pass(raw, source, tracks, true);
+            return ranked_pass(raw, source, tracks, true, reject_plural_pairs);
         }
-        return ranked_pass(stripped, source, tracks, true);
+        return ranked_pass(stripped, source, tracks, true, reject_plural_pairs);
     }
-    ranked_pass(raw, source, tracks, true)
+    ranked_pass(raw, source, tracks, true, reject_plural_pairs)
 }
 
 fn ranked_pass(
@@ -687,6 +1028,7 @@ fn ranked_pass(
     source: Source,
     tracks: Vec<MusicTrack>,
     emit_log: bool,
+    reject_plural_pairs: bool,
 ) -> Vec<MusicTrack> {
     // The cache keys fold case, but provider IDs do not. Some pins also use
     // their ID as a placeholder title, so never fall back to text for an ID.
@@ -789,7 +1131,7 @@ fn ranked_pass(
     for (index, track) in tracks.into_iter().enumerate() {
         if identifier {
             if raw == track.track_id || raw == track.play_uri {
-                matches.push((Match::Identifier, (false, index), track));
+                matches.push((Match::Identifier, (false, TitleAgreement::Exact, index), track));
             }
             continue;
         }
@@ -819,7 +1161,12 @@ fn ranked_pass(
         // rules out falling back to an arbitrary result for the entire batch.
         let aligned = aligned_credit(&query, &credit);
         let anchored = titles_for(&query, aligned).next().is_some();
-        open_ended &= !anchored && query != aligned && query != clean;
+        let title_hits_clean = if is_broad {
+            query == clean
+        } else {
+            titles_agree(&query, &clean)
+        };
+        open_ended &= !anchored && query != aligned && !title_hits_clean;
         // A single can repeat its title or artist as the album (even with edition tags),
         // provided the album adds zero recording-version tags beyond the title/credit.
         // A video can also repeat the channel name before the song.
@@ -877,16 +1224,30 @@ fn ranked_pass(
                     && query.strip_prefix(song.as_slice()) == Some(aligned)
             });
 
-        let score =
-            |q: &[String], song: &[String]| credit_match(q, song, &credit, &credits, require_pair);
-        let mut evidence = fields(&query, &title, &artist, require_pair).max(score(&query, &clean));
+        let allow_spoken_title = !is_broad;
+        let score = |q: &[String], song: &[String]| {
+            credit_match(q, song, &credit, &credits, require_pair, allow_spoken_title)
+        };
+        let better_hit = |cur: (Match, TitleAgreement), next: (Match, TitleAgreement)| {
+            if next > cur { next } else { cur }
+        };
+        let (mut evidence, mut title_agr) = better_hit(
+            fields_with_agreement(&query, &title, &artist, require_pair, allow_spoken_title),
+            score(&query, &clean),
+        );
         if let Some(wanted) = wanted_artist {
             if artist_matches(aligned_credit(wanted, &credit), wanted)
                 || credits.iter().any(|c| artist_matches(c, wanted))
             {
-                evidence = evidence.max(Match::Artist);
+                if Match::Artist > evidence {
+                    evidence = Match::Artist;
+                    title_agr = TitleAgreement::Exact;
+                }
             } else if literal_prep_title_and_artist {
-                evidence = evidence.max(Match::Title);
+                if Match::Title > evidence {
+                    evidence = Match::Title;
+                    title_agr = TitleAgreement::Exact;
+                }
             } else if linked_artist {
                 continue;
             }
@@ -899,40 +1260,54 @@ fn ranked_pass(
             && !query.iter().any(|word| artist_link(word))
             && !SEPARATORS.iter().any(|s| clean_title.contains(s))
             && contains_phrase(&clean, &query)
+            && Match::TitlePhrase > evidence
         {
-            evidence = evidence.max(Match::TitlePhrase);
+            evidence = Match::TitlePhrase;
+            title_agr = TitleAgreement::Exact;
         }
-        if embedded(&query, &track.title, None, require_pair) {
-            evidence = evidence.max(Match::EmbeddedCredits);
+        if let Some(agr) = embedded(&query, &track.title, None, require_pair)
+            && (Match::EmbeddedCredits, agr) > (evidence, title_agr)
+        {
+            evidence = Match::EmbeddedCredits;
+            title_agr = agr;
         }
         let mut matched_query = &query;
         if evidence == Match::Broad
             && !missing
             && offered.is_empty()
             && let Some(base) = &studio
-            && complete_pair(base, &clean, aligned_credit(base, &credit), require_pair)
-                .is_some_and(|hit| hit >= Match::ExactPair)
+            && let Some((hit, agr)) = complete_pair_with_agreement(
+                base,
+                &clean,
+                aligned_credit(base, &credit),
+                require_pair,
+            )
+            && hit >= Match::ExactPair
         {
             matched_query = base;
             evidence = Match::StudioPair;
+            title_agr = agr;
         }
         if let Some((ref base, label)) = requested
             && !missing
         {
             let mut quality = score(base, &clean);
             if let Some(song) = strip_version(&clean, label) {
-                quality = quality.max(score(base, song));
+                quality = better_hit(quality, score(base, song));
             }
-            if embedded(base, &track.title, Some(label), require_pair) {
-                quality = quality.max(Match::EmbeddedCredits);
+            if let Some(agr) = embedded(base, &track.title, Some(label), require_pair) {
+                quality = better_hit(quality, (Match::EmbeddedCredits, agr));
             }
-            if quality >= evidence {
+            if quality.0 >= evidence {
                 matched_query = base;
             }
-            if quality > evidence {
+            if quality > (evidence, title_agr) {
                 // A requested recording may repeat its label in several fields.
-                offered.retain(|v| *v != label);
-                evidence = quality;
+                if quality.0 > evidence {
+                    offered.retain(|v| *v != label);
+                }
+                evidence = quality.0;
+                title_agr = quality.1;
             }
         }
         if (single_literal && version_tag(raw) != version_tag(&track.title))
@@ -951,6 +1326,13 @@ fn ranked_pass(
                 continue;
             }
             evidence = Match::Title;
+            title_agr = TitleAgreement::Exact;
+        }
+        if (reject_plural_pairs || matches!(source, Source::Pinned))
+            && evidence > Match::Title
+            && title_agr == TitleAgreement::Plural
+        {
+            continue;
         }
 
         let quality = match evidence {
@@ -1021,7 +1403,7 @@ fn ranked_pass(
             *first = Some(pair);
         }
         let rewritten = matched_credit != credit && quality != Match::StudioPair;
-        matches.push((quality, (rewritten, index), track));
+        matches.push((quality, (rewritten, title_agr, index), track));
     }
     // Only a stronger, explicitly separated match may resolve conflicting
     // assignments of the same words to different songs and performers.
@@ -1034,7 +1416,23 @@ fn ranked_pass(
             && conflict.is_none_or(|level| *quality > level)
             && !(linked && *quality == Match::Title)
     });
-    matches.sort_by_key(|(quality, (rewritten, _), _)| (Reverse(*quality), *rewritten));
+    matches.sort_by_key(|(quality, (rewritten, title_agr, _), _)| {
+        // Artist-matched pairs order Exact < Normalized < Plural (including
+        // collaborations); unpaired `Match::Title` stays in group 4 so provider
+        // organic Rank #0 wins on title-only requests.
+        let group = if *quality == Match::Identifier {
+            0u8
+        } else if *quality > Match::Title {
+            match *title_agr {
+                TitleAgreement::Exact => 1,
+                TitleAgreement::Normalized => 2,
+                TitleAgreement::Plural => 3,
+            }
+        } else {
+            4
+        };
+        (group, Reverse(*quality), *rewritten)
+    });
     if emit_log {
         let source = match source {
             Source::Catalog => "catalog",
@@ -1053,9 +1451,9 @@ fn ranked_pass(
             first_artist_hits = first_artist_hits,
             rejected_variants = variants,
             conflicting_credits = conflict.is_some(),
-            matched_spoken_credit = matches.first().is_some_and(|(_, (rewritten, _), _)| *rewritten),
+            matched_spoken_credit = matches.first().is_some_and(|(_, (rewritten, _, _), _)| *rewritten),
             accepted = matches.len(),
-            selected_rank = matches.first().map_or(0, |(_, (_, index), _)| index + 1);
+            selected_rank = matches.first().map_or(0, |(_, (_, _, index), _)| index + 1);
             "Evaluated music candidates"
         );
     }
@@ -1066,15 +1464,8 @@ fn without_articles(words: &[String]) -> Vec<&str> {
     words
         .iter()
         .map(String::as_str)
-        .filter(|w| !matches!(*w, "the" | "a" | "an"))
+        .filter(|w| !is_english_article(w))
         .collect()
-}
-
-/// Catalogues list "Wheels on the Bus" for "The Wheels on the Bus", and people say "a" for "the".
-/// Two remaining words keep "The Night" apart from "Night".
-fn same_title(asked: &[String], listed: &[String]) -> bool {
-    let core = without_articles(asked);
-    asked == listed || (core.len() >= 2 && core == without_articles(listed))
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -1103,30 +1494,70 @@ fn near_name(heard: &[String], credit: &[String]) -> bool {
                 && edit_distance(&a, &b) <= a_len.max(b_len) * percent / 100))
 }
 
-/// Last resort for a named song, after every strict match has failed.
-///
-/// WHY: on 2026-12-23 Kitchen refused a nursery rhyme twice. Every result had the right title and
-/// one performer, whose name speech recognition had bent by three letters.
-///
-/// INVARIANT: the whole title must agree, no unrequested version may play, and every result that
-/// qualifies must credit the same performer. This never chooses between two artists.
-pub(super) fn misheard(raw: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
-    let raw = super::request::strip_song_wrappers(raw.trim());
-    let whole = title_words(raw);
-    if whole.iter().any(|w| version(w).is_some()) {
+/// Fallback for artist-verified allowlisted benign editions such as
+/// `(Dance Party Version)` or `(Taylor's Version)` ONLY after every strict
+/// plain-title stage (`Prefetch`, `Memory`, `Pinned`, `Songs`, `Catalog`,
+/// `misheard_article_plain`) returned no match. Never runs on title-only queries,
+/// version requests, original/studio wrapper requests, or conflicting credits.
+pub(super) fn edition_fallback(raw: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
+    let raw_trimmed = raw.trim();
+    if super::request::requests_original_recording(raw_trimmed)
+        || studio_base(&title_words(raw_trimmed)).is_some()
+    {
         return None;
     }
-    let (title, _link, performer) = super::requested_pair(raw)?;
-    let (title, performer) = (title_words(title), recording_words(performer));
-    let shared = |credit: &[String]| credit.iter().any(|w| joiner(w) || w.starts_with('ו'));
-    let mut found: Option<(MusicTrack, Vec<String>)> = None;
-    for track in tracks {
-        let (listed, credit) = if is_youtube_provider(track.provider_kind) {
+    let raw = super::request::strip_song_wrappers(raw_trimmed);
+    if raw.is_empty() || tracks.is_empty() {
+        return None;
+    }
+    let separated = SEPARATORS
+        .iter()
+        .find_map(|sep| raw.split_once(sep))
+        .map(|(artist, title)| (recording_words(artist), title_words(title)))
+        .filter(|(a, t)| !a.is_empty() && !t.is_empty());
+    let credit_parts = separated
+        .is_none()
+        .then(|| super::request::split_credit_parts(raw))
+        .flatten();
+    let query = if let Some((artist, title)) = &separated {
+        [title.as_slice(), &["by".to_string()], artist.as_slice()].concat()
+    } else if let Some((title_part, raw_conn, canonical, artist_part)) = credit_parts
+        && !(canonical == " by " && super::request::is_literal_by_phrase(title_part, artist_part))
+    {
+        [
+            title_words(title_part),
+            words(raw_conn),
+            recording_words(artist_part),
+        ]
+        .concat()
+    } else {
+        title_words(raw)
+    };
+    if query.iter().any(|w| version(w).is_some()) || artist_request(&query).is_some() {
+        return None;
+    }
+    let has_credit_comma = credit_parts.is_some_and(|(t, raw_conn, canonical, a)| {
+        (t.contains(',') || a.contains(','))
+            && !super::request::is_generic_or_non_music_title(t)
+            && !(canonical == " by "
+                && (super::request::is_non_artist_by_target(a)
+                    || (raw_conn == " by " && super::request::is_literal_by_phrase(t, a))))
+    });
+    let require_pair = separated.is_some()
+        || (has_artist_link(&query) && (has_credit_comma || super::requested_pair(raw).is_some()));
+
+    let mut first_pair: Option<Vec<String>> = None;
+    let mut first_separated: Option<Vec<String>> = None;
+    let mut conflict: Option<Match> = None;
+    let mut candidates: Vec<(Match, bool, TitleAgreement, usize, MusicTrack)> = Vec::new();
+    for (index, track) in tracks.into_iter().enumerate() {
+        let (clean_title, clean_artist) = if is_youtube_provider(track.provider_kind) {
             clean_youtube_track_metadata(&track.title, &track.artist)
         } else {
             (normalize_lyrics_text(&track.title), track.artist.clone())
         };
-        let (listed, credit) = (title_words(&listed), recording_words(&credit));
+        let artist_raw = recording_words(&track.artist);
+        let credit = recording_words(&clean_artist);
         let other_version = [
             track.title.as_str(),
             track.artist.as_str(),
@@ -1137,19 +1568,185 @@ pub(super) fn misheard(raw: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack>
         if other_version {
             continue;
         }
-        if !shared(&performer)
-            && !shared(&credit)
-            && same_title(&title, &listed)
-            && near_name(&performer, &credit)
-        {
+        let lead = clean_artist
+            .split_once(" × ")
+            .map_or(clean_artist.as_str(), |(a, _)| a);
+        let credits = crate::lyrics::split_raw_artists(lead)
+            .iter()
+            .map(|name| words(name))
+            .collect::<Vec<_>>();
+        let aligned = aligned_credit(&query, &credit);
+
+        // Observe plain-title credit splits too so an edition row cannot bypass
+        // a credit-boundary conflict that caused strict `ranked` to refuse.
+        let plain_clean = title_words(&clean_title);
+        let plain_hit = fields_with_agreement(&query, &plain_clean, &artist_raw, require_pair, false)
+            .max(credit_match(&query, &plain_clean, &credit, &credits, require_pair, false));
+        if plain_hit.0 >= Match::ExactPair {
+            let slot = if plain_hit.0 == Match::ExactPair {
+                &mut first_pair
+            } else {
+                &mut first_separated
+            };
+            let matched = aligned.to_vec();
+            if slot.as_ref().is_some_and(|other| other != &matched) {
+                conflict = conflict.max(Some(plain_hit.0));
+            }
+            *slot = Some(matched);
+        }
+
+        let edition_source = if is_youtube_provider(track.provider_kind) {
+            clean_title.as_str()
+        } else {
+            track.title.as_str()
+        };
+        let Some(base_raw) = strip_benign_edition_parenthetical(edition_source, &credit) else {
+            continue;
+        };
+        let base = if is_youtube_provider(track.provider_kind) {
+            title_words(base_raw)
+        } else {
+            title_words(&normalize_lyrics_text(base_raw))
+        };
+        let raw_hit = fields_with_agreement(&query, &base, &artist_raw, require_pair, false);
+        let clean_hit = credit_match(&query, &base, &credit, &credits, require_pair, false);
+        let (quality, agr) = if clean_hit > raw_hit { clean_hit } else { raw_hit };
+        if quality < Match::TitleAndArtist || (require_pair && quality == Match::ExactPair) {
+            continue;
+        }
+        if quality >= Match::ExactPair {
+            let slot = if quality == Match::ExactPair {
+                &mut first_pair
+            } else {
+                &mut first_separated
+            };
+            let matched = aligned.to_vec();
+            if slot.as_ref().is_some_and(|other| other != &matched) {
+                conflict = conflict.max(Some(quality));
+            }
+            *slot = Some(matched);
+        }
+        let rewritten = aligned != credit;
+        candidates.push((quality, rewritten, agr, index, track));
+    }
+    candidates.retain(|(quality, _, _, _, _)| conflict.is_none_or(|level| *quality > level));
+    candidates.sort_by_key(|(quality, rewritten, agr, index, _)| {
+        (Reverse(*agr), Reverse(*quality), *rewritten, *index)
+    });
+    let track = candidates.into_iter().next().map(|(_, _, _, _, track)| track)?;
+    log::info!(event = "music_selection_recovered", reason = "benign_edition_parenthetical";
+        "Accepted an allowlisted edition recording after no plain studio title matched");
+    Some(track)
+}
+
+/// Narrow zero-edit article-normalized performer match (e.g. `"Coastline"` vs
+/// `"The Coastline"`) for plain titles only. Runs before `edition_fallback` so
+/// an article-prefixed performer's plain original still beats an edition without
+/// ever letting a fuzzy sound-alike artist preempt the exact requested artist's
+/// allowlisted studio edition.
+pub(super) fn misheard_article_plain(raw: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
+    misheard_inner(raw, tracks, false, true)
+}
+
+/// Last resort for a named song, after every strict match has failed.
+///
+/// WHY: on 2026-12-23 Kitchen refused a nursery rhyme twice. Every result had the right title and
+/// one performer, whose name speech recognition had bent by three letters.
+///
+/// INVARIANT: the whole title must agree, no unrequested version may play, and every result that
+/// qualifies must credit the same performer. This never chooses between two artists.
+pub(super) fn misheard(raw: &str, tracks: Vec<MusicTrack>) -> Option<MusicTrack> {
+    misheard_inner(raw, tracks, true, false)
+}
+
+fn misheard_inner(
+    raw: &str,
+    tracks: Vec<MusicTrack>,
+    allow_edition: bool,
+    exact_credit_only: bool,
+) -> Option<MusicTrack> {
+    let raw_trimmed = raw.trim();
+    let allow_edition = allow_edition
+        && !super::request::requests_original_recording(raw_trimmed)
+        && studio_base(&title_words(raw_trimmed)).is_none();
+    let raw = super::request::strip_song_wrappers(raw_trimmed);
+    let whole = title_words(raw);
+    if whole.iter().any(|w| version(w).is_some()) {
+        return None;
+    }
+    let (title, _link, performer) = super::requested_pair(raw)?;
+    let (title, performer) = (title_words(title), recording_words(performer));
+    let shared = |credit: &[String]| credit.iter().any(|w| joiner(w) || w.starts_with('ו'));
+    let performer_core = without_articles(&performer).concat();
+    // Lower tier wins for the same performer:
+    // 0 = exact plain title, 1 = normalized plain, 2 = plural plain,
+    // 3 = exact edition, 4 = normalized edition, 5 = plural edition.
+    let mut found: Option<(MusicTrack, Vec<String>, u8)> = None;
+    for track in tracks {
+        let (listed_raw, credit) = if is_youtube_provider(track.provider_kind) {
+            clean_youtube_track_metadata(&track.title, &track.artist)
+        } else {
+            (normalize_lyrics_text(&track.title), track.artist.clone())
+        };
+        let listed = title_words(&listed_raw);
+        let credit = recording_words(&credit);
+        let other_version = [
+            track.title.as_str(),
+            track.artist.as_str(),
+            track.album.as_deref().unwrap_or(""),
+        ]
+        .iter()
+        .any(|field| words(field).iter().any(|w| version(w).is_some()));
+        if other_version {
+            continue;
+        }
+        let tier = if let Some(agr) = title_agreement(&title, &listed) {
+            Some(match agr {
+                TitleAgreement::Exact => 0u8,
+                TitleAgreement::Normalized => 1,
+                TitleAgreement::Plural => 2,
+            })
+        } else if allow_edition {
+            let edition_source = if is_youtube_provider(track.provider_kind) {
+                listed_raw.as_str()
+            } else {
+                track.title.as_str()
+            };
+            strip_benign_edition_parenthetical(edition_source, &credit).and_then(|base_raw| {
+                let base = if is_youtube_provider(track.provider_kind) {
+                    title_words(base_raw)
+                } else {
+                    title_words(&normalize_lyrics_text(base_raw))
+                };
+                title_agreement(&title, &base).map(|agr| match agr {
+                    TitleAgreement::Exact => 3u8,
+                    TitleAgreement::Normalized => 4,
+                    TitleAgreement::Plural => 5,
+                })
+            })
+        } else {
+            None
+        };
+        let Some(tier) = tier else {
+            continue;
+        };
+        let performer_ok = if exact_credit_only {
+            !performer_core.is_empty() && performer_core == without_articles(&credit).concat()
+        } else {
+            near_name(&performer, &credit)
+        };
+        if !shared(&performer) && !shared(&credit) && performer_ok {
             match &found {
-                Some((_, first)) if *first != credit => return None,
+                Some((_, first, _)) if *first != credit => return None,
+                Some((_, _, prev_tier)) if tier < *prev_tier => {
+                    found = Some((track, credit, tier));
+                }
                 Some(_) => {}
-                None => found = Some((track, credit)),
+                None => found = Some((track, credit, tier)),
             }
         }
     }
-    let track = found.map(|(track, _)| track)?;
+    let track = found.map(|(track, _, _)| track)?;
     log::info!(event = "music_selection_recovered", reason = "performer_misheard";
         "Accepted a recording the literal rules refused");
     Some(track)
@@ -1274,9 +1871,15 @@ mod tests {
     #[test]
     fn a_misheard_performer_or_article_no_longer_refuses_the_only_matching_song() {
         let right = song("Beacon on the Bay", "Coastline");
+        // Multi-word article variation with exact artist now resolves directly in `ranked`.
         for query in [
             "The Beacon on the Bay by Coastline",
             "Beacon on a Bay by Coastline",
+        ] {
+            assert_eq!(pick(query, vec![right.clone()]), Some(right.clone()), "ranked: {query}");
+        }
+        // Misheard or article-prefixed performer still requires the narrow `misheard` fallback.
+        for query in [
             "The Beacon on the Bay by Costalinen",
             "the song The Beacon on the Bay by The Coastline",
         ] {
@@ -2414,5 +3017,312 @@ mod tests {
                 "{bad_album}"
             );
         }
+    }
+
+    #[test]
+    fn spoken_title_equivalences_preserve_organic_rank_and_reject_variant_or_single_word_drift() {
+        // 1. Medial "n" <-> "and" ("Bright N Clear" / "Rock 'n' Roll") without corrupting
+        // artist names containing "N'" or karaoke embedded-credit lookups.
+        let medial = song("Bright N Clear", "Mira Vale");
+        let medial_quote = song("Bright 'N' Clear", "Mira Vale");
+        let medial_karaoke = song("Bright N Clear (Karaoke)", "Mira Vale");
+        assert_only_recording("Bright and Clear by Mira Vale", &medial, &medial_karaoke);
+        assert_only_recording("Bright and Clear by Mira Vale", &medial_quote, &medial_karaoke);
+        assert_eq!(
+            pick("Rock and Roll by Mira Vale", vec![song("Rock 'n' Roll", "Mira Vale")]),
+            Some(song("Rock 'n' Roll", "Mira Vale"))
+        );
+        let gnr = song("Paradise City", "Guns N' Roses");
+        assert_eq!(pick("Guns N' Roses", vec![gnr.clone()]), Some(gnr.clone()));
+        assert_eq!(
+            pick("Paradise City Guns N' Roses", vec![gnr.clone()]),
+            Some(gnr.clone())
+        );
+        assert_eq!(
+            pick("Guns N' Roses songs", vec![song("Other", "Other Band"), gnr.clone()]),
+            Some(gnr)
+        );
+        let snp = song("Push It", "Salt-N-Pepa");
+        assert_eq!(pick("Salt-N-Pepa Push It", vec![snp.clone()]), Some(snp));
+        let embedded_karaoke = song(
+            "Bright N Clear (Originally Performed by Mira Vale) [Karaoke Version]",
+            "Sun Karaoke",
+        );
+        assert_eq!(
+            pick("Bright N Clear by Mira Vale karaoke", vec![embedded_karaoke.clone()]),
+            Some(embedded_karaoke)
+        );
+        // Leading/terminal "n" is never rewritten to "and", and "and" is never dropped.
+        assert!(pick("Plan and by Mira Vale", vec![song("Plan N", "Mira Vale")]).is_none());
+        assert!(pick("and Sync by Mira Vale", vec![song("N Sync", "Mira Vale")]).is_none());
+        assert!(pick("Fire and Rain by Mira Vale", vec![song("Fire Rain", "Mira Vale")]).is_none());
+
+        // 2. Multi-word English singular/plural, leading articles, and small cardinals tie at
+        // Match::Title so provider organic Rank #0 canonical recordings beat obscure literal covers,
+        // while exact titles still win when a performer is specified.
+        let canonical_plural = song("Little Meadow Ponies", "Canonical Studio Band");
+        let obscure_singular = song("Little Meadow Pony", "Obscure Cover Act");
+        assert_eq!(
+            pick(
+                "Little Meadow Pony",
+                vec![canonical_plural.clone(), obscure_singular.clone()]
+            ),
+            Some(canonical_plural.clone())
+        );
+        let summer_nights = song("Summer Nights", "Coastline");
+        let summer_night = song("Summer Night", "Coastline");
+        assert_eq!(
+            pick(
+                "Summer Night by Coastline",
+                vec![summer_nights, summer_night.clone()]
+            ),
+            Some(summer_night)
+        );
+        let the_harbor = song("The Harbor Light", "Coastline");
+        let a_harbor = song("A Harbor Light", "Coastline");
+        assert_eq!(
+            pick("A Harbor Light by Coastline", vec![the_harbor, a_harbor.clone()]),
+            Some(a_harbor)
+        );
+        let the_beatles = song("Here Comes the Sun", "The Beatles");
+        let beatles = song("Here Comes the Sun", "Beatles");
+        assert_eq!(
+            pick(
+                "Here Comes the Sun The Beatles",
+                vec![beatles, the_beatles.clone()]
+            ),
+            Some(the_beatles)
+        );
+
+        let canonical_no_article = song("Lanterns on the Hill", "Coastline");
+        let obscure_with_article = song("The Lanterns on the Hill", "Random Channel");
+        assert_eq!(
+            pick(
+                "The Lanterns on the Hill",
+                vec![canonical_no_article.clone(), obscure_with_article]
+            ),
+            Some(canonical_no_article.clone())
+        );
+        assert_eq!(
+            ranked(
+                "The Lanterns on the Hill by Coastline",
+                Source::Memory,
+                vec![canonical_no_article.clone()]
+            ),
+            vec![canonical_no_article]
+        );
+
+        let canonical_digit = song("5 Little River Otters", "Coastline");
+        let obscure_word = song("Five Little River Otters", "Random Channel");
+        assert_eq!(
+            pick(
+                "Five Little River Otters",
+                vec![canonical_digit.clone(), obscure_word]
+            ),
+            Some(canonical_digit)
+        );
+        assert_eq!(
+            pick("Nine to Five by Mira Vale", vec![song("9 to 5", "Mira Vale")]),
+            Some(song("9 to 5", "Mira Vale"))
+        );
+        assert_eq!(
+            pick(
+                "The Lanterns on the Hill by Coastline",
+                vec![song("Lanterns on the Hill", "CoastlineVEVO")]
+            ),
+            Some(song("Lanterns on the Hill", "CoastlineVEVO"))
+        );
+        // Broad genre queries must not be hijacked or emptied by plural-folded track titles.
+        let calm = song("Soft Guitar", "Calm Trio");
+        assert_eq!(
+            pick("chill beats", vec![calm.clone(), song("Chill Beat", "Random Act")]),
+            Some(calm.clone())
+        );
+        assert_eq!(
+            pick("love songs", vec![song("Love Song", "Random Act")]),
+            Some(song("Love Song", "Random Act"))
+        );
+        // Collaborations with an exact title beat a solo plural variant, and pinned plural
+        // tracks never preempt a live exact-title search.
+        let collab_exact = song("Summer Night", "Coastline & Mira Vale");
+        assert_eq!(
+            pick(
+                "Summer Night by Coastline",
+                vec![song("Summer Nights", "Coastline"), collab_exact.clone()]
+            ),
+            Some(collab_exact)
+        );
+        assert!(
+            ranked(
+                "Summer Night by Coastline",
+                Source::Pinned,
+                vec![
+                    song("Summer Nights", "Coastline"),
+                    song("Coastline - Summer Nights", "Silver Label"),
+                    song("Coastline Summer Nights", "Coastline"),
+                ]
+            )
+            .is_empty()
+        );
+        // Normalized exact-noun titles outrank plural-inflected titles (including embedded uploads).
+        assert_eq!(
+            pick(
+                "The Summer Night by Coastline",
+                vec![
+                    song("Coastline - Summer Nights", "Silver Label"),
+                    song("Summer Nights", "Coastline"),
+                    song("Summer Night", "Coastline"),
+                ]
+            ),
+            Some(song("Summer Night", "Coastline"))
+        );
+        assert_eq!(
+            edition_fallback(
+                "The Summer Night by Coastline",
+                vec![
+                    song("Summer Nights (Dance Party Version)", "Coastline"),
+                    song("Summer Night (Dance Party Version)", "Coastline"),
+                ]
+            ),
+            Some(song("Summer Night (Dance Party Version)", "Coastline"))
+        );
+        // Misheard prefers exact plain over plural plain and plain over edition.
+        assert_eq!(
+            misheard(
+                "Summer Night by Costalinen",
+                vec![
+                    song("Summer Nights", "Coastline"),
+                    song("Summer Night", "Coastline")
+                ]
+            ),
+            Some(song("Summer Night", "Coastline"))
+        );
+        // Requesting the original/studio version refuses re-recording editions in both
+        // `edition_fallback` and `misheard`, and conflicting credits block `edition_fallback`.
+        let rerecording = song("Starlight Story (Mira's Version)", "Mira Vale");
+        assert!(
+            edition_fallback(
+                "the original version of Starlight Story by Mira Vale",
+                vec![rerecording.clone()]
+            )
+            .is_none()
+        );
+        assert!(
+            misheard(
+                "the original version of Starlight Story by Miras Vale",
+                vec![rerecording]
+            )
+            .is_none()
+        );
+        assert!(
+            edition_fallback(
+                "Harbor Light Silver Valley",
+                vec![
+                    song("Harbor", "Light Silver Valley"),
+                    song("Harbor Light (Dance Party Version)", "Silver Valley"),
+                ]
+            )
+            .is_none()
+        );
+        // Edition recovery also works on non-YouTube providers (Spotify / Apple Music).
+        let mut spotify_edition = song("Starlight Story (Mira's Version)", "Mira Vale");
+        spotify_edition.provider_kind = MusicProviderKind::Spotify;
+        assert_eq!(
+            edition_fallback("Starlight Story by Mira Vale", vec![spotify_edition.clone()]),
+            Some(spotify_edition)
+        );
+
+        // Single-core-word titles stay strictly exact (no plural, cardinal, or article folding),
+        // pronouns never inflect ("I'm Your" != "I'm Yours"), and trailing articles never leak
+        // from an adjacent artist name like "The Band".
+        for (query, title, artist) in [
+            ("Lantern by Mira Vale", "Lanterns", "Mira Vale"),
+            ("One by Mira Vale", "1", "Mira Vale"),
+            ("The Night by Mira Vale", "Night", "Mira Vale"),
+            ("I'm Yours", "I'm Your", "Mira Vale"),
+            ("Little Meadow Pony", "Little Meadows Ponies", "Mira Vale"),
+            ("Lanterns on the Hill The Band", "Lanterns on the Hill", "Band"),
+        ] {
+            assert!(pick(query, vec![song(title, artist)]).is_none(), "{query} / {title}");
+        }
+
+        // 3. Strict `ranked` never accepts edition parentheticals (so earlier stages cannot
+        // displace a plain original in another stage); `edition_fallback` accepts ONLY
+        // allowlisted artist-verified benign editions and rejects variants, arrangements,
+        // non-owner possessives, and title-only lookups.
+        let edition = song("Little Meadow Ponies (Dance Party Version)", "Coastline");
+        let plain = song("Little Meadow Ponies", "Coastline");
+        assert!(pick("Little Meadow Pony, by Coastline", vec![edition.clone()]).is_none());
+        assert_eq!(
+            pick(
+                "Little Meadow Pony, by Coastline",
+                vec![edition.clone(), plain.clone()]
+            ),
+            Some(plain.clone())
+        );
+        assert_eq!(
+            edition_fallback("Little Meadow Pony, by Coastline", vec![edition.clone()]),
+            Some(edition.clone())
+        );
+        assert_eq!(
+            edition_fallback(
+                "Starlight Story by Mira Vale",
+                vec![song("Starlight Story (Mira's Version)", "Mira Vale")]
+            ),
+            Some(song("Starlight Story (Mira's Version)", "Mira Vale"))
+        );
+        // Non-owner possessive and title-only lookups stay rejected.
+        assert!(
+            edition_fallback(
+                "Starlight Story by Coastline",
+                vec![song("Starlight Story (Mira's Version)", "Coastline")]
+            )
+            .is_none()
+        );
+        assert!(edition_fallback("Little Meadow Pony", vec![edition.clone()]).is_none());
+        // Recording variants, genre/instrument arrangements, localized instrumentals, and parts stay rejected.
+        for rejected in [
+            "Little Meadow Ponies (Karaoke Version)",
+            "Little Meadow Ponies (Live Version)",
+            "Little Meadow Ponies (Acoustic Version)",
+            "Little Meadow Ponies (Remix Version)",
+            "Little Meadow Ponies (Lo-Fi Version)",
+            "Little Meadow Ponies (8-Bit Version)",
+            "Little Meadow Ponies (Violin Version)",
+            "Little Meadow Ponies (Orchestra Version)",
+            "Little Meadow Ponies (Music Box Version)",
+            "Little Meadow Ponies (Stripped Version)",
+            "Little Meadow Ponies (Hip-Hop Version)",
+            "Little Meadow Ponies (Phonk Edit)",
+            "Little Meadow Ponies (Инструментальная версия)",
+            "Little Meadow Ponies (Ускоренная версия)",
+            "Little Meadow Ponies (גרסה אינסטרומנטלית)",
+            "Little Meadow Ponies (Piano Version)",
+            "Little Meadow Ponies (Lullaby Version)",
+            "Little Meadow Ponies (Dubstep Version)",
+            "Little Meadow Ponies (Extended Version)",
+            "Little Meadow Ponies (Demo Version)",
+            "Little Meadow Ponies (Dubstep)",
+            "Little Meadow Ponies (Part 2)",
+            "Other Meadow Ponies (Dance Party Version)",
+        ] {
+            assert!(
+                edition_fallback(
+                    "Little Meadow Pony by Coastline",
+                    vec![song(rejected, "Coastline")]
+                )
+                .is_none(),
+                "must reject {rejected}"
+            );
+        }
+        // Misheard artist recovery handles plural + allowlisted edition and prefers plain over edition.
+        assert_eq!(
+            misheard("Little Meadow Pony by Costalinen", vec![edition.clone()]),
+            Some(edition.clone())
+        );
+        assert_eq!(
+            misheard("Little Meadow Pony by Costalinen", vec![edition, plain.clone()]),
+            Some(plain)
+        );
     }
 }

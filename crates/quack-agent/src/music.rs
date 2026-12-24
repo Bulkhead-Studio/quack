@@ -3732,9 +3732,13 @@ impl MusicService {
             match tokio::time::timeout(remaining.min(SONG_INDEX_LIMIT), lookup).await {
                 Ok(Ok(rows)) => {
                     let rows = self.filter_provider_tracks(provider, rows);
-                    let hit = selection::ranked(original, Source::Songs, rows.clone())
-                        .into_iter()
-                        .next();
+                    let hit = selection::ranked_without_plural_pairs(
+                        original,
+                        Source::Songs,
+                        rows.clone(),
+                    )
+                    .into_iter()
+                    .next();
                     (if hit.is_some() { "matched" } else { "no_match" }, hit, rows)
                 }
                 Ok(Err(_)) => ("unavailable", None, Vec::new()),
@@ -5491,7 +5495,11 @@ impl MusicService {
                 return;
             };
             tracks.retain(|t| self.is_track_allowed_by_policy(t));
-            selection::ranked(trimmed, Source::Prefetch, tracks)
+            if provider.has_song_index() && selection::can_search_songs(trimmed) {
+                selection::ranked_without_plural_pairs(trimmed, Source::Prefetch, tracks)
+            } else {
+                selection::ranked(trimmed, Source::Prefetch, tracks)
+            }
         };
         if tracks.is_empty() {
             return;
@@ -5915,11 +5923,22 @@ impl MusicService {
                 }
                 // Earlier stages stay strict, so a cache or a partial result can never settle
                 // for less than what the full search would find.
-                if let Some(track) = select_catalog_recording(query, tracks.clone()) {
+                if let Some(track) =
+                    selection::ranked_without_plural_pairs(query, Source::Catalog, tracks.clone())
+                        .into_iter()
+                        .next()
+                {
                     track
                 } else {
-                    tracks.extend(song_rows);
-                    selection::misheard(query, tracks).ok_or(MusicError::NoConfidentMatch)?
+                    let mut combined = song_rows;
+                    combined.extend(tracks);
+                    selection::ranked(query, Source::Songs, combined.clone())
+                        .into_iter()
+                        .next()
+                        .or_else(|| selection::misheard_article_plain(query, combined.clone()))
+                        .or_else(|| selection::edition_fallback(query, combined.clone()))
+                        .or_else(|| selection::misheard(query, combined))
+                        .ok_or(MusicError::NoConfidentMatch)?
                 }
             }
         } else {
@@ -5957,7 +5976,18 @@ impl MusicService {
             }
             match recent {
                 None => {
-                    if let Some(track) = select_catalog_recording(query, tracks.clone()) {
+                    let catalog_hit = if targeted && !superseded() {
+                        selection::ranked_without_plural_pairs(
+                            query,
+                            Source::Catalog,
+                            tracks.clone(),
+                        )
+                        .into_iter()
+                        .next()
+                    } else {
+                        select_catalog_recording(query, tracks.clone())
+                    };
+                    if let Some(track) = catalog_hit {
                         track
                     } else if targeted && !superseded() {
                         let (hit, song_rows) = self
@@ -5966,12 +5996,23 @@ impl MusicService {
                         if let Some(track) = hit {
                             track
                         } else {
-                            tracks.extend(song_rows);
-                            selection::misheard(query, tracks)
+                            let mut combined = song_rows;
+                            combined.extend(tracks);
+                            selection::ranked(query, Source::Songs, combined.clone())
+                                .into_iter()
+                                .next()
+                                .or_else(|| {
+                                    selection::misheard_article_plain(query, combined.clone())
+                                })
+                                .or_else(|| selection::edition_fallback(query, combined.clone()))
+                                .or_else(|| selection::misheard(query, combined))
                                 .ok_or(MusicError::NoConfidentMatch)?
                         }
                     } else {
-                        selection::misheard(query, tracks).ok_or(MusicError::NoConfidentMatch)?
+                        selection::misheard_article_plain(query, tracks.clone())
+                            .or_else(|| selection::edition_fallback(query, tracks.clone()))
+                            .or_else(|| selection::misheard(query, tracks))
+                            .ok_or(MusicError::NoConfidentMatch)?
                     }
                 }
                 Some(recent) => tracks
@@ -13736,5 +13777,239 @@ mod tests {
         })
         .await
         .expect("aborting prefetch_search must cancel in-flight resolve_audio_stream");
+    }
+
+    #[tokio::test]
+    async fn edition_fallback_never_beats_a_plain_original_across_songs_and_catalog_stages() {
+        struct SplitIndexProvider {
+            songs: Vec<MusicTrack>,
+            catalog: Vec<MusicTrack>,
+        }
+
+        #[async_trait]
+        impl MusicProvider for SplitIndexProvider {
+            fn id(&self) -> &str {
+                "youtube_music"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::YouTubeMusic
+            }
+            fn display_name(&self) -> &str {
+                "YouTube Music"
+            }
+            fn priority(&self) -> u8 {
+                10
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities::default()
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "test".into(),
+                    service_type: "test".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            fn has_song_index(&self) -> bool {
+                true
+            }
+            async fn search_songs(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(self.songs.clone())
+            }
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                Ok(self.catalog.clone())
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio".into(),
+                    message: format!("Playing {}", track.title),
+                    handoff_url: None,
+                })
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+        }
+
+        let edition = catalog_track(
+            "qkEdtn00001",
+            "Little Meadow Ponies (Dance Party Version)",
+            "Coastline",
+        );
+        let plain = catalog_track("qkPlan00002", "Little Meadow Ponies", "Coastline");
+
+        // 1. Songs index holds only an allowlisted edition while General catalog holds the plain
+        // original: strict earlier stages must let the plain original win.
+        let dir1 = tempfile::tempdir().unwrap();
+        let svc1 = MusicService::with_providers(
+            vec![Arc::new(SplitIndexProvider {
+                songs: vec![edition.clone()],
+                catalog: vec![plain.clone()],
+            })],
+            Arc::new(MusicAccountStore::open(dir1.path()).unwrap()),
+            None,
+            None,
+        );
+        let (picked1, _, _) = svc1
+            .play("Little Meadow Pony, by Coastline", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(picked1.track_id, "qkPlan00002");
+
+        // 2. Neither stage holds a plain original: post-strict edition_fallback selects the
+        // allowlisted studio edition from the Songs index instead of returning no_confident_match.
+        let dir2 = tempfile::tempdir().unwrap();
+        let svc2 = MusicService::with_providers(
+            vec![Arc::new(SplitIndexProvider {
+                songs: vec![edition.clone()],
+                catalog: vec![],
+            })],
+            Arc::new(MusicAccountStore::open(dir2.path()).unwrap()),
+            None,
+            None,
+        );
+        let (picked2, _, _) = svc2
+            .play("Little Meadow Pony, by Coastline", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(picked2.track_id, "qkEdtn00001");
+
+        // 3. Songs index holds only a plural variant while General catalog holds the exact title:
+        // exact title in Catalog must win over plural match in Songs.
+        let plural_only = catalog_track("qkPlur00003", "Summer Nights", "Coastline");
+        let exact_title = catalog_track("qkExct00004", "Summer Night", "Coastline");
+        let dir3 = tempfile::tempdir().unwrap();
+        let svc3 = MusicService::with_providers(
+            vec![Arc::new(SplitIndexProvider {
+                songs: vec![plural_only],
+                catalog: vec![exact_title],
+            })],
+            Arc::new(MusicAccountStore::open(dir3.path()).unwrap()),
+            None,
+            None,
+        );
+        let (picked3, _, _) = svc3
+            .play("Summer Night by Coastline", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(picked3.track_id, "qkExct00004");
+
+        // 4. Plain original with 0-edit article-prefixed performer ("The Coastline") beats
+        // an edition parenthetical by "Coastline", while a fuzzy sound-alike wrong artist
+        // ("Coastlines") NEVER hijacks the exact requested artist's studio edition.
+        let the_performer_plain =
+            catalog_track("qkTheP00005", "Little Meadow Ponies", "The Coastline");
+        let dir4 = tempfile::tempdir().unwrap();
+        let svc4 = MusicService::with_providers(
+            vec![Arc::new(SplitIndexProvider {
+                songs: vec![edition.clone()],
+                catalog: vec![the_performer_plain],
+            })],
+            Arc::new(MusicAccountStore::open(dir4.path()).unwrap()),
+            None,
+            None,
+        );
+        let (picked4, _, _) = svc4
+            .play("Little Meadow Pony by Coastline", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(picked4.track_id, "qkTheP00005");
+
+        let soundalike_wrong_artist =
+            catalog_track("qkWrng00006", "Little Meadow Pony", "Coastlines");
+        let dir5 = tempfile::tempdir().unwrap();
+        let svc5 = MusicService::with_providers(
+            vec![Arc::new(SplitIndexProvider {
+                songs: vec![edition.clone()],
+                catalog: vec![soundalike_wrong_artist],
+            })],
+            Arc::new(MusicAccountStore::open(dir5.path()).unwrap()),
+            None,
+            None,
+        );
+        let (picked5, _, _) = svc5
+            .play("Little Meadow Pony by Coastline", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(picked5.track_id, "qkEdtn00001");
+
+        // 5. In `songs_first`, a solo studio plural track in `Songs` beats an inferior plural
+        // collaboration in `Catalog` instead of `Catalog` preempting `song_rows`.
+        let songs_solo_plural = catalog_track("qkSolo00007", "Little Meadow Ponies", "Coastline");
+        let cat_collab_plural =
+            catalog_track("qkColl00008", "Little Meadow Ponies", "Coastline & Guest");
+        let dir6 = tempfile::tempdir().unwrap();
+        let svc6 = MusicService::with_providers(
+            vec![Arc::new(SplitIndexProvider {
+                songs: vec![songs_solo_plural],
+                catalog: vec![cat_collab_plural],
+            })],
+            Arc::new(MusicAccountStore::open(dir6.path()).unwrap()),
+            None,
+            None,
+        );
+        let (picked6, _, _) = svc6
+            .play("Little Meadow Pony by Coastline", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(picked6.track_id, "qkSolo00007");
+
+        // 6. Non-"by" pair queries ("Summer Night Coastline") on song-index providers also defer
+        // plural Catalog collaborations until Songs is checked for an exact title.
+        let dir7 = tempfile::tempdir().unwrap();
+        let svc7 = MusicService::with_providers(
+            vec![Arc::new(SplitIndexProvider {
+                songs: vec![catalog_track("qkExct00009", "Summer Night", "Coastline")],
+                catalog: vec![catalog_track(
+                    "qkColl00010",
+                    "Summer Nights",
+                    "Coastline & Guest",
+                )],
+            })],
+            Arc::new(MusicAccountStore::open(dir7.path()).unwrap()),
+            None,
+            None,
+        );
+        let (picked7, _, _) = svc7
+            .play("Summer Night Coastline", Some("youtube_music"), None)
+            .await
+            .unwrap();
+        assert_eq!(picked7.track_id, "qkExct00009");
     }
 }

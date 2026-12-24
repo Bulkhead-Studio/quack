@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::ambient::match_ambient_preset;
-use crate::music::MusicTrack;
+use crate::music::{MusicProviderKind, MusicTrack};
 
 pub const MUSIC_CACHE_DB_FILE: &str = "music-cache.db";
 pub const MAX_RECENT_TRACK_ROWS: usize = 200;
@@ -76,6 +76,91 @@ impl TrackMemoryCache {
                  ON recent_tracks (last_played_epoch DESC, play_count DESC);",
         )
         .map_err(|e| format!("init music cache schema: {e}"))?;
+        let schema_version: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .map_err(|e| format!("read music cache user_version: {e}"))?;
+        if schema_version < 1 {
+            // Atomic one-time migration: purge pre-fix YouTube Music rows (checking parsed
+            // `MusicProviderKind::YouTubeMusic` rather than serde string literals so custom
+            // provider IDs are always caught) and re-key preserved punctuated rows.
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| format!("begin music cache migration: {e}"))?;
+            let migrate_result: Result<(), String> = (|| {
+                let locked_version: i64 = conn
+                    .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                    .map_err(|e| format!("re-read music cache user_version: {e}"))?;
+                if locked_version >= 1 {
+                    conn.execute_batch("COMMIT;")
+                        .map_err(|e| format!("commit no-op music cache migration: {e}"))?;
+                    return Ok(());
+                }
+                let existing: Vec<(String, String, String, i64, i64)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT norm_query, provider_id, track_json, play_count, last_played_epoch
+                             FROM recent_tracks
+                             ORDER BY last_played_epoch ASC",
+                        )
+                        .map_err(|e| format!("read music cache rows for migration: {e}"))?;
+                    stmt.query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })
+                    .map_err(|e| format!("query music cache rows for migration: {e}"))?
+                    .filter_map(Result::ok)
+                    .collect()
+                };
+                for (old_key, provider_id, track_json, play_count, last_played_epoch) in existing {
+                    let is_ytm = provider_id.eq_ignore_ascii_case("youtube_music")
+                        || serde_json::from_str::<MusicTrack>(&track_json)
+                            .is_ok_and(|t| t.provider_kind == MusicProviderKind::YouTubeMusic);
+                    if is_ytm {
+                        conn.execute(
+                            "DELETE FROM recent_tracks WHERE norm_query = ?1 AND provider_id = ?2",
+                            params![old_key, provider_id],
+                        )
+                        .map_err(|e| format!("purge legacy youtube_music cache row: {e}"))?;
+                        continue;
+                    }
+                    let new_key = Self::normalize_query(&old_key);
+                    if new_key != old_key {
+                        conn.execute(
+                            "DELETE FROM recent_tracks WHERE norm_query = ?1 AND provider_id = ?2",
+                            params![old_key, provider_id],
+                        )
+                        .map_err(|e| format!("drop legacy punctuated cache row: {e}"))?;
+                        if !new_key.is_empty() {
+                            conn.execute(
+                                "INSERT INTO recent_tracks (norm_query, provider_id, track_json, play_count, last_played_epoch)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)
+                                 ON CONFLICT(norm_query, provider_id) DO UPDATE SET
+                                     track_json = CASE
+                                         WHEN excluded.last_played_epoch >= recent_tracks.last_played_epoch
+                                         THEN excluded.track_json
+                                         ELSE recent_tracks.track_json
+                                     END,
+                                     play_count = recent_tracks.play_count + excluded.play_count,
+                                     last_played_epoch = MAX(recent_tracks.last_played_epoch, excluded.last_played_epoch)",
+                                params![new_key, provider_id, track_json, play_count, last_played_epoch],
+                            )
+                            .map_err(|e| format!("re-key punctuated cache row: {e}"))?;
+                        }
+                    }
+                }
+                conn.execute_batch("PRAGMA user_version = 1; COMMIT;")
+                    .map_err(|e| format!("commit music cache migration: {e}"))?;
+                Ok(())
+            })();
+            if let Err(err) = migrate_result {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
         let busy: i64 = conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
             .map_err(|e| format!("checkpoint music cache: {e}"))?;
@@ -86,7 +171,25 @@ impl TrackMemoryCache {
     }
 
     pub fn normalize_query(q: &str) -> String {
-        q.split_whitespace()
+        let trimmed = q.trim();
+        if trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("spotify:") {
+            return trimmed
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+        }
+        trimmed
+            .chars()
+            .map(|c| {
+                if matches!(c, ',' | '.' | '!' | '?' | '…' | '"' | ';') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase()
@@ -359,30 +462,65 @@ fn is_explicit_youtube_video_target(query: &str) -> bool {
     let trimmed = lower
         .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\'' | '…'))
         .trim_end();
-    const VIDEO_SUFFIXES: &[&str] = &[
-        " on youtube",
-        " on yt",
-        " in youtube",
-        " from youtube",
-        " ביוטיוב",
-        " ביוטוב",
-        " ב-youtube",
-        " בyoutube",
-        " ב-yt",
-        " על יוטיוב",
-        " מיוטיוב",
-        " באפליקציית יוטיוב",
-        " на ютубе",
-        " на ютьюбе",
-        " на ютуб",
-        " на youtube",
-        " в ютубе",
-        " в ютуб",
-        " в youtube",
-        " с ютуба",
-        " с youtube",
+    const YTM_PREFIXES: &[&str] = &[
+        "on youtube music",
+        "on yt music",
+        "in youtube music",
+        "from youtube music",
+        "ביוטיוב מיוזיק",
+        "מיוטיוב מיוזיק",
+        "על יוטיוב מיוזיק",
+        "באפליקציית יוטיוב מיוזיק",
+        "ב-youtube music",
+        "בyoutube music",
+        "на youtube music",
+        "в youtube music",
+        "с youtube music",
+        "на ютуб мьюзик",
+        "на ютуб музыке",
+        "в ютуб мьюзик",
+        "с ютуб мьюзик",
     ];
-    VIDEO_SUFFIXES.iter().any(|suffix| trimmed.ends_with(suffix))
+    if YTM_PREFIXES.iter().any(|p| {
+        trimmed == *p
+            || trimmed
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    }) {
+        return false;
+    }
+    const VIDEO_MARKERS: &[&str] = &[
+        "on youtube",
+        "on yt",
+        "in youtube",
+        "from youtube",
+        "ביוטיוב",
+        "ביוטוב",
+        "ב-youtube",
+        "בyoutube",
+        "ב-yt",
+        "על יוטיוב",
+        "מיוטיוב",
+        "באפליקציית יוטיוב",
+        "на ютубе",
+        "на ютьюбе",
+        "на ютуб",
+        "на youtube",
+        "в ютубе",
+        "в ютуб",
+        "в youtube",
+        "с ютуба",
+        "с youtube",
+    ];
+    VIDEO_MARKERS.iter().any(|marker| {
+        trimmed == *marker
+            || trimmed
+                .strip_prefix(marker)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            || trimmed
+                .strip_suffix(marker)
+                .is_some_and(|head| head.ends_with(char::is_whitespace))
+    })
 }
 
 /// Extract a read-only music search query from streaming EN/HE/RU partial transcripts once at
@@ -559,7 +697,6 @@ pub fn extract_speculative_play_query(partial_transcript: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::music::MusicProviderKind;
 
     fn sample_track(id: &str, uri: &str) -> MusicTrack {
         MusicTrack {
@@ -594,6 +731,28 @@ mod tests {
         assert_eq!(hit.track_id, "vid12345678");
         assert_eq!(hit.play_uri, "https://music.youtube.com/watch?v=vid12345678");
         assert!(!hit.play_uri.contains("googlevideo.com"));
+
+        // Punctuation variants normalize to one shared memory/prefetch key, while URLs stay intact.
+        assert_eq!(
+            TrackMemoryCache::normalize_query("Meadow, Little Pony!"),
+            TrackMemoryCache::normalize_query("meadow little pony")
+        );
+        assert_eq!(
+            TrackMemoryCache::normalize_query("https://music.youtube.com/watch?v=vid12345678"),
+            "https://music.youtube.com/watch?v=vid12345678"
+        );
+        assert_eq!(
+            TrackMemoryCache::normalize_query("spotify:track:AbC123"),
+            "spotify:track:abc123"
+        );
+        cache.record_play("Meadow, Little Pony", &dirty, 1_750_000_005).unwrap();
+        assert_eq!(
+            cache
+                .lookup("meadow little pony", "youtube_music", 1_750_000_010)
+                .unwrap()
+                .track_id,
+            "vid12345678"
+        );
 
         // Expired entries after 30 days are ignored.
         assert!(
@@ -647,6 +806,84 @@ mod tests {
                 .unwrap()
                 .track_id,
             track.track_id
+        );
+    }
+
+    #[test]
+    fn music_cache_migrates_legacy_user_version_zero_by_purging_youtube_music_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(MUSIC_CACHE_DB_FILE);
+        let yt_track = sample_track(
+            "ytStale0001",
+            "https://music.youtube.com/watch?v=ytStale0001",
+        );
+        let mut yt_custom = sample_track(
+            "ytCust00001",
+            "https://music.youtube.com/watch?v=ytCust00001",
+        );
+        yt_custom.provider_id = "kitchen_ytm".into();
+        let mut sp_track = sample_track("spKeep00001", "spotify:track:spKeep00001");
+        sp_track.provider_id = "spotify".into();
+        sp_track.provider_kind = MusicProviderKind::Spotify;
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE recent_tracks (
+                     norm_query TEXT NOT NULL,
+                     provider_id TEXT NOT NULL,
+                     track_json TEXT NOT NULL,
+                     play_count INTEGER NOT NULL DEFAULT 1,
+                     last_played_epoch INTEGER NOT NULL,
+                     PRIMARY KEY (norm_query, provider_id)
+                 );
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO recent_tracks (norm_query, provider_id, track_json, play_count, last_played_epoch)
+                 VALUES (?1, ?2, ?3, 2, 1000)",
+                params!["meadow, little pony", "youtube_music", serde_json::to_string(&yt_track).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO recent_tracks (norm_query, provider_id, track_json, play_count, last_played_epoch)
+                 VALUES (?1, ?2, ?3, 1, 1000)",
+                params!["meadow, little pony", "kitchen_ytm", serde_json::to_string(&yt_custom).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO recent_tracks (norm_query, provider_id, track_json, play_count, last_played_epoch)
+                 VALUES (?1, ?2, ?3, 1, 1000)",
+                params!["midnight, jazz!", "spotify", serde_json::to_string(&sp_track).unwrap()],
+            )
+            .unwrap();
+        }
+
+        let migrated = TrackMemoryCache::open(dir.path()).unwrap();
+        assert!(migrated.lookup("meadow little pony", "youtube_music", 1010).is_none());
+        assert!(migrated.lookup("meadow little pony", "kitchen_ytm", 1010).is_none());
+        // Preserved non-YouTube-Music rows with punctuation are re-keyed and remain reachable.
+        assert_eq!(
+            migrated
+                .lookup("midnight jazz", "spotify", 1010)
+                .unwrap()
+                .track_id,
+            "spKeep00001"
+        );
+        // Subsequent writes survive reopen because user_version is now 1.
+        let fresh = sample_track(
+            "ytFresh0001",
+            "https://music.youtube.com/watch?v=ytFresh0001",
+        );
+        migrated.record_play("Meadow, Little Pony", &fresh, 1020).unwrap();
+        drop(migrated);
+        let reopened = TrackMemoryCache::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened
+                .lookup("meadow little pony", "youtube_music", 1030)
+                .unwrap()
+                .track_id,
+            "ytFresh0001"
         );
     }
 
@@ -709,12 +946,17 @@ mod tests {
     fn speculative_prefetch_skips_explicit_youtube_video_requests_but_keeps_youtube_music() {
         for video_req in [
             "Can you play the song Little Lantern on YouTube, please?",
+            "Play on YouTube",
+            "Play on YouTube Little Lantern, please.",
             "Play Five Little Ducks on YouTube…",
             "Play Five Little Ducks in YouTube",
             "Play Harbor Light by Silver Valley on YT",
+            "תנגן ביוטיוב מוזיקה שקטה בבקשה",
             "תנגן מוזיקה שקטה ביוטיוב בבקשה",
             "תנגן מוזיקה שקטה ב-YouTube",
             "תנגן מוזיקה שקטה מיוטיוב",
+            "Включи на ютубе Синий трактор пожалуйста",
+            "Включи с ютуба Синий трактор пожалуйста",
             "Включи Синий трактор на ютубе пожалуйста",
             "Включи Синий трактор на Ютуб",
             "Включи Синий трактор на ютьюбе",
@@ -733,6 +975,18 @@ mod tests {
         let ytm = extract_speculative_play_intent("Play Five Little Ducks on YouTube Music, please?").unwrap();
         assert_eq!(ytm.query, "Five Little Ducks");
         assert_eq!(ytm.provider_hint.as_deref(), Some("youtube_music"));
+        for ytm_prefix in [
+            "Play on YouTube Music Five Little Ducks",
+            "Play in YouTube Music Five Little Ducks",
+            "תנגן מיוטיוב מיוזיק מוזיקה שקטה",
+            "Включи на YouTube Music Синий трактор",
+            "Включи на ютуб мьюзик Синий трактор",
+        ] {
+            assert!(
+                extract_speculative_play_intent(ytm_prefix).is_some(),
+                "prefix YouTube Music phrasing must not be misclassified as video: {ytm_prefix}"
+            );
+        }
 
         let ytm_he = extract_speculative_play_intent("תנגן מוזיקה שקטה ביוטיוב מיוזיק, בבקשה").unwrap();
         assert_eq!(ytm_he.query, "מוזיקה שקטה");

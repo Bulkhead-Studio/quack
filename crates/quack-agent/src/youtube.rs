@@ -7516,6 +7516,7 @@ struct WebRemixAlbumHint {
     title: String,
     artist: String,
     from_song_link: bool,
+    source_video_id: Option<String>,
 }
 
 fn parse_web_remix_list_item(
@@ -7547,6 +7548,7 @@ fn parse_web_remix_list_item(
                 title,
                 artist: parsed_sub.artist.unwrap_or_default(),
                 from_song_link: false,
+                source_video_id: None,
             });
         }
         return None;
@@ -7577,6 +7579,7 @@ fn parse_web_remix_list_item(
             title: album.clone().unwrap_or_else(|| title.clone()),
             artist: artist.clone(),
             from_song_link: true,
+            source_video_id: Some(video_id.clone()),
         });
     }
     let cover_url = pick_music_renderer_thumbnail(obj)
@@ -7631,6 +7634,7 @@ fn parse_web_remix_card_shelf(
                         title: title.clone(),
                         artist: parsed_sub.artist.clone().unwrap_or_default(),
                         from_song_link: false,
+                        source_video_id: None,
                     });
                 }
             }
@@ -7646,6 +7650,7 @@ fn parse_web_remix_card_shelf(
             title: parsed_sub.album.clone().unwrap_or_else(|| title.clone()),
             artist: artist.clone(),
             from_song_link: true,
+            source_video_id: Some(video_id.clone()),
         });
     }
     let cover_url = pick_music_renderer_thumbnail(obj)
@@ -7862,12 +7867,30 @@ fn is_non_studio_variant_title(title_lower: &str, query_lower: &str) -> bool {
         .any(|m| title_lower.contains(m) && !query_lower.contains(m))
 }
 
-fn score_web_remix_candidate(
+fn web_remix_candidate_rank_key(
     cand: &WebRemixCandidate,
+    songs_only: bool,
     query_lower: &str,
     query_tokens: &[String],
-) -> i32 {
+) -> (u8, i32, std::cmp::Reverse<usize>) {
+    // Songs-index responses contain only direct ATV studio tracks already ranked
+    // by YouTube Music's own popularity/relevance order. Preserve that order so
+    // exact-substring obscure covers never displace canonical Rank #0 recordings.
+    if songs_only {
+        return (4, 0, std::cmp::Reverse(cand.order));
+    }
     let title_lower = cand.track.title.to_lowercase();
+    let variant = is_non_studio_variant_title(&title_lower, query_lower);
+    if !cand.from_album_browse {
+        let tier = if variant {
+            1
+        } else if cand.is_atv {
+            4
+        } else {
+            2
+        };
+        return (tier, i32::from(cand.is_atv), std::cmp::Reverse(cand.order));
+    }
     let artist_lower = cand.track.artist.to_lowercase();
     let album_lower = cand
         .track
@@ -7876,41 +7899,20 @@ fn score_web_remix_candidate(
         .unwrap_or("")
         .to_lowercase();
     let hay = format!("{title_lower} {artist_lower} {album_lower}");
-
-    let mut score: i32 = 0;
-    if cand.is_atv {
-        score += 400;
-    }
-    if cand.track.album.is_some() {
-        score += 150;
-    }
-    if cand.track.duration_ms.is_some() {
-        score += 20;
-    }
-    if is_non_studio_variant_title(&title_lower, query_lower) {
-        score -= 350;
-    }
     let overlap = query_tokens
         .iter()
         .filter(|tok| hay.contains(tok.as_str()))
         .count() as i32;
-    if cand.from_album_browse && overlap > 0 {
-        // Prefer album-enriched metadata on matching tracks without letting
-        // unrelated album tracks displace direct search hits from top-20.
-        score += 25;
-    }
-    score += overlap * 120;
-    let title_overlap = query_tokens
-        .iter()
-        .filter(|tok| title_lower.contains(tok.as_str()))
-        .count() as i32;
-    score += title_overlap * 80;
-    if !query_lower.is_empty()
-        && (title_lower.contains(query_lower) || query_lower.contains(&title_lower))
-    {
-        score += 120;
-    }
-    score
+    let tier = if variant {
+        1
+    } else if cand.is_atv && overlap > 0 {
+        // Fallback album-browse studio tracks can rescue OMV-only or live-only
+        // direct results, but never outrank direct ATV search hits (tier 4).
+        3
+    } else {
+        0
+    };
+    (tier, overlap, std::cmp::Reverse(cand.order))
 }
 
 pub(crate) enum MusicSearch<'a> {
@@ -8068,34 +8070,57 @@ pub(crate) async fn query_web_remix_studio_tracks(
     let query_lower = q.to_lowercase();
     let query_tokens = tokenize_music_query(q);
 
-    // Skip the extra `/youtubei/v1/browse` HTTP RTT ONLY when an album browse is even
-    // available and direct search already returned complete studio (`is_atv`) song
-    // candidate(s) that pass catalog selection.
-    let has_complete_direct_atv = !album_hints.is_empty() && {
+    // Skip fallback `/youtubei/v1/browse` when a direct studio (`is_atv`) song
+    // already satisfies catalog selection and either already has duration or
+    // only unrelated album-shelf cards exist (live WEB_REMIX general Song rows
+    // omit duration/album). Keep `from_song_link` enrichment when the matched
+    // direct song links to its own album without duration.
+    let direct_atv_match = if album_hints.is_empty() {
+        None
+    } else {
         let mut direct_atv: Vec<WebRemixCandidate> = candidates
             .iter()
             .filter(|cand| {
                 cand.is_atv
-                    && cand.track.duration_ms.is_some()
                     && !cand.track.artist.is_empty()
                     && cand.track.artist != "YouTube Music"
             })
             .cloned()
             .collect();
-        if let Some((_, _, artist)) = requested {
-            localize_song_credit(&mut direct_atv, artist);
+        if direct_atv.is_empty() {
+            None
+        } else {
+            if let Some((_, _, artist)) = requested {
+                localize_song_credit(&mut direct_atv, artist);
+            }
+            let direct_tracks: Vec<crate::music::MusicTrack> =
+                direct_atv.into_iter().map(|c| c.track).collect();
+            crate::music::select_catalog_recording(original, direct_tracks)
         }
-        let direct_tracks: Vec<crate::music::MusicTrack> =
-            direct_atv.into_iter().map(|c| c.track).collect();
-        crate::music::select_catalog_recording(original, direct_tracks).is_some()
     };
+    let matched_song_id = direct_atv_match
+        .as_ref()
+        .filter(|hit| hit.duration_ms.is_none())
+        .map(|hit| hit.track_id.as_str());
+    let skip_album_browse = direct_atv_match.as_ref().is_some_and(|hit| {
+        hit.duration_ms.is_some()
+            || !album_hints.iter().any(|hint| {
+                hint.from_song_link
+                    && hint.source_video_id.as_deref() == Some(hit.track_id.as_str())
+            })
+    });
 
-    // Choose the best matching album browseId only as fallback when direct search
-    // did not already yield a complete studio ATV song hit.
-    let best_album_id = (!has_complete_direct_atv)
+    // Choose the best matching album browseId only as fallback (or to enrich a
+    // matched direct song via its own `from_song_link` album).
+    let best_album_id = (!skip_album_browse)
         .then(|| {
             album_hints
                 .iter()
+                .filter(|hint| {
+                    matched_song_id.is_none_or(|vid| {
+                        hint.from_song_link && hint.source_video_id.as_deref() == Some(vid)
+                    })
+                })
                 .filter_map(|hint| {
                     let hay = format!("{} {}", hint.title.to_lowercase(), hint.artist.to_lowercase());
                     let overlap = query_tokens
@@ -8169,30 +8194,54 @@ pub(crate) async fn query_web_remix_studio_tracks(
         localize_song_credit(&mut candidates, artist);
     }
 
-    // Deduplicate by video_id, keeping the highest-scored / album-enriched representation.
-    let mut best_by_id: HashMap<String, (i32, usize, WebRemixCandidate)> = HashMap::new();
+    // Deduplicate by video_id: preserve earliest direct search rank while
+    // enriching album/duration metadata when the same track also appears in
+    // fallback album browse.
+    let mut best_by_id: HashMap<String, WebRemixCandidate> = HashMap::new();
     for cand in candidates {
-        let score = score_web_remix_candidate(&cand, &query_lower, &query_tokens);
         let vid = cand.track.track_id.clone();
-        match best_by_id.get(&vid) {
-            Some((prev_score, _, prev_cand))
-                if (*prev_score, prev_cand.from_album_browse, prev_cand.is_atv)
-                    >= (score, cand.from_album_browse, cand.is_atv) => {}
-            _ => {
-                best_by_id.insert(vid, (score, cand.order, cand));
+        match best_by_id.get_mut(&vid) {
+            Some(prev) => {
+                prev.order = prev.order.min(cand.order);
+                prev.from_album_browse &= cand.from_album_browse;
+                prev.is_atv |= cand.is_atv;
+                if prev.track.album.is_none() && cand.track.album.is_some() {
+                    prev.track.album = cand.track.album;
+                }
+                if prev.track.duration_ms.is_none() && cand.track.duration_ms.is_some() {
+                    prev.track.duration_ms = cand.track.duration_ms;
+                }
+                if cand.from_album_browse && cand.track.cover_url.is_some() {
+                    prev.track.cover_url = cand.track.cover_url;
+                }
+                if prev.track.channel_id.is_none() && cand.track.channel_id.is_some() {
+                    prev.track.channel_id = cand.track.channel_id;
+                }
+                if (prev.track.artist.is_empty() || prev.track.artist == "YouTube Music")
+                    && !cand.track.artist.is_empty()
+                    && cand.track.artist != "YouTube Music"
+                {
+                    prev.track.artist = cand.track.artist;
+                }
+            }
+            None => {
+                best_by_id.insert(vid, cand);
             }
         }
     }
 
-    let mut ranked: Vec<(i32, usize, crate::music::MusicTrack)> = best_by_id
+    let mut ranked: Vec<((u8, i32, std::cmp::Reverse<usize>), crate::music::MusicTrack)> = best_by_id
         .into_values()
-        .map(|(score, order, cand)| (score, order, cand.track))
+        .map(|cand| {
+            let key = web_remix_candidate_rank_key(&cand, songs_only, &query_lower, &query_tokens);
+            (key, cand.track)
+        })
         .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
     let tracks = ranked
         .into_iter()
         .take(limit)
-        .map(|(_, _, t)| t)
+        .map(|(_, t)| t)
         .collect();
     Ok((tracks, extracted_visitor))
 }
@@ -13806,6 +13855,225 @@ mod tests {
             browse_calls.load(StdOrdering::Relaxed),
             2,
             "variant or unrelated direct ATV hit must NOT skip album /browse fallback"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn web_remix_preserves_direct_atv_rank_without_duration_and_keeps_songs_index_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let browse_calls = Arc::new(AtomicUsize::new(0));
+        let browse_c = Arc::clone(&browse_calls);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = server.accept().await {
+                let browse_c = Arc::clone(&browse_c);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut sock).await;
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.starts_with("POST /youtubei/v1/browse") {
+                        browse_c.fetch_add(1, StdOrdering::Relaxed);
+                        serde_json::json!({
+                            "header": {
+                                "musicResponsiveHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Little Meadow Pony" }] },
+                                    "straplineTextOne": { "runs": [{ "text": "Obscure Single Artist" }] }
+                                }
+                            },
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [{
+                                        "musicResponsiveListItemRenderer": {
+                                            "playlistItemData": { "videoId": "obsSgl00001" },
+                                            "flexColumns": [{
+                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                    "text": { "runs": [{ "text": "Little Meadow Pony" }] }
+                                                }
+                                            }],
+                                            "fixedColumns": [{
+                                                "musicResponsiveListItemFixedColumnRenderer": {
+                                                    "text": { "runs": [{ "text": "2:05" }] }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                    } else if req.contains("EgWKAQIIAWoMEA4QChADEAQQCRAF") {
+                        // Songs index: Rank #0 is canonical plural studio recording; Rank #1 is
+                        // obscure literal-substring upload. Organic Songs-index order must win.
+                        serde_json::json!({
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": { "videoId": "canSng00001" },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Little Meadow Ponies" }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                        { "text": "Song" }, { "text": " • " },
+                                                        { "text": "Canonical Studio Band" }, { "text": " • " },
+                                                        { "text": "2:01" }
+                                                    ] } } }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "playlistItemData": { "videoId": "obsSng00002" },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Little Meadow Pony" }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                        { "text": "Song" }, { "text": " • " },
+                                                        { "text": "Obscure Cover Act" }, { "text": " • " },
+                                                        { "text": "2:15" }
+                                                    ] } } }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        })
+                    } else {
+                        // General search omits duration/album on direct ATV rows (live WEB_REMIX
+                        // layout) and includes a bottom-shelf self-titled single album hint.
+                        serde_json::json!({
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{
+                                                        "text": "Little Meadow Ponies | Sing Along Compilation",
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": {
+                                                                "videoId": "vidUgc00001",
+                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                    "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_UGC" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                        { "text": "Video" }, { "text": " • " }, { "text": "Big Video Channel" }
+                                                    ] } } }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{
+                                                        "text": "Little Meadow Ponies",
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": {
+                                                                "videoId": "canAtv00001",
+                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                    "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                        { "text": "Song" }, { "text": " • " }, { "text": "Canonical Studio Band" }
+                                                    ] } } }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{
+                                                        "text": "Little Meadow Pony",
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": {
+                                                                "videoId": "obsAtv00002",
+                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                    "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                        { "text": "Song" }, { "text": " • " }, { "text": "Obscure Cover Act" }
+                                                    ] } } }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": {
+                                                        "browseId": "MPREb_obscureSingle",
+                                                        "browseEndpointContextSupportedConfigs": {
+                                                            "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                                        }
+                                                    }
+                                                },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Little Meadow Pony" }] } } },
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                        { "text": "Single" }, { "text": " • " }, { "text": "Obscure Single Artist" }
+                                                    ] } } }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        })
+                    };
+                    let bytes = serde_json::to_vec(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let (general, _) = query_web_remix_studio_tracks(
+            &client,
+            &base_url,
+            None,
+            MusicSearch::General("Little Meadow Pony"),
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            browse_calls.load(StdOrdering::Relaxed),
+            0,
+            "direct ATV row without duration must satisfy catalog selection and skip single browse"
+        );
+        assert_eq!(general[0].track_id, "canAtv00001");
+        assert_eq!(general[1].track_id, "obsAtv00002");
+
+        let (songs, _) = query_web_remix_studio_tracks(
+            &client,
+            &base_url,
+            None,
+            MusicSearch::Songs("Little Meadow Pony"),
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            songs[0].track_id, "canSng00001",
+            "Songs index must keep organic Rank #0 ahead of obscure exact-substring cover"
         );
         srv.abort();
     }

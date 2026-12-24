@@ -330,38 +330,42 @@ pub(super) fn is_literal_by_phrase(title: &str, artist: &str) -> bool {
         || (last_title == first_artist && version(last_title).is_none())
 }
 
+const ORIGINAL_RECORDING_WRAPPERS: &[&str] = &[
+    "the original version of ",
+    "original version of ",
+    "the original recording of ",
+    "original recording of ",
+    "the studio version of ",
+    "studio version of ",
+    "the studio recording of ",
+    "studio recording of ",
+    "the original ",
+    "הגרסה המקורית של ",
+    "גרסה מקורית של ",
+    "הגרסה המקורית ",
+    "גרסה מקורית ",
+    "ההקלטה המקורית של ",
+    "הקלטה מקורית של ",
+    "גרסת האולפן של ",
+    "גרסת אולפן של ",
+    "оригинальную версию песни ",
+    "оригинальную версию трека ",
+    "оригинальную версию ",
+    "студийную версию песни ",
+    "студийную версию трека ",
+    "студийную версию ",
+    "оригинал песни ",
+    "оригинал трека ",
+    "оригинал ",
+];
+
+pub(super) fn requests_original_recording(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trim_prefix(trimmed, ORIGINAL_RECORDING_WRAPPERS) != trimmed
+}
+
 pub(super) fn strip_song_wrappers(raw: &str) -> &str {
-    let head = trim_prefix(
-        raw.trim(),
-        &[
-            "the original version of ",
-            "original version of ",
-            "the original recording of ",
-            "original recording of ",
-            "the studio version of ",
-            "studio version of ",
-            "the studio recording of ",
-            "studio recording of ",
-            "the original ",
-            "הגרסה המקורית של ",
-            "גרסה מקורית של ",
-            "הגרסה המקורית ",
-            "גרסה מקורית ",
-            "ההקלטה המקורית של ",
-            "הקלטה מקורית של ",
-            "גרסת האולפן של ",
-            "גרסת אולפן של ",
-            "оригинальную версию песни ",
-            "оригинальную версию трека ",
-            "оригинальную версию ",
-            "студийную версию песни ",
-            "студийную версию трека ",
-            "студийную версию ",
-            "оригинал песни ",
-            "оригинал трека ",
-            "оригинал ",
-        ],
-    );
+    let head = trim_prefix(raw.trim(), ORIGINAL_RECORDING_WRAPPERS);
     let stripped = trim_prefix(
         head,
         &[
