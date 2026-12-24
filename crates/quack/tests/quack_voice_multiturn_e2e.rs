@@ -650,7 +650,7 @@ fn interrupting_an_active_effect_allows_followup_speech() {
     voice.push(VoiceEvent::TurnComplete);
     assert!(app.wait(WAIT, |a| {
         let tap = a.player.tap_samples(480);
-        tone_level(&tap, 71.0).max(tone_level(&tap, 131.0)) > 8000.0
+        tone_level(&tap, 71.0).max(tone_level(&tap, 96.0)) > 8000.0
     }));
     assert!(active_ranges(&app.player.tap_samples(48_000 * 8), 240.0, 4000.0).is_empty());
 
@@ -669,7 +669,7 @@ fn interrupting_an_active_effect_allows_followup_speech() {
     assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
     let pcm = app.player.tap_samples(48_000 * 8);
     assert!(active_ranges(&pcm, 71.0, 8000.0).is_empty());
-    assert!(active_ranges(&pcm, 131.0, 8000.0).is_empty());
+    assert!(active_ranges(&pcm, 96.0, 8000.0).is_empty());
     assert_eq!(active_ranges(&pcm, 60.0, 2200.0).len(), 1);
     assert!(app.pcm.iter().all(|sample| *sample == 0));
     assert!(!voice.closed());
@@ -724,7 +724,7 @@ fn premature_turn_complete_with_in_flight_sound_tool_never_overlaps_speech_or_dr
     let pcm = app.player.tap_samples(48_000 * 8);
     let intro = active_ranges(&pcm, 240.0, 4000.0);
     let mut effect = active_ranges(&pcm, 71.0, 8000.0);
-    effect.extend(active_ranges(&pcm, 131.0, 8000.0));
+    effect.extend(active_ranges(&pcm, 96.0, 8000.0));
     effect.sort_by_key(|r| r.start);
     assert!(
         !intro.is_empty() && !effect.is_empty(),

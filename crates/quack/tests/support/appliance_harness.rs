@@ -439,7 +439,9 @@ impl Appliance {
         )
         .unwrap();
         let first_take = format!("{id}-take-1");
-        for (take, period) in [(first_take.as_str(), 71), ("pond", 131)] {
+        // Period 96 (5 exact cycles per 480-sample window) is orthogonal to both 240 (intro)
+        // and 60 (followup) so randomized first-play selection never leaks into intro detection.
+        for (take, period) in [(first_take.as_str(), 71), ("pond", 96)] {
             let mut wave = hound::WavWriter::create(
                 dir.join(format!("{take}.wav")),
                 hound::WavSpec {
