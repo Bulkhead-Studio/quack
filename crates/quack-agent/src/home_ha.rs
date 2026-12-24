@@ -1405,7 +1405,7 @@ impl StoredHaAuth {
     }
 
     /// Stable over ordinary access-token refreshes. A replacement grant or origin is a new link.
-    pub(crate) fn flock_identity(&self) -> String {
+    pub fn flock_identity(&self) -> String {
         use sha2::{Digest, Sha256};
         let grant = if self.is_llat() { &self.access_token } else { &self.refresh_token };
         let mut hash = Sha256::new();

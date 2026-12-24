@@ -396,20 +396,34 @@ pub fn resolve(
 
 /// Puts the settings' language and Home Assistant address into `cfg` (see [`resolve`]); a
 /// language never chosen becomes [`locale::DEFAULT`] until the welcome page.
+///
+/// When Home Assistant is explicitly disabled in `[[home.providers]]` (or a Keel-only setup has
+/// no enabled HA provider), `first.home_assistant` stays `true` (skipping legacy HA first-start
+/// QR setup) and saved HA URLs are not restored.
 pub fn apply(cfg: &mut crate::config::Config, s: &Settings) -> FirstStart {
+    let ha_explicitly_disabled = cfg
+        .home
+        .has_declared_kind(quack_agent::HomeProviderKind::HomeAssistant)
+        && !cfg.has_enabled_ha_provider();
+    let keel_only = cfg.has_enabled_keel_provider() && !cfg.has_enabled_ha_provider();
     let (language, url) = resolve(
         &cfg.character.language,
         s.language(),
         &cfg.home_assistant.url,
-        s.ha_url(),
+        if ha_explicitly_disabled || keel_only {
+            None
+        } else {
+            s.ha_url()
+        },
     );
-    let first = FirstStart {
+    cfg.character.language = language.clone().unwrap_or_else(|| locale::DEFAULT.to_string());
+    if !ha_explicitly_disabled && !keel_only {
+        cfg.home_assistant.url = url;
+    }
+    FirstStart {
         language: language.is_none(),
-        home_assistant: url.is_empty(),
-    };
-    cfg.character.language = language.unwrap_or_else(|| locale::DEFAULT.to_string());
-    cfg.home_assistant.url = url;
-    first
+        home_assistant: cfg.enabled_ha_url().is_none(),
+    }
 }
 
 #[cfg(test)]
@@ -581,6 +595,36 @@ mod tests {
         );
         assert_eq!(cfg.character.language, "it");
         assert_eq!(cfg.home_assistant.url, "http://192.0.2.10:8123");
+
+        // Explicitly disabled HA in [[home.providers]] must skip first-start HA setup even if
+        // a legacy [home_assistant] url remains in the config file.
+        cfg.home.providers = vec![
+            quack_agent::HomeProviderConfig {
+                id: "keel".into(),
+                kind: quack_agent::HomeProviderKind::Keel,
+                enabled: true,
+                priority: 10,
+                url: "https://keel.example:7421".into(),
+                tls_pin_sha256:
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                ..Default::default()
+            },
+            quack_agent::HomeProviderConfig {
+                id: "ha".into(),
+                kind: quack_agent::HomeProviderKind::HomeAssistant,
+                enabled: false,
+                priority: 20,
+                url: "http://192.0.2.10:8123".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            apply(&mut cfg, &s),
+            FirstStart {
+                language: false,
+                home_assistant: true,
+            }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

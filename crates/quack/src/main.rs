@@ -243,16 +243,17 @@ fn run(a: &args::Args, cfg: Config, first: quack::settings::FirstStart) -> ExitC
         setup_at_start: matches!(kind, Kind::Gpu | Kind::Software),
         quack_managed_character,
         first_start: first,
-        link: (a.state.is_none() && !cfg.home_assistant.url.is_empty()).then(|| {
-            quack::ha::link::LinkSetup {
-                hass_url: cfg.home_assistant.url.clone(),
+        link: (a.state.is_none())
+            .then(|| cfg.enabled_ha_url())
+            .flatten()
+            .map(|hass_url| quack::ha::link::LinkSetup {
+                hass_url,
                 port: cfg.home_assistant.link_port,
                 state_dir: state_dir.clone(),
                 name: String::new(),
                 done_text: String::new(),
                 failed_text: String::new(),
-            }
-        }),
+            }),
     };
     match kind {
         #[cfg(feature = "gpu")]
@@ -797,10 +798,15 @@ fn go<S: Screen>(
     });
 
     // Cards and screen events from Home Assistant (one WebSocket connection, its own thread).
-    let hub = (a.state.is_none() && !cfg.home_assistant.url.is_empty())
-        .then(|| {
+    // Never starts on Keel-only units or when `home_assistant` is disabled in `[[home.providers]]`.
+    let hub = a
+        .state
+        .is_none()
+        .then(|| cfg.enabled_ha_url())
+        .flatten()
+        .and_then(|url| {
             let hc = quack::ha::hub::HubConfig {
-                url: cfg.home_assistant.url.clone(),
+                url,
                 auth: std::sync::Arc::new(cfg.ha_auth()),
                 device: legacy_ha_event_device(Path::new(&cfg.character.dir)),
             };
@@ -811,11 +817,10 @@ fn go<S: Screen>(
                     None
                 }
             }
-        })
-        .flatten();
+        });
 
     // Settings → Home Assistant: the setup after the QR link and its checks (own thread).
-    let ha_setup = (a.state.is_none() && opts.demo.is_none() && !cfg.home_assistant.url.is_empty())
+    let ha_setup = (a.state.is_none() && opts.demo.is_none() && cfg.enabled_ha_url().is_some())
         .then(|| {
             let sc = cfg.setup_config(Arc::new(cfg.ha_auth()));
             quack::ha::setup::spawn(sc, signals::stop_requested)

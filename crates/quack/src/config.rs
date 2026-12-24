@@ -29,6 +29,10 @@ pub struct Config {
     pub ui: UiCfg,
     pub screen: ScreenCfg,
     pub timers: TimersCfg,
+    /// Declarative multi-provider smart-home configuration (`[[home.providers]]`: `homekit`,
+    /// `keel`, `home_assistant`). When empty, legacy `[home_assistant]` is synthesized automatically.
+    #[serde(default)]
+    pub home: quack_agent::HomeConfig,
     pub home_assistant: HomeAssistantCfg,
     pub weather: WeatherCfg,
     /// "Casa": Home Assistant's frontend through the web helper (crates/quack/src/ui/webview).
@@ -564,6 +568,7 @@ impl Default for Config {
             ui: UiCfg::default(),
             screen: ScreenCfg::default(),
             timers: TimersCfg::default(),
+            home: quack_agent::HomeConfig::default(),
             home_assistant: HomeAssistantCfg::default(),
             weather: WeatherCfg::default(),
             web: Default::default(),
@@ -879,6 +884,9 @@ impl Config {
         for model in &mut self.quack.wake.models {
             resolve_path(base, &mut model.path);
         }
+        for provider in &mut self.home.providers {
+            resolve_path(base, &mut provider.token_file);
+        }
         if self.character.dir.is_empty() {
             let repo = character::repo_characters().join("alfred");
             self.character.dir = if repo.is_dir() {
@@ -995,6 +1003,7 @@ impl Config {
         )?;
         self.bind_addr()?;
         self.allowed_nets()?;
+        self.home.validate()?;
         if !self.home_assistant.url.is_empty() {
             crate::ha::endpoint(&self.home_assistant.url)
                 .map_err(|e| format!("home_assistant.url = {e}"))?;
@@ -1172,23 +1181,118 @@ impl Config {
         Ok(())
     }
 
-    /// The weather thread's settings; None = no weather (no `home_assistant.url` or no
-    /// `weather.entity`).
+    /// Enabled smart-home providers sorted by `(priority, config_index)`.
+    ///
+    /// Backwards-compatibility: when `[[home.providers]]` does not explicitly declare a
+    /// `home_assistant` entry (enabled or disabled) and legacy `[home_assistant]` has a URL
+    /// or linked `<state_dir>/ha-auth.json` (without `ha-disabled`), synthesize a lower-priority
+    /// `home_assistant` provider automatically.
+    pub fn effective_home_providers(&self) -> Vec<quack_agent::HomeProviderConfig> {
+        let mut providers: Vec<quack_agent::HomeProviderConfig> = self
+            .home
+            .sorted_enabled_providers()
+            .into_iter()
+            .cloned()
+            .collect();
+        if !self
+            .home
+            .has_declared_kind(quack_agent::HomeProviderKind::HomeAssistant)
+        {
+            let state_dir = self.state_dir();
+            let disabled = state_dir.join(quack_agent::home_ha::HA_DISABLED_FILE).exists();
+            let linked = state_dir.join(quack_agent::home_ha::HA_AUTH_FILE).exists();
+            if !disabled && (!self.home_assistant.url.trim().is_empty() || linked) {
+                providers.push(quack_agent::HomeProviderConfig {
+                    id: "home_assistant".into(),
+                    kind: quack_agent::HomeProviderKind::HomeAssistant,
+                    enabled: true,
+                    priority: 100,
+                    url: self.home_assistant.url.clone(),
+                    token_env: "QUACK_HA_TOKEN".into(),
+                    token_file: self.home_assistant.token_file.clone(),
+                    tls_pin_sha256: String::new(),
+                    timeout_secs: None,
+                });
+                providers.sort_by_key(|p| p.priority);
+            }
+        }
+        providers
+    }
+
+    /// Highest-priority enabled `home_assistant` provider (if any and not disconnected via `ha-disabled`).
+    pub fn enabled_ha_provider(&self) -> Option<quack_agent::HomeProviderConfig> {
+        if self
+            .state_dir()
+            .join(quack_agent::home_ha::HA_DISABLED_FILE)
+            .exists()
+        {
+            return None;
+        }
+        self.effective_home_providers()
+            .into_iter()
+            .find(|p| p.kind == quack_agent::HomeProviderKind::HomeAssistant)
+    }
+
+    /// True when Home Assistant is enabled (either via `[[home.providers]]` or legacy `[home_assistant]`).
+    /// False on Keel-only units or when `home_assistant` is explicitly `enabled = false`.
+    pub fn has_enabled_ha_provider(&self) -> bool {
+        self.enabled_ha_provider().is_some()
+    }
+
+    /// True when at least one `kind = "keel"` provider is enabled in `[[home.providers]]`.
+    pub fn has_enabled_keel_provider(&self) -> bool {
+        self.effective_home_providers()
+            .iter()
+            .any(|p| p.kind == quack_agent::HomeProviderKind::Keel)
+    }
+
+    /// Effective base URL for the enabled Home Assistant provider (preferring linked `ha-auth.json`,
+    /// then the enabled `[[home.providers]]` entry, then legacy `[home_assistant] url`).
+    pub fn enabled_ha_url(&self) -> Option<String> {
+        let ha_provider = self.enabled_ha_provider()?;
+        let auth = self.ha_auth();
+        if let Ok(Some(linked)) = crate::ha::auth::load(auth.auth_file()) {
+            let u = linked.hass_url.trim();
+            if !u.is_empty() {
+                return Some(u.to_string());
+            }
+        }
+        let provider_url = ha_provider.url.trim();
+        if !provider_url.is_empty() {
+            return Some(provider_url.to_string());
+        }
+        let legacy = self.home_assistant.url.trim();
+        (!legacy.is_empty()).then(|| legacy.to_string())
+    }
+
     /// Home Assistant's address and a token are configured (else Settings → Home Assistant and
     /// the first start show the setup page).
     pub fn ha_linked(&self) -> bool {
-        !self.home_assistant.url.is_empty() && self.ha_auth().has_token()
+        self.enabled_ha_url().is_some() && self.ha_auth().has_token()
     }
 
     /// The body's tokens for Home Assistant (linked by QR code, or the token file).
     pub fn ha_auth(&self) -> crate::ha::auth::Auth {
         let ha = &self.home_assistant;
-        crate::ha::auth::Auth::new(&ha.url, Path::new(&ha.token_file), &self.state_dir())
+        let provider = self
+            .home
+            .sorted_enabled_providers()
+            .into_iter()
+            .find(|p| p.kind == quack_agent::HomeProviderKind::HomeAssistant);
+        let url = provider
+            .map(|p| p.url.trim())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| ha.url.trim());
+        let token_file = provider
+            .map(|p| p.token_file.trim())
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| ha.token_file.trim());
+        crate::ha::auth::Auth::new(url, Path::new(token_file), &self.state_dir())
     }
 
     /// Home Assistant's host name ("ha.example.org"), for the setup page.
     pub fn ha_host(&self) -> Option<String> {
-        let url = &self.home_assistant.url;
+        let url = self.enabled_ha_url()?;
         let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
         let host = rest.split(['/', ':']).next()?;
         (!host.is_empty()).then(|| host.to_string())
@@ -1219,7 +1323,9 @@ impl Config {
         auth: std::sync::Arc<crate::ha::auth::Auth>,
     ) -> crate::ha::setup::SetupConfig {
         crate::ha::setup::SetupConfig {
-            url: self.home_assistant.url.clone(),
+            url: self
+                .enabled_ha_url()
+                .unwrap_or_else(|| self.home_assistant.url.clone()),
             auth,
             state_file: self.state_dir().join(crate::ha::setup::STATE_FILE),
             name: self.satellite.name.clone(),
@@ -1231,12 +1337,12 @@ impl Config {
         &self,
         auth: std::sync::Arc<crate::ha::auth::Auth>,
     ) -> Option<crate::ha::WeatherConfig> {
-        let ha = &self.home_assistant;
-        if ha.url.is_empty() || self.weather.entity.is_empty() {
+        let ha_url = self.enabled_ha_url()?;
+        if self.weather.entity.is_empty() {
             return None;
         }
         Some(crate::ha::WeatherConfig::new(
-            &ha.url,
+            &ha_url,
             auth,
             &self.weather.entity,
         ))
@@ -1809,5 +1915,98 @@ enabled_until_unix = 1800000000
         assert_eq!(rec.max_post_wake_ms, 2000);
         assert_eq!(rec.max_total_bytes, 2_097_152);
         assert_eq!(rec.enabled_until_unix, Some(1_800_000_000));
+    }
+
+    #[test]
+    fn multi_provider_home_config_supports_keel_hk_ha_and_gates_casa_webview() {
+        let d = tmp("multi-home-providers");
+        let state_dir = d.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // 1. Legacy [home_assistant] config synthesizes HA provider and keeps Casa working.
+        let p_legacy = write(
+            &d,
+            &format!(
+                r#"
+version = 1
+[paths]
+state_dir = "{}"
+[home_assistant]
+url = "http://ha.example:8123"
+[web]
+enabled = true
+"#,
+                state_dir.display()
+            ),
+        );
+        let (cfg_legacy, _) = load(Some(&p_legacy), false).unwrap();
+        assert!(cfg_legacy.has_enabled_ha_provider());
+        assert!(!cfg_legacy.has_enabled_keel_provider());
+        assert_eq!(
+            cfg_legacy.enabled_ha_url().as_deref(),
+            Some("http://ha.example:8123")
+        );
+        assert_eq!(
+            crate::ui::webview::configured_page(&cfg_legacy).as_deref(),
+            Ok("http://ha.example:8123/lovelace/0")
+        );
+
+        // 2. Keel + future HomeKit + explicitly disabled HA shuts off Casa webview & HA loops
+        //    even if a legacy [home_assistant] url remains in the file.
+        let p_keel = write(
+            &d,
+            &format!(
+                r#"
+version = 1
+[paths]
+state_dir = "{}"
+[home_assistant]
+url = "http://ha.example:8123"
+[web]
+enabled = true
+
+[[home.providers]]
+kind = "homekit"
+id = "apple-home"
+priority = 10
+enabled = true
+
+[[home.providers]]
+kind = "keel"
+id = "homestack-keel"
+url = "https://keel.example:7421"
+token_env = "QUACK_KEEL_TOKEN"
+token_file = "keel-token"
+tls_pin_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priority = 20
+enabled = true
+
+[[home.providers]]
+kind = "home_assistant"
+id = "ha"
+url = "http://ha.example:8123"
+priority = 30
+enabled = false
+"#,
+                state_dir.display()
+            ),
+        );
+        let (cfg_keel, _) = load(Some(&p_keel), false).unwrap();
+        assert!(cfg_keel.has_enabled_keel_provider());
+        assert!(!cfg_keel.has_enabled_ha_provider());
+        assert!(cfg_keel.enabled_ha_url().is_none());
+        assert!(cfg_keel.ha_host().is_none());
+        assert!(
+            crate::ui::webview::configured_page(&cfg_keel).is_err(),
+            "Keel-only / HA-disabled config must never enable quack-web Casa"
+        );
+        let eff = cfg_keel.effective_home_providers();
+        let ids: Vec<&str> = eff.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["apple-home", "homestack-keel"]);
+        assert!(
+            eff[1].token_file.ends_with("keel-token") && Path::new(&eff[1].token_file).is_absolute(),
+            "relative provider token_file must resolve against config dir: {}",
+            eff[1].token_file
+        );
     }
 }

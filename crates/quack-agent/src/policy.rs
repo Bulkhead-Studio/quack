@@ -659,6 +659,14 @@ pub struct SafetyConfig {
     pub allowed_ha_entities: HashSet<String>,
     /// Optional known metadata (entity_id -> (device_class, friendly_name)) for gate classification.
     pub ha_entity_metadata: HashMap<String, (String, String)>,
+    /// Runtime-observed provider-declared privileged entities (e.g. Keel `privileged = true`)
+    /// that unconditionally evaluate to [`Gate::Never`] regardless of friendly name.
+    #[serde(skip)]
+    pub privileged_entities: HashSet<String>,
+    /// Runtime-observed Keel stateless triggers (`button.*` with `source == "keel"`) allowed
+    /// for 1-tap `TouchUi` operation when no explicit allowlist is configured (never HA `button.*`).
+    #[serde(skip)]
+    pub keel_stateless_buttons: HashSet<String>,
 }
 
 impl Default for SafetyConfig {
@@ -676,6 +684,8 @@ impl Default for SafetyConfig {
             never_words: Vec::new(),
             allowed_ha_entities: HashSet::new(),
             ha_entity_metadata: HashMap::new(),
+            privileged_entities: HashSet::new(),
+            keel_stateless_buttons: HashSet::new(),
         }
     }
 }
@@ -738,13 +748,21 @@ impl SafetyConfig {
         if !self.entity_allowed(entity_id) {
             return false;
         }
-        self.allowed_ha_entities.contains(entity_id)
-            || self.entity_gate(entity_id, device_class, name) != Gate::Never
+        let eid = entity_id.trim();
+        if self.privileged_entities.contains(eid) {
+            return false;
+        }
+        self.allowed_ha_entities.contains(eid)
+            || self.entity_gate(eid, device_class, name) != Gate::Never
     }
 
-    /// Gate for `entity_id` using cached `ha_entity_metadata` (device class + friendly name).
+    /// Gate for `entity_id` using cached `ha_entity_metadata` (device class + friendly name)
+    /// and runtime-observed provider privilege flags (`privileged_entities`).
     pub fn entity_gate_cached(&self, entity_id: &str) -> Gate {
         let entity_id = entity_id.trim();
+        if self.privileged_entities.contains(entity_id) {
+            return Gate::Never;
+        }
         let (device_class, friendly_name) = self
             .ha_entity_metadata
             .get(entity_id)
@@ -1209,13 +1227,17 @@ impl EnhancedPlugin for QuackPolicyPlugin {
                 ));
             }
 
-            // TouchUi may operate non-security household covers (e.g. window blinds) in the
-            // Home App when no explicit allowlist is configured, while Gate::Never above still
-            // blocks garage/door/gate covers and locks for every principal.
-            let touch_default_cover = principal == CallerPrincipal::TouchUi
+            // TouchUi may operate non-security household covers (e.g. window blinds), Keel
+            // stateless triggers (`button.*` with `source == "keel"` — never HA `button.*`), and
+            // Keel Household Guest Mode (`input_boolean.guest_mode`) in the Home App when no
+            // explicit allowlist is configured, while Gate::Never above still blocks garage/door/
+            // gate covers, relays, privileged entities, and locks for every principal.
+            let touch_default_allowed = principal == CallerPrincipal::TouchUi
                 && safety.allowed_ha_entities.is_empty()
-                && entity_id.starts_with("cover.");
-            if !safety.entity_allowed(entity_id) && !touch_default_cover {
+                && (entity_id.starts_with("cover.")
+                    || safety.keel_stateless_buttons.contains(entity_id)
+                    || entity_id == crate::home_keel::KEEL_GUEST_MODE_ENTITY_ID);
+            if !safety.entity_allowed(entity_id) && !touch_default_allowed {
                 self.traces.record_policy_denial();
                 return Err(AdkError::new(
                     ErrorComponent::Guardrail,

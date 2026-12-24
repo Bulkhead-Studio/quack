@@ -561,7 +561,7 @@ impl Auth {
         Some((norm_scheme.to_string(), host, port))
     }
 
-    fn matches_origin(actual: &str, expected: &str) -> bool {
+    pub(crate) fn matches_origin(actual: &str, expected: &str) -> bool {
         match (Self::canonical_origin(actual), Self::canonical_origin(expected)) {
             (Some(a), Some(b)) => a == b,
             _ => actual

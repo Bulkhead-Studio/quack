@@ -501,6 +501,7 @@ impl<S: Screen> Ui<S> {
                 self.refresh_settings();
                 crate::ui::webview::request_login();
                 self.link_done.set(Some(Instant::now()));
+                self.send(UiEvent::HomeAuthChanged);
                 self.send(UiEvent::Success);
             }
             Some(crate::ha::link::LinkEvent::Failed(_)) => {

@@ -2266,19 +2266,42 @@ fn queue(out: &mut VecDeque<Message>, m: Message) {
 /// itself; else the long-lived token of `[home_assistant] token_file`. Printed to standard
 /// output only (a pipe to the helper), never logged.
 pub fn login_line(cfg: &crate::config::Config) -> Result<String, String> {
+    let Some(ha_url) = cfg.enabled_ha_url() else {
+        return Err("no enabled home_assistant provider".into());
+    };
     let ha = &cfg.home_assistant;
-    match cfg.ha_auth().linked_tokens_for_origin(&ha.url) {
-        Ok(Some(t)) => return linked_hass_tokens(&ha.url, &t),
+    match cfg.ha_auth().linked_tokens_for_origin(&ha_url) {
+        Ok(Some(t)) => return linked_hass_tokens(&ha_url, &t),
         Ok(None) => {}
         Err(e) => return Err(format!("Home Assistant link: {e}")),
     }
-    let token = std::fs::read_to_string(Path::new(&ha.token_file))
-        .map_err(|e| format!("{}: {e}", ha.token_file))?;
-    hass_tokens(&ha.url, &token)
+    let provider = cfg.enabled_ha_provider();
+    let token_env_name = provider
+        .as_ref()
+        .map(|p| p.token_env.trim())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("QUACK_HA_TOKEN");
+    if let Ok(env_tok) = std::env::var(token_env_name)
+        && !env_tok.trim().is_empty()
+    {
+        return hass_tokens(&ha_url, &env_tok);
+    }
+    let token_file = provider
+        .map(|p| p.token_file)
+        .filter(|f| !f.trim().is_empty())
+        .unwrap_or_else(|| ha.token_file.clone());
+    let token = std::fs::read_to_string(Path::new(&token_file))
+        .map_err(|e| format!("{token_file}: {e}"))?;
+    hass_tokens(&ha_url, &token)
 }
 
 pub fn configured_page(cfg: &crate::config::Config) -> Result<String, String> {
-    url_line(&cfg.home_assistant, &cfg.web)
+    let Some(ha_url) = cfg.enabled_ha_url() else {
+        return Err("no enabled home_assistant provider".into());
+    };
+    let mut ha = cfg.home_assistant.clone();
+    ha.url = ha_url;
+    url_line(&ha, &cfg.web)
 }
 
 /// hassTokens of linked tokens (Home Assistant's frontend: `expires` in milliseconds).

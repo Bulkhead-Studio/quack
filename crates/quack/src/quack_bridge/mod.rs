@@ -271,7 +271,7 @@ pub struct QuackApplianceController {
     home_tile_errors: Arc<Mutex<HashMap<String, HomeTileError>>>,
     home_error_version: Arc<AtomicU64>,
     home_recent_order: Mutex<Vec<String>>,
-    home_ws_thread: Mutex<Option<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>>,
+    home_event_threads: Mutex<Vec<(std::thread::JoinHandle<()>, Arc<AtomicBool>)>>,
     roster: Arc<Mutex<Option<PresenceRoster>>>,
     presence_config: PresenceConfig,
     focus_config: FocusCfg,
@@ -658,10 +658,15 @@ impl QuackApplianceController {
                 }
             }
         });
+        let mut effective_presence = cfg.quack.presence.clone();
+        if effective_presence.guest_entity.is_none() && cfg.has_enabled_keel_provider() {
+            effective_presence.guest_entity =
+                Some(quack_agent::KEEL_GUEST_MODE_ENTITY_ID.to_string());
+        }
         let initial_roster = PresenceRoster::from_entities(
             std::iter::empty(),
             &[],
-            &cfg.quack.presence,
+            &effective_presence,
         );
         #[cfg(feature = "qa")]
         let (qa_tx, qa_rx) = tokio::sync::mpsc::channel(32);
@@ -719,7 +724,7 @@ impl QuackApplianceController {
             before_airplay_teardown_hook: Mutex::new(None),
             music_native_player: Mutex::new(None),
             roster: Arc::new(Mutex::new(Some(initial_roster))),
-            presence_config: cfg.quack.presence.clone(),
+            presence_config: effective_presence,
             focus_config: cfg.quack.focus.clone(),
             state_dir: cfg.state_dir(),
             character_dir: PathBuf::from(&cfg.character.dir),
@@ -760,7 +765,7 @@ impl QuackApplianceController {
             home_tile_errors,
             home_error_version,
             home_recent_order: Mutex::new(Vec::new()),
-            home_ws_thread: Mutex::new(None),
+            home_event_threads: Mutex::new(Vec::new()),
             camera: if production {
                 CameraPrivacyMonitor::start()
                     .map_err(|err| log::warn!("camera monitor: {err}"))
@@ -1320,10 +1325,16 @@ impl QuackApplianceController {
         url: String,
         token_provider: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
     ) -> std::io::Result<()> {
-        let mut slot = self.home_ws_thread.lock().unwrap();
-        if slot.is_some() {
-            return Ok(());
-        }
+        self.attach_home_state_ws_scoped(None, url, token_provider)
+    }
+
+    fn attach_home_state_ws_scoped(
+        &self,
+        owner: Option<(String, Arc<quack_agent::CompositeHomeAdapter>)>,
+        url: String,
+        token_provider: Arc<dyn Fn() -> Result<String, String> + Send + Sync>,
+    ) -> std::io::Result<()> {
+        let mut slot = self.home_event_threads.lock().unwrap();
         let allowlist = self
             .runtime
             .ctx
@@ -1334,7 +1345,9 @@ impl QuackApplianceController {
             .clone();
         let ws_ctx = Arc::clone(&self.runtime.ctx);
         let ws_dirty = self.ui_dirty.clone();
+        let stream_gen = ws_ctx.home_config_generation();
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_cb = Arc::clone(&stop);
         let handle = crate::ha::hub::spawn_home_state_listener(
             crate::ha::hub::HomeStateStreamConfig {
                 url,
@@ -1342,18 +1355,103 @@ impl QuackApplianceController {
                 allowlist,
             },
             Arc::new(move |entity| {
+                if stop_cb.load(Ordering::Acquire)
+                    || ws_ctx.home_config_generation() != stream_gen
+                {
+                    return;
+                }
+                if let Some((provider_id, composite)) = &owner
+                    && !composite.accepts_external_event(provider_id, &entity)
+                {
+                    return;
+                }
                 if ws_ctx.apply_external_home_state(&entity) {
                     ws_dirty.mark();
                 }
             }),
             Arc::clone(&stop),
         )?;
-        *slot = Some((handle, stop));
+        slot.push((handle, stop));
+        Ok(())
+    }
+
+    pub fn attach_keel_event_stream(
+        &self,
+        provider_id: String,
+        composite: Arc<quack_agent::CompositeHomeAdapter>,
+        keel: &quack_agent::KeelHomeAdapter,
+    ) -> std::io::Result<()> {
+        let mut slot = self.home_event_threads.lock().unwrap();
+        let ws_ctx = Arc::clone(&self.runtime.ctx);
+        let ws_dirty = self.ui_dirty.clone();
+        let ws_roster = Arc::clone(&self.roster);
+        let presence_cfg = self.presence_config.clone();
+        let stream_gen = ws_ctx.home_config_generation();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_cb = Arc::clone(&stop);
+        let handle = keel.spawn_event_listener(
+            Arc::new(move |ev| {
+                if stop_cb.load(Ordering::Acquire)
+                    || ws_ctx.home_config_generation() != stream_gen
+                {
+                    return;
+                }
+                match ev {
+                    quack_agent::KeelStreamEvent::EntityUpdated(entity) => {
+                        if !composite.accepts_external_event(&provider_id, &entity) {
+                            return;
+                        }
+                        if ws_ctx.apply_external_home_state(&entity) {
+                            ws_dirty.mark();
+                        }
+                    }
+                    quack_agent::KeelStreamEvent::PresenceUpdated(entities) => {
+                        let accepted: Vec<_> = entities
+                            .into_iter()
+                            .filter(|ent| composite.accepts_external_event(&provider_id, ent))
+                            .collect();
+                        if accepted.is_empty() {
+                            return;
+                        }
+                        let mut changed = false;
+                        for ent in &accepted {
+                            changed |= ws_ctx.apply_external_home_state(ent);
+                        }
+                        let all = ws_ctx.cached_home_entities();
+                        let source_entities = if all.is_empty() { &accepted } else { &all };
+                        let next_roster = PresenceRoster::from_entities(
+                            source_entities.iter().map(|entity| presence::HaEntity {
+                                entity_id: &entity.entity_id,
+                                state: &entity.state,
+                                friendly_name: Some(&entity.friendly_name),
+                            }),
+                            &[],
+                            &presence_cfg,
+                        );
+                        *ws_roster.lock().unwrap() = Some(next_roster);
+                        if changed || !accepted.is_empty() {
+                            ws_dirty.mark();
+                        }
+                    }
+                    quack_agent::KeelStreamEvent::ResyncRequired { reason } => {
+                        log::info!(
+                            event = "keel_home_sse_resync",
+                            reason = reason.as_str();
+                            "keel SSE requested full map resync"
+                        );
+                        ws_ctx.home_refresh.notify_one();
+                    }
+                }
+            }),
+            Arc::clone(&stop),
+        )?;
+        slot.push((handle, stop));
         Ok(())
     }
 
     pub fn detach_home_state_ws(&self) {
-        if let Some((_handle, stop)) = self.home_ws_thread.lock().unwrap().take() {
+        let mut slot = self.home_event_threads.lock().unwrap();
+        for (_handle, stop) in slot.drain(..) {
             stop.store(true, Ordering::Release);
         }
     }
@@ -1367,7 +1465,15 @@ impl QuackApplianceController {
         let focus_config = Arc::new(self.focus_config.clone());
         let last_observed_ha_focus_state = Arc::new(Mutex::new(None));
         let last_home_generation = Arc::new(AtomicU64::new(ctx.home_config_generation()));
+        let last_auth_fingerprint = Arc::new(Mutex::new(config.as_ref().map(home_auth_fingerprint)));
         let ha_refresh_backoff = Arc::new(Mutex::new(HaRefreshBackoff::default()));
+        let active_composite: Arc<Mutex<Option<Arc<quack_agent::CompositeHomeAdapter>>>> =
+            Arc::new(Mutex::new(None));
+        let active_keel_streams: Arc<Mutex<Vec<(String, Arc<quack_agent::KeelHomeAdapter>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let active_ha_ws: Arc<
+            Mutex<Option<(String, String, quack_agent::home_ha::HaTokenProvider)>>,
+        > = Arc::new(Mutex::new(None));
         let state_dir = self.state_dir.clone();
         let character_dir = self.character_dir.clone();
         let configured_wake_model = self.configured_wake_model.clone();
@@ -1383,7 +1489,11 @@ impl QuackApplianceController {
                 let focus_config = Arc::clone(&focus_config);
                 let last_observed_ha_focus_state = Arc::clone(&last_observed_ha_focus_state);
                 let last_home_generation = Arc::clone(&last_home_generation);
+                let last_auth_fingerprint_step = Arc::clone(&last_auth_fingerprint);
                 let ha_refresh_backoff_step = Arc::clone(&ha_refresh_backoff);
+                let active_composite_step = Arc::clone(&active_composite);
+                let active_keel_streams_step = Arc::clone(&active_keel_streams);
+                let active_ha_ws_step = Arc::clone(&active_ha_ws);
                 let state_dir = state_dir.clone();
                 let character_dir = character_dir.clone();
                 let configured_wake_model = configured_wake_model.clone();
@@ -1392,20 +1502,54 @@ impl QuackApplianceController {
                 if let Err(err) = tokio::task::spawn_blocking(move || {
                     let mut home_config_changed = false;
                     if let Some(config) = config {
+                        let current_fp = home_auth_fingerprint(&config);
+                        let auth_files_changed = {
+                            let mut prev = last_auth_fingerprint_step.lock().unwrap();
+                            let changed = prev.as_ref() != Some(&current_fp);
+                            if changed {
+                                *prev = Some(current_fp);
+                            }
+                            changed
+                        };
+                        if auth_files_changed {
+                            worker_ctx.advance_home_config_generation();
+                        }
                         let target_gen = worker_ctx.home_config_generation();
                         let prev_gen = last_home_generation.load(Ordering::Acquire);
                         let config_changed = target_gen != prev_gen;
                         home_config_changed = config_changed;
                         if config_changed {
                             ha_refresh_backoff_step.lock().unwrap().reset();
-                            if let Some(controller) = controller_weak_step.upgrade() {
-                                controller.detach_home_state_ws();
-                            }
-                            let applied = match discover_home_adapter(&config) {
-                                Ok(Some(home)) => worker_ctx.replace_home_if_generation(target_gen, home),
-                                Ok(None) => worker_ctx.detach_home_if_generation(target_gen),
+                            let applied = match discover_home_stack(&config) {
+                                Ok(Some(stack)) => {
+                                    if let Some(controller) = controller_weak_step.upgrade() {
+                                        controller.detach_home_state_ws();
+                                    }
+                                    let ok = worker_ctx
+                                        .replace_home_if_generation(target_gen, stack.adapter);
+                                    if ok {
+                                        *active_composite_step.lock().unwrap() =
+                                            Some(stack.composite);
+                                        *active_keel_streams_step.lock().unwrap() =
+                                            stack.keel_adapters;
+                                        *active_ha_ws_step.lock().unwrap() = stack.ha_ws;
+                                    }
+                                    ok
+                                }
+                                Ok(None) => {
+                                    if let Some(controller) = controller_weak_step.upgrade() {
+                                        controller.detach_home_state_ws();
+                                    }
+                                    let ok = worker_ctx.detach_home_if_generation(target_gen);
+                                    if ok {
+                                        *active_composite_step.lock().unwrap() = None;
+                                        active_keel_streams_step.lock().unwrap().clear();
+                                        *active_ha_ws_step.lock().unwrap() = None;
+                                    }
+                                    ok
+                                }
                                 Err(err) => {
-                                    log::warn!("quack: Home Assistant reload: {err}");
+                                    log::warn!("quack: Home provider reload: {err}");
                                     false
                                 }
                             };
@@ -1414,24 +1558,58 @@ impl QuackApplianceController {
                             }
                         } else if !worker_ctx.home_configured() {
                             ha_refresh_backoff_step.lock().unwrap().reset();
-                            match discover_home_adapter(&config) {
-                                Ok(Some(home)) => {
-                                    let _ = worker_ctx.replace_home_if_generation(target_gen, home);
+                            match discover_home_stack(&config) {
+                                Ok(Some(stack)) => {
+                                    if worker_ctx
+                                        .replace_home_if_generation(target_gen, stack.adapter)
+                                    {
+                                        *active_composite_step.lock().unwrap() =
+                                            Some(stack.composite);
+                                        *active_keel_streams_step.lock().unwrap() =
+                                            stack.keel_adapters;
+                                        *active_ha_ws_step.lock().unwrap() = stack.ha_ws;
+                                    }
                                 }
                                 Ok(None) => {}
-                                Err(err) => log::warn!("quack: Home Assistant setup: {err}"),
+                                Err(err) => log::warn!("quack: Home provider setup: {err}"),
                             }
                         }
                         if worker_ctx.home_configured()
                             && worker_ctx.home_config_generation() == target_gen
                             && let Some(controller) = controller_weak_step.upgrade()
-                            && controller.home_ws_thread.lock().unwrap().is_none()
-                            && let Some((ws_url, token_provider)) = discover_ha_ws_credentials(&config)
-                            && !ws_url.trim().to_ascii_lowercase().starts_with("https://")
-                            && !ws_url.trim().to_ascii_lowercase().starts_with("wss://")
+                            && controller.home_event_threads.lock().unwrap().is_empty()
                         {
-                            if let Err(err) = controller.attach_home_state_ws(ws_url, token_provider) {
-                                log::warn!("quack: start HA home WS listener: {err}");
+                            let composite_opt = active_composite_step.lock().unwrap().clone();
+                            let keels = active_keel_streams_step.lock().unwrap().clone();
+                            if let Some(composite) = &composite_opt {
+                                for (provider_id, keel) in &keels {
+                                    if let Err(err) = controller.attach_keel_event_stream(
+                                        provider_id.clone(),
+                                        Arc::clone(composite),
+                                        keel,
+                                    ) {
+                                        log::warn!("quack: start Keel home SSE listener: {err}");
+                                    }
+                                }
+                            }
+                            let ha_ws_creds = active_ha_ws_step.lock().unwrap().clone().or_else(|| {
+                                discover_ha_ws_credentials(&config)
+                                    .map(|(url, tok)| ("home_assistant".to_string(), url, tok))
+                            });
+                            if let Some((provider_id, ws_url, token_provider)) = ha_ws_creds
+                                && !ws_url.trim().to_ascii_lowercase().starts_with("https://")
+                                && !ws_url.trim().to_ascii_lowercase().starts_with("wss://")
+                            {
+                                let owner = composite_opt
+                                    .as_ref()
+                                    .map(|c| (provider_id, Arc::clone(c)));
+                                if let Err(err) = controller.attach_home_state_ws_scoped(
+                                    owner,
+                                    ws_url,
+                                    token_provider,
+                                ) {
+                                    log::warn!("quack: start HA home WS listener: {err}");
+                                }
                             }
                         }
                     }
@@ -2318,6 +2496,7 @@ impl Drop for QuackApplianceController {
 fn discover_ha_ws_credentials(
     cfg: &Config,
 ) -> Option<(String, Arc<dyn Fn() -> Result<String, String> + Send + Sync>)> {
+    let ha_provider = cfg.enabled_ha_provider()?;
     let disabled_path = cfg.state_dir().join(quack_agent::home_ha::HA_DISABLED_FILE);
     if disabled_path.exists() {
         return None;
@@ -2329,11 +2508,20 @@ fn discover_ha_ws_credentials(
         .map(|tokens| tokens.hass_url.trim().to_string())
         .filter(|u| !u.is_empty())
         .or_else(|| {
+            let u = ha_provider.url.trim();
+            (!u.is_empty()).then(|| u.to_string())
+        })
+        .or_else(|| {
             let static_url = cfg.home_assistant.url.trim();
             (!static_url.is_empty()).then(|| static_url.to_string())
         })?;
+    let token_env_name = if ha_provider.token_env.trim().is_empty() {
+        "QUACK_HA_TOKEN"
+    } else {
+        ha_provider.token_env.trim()
+    };
     let env_token = if linked.is_none() {
-        std::env::var("QUACK_HA_TOKEN")
+        std::env::var(token_env_name)
             .ok()
             .filter(|token| !token.trim().is_empty())
     } else {

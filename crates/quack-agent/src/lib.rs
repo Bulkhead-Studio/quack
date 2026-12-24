@@ -32,6 +32,8 @@ pub mod events;
 pub mod family_link;
 pub mod health;
 pub mod home_ha;
+pub mod home_keel;
+pub mod home_multi;
 pub mod jobs;
 pub mod lyrics;
 pub mod mcp_server;
@@ -212,6 +214,15 @@ pub use screensaver::{
 };
 pub use session::{LifecycleAction, SessionLifecycleConfig, SessionManager};
 pub use sounds_pipeline::{PackBudget, SoundsPipeline};
+pub use home_keel::{
+    DEFAULT_KEEL_MAP_TIMEOUT, DEFAULT_KEEL_TIMEOUT, KEEL_GUEST_MODE_ENTITY_ID, KeelHomeAdapter,
+    KeelStreamEvent, KeelTokenProvider, SseFrame, SseFrameParser, build_keel_checked_client,
+    validate_keel_resolved_ip,
+};
+pub use home_multi::{
+    CompositeHomeAdapter, HM_UUID_ATTR, HomeConfig, HomeProviderConfig, HomeProviderEntry,
+    HomeProviderKind, PlatformHomeAdapters, normalize_tls_pin_sha256,
+};
 pub use state::{
     AlarmSummary, AlarmTarget, AlarmToolBackend, ClockFace, DeviceSettings, DisplayOrientationSnapshot,
     FocusMode, HomeAdapter, LauncherMode, MockHomeAdapter, OrientationMode,

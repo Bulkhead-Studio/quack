@@ -36,6 +36,37 @@ pub(super) struct HomeProjectionData {
     pub(super) active_sheet: Option<HomeControlSheetView>,
 }
 
+fn entity_has_control_sheet(ent: &quack_agent::state::HomeEntity) -> bool {
+    let attrs = &ent.attributes;
+    if attrs.get("controllable").and_then(Value::as_bool) == Some(false)
+        || attrs.get("read_only").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    match ent.domain.as_str() {
+        "climate" | "cover" => true,
+        "light" => {
+            let modes = string_array_attr(attrs, "supported_color_modes");
+            let binary_only = !modes.is_empty()
+                && modes.iter().all(|m| m == "onoff")
+                && attrs.get("brightness_pct").is_none()
+                && attrs.get("brightness").is_none()
+                && attrs.get("color_temp_kelvin").is_none()
+                && attrs.get("rgb_color").is_none();
+            !binary_only
+        }
+        "fan" => {
+            let binary_only = attrs.get("percentage_step").and_then(Value::as_u64) == Some(100)
+                && attrs.get("percentage").is_none()
+                && string_array_attr(attrs, "preset_modes").is_empty()
+                && string_array_attr(attrs, "fan_modes").is_empty()
+                && string_array_attr(attrs, "swing_modes").is_empty();
+            !binary_only
+        }
+        _ => false,
+    }
+}
+
 impl QuackApplianceController {
     pub(super) fn build_home_projection(&self, selected_room: &str) -> HomeProjectionData {
         let ctx = &self.runtime.ctx;
@@ -70,6 +101,9 @@ impl QuackApplianceController {
                 .iter()
                 .filter(|ent| {
                     matches!(ent.domain.as_str(), "light" | "switch" | "fan")
+                        && ent.attributes.get("controllable").and_then(Value::as_bool)
+                            != Some(false)
+                        && ent.attributes.get("read_only").and_then(Value::as_bool) != Some(true)
                         && (allow.is_empty() || allow.contains(&ent.entity_id))
                 })
                 .map(|ent| (ent.friendly_name.to_lowercase(), ent.entity_id.clone()))
@@ -108,7 +142,7 @@ impl QuackApplianceController {
                 continue;
             }
             if active_sheet_id.as_deref() == Some(ent.entity_id.as_str())
-                && matches!(ent.domain.as_str(), "climate" | "light" | "fan" | "cover")
+                && entity_has_control_sheet(&ent)
             {
                 active_sheet_view = Some(build_home_control_sheet(&ent));
             }
@@ -123,8 +157,19 @@ impl QuackApplianceController {
                 });
             } else if matches!(
                 ent.domain.as_str(),
-                "light" | "switch" | "climate" | "cover" | "lock" | "fan" | "media_player"
+                "light" | "switch" | "climate" | "cover" | "lock" | "fan" | "media_player" | "button"
             ) {
+                if ent.domain == "button"
+                    && (ent.attributes.get("source").and_then(Value::as_str) != Some("keel")
+                        || ctx
+                            .safety
+                            .lock()
+                            .unwrap()
+                            .entity_gate_cached(&ent.entity_id)
+                            == quack_agent::Gate::Never)
+                {
+                    continue;
+                }
                 let room = ent
                     .attributes
                     .get("area_name")
@@ -219,20 +264,26 @@ impl QuackApplianceController {
                     ""
                 };
                 let tone = encode_tile_tone(base_tone, active_errors.get(&ent.entity_id));
-                let has_controls = matches!(
-                    ent.domain.as_str(),
-                    "climate" | "light" | "fan" | "cover"
-                );
+                let has_controls = entity_has_control_sheet(&ent);
+                let (tile_kind, tile_detail) = if ent.domain == "button" {
+                    ("switch".to_string(), "Press".to_string())
+                } else {
+                    (ent.domain, detail)
+                };
+                let read_only_tile =
+                    ent.attributes.get("controllable").and_then(Value::as_bool) == Some(false)
+                        || ent.attributes.get("read_only").and_then(Value::as_bool) == Some(true);
                 tiles.push(HomeTileView {
                     id: ent.entity_id,
                     name: ent.friendly_name,
                     room,
-                    available: !matches!(state_lower.as_str(), "unavailable" | "unknown"),
+                    available: !read_only_tile
+                        && !matches!(state_lower.as_str(), "unavailable" | "unknown"),
                     level: level.map(|level| level.min(100) as i32).unwrap_or(-1),
-                    kind: ent.domain,
+                    kind: tile_kind,
                     tone,
                     on: is_on,
-                    detail,
+                    detail: tile_detail,
                     has_controls,
                 });
             }
@@ -1388,5 +1439,350 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn home_projection_and_control_sheet_render_keel_entities_and_guest_mode() {
+        use quack_agent::state::{HomeEntity, MockHomeAdapter};
+        use quack_agent::{CompositeHomeAdapter, HM_UUID_ATTR, HomeProviderEntry, HomeProviderKind};
+
+        let keel_mock = Arc::new(MockHomeAdapter::with_entities([
+            HomeEntity {
+                entity_id: "light.living_lamp".into(),
+                domain: "light".into(),
+                friendly_name: "Living Lamp".into(),
+                device_class: String::new(),
+                state: "on".into(),
+                attributes: json!({
+                    "area_name": "Living Room",
+                    "brightness_pct": 70,
+                    "color_temp_kelvin": 3500,
+                    "min_color_temp_kelvin": 2000,
+                    "max_color_temp_kelvin": 6500,
+                    "supported_color_modes": ["color_temp", "hs"],
+                    HM_UUID_ATTR: "ACC-LIGHT-0001",
+                    "source": "keel"
+                }),
+            },
+            HomeEntity {
+                entity_id: "light.kitchen_relay".into(),
+                domain: "light".into(),
+                friendly_name: "Kitchen Ceiling".into(),
+                device_class: String::new(),
+                state: "off".into(),
+                attributes: json!({
+                    "area_name": "Kitchen",
+                    "supported_color_modes": ["onoff"],
+                    "source": "keel"
+                }),
+            },
+            HomeEntity {
+                entity_id: "button.movie_trigger".into(),
+                domain: "button".into(),
+                friendly_name: "Movie Trigger".into(),
+                device_class: String::new(),
+                state: "ready".into(),
+                attributes: json!({
+                    "area_name": "Living Room",
+                    "source": "keel"
+                }),
+            },
+            HomeEntity {
+                entity_id: "button.esphome_restart".into(),
+                domain: "button".into(),
+                friendly_name: "ESPHome Restart".into(),
+                device_class: String::new(),
+                state: "unknown".into(),
+                attributes: json!({
+                    "area_name": "Living Room",
+                    "source": "home_assistant"
+                }),
+            },
+            HomeEntity {
+                entity_id: "switch.pump".into(),
+                domain: "switch".into(),
+                friendly_name: "Pump".into(),
+                device_class: String::new(),
+                state: "off".into(),
+                attributes: json!({
+                    "area_name": "Garden",
+                    "privileged": true,
+                    "source": "keel"
+                }),
+            },
+            HomeEntity {
+                entity_id: "climate.living_ac".into(),
+                domain: "climate".into(),
+                friendly_name: "Living AC".into(),
+                device_class: String::new(),
+                state: "cool".into(),
+                attributes: json!({
+                    "area_name": "Living Room",
+                    "current_temperature": 24.0,
+                    "temperature": 22.0,
+                    "min_temp": 16.0,
+                    "max_temp": 30.0,
+                    "target_temp_step": 1.0,
+                    "hvac_modes": ["off", "cool", "heat", "auto"],
+                    "fan_modes": ["auto", "low", "medium", "high"],
+                    "fan_mode": "medium",
+                    "swing_modes": ["off", "on"],
+                    "swing_mode": "on",
+                    "hvac_action": "cooling",
+                    "source": "keel"
+                }),
+            },
+            HomeEntity {
+                entity_id: "scene.good_night".into(),
+                domain: "scene".into(),
+                friendly_name: "Good Night".into(),
+                device_class: String::new(),
+                state: "ready".into(),
+                attributes: json!({
+                    HM_UUID_ATTR: "SCENE-GOOD-NIGHT-1111",
+                    "executability": "partial",
+                    "source": "keel"
+                }),
+            },
+            HomeEntity {
+                entity_id: "person.alex".into(),
+                domain: "person".into(),
+                friendly_name: "Alex".into(),
+                device_class: String::new(),
+                state: "home".into(),
+                attributes: json!({ "source": "keel" }),
+            },
+            HomeEntity {
+                entity_id: quack_agent::KEEL_GUEST_MODE_ENTITY_ID.into(),
+                domain: "input_boolean".into(),
+                friendly_name: "Guest Mode".into(),
+                device_class: String::new(),
+                state: "off".into(),
+                attributes: json!({ "source": "keel" }),
+            },
+        ]));
+        let composite = Arc::new(CompositeHomeAdapter::new(vec![HomeProviderEntry {
+            id: "homestack-keel".into(),
+            kind: HomeProviderKind::Keel,
+            priority: 20,
+            adapter: keel_mock,
+        }]));
+        let (controller, dir) = make_test_controller("keel-projection", composite);
+
+        let proj = controller.build_home_projection("");
+        assert_eq!(proj.rooms, vec!["Garden", "Kitchen", "Living Room"]);
+        assert!(proj.tiles.iter().any(|t| t.id == "light.living_lamp" && t.level == 70 && t.has_controls));
+        assert!(
+            proj.tiles.iter().any(|t| t.id == "light.kitchen_relay" && !t.has_controls),
+            "binary light must not advertise dimming controls"
+        );
+        assert!(
+            proj.tiles.iter().any(|t| t.id == "button.movie_trigger" && !t.has_controls && t.detail == "Press"),
+            "safe Keel stateless button should surface as a 1-tap tile"
+        );
+        assert!(
+            !proj.tiles.iter().any(|t| t.id == "button.esphome_restart"),
+            "HA button.* entities must NOT appear as 1-tap Home tiles"
+        );
+        assert!(proj.tiles.iter().any(|t| t.id == "climate.living_ac" && t.tone == "cool"));
+        assert!(proj.scenes.iter().any(|s| s.id == "scene.good_night"));
+
+        // Neutrally named privileged=true entity MUST evaluate Gate::Never for all principals
+        // and stay hidden from voice listings (`home.list` / `entity_voice_visible`)!
+        assert!(
+            !controller
+                .runtime
+                .ctx
+                .safety
+                .lock()
+                .unwrap()
+                .entity_voice_visible("switch.pump", "", "Pump"),
+            "privileged=true switch.pump must be hidden from voice listings"
+        );
+        let priv_voice = controller.tokio_rt.block_on(controller.runtime.invoke(
+            CallerPrincipal::FamilyVoice,
+            "home.set",
+            json!({ "entity_id": "switch.pump", "action": "on" }),
+        ));
+        assert!(!priv_voice.ok, "privileged=true switch.pump must be denied to FamilyVoice");
+        let priv_touch = controller.tokio_rt.block_on(controller.runtime.invoke(
+            CallerPrincipal::TouchUi,
+            "home.set",
+            json!({ "entity_id": "switch.pump", "action": "on" }),
+        ));
+        assert!(!priv_touch.ok, "privileged=true switch.pump must be denied to TouchUi");
+
+        // HA button.* must be rejected by default TouchUi policy while Keel button.* is allowed.
+        let ha_btn = controller.tokio_rt.block_on(controller.runtime.invoke(
+            CallerPrincipal::TouchUi,
+            "home.set",
+            json!({ "entity_id": "button.esphome_restart", "action": "toggle" }),
+        ));
+        assert!(!ha_btn.ok, "HA button.* must be blocked from default TouchUi allowlist");
+        let keel_btn = controller.tokio_rt.block_on(controller.runtime.invoke(
+            CallerPrincipal::TouchUi,
+            "home.set",
+            json!({ "entity_id": "button.movie_trigger", "action": "toggle" }),
+        ));
+        assert!(keel_btn.ok, "Keel stateless button must be allowed for TouchUi: {}", keel_btn.output);
+
+        // Verify SSE/external state updates advance home_projection_version() so UI redraws!
+        let v_before = controller.runtime.ctx.home_projection_version();
+        let updated_lamp = HomeEntity {
+            entity_id: "light.living_lamp".into(),
+            domain: "light".into(),
+            friendly_name: "Living Lamp".into(),
+            device_class: String::new(),
+            state: "off".into(),
+            attributes: json!({ "source": "keel" }),
+        };
+        assert!(controller.runtime.ctx.apply_external_home_state(&updated_lamp));
+        let v_after = controller.runtime.ctx.home_projection_version();
+        assert_ne!(
+            v_before, v_after,
+            "apply_external_home_state must advance home_projection_version so project_home_if_changed redraws"
+        );
+
+        // Verify TouchUi can toggle Keel Guest Mode through real QuackRuntime policy,
+        // while FamilyVoice is blocked when no explicit allowlist is set.
+        let guest_touch = controller.tokio_rt.block_on(controller.runtime.invoke(
+            CallerPrincipal::TouchUi,
+            "home.set",
+            json!({ "entity_id": quack_agent::KEEL_GUEST_MODE_ENTITY_ID, "action": "on" }),
+        ));
+        assert!(guest_touch.ok, "TouchUi must be allowed to toggle guest_mode: {}", guest_touch.output);
+        let guest_voice = controller.tokio_rt.block_on(controller.runtime.invoke(
+            CallerPrincipal::FamilyVoice,
+            "home.set",
+            json!({ "entity_id": quack_agent::KEEL_GUEST_MODE_ENTITY_ID, "action": "off" }),
+        ));
+        assert!(!guest_voice.ok, "FamilyVoice must not mutate unallowlisted guest_mode");
+
+        let entities = controller.runtime.ctx.cached_home_entities();
+        let ac = entities.iter().find(|e| e.entity_id == "climate.living_ac").unwrap();
+        let sheet = build_home_control_sheet(ac);
+        assert!(sheet.open && sheet.on && sheet.available);
+        assert_eq!(sheet.hvac_modes, vec!["off", "cool", "heat", "auto"]);
+        assert_eq!(sheet.fan_modes, vec!["auto", "low", "medium", "high"]);
+        assert_eq!(sheet.swing_modes, vec!["off", "on"]);
+
+        let roster = crate::presence::PresenceRoster::from_entities(
+            entities.iter().map(|e| crate::presence::HaEntity {
+                entity_id: &e.entity_id,
+                state: &e.state,
+                friendly_name: Some(&e.friendly_name),
+            }),
+            &[],
+            &crate::presence::PresenceConfig {
+                guest_entity: Some(quack_agent::KEEL_GUEST_MODE_ENTITY_ID.into()),
+                ..Default::default()
+            },
+        );
+        assert!(roster.anyone_home());
+        assert!(
+            roster.guest_mode,
+            "TouchUi toggled guest_mode ON above and FamilyVoice off was denied"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mid_refresh_sse_event_survives_listing_without_starving_refresh() {
+        use quack_agent::state::{HomeAdapter, HomeEntity};
+        use std::sync::mpsc;
+
+        struct BlockingListAdapter {
+            entered: mpsc::SyncSender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl HomeAdapter for BlockingListAdapter {
+            fn list_entities(&self) -> Vec<HomeEntity> {
+                self.try_list_entities().unwrap_or_default()
+            }
+            fn try_list_entities(&self) -> Result<Vec<HomeEntity>, String> {
+                let _ = self.entered.try_send(());
+                let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                Ok(vec![
+                    HomeEntity {
+                        entity_id: "light.lamp".into(),
+                        domain: "light".into(),
+                        friendly_name: "Lamp".into(),
+                        device_class: String::new(),
+                        state: "off".into(),
+                        attributes: json!({ "area_name": "Office", "source": "keel" }),
+                    },
+                    HomeEntity {
+                        entity_id: "light.new_from_refresh".into(),
+                        domain: "light".into(),
+                        friendly_name: "New From Refresh".into(),
+                        device_class: String::new(),
+                        state: "on".into(),
+                        attributes: json!({ "area_name": "Office", "source": "keel" }),
+                    },
+                ])
+            }
+            fn get_entity(&self, _id: &str) -> Option<HomeEntity> {
+                None
+            }
+            fn set_entity(&self, _id: &str, _a: &str, _p: &Value) -> Result<HomeEntity, String> {
+                Err("unused".into())
+            }
+            fn activate_scene(&self, _s: &str) -> Result<HomeEntity, String> {
+                Err("unused".into())
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(4);
+        let (release_tx, release_rx) = mpsc::sync_channel(4);
+        let adapter: Arc<dyn HomeAdapter> = Arc::new(BlockingListAdapter {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path().to_path_buf());
+        rt_cfg.home_adapter = Some(adapter);
+        // Standalone QuackRuntime (no background start_home_refresh worker racing the channels).
+        let runtime = QuackRuntime::new(rt_cfg).unwrap();
+
+        // Seed the initial snapshot once so apply_external_home_state has a live snapshot.
+        let _ = release_tx.send(());
+        let seeded = runtime.ctx.home_entities_cached(Duration::ZERO);
+        assert_eq!(seeded.len(), 2);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial seed entered try_list_entities");
+
+        // Start a fresh full refresh on a worker thread; wait until it enters try_list_entities.
+        let ctx_bg = Arc::clone(&runtime.ctx);
+        let refresh_thread = std::thread::spawn(move || ctx_bg.home_entities_cached(Duration::ZERO));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("refresh should enter try_list_entities");
+
+        // While the full refresh is in flight, an SSE delta turns light.lamp ON.
+        let v_before = runtime.ctx.home_projection_version();
+        let sse_lamp = HomeEntity {
+            entity_id: "light.lamp".into(),
+            domain: "light".into(),
+            friendly_name: "Lamp".into(),
+            device_class: String::new(),
+            state: "on".into(),
+            attributes: json!({ "source": "keel" }),
+        };
+        assert!(runtime.ctx.apply_external_home_state(&sse_lamp));
+        assert_ne!(runtime.ctx.home_projection_version(), v_before);
+
+        // Release the slower listing (which still carried light.lamp = "off").
+        let _ = release_tx.send(());
+        let final_ents = refresh_thread.join().unwrap();
+
+        // 1. Refresh was NOT starved: new entity from listing is present and refresh succeeded.
+        assert!(!runtime.ctx.home_refresh_failed());
+        assert!(final_ents.iter().any(|e| e.entity_id == "light.new_from_refresh"));
+        // 2. Mid-refresh SSE delta survived (was NOT overwritten back to stale "off") and kept room!
+        let lamp = final_ents.iter().find(|e| e.entity_id == "light.lamp").unwrap();
+        assert_eq!(lamp.state, "on");
+        assert_eq!(lamp.attributes["area_name"], "Office");
     }
 }

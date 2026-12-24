@@ -12,7 +12,7 @@
 //! Every tool schema is guaranteed Gemini-safe (no empty enums, no empty nested objects).
 //! Optional `home.*` tools are registered ONLY when a Home Integration adapter is enabled.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -167,6 +167,13 @@ pub struct RuntimeContext {
     /// Last successful Home entity listing and failure backoff timestamp.
     home_cache: Mutex<HomeCacheState>,
     home_action_version: AtomicU64,
+    /// Separate monotonic counter for external push updates (HA WS / Keel SSE) so UI redraws
+    /// advance immediately without starving or discarding in-flight full listings.
+    home_external_version: AtomicU64,
+    /// Entity IDs whose `SafetyConfig::ha_entity_metadata` was pre-seeded by operator config
+    /// before runtime startup (never overwritten by provider polls, while provider-discovered
+    /// entries refresh cleanly on every listing).
+    operator_home_metadata_keys: HashSet<String>,
     scene_command: Mutex<()>,
     scene_selection: Mutex<SceneSelection>,
     home_recent: Mutex<std::collections::VecDeque<String>>,
@@ -243,6 +250,9 @@ pub const HOME_REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 struct HomeCacheState {
     snapshot: Option<(Instant, Vec<HomeEntity>)>,
     last_failed_at: Option<Instant>,
+    /// External SSE/WS entity updates keyed by `entity_id` with their `home_external_version`
+    /// so an in-flight full listing merges newer live deltas instead of clobbering or discarding.
+    external_updates: HashMap<String, (u64, HomeEntity)>,
 }
 
 impl SceneSelection {
@@ -1367,6 +1377,14 @@ impl RuntimeContext {
         self.home_refresh.notify_one();
     }
 
+    /// Advance `home_config_generation` without scheduling an extra `home_refresh` wakeup
+    /// (used by the refresh worker itself when it detects on-disk credential changes inline).
+    pub fn advance_home_config_generation(&self) -> u64 {
+        self.home_config_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
     pub fn home_configured(&self) -> bool {
         self.home.read().unwrap().is_some()
     }
@@ -1401,7 +1419,9 @@ impl RuntimeContext {
                 .snapshot
                 .as_ref()
                 .map(|(at, _)| *at),
-            self.home_action_version.load(Ordering::Acquire),
+            self.home_action_version
+                .load(Ordering::Acquire)
+                .wrapping_add(self.home_external_version.load(Ordering::Acquire)),
         )
     }
 
@@ -1413,10 +1433,22 @@ impl RuntimeContext {
         self.home_cache.lock().unwrap().snapshot.is_some()
     }
 
-    /// Record a fresh Home entity listing: refreshes the prompt cache and fills
-    /// `SafetyConfig::ha_entity_metadata` (device class + name) used by the never/confirm gates.
-    /// Operator-provided metadata is never overwritten. Failed requests never update the cache.
+    #[cfg(test)]
     fn record_home_entities(&self, entities: &[HomeEntity], action_version: u64) -> Vec<HomeEntity> {
+        let ext = self.home_external_version.load(Ordering::Acquire);
+        self.record_home_entities_at(entities, action_version, ext)
+    }
+
+    /// Record a fresh Home entity listing: refreshes the prompt cache, merges any external
+    /// SSE/WS updates that arrived while the listing was in flight, and refreshes runtime-
+    /// discovered safety metadata (`ha_entity_metadata`, `privileged_entities`,
+    /// `keel_stateless_buttons`). Operator-seeded metadata is preserved.
+    fn record_home_entities_at(
+        &self,
+        entities: &[HomeEntity],
+        action_version: u64,
+        start_external_version: u64,
+    ) -> Vec<HomeEntity> {
         let mut cache = self.home_cache.lock().unwrap();
         // A listing that started before a command, server switch, or disconnect must never
         // overwrite or refill the cache — even when `cache.snapshot` is currently `None`.
@@ -1429,21 +1461,57 @@ impl RuntimeContext {
         }
         self.home_refresh_failed.store(false, std::sync::atomic::Ordering::Release);
         cache.last_failed_at = None;
-        {
-            let mut safety = self.safety.lock().unwrap();
-            for ent in entities {
-                safety
-                    .ha_entity_metadata
-                    .entry(ent.entity_id.clone())
-                    .or_insert_with(|| (ent.device_class.clone(), ent.friendly_name.clone()));
+
+        let mut merged: Vec<HomeEntity> = entities.to_vec();
+        cache
+            .external_updates
+            .retain(|_, (ver, _)| *ver > start_external_version);
+        for (_, newer) in cache.external_updates.values() {
+            if let Some(slot) = merged.iter_mut().find(|e| e.entity_id == newer.entity_id) {
+                let mut patched = newer.clone();
+                if let Some(attrs) = patched.attributes.as_object_mut() {
+                    for key in ["area_id", "area_name", "room"] {
+                        if let Some(value) = slot.attributes.get(key) {
+                            attrs.entry(key).or_insert_with(|| value.clone());
+                        }
+                    }
+                }
+                *slot = patched;
+            } else {
+                merged.push(newer.clone());
             }
         }
-        cache.snapshot = Some((Instant::now(), entities.to_vec()));
-        entities.to_vec()
+
+        {
+            let mut safety = self.safety.lock().unwrap();
+            let mut next_privileged = HashSet::new();
+            let mut next_keel_buttons = HashSet::new();
+            for ent in &merged {
+                if !self.operator_home_metadata_keys.contains(&ent.entity_id) {
+                    safety.ha_entity_metadata.insert(
+                        ent.entity_id.clone(),
+                        (ent.device_class.clone(), ent.friendly_name.clone()),
+                    );
+                }
+                if ent.attributes.get("privileged").and_then(Value::as_bool) == Some(true) {
+                    next_privileged.insert(ent.entity_id.clone());
+                }
+                if ent.domain == "button"
+                    && ent.attributes.get("source").and_then(Value::as_str) == Some("keel")
+                {
+                    next_keel_buttons.insert(ent.entity_id.clone());
+                }
+            }
+            safety.privileged_entities = next_privileged;
+            safety.keel_stateless_buttons = next_keel_buttons;
+        }
+        cache.snapshot = Some((Instant::now(), merged.clone()));
+        merged
     }
 
     /// Replace one entity in the cached listing with an inbound external state update (e.g.
-    /// Home Assistant WebSocket `state_changed`) without altering the user's "Recent" list.
+    /// Home Assistant WebSocket `state_changed` or Keel SSE `entity_changed`) without altering
+    /// the user's "Recent" list or starving in-flight full refreshes.
     pub fn apply_external_home_state(&self, observed: &HomeEntity) -> bool {
         let mut cache = self.home_cache.lock().unwrap();
         let Some((_, ents)) = cache.snapshot.as_mut() else {
@@ -1468,10 +1536,41 @@ impl RuntimeContext {
             {
                 return false;
             }
-            *slot = next;
+            *slot = next.clone();
         } else {
-            ents.push(next);
+            ents.push(next.clone());
         }
+        let ext_ver = self
+            .home_external_version
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if cache.external_updates.len() >= 512 {
+            cache.external_updates.clear();
+        }
+        {
+            let mut safety = self.safety.lock().unwrap();
+            if !self.operator_home_metadata_keys.contains(&next.entity_id) {
+                safety.ha_entity_metadata.insert(
+                    next.entity_id.clone(),
+                    (next.device_class.clone(), next.friendly_name.clone()),
+                );
+            }
+            if next.attributes.get("privileged").and_then(Value::as_bool) == Some(true) {
+                safety.privileged_entities.insert(next.entity_id.clone());
+            } else {
+                safety.privileged_entities.remove(&next.entity_id);
+            }
+            if next.domain == "button"
+                && next.attributes.get("source").and_then(Value::as_str) == Some("keel")
+            {
+                safety.keel_stateless_buttons.insert(next.entity_id.clone());
+            } else {
+                safety.keel_stateless_buttons.remove(&next.entity_id);
+            }
+        }
+        cache
+            .external_updates
+            .insert(next.entity_id.clone(), (ext_ver, next));
         true
     }
 
@@ -1517,9 +1616,10 @@ impl RuntimeContext {
         home: &dyn HomeAdapter,
         action_version: u64,
     ) -> Result<Vec<HomeEntity>, String> {
+        let start_ext_ver = self.home_external_version.load(Ordering::Acquire);
         let mut entities = home.try_list_entities()?;
         home.enrich_areas_in_place(&mut entities);
-        Ok(self.record_home_entities(&entities, action_version))
+        Ok(self.record_home_entities_at(&entities, action_version, start_ext_ver))
     }
 
     /// Home entities, reusing the cached listing when younger than `max_age`; otherwise a
@@ -1609,6 +1709,9 @@ impl RuntimeContext {
         let entity_id = entity_id.trim();
         {
             let safety = self.safety.lock().unwrap();
+            if safety.privileged_entities.contains(entity_id) {
+                return Ok(Gate::Never);
+            }
             if let Some((class, name)) = safety.ha_entity_metadata.get(entity_id) {
                 return Ok(safety.entity_gate(entity_id, class, name));
             }
@@ -1617,6 +1720,9 @@ impl RuntimeContext {
         let entity = home
             .try_get_entity(entity_id)?
             .ok_or_else(|| format!("entity '{entity_id}' not found"))?;
+        if entity.attributes.get("privileged").and_then(Value::as_bool) == Some(true) {
+            return Ok(Gate::Never);
+        }
         let safety = self.safety.lock().unwrap();
         Ok(safety.entity_gate(entity_id, &entity.device_class, &entity.friendly_name))
     }
@@ -2143,6 +2249,8 @@ impl QuackRuntime {
         // Home entity metadata (device class + friendly name for the safety gates) is warmed in
         // the background after construction: startup never blocks on Home Assistant (offline HA
         // would otherwise stall boot for the full 5 s HTTP timeout).
+        let operator_home_metadata_keys: HashSet<String> =
+            cfg.safety.ha_entity_metadata.keys().cloned().collect();
         let safety = Arc::new(Mutex::new(cfg.safety));
         let jobs = Arc::new(JobRegistry::new());
         let visual_provider = cfg
@@ -2452,6 +2560,8 @@ impl QuackRuntime {
             conversation_ended_turn_id: AtomicU64::new(0),
             home_cache: Mutex::new(HomeCacheState::default()),
             home_action_version: AtomicU64::new(0),
+            home_external_version: AtomicU64::new(0),
+            operator_home_metadata_keys,
             scene_command: Mutex::new(()),
             scene_selection: Mutex::default(),
             home_recent: Mutex::new(std::collections::VecDeque::new()),
@@ -14028,6 +14138,72 @@ mod tests {
         );
         assert_eq!(stale_list[0].state, "off");
         assert_eq!(rt.ctx.cached_home_entities()[0].state, "off");
+    }
+
+    #[test]
+    fn home_metadata_refreshes_stale_entries_while_preserving_operator_seed() {
+        let dir = tempdir().unwrap();
+        let mut rt_cfg = QuackRuntimeConfig::new(dir.path());
+        rt_cfg.safety.ha_entity_metadata.insert(
+            "switch.operator_pinned".into(),
+            (String::new(), "Garage Door Relay".into()),
+        );
+        let rt = QuackRuntime::new(rt_cfg).unwrap();
+        let version = rt.ctx.home_projection_version().1;
+
+        // First listing: dynamic switch starts with benign name; operator-seeded switch claims benign name.
+        rt.ctx.record_home_entities(
+            &[
+                HomeEntity {
+                    entity_id: "switch.dynamic".into(),
+                    domain: "switch".into(),
+                    friendly_name: "Hall Relay".into(),
+                    device_class: String::new(),
+                    state: "off".into(),
+                    attributes: json!({}),
+                },
+                HomeEntity {
+                    entity_id: "switch.operator_pinned".into(),
+                    domain: "switch".into(),
+                    friendly_name: "Hall Lamp".into(),
+                    device_class: String::new(),
+                    state: "off".into(),
+                    attributes: json!({}),
+                },
+            ],
+            version,
+        );
+        assert_eq!(
+            rt.ctx.safety.lock().unwrap().entity_gate_cached("switch.dynamic"),
+            Gate::Allow
+        );
+        assert_eq!(
+            rt.ctx
+                .safety
+                .lock()
+                .unwrap()
+                .entity_gate_cached("switch.operator_pinned"),
+            Gate::Never,
+            "operator-seeded safety metadata must never be overwritten by provider listings"
+        );
+
+        // Second listing: dynamic switch's owner/name changes to Garage Door -> gate MUST update to Gate::Never.
+        rt.ctx.record_home_entities(
+            &[HomeEntity {
+                entity_id: "switch.dynamic".into(),
+                domain: "switch".into(),
+                friendly_name: "Garage Door".into(),
+                device_class: String::new(),
+                state: "off".into(),
+                attributes: json!({}),
+            }],
+            version,
+        );
+        assert_eq!(
+            rt.ctx.safety.lock().unwrap().entity_gate_cached("switch.dynamic"),
+            Gate::Never,
+            "stale non-operator safety metadata must be overwritten when refreshed"
+        );
     }
 
     #[tokio::test]

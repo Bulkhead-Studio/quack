@@ -65,6 +65,8 @@ pub enum UiEvent {
     Home,
     /// Something the user waited for worked (linked to Home Assistant): the "ok" sound.
     Success,
+    /// Home provider credentials changed on-device (e.g. QR OAuth link completed); reload stack.
+    HomeAuthChanged,
     Talk,
     Stop,
     /// "Falso allarme": Stop, and the wake word's audio kept as a mistake (to train it).
@@ -4317,6 +4319,9 @@ impl Core {
                 if !self.speaker_busy() && !matches!(self.phase, Phase::Speaking | Phase::Ringing) {
                     self.cue("success");
                 }
+            }
+            UiEvent::HomeAuthChanged => {
+                self.quack.runtime().ctx.bump_home_config_generation();
             }
             UiEvent::Reminder => {
                 if self.dnd() {
