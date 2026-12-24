@@ -13648,6 +13648,147 @@ mod capture_tests {
 
     #[cfg(feature = "qa")]
     #[test]
+    fn youtube_search_then_play_suppresses_chatter_and_ends_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+        controller
+            .runtime()
+            .ctx
+            .sessions
+            .set_resume_token("warm-yt-search-play");
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Play Wheels on the Bus on YouTube in English".into(),
+        )));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "yt-s-1".into(),
+            name: "youtube".into(),
+            arguments: json!({ "action": "search", "query": "Wheels on the Bus" }),
+        });
+        controller.inject_qa_voice(session.clone());
+        let _handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, None)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.tool_response_count.load(Ordering::Acquire) < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 1);
+
+        // Model follows youtube.search with youtube.play in the same turn.
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "yt-p-1".into(),
+            name: "youtube".into(),
+            arguments: json!({ "action": "play", "query": "Wheels on the Bus" }),
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.tool_response_count.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.tool_response_count.load(Ordering::Acquire), 2);
+
+        // Post-play confirmation chatter ("Want another version?") must be suppressed and the turn closed.
+        session.push_ok(VoiceEvent::OutputTranscript(
+            "I started Wheels on the Bus. Want another version?".into(),
+        ));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_done = false;
+        let mut saw_speaking = false;
+        let mut saw_resume = false;
+        while Instant::now() < deadline {
+            match core_rx.try_recv() {
+                Ok(CoreEvent::QuackVoiceSpeaking) => saw_speaking = true,
+                Ok(CoreEvent::QuackVoiceResumeListening) => saw_resume = true,
+                Ok(CoreEvent::QuackVoiceDone { ok: true, .. }) => {
+                    saw_done = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(saw_done, "search->play turn must close cleanly");
+        assert!(!saw_speaking, "search->play must suppress post-play confirmation chatter");
+        assert!(!saw_resume, "search->play must end turn instead of reopening follow-up listening");
+        assert_eq!(
+            controller.runtime().ctx.sessions.resume_token().as_deref(),
+            Some("warm-yt-search-play")
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn standalone_youtube_search_still_allows_reply_and_keeps_followup_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        controller.set_qa_close_on_terminal_turn(true);
+
+        let player = audio::Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+            "Search YouTube for space documentaries".into(),
+        )));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "yt-search-only".into(),
+            name: "youtube".into(),
+            arguments: json!({ "action": "search", "query": "space documentaries" }),
+        });
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, None)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.tool_response_count.load(Ordering::Acquire) < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        session.push_ok(VoiceEvent::OutputTranscript("I found three videos.".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![42u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_speaking = false;
+        let mut saw_resume = false;
+        while Instant::now() < deadline {
+            match core_rx.try_recv() {
+                Ok(CoreEvent::QuackVoiceSpeaking) => saw_speaking = true,
+                Ok(CoreEvent::QuackVoiceResumeListening) => {
+                    saw_resume = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(saw_speaking, "standalone youtube.search must still speak results");
+        assert!(saw_resume, "standalone youtube.search must keep follow-up listening open");
+        handle.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
     fn announced_sound_allows_pretranscript_replay_after_playback() {
         let (_dir, controller) = duck_sound_controller();
         let (core_tx, core_rx) = std::sync::mpsc::channel();

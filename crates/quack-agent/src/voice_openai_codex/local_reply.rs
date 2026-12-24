@@ -180,7 +180,14 @@ impl SettledInput {
         };
         if !matches!(
             name.as_str(),
-            "music" | "music.play" | "music.control" | "media_stop" | "media.stop"
+            "music"
+                | "music.play"
+                | "music.control"
+                | "youtube"
+                | "youtube.play"
+                | "youtube.control"
+                | "media_stop"
+                | "media.stop"
         ) || result["ok"] == false
             || result.get("error").is_some_and(|x| !x.is_null())
             || result["superseded"] == true
@@ -1255,6 +1262,31 @@ fn cumulative_transcripts_require_a_verified_action_and_an_agreeing_new_stream()
         boundary.current(merged, "Pause the music.").as_deref(),
         Some("Pause the music.")
     );
+    assert!(boundary.settle(
+        &[(
+            "yt".into(),
+            "youtube".into(),
+            json!({"status":"playing","silent_ack":true})
+        )],
+        "play wheels on the bus on youtube"
+    ));
+    assert_eq!(
+        boundary
+            .current(
+                "Play Wheels on the Bus on YouTube. Pause the music.",
+                "Pause the music."
+            )
+            .as_deref(),
+        Some("Pause the music.")
+    );
+    assert!(boundary.settle(
+        &[(
+            "a".into(),
+            "music".into(),
+            json!({"ok":true,"silent_ack":true})
+        )],
+        prior
+    ));
     for fragment in [
         "",
         "Play",

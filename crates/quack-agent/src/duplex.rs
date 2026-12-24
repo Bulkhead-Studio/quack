@@ -93,6 +93,18 @@ pub fn music_play_started(output: &Value) -> bool {
         && !receipt_needs_confirmation(output)
 }
 
+/// Only a YouTube play receipt that actually started playback can silence the turn
+/// and supersede earlier search/lookup calls in the same turn.
+pub fn youtube_play_started(output: &Value) -> bool {
+    output["ok"] != false
+        && output["superseded"] != true
+        && !matches!(
+            output["status"].as_str(),
+            Some("superseded" | "cancelled" | "not_started" | "cache_miss" | "error")
+        )
+        && !receipt_needs_confirmation(output)
+}
+
 impl ToolTurnOutcome {
     /// Construct a `ToolTurnOutcome` from canonical tool name, arguments, and invocation output.
     pub fn from_invocation(
@@ -104,7 +116,11 @@ impl ToolTurnOutcome {
     ) -> Self {
         let needs_confirmation = receipt_needs_confirmation(output);
         let cache_miss = output.get("status").and_then(Value::as_str) == Some("cache_miss");
-        let silent_media_started = canonical_tool == "music.play" && ok && music_play_started(output);
+        let silent_media_started = match canonical_tool {
+            "music.play" => ok && music_play_started(output),
+            "youtube.play" => ok && youtube_play_started(output),
+            _ => false,
+        };
         let read_only_action = canonical_tool == "speaker.volume"
             && args.get("action").and_then(Value::as_str) == Some("status");
         let terminal_display_action = match canonical_tool {
@@ -184,18 +200,67 @@ fn is_terminal_utility_action(canonical_tool: &str, read_only_action: bool) -> b
             | "music.control"
             | "media.stop"
             | "app.open"
-            | "youtube.play"
             | "youtube.control"
     )
+}
+
+fn is_started_media_playback(o: &ToolTurnOutcome) -> bool {
+    o.ok
+        && !o.needs_confirmation
+        && !o.cache_miss
+        && !o.sound_started
+        && !o.read_only_action
+        && o.silent_media_started
+        && matches!(o.canonical_tool.as_str(), "music.play" | "youtube.play")
+}
+
+/// Same-family media discovery calls or earlier unstarted/failed play attempts
+/// that are superseded once a later `music.play` or `youtube.play` actually starts
+/// playback in the same turn (for example `youtube.search` -> `youtube.play`).
+/// Cross-family calls (such as `youtube.search` paired with `music.play`) are
+/// never absorbed so independent searches or failures still get a spoken answer.
+fn is_preceding_media_lookup_or_retry(o: &ToolTurnOutcome, started_tool: &str) -> bool {
+    if o.needs_confirmation || o.sound_started {
+        return false;
+    }
+    match started_tool {
+        "youtube.play" => match o.canonical_tool.as_str() {
+            "youtube.search" | "youtube.open" => true,
+            "youtube.play" => !is_started_media_playback(o),
+            _ => false,
+        },
+        "music.play" => match o.canonical_tool.as_str() {
+            "music.search" | "music.providers" | "music.status" => true,
+            "music.play" => !is_started_media_playback(o),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn effective_turn_outcomes(tool_outcomes: &[ToolTurnOutcome]) -> Vec<&ToolTurnOutcome> {
+    let Some(last_media_start) = tool_outcomes.iter().rposition(is_started_media_playback) else {
+        return tool_outcomes.iter().collect();
+    };
+    let started_tool = tool_outcomes[last_media_start].canonical_tool.as_str();
+    tool_outcomes
+        .iter()
+        .enumerate()
+        .filter(|(idx, o)| {
+            *idx >= last_media_start || !is_preceding_media_lookup_or_retry(o, started_tool)
+        })
+        .map(|(_, o)| o)
+        .collect()
 }
 
 /// Classify whether a completed voice turn should close the mic while preserving `ResumeToken`
 /// (`CloseMicPreserveSession`) or keep a bounded follow-up window (`KeepBoundedFollowUp`).
 pub fn classify_turn_closure(tool_outcomes: &[ToolTurnOutcome]) -> TurnClosurePolicy {
-    if tool_outcomes.is_empty() {
+    let effective = effective_turn_outcomes(tool_outcomes);
+    if effective.is_empty() {
         return TurnClosurePolicy::KeepBoundedFollowUp;
     }
-    let all_terminal_clean = tool_outcomes.iter().all(|o| {
+    let all_terminal_clean = effective.iter().all(|o| {
         o.ok
             && !o.needs_confirmation
             && !o.cache_miss
@@ -269,8 +334,8 @@ fn is_silent_media_outcome_for_media(o: &ToolTurnOutcome, media_playing: bool) -
         return false;
     }
     match o.canonical_tool.as_str() {
-        "music.control" | "media.stop" | "youtube.control" | "youtube.play" => true,
-        "music.play" => o.silent_media_started,
+        "music.control" | "media.stop" | "youtube.control" => true,
+        "music.play" | "youtube.play" => o.silent_media_started,
         "speaker.volume" => media_playing,
         _ => false,
     }
@@ -316,17 +381,18 @@ pub fn classify_voice_ack_for_media(
     home_cache: &[HomeEntity],
     media_playing: bool,
 ) -> VoiceAckMode {
-    if tool_outcomes.is_empty() {
+    let effective = effective_turn_outcomes(tool_outcomes);
+    if effective.is_empty() {
         return VoiceAckMode::Spoken;
     }
-    if tool_outcomes
+    if effective
         .iter()
         .all(|o| is_silent_media_outcome_for_media(o, media_playing))
     {
         return VoiceAckMode::Silent;
     }
     let room = device_room.trim();
-    if tool_outcomes.iter().all(|o| {
+    if effective.iter().all(|o| {
         is_silent_media_outcome_for_media(o, media_playing)
             || is_chime_only_outcome(room, o, home_cache)
     }) {
@@ -1610,7 +1676,7 @@ mod tests {
             needs_confirmation: false,
             cache_miss: false,
             sound_started: false,
-            silent_media_started: false,
+            silent_media_started: tool == "youtube.play" && ok,
             read_only_action: false,
             terminal_display_action: false,
             target_entity_id: None,
@@ -1979,6 +2045,136 @@ mod tests {
             ),
             VoiceAckMode::ChimeOnly
         );
+    }
+
+    #[test]
+    fn media_lookup_or_retry_before_started_playback_stays_silent_and_closes_turn() {
+        use serde_json::json;
+
+        let home_cache = vec![HomeEntity {
+            entity_id: "light.living_room".into(),
+            domain: "light".into(),
+            friendly_name: "Lamp".into(),
+            device_class: String::new(),
+            state: "on".into(),
+            attributes: json!({ "area_name": "Living Room" }),
+        }];
+
+        let yt_search = ToolTurnOutcome::from_invocation(
+            "youtube.search",
+            &json!({"query": "wheels on the bus"}),
+            true,
+            &json!({"query": "wheels on the bus", "results": []}),
+            false,
+        );
+        let yt_play = ToolTurnOutcome::from_invocation(
+            "youtube.play",
+            &json!({"video_id": "dQw4w9WgXcQ"}),
+            true,
+            &json!({"status": "playing"}),
+            false,
+        );
+        let yt_play_superseded = ToolTurnOutcome::from_invocation(
+            "youtube.play",
+            &json!({"video_id": "dQw4w9WgXcQ"}),
+            true,
+            &json!({"status": "superseded", "reason": "media.stop"}),
+            false,
+        );
+        let music_search = ToolTurnOutcome::from_invocation(
+            "music.search",
+            &json!({"query": "jazz"}),
+            true,
+            &json!({"tracks": []}),
+            false,
+        );
+        let music_miss = ToolTurnOutcome::from_invocation(
+            "music.play",
+            &json!({"query": "jazz"}),
+            false,
+            &json!({"error": "no_confident_match"}),
+            false,
+        );
+        let yt_search_err = ToolTurnOutcome::from_invocation(
+            "youtube.search",
+            &json!({"query": "documentaries"}),
+            false,
+            &json!({"error": "backend unavailable"}),
+            false,
+        );
+        let yt_play_err = outcome("youtube.play", false);
+        let music_started = ToolTurnOutcome::from_invocation(
+            "music.play",
+            &json!({"query": "jazz"}),
+            true,
+            &json!({"dispatch": {"started": true}}),
+            false,
+        );
+
+        // Same-family search -> play and retry -> play must stay silent and end the turn.
+        for turn in [
+            vec![yt_search.clone(), yt_play.clone()],
+            vec![yt_search.clone(), yt_search.clone(), yt_play.clone()],
+            vec![yt_search_err.clone(), yt_play.clone()],
+            vec![yt_play_err.clone(), yt_play.clone()],
+            vec![music_search.clone(), music_started.clone()],
+            vec![music_miss.clone(), music_started.clone()],
+        ] {
+            assert_eq!(
+                classify_voice_ack_for_media("", &turn, &home_cache, true),
+                VoiceAckMode::Silent,
+                "expected Silent for {turn:?}"
+            );
+            assert_eq!(
+                classify_turn_closure(&turn),
+                TurnClosurePolicy::CloseMicPreserveSession,
+                "expected CloseMicPreserveSession for {turn:?}"
+            );
+        }
+
+        // Same-room light + search -> play keeps ChimeOnly + CloseMicPreserveSession.
+        let mut same_room_lamp = outcome("home.set", true);
+        same_room_lamp.target_entity_id = Some("light.living_room".into());
+        assert_eq!(
+            classify_voice_ack_for_media(
+                "Living Room",
+                &[same_room_lamp.clone(), yt_search.clone(), yt_play.clone()],
+                &home_cache,
+                true,
+            ),
+            VoiceAckMode::ChimeOnly
+        );
+        assert_eq!(
+            classify_turn_closure(&[same_room_lamp, yt_search.clone(), yt_play.clone()]),
+            TurnClosurePolicy::CloseMicPreserveSession
+        );
+
+        // Working neighbors that MUST still speak and keep follow-up open:
+        // standalone search, trailing search after play, superseded/failed play,
+        // cross-family searches or misses paired with another media player,
+        // and compound turns with an unrelated read-only query.
+        for turn in [
+            vec![yt_search.clone()],
+            vec![music_search],
+            vec![yt_play.clone(), yt_search.clone()],
+            vec![yt_search.clone(), yt_play_superseded],
+            vec![yt_search.clone(), yt_play_err],
+            vec![yt_search_err, music_started.clone()],
+            vec![yt_search.clone(), music_started],
+            vec![music_miss, yt_play.clone()],
+            vec![outcome("weather.get", true), yt_search, yt_play],
+        ] {
+            assert_eq!(
+                classify_voice_ack_for_media("", &turn, &home_cache, true),
+                VoiceAckMode::Spoken,
+                "expected Spoken for {turn:?}"
+            );
+            assert_eq!(
+                classify_turn_closure(&turn),
+                TurnClosurePolicy::KeepBoundedFollowUp,
+                "expected KeepBoundedFollowUp for {turn:?}"
+            );
+        }
     }
 
     #[test]

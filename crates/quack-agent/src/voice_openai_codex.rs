@@ -6596,6 +6596,11 @@ pub(crate) fn mock_prod_facade_tool_response(
         "music" if matches!(arguments["action"].as_str(),
             Some("play" | "pause" | "resume" | "seek" | "stop" | "next" | "previous")) =>
             json!({"ok":true, "silent_ack":true, "status":"applied"}),
+        "youtube" if arguments["action"].as_str() == Some("play") =>
+            json!({"ok":true, "silent_ack":true, "status":"playing"}),
+        "youtube" if matches!(arguments["action"].as_str(),
+            Some("pause" | "resume" | "seek" | "close" | "next" | "previous")) =>
+            json!({"ok":true, "silent_ack":true, "status":"applied"}),
         "clock_now" => json!({ "local_time": "12:00 PM", "time_24h": "12:00" }),
         "device_control" => json!({
             "ok": true,
