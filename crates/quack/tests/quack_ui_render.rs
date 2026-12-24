@@ -3563,7 +3563,19 @@ fn render_youtube_touch_timers_and_screensaver_backdrop() {
         false,
     );
     Screen::set_youtube_playback_ext(w, 20, 180, Some(true), 0);
-    slint::platform::update_timers_and_animations();
+    // Let the U5 subscreen slide-in settle (`subscreen-x == 0`) before tapping the center HUD zone.
+    for _ in 0..25 {
+        slint::platform::update_timers_and_animations();
+        if w.get_qa_subscreen_x().abs() <= 0.5 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        w.get_qa_subscreen_x().abs() <= 0.5,
+        "YouTube subscreen did not settle before touch test: x={}",
+        w.get_qa_subscreen_x()
+    );
     let initial_hud = w.get_qa_youtube_hud_shown();
 
     let tap = |pos: slint::LogicalPosition| {
