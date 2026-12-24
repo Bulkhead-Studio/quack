@@ -20,10 +20,10 @@ const FLOOR_DBFS: f32 = -39.0;
 const FLOOR_MARGIN_DB: f32 = 8.0;
 const NOISY_ROOM_GATE_DBFS: f32 = -32.;
 const PEAK_MARGIN_DB: f32 = 10.;
-/// Sustained below-gate silence (`80 ms` = four 20 ms capture frames) required to hard-reset
-/// noisy-room interruption evidence: survives `40–60 ms` mid-word AEC3 double-talk dips while
-/// still resetting cleanly inside `120 ms` gaps between separate short transients.
-const RESET_SAMPLES: usize = 80 * 16;
+/// Sustained below-gate silence (`40 ms` = two 20 ms capture frames) required to hard-reset
+/// noisy-room interruption evidence: resets cleanly inside `120 ms` gaps between separate short
+/// transients even after room reverb and AEC3 tail consume the first 60–80 ms of the gap.
+const RESET_SAMPLES: usize = 40 * 16;
 const NOISY_TTS_MIN_SUPPORT_WINDOWS: u32 = 6;
 const MEDIA_MIN_SUPPORT_WINDOWS: u32 = 7;
 const NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS: u32 = NOISY_TTS_MIN_SUPPORT_WINDOWS;
@@ -451,10 +451,8 @@ impl RoomVad {
             ) {
                 if playback_guards && noisy_room {
                     // Observe the 20 ms capture boundary as well as the
-                    // overlapping 32 ms model windows. Brief 40-60 ms mid-word
-                    // AEC3 dips survive without wiping evidence; sustained
-                    // >= 80 ms silence below gate hard-resets before separate
-                    // short transients can merge.
+                    // overlapping 32 ms model windows. Two quiet frames below
+                    // gate hard-reset before separate short transients can merge.
                     let gate = floor.max(stream.recent_peak - PEAK_MARGIN_DB);
                     verified.barge_in_threshold_dbfs = Some(gate);
                     if Level::of(samples).rms_dbfs < gate {

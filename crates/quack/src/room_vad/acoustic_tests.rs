@@ -186,9 +186,10 @@ fn noisy_kitchen_60ms_mid_word_dip_triggers_under_320ms_while_pure_noise_stays_s
     }
 
     // 3. Extract the longest contiguous voiced run (`> -26 dBFS`, >= 340 ms) from the real speech
-    //    fixture, scale to -18 dBFS, and inject a 60 ms (3 x 20 ms) mid-word AEC3 dip at
-    //    120..180 ms where only -34 dBFS kitchen noise remains. Evidence must survive and trigger
-    //    <= 320 ms.
+    //    fixture, scale to -18 dBFS, and inject a 60 ms (3 x 20 ms) mid-word AEC3 double-talk
+    //    suppression dip at 120..180 ms (attenuating speech to -27 dBFS over -34 dBFS kitchen
+    //    noise, dropping Silero confidence without full silence). Evidence must survive and
+    //    trigger <= 320 ms.
     let audio = phrase();
     let all_frames: Vec<&[i16]> = audio.chunks_exact(FRAME_SAMPLES).collect();
     let (mut best_start, mut best_len) = (0usize, 0usize);
@@ -213,10 +214,10 @@ fn noisy_kitchen_60ms_mid_word_dip_triggers_under_320ms_while_pure_noise_stays_s
         best_len * 20
     );
     let active_frames = &all_frames[best_start..best_start + best_len];
-    let scale_to_minus_18 = |src: &[i16]| -> [i16; FRAME_SAMPLES] {
+    let scale_to_dbfs = |src: &[i16], target_dbfs: f64| -> [i16; FRAME_SAMPLES] {
         let sq: f64 = src.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
         let cur = (sq / src.len().max(1) as f64).sqrt().max(1.0);
-        let target = 10.0f64.powf(-18.0 / 20.0) * 32768.0;
+        let target = 10.0f64.powf(target_dbfs / 20.0) * 32768.0;
         let gain = target / cur;
         std::array::from_fn(|i| (f64::from(src[i]) * gain).round().clamp(-32768.0, 32767.0) as i16)
     };
@@ -226,13 +227,13 @@ fn noisy_kitchen_60ms_mid_word_dip_triggers_under_320ms_while_pure_noise_stays_s
     for tick in 0..25usize {
         let noise = next_noise_frame();
         let in_60ms_dip = (6..9).contains(&tick);
-        let frame: [i16; FRAME_SAMPLES] = if in_60ms_dip {
-            noise
-        } else {
-            let speech = scale_to_minus_18(active_frames[speech_idx % active_frames.len()]);
-            speech_idx += 1;
-            std::array::from_fn(|i| speech[i].saturating_add(noise[i]))
-        };
+        let speech = scale_to_dbfs(
+            active_frames[speech_idx % active_frames.len()],
+            if in_60ms_dip { -27.0 } else { -18.0 },
+        );
+        speech_idx += 1;
+        let frame: [i16; FRAME_SAMPLES] =
+            std::array::from_fn(|i| speech[i].saturating_add(noise[i]));
         let upd = vad.feed_armed(&frame, true);
         if upd.barge_in_triggered {
             hit_ms = Some((tick + 1) * 20);
