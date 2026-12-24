@@ -1545,6 +1545,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
             let mut wake_vad = WakeVadGate::new();
             let mut idle_ambient_floor_dbfs: Option<f32> = None;
             let mut utterance_rms = UtterancePeakRms::new();
+            let mut pre_agc_utterance_rms = UtterancePeakRms::new();
             let mut stream_audio_ms: Option<u64> = None;
             let mut pre_roll_limit = manager
                 .as_ref()
@@ -1601,6 +1602,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         wake_vad.reset();
                         stream_hangover_carry_ms = 0;
                         utterance_rms.clear();
+                        pre_agc_utterance_rms.clear();
                         recent.clear();
                     } else {
                         match wakeword::WakeManager::from_slots(&adjusted, refractory) {
@@ -1633,6 +1635,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 wake_vad.reset();
                                 stream_hangover_carry_ms = 0;
                                 utterance_rms.clear();
+                                pre_agc_utterance_rms.clear();
                                 recent.clear();
                             }
                             Err(e) => {
@@ -1665,6 +1668,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 wake_vad.reset();
                                 stream_hangover_carry_ms = 0;
                                 utterance_rms.clear();
+                                pre_agc_utterance_rms.clear();
                                 recent.clear();
                             }
                             Err(e) => log::warn!(
@@ -1681,6 +1685,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     wake_vad.reset();
                     stream_hangover_carry_ms = 0;
                     utterance_rms.clear();
+                    pre_agc_utterance_rms.clear();
                 }
                 if let Some(m) = &mut manager {
                     let feedbacks = mic.take_wake_feedback();
@@ -1733,6 +1738,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             stream_hangover_carry_ms = wake_vad.hangover_remaining_ms();
                             wake_vad.reset();
                             utterance_rms.clear();
+                            pre_agc_utterance_rms.clear();
                             stream_audio_ms = Some(0);
                             stream_silence_ms = 0;
                         }
@@ -1743,6 +1749,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         stream_hangover_carry_ms = 0;
                         wake_vad.reset();
                         utterance_rms.clear();
+                        pre_agc_utterance_rms.clear();
                     }
                 }
                 let run_wake_vad = matches!(mode, MicMode::Wake | MicMode::Stream)
@@ -1764,6 +1771,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         freeze_floor_down,
                     );
                     utterance_rms.push(frame.level.rms_dbfs);
+                    pre_agc_utterance_rms.push(wake_level.rms_dbfs);
                     if mode == MicMode::Wake
                         && !local_barge_active
                         && !external_media_playing
@@ -2008,6 +2016,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 .max(u64::from(WAKE_VAD_HANGOVER_MS));
                             wake_vad.reset();
                             utterance_rms.clear();
+                            pre_agc_utterance_rms.clear();
                             stream_audio_ms = Some(0);
                             stream_silence_ms = 0;
                             recent.clear();
@@ -2042,6 +2051,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                     }
                     let frame_rms_dbfs = frame.level.rms_dbfs;
                     let utterance_rms_dbfs = utterance_rms.peak_dbfs();
+                    let pre_agc_utterance_rms_dbfs = pre_agc_utterance_rms.peak_dbfs();
                     match mode {
                         MicMode::Wake => {
                             stream_audio_ms = None;
@@ -2086,7 +2096,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     );
                                 }
                                 Ok(Some(det)) => {
-                                    mic.set_last_wake_utterance_rms_dbfs(utterance_rms_dbfs);
+                                    mic.set_last_wake_utterance_rms_dbfs(pre_agc_utterance_rms_dbfs);
                                     mic.set(MicMode::Stream);
                                     spatial_log_ctx.speech_gate = true;
                                     if !last_spatial_speech {
@@ -2104,6 +2114,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                     stream_hangover_carry_ms = wake_vad.hangover_remaining_ms();
                                     wake_vad.reset();
                                     utterance_rms.clear();
+                                    pre_agc_utterance_rms.clear();
                                     stream_audio_ms = Some(0);
                                     stream_silence_ms = 0;
                                     log_wake_spatial(&det, "wake", spatial_log_ctx);
@@ -2192,6 +2203,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 break;
                             }
                             if let Some(det) = rewake {
+                                mic.set_last_wake_utterance_rms_dbfs(pre_agc_utterance_rms_dbfs);
                                 if let Some(m) = &mut manager {
                                     m.soft_reset();
                                 }
@@ -2210,6 +2222,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 stream_hangover_carry_ms = wake_vad.hangover_remaining_ms();
                                 wake_vad.reset();
                                 utterance_rms.clear();
+                                pre_agc_utterance_rms.clear();
                                 stream_audio_ms = Some(0);
                                 stream_silence_ms = 0;
                                 log_wake_spatial(&det, "stream", spatial_log_ctx);
@@ -4851,6 +4864,92 @@ mod tests {
             quiet_gate.effective_media_bleed_dbfs() < -38.0,
             "steady -45 dBFS residual bleed after 1.6 s should allow low-bleed relaxation, got {:.1}",
             quiet_gate.effective_media_bleed_dbfs()
+        );
+    }
+
+    #[test]
+    fn spawn_manager_wake_reports_pre_agc_rms_not_post_agc_boost() {
+        let alfred_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/wakeword/fixtures/okay_alfred/okay_alfred.json");
+        let spec = wakeword::WakeSlotSpec {
+            meta: wakeword::inspect_mww_manifest(&alfred_manifest, true).unwrap(),
+            detector_cfg: wakeword::DetectorConfig::default(),
+            sensitivity: wakeword::WakeSensitivityLevel::Normal,
+        };
+        let mgr = wakeword::WakeManager::from_slots(&[spec], Duration::from_secs(2)).unwrap();
+        let speech = load_speech_fixture();
+        let mut quiet = synth_pink_noise_pcm(800, 0x0A1F_2026, -54.0);
+        quiet.extend_from_slice(&speech);
+        // Scale pre-AGC clip down by 14 dB so post-AGC `frame.level` and `pre_agc_level`
+        // diverge realistically as they do when WebRTC AGC boosts a distant display.
+        let scale_db = |chunk: &[i16], db: f64| -> Vec<i16> {
+            let gain = 10.0f64.powf(db / 20.0);
+            chunk
+                .iter()
+                .map(|&s| (f64::from(s) * gain).round().clamp(-32768.0, 32767.0) as i16)
+                .collect()
+        };
+        let mut pre_agc_peak = -120.0f32;
+        let mut post_agc_peak = -120.0f32;
+
+        let (tx, rx) = mpsc::sync_channel::<WakeCaptureFrame>(quiet.len() / audio::FRAME_SAMPLES + 4);
+        for (idx, chunk) in quiet.chunks_exact(audio::FRAME_SAMPLES).enumerate() {
+            let post_arc: Arc<[i16]> = chunk.to_vec().into();
+            let post_level = audio::Level::of(chunk);
+            let pre_samples = scale_db(chunk, -14.0);
+            let pre_level = audio::Level::of(&pre_samples);
+            let pre_arc: Arc<[i16]> = pre_samples.into();
+            pre_agc_peak = pre_agc_peak.max(pre_level.rms_dbfs);
+            post_agc_peak = post_agc_peak.max(post_level.rms_dbfs);
+            tx.send(WakeCaptureFrame {
+                frame: CaptureFrame {
+                    samples: post_arc,
+                    index: idx as u64,
+                    level: post_level,
+                },
+                pre_agc_samples: pre_arc,
+                pre_agc_level: pre_level,
+                coherence: 0.75,
+                tdoa_samples: 0.0,
+                mvdr_suppression_db: 0.0,
+                speech_gate: None,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, core_rx) = mpsc::channel();
+        spawn_manager_wake(
+            rx,
+            Some(mgr),
+            None,
+            None,
+            Duration::from_secs(2),
+            Arc::clone(&mic),
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(
+            core_rx
+                .try_iter()
+                .any(|e| matches!(e, CoreEvent::QuackWakeDetected(_))),
+            "expected wake detection on fixture"
+        );
+        let reported = mic
+            .last_wake_utterance_rms_dbfs()
+            .expect("wake thread must publish pre-AGC utterance peak RMS");
+        assert!(
+            post_agc_peak - pre_agc_peak >= 12.0,
+            "fixture must separate post-AGC ({post_agc_peak:.1}) and pre-AGC ({pre_agc_peak:.1}) levels"
+        );
+        assert!(
+            reported <= pre_agc_peak + 1.0 && post_agc_peak - reported >= 10.0,
+            "election RMS must reflect pre-AGC level (~{pre_agc_peak:.1} dBFS), not post-AGC boost ({post_agc_peak:.1} dBFS); got {reported:.1}"
         );
     }
 }

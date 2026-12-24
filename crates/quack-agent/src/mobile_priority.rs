@@ -347,7 +347,9 @@ impl WakeArbitrationTracker {
     pub(crate) fn local_bid_won(&self, local: &PeerWakeBid) -> bool {
         let mut room = self.state.lock().unwrap_or_else(|e| e.into_inner());
         room.expire(Instant::now());
-        !room.busy() && room.display.is_none()
+        room.peer.is_none()
+            && !room.starting_local
+            && room.display.is_none()
             && room.local_bid.as_ref().is_some_and(|(bid, _)| bid == local)
     }
 

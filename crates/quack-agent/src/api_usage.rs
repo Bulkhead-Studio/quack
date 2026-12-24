@@ -1382,7 +1382,22 @@ impl ApiUsageStore {
         tokens: TurnTokenUsage,
         audio_seconds: f64,
     ) -> f64 {
-        let mut event = ApiUsageEvent::new(provider, model, UsageModality::VoiceLive, tokens, 1, 0);
+        self.record_turn_event_with_turns(provider, model, billing_mode, tokens, audio_seconds, 1)
+    }
+
+    /// Record live-turn usage with an explicit turn count (`turns = 0` for trailing session
+    /// flushes so residual tokens/audio are accounted without inflating turns or clearing a
+    /// billing depletion alert).
+    pub fn record_turn_event_with_turns(
+        &self,
+        provider: &str,
+        model: &str,
+        billing_mode: BillingMode,
+        tokens: TurnTokenUsage,
+        audio_seconds: f64,
+        turns: u64,
+    ) -> f64 {
+        let mut event = ApiUsageEvent::new(provider, model, UsageModality::VoiceLive, tokens, turns, 0);
         event.billing_mode = billing_mode;
         event.audio_seconds = audio_seconds;
         self.record(event)
@@ -1463,7 +1478,8 @@ impl ApiUsageStore {
                 .add_event(&event, cost_usd);
             guard.data.all_time.add_event(&event, cost_usd);
             guard.data.depletions.retain(|key, alert| {
-                alert.cooldown_until_unix > now_unix && key != provider_group(&event.provider)
+                alert.cooldown_until_unix > now_unix
+                    && (event.turns == 0 || key != provider_group(&event.provider))
             });
             guard.data.updated_at_unix = Some(now_unix);
 
@@ -2211,6 +2227,77 @@ mod tests {
         assert!(
             cost_cached < cost_uncached,
             "cached tokens must reduce estimated cost: cached={cost_cached}, uncached={cost_uncached}"
+        );
+    }
+
+    #[test]
+    fn trailing_zero_turn_flush_preserves_turn_count_and_billing_depletion_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ApiUsageStore::load(dir.path().to_path_buf());
+        let now = Utc::now().timestamp().max(0) as u64;
+
+        // 1. Completed Codex turn records 1 turn and 4.0 audio seconds.
+        store.record_turn_event_with_turns(
+            "openai_codex",
+            "gpt-live-1.2-codex",
+            BillingMode::SubscriptionIncluded,
+            TurnTokenUsage::default(),
+            4.0,
+            1,
+        );
+        // 2. Post-connect billing depletion is recorded right before session teardown.
+        store
+            .record_provider_billing_depleted("openai_codex", "insufficient_quota", now + 900)
+            .unwrap();
+        // 3. Trailing session-close flush carries late `session.usage.updated` tokens/audio with
+        //    `turns = 0`: it must record the usage WITHOUT incrementing turns to 2 or erasing the alert.
+        let trailing = TurnTokenUsage {
+            input_tokens: 120,
+            output_tokens: 30,
+            ..Default::default()
+        };
+        store.record_turn_event_with_turns(
+            "openai_codex",
+            "gpt-live-1.2-codex",
+            BillingMode::SubscriptionIncluded,
+            trailing,
+            1.5,
+            0,
+        );
+
+        let snap = store.summary();
+        let codex = snap
+            .providers
+            .iter()
+            .find(|p| p.provider == "openai_codex")
+            .expect("openai_codex provider bucket present");
+        assert_eq!(codex.month.turns, 1, "trailing flush must not double-count turns");
+        assert!((codex.month.audio_seconds - 5.5).abs() < 1e-6);
+        assert_eq!(codex.month.input_tokens, 120);
+        assert!(
+            codex.billing_alert.is_some(),
+            "trailing turns=0 flush must not erase a billing depletion alert"
+        );
+
+        // 4. A subsequent completed turn (`turns = 1`) DOES clear the depletion alert.
+        store.record_turn_event_with_turns(
+            "openai_codex",
+            "gpt-live-1.2-codex",
+            BillingMode::SubscriptionIncluded,
+            TurnTokenUsage::default(),
+            2.0,
+            1,
+        );
+        let recovered = store.summary();
+        let codex_after = recovered
+            .providers
+            .iter()
+            .find(|p| p.provider == "openai_codex")
+            .unwrap();
+        assert_eq!(codex_after.month.turns, 2);
+        assert!(
+            codex_after.billing_alert.is_none(),
+            "completed turn must clear prior depletion alert"
         );
     }
 }

@@ -106,7 +106,7 @@ extension DisplayWorkspacePresentationTests {
     func testControlsIgnoreOldFramesAndDragging() throws {
         let coordinator = FlockCoordinator.makeDemo()
         let id = DemoFlockData.kitchenUnitId
-        let event = Data(#"{"revision":90000,"volume":22,"muted":true,"brightness":64,"updated_at_unix":1}"#.utf8)
+        let event = Data(#"{"revision":90000,"volume":22,"muted":true,"brightness":64,"focus_mode":"sleep","updated_at_unix":1}"#.utf8)
         let patch = try JSONDecoder().decode(DeviceControlsPatch.self, from: event)
         let before = coordinator.state(for: id)
         XCTAssertFalse(coordinator.applyControls(patch, unitId: id, after: nil, dragging: true))
@@ -115,6 +115,8 @@ extension DisplayWorkspacePresentationTests {
         XCTAssertEqual(coordinator.state(for: id)?.device.volume, 22)
         XCTAssertEqual(coordinator.state(for: id)?.settings.settings.brightness, 64)
         XCTAssertEqual(coordinator.state(for: id)?.settings.settings.muted, true)
+        XCTAssertEqual(coordinator.state(for: id)?.settings.settings.focusMode, "sleep")
+        XCTAssertEqual(coordinator.state(for: id)?.settings.settings.nightMode, true)
         XCTAssertFalse(coordinator.applyControls(patch, unitId: id, after: 90000, dragging: false))
         XCTAssertFalse(coordinator.applyControls(patch, unitId: id, after: 90001, dragging: false))
     }
@@ -131,4 +133,133 @@ extension DisplayWorkspacePresentationTests {
         XCTAssertEqual(added.map(\.label), ["Google Photos", "iCloud Photos"])
         XCTAssertEqual(saver.selectedAlbums, before + added.map(\.id))
     }
+
+    func testAddSharedAlbumTreatsSyncTransportTimeoutAsStillSyncingAndSurfacesServerErrors() async throws {
+        final class StubState: @unchecked Sendable {
+            private let lock = NSLock()
+            var selectedAlbums = ["existing-1"]
+            var syncMode = "timeout"
+
+            func withLock<T>(_ body: () -> T) -> T {
+                lock.lock()
+                defer { lock.unlock() }
+                return body()
+            }
+        }
+        let stubState = StubState()
+
+        SharedAlbumSyncStubProtocol.handler = { request in
+            guard let url = request.url else {
+                throw URLError(.badURL)
+            }
+            let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            if url.path == "/api/state" {
+                let currentSelected = stubState.withLock { stubState.selectedAlbums }
+                var state = DemoFlockData.makeState(for: DemoFlockData.kitchenUnitId)
+                state.screensaver.selectedAlbums = currentSelected
+                let body = try JSONEncoder().encode(state)
+                return (ok, body)
+            }
+            if url.path == "/api/tool" {
+                let rawBody = Self.readBody(from: request)
+                let payload = try JSONSerialization.jsonObject(with: rawBody) as? [String: Any]
+                let tool = payload?["tool"] as? String ?? ""
+                let args = payload?["args"] as? [String: Any] ?? [:]
+                switch tool {
+                case "screensaver.add_album":
+                    let id = (args["label"] as? String == "Bad Album") ? "icloud-bad" : "icloud-big"
+                    return (ok, Data(#"{"result":{"album":{"id":"\#(id)"}}}"#.utf8))
+                case "screensaver.set_albums":
+                    if let ids = args["album_ids"] as? [String] {
+                        stubState.withLock { stubState.selectedAlbums = ids }
+                    }
+                    return (ok, Data(#"{"ok":true}"#.utf8))
+                case "screensaver.sync_now":
+                    let mode = stubState.withLock { stubState.syncMode }
+                    if mode == "timeout" {
+                        throw URLError(.timedOut)
+                    }
+                    return (ok, Data(#"{"result":{"synced":[{"id":"icloud-bad","label":"Bad Album","kind":"icloud","enabled":true,"cached_count":0,"last_error":"Album link expired"}]}}"#.utf8))
+                default:
+                    return (ok, Data(#"{"ok":true}"#.utf8))
+                }
+            }
+            return (ok, Data(#"{}"#.utf8))
+        }
+        defer { SharedAlbumSyncStubProtocol.handler = nil }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SharedAlbumSyncStubProtocol.self]
+        let api = QuackAPIClient(session: URLSession(configuration: config))
+
+        let suite = "org.projectquack.test.sharedsync.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let unit = SavedUnit(
+            id: DemoFlockData.kitchenUnitId,
+            friendlyName: "Kitchen",
+            lastKnownEndpointURLString: "http://192.0.2.10:8080/",
+            homeId: QuackHome.defaultHomeId
+        )
+        let store = UnitStore(
+            defaults: defaults,
+            tokenStore: InMemoryTokenStore(initial: [unit.id: "tok-sync-test"]),
+            preloadUnits: [unit],
+            preloadHomes: [QuackHome.makeDefault()]
+        )
+        let coordinator = FlockCoordinator(unitStore: store, apiClient: api, isDemoMode: true)
+
+        // 1. Transport timeout on screensaver.sync_now after add+select succeeds must NOT throw.
+        try await coordinator.addSharedAlbum(unit: unit, label: "Big Family Album", urlOrToken: "https://ha.example/icloud-big")
+        XCTAssertEqual(coordinator.statusNotice, "Album added. Photos are still syncing.")
+        XCTAssertEqual(coordinator.state(for: unit.id)?.screensaver.selectedAlbums, ["existing-1", "icloud-big"])
+
+        // 2. Negative control: an explicit server sync error (`last_error`) must still throw.
+        stubState.withLock { stubState.syncMode = "server_error" }
+        do {
+            try await coordinator.addSharedAlbum(unit: unit, label: "Bad Album", urlOrToken: "https://ha.example/icloud-bad")
+            XCTFail("Expected explicit display sync error to throw")
+        } catch QuackAPIError.conflict(let message) {
+            XCTAssertEqual(message, "Album link expired")
+        }
+    }
+
+    private nonisolated static func readBody(from request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+}
+
+private final class SharedAlbumSyncStubProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

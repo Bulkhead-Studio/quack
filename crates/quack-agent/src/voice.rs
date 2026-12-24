@@ -1869,6 +1869,54 @@ fn redact_secret_from_error(msg: &str, secret: &str) -> String {
     out
 }
 
+/// Narrow check for true credits/billing depletion (HTTP 402, payment required, depleted prepay
+/// credits, or explicit insufficient-quota errors). Excludes auth errors (`401`/`403`/`api key`),
+/// transient rate limits (`429`/`rate_limit_exceeded`/`resource_exhausted`), and bare `"402"`
+/// digits so user-facing "credits depleted" banners never fire falsely.
+pub fn is_billing_depleted_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_http_402 = tokens.iter().enumerate().any(|(i, &tok)| {
+        if tok != "402" {
+            return false;
+        }
+        let prev1 = i.checked_sub(1).and_then(|j| tokens.get(j)).copied();
+        let prev2 = i.checked_sub(2).and_then(|j| tokens.get(j)).copied();
+        let prev3 = i.checked_sub(3).and_then(|j| tokens.get(j)).copied();
+        let next1 = tokens.get(i + 1).copied();
+        let preceded_by_http_or_status = matches!(prev1, Some("http" | "status"))
+            || matches!(
+                (prev2, prev1),
+                (Some("http"), Some("error" | "status" | "code" | "2" | "3"))
+                    | (Some("status"), Some("code"))
+            )
+            || matches!(
+                (prev3, prev2, prev1),
+                (Some("http"), Some("1" | "2"), Some("0" | "1"))
+            );
+        preceded_by_http_or_status || matches!(next1, Some("payment"))
+    });
+    has_http_402
+        || [
+            "payment required",
+            "payment_required",
+            "prepay",
+            "credits are depleted",
+            "credits depleted",
+            "credit balance",
+            "out of credits",
+            "billing_depleted",
+            "insufficient_quota",
+            "insufficient quota",
+            "exceeded your current quota",
+        ]
+        .iter()
+        .any(|&reason| lower.contains(reason))
+}
+
 /// A new socket cannot recover a billing, quota or authorization rejection.
 pub fn is_billing_or_quota_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
@@ -6428,6 +6476,40 @@ mod tests {
             assert!(
                 !is_billing_or_quota_error(benign),
                 "unexpected billing/quota false positive for {benign:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_billing_depleted_error_excludes_rate_limits_auth_and_bare_402() {
+        for depleted in [
+            "HTTP 402 Payment Required",
+            "HTTP/1.1 402",
+            "status code 402",
+            "402 payment required",
+            "closed (1011:Your prepayment credits are depleted)",
+            "insufficient_quota: check billing",
+            "You exceeded your current quota, please check your plan",
+            "credit balance is too low",
+        ] {
+            assert!(
+                is_billing_depleted_error(depleted),
+                "expected billing-depleted match for {depleted:?}"
+            );
+        }
+        for non_depleted in [
+            "HTTP 401 Unauthorized",
+            "HTTP 403 Forbidden: invalid API key",
+            "HTTP 429 Too Many Requests",
+            "HTTP 429 RESOURCE_EXHAUSTED",
+            "error code: rate_limit_exceeded",
+            "permission_denied for project",
+            "request id 402 failed after 402ms",
+            "timeout on port 402",
+        ] {
+            assert!(
+                !is_billing_depleted_error(non_depleted),
+                "must not misclassify {non_depleted:?} as credits depleted"
             );
         }
     }

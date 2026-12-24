@@ -108,7 +108,7 @@ struct DisplayQuickControls: View {
         .onChange(of: settings.volume) { _, newValue in
             if !isDraggingVolume { volume = Double(newValue) }
         }
-        .task(id: scenePhase == .active ? unit.id : nil) {
+        .task(id: scenePhase == .active ? "\(unit.id):\(coordinator.unitStore.tokenVersion):\(coordinator.authExpiredUnitIds.contains(unit.id))" : nil) {
             guard scenePhase == .active else { return }
             await coordinator.observeControls(unit: unit) {
                 !isDraggingBrightness && !isDraggingVolume

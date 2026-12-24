@@ -461,6 +461,8 @@ final class FlockCoordinator {
                 state.settings.settings.volume = current.settings.settings.volume
                 state.settings.settings.brightness = current.settings.settings.brightness
                 state.settings.settings.muted = current.settings.settings.muted
+                state.settings.settings.focusMode = current.settings.settings.focusMode
+                state.settings.settings.nightMode = current.settings.settings.nightMode
                 state.settings.settings.revision = current.settings.settings.revision
                 state.device.volume = current.device.volume
                 state.device.brightness = current.device.brightness
@@ -676,6 +678,10 @@ final class FlockCoordinator {
         current.settings.settings.volume = patch.volume
         current.settings.settings.muted = patch.muted
         current.settings.settings.brightness = patch.brightness
+        if let focusMode = patch.focusMode, !focusMode.isEmpty {
+            current.settings.settings.focusMode = focusMode
+            current.settings.settings.nightMode = (focusMode == "sleep")
+        }
         current.device.revision = patch.revision
         current.device.volume = patch.volume
         current.device.muted = patch.muted
@@ -709,10 +715,13 @@ final class FlockCoordinator {
                                 && $0.device.muted == patch.muted
                                 && $0.device.brightness == patch.brightness
                         } ?? false
+                        let focusChanged = patch.focusMode.map {
+                            !$0.isEmpty && $0 != prev?.settings.settings.focusMode
+                        } ?? false
                         if applyControls(patch, unitId: unit.id, after: previousRevision, dragging: !canApply()) {
                             let hadPrevious = previousRevision != nil
                             previousRevision = patch.revision
-                            if hadPrevious && (controlsUnchanged || patch.focusMode != nil) && canApply() {
+                            if hadPrevious && (controlsUnchanged || focusChanged) && canApply() {
                                 await refreshUnit(saved, includeSecondary: false, silent: true)
                             }
                         }
@@ -946,9 +955,16 @@ final class FlockCoordinator {
                     args: ["album_ids": .array(selected.map { .string($0) })]
                 )
             }
-            let receipt = try await apiClient.invokeTool(
-                baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "screensaver.sync_now", args: ["album_id": .string(id)]
-            )
+            let receipt: Data
+            do {
+                receipt = try await apiClient.invokeTool(
+                    baseURL: ctx.baseURL, bearerToken: ctx.token, tool: "screensaver.sync_now", args: ["album_id": .string(id)]
+                )
+            } catch QuackAPIError.transport {
+                statusNotice = "Album added. Photos are still syncing."
+                await refreshUnit(unit, includeSecondary: false, silent: true)
+                return
+            }
             let synced = try JSONDecoder().decode(Synced.self, from: receipt).result.synced
             guard let album = synced.first(where: { $0.id == id }) else {
                 throw QuackAPIError.conflict("The display couldn’t sync this album.")

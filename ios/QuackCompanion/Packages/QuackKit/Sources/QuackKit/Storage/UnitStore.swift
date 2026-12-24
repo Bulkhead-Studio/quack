@@ -61,7 +61,7 @@ public final class UnitStore {
     private let activeHomeDefaultsKey = QuackSharedContainer.activeHomeDefaultsKey
     private let activeUnitDefaultsKey = QuackSharedContainer.activeUnitDefaultsKey
     private let lastShareUnitDefaultsKey = QuackSharedContainer.lastShareUnitDefaultsKey
-    private var tokenVersion: Int = 0
+    public private(set) var tokenVersion: Int = 0
     /// In-memory cache of loaded Keychain bearer tokens so SwiftUI body evaluation
     /// never performs synchronous `SecItemCopyMatching` IPC on the main thread.
     @ObservationIgnored private var tokenCache: [String: String?] = [:]

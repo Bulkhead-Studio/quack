@@ -1968,6 +1968,16 @@ async fn fetch_lyrics_inner(
     let allow_title_only_fallback = generic_artist || strict_unmatched_fallback;
     if allow_title_only_fallback {
         let title_only_allow_plain = if strict_unmatched_fallback { false } else { allow_plain };
+        let matches_title_only_guard = |found: &TrackLyrics| -> bool {
+            if !strict_unmatched_fallback {
+                return true;
+            }
+            found.synced
+                && match (duration_secs, found.duration_secs) {
+                    (Some(want), Some(got)) => (want as i64 - got as i64).abs() <= 5,
+                    _ => false,
+                }
+        };
         if let Some(found) = query_lrclib_search(
             &client,
             base,
@@ -1977,16 +1987,7 @@ async fn fetch_lyrics_inner(
             false,
         )
         .await
-        .filter(|found| {
-            if !strict_unmatched_fallback {
-                return true;
-            }
-            found.synced
-                && match (duration_secs, found.duration_secs) {
-                    (Some(want), Some(got)) => (want as i64 - got as i64).abs() <= 5,
-                    _ => false,
-                }
-        })
+        .filter(matches_title_only_guard)
         {
             if found.synced {
                 emit_lyrics_fetch_log(
@@ -1998,7 +1999,7 @@ async fn fetch_lyrics_inner(
                 );
                 return Ok(Some(found));
             }
-            if allow_plain && plain_fallback.is_none() {
+            if title_only_allow_plain && plain_fallback.is_none() {
                 plain_fallback = Some(found);
             }
         }
@@ -2009,10 +2010,11 @@ async fn fetch_lyrics_inner(
                 base,
                 &[("q", norm_title.as_str())],
                 &normalized_query,
-                allow_plain,
+                title_only_allow_plain,
                 false,
             )
             .await
+            .filter(matches_title_only_guard)
         {
             if found.synced {
                 emit_lyrics_fetch_log(
@@ -2024,7 +2026,7 @@ async fn fetch_lyrics_inner(
                 );
                 return Ok(Some(found));
             }
-            if allow_plain && plain_fallback.is_none() {
+            if title_only_allow_plain && plain_fallback.is_none() {
                 plain_fallback = Some(found);
             }
         }
@@ -3334,5 +3336,112 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn known_artist_q_fallback_enforces_duration_and_synced_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    // Answer ONLY the `q=` title-only search path, leaving `/api/get` and
+                    // `track_name=` empty to verify the second query enforces the same guard.
+                    let (status, body) = if path.starts_with("/api/search?")
+                        && path.contains("q=without+you")
+                    {
+                        (
+                            "200 OK",
+                            r#"[
+                                {
+                                    "trackName": "Without You",
+                                    "artistName": "Other Artist Plain",
+                                    "duration": 200,
+                                    "plainLyrics": "Wrong song plain lyrics\nSecond line"
+                                },
+                                {
+                                    "trackName": "Without You",
+                                    "artistName": "Other Artist Far Duration",
+                                    "duration": 218,
+                                    "syncedLyrics": "[00:05.00] Wrong duration synced"
+                                }
+                            ]"#,
+                        )
+                    } else if path.starts_with("/api/search?")
+                        && path.contains("q=exact+match+song")
+                    {
+                        (
+                            "200 OK",
+                            r#"[
+                                {
+                                    "trackName": "Exact Match Song",
+                                    "artistName": "Cover Alias",
+                                    "duration": 202,
+                                    "syncedLyrics": "[00:04.00] Right synced verse"
+                                }
+                            ]"#,
+                        )
+                    } else if path.starts_with("/api/search") {
+                        ("200 OK", "[]")
+                    } else {
+                        ("404 Not Found", "{}")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+
+        // Negative control: known non-generic artist with capitalized title hits `q=without you`,
+        // but both plain lyrics and >5 s duration-mismatched synced lyrics MUST be rejected.
+        let rejected = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Unlisted Indie Duo",
+                title: "Without You",
+                album: None,
+                duration_secs: Some(200),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            rejected.is_none(),
+            "q= fallback for known artist must reject plain and >5s mismatched lyrics, got {rejected:?}"
+        );
+
+        // Positive control: synced match within <=5 s via `q=` still succeeds.
+        let accepted = fetch_best_lyrics_for(
+            Some(&base),
+            &LyricsQuery {
+                artist: "Unlisted Indie Duo",
+                title: "Exact Match Song",
+                album: None,
+                duration_secs: Some(200),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("synced q= fallback within 5s must succeed");
+        assert!(accepted.synced);
+        assert_eq!(accepted.lines[0].text, "Right synced verse");
     }
 }

@@ -66,7 +66,6 @@ pub(crate) fn phrase_frames(voiced: impl DoubleEndedIterator<Item = bool>) -> us
 #[derive(Default)]
 struct Evidence {
     streak: u32,
-    windows_since_reset: u32,
     support: u8,
     high_conf: u8,
     near: u8,
@@ -125,7 +124,6 @@ impl Evidence {
         min_speech_ms: u32,
         quiet_followup: bool,
     ) -> bool {
-        self.windows_since_reset = self.windows_since_reset.saturating_add(1);
         let above_floor = rms.is_finite() && rms >= floor;
         self.support =
             (self.support << 1) | u8::from(above_floor && probability >= SUPPORT_CONFIDENCE);
@@ -188,23 +186,20 @@ impl Evidence {
 
     /// Six high-confidence (`>= MIN_CONFIDENCE`) above-floor windows within the last 8 windows
     /// (`256 ms`), ending on a voiced window: bridges up to a `64 ms` (2-window) mid-word AEC3
-    /// double-talk dip while remaining mathematically impossible for `< 192 ms` transients
-    /// (`<= 5` windows) or pauses `>= 96 ms` (`>= 3` silent windows).
+    /// double-talk dip while rejecting pauses `>= 96 ms` (`>= 3` silent windows) and keeping
+    /// short transients below the 6-window support bar.
     fn bridged_high_conf(&self) -> bool {
         self.voiced && self.high_conf.count_ones() >= NOISY_TTS_MIN_SUPPORT_WINDOWS
     }
 
     /// Strong near-field harmonic rescue for noisy-room TTS barge-in when an AEC3 echo-boundary
     /// dip drops 1–2 Silero windows below `MIN_CONFIDENCE`. Requires `>= 208 ms` sustained
-    /// first-stage speech, `>= 6` post-reset windows (`>= 192 ms` since any noisy-room silence
-    /// wipe, preventing a `140 ms` transient burst after a `120 ms` gap from inheriting prior
-    /// first-stage hangover), `>= 3` near-field windows, `>= 3` periodic windows, `>= 6/8`
+    /// first-stage speech, `>= 3` near-field windows, `>= 3` periodic windows, `>= 6/8`
     /// above-floor Silero support windows ending on speech, and high-confidence Silero agreement
-    /// so steady kitchen noise and self-echo stay rejected.
+    /// so steady kitchen noise, short transient bursts, and self-echo stay rejected.
     fn noisy_corroborated(&self, base: VadFrameUpdate, peak_prob: f32) -> bool {
         self.corroborated(base)
             && base.sustained_speech_ms >= NOISY_CORROBORATED_MIN_SUSTAINED_MS
-            && self.windows_since_reset >= NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS
             && self.near.count_ones() >= 3
             && self.periodic.count_ones() >= 3
             && (self.support & 1 != 0)

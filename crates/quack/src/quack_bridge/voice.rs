@@ -3077,12 +3077,13 @@ impl QuackApplianceController {
                     } else {
                         quack_agent::api_usage::BillingMode::Metered
                     };
-                    let cost = runtime.ctx.api_usage.record_turn_event(
+                    let cost = runtime.ctx.api_usage.record_turn_event_with_turns(
                         provider_name,
                         model_id,
                         billing_mode,
                         taken.clone(),
                         audio_secs,
+                        u64::from(completed_turn),
                     );
                     if !taken.is_empty() {
                         timer.record_token_usage(&taken, cost);
@@ -3773,14 +3774,8 @@ impl QuackApplianceController {
                                 }
                                 Err(err) => {
                                     let eligible = quack_agent::is_gemini_fallback_error(&err);
-                                    let lower_err = err.to_ascii_lowercase();
-                                    let billing_depleted = lower_err.contains("402")
-                                        || lower_err.contains("payment_required")
-                                        || lower_err.contains("billing")
-                                        || lower_err.contains("depleted")
-                                        || lower_err.contains("credit")
-                                        || lower_err.contains("insufficient_quota")
-                                        || lower_err.contains("exhausted");
+                                    let billing_depleted =
+                                        quack_agent::voice::is_billing_depleted_error(&err);
                                     last_err = err;
                                     if billing_depleted {
                                         let cooldown = Self::voice_provider_cooldown_duration(
@@ -4228,6 +4223,7 @@ impl QuackApplianceController {
             let mut not_addressed_closed = false;
             let mut idle_timeout_closed = false;
             let mut outcome_ok = true;
+            let mut post_connect_billing_depleted = false;
             let session_resumed_from_token = timer.trace.resumed;
             was_resumed_bg.store(session_resumed_from_token, Ordering::Release);
             let mut provider_responded_in_turn = false;
@@ -4539,7 +4535,11 @@ impl QuackApplianceController {
                 macro_rules! send_response {
                     ($id:expr, $name:expr, $output:expr $(,)?) => {
                         if let Err(err) = session.send_tool_response($id, $name, $output).await {
-                            record_voice_error(&mut timer.trace, "quack_voice_tool_response_error", &err);
+                            post_connect_billing_depleted |= record_voice_error(
+                                &mut timer.trace,
+                                "quack_voice_tool_response_error",
+                                &err,
+                            );
                             outcome_ok = false;
                             abort_playback = true;
                             break 'live;
@@ -4563,7 +4563,11 @@ impl QuackApplianceController {
                                 opening_guard.reset();
                             }
                             if let Err(err) = session.send_tool_response_batch(batch).await {
-                                record_voice_error(&mut timer.trace, "quack_voice_tool_response_error", &err);
+                                post_connect_billing_depleted |= record_voice_error(
+                                    &mut timer.trace,
+                                    "quack_voice_tool_response_error",
+                                    &err,
+                                );
                                 outcome_ok = false;
                                 abort_playback = true;
                                 break 'live;
@@ -5171,7 +5175,8 @@ impl QuackApplianceController {
                     }
                     LoopAction::UplinkClosed => {}
                     LoopAction::UplinkFailed(err) => {
-                        record_voice_error(&mut timer.trace, "quack_voice_uplink_error", &err);
+                        post_connect_billing_depleted |=
+                            record_voice_error(&mut timer.trace, "quack_voice_uplink_error", &err);
                         outcome_ok = false;
                         abort_playback = true;
                         opening_guard.reset();
@@ -7576,7 +7581,7 @@ impl QuackApplianceController {
                             }
                             pending_screen_sync = true;
                             if let Err(err) = session.settle_tool_call_batch(&ids).await {
-                                record_voice_error(
+                                post_connect_billing_depleted |= record_voice_error(
                                     &mut timer.trace,
                                     "quack_voice_tool_cancel_settle_error",
                                     &err,
@@ -8458,7 +8463,11 @@ impl QuackApplianceController {
                         }
                         Ok(None) => break,
                         Ok(Some(VoiceEvent::Error(err))) => {
-                            record_voice_error(&mut timer.trace, "quack_voice_stream_error", &err);
+                            post_connect_billing_depleted |= record_voice_error(
+                                &mut timer.trace,
+                                "quack_voice_stream_error",
+                                &err,
+                            );
                             outcome_ok = false;
                             break;
                         }
@@ -8474,7 +8483,11 @@ impl QuackApplianceController {
                                         "Project Quack voice session timed out quietly while idle (resume token preserved)"
                                     );
                                 } else {
-                                    record_voice_error(&mut timer.trace, "quack_voice_stream_error", &err);
+                                    post_connect_billing_depleted |= record_voice_error(
+                                        &mut timer.trace,
+                                        "quack_voice_stream_error",
+                                        &err,
+                                    );
                                     outcome_ok = false;
                                 }
                             }
@@ -8617,7 +8630,7 @@ impl QuackApplianceController {
                 if let Ok(mut cds) = provider_cooldowns_bg.lock() {
                     cds.insert(provider_kind, Instant::now() + cooldown);
                 }
-                if timer.trace.error_kind.as_deref() == Some("billing_depleted") {
+                if post_connect_billing_depleted {
                     runtime.ctx.record_voice_provider_billing_cooldown(
                         active_usage_provider,
                         "billing_depleted",
@@ -10089,7 +10102,7 @@ fn redact_voice_error_for_log(msg: &str) -> String {
     quack_agent::policy::sanitize_text(&safe.join(" "), 239)
 }
 
-fn record_voice_error(trace: &mut TurnTrace, event: &'static str, msg: &str) {
+fn record_voice_error(trace: &mut TurnTrace, event: &'static str, msg: &str) -> bool {
     trace.error_kind = Some(classify_voice_error(msg));
     trace.ws_close_code = extract_ws_close_code(msg);
     log::warn!(
@@ -10100,6 +10113,7 @@ fn record_voice_error(trace: &mut TurnTrace, event: &'static str, msg: &str) {
         reason = redact_voice_error_for_log(msg).as_str();
         "Direct voice transport failed"
     );
+    quack_agent::voice::is_billing_depleted_error(msg)
 }
 
 #[derive(Clone)]
