@@ -12,8 +12,8 @@ from PIL import Image, ImageChops
 
 
 def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
-                            negative_control=False, verify_history=False, history_file_exists=None,
-                            unit01=False):
+                            skip=None, negative_control=False, verify_history=False,
+                            history_file_exists=None, unit01=False):
     def element(label, role):
         elements = client.call("qa.ui_tree")["elements"]
         return next((el for el in elements if el.get("role") == role and el.get("label") == label), None)
@@ -164,6 +164,17 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
     def nest_hub_topbar_screensaver(portrait, orientation, size):
         client.call("app.open", app="clock")
         client.call("qa.wait_for", page="home", portrait=portrait, state="home", settled=True, timeout_ms=4000)
+        if unit01:
+            status = client.call("screensaver.status")
+            has_playable = any(
+                a.get("enabled") and int(a.get("photo_count", 0)) > 0
+                for a in (status.get("albums") or [])
+            )
+            if not has_playable:
+                reason = "unit01 has no enabled screensaver photos ready"
+                if skip is not None:
+                    skip(f"09-voice-topbar-screensaver-{orientation}", reason)
+                return
         try:
             gen_before = int(client.call("qa.snapshot").get("screensaver_slide_gen", 0))
             client.call("screensaver.start", style="classic")
@@ -173,51 +184,79 @@ def run_conversation_checks(client, dispatch, check, grab, record_clip, *,
                 if snap_now.get("screensaver_active") and int(snap_now.get("screensaver_slide_gen", 0)) > gen_before:
                     break
                 time.sleep(0.08)
+            client.call("screensaver.pause", paused=True)
             saver_snap = client.call(
                 "qa.wait_for",
                 screensaver_active=True,
+                screensaver_paused=True,
                 state="home",
                 voice_bar_height=0.0,
                 settled=True,
                 timeout_ms=4000,
             )["snapshot"]
-        except Exception as exc:
-            if unit01:
-                check(
-                    f"09-voice-topbar-screensaver-{orientation}",
-                    True,
-                    f"skipped on unit01 with no screensaver photos ready ({type(exc).__name__})",
+            before_img, before_snap = capture_image()
+            slide_gen_before = int(before_snap.get("screensaver_slide_gen") or saver_snap.get("screensaver_slide_gen") or 0)
+            if slide_gen_before <= gen_before:
+                raise AssertionError(
+                    f"Photo Screensaver did not publish a rendered slide before voice wake "
+                    f"(slide_gen {gen_before} -> {slide_gen_before})"
                 )
-                return
-            raise
-        try:
-            before_img, _ = capture_image()
             client.call("qa.voice", step="start")
-            during_snap = client.call("qa.wait_for", state="listening", settled=True, timeout_ms=3000)["snapshot"]
-            bar_bottom = assert_topbar_bounds()
+            # Active voice over Photo Screensaver takes Full Voice Display (voice_bar_height == 0),
+            # keeping the active photo slide underneath and restoring it cleanly on Stop.
+            during_snap = client.call(
+                "qa.wait_for",
+                state="listening",
+                screensaver_active=True,
+                voice_bar_height=0.0,
+                settled=True,
+                timeout_ms=3000,
+            )["snapshot"]
+            require_label("Stop", "Button")
+            if element("Voice bar", "Button") is not None:
+                raise AssertionError("Photo Screensaver voice wake must use Full Voice Display, not docked Voice bar")
+            if element("Current conversation", "Text") is not None:
+                raise AssertionError("Full Voice Display over Photo Screensaver must remain text-free")
             after_img, after_snap = capture_image()
-            shift = round(after_snap.get("voice_bar_height") or during_snap.get("voice_bar_height") or 76)
-            box_before = (120, 140, size[0] - 120, 320)
-            box_shifted = (120, 140 + shift, size[0] - 120, 320 + shift)
-            shifted_diff = mean_band_diff(before_img, box_before, after_img, box_shifted)
-            stationary_diff = mean_band_diff(before_img, box_before, after_img, box_before)
-            pushed_down = (
-                bool(after_snap.get("screensaver_active"))
-                and shift >= 74
-                and shifted_diff <= 14.0
-                and (stationary_diff <= 2.5 or shifted_diff < stationary_diff * 0.7)
-            )
+            box_center = (120, 140, size[0] - 120, size[1] - 140)
+            wake_diff = mean_band_diff(before_img, box_center, after_img, box_center)
             grab(f"09-voice-topbar-screensaver-{orientation}", annotate=False, expected_size=size)
+            tap("Stop", "Button")
+            restored_snap = client.call(
+                "qa.wait_for",
+                state="home",
+                screensaver_active=True,
+                voice_bar_height=0.0,
+                settled=True,
+                timeout_ms=3000,
+            )["snapshot"]
+            restored_img, restored_cap_snap = capture_image()
+            restored_diff = mean_band_diff(before_img, box_center, restored_img, box_center)
+            full_wake_ok = (
+                bool(during_snap.get("screensaver_active"))
+                and bool(after_snap.get("screensaver_active"))
+                and after_snap.get("voice_bar_height") == 0
+                and after_snap.get("character_visible") is False
+                and after_snap.get("family_sprites") == []
+                and wake_diff >= 8.0
+                and bool(restored_snap.get("screensaver_active"))
+                and bool(restored_cap_snap.get("screensaver_active"))
+                and int(restored_cap_snap.get("screensaver_slide_gen") or 0) == slide_gen_before
+                and restored_diff <= 2.0
+            )
             check(
                 f"09-voice-topbar-screensaver-{orientation}",
-                pushed_down,
-                f"active={after_snap.get('screensaver_active')} bar_bottom={bar_bottom:.1f} "
-                f"shift={shift}px shifted_diff={shifted_diff:.2f} stationary_diff={stationary_diff:.2f} "
+                full_wake_ok,
+                f"active={after_snap.get('screensaver_active')} voice_bar_height={after_snap.get('voice_bar_height')} "
+                f"wake_diff={wake_diff:.2f} restored_diff={restored_diff:.2f} "
+                f"restored_active={restored_cap_snap.get('screensaver_active')} "
+                f"slide_gen={slide_gen_before}->{restored_cap_snap.get('screensaver_slide_gen')} "
                 f"started={saver_snap.get('screensaver_active')}",
             )
         finally:
             if client.call("qa.snapshot")["state"] != "home":
                 client.call("qa.voice", step="finish")
+            client.call("screensaver.pause", paused=False)
             client.call("screensaver.stop")
             client.call("qa.wait_for", screensaver_active=False, timeout_ms=3000)
 

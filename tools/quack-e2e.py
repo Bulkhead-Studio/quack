@@ -2193,8 +2193,11 @@ def run_workflows(
 
     def tap_grid_tile(label: str, page: str):
         tree = client.call("qa.ui_tree")
-        tile = next((element for element in tree["elements"]
-                     if element.get("label") == label and element.get("role") == "Button"), None)
+        matches = [
+            element for element in tree["elements"]
+            if element.get("label") == label and element.get("role") == "Button"
+        ]
+        tile = max(matches, key=lambda el: el.get("z_index", -1), default=None)
         if tile is None:
             raise RuntimeError(f"Apps grid has no visible {label} button")
         started = time.monotonic()
@@ -2209,7 +2212,7 @@ def run_workflows(
             client.call("qa.act", action="tap", dispatch=dispatch,
                         x=snap["viewport_width"] // 2, y=snap["viewport_height"] // 2, settle_ms=240)
         client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=320)
-        return client.call("qa.wait_for", page="apps", timeout_ms=3000)["snapshot"]
+        return client.call("qa.wait_for", page="apps", settled=True, timeout_ms=3000)["snapshot"]
 
     def launch_from_grid(label: str, page: str):
         reset_clock()
@@ -3326,6 +3329,7 @@ def run_workflows(
                         created = client.call("timer.set", label="Restart Persist", duration_secs=240)["timer"]
                         persisted_tid = created["id"]
                         launch_from_grid("Settings", "quack-settings")
+                        client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
                         settings_els = client.call("qa.ui_tree")["elements"]
                         restart_btn = next(
                             el for el in settings_els
@@ -3794,12 +3798,22 @@ def run_workflows(
                                 time.sleep(0.06)
                             client.call("app.open", app="apps")
                             one_sub = client.call("qa.wait_for", page="apps",
-                                                  active_timer_glance_visible=True, timeout_ms=3000)["snapshot"]
+                                                  active_timer_glance_visible=True, settled=True,
+                                                  timeout_ms=3000)["snapshot"]
                             sub_tree = client.call("qa.ui_tree")["elements"]
                             pill_1 = next((e for e in sub_tree if e.get("type") == "QuackTimerGlancePill"), None)
-                            hdr_1 = next((e for e in sub_tree if e.get("label") == "Apps" and e.get("role") == "Text"), None)
+                            hdr_1 = next(
+                                (
+                                    e for e in sub_tree
+                                    if e.get("label") == "Apps"
+                                    and e.get("role") == "Text"
+                                    and (e.get("id") == "AppHeader::heading" or e["bounds"][1] < 80.0)
+                                ),
+                                None,
+                            )
                             no_hdr_overlap = (
                                 pill_1 is not None and hdr_1 is not None
+                                and hdr_1["bounds"][0] <= 100.0
                                 and pill_1["bounds"][0] >= hdr_1["bounds"][0] + hdr_1["bounds"][2]
                             )
                             grab(f"16b-timer-glance-single-{orientation}", annotate=False, expected_size=size)
@@ -4144,7 +4158,7 @@ def run_workflows(
                 conversation_checks = runpy.run_path(str(Path(__file__).with_name("quack-e2e-voice.py")))
                 conversation_checks["run_conversation_checks"](
                     client, dispatch, check, grab, record_clip,
-                    negative_control=feature_negative_control, verify_history=not unit01,
+                    skip=skip, negative_control=feature_negative_control, verify_history=not unit01,
                     unit01=unit01,
                 )
 
@@ -4175,7 +4189,7 @@ def run_workflows(
                 open_apps_from_clock()
                 check_app_inventory(client.call("qa.ui_tree"), "portrait")
                 tap_grid_tile("Settings", "quack-settings")
-                time.sleep(0.32)
+                client.call("qa.wait_for", page="quack-settings", portrait=True, settled=True, timeout_ms=3000)
                 grab("20-portrait-settings", annotate=False, expect_non_black=0.015, expected_size=(800, 1280))
                 with collect_workflow("02-restart-cancel-portrait"):
                     check_restart_cancellation(client, dispatch, grab, portrait=True)
@@ -4198,6 +4212,7 @@ def run_workflows(
                     client.call("display.orientation_set", mode="portrait" if portrait else "landscape")
                     client.call("qa.wait_for", portrait=portrait, settled=True, timeout_ms=5000)
                     launch_from_grid("Weather", "weather")
+                    client.call("qa.wait_for", page="weather", portrait=portrait, settled=True, timeout_ms=3000)
                     check_weather_details(client, dispatch, grab, portrait)
                     check("weather-forecast-details", True,
                           f"hourly detail, daily page and both return gestures passed in portrait={portrait}")
@@ -4212,7 +4227,7 @@ def run_workflows(
                 reset_clock()
 
                 client.call("app.open", app="settings")
-                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
                 time.sleep(0.25)
 
                 settings_tree = client.call("qa.ui_tree")
@@ -4479,7 +4494,7 @@ def run_workflows(
                                 points=[[640, 782], [640, 360]], duration_ms=260, settle_ms=360)
                     if client.call("qa.snapshot")["page"] != "apps":
                         client.call("app.open", app="apps")
-                        client.call("qa.wait_for", page="apps", timeout_ms=3000)
+                    client.call("qa.wait_for", page="apps", settled=True, timeout_ms=3000)
                     apps_tree = client.call("qa.ui_tree")
                     photos_tile = next(
                         (el for el in apps_tree.get("elements", [])
@@ -4671,7 +4686,7 @@ def run_workflows(
                 reset_clock()
 
                 client.call("app.open", app="settings")
-                client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
                 time.sleep(0.25)
 
                 comp_btn = find_ui_el("companion-card", ("Companion QR", "Phone Companion", "Phone"))
@@ -5655,7 +5670,7 @@ def run_workflows(
                     # 2. Apps -> Settings tap latency + mid-edge swipe-back.
                     client.call("qa.act", action="tap", dispatch=dispatch, x=640, y=400, settle_ms=220)
                     client.call("qa.act", action="tap", dispatch=dispatch, label="Apps", settle_ms=260)
-                    client.call("qa.wait_for", page="apps", timeout_ms=3000)
+                    client.call("qa.wait_for", page="apps", settled=True, timeout_ms=3000)
                     t0 = time.monotonic()
                     tap_grid_tile("Settings", "quack-settings")
                     reaction_ms["tap_apps_to_settings"] = round((time.monotonic() - t0) * 1000.0, 1)
@@ -5691,7 +5706,7 @@ def run_workflows(
 
                     # 11 & 12. Settings overlays (Phone Companion & Screen Saver Setup) step back 1 level to Settings.
                     client.call("app.open", app="settings")
-                    client.call("qa.wait_for", page="quack-settings", timeout_ms=3000)
+                    client.call("qa.wait_for", page="quack-settings", settled=True, timeout_ms=3000)
                     time.sleep(0.2)
                     st_tree = client.call("qa.ui_tree")
                     comp_el = next(
