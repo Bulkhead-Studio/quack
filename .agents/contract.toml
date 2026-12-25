@@ -10,6 +10,7 @@ managed = true
 [docs]
 agents_max_lines = 40
 agents_max_bytes = 4096
+decisions_max_bytes = 20480
 required_root_docs = ["README.md", "AGENTS.md", "CLAUDE.md", "DECISIONS.md", "SECURITY.md"]
 forbid_docs_dir = true
 nested_readme_max_lines = 60
@@ -26,5 +27,6 @@ check_bare_skills_dir = true
 dir = "tools"
 sync_check_docs = true
 sync_check_private = true
+god_file_max_lines = 2000
 spdx_license = "GPL-3.0-or-later"
 spdx_copyright = ["2026 Andrea Mattera", "2026 Guy Dahan"]
