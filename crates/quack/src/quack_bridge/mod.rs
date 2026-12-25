@@ -2330,10 +2330,11 @@ impl QuackApplianceController {
         };
         #[cfg(not(feature = "qa"))]
         let tool = None;
+        let principal = mcp_http_principal(local_addr);
         let handle = self.tokio_rt.spawn(async move {
             if let Err(e) = mcp_server::serve_http_with_options(
                 runtime,
-                CallerPrincipal::ExternalMcp,
+                principal,
                 listener,
                 allow_ips,
                 bearer_token,
@@ -2629,9 +2630,40 @@ pub fn apply_lounge_volume_patch(
     (updated.volume, updated.muted, changed)
 }
 
+fn mcp_http_principal(local_addr: SocketAddr) -> CallerPrincipal {
+    #[cfg(feature = "qa")]
+    if local_addr.ip().is_loopback() {
+        // WHY: QA builds (`--features qa`) already bind loopback `/mcp` with `LoopbackTool`
+        // (`qa.*` UI/touch/voice injection) for `quack-e2e.py` and in-process integration suites.
+        // Non-loopback binds and all production (`!feature(qa)`) builds strictly keep `ExternalMcp`.
+        return CallerPrincipal::MaintainerCli;
+    }
+    #[cfg(not(feature = "qa"))]
+    let _ = local_addr;
+    CallerPrincipal::ExternalMcp
+}
+
 #[cfg(test)]
 mod ha_refresh_backoff_tests {
     use super::*;
+
+    #[test]
+    fn mcp_http_principal_is_loopback_qa_only_and_external_mcp_otherwise() {
+        let lo4: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let lo6: SocketAddr = "[::1]:8765".parse().unwrap();
+        let lan: SocketAddr = "192.0.2.10:8765".parse().unwrap();
+        assert_eq!(mcp_http_principal(lan), CallerPrincipal::ExternalMcp);
+        #[cfg(feature = "qa")]
+        {
+            assert_eq!(mcp_http_principal(lo4), CallerPrincipal::MaintainerCli);
+            assert_eq!(mcp_http_principal(lo6), CallerPrincipal::MaintainerCli);
+        }
+        #[cfg(not(feature = "qa"))]
+        {
+            assert_eq!(mcp_http_principal(lo4), CallerPrincipal::ExternalMcp);
+            assert_eq!(mcp_http_principal(lo6), CallerPrincipal::ExternalMcp);
+        }
+    }
 
     #[test]
     fn ha_refresh_backoff_skips_60s_after_repeated_failures_and_resets_on_recovery_or_reconfig() {
