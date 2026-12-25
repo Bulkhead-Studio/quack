@@ -1168,10 +1168,19 @@ def check_unreplayed_backends(root: pathlib.Path) -> list[str]:
 
     sources = {path.relative_to(root).as_posix(): shipped(path) for path in agent.rglob("*.rs")
                if re.match(r"(?:voice|prompt)", path.relative_to(agent).as_posix()) and "/tests" not in path.as_posix()}
-    # The live prompt is assembled in tools.rs, which otherwise wires every backend together.
-    tools = agent / "tools.rs"
-    if tools.is_file() and (body := re.search(r"^    fn assemble_prompt\(.*?^    \}\n", shipped(tools), re.M | re.S)):
-        sources["crates/quack-agent/src/tools.rs assemble_prompt"] = body[0]
+    # The live prompt is assembled in tools/prompt_context.rs (or tools.rs), which otherwise wires every backend together.
+    tools_candidates: list[pathlib.Path] = []
+    if (agent / "tools.rs").is_file():
+        tools_candidates.append(agent / "tools.rs")
+    tools_dir = agent / "tools"
+    if tools_dir.is_dir():
+        tools_candidates.extend(
+            p for p in sorted(tools_dir.rglob("*.rs")) if "/tests/" not in p.as_posix()
+        )
+    for tools_file in tools_candidates:
+        if body := re.search(r"^    fn assemble_prompt\(.*?^    \}\n", shipped(tools_file), re.M | re.S):
+            rel_tools = tools_file.relative_to(root).as_posix()
+            sources[f"{rel_tools} assemble_prompt"] = body[0]
     library = shipped(agent / "lib.rs") if (agent / "lib.rs").is_file() else ""
     errs = []
     for name in names:
@@ -2843,6 +2852,18 @@ def run_self_test() -> int:
                 _write_file(r / "crates/quack-agent/src/voice_replay.rs", "fn f() { crate::reply_language(); }\n"),
             ),
             "voice_replay.rs: names `health`",
+        ),
+        (
+            "unreplayed_backend_in_tools_prompt_context_assemble_prompt",
+            check_unreplayed_backends,
+            lambda r: (
+                _write_file(r / "tools/quack-promotion-eval.py", 'UNREPLAYED = ("stock_packs",)\n'),
+                _write_file(
+                    r / "crates/quack-agent/src/tools/prompt_context.rs",
+                    "impl QuackRuntime {\n    fn assemble_prompt(&self) {\n        let _ = crate::stock_packs::INDEX;\n    }\n}\n",
+                ),
+            ),
+            "crates/quack-agent/src/tools/prompt_context.rs assemble_prompt: names `stock_packs`",
         ),
         (
             "eval_baseline_known_failure_names_no_test",

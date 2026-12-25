@@ -326,24 +326,33 @@ def extract_voice_facade_tools(repo_root: pathlib.Path) -> list[dict[str, Any]]:
 
 
 def extract_canonical_tools(repo_root: pathlib.Path) -> list[dict[str, Any]]:
-    rel_path = "crates/quack-agent/src/tools.rs"
-    src = read_text_lf(repo_root / rel_path)
-    head = strip_cfg_test_mod(src)
+    tools_dir = repo_root / "crates" / "quack-agent" / "src" / "tools"
+    candidates: list[pathlib.Path] = []
+    if tools_dir.is_dir():
+        candidates.extend(
+            p for p in sorted(tools_dir.rglob("*.rs")) if "tests" not in p.relative_to(tools_dir).parts
+        )
+    elif (repo_root / "crates" / "quack-agent" / "src" / "tools.rs").is_file():
+        candidates.append(repo_root / "crates" / "quack-agent" / "src" / "tools.rs")
     pat = re.compile(
         r'FunctionTool::new\(\s*"([^"]+)"\s*,\s*"((?:[^"\\]|\\.)*)"',
         re.DOTALL,
     )
     tools: list[dict[str, Any]] = []
-    for m in pat.finditer(head):
-        line = head[: m.start(1)].count("\n") + 1
-        tools.append(
-            {
-                "name": unescape_rust_string(m.group(1)),
-                "description": unescape_rust_string(m.group(2)),
-                "path": rel_path,
-                "line": line,
-            }
-        )
+    for path in candidates:
+        rel_path = path.relative_to(repo_root).as_posix()
+        src = read_text_lf(path)
+        head = strip_cfg_test_mod(src)
+        for m in pat.finditer(head):
+            line = head[: m.start(1)].count("\n") + 1
+            tools.append(
+                {
+                    "name": unescape_rust_string(m.group(1)),
+                    "description": unescape_rust_string(m.group(2)),
+                    "path": rel_path,
+                    "line": line,
+                }
+            )
     return tools
 
 
@@ -444,28 +453,34 @@ def build_code_extracted_chunks(
             domain = t["name"].split(".", 1)[0]
             grouped.setdefault(domain, []).append(t)
 
-        all_start = min(t["line"] for t in canonical_tools)
-        all_end = max(t["line"] for t in canonical_tools)
+        index_path = (
+            "crates/quack-agent/src/tools/mod.rs"
+            if (repo_root / "crates/quack-agent/src/tools/mod.rs").is_file()
+            else "crates/quack-agent/src/tools.rs"
+        )
+        index_lines = len(read_text_lf(repo_root / index_path).splitlines())
         chunks.append(
             {
-                "id": f"crates/quack-agent/src/tools.rs#{all_start}-{all_end}",
-                "path": "crates/quack-agent/src/tools.rs",
+                "id": f"{index_path}#1-{index_lines}",
+                "path": index_path,
                 "kind": "code-extracted",
                 "heading": f"Canonical QuackRuntime Tools Index ({len(canonical_tools)})",
-                "start_line": all_start,
-                "end_line": all_end,
+                "start_line": 1,
+                "end_line": index_lines,
                 "text": ", ".join(t["name"] for t in canonical_tools),
             }
         )
 
         for domain, items in grouped.items():
-            d_start = min(t["line"] for t in items)
-            d_end = max(t["line"] for t in items)
+            d_path = items[0]["path"]
+            same_file_lines = [t["line"] for t in items if t["path"] == d_path]
+            d_start = min(same_file_lines)
+            d_end = max(same_file_lines)
             lines = [f"- {t['name']} (L{t['line']}): {t['description']}" for t in items]
             chunks.append(
                 {
-                    "id": f"crates/quack-agent/src/tools.rs#{d_start}-{d_end}",
-                    "path": "crates/quack-agent/src/tools.rs",
+                    "id": f"{d_path}#{d_start}-{d_end}",
+                    "path": d_path,
                     "kind": "code-extracted",
                     "heading": f"Canonical Tools: {domain}.* ({len(items)})",
                     "start_line": d_start,
@@ -822,7 +837,7 @@ def generate_llms_txt(
             "",
             f"- **VoiceFacade (`crates/quack-agent/src/voice_facade.rs`):** {len(vf_tools)} tools (`<= 6,800 B` wire ceiling): "
             + ", ".join(f"`{t['name']}`" for t in vf_tools),
-            f"- **Canonical `QuackRuntime` (`crates/quack-agent/src/tools.rs`):** {len(canon_tools)} governed tools gated by `QuackPolicyPlugin`.",
+            f"- **Canonical `QuackRuntime` (`crates/quack-agent/src/tools/`):** {len(canon_tools)} governed tools gated by `QuackPolicyPlugin`.",
             "",
             f"## Boards & OS Migrations",
             "",
