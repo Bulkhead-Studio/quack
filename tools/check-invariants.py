@@ -1277,6 +1277,23 @@ def check_eval_baseline_contract(root: pathlib.Path) -> list[str]:
                         for crate in ("quack", "quack-agent") for path in (root / "crates" / crate).rglob("*.rs"))
         errs += [f"eval/baseline.json: known failure {name} is not a test in crates/quack or crates/quack-agent"
                  for name in known if not re.search(rf"\bfn {re.escape(name.rsplit('::', 1)[-1])}\(", tests)]
+    lab_known = (data.get("voice_reference") or {}).get("lab_standin_known_failures")
+    if lab_known is not None:
+        if not isinstance(lab_known, dict):
+            errs.append("eval/baseline.json: `voice_reference.lab_standin_known_failures` must be an object")
+        else:
+            lab_spec_path = root / "eval" / "household-lab.json"
+            if lab_spec_path.is_file():
+                lab_scenes = {
+                    s["id"]
+                    for s in json.loads(lab_spec_path.read_text(encoding="utf-8")).get("scenes", [])
+                    if isinstance(s, dict) and isinstance(s.get("id"), str)
+                }
+                errs += [
+                    f"eval/baseline.json: lab_standin_known_failures scene {name!r} is not in eval/household-lab.json"
+                    for name in lab_known
+                    if name not in lab_scenes
+                ]
 
     measured = data.get("measured_metrics")
     if not isinstance(measured, dict):
@@ -1371,6 +1388,22 @@ def check_eval_harnesses_selftest(root: pathlib.Path) -> list[str]:
             errs.append(
                 f"tools/quack-pack-builder/audit_packs.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
             )
+    for tool_name in ("quack-promotion-eval.py", "quack-dialogue-eval.py", "quack-lab-eval.py"):
+        tool_py = root / "tools" / tool_name
+        if tool_py.is_file():
+            res = subprocess.run(
+                [sys.executable, str(tool_py), "--self-test", "--json"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if res.returncode != 0:
+                tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
+                errs.append(
+                    f"tools/{tool_name} --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
+                )
     cargo_sh = root / "tools" / "quack-cargo.sh"
     if cargo_sh.is_file():
         res = subprocess.run(
@@ -1386,6 +1419,52 @@ def check_eval_harnesses_selftest(root: pathlib.Path) -> list[str]:
             errs.append(
                 f"tools/quack-cargo.sh --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
             )
+    return errs
+
+
+def check_release_gate_honesty(root: pathlib.Path) -> list[str]:
+    """Enforce honest release gating: lab-standin in release_checks and zero green-washed pass verdicts."""
+    errs: list[str] = []
+    baseline_path = root / "eval" / "baseline.json"
+    if baseline_path.is_file():
+        try:
+            data = json.loads(baseline_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            errs.append(f"eval/baseline.json: invalid JSON ({exc})")
+        else:
+            checks = data.get("release_checks")
+            if isinstance(checks, list):
+                for req in ("lab-standin", "voice-promotion"):
+                    if req not in checks:
+                        errs.append(f"eval/baseline.json: release_checks must include {req!r}")
+    promo_py = root / "tools" / "quack-promotion-eval.py"
+    if promo_py.is_file():
+        text = promo_py.read_text(encoding="utf-8")
+        if "def promotion_verdict_status(" not in text or '"canary-degraded"' not in text:
+            errs.append("tools/quack-promotion-eval.py: must define promotion_verdict_status() with 'canary-degraded'")
+        else:
+            try:
+                import runpy as _runpy
+                ns = _runpy.run_path(str(promo_py))
+                verdict_fn = ns.get("promotion_verdict_status")
+                if not callable(verdict_fn):
+                    errs.append("tools/quack-promotion-eval.py: promotion_verdict_status is not callable")
+                else:
+                    if verdict_fn(earned_tier="canary", done_met=False, unmeasured_models=[], problems=[]) == "pass":
+                        errs.append("tools/quack-promotion-eval.py: unmet DONE targets must never return 'pass'")
+                    if verdict_fn(earned_tier="release", done_met=False, unmeasured_models=[], problems=[]) == "pass":
+                        errs.append("tools/quack-promotion-eval.py: release with done_met=False must never return 'pass'")
+                    if verdict_fn(earned_tier="release", done_met=True, unmeasured_models=["gpt-live-1.2-codex"], problems=[]) == "pass":
+                        errs.append("tools/quack-promotion-eval.py: non-empty unmeasured_models must never return 'pass'")
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"tools/quack-promotion-eval.py: failed honesty check ({exc})")
+    eval_py = root / "tools" / "quack-eval.py"
+    if eval_py.is_file():
+        text = eval_py.read_text(encoding="utf-8")
+        if "Refusing to stamp pass receipt" not in text:
+            errs.append("tools/quack-eval.py: write_eval_receipt must reject 'pass' when DONE is unmet or models are unmeasured")
+        if '"canary-degraded"' not in text:
+            errs.append("tools/quack-eval.py: must emit explicit 'canary-degraded' status for unmet DONE / unmeasured models")
     return errs
 
 
@@ -2232,6 +2311,22 @@ def check_build_vm_thrash_guards(root: pathlib.Path) -> list[str]:
                     f"tools/quack-sim.sh:{idx}: SIM_PROFILE must default to `release`, not `release-canary`"
                 )
 
+    for tool_name in ("quack-promotion-eval.py", "quack-dialogue-eval.py", "quack-lab-eval.py"):
+        tool_py = root / "tools" / tool_name
+        if tool_py.is_file():
+            res = subprocess.run(
+                [sys.executable, str(tool_py), "--self-test", "--json"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if res.returncode != 0:
+                tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
+                errs.append(
+                    f"tools/{tool_name} --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
+                )
     cargo_sh = root / "tools" / "quack-cargo.sh"
     if cargo_sh.is_file():
         cargo_txt = cargo_sh.read_text(encoding="utf-8", errors="replace")
@@ -2283,6 +2378,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("eval_baseline_contract", check_eval_baseline_contract),
     ("unreplayed_backends", check_unreplayed_backends),
     ("eval_harnesses_selftest", check_eval_harnesses_selftest),
+    ("release_gate_honesty", check_release_gate_honesty),
     ("voice_facade_schema_cap", check_voice_facade_schema_cap),
     ("external_mcp_least_privilege_and_second_opinion", check_external_mcp_least_privilege_and_second_opinion),
     ("no_media_decoder_stderr_null", check_no_media_decoder_stderr_null),
@@ -3455,6 +3551,20 @@ def run_self_test() -> int:
                 ),
             ),
         ),
+        (
+            "release_gate_honesty_ok",
+            check_release_gate_honesty,
+            lambda r: (
+                _write_file(
+                    r / "eval/baseline.json",
+                    json.dumps({"release_checks": ["lab-standin", "voice-promotion"]}),
+                ),
+                _write_file(
+                    r / "tools/quack-eval.py",
+                    'def write_eval_receipt():\n    raise ValueError("Refusing to stamp pass receipt")\n    return "canary-degraded"\n',
+                ),
+            ),
+        ),
     ]
 
     for name, declaration in [
@@ -3655,6 +3765,56 @@ def run_self_test() -> int:
                 "#!/usr/bin/env bash\nexit 1\n",
             ),
             "tools/quack-cargo.sh --self-test failed",
+        ),
+        (
+            "eval_harnesses_selftest_catches_broken_promotion_eval",
+            check_eval_harnesses_selftest,
+            lambda r: _write_file(
+                r / "tools/quack-promotion-eval.py",
+                "import sys\nsys.exit(1)\n",
+            ),
+            "tools/quack-promotion-eval.py --self-test failed",
+        ),
+        (
+            "release_gate_honesty_missing_lab_standin",
+            check_release_gate_honesty,
+            lambda r: _write_file(
+                r / "eval/baseline.json",
+                json.dumps({"release_checks": ["lab-eval-selftest", "voice-promotion"]}),
+            ),
+            "release_checks must include 'lab-standin'",
+        ),
+        (
+            "release_gate_honesty_greenwashed_unmet_done",
+            check_release_gate_honesty,
+            lambda r: _write_file(
+                r / "tools/quack-promotion-eval.py",
+                'def promotion_verdict_status(*, earned_tier, done_met, unmeasured_models, problems=(), missing=False):\n'
+                '    _ = "canary-degraded"\n'
+                '    return "pass"\n',
+            ),
+            "unmet DONE targets must never return 'pass'",
+        ),
+        (
+            "release_gate_honesty_greenwashed_unmeasured_models",
+            check_release_gate_honesty,
+            lambda r: _write_file(
+                r / "tools/quack-promotion-eval.py",
+                'def promotion_verdict_status(*, earned_tier, done_met, unmeasured_models, problems=(), missing=False):\n'
+                '    if not done_met:\n'
+                '        return "canary-degraded"\n'
+                '    return "pass"\n',
+            ),
+            "non-empty unmeasured_models must never return 'pass'",
+        ),
+        (
+            "release_gate_honesty_missing_receipt_guard",
+            check_release_gate_honesty,
+            lambda r: _write_file(
+                r / "tools/quack-eval.py",
+                'def write_eval_receipt():\n    return "pass"\n',
+            ),
+            "write_eval_receipt must reject 'pass'",
         ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:

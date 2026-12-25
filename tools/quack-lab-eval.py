@@ -1022,7 +1022,31 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                 if expect.get("canvas_tier"):
                     tiers_seen = [ev["value"] for ev in _events_in(events, "canvas_tier", from_ms, win_hi) if ev["value"]]
                     final_tier = _state_at(events, "canvas_tier", win_hi, None)
-                    if expect["canvas_tier"] not in tiers_seen and final_tier != expect["canvas_tier"]:
+                    tier_ok = expect["canvas_tier"] in tiers_seen or final_tier == expect["canvas_tier"]
+                    # In $0 offline stand_in mode without cloud visual keys, canvas.picture starts
+                    # in tier="drawing"/render="loading" and can flip to tier="error" (visual_unconfigured)
+                    # before the 20 ms witness poll ticks. Accept that transition only when the persisted
+                    # TurnTrace proves canvas.show started a picture in loading state and failed solely on
+                    # visual_unconfigured.
+                    if not tier_ok and expect["canvas_tier"] == "drawing":
+                        traces = record.get("traces", [])
+                        started_pic = any(
+                            isinstance(tr.get("canvas"), dict)
+                            and tr["canvas"].get("picture") is True
+                            and tr["canvas"].get("render") == "loading"
+                            and any(
+                                t.get("tool") == "canvas.show" and t.get("ok") is True and t.get("status") == "started"
+                                for t in tr.get("tools", [])
+                            )
+                            for tr in traces
+                        )
+                        unconfigured_only = all(
+                            tr["canvas"].get("picture_failure") in (None, "visual_unconfigured")
+                            for tr in traces
+                            if isinstance(tr.get("canvas"), dict)
+                        )
+                        tier_ok = started_pic and unconfigured_only and "error" in tiers_seen
+                    if not tier_ok:
                         issues.append("wrong_canvas_tier")
 
             # Voice intervals for this step (strictly after the interrupted reply fell silent).
@@ -1593,6 +1617,31 @@ def self_test() -> dict:
     canvas_miss = json.loads(json.dumps(canvas_ok))
     canvas_miss["events"] = []
     tc.assertIn("missing_canvas", grade_scene(canvas_spec, canvas_miss, None, None)["issues"])
+    # Offline stand_in picture probe: fast (<20ms) drawing->error(visual_unconfigured) transition
+    # passes only when TurnTrace proves canvas.show started a loading picture and only visual_unconfigured failed.
+    pic_spec = next(s for s in spec["scenes"] if s["id"] == "canvas-picture-null-args-en")
+    pic_fast_unconfigured = dict(
+        scene="canvas-picture-null-args-en", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=400,
+        said=[dict(id="draw_rocket", from_ms=2000, until_ms=3200, waited_in_vain=False)],
+        events=[
+            dict(ms=2100, kind="wakes", value=1),
+            dict(ms=3700, kind="canvas_active", value=True),
+            dict(ms=3700, kind="canvas_tier", value="error"),
+        ],
+        traces=[
+            dict(turn_id=1, canvas=dict(picture=True, render="loading"),
+                 tools=[dict(tool="canvas.show", ok=True, status="started", duration_ms=1)]),
+            dict(turn_id=1, canvas=dict(picture=True, render="failed", picture_failure="visual_unconfigured"),
+                 tools=[]),
+        ],
+    )
+    tc.assertEqual(grade_scene(pic_spec, pic_fast_unconfigured, None, None)["status"], "pass")
+    pic_other_err = json.loads(json.dumps(pic_fast_unconfigured))
+    pic_other_err["traces"][1]["canvas"]["picture_failure"] = "policy_blocked"
+    tc.assertIn("wrong_canvas_tier", grade_scene(pic_spec, pic_other_err, None, None)["issues"])
+    pic_not_started = json.loads(json.dumps(pic_fast_unconfigured))
+    pic_not_started["traces"][0]["tools"][0].update(ok=False, status="error", error_code="canvas.conflicting_picture_request")
+    tc.assertIn("wrong_canvas_tier", grade_scene(pic_spec, pic_not_started, None, None)["issues"])
 
     # Compare gate: blocks lost scenes, missing scenes, empty candidates, missing ASR, and hard UX regressions
     base_rep = dict(

@@ -95,7 +95,7 @@ The duplex scorecard interrupts a reply at every echo phase, in a quiet room and
 | Voice code a paired run cannot execute | A declared complaint whose known failure now passes, or `maintenance` |
 | Voice code a paired run executes | The same, plus paired runs on every model with no lost case, slowdown or new unrequested action. A paired gain also proves the complaint |
 
-`release` means finished: every agreed target on both corpora and no known failure left. The deployer gives a canary only to a display that accepts one and runs the build it was compared with.
+`release` (`"status": "pass"`) means finished: every agreed `DONE` target on both corpora, zero unmeasured models (`unmeasured_models == []`), and zero known shortfalls left. When hard checks and canary non-regression pass (`canary.blockers == []`) while `DONE` targets remain unmet or any model is unmeasured, the scorecard and receipt emit `"status": "canary-degraded"` (`done_met: false`) — never `"pass"`. Bare `--gate release` fails closed (`rc=1`) on `"canary-degraded"`; pass `--allow-canary` or `--voice-target maintenance` for explicitly-flagged canary deployment (`rc=0` while receipt still stamps `"canary-degraded"`). The deployer gives a canary only to a display that accepts one and runs the build it was compared with.
 
 1. Run `python3 tools/quack-eval.py --gate soak --unit "$unit" --since 6h --json`. Only counters leave the unit. Corrections, repeated requests and half-done requests are leads to reproduce, not verdicts. Missing coverage cannot clear the window.
 2. Reproduce each field symptom and a working neighbor. Run `python3 tools/quack-eval.py --gate household --json` for appliance playback, interruptions and the current verdict. List a new failing test under `known_failures` only if it fails on every run of the household's voice code, and set `proofs_at` to the commit that holds it. The fix must leave that test and its helpers unchanged.
@@ -113,7 +113,7 @@ mkdir -p "$evidence/$model/$side"
 python3 tools/quack-dialogue-eval.py --family --live --voice-target "$complaint" --model "$model" --quackctl "$ctl" --state-dir "$state" --fixtures "$family" --asr-dir "$whisper" --json > "$evidence/$model/$side/$trial.json"
 ```
 
-5. Commit, then run `python3 tools/quack-eval.py --gate release --voice-target "$complaint" --voice-evidence "$evidence" --json` offline. Later commits that leave the replayed code alone keep the evidence valid.
+5. Commit, then run `python3 tools/quack-eval.py --gate release --voice-target "$complaint" --voice-evidence "$evidence" --json` offline (add `--allow-canary` when deploying a non-`maintenance` improvement canary before full `DONE` is reached). Later commits that leave the replayed code alone keep the evidence valid.
 6. Check the same soak gate after deployment. Any new symptom becomes a failing replay before another change. Once the family keeps the canary, move the whole `voice_reference` to it in one commit.
 
 ### Full-path realistic household lab (`0 dB`)
@@ -122,6 +122,7 @@ Use [`tools/quack-lab-eval.py`](../../../tools/quack-lab-eval.py) + [`eval/house
 
 ```sh
 python3 tools/quack-lab-eval.py --self-test --json
+python3 tools/quack-eval.py --gate lab-standin --json   # $0 0 dB full-path stand_in gate (also wired into --gate release)
 python3 tools/quack-lab-eval.py --prepare --fixtures "$lab" --engine voxcpm2 --json
 python3 tools/quack-lab-eval.py --audit-inputs --fixtures "$lab" --asr-dir "$whisper" --json
 python3 tools/quack-lab-eval.py --run --fixtures "$lab" --out "$lab_out" --provider stand_in --asr-dir "$whisper" --json

@@ -58,13 +58,57 @@ COMPLAINTS = {
                          "extra_completion", "response_before_input_finished", "false_rejection",
                          "missed_interrupt", "unexpected_interrupt")),
     "wording": frozenset(("reply_language", "reply_length", "long_reply", "wrong_spoken_content",
-                          "unexpected_speech", "tool_speech", "unexpected_device_prompt")),
+                          "model_phrase_mismatch", "unexpected_speech", "tool_speech", "unexpected_device_prompt")),
     "wrong": frozenset(("wrong_tool_sequence", "wrong_action", "wrong_target", "wrong_sound", "wrong_take",
                         "wrong_recording", "wrong_tool_language", "wrong_timer_state", "wrong_duration_secs",
                         "wrong_reason", "wrong_game_move", "wrong_starting_music_state",
                         "wrong_final_music_state", "unexpected_timer_change", "unrequested_tool",
                         "repeated_tool", "blocked_action", "withdrawn", "timer_conflict")),
 }
+# Diagnostic severity buckets so severe wrong-tool/silent failures (e.g. holdoutcow-he) and
+# latency failures (e.g. paused-*) are never buried under phrase-format disobedience (digit-*).
+FAILURE_BUCKETS = (
+    ("severe_action_or_silent", frozenset((
+        "no_speech", "bad_sound_intro", "bad_sound_intro_audio", "pre_play_speech_suppressed",
+        "recognition_mismatch", "missing_stop_clause", "no_final_words",
+        "incomplete", "transport_error", "extra_completion", "response_before_input_finished",
+        "false_rejection", "missed_interrupt", "unexpected_interrupt",
+        "tool_speech", "unexpected_device_prompt",
+        "wrong_tool_sequence", "wrong_action", "wrong_target", "wrong_sound", "wrong_take",
+        "wrong_recording", "wrong_timer_state", "wrong_duration_secs", "wrong_reason",
+        "wrong_game_move", "wrong_starting_music_state", "wrong_final_music_state",
+        "unexpected_timer_change", "unrequested_tool", "repeated_tool", "blocked_action",
+        "withdrawn", "timer_conflict",
+    ))),
+    ("latency", COMPLAINTS["slow"]),
+    ("audio_delivery", frozenset(("audio_gap", "unverified_playout", "output_clipping"))),
+    ("announcement_audio_unverified", frozenset(("spoken_target_unverified",))),
+    ("phrase_format", frozenset((
+        "model_phrase_mismatch", "reply_language", "reply_length", "long_reply",
+        "wrong_spoken_content", "unexpected_speech", "wrong_tool_language",
+    ))),
+)
+
+
+def summarize_failures(records):
+    """Partition failed turns by highest-severity bucket and count raw issue codes."""
+    by_bucket = {name: 0 for name, _ in FAILURE_BUCKETS}
+    by_issue = Counter()
+    for row in records:
+        if row.get("status") == "passed":
+            continue
+        codes = set(row.get("issues") or ()) | set(row.get("projected_issues") or ())
+        if not codes and row.get("status") not in (None, "passed"):
+            codes = {"transport_error"}
+        if "no_speech" in codes:
+            codes -= {"unverified_playout", "reply_length", "reply_language",
+                      "wrong_spoken_content", "model_phrase_mismatch"}
+        by_issue.update(codes)
+        for name, members in FAILURE_BUCKETS:
+            if codes & members:
+                by_bucket[name] += 1
+                break
+    return dict(by_bucket=by_bucket, by_issue=dict(sorted(by_issue.items())))
 # What a voice change may claim. `compound` is any failure in a two-part request. `maintenance` claims nothing.
 VOICE_TARGETS = (*COMPLAINTS, "compound", "maintenance")
 SOUND_INTRO_REASONS = frozenset((
@@ -455,6 +499,21 @@ def check_family(check, good):
         literal = dict(ok, calls=[], first_tool_ms=None, output_words=len(words(digit)), recognition={"contrast":"digit"})
         check.assertEqual(turn_status(grade(number, literal, lang)), "passed")
         check.assertEqual(turn_status(grade(number, dict(literal, calls=[sound]), lang)), "failed")
+        # Strict phrase-format guard stays enforced on digit cases, but classifies spoken disobedience
+        # as model_phrase_mismatch (wording) instead of conflating it with unannounced sound intros.
+        digit_short = {"en": "seven", "he": "שבע", "ru": "семь"}[lang]
+        check.assertEqual(spoken_target(number, lang, words(digit_short)), "target_not_heard")
+        digit_bad = grade(number, dict(literal, checked_audio="target_not_heard"), lang)
+        check.assertEqual(turn_status(digit_bad), "failed")
+        check.assertEqual(digit_bad["issues"], ["model_phrase_mismatch"])
+        digit_mute = grade(number, dict(literal, first_audio_ms=None, first_voiced_ms=None, last_audio_ms=None,
+                                        playout_until_ms=None, output_ms=0, voiced_ms=0, output_words=0,
+                                        peak=0, checked_audio="no_audio"), lang)
+        check.assertIn("no_speech", digit_mute["issues"])
+        check.assertNotIn("model_phrase_mismatch", digit_mute["issues"])
+        cow_unverified = grade(cow, dict(ok, checked_audio="target_not_heard"), lang)
+        check.assertEqual(turn_status(cow_unverified), "failed")
+        check.assertEqual(cow_unverified["issues"], ["spoken_target_unverified"])
         correction = cases["correction-" + lang][0][0]
         for heard, status in (("digit_then_cow", "passed"), ("cow_then_digit", "failed")):
             check.assertEqual(turn_status(grade(correction, dict(ok, recognition={"contrast":heard}), lang)), status)
@@ -832,6 +891,30 @@ def self_test():
         heard = spoken_target(dict(call="sounds", action=["play"], query=animal), lang, words(phrase)) == "target_heard"
         mistakes["accepted" if heard else "rejected"] += heard != accept
     check.assertEqual({k: mistakes[k] for k in ("rejected", "accepted")}, book["allowed_mistakes"]["announcements"])
+    # Verify FAILURE_BUCKETS partitions all COMPLAINTS codes exactly and keeps severe failures visible.
+    all_complaint_codes = frozenset().union(*COMPLAINTS.values())
+    bucket_sets = [members for _, members in FAILURE_BUCKETS]
+    check.assertEqual(sum(len(s) for s in bucket_sets), len(frozenset().union(*bucket_sets)))
+    check.assertEqual(frozenset().union(*bucket_sets), all_complaint_codes)
+    mixed_summary = summarize_failures([
+        dict(status="passed", issues=[], projected_issues=[]),
+        dict(status="failed", issues=["no_speech", "wrong_tool_sequence", "model_phrase_mismatch"],
+             projected_issues=["no_speech", "wrong_tool_sequence", "model_phrase_mismatch"]),
+        dict(status="failed", issues=["slow_response"], projected_issues=["slow_response"]),
+        dict(status="failed", issues=["spoken_target_unverified"], projected_issues=["spoken_target_unverified"]),
+        dict(status="failed", issues=["model_phrase_mismatch", "reply_length"],
+             projected_issues=["model_phrase_mismatch", "reply_length"]),
+    ])
+    check.assertEqual(mixed_summary["by_bucket"], {
+        "severe_action_or_silent": 1,
+        "latency": 1,
+        "audio_delivery": 0,
+        "announcement_audio_unverified": 1,
+        "phrase_format": 1,
+    })
+    check.assertEqual(mixed_summary["by_issue"]["model_phrase_mismatch"], 1)
+    check.assertEqual(mixed_summary["by_issue"]["no_speech"], 1)
+    check.assertEqual(mixed_summary["by_issue"]["spoken_target_unverified"], 1)
     turns, rejected = check_family(check, good)
     print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids), pronunciation_turns=18,
                           interaction_turns=36, choice_turns=len(choices), family_turns=turns,
@@ -1077,7 +1160,11 @@ def grade(case, result, lang, model="gpt-live-1.2-codex"):
         if checked == "bad_sound_intro_audio":
             issues.append("bad_sound_intro_audio")
         elif checked != "target_heard" and (case.get("family") or checked not in (None, "unscored")):
-            issues.append("spoken_target_unverified")
+            if ((case.get("contrast") == "digit" or case.get("must_say"))
+                    and spoken and checked in ("target_not_heard", "no_recognition")):
+                issues.append("model_phrase_mismatch")
+            else:
+                issues.append("spoken_target_unverified")
         if not spoken or result["first_voiced_ms"] is None:
             issues.append("no_speech")
         if result["clipped_samples"] > result["output_ms"] * 24 * .001:
@@ -1502,6 +1589,7 @@ def evaluate(args, spec):
                               not set(row["projected_issues"]) - {"slow_response"} for row in records),
                           projected_response_ms=stats(row.get("projected_response_ms") for row in records),
                           response_ms=stats(row.get("response_ms") for row in records),
+                          failure_summary=summarize_failures(records),
                           turns=records), ensure_ascii=True))
     return int(status == "fail" or args.family and status != "pass")
 

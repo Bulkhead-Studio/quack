@@ -297,7 +297,8 @@ def observe(profile, cases, turns):
         codes = {"transport_error"} if dropped else set(turn["issues"]) | set(turn["projected_issues"])
         if "no_speech" in codes:
             # Silence has no playout, length or language. Count it once, as unannounced.
-            codes -= {"unverified_playout", "reply_length", "reply_language", "wrong_spoken_content"}
+            codes -= {"unverified_playout", "reply_length", "reply_language",
+                      "wrong_spoken_content", "model_phrase_mismatch"}
         right, late = not codes - LATE, bool(codes & LATE)
         run["failing"].update(label for label, known in COMPLAINTS.items() if codes & known)
         if case.get("compound") and not right:
@@ -403,12 +404,13 @@ def score(reference, candidate, model, client, git_sha, retries=((), ())):
 
     def batch(runs, expected=None):
         identities, trials, passed, scene_passes = set(), {}, Counter(), Counter()
-        targets, started = set(), {}
+        targets, started, all_turns = set(), {}, {}
         for report in runs:
             profile, identity, cases, facts = examine(report, expected)
             identities.add(identity)
             started.setdefault(profile, []).append(report["started_at"])
             targets.add(report["voice_target"])
+            all_turns.setdefault(profile, []).extend(report["turns"])
             scenes = {}
             for (scene, name, _), turn in zip(cases, report["turns"]):
                 key = f"{profile}/{scene}"
@@ -441,7 +443,8 @@ def score(reference, candidate, model, client, git_sha, retries=((), ())):
                        wait_ms={p: {medium: pooled(runs, medium) for medium in ("spoken", "silent")}
                                 for p, runs in trials.items()},
                        complaints={p: {label: [run["failing"][label] for run in runs]
-                                       for label in LABELS} for p, runs in trials.items()})
+                                       for label in LABELS} for p, runs in trials.items()},
+                       failure_summary={p: D["summarize_failures"](rows) for p, rows in all_turns.items()})
         return summary, trials, identity
 
     ref, before, ref_id = batch(reference)
@@ -514,26 +517,69 @@ def score(reference, candidate, model, client, git_sha, retries=((), ())):
         blockers.add("new_unrequested_action")
 
     issues = set(blockers)
+    done_gaps = {}
     # The family corpus has no timer, weather or conversation turns.
     if "household" not in before:
         issues.add("missing_household_profile")
+        done_gaps["missing_household_profile"] = True
     if cand["unrequested"]:
         issues.add("unrequested_action")
+        done_gaps["unrequested"] = dict(actual=cand["unrequested"], target=0)
     for profile, shares in cand["completion"].items():
-        issues |= {f"{profile}_{kind}_completion" for kind, floor in DONE.items()
-                   if shares[kind] is not None and shares[kind] < floor}
+        for kind, floor in DONE.items():
+            actual = shares[kind]
+            if actual is not None and actual < floor:
+                key = f"{profile}_{kind}_completion"
+                issues.add(key)
+                done_gaps[key] = dict(actual=round(actual, 4), target=floor, gap=round(floor - actual, 4))
         # An empty sample is a missing result, never a fast one.
         for name, value, limit in (("p50", cand["answer_ms"][profile]["p50"], P50_MS),
                                    ("p95", cand["wait_ms"][profile]["spoken"]["p95"], P95_MS),
                                    ("silent_p95", cand["wait_ms"][profile]["silent"]["p95"], P95_MS)):
             if value is None or value > limit:
-                issues.add(f"{profile}_slow_{name}")
-    return dict(status="fail" if issues else "pass", issues=sorted(issues), model=model, fixtures=fixtures,
+                key = f"{profile}_slow_{name}"
+                issues.add(key)
+                done_gaps[key] = dict(actual_ms=value, target_ms=limit,
+                                      excess_ms=(None if value is None else value - limit))
+    done_met = not issues
+    return dict(status="pass" if done_met else "fail", done_met=done_met, done_gaps=done_gaps,
+                issues=sorted(issues), model=model, fixtures=fixtures,
                 canary=dict(improved=sorted(improved), blockers=sorted(blockers)),
                 comparison="A/A" if ref_id == cand_id else "A/B", reference=ref, candidate=cand,
                 lost=sorted(lost), cleared=sorted(cleared), flaky=sorted(flaky), harmed=sorted(harmed),
                 slower=sorted(slower),
                 targets=dict(DONE, p50_ms=P50_MS, p95_ms=P95_MS, unrequested=0))
+
+
+def pair_subcheck_status(comparison, *, invalid=(), changed=True):
+    """Per-model voice-promotion subcheck status.
+
+    INVARIANT: `"pass"` is strictly reserved for models whose paired comparison met every
+    agreed `DONE` target (`status == "pass"` and `done_met` is not False). When canary
+    non-regression holds (`blockers == []`) while `DONE` targets remain unmet, emit
+    `"canary-degraded"` — never `"pass"`.
+    """
+    if invalid or (changed and comparison.get("canary", {}).get("blockers")):
+        return "fail"
+    if comparison.get("status") == "pass" and comparison.get("done_met", True) is True:
+        return "pass"
+    return "canary-degraded"
+
+
+def promotion_verdict_status(*, earned_tier, done_met, unmeasured_models, problems=(), missing=False):
+    """Top-level voice-promotion gate status.
+
+    INVARIANT: `"pass"` is strictly reserved for `earned_tier == "release"` with `done_met is True`,
+    empty `unmeasured_models`, and zero `problems`. Unmet `DONE` targets or unmeasured models
+    under canary non-regression emit `"canary-degraded"` and can never stamp `"pass"`.
+    """
+    if problems or earned_tier is None:
+        return "blocked" if missing and len(problems) == 1 else "fail"
+    if earned_tier == "release" and done_met is True and not unmeasured_models:
+        return "pass"
+    if earned_tier == "canary":
+        return "canary-degraded"
+    return "fail"
 
 
 def self_test():
@@ -633,11 +679,32 @@ def self_test():
     # Today's build answers every sound request late.
     today = [(name, every, slow) for name in ("cow", "corrected_cow", "noisy_cow")]
     steady = against(today, *today)
-    check.assertEqual((steady["status"], steady["canary"]), ("fail", dict(improved=[], blockers=[])))
-    check.assertEqual(against(today)["status"], "pass")
+    check.assertEqual((steady["status"], steady["done_met"], steady["canary"]),
+                      ("fail", False, dict(improved=[], blockers=[])))
+    check.assertIn("family_slow_p95", steady["done_gaps"])
+    # Negative control (1): unmet DONE targets under maintenance/canary can NEVER produce "pass".
+    check.assertEqual(pair_subcheck_status(steady, invalid=(), changed=True), "canary-degraded")
+    check.assertEqual(promotion_verdict_status(earned_tier="canary", done_met=False, unmeasured_models=[], problems=[]),
+                      "canary-degraded")
+    check.assertEqual(promotion_verdict_status(earned_tier="release", done_met=False, unmeasured_models=[], problems=[]),
+                      "fail")
+    # Negative control (2): non-empty unmeasured_models can NEVER produce "pass", even if measured model hit DONE.
+    check.assertEqual(promotion_verdict_status(earned_tier="canary", done_met=False,
+                                               unmeasured_models=["gpt-live-1.2-codex"], problems=[]),
+                      "canary-degraded")
+    check.assertEqual(promotion_verdict_status(earned_tier="release", done_met=True,
+                                               unmeasured_models=["gpt-live-1.2-codex"], problems=[]),
+                      "fail")
+    full_done = against(today)
+    check.assertEqual((full_done["status"], full_done["done_met"], full_done["done_gaps"]), ("pass", True, {}))
+    check.assertEqual(pair_subcheck_status(full_done, invalid=(), changed=True), "pass")
+    check.assertEqual(promotion_verdict_status(earned_tier="release", done_met=True, unmeasured_models=[], problems=[]),
+                      "pass")
     partial = today[1:]
     gain = against(today, *partial)
-    check.assertEqual((gain["status"], gain["canary"]), ("fail", dict(improved=["slow"], blockers=[])))
+    check.assertEqual((gain["status"], gain["done_met"], gain["canary"]),
+                      ("fail", False, dict(improved=["slow"], blockers=[])))
+    check.assertEqual(pair_subcheck_status(gain, invalid=(), changed=True), "canary-degraded")
     # The same gain cannot pay for a lost case or an unrequested action. One flaky trial does not cancel it.
     lost = against(today, *partial, ("digit-he", every, deaf))
     check.assertIn("lost_case", lost["canary"]["blockers"])

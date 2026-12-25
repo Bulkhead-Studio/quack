@@ -9,13 +9,17 @@
     "voice-bakeoff-selftest", "quack-qa-selftest", "wake-bench-selftest",
     "core-lib-tests", "voice-eval", "voice-facade-ab", "voice-fast-closed-loop",
     "quackctl-health-selfcheck", "whisper-wake-bench", "spatial-acoustic-scorecard",
-    "stop-tflite-0db-recall", "voice-duplex-scorecard", "voice-promotion", "monotonic-baseline-lock"
+    "stop-tflite-0db-recall", "voice-duplex-scorecard", "lab-standin", "voice-promotion", "monotonic-baseline-lock"
   ],
   "voice_reference": {
     "git_sha": "e095cf08a796",
     "proofs_at": "e095cf08a796",
     "interruptions": { "p95_ms": [420, 480], "missed": [0, 2] },
-    "known_failures": {}
+    "known_failures": {},
+    "lab_standin_known_failures": {
+      "interrupt-en": "clunky",
+      "wake-over-music-he": "clunky"
+    }
   },
   "hard_invariants": {
     "hw_nonzero_samples": 0,
