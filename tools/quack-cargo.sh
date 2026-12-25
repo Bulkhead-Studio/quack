@@ -8,10 +8,11 @@
 # scripts and agents never bust Cargo's fingerprint cache across invocations.
 #
 # Usage:
-#   ./tools/quack-cargo.sh build-device [--canary|--release] [--qa] [--with-os]
+#   ./tools/quack-cargo.sh build-device [--release|--canary] [--qa] [--with-os]
 #   ./tools/quack-cargo.sh test-all                     # nextest/cargo test across workspace
 #   ./tools/quack-cargo.sh cargo <cargo-args...>        # arbitrary cargo command
 #   ./tools/quack-cargo.sh exec <bash-command-string>   # arbitrary command in builder env
+#   ./tools/quack-cargo.sh --self-test                  # host-only cache & VM sizing self-test
 
 set -euo pipefail
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,6 +20,215 @@ cd "$REPO_ROOT"
 
 # shellcheck source=tools/lib/container-runtime.sh
 source "$REPO_ROOT/tools/lib/container-runtime.sh"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  ./tools/quack-cargo.sh build-device [--release|--canary] [--qa] [--with-os]
+  ./tools/quack-cargo.sh test-all
+  ./tools/quack-cargo.sh export-bins [dest-dir]
+  ./tools/quack-cargo.sh prune-target [--all-debug]
+  ./tools/quack-cargo.sh cargo <cargo-args...>
+  ./tools/quack-cargo.sh exec <shell-command>
+  ./tools/quack-cargo.sh --self-test
+
+Environment:
+  QUACK_CONTAINER_RUNTIME Override runtime: docker, podman or container (auto-detected)
+  QUACK_CONTAINER_MEM     Override Apple container RAM (default: 8G full/quack-ui, 6G non-UI leaf crate, 4G export/prune)
+  QUACK_BUILDER_IMAGE     Builder image (default: quack-gate2-builder:trixie)
+  QUACK_CARGO_CACHE       Docker/Podman Cargo cache dir (default: ~/.cache/quack-cargo)
+  QUACK_TARGET_CACHE      Docker/Podman Cargo target dir (default: ~/.cache/quack-target)
+  QUACK_SCCACHE_CACHE     Docker/Podman sccache dir (default: ~/.cache/quack-sccache)
+  QUACK_WEBRTC_CACHE      Docker/Podman WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
+  QUACK_WAKE_PACK_DIR     Host WhisperWake pack dir mounted at /wake-pack:ro (default: ~/.cache/quack-wake-pack)
+  QUACK_ORT_LIB_DIR       ARM64 Linux ONNX Runtime lib dir mounted at /ort-lib:ro
+  QUACK_BIN_CACHE         Host binary export dir for Apple container (default: ~/.cache/quack-bin)
+  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker/Podman, 1 on Apple container)
+  QUACK_NO_SCCACHE=1      Disable sccache wrapper (default 1 on Apple container, 0 on Docker/Podman)
+  QUACK_CARGO_WORK_RO=0   Mount /work read-write (e.g. for cargo update/lockfile)
+EOF
+}
+
+run_self_test() {
+    local td
+    td=$(mktemp -d "${TMPDIR:-/tmp}/quack-cargo-selftest.XXXXXX")
+    trap 'rm -rf "$td"' RETURN
+
+    local wt_a="$td/wt-a"
+    local wt_b="$td/wt-b"
+    local target="$td/target"
+
+    _st_make_wt() {
+        local dir=$1
+        local slint_body=$2
+        local brand_body=$3
+        local agent_body=$4
+        mkdir -p "$dir/crates/quack-ui/src" "$dir/crates/spike-ui/ui/design" \
+                 "$dir/crates/quack-agent/src" "$dir/brand"
+        printf '[package]\nname = "quack-ui"\n' > "$dir/crates/quack-ui/Cargo.toml"
+        printf 'fn main() {}\n' > "$dir/crates/quack-ui/build.rs"
+        printf 'pub fn ui() {}\n' > "$dir/crates/quack-ui/src/lib.rs"
+        printf '%s\n' "$slint_body" > "$dir/crates/spike-ui/ui/companion.slint"
+        printf 'export component Mark { Image { source: @image-url("../../../../brand/quack-mark-gold.svg"); } }\n' \
+            > "$dir/crates/spike-ui/ui/design/quack-components.slint"
+        printf '%s\n' "$brand_body" > "$dir/brand/quack-mark-gold.svg"
+        printf '%s\n' "$agent_body" > "$dir/crates/quack-agent/src/lib.rs"
+    }
+
+    _st_seed_target() {
+        local prof
+        for prof in debug release release-canary; do
+            mkdir -p \
+                "$target/$prof/build/quack-ui-0123456789abcdef/out" \
+                "$target/$prof/.fingerprint/quack-ui-0123456789abcdef" \
+                "$target/$prof/build/quack-abcdef0123456789/out" \
+                "$target/$prof/.fingerprint/quack-abcdef0123456789" \
+                "$target/$prof/build/quack-agent-1111222233334444/out" \
+                "$target/$prof/.fingerprint/quack-agent-1111222233334444" \
+                "$target/$prof/deps"
+            printf 'generated\n' > "$target/$prof/build/quack-ui-0123456789abcdef/out/companion.rs"
+            printf 'fp\n' > "$target/$prof/.fingerprint/quack-ui-0123456789abcdef/invoked.timestamp"
+            printf 'rlib\n' > "$target/$prof/deps/libquack_ui-0123456789abcdef.rlib"
+            printf 'quack-out\n' > "$target/$prof/build/quack-abcdef0123456789/out/env"
+            printf 'fp\n' > "$target/$prof/.fingerprint/quack-abcdef0123456789/invoked.timestamp"
+            printf 'rlib\n' > "$target/$prof/deps/libquack-abcdef0123456789.rlib"
+            printf 'agent-out\n' > "$target/$prof/build/quack-agent-1111222233334444/out/sha"
+            printf 'fp\n' > "$target/$prof/.fingerprint/quack-agent-1111222233334444/invoked.timestamp"
+            printf 'rlib\n' > "$target/$prof/deps/libquack_agent-1111222233334444.rlib"
+        done
+    }
+
+    _st_assert_ui_present() {
+        local label=$1 prof
+        for prof in debug release release-canary; do
+            [[ -f "$target/$prof/build/quack-ui-0123456789abcdef/out/companion.rs" ]] || { printf 'FAIL [%s]: missing %s quack-ui build\n' "$label" "$prof" >&2; return 1; }
+            [[ -f "$target/$prof/.fingerprint/quack-ui-0123456789abcdef/invoked.timestamp" ]] || { printf 'FAIL [%s]: missing %s quack-ui fingerprint\n' "$label" "$prof" >&2; return 1; }
+            [[ -f "$target/$prof/deps/libquack_ui-0123456789abcdef.rlib" ]] || { printf 'FAIL [%s]: missing %s libquack_ui rlib\n' "$label" "$prof" >&2; return 1; }
+        done
+    }
+
+    _st_assert_ui_cleaned() {
+        local label=$1 prof
+        for prof in debug release release-canary; do
+            [[ ! -e "$target/$prof/build/quack-ui-0123456789abcdef" ]] || { printf 'FAIL [%s]: %s quack-ui build was NOT cleaned\n' "$label" "$prof" >&2; return 1; }
+            [[ ! -e "$target/$prof/.fingerprint/quack-ui-0123456789abcdef" ]] || { printf 'FAIL [%s]: %s quack-ui fingerprint was NOT cleaned\n' "$label" "$prof" >&2; return 1; }
+            [[ ! -e "$target/$prof/deps/libquack_ui-0123456789abcdef.rlib" ]] || { printf 'FAIL [%s]: %s libquack_ui rlib was NOT cleaned\n' "$label" "$prof" >&2; return 1; }
+        done
+    }
+
+    _st_assert_non_ui_cleaned() {
+        local label=$1 prof
+        for prof in debug release release-canary; do
+            [[ ! -e "$target/$prof/build/quack-abcdef0123456789" ]] || { printf 'FAIL [%s]: %s quack build was NOT cleaned\n' "$label" "$prof" >&2; return 1; }
+            [[ ! -e "$target/$prof/.fingerprint/quack-abcdef0123456789" ]] || { printf 'FAIL [%s]: %s quack fingerprint was NOT cleaned\n' "$label" "$prof" >&2; return 1; }
+            [[ ! -e "$target/$prof/deps/libquack-abcdef0123456789.rlib" ]] || { printf 'FAIL [%s]: %s libquack rlib was NOT cleaned\n' "$label" "$prof" >&2; return 1; }
+            [[ ! -e "$target/$prof/build/quack-agent-1111222233334444" ]] || { printf 'FAIL [%s]: %s quack-agent build was NOT cleaned\n' "$label" "$prof" >&2; return 1; }
+            [[ ! -e "$target/$prof/deps/libquack_agent-1111222233334444.rlib" ]] || { printf 'FAIL [%s]: %s libquack_agent rlib was NOT cleaned\n' "$label" "$prof" >&2; return 1; }
+        done
+    }
+
+    _st_make_wt "$wt_a" 'export component App { Text { text: "v1"; } }' '<svg>v1</svg>' 'pub fn a() {}'
+    _st_make_wt "$wt_b" 'export component App { Text { text: "v1"; } }' '<svg>v1</svg>' 'pub fn b() {}'
+    mkdir -p "$target"
+
+    # 1. Warm build in wt-a -> subsequent same-worktree run keeps both quack-ui and non-UI crates intact.
+    _st_seed_target
+    quack_record_target_cache "$wt_a" "$target" "$wt_a"
+    quack_prepare_target_cache "$wt_a" "$target" "$wt_a"
+    _st_assert_ui_present "same-worktree"
+    [[ -f "$target/release/deps/libquack_agent-1111222233334444.rlib" ]] || { printf 'FAIL [same-worktree]: non-UI crate unexpectedly cleaned\n' >&2; return 1; }
+
+    # 2. Simulated worktree switch (wt-a -> wt-b) with identical quack-ui inputs:
+    #    must preserve quack-ui across all 3 profiles (no quack-* glob collision!) while cleaning non-UI crates.
+    quack_prepare_target_cache "$wt_b" "$target" "$wt_b"
+    _st_assert_ui_present "worktree-switch-same-ui"
+    _st_assert_non_ui_cleaned "worktree-switch-same-ui"
+    quack_record_target_cache "$wt_b" "$target" "$wt_b"
+
+    # 3. Genuine Slint UI change invalidates quack-ui across all 3 profiles (even on same worktree).
+    _st_seed_target
+    quack_record_target_cache "$wt_b" "$target" "$wt_b"
+    printf 'export component App { Text { text: "v2"; } }\n' > "$wt_b/crates/spike-ui/ui/companion.slint"
+    quack_prepare_target_cache "$wt_b" "$target" "$wt_b"
+    _st_assert_ui_cleaned "slint-input-changed"
+    quack_record_target_cache "$wt_b" "$target" "$wt_b"
+
+    # 4. External @image-url brand asset change invalidates quack-ui.
+    _st_seed_target
+    quack_record_target_cache "$wt_b" "$target" "$wt_b"
+    printf '<svg>v2</svg>\n' > "$wt_b/brand/quack-mark-gold.svg"
+    quack_prepare_target_cache "$wt_b" "$target" "$wt_b"
+    _st_assert_ui_cleaned "brand-asset-changed"
+    quack_record_target_cache "$wt_b" "$target" "$wt_b"
+
+    # 5. crates/quack-ui/build.rs change invalidates quack-ui.
+    _st_seed_target
+    quack_record_target_cache "$wt_b" "$target" "$wt_b"
+    printf 'fn main() { /* v2 */ }\n' > "$wt_b/crates/quack-ui/build.rs"
+    quack_prepare_target_cache "$wt_b" "$target" "$wt_b"
+    _st_assert_ui_cleaned "quack-ui-build-rs-changed"
+    quack_record_target_cache "$wt_b" "$target" "$wt_b"
+
+    # 6. Legacy unknown worktree switch (missing .quack-ui-inputs.sha256) fails safe and cleans quack-ui once.
+    _st_seed_target
+    quack_record_target_cache "$wt_b" "$target" "$wt_b"
+    rm -f "$target/.quack-ui-inputs.sha256"
+    quack_prepare_target_cache "$wt_a" "$target" "$wt_a"
+    _st_assert_ui_cleaned "legacy-unknown-worktree-switch"
+    quack_record_target_cache "$wt_a" "$target" "$wt_a"
+
+    # 7. Unmanaged external write to quack-ui newer than stamp fails safe and cleans quack-ui.
+    _st_seed_target
+    quack_record_target_cache "$wt_a" "$target" "$wt_a"
+    python3 - "$target/debug/.fingerprint/quack-ui-0123456789abcdef/invoked.timestamp" \
+        "$target/.quack-last-work-stamp-v3" <<'PY'
+import os, sys
+fp, stamp = sys.argv[1], sys.argv[2]
+st = os.stat(stamp).st_mtime_ns + 5_000_000_000
+os.utime(fp, ns=(st, st))
+PY
+    quack_prepare_target_cache "$wt_a" "$target" "$wt_a"
+    _st_assert_ui_cleaned "external-unmanaged-ui-write"
+
+    # 8. Container VM memory defaults (8G heavy/quack-ui vs 6G non-UI leaf crate vs 4G export/prune).
+    local got
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem build-device --release)
+    [[ "$got" == "8G" ]] || { printf 'FAIL [mem build-device]: expected 8G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem test-all)
+    [[ "$got" == "8G" ]] || { printf 'FAIL [mem test-all]: expected 8G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem cargo test --locked -p quack --lib)
+    [[ "$got" == "8G" ]] || { printf 'FAIL [mem cargo -p quack]: expected 8G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem cargo test --locked -pquack)
+    [[ "$got" == "8G" ]] || { printf 'FAIL [mem cargo -pquack]: expected 8G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem cargo test --locked -p quack-ui)
+    [[ "$got" == "8G" ]] || { printf 'FAIL [mem cargo -p quack-ui]: expected 8G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem cargo test --workspace)
+    [[ "$got" == "8G" ]] || { printf 'FAIL [mem cargo --workspace]: expected 8G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem cargo test --locked)
+    [[ "$got" == "8G" ]] || { printf 'FAIL [mem cargo default-members]: expected 8G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem cargo test --locked -p quack-agent -- --test-threads=8)
+    [[ "$got" == "6G" ]] || { printf 'FAIL [mem cargo -p quack-agent]: expected 6G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem cargo test --locked -p audio -p wakeword)
+    [[ "$got" == "6G" ]] || { printf 'FAIL [mem cargo -p audio -p wakeword]: expected 6G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem export-bins)
+    [[ "$got" == "4G" ]] || { printf 'FAIL [mem export-bins]: expected 4G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM= quack_default_container_mem prune-target)
+    [[ "$got" == "4G" ]] || { printf 'FAIL [mem prune-target]: expected 4G, got %s\n' "$got" >&2; return 1; }
+    got=$(QUACK_CONTAINER_MEM=10G quack_default_container_mem cargo test -p quack-agent)
+    [[ "$got" == "10G" ]] || { printf 'FAIL [mem override]: expected 10G, got %s\n' "$got" >&2; return 1; }
+
+    printf 'quack-cargo self-test: ok (7 cache-preservation/invalidation controls + 12 VM-memory controls passed)\n'
+}
+
+if (( $# == 0 )) || [[ $1 == -h || $1 == --help ]]; then
+    usage
+    exit 0
+fi
+
+if [[ $1 == --self-test ]]; then
+    run_self_test
+    exit $?
+fi
 
 CONTAINER_RT=$(quack_detect_container_runtime)
 BUILDER_IMAGE=${QUACK_BUILDER_IMAGE:-quack-gate2-builder:trixie}
@@ -42,37 +252,7 @@ else
 fi
 export QUACK_NO_SCCACHE="$NO_SCCACHE"
 WORK_RO=${QUACK_CARGO_WORK_RO:-1}
-
-usage() {
-    cat <<'EOF'
-Usage:
-  ./tools/quack-cargo.sh build-device [--canary|--release] [--qa] [--with-os]
-  ./tools/quack-cargo.sh test-all
-  ./tools/quack-cargo.sh export-bins [dest-dir]
-  ./tools/quack-cargo.sh prune-target [--all-debug]
-  ./tools/quack-cargo.sh cargo <cargo-args...>
-  ./tools/quack-cargo.sh exec <shell-command>
-
-Environment:
-  QUACK_CONTAINER_RUNTIME Override runtime: docker, podman or container (auto-detected)
-  QUACK_BUILDER_IMAGE     Builder image (default: quack-gate2-builder:trixie)
-  QUACK_CARGO_CACHE       Docker/Podman Cargo cache dir (default: ~/.cache/quack-cargo)
-  QUACK_TARGET_CACHE      Docker/Podman Cargo target dir (default: ~/.cache/quack-target)
-  QUACK_SCCACHE_CACHE     Docker/Podman sccache dir (default: ~/.cache/quack-sccache)
-  QUACK_WEBRTC_CACHE      Docker/Podman WebRTC AEC3 cache (default: ~/.cache/quack-webrtc-aarch64)
-  QUACK_WAKE_PACK_DIR     Host WhisperWake pack dir mounted at /wake-pack:ro (default: ~/.cache/quack-wake-pack)
-  QUACK_ORT_LIB_DIR       ARM64 Linux ONNX Runtime lib dir mounted at /ort-lib:ro
-  QUACK_BIN_CACHE         Host binary export dir for Apple container (default: ~/.cache/quack-bin)
-  CARGO_BUILD_JOBS        Parallel rustc jobs (default: 8 on Docker/Podman, 1 on Apple container)
-  QUACK_NO_SCCACHE=1      Disable sccache wrapper (default 1 on Apple container, 0 on Docker/Podman)
-  QUACK_CARGO_WORK_RO=0   Mount /work read-write (e.g. for cargo update/lockfile)
-EOF
-}
-
-if (( $# == 0 )) || [[ $1 == -h || $1 == --help ]]; then
-    usage
-    exit 0
-fi
+CONTAINER_MEM=$(quack_default_container_mem "$@")
 
 if [[ "$CONTAINER_RT" == "container" ]]; then
     quack_ensure_apple_cache_volumes
@@ -165,7 +345,7 @@ run_in_builder() {
         rt_args=(
             run --rm -i --platform linux/arm64
             -c "${QUACK_CONTAINER_CPUS:-6}"
-            -m "${QUACK_CONTAINER_MEM:-8G}"
+            -m "$CONTAINER_MEM"
             -v "$WORK_MOUNT"
             -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
             -v "${QUACK_TARGET_VOL:-quack-target}:/target"
@@ -241,6 +421,7 @@ run_in_builder() {
         -e "QUACK_CONTAINER_RT=$CONTAINER_RT"
         -e "QUACK_BOARD_RUSTFLAGS=$BOARD_RUSTFLAGS"
         -e "QUACK_WORK_ROOT=$REPO_ROOT"
+        -e "QUACK_SKIP_TARGET_CACHE_CHECK=${QUACK_SKIP_TARGET_CACHE_CHECK:-0}"
         -e "OWNER=$(id -u):$(id -g)"
         ${extra_env[@]+"${extra_env[@]}"}
         "$BUILDER_IMAGE" bash -se -- "$@"
@@ -248,38 +429,11 @@ run_in_builder() {
     local payload
     payload=$(cat <<EOF
 set -euo pipefail
+source /work/tools/lib/container-runtime.sh
 export QUACK_UI_QA_DIR="\${QUACK_UI_QA_DIR:-/target/quack-ui-qa}"
 export QUACK_PORTRAIT_QA_DIR="\${QUACK_PORTRAIT_QA_DIR:-/target/quack-ui-qa}"
-if [[ -w /target ]]; then
-    _stamp=/target/.quack-last-work-stamp-v3
-    _root_file=/target/.quack-last-work-root
-    _prev_root=\$(cat "\$_root_file" 2>/dev/null || true)
-    _stale=0
-    if [[ "\$_prev_root" != "\${QUACK_WORK_ROOT:-}" || ! -f "\$_stamp" ]]; then
-        _stale=1
-    elif { find /target -maxdepth 7 \\( -path '/target/*/build/wakeword/*' \
-        -o -path '/target/*/build/quack-ui/*' \
-        -o -path '/target/*/build/quack-agent/*' \
-        -o -path '/target/*/build/quack/*' \
-        -o -path '/target/*/build/audio/*' \
-        -o -path '/target/*/.fingerprint/wakeword-*' \
-        -o -path '/target/*/.fingerprint/quack-ui-*' \
-        -o -path '/target/*/.fingerprint/quack-agent-*' \
-        -o -path '/target/*/.fingerprint/quack-*' \
-        -o -path '/target/*/.fingerprint/audio-*' \\) -newer "\$_stamp" 2>/dev/null || true; } | grep -q .; then
-        _stale=1
-    fi
-    if [[ "\$_stale" == 1 ]]; then
-        for _prof in debug release release-canary; do
-            for _pkg in audio character locale quack quack-agent quack-boot-splash quack-fw-loader quack-init quack-ui wakeword webview-proto; do
-                _pkg_u="\${_pkg//-/_}"
-                rm -rf "/target/\${_prof}/build/\${_pkg}" \
-                       "/target/\${_prof}/build/\${_pkg}-"* \
-                       "/target/\${_prof}/.fingerprint/\${_pkg}-"* \
-                       "/target/\${_prof}/deps/lib\${_pkg_u}-"*
-            done
-        done
-    fi
+if [[ "\${QUACK_SKIP_TARGET_CACHE_CHECK:-0}" != "1" && -w /target ]]; then
+    quack_prepare_target_cache /work /target "\${QUACK_WORK_ROOT:-}"
     _quack_record_work_stamp=1
 fi
 if [[ "\${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
@@ -301,7 +455,7 @@ if [[ -f "/wake-pack/tiny-encoder.int8.onnx" ]]; then
     export QUACK_WHISPER_WAKE_PACK="/wake-pack"
     export QUACK_WHISPER_WAKE_DIR="/wake-pack"
 fi
-if [[ -f "/work/crates/wakeword/build.rs" ]]; then
+if [[ "\${QUACK_SKIP_TARGET_CACHE_CHECK:-0}" != "1" && -f "/work/crates/wakeword/build.rs" ]]; then
     _ww_sha=\$(sha256sum /work/crates/wakeword/build.rs | awk '{print \$1}')
     _ww_bs_sha=\$(find /target -maxdepth 7 -path '*/build/wakeword*' -name 'build*script*build' -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum 2>/dev/null | sha256sum | awk '{print \$1}')
     if [[ "\$(cat /target/.wakeword-build-rs.sha256 2>/dev/null || true)" != "\$_ww_sha" ]] || \
@@ -312,8 +466,7 @@ if [[ -f "/work/crates/wakeword/build.rs" ]]; then
 fi
 _quack_container_exit_trap() {
     if [[ "\${_quack_record_work_stamp:-0}" == "1" ]]; then
-        printf "%s\n" "\${QUACK_WORK_ROOT:-}" > /target/.quack-last-work-root 2>/dev/null || true
-        touch /target/.quack-last-work-stamp-v3 2>/dev/null || true
+        quack_record_target_cache /work /target "\${QUACK_WORK_ROOT:-}"
     fi
     if [[ "\${_quack_record_ww_stamp:-0}" == "1" ]]; then
         printf '%s\n' "\$_ww_sha" > /target/.wakeword-build-rs.sha256 2>/dev/null || true
@@ -406,7 +559,7 @@ shift
 
 case "$cmd" in
     build-device)
-        profile=release-canary
+        profile=release
         qa_feat=
         with_os=false
         while (( $# > 0 )); do
@@ -481,10 +634,10 @@ fi
         ;;
     export-bins)
         dest=${1:-"$BIN_CACHE"}
-        profile=${QUACK_SIM_PROFILE:-release-canary}
+        profile=${QUACK_SIM_PROFILE:-release}
         mkdir -p "$dest"
         if [[ "$CONTAINER_RT" == "container" ]]; then
-            run_in_builder '
+            QUACK_SKIP_TARGET_CACHE_CHECK=1 run_in_builder '
 profile=$1
 for bin in quack quackctl quack-video-player; do
     if [[ -f "/target/$profile/$bin" ]]; then
@@ -516,7 +669,7 @@ fi
             shift
         fi
         (( $# == 0 )) || { usage >&2; exit 2; }
-        run_in_builder '
+        QUACK_SKIP_TARGET_CACHE_CHECK=1 run_in_builder '
 source /work/tools/lib/container-runtime.sh
 quack_prune_target_debug "$1"
 df -h /target

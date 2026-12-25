@@ -44,7 +44,7 @@ BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
 IPC_DIR=${QUACK_SIM_IPC_DIR:-${XDG_RUNTIME_DIR:-/tmp}/quack-sim-ipc-$UID}
 SIM_CHARACTERS=${QUACK_SIM_CHARACTERS:-}
 SIM_SOUND_PACKS=${QUACK_SIM_SOUND_PACKS:-}
-SIM_PROFILE=${QUACK_SIM_PROFILE:-release-canary}
+SIM_PROFILE=${QUACK_SIM_PROFILE:-release}
 if [[ "$CONTAINER_RT" == "container" ]]; then
     BUILD_JOBS=${CARGO_BUILD_JOBS:-1}
     NO_SCCACHE=${QUACK_NO_SCCACHE:-1}
@@ -57,16 +57,16 @@ export QUACK_NO_SCCACHE="$NO_SCCACHE"
 usage() {
     cat <<'EOF'
 Usage:
-  ./tools/quack-sim.sh build [--profile release-canary|release]
+  ./tools/quack-sim.sh build [--profile release|release-canary]
   ./tools/quack-sim.sh start [--port PORT] [--ipc-dir DIR] [--skip-build] [--binary PATH] [--profile PROFILE]
   ./tools/quack-sim.sh stop
   ./tools/quack-sim.sh status
   ./tools/quack-sim.sh e2e [--out DIR] [--port PORT] [--ipc-dir DIR] [--skip-build] [--binary PATH]
-                          [--profile release-canary|release] [--shards N] [--keep-alive]
+                          [--profile release|release-canary] [--shards N] [--keep-alive]
                           [--feature-seed N ...] [--feature-negative-control]
   ./tools/quack-sim.sh qa-run [--story <glob|all>] [--only <story>] [--critic] [--out DIR]
                              [--port PORT] [--ipc-dir DIR] [--skip-build] [--binary PATH]
-                             [--profile release-canary|release]
+                             [--profile release|release-canary]
   ./tools/quack-sim.sh mcp-bridge [--port PORT] [--container NAME]
 EOF
 }
@@ -169,10 +169,12 @@ build_sim() {
     if [[ "$CONTAINER_RT" == "container" ]]; then
         quack_ensure_apple_cache_volumes
         mkdir -p "$BIN_CACHE"
+        local build_mem
+        build_mem=$(quack_default_container_mem heavy)
         rt_args=(
             run --rm -i --platform linux/arm64
             -c "${QUACK_CONTAINER_CPUS:-6}"
-            -m "${QUACK_CONTAINER_MEM:-8G}"
+            -m "$build_mem"
             -v "$PWD:/work:ro"
             -v "${QUACK_CARGO_VOL:-quack-cargo}:/cargo"
             -v "${QUACK_TARGET_VOL:-quack-target}:/target"
@@ -207,14 +209,19 @@ build_sim() {
         -e "QUACK_NO_SCCACHE=$NO_SCCACHE" \
         -e "QUACK_CONTAINER_RT=$CONTAINER_RT" \
         -e "QUACK_SIM_PROFILE=$SIM_PROFILE" \
+        -e "QUACK_WORK_ROOT=$PWD" \
         -e "QUACK_BOARD_RUSTFLAGS=$board_rustflags" \
         -e "OWNER=$(sim_host_owner)" \
         ${extra_env[@]+"${extra_env[@]}"} \
         "$BUILDER_IMAGE" bash -se <<'BUILDER'
 set -euo pipefail
+source /work/tools/lib/container-runtime.sh
+if [[ -w /target ]]; then
+    quack_prepare_target_cache /work /target "${QUACK_WORK_ROOT:-}"
+    trap 'quack_record_target_cache /work /target "${QUACK_WORK_ROOT:-}"' EXIT
+fi
 if [[ "${QUACK_CONTAINER_RT:-}" == container ]]; then
-    source /work/tools/lib/container-runtime.sh
-    quack_ensure_apple_target_headroom "${QUACK_SIM_PROFILE:-release-canary}"
+    quack_ensure_apple_target_headroom "${QUACK_SIM_PROFILE:-release}"
 fi
 wap_lib="/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1"
 if [[ ! -f "$wap_lib" ]]; then
@@ -242,12 +249,12 @@ elif command -v ld.lld >/dev/null; then
 fi
 # Build Once: exact ARM64 device feature set (fbdev,gpu,webrtc-system,qa); headless mode is
 # selected at runtime via sim.toml so the tested bytes match what flashes to ThinkSmart units.
-cargo build --locked --profile "${QUACK_SIM_PROFILE:-release-canary}" \
+cargo build --locked --profile "${QUACK_SIM_PROFILE:-release}" \
     -j "${CARGO_BUILD_JOBS:-8}" -p quack -p quack-agent \
     --bin quack --bin quackctl --no-default-features \
     --features quack/fbdev,quack/gpu,quack/webrtc-system,quack/qa
 if [[ -d /host-bin ]]; then
-    prof=${QUACK_SIM_PROFILE:-release-canary}
+    prof=${QUACK_SIM_PROFILE:-release}
     install -m 0755 "/target/$prof/quack" /host-bin/quack
     if [[ -f "/target/$prof/quackctl" ]]; then
         install -m 0755 "/target/$prof/quackctl" /host-bin/quackctl
@@ -882,7 +889,7 @@ case "$cmd" in
         if ! "$skip_build"; then
             build_sim
         elif [[ "$CONTAINER_RT" == "container" && -z "$explicit_binary" && ! -x "$BIN_CACHE/quack" ]]; then
-            "$PWD/tools/quack-cargo.sh" export-bins "$BIN_CACHE"
+            QUACK_SIM_PROFILE="$SIM_PROFILE" "$PWD/tools/quack-cargo.sh" export-bins "$BIN_CACHE"
         fi
         host_bin=$(resolved_host_binary)
         if [[ ! -x "$host_bin" ]]; then
@@ -1076,7 +1083,7 @@ case "$cmd" in
         if ! "$skip_build"; then
             build_sim
         elif [[ "$CONTAINER_RT" == "container" && -z "$explicit_binary" && ! -x "$BIN_CACHE/quack" ]]; then
-            "$PWD/tools/quack-cargo.sh" export-bins "$BIN_CACHE"
+            QUACK_SIM_PROFILE="$SIM_PROFILE" "$PWD/tools/quack-cargo.sh" export-bins "$BIN_CACHE"
         fi
         host_bin=$(resolved_host_binary)
         if [[ ! -x "$host_bin" ]]; then

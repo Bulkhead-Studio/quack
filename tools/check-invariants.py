@@ -1371,6 +1371,21 @@ def check_eval_harnesses_selftest(root: pathlib.Path) -> list[str]:
             errs.append(
                 f"tools/quack-pack-builder/audit_packs.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
             )
+    cargo_sh = root / "tools" / "quack-cargo.sh"
+    if cargo_sh.is_file():
+        res = subprocess.run(
+            ["bash", str(cargo_sh), "--self-test"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
+            errs.append(
+                f"tools/quack-cargo.sh --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
+            )
     return errs
 
 
@@ -2187,6 +2202,58 @@ def check_safe_web_image_search_contract(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_build_vm_thrash_guards(root: pathlib.Path) -> list[str]:
+    """Prevent 16-CGU SSD swap thrash, worktree quack-ui cache nukes, and Apple VM memory OOM drift."""
+    errs: list[str] = []
+
+    cargo_toml = root / "Cargo.toml"
+    if cargo_toml.is_file():
+        text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+        sec_m = re.search(
+            r"(?ms)^\[profile\.release-canary\]\s*\n(.*?)(?=^\[|\Z)",
+            text,
+        )
+        if sec_m:
+            sec_body = sec_m.group(1)
+            cgu_m = re.search(r"^\s*codegen-units\s*=\s*(\d+)", sec_body, re.MULTILINE)
+            if cgu_m and int(cgu_m.group(1)) > 4:
+                errs.append(
+                    f"Cargo.toml: [profile.release-canary] codegen-units = {cgu_m.group(1)} exceeds 4 "
+                    "(codegen-units=16 causes multi-TiB SSD swap thrash on 16 GB hosts)"
+                )
+
+    sim_sh = root / "tools" / "quack-sim.sh"
+    if sim_sh.is_file():
+        sim_txt = sim_sh.read_text(encoding="utf-8", errors="replace")
+        for idx, line in enumerate(sim_txt.splitlines(), start=1):
+            code = line.split("#", 1)[0]
+            if re.search(r"\bSIM_PROFILE=\$\{QUACK_SIM_PROFILE:-release-canary\}", code):
+                errs.append(
+                    f"tools/quack-sim.sh:{idx}: SIM_PROFILE must default to `release`, not `release-canary`"
+                )
+
+    cargo_sh = root / "tools" / "quack-cargo.sh"
+    if cargo_sh.is_file():
+        cargo_txt = cargo_sh.read_text(encoding="utf-8", errors="replace")
+        if "quack_prepare_target_cache" not in cargo_txt:
+            errs.append(
+                "tools/quack-cargo.sh: must reconcile shared /target via `quack_prepare_target_cache` "
+                "(preserves quack-ui across worktrees when inputs are unchanged)"
+            )
+        if "quack_default_container_mem" not in cargo_txt:
+            errs.append(
+                "tools/quack-cargo.sh: must resolve Apple container RAM via `quack_default_container_mem` "
+                "(8G for full/quack-ui builds, 6G for lightweight leaf crates)"
+            )
+        if re.search(r'rm\s+-rf\s+"?/target/\$\{_prof\}/build/\$\{_pkg\}-"\*', cargo_txt):
+            errs.append(
+                "tools/quack-cargo.sh: raw `build/${_pkg}-*` glob collides `quack-*` with `quack-ui-*` "
+                "(use `quack_prepare_target_cache`)"
+            )
+
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
@@ -2230,6 +2297,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("no_voice_prompt_stage_direction_leak", check_no_voice_prompt_stage_direction_leak),
     ("visual_provenance_allowlist_sync", check_visual_provenance_allowlist_sync),
     ("safe_web_image_search_contract", check_safe_web_image_search_contract),
+    ("build_vm_thrash_guards", check_build_vm_thrash_guards),
 ]
 
 
@@ -3369,6 +3437,24 @@ def run_self_test() -> int:
                 ),
             ),
         ),
+        (
+            "build_vm_thrash_guards_ok",
+            check_build_vm_thrash_guards,
+            lambda r: (
+                _write_file(
+                    r / "Cargo.toml",
+                    "[profile.release-canary]\ninherits = \"release\"\nlto = \"off\"\ncodegen-units = 4\n",
+                ),
+                _write_file(
+                    r / "tools/quack-sim.sh",
+                    "SIM_PROFILE=${QUACK_SIM_PROFILE:-release}\n",
+                ),
+                _write_file(
+                    r / "tools/quack-cargo.sh",
+                    "CONTAINER_MEM=$(quack_default_container_mem \"$@\")\nquack_prepare_target_cache /work /target \"$QUACK_WORK_ROOT\"\n",
+                ),
+            ),
+        ),
     ]
 
     for name, declaration in [
@@ -3533,6 +3619,42 @@ def run_self_test() -> int:
                 '}\n',
             ),
             "must NEVER be added to `is_trusted_non_personal_visual_provenance`",
+        ),
+        (
+            "build_vm_thrash_release_canary_cgu_16",
+            check_build_vm_thrash_guards,
+            lambda r: _write_file(
+                r / "Cargo.toml",
+                "[profile.release-canary]\ninherits = \"release\"\nlto = \"off\"\ncodegen-units = 16\n",
+            ),
+            "codegen-units = 16 exceeds 4",
+        ),
+        (
+            "build_vm_thrash_sim_profile_default_canary",
+            check_build_vm_thrash_guards,
+            lambda r: _write_file(
+                r / "tools/quack-sim.sh",
+                "SIM_PROFILE=${QUACK_SIM_PROFILE:-release-canary}\n",
+            ),
+            "SIM_PROFILE must default to `release`",
+        ),
+        (
+            "build_vm_thrash_cargo_unconditional_ui_nuke",
+            check_build_vm_thrash_guards,
+            lambda r: _write_file(
+                r / "tools/quack-cargo.sh",
+                'rm -rf "/target/${_prof}/build/${_pkg}-"*\n',
+            ),
+            "quack_prepare_target_cache",
+        ),
+        (
+            "eval_harnesses_selftest_catches_broken_quack_cargo",
+            check_eval_harnesses_selftest,
+            lambda r: _write_file(
+                r / "tools/quack-cargo.sh",
+                "#!/usr/bin/env bash\nexit 1\n",
+            ),
+            "tools/quack-cargo.sh --self-test failed",
         ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:

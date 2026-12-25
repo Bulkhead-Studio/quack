@@ -35,13 +35,15 @@ codegen-units = 4
 panic = "abort"
 strip = "symbols"
 
-# Fast iteration / canary / unified simulator profile: keeps size optimization and device runtime
-# parity (`fbdev,gpu,webrtc-system,qa`) while parallelizing LLVM across 16 codegen units without
-# cross-crate LTO overhead. Final production releases still use `[profile.release]` (`lto = "thin"`).
+# Fast iteration / canary profile: keeps size optimization and device runtime parity
+# (`fbdev,gpu,webrtc-system,qa`) without cross-crate LTO overhead.
+# WHY: `codegen-units` is capped at 4 (never 16): 16 parallel LLVM CGUs on the ~234k-line
+# `quack-ui` Slint crate caused 6.8 TiB SSD swap/read thrash inside an 8 GiB VM on 16 GB hosts.
+# Production and unified simulator builds use `[profile.release]` (`lto = "thin"`, `codegen-units = 4`).
 [profile.release-canary]
 inherits = "release"
 lto = "off"
-codegen-units = 16
+codegen-units = 4
 
 [profile.release.package.symphonia-opus]
 opt-level = 3

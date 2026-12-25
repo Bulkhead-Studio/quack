@@ -15,6 +15,9 @@ fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let ui = manifest.join("../spike-ui/ui/companion.slint");
+    // WHY: `qa.ui_tree`, `qa.audit_layout`, `tools/quack-e2e.py`, and `tools/quack_feature_controls.py`
+    // inspect Slint `ElementHandle::id()` and `ElementHandle::type_name()`, which Slint only emits when
+    // `with_debug_info(true)` is enabled. Production non-`qa` builds leave this `false`.
     let qa_debug = std::env::var_os("CARGO_FEATURE_QA").is_some()
         || std::env::var_os("SLINT_EMIT_DEBUG_INFO").is_some();
     let config = CompilerConfiguration::new()
