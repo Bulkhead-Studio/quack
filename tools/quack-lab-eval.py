@@ -364,7 +364,7 @@ for idx, job in enumerate(jobs, 1):
         "VOXCPM_MPS_DTYPE": "bfloat16",
     }
     subprocess.run([str(voxcpm_venv / "bin/python"), "-c", worker, json.dumps(todo)],
-                   env=env, check=True, timeout=max(300, len(todo) * 90))
+                   env=env, stdout=sys.stderr, check=True, timeout=max(300, len(todo) * 90))
     return paths
 
 
@@ -443,7 +443,7 @@ with wave.open(str(out_p), "wb") as w:
                 tmp = Path(tf.name)
             try:
                 subprocess.run([py, "-c", code, str(fleurs_dir / f"fleurs_{lang}_val.parquet"),
-                                str(target_len), str(tmp)], check=True, timeout=60)
+                                str(target_len), str(tmp)], stdout=sys.stderr, check=True, timeout=60)
                 part, _ = read_wav_pcm16(tmp, CAPTURE_RATE)
             finally:
                 tmp.unlink(missing_ok=True)
@@ -1323,7 +1323,13 @@ def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str
     env = {**os.environ, "QUACK_CARGO_EXTRA_MOUNTS": ",".join(mounts)}
     model = dict(xai_grok="grok-voice-latest", openai_codex="gpt-live-1.2-codex").get(provider)
     with D["only_conversation"](auth_state, model) if model else contextlib.nullcontext():
-        subprocess.run([str(ROOT / "tools/quack-cargo.sh"), "exec", inner], cwd=ROOT, env=env, check=True)
+        subprocess.run(
+            [str(ROOT / "tools/quack-cargo.sh"), "exec", inner],
+            cwd=ROOT,
+            env=env,
+            stdout=sys.stderr,
+            check=True,
+        )
     return grade_run(spec_path, fixtures_dir, out_dir, asr_dir, provider=provider, redact=redact)
 
 
@@ -1699,8 +1705,74 @@ def self_test() -> dict:
     all_codes = set().union(*LAB_COMPLAINTS.values())
     tc.assertEqual(sum(len(v) for v in LAB_COMPLAINTS.values()), len(all_codes))
 
+    # Child stdout isolation: chatter written to stdout by quack-cargo.sh must route to stderr
+    # so `--run --json` stdout stays strictly parseable JSON.
+    with tempfile.TemporaryDirectory(prefix="quack-lab-stdout-") as td:
+        tmp_root = Path(td)
+        fake_repo = tmp_root / "repo"
+        fake_tools = fake_repo / "tools"
+        fake_tools.mkdir(parents=True)
+        fake_fixtures = tmp_root / "fixtures"
+        fake_fixtures.mkdir()
+        fake_out = tmp_root / "out"
+        fake_packs = tmp_root / "packs"
+        fake_packs.mkdir()
+
+        mini_spec_path = tmp_root / "spec.json"
+        mini_spec = dict(version=1, profile="selftest", voices=spec["voices"], rooms={}, scenes=[cow_spec])
+        mini_spec_path.write_text(json.dumps(mini_spec, ensure_ascii=False), encoding="utf-8")
+        mini_manifest = dict(
+            version=1,
+            profile="selftest",
+            engine="selftest",
+            spec_sha256=sha256_file(mini_spec_path),
+            files={},
+            plan_scenes=[dict(id="cow-he", room=None, connect_ms=250, steps=[])],
+        )
+        (fake_fixtures / "manifest.json").write_text(json.dumps(mini_manifest), encoding="utf-8")
+
+        chatter = "Pruning stale workspace debug artifacts on /target (2048 MiB free < 4096 MiB)..."
+        fake_cargo = fake_tools / "quack-cargo.sh"
+        fake_cargo.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' {shlex.quote(chatter)}\n"
+            f"cat > {shlex.quote(str(fake_out / 'record.json'))} <<'EOF'\n"
+            f"{json.dumps([clean_cow_rec], ensure_ascii=False)}\n"
+            "EOF\n",
+            encoding="utf-8",
+        )
+        fake_cargo.chmod(0o755)
+
+        driver = (
+            "import importlib.util, sys\n"
+            "from pathlib import Path\n"
+            "sp = importlib.util.spec_from_file_location('quack_lab_eval_probe', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(sp)\n"
+            "sp.loader.exec_module(mod)\n"
+            "mod.ROOT = Path(sys.argv[2])\n"
+            "sys.argv = [\n"
+            "    sys.argv[1], '--run', '--json', '--provider', 'stand_in',\n"
+            "    '--spec', sys.argv[3], '--fixtures', sys.argv[4],\n"
+            "    '--out', sys.argv[5], '--packs-dir', sys.argv[6],\n"
+            "    '--scene', 'cow-he', '--parallel', '1',\n"
+            "]\n"
+            "raise SystemExit(mod.main())\n"
+        )
+        probe = subprocess.run(
+            [sys.executable, "-c", driver, str(Path(__file__).resolve()),
+             str(fake_repo), str(mini_spec_path), str(fake_fixtures),
+             str(fake_out), str(fake_packs)],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        parsed_probe = json.loads(probe.stdout)
+        tc.assertEqual(parsed_probe["status"], "pass")
+        tc.assertEqual(parsed_probe["passed"], 1)
+        tc.assertEqual(parsed_probe["total"], 1)
+        tc.assertIn(chatter, probe.stderr)
+        tc.assertNotIn(chatter, probe.stdout)
+
     return dict(suite="quack-lab-eval-selftest", status="pass", scenes_in_spec=len(spec["scenes"]),
-                voices_in_spec=len(spec["voices"]), checks=22)
+                voices_in_spec=len(spec["voices"]), checks=23)
 
 
 def main() -> int:

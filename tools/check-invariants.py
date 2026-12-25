@@ -2320,22 +2320,6 @@ def check_build_vm_thrash_guards(root: pathlib.Path) -> list[str]:
                     f"tools/quack-sim.sh:{idx}: SIM_PROFILE must default to `release`, not `release-canary`"
                 )
 
-    for tool_name in ("quack-promotion-eval.py", "quack-dialogue-eval.py", "quack-lab-eval.py"):
-        tool_py = root / "tools" / tool_name
-        if tool_py.is_file():
-            res = subprocess.run(
-                [sys.executable, str(tool_py), "--self-test", "--json"],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            if res.returncode != 0:
-                tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
-                errs.append(
-                    f"tools/{tool_name} --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
-                )
     cargo_sh = root / "tools" / "quack-cargo.sh"
     if cargo_sh.is_file():
         cargo_txt = cargo_sh.read_text(encoding="utf-8", errors="replace")

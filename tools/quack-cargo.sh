@@ -217,7 +217,49 @@ PY
     got=$(QUACK_CONTAINER_MEM=10G quack_default_container_mem cargo test -p quack-agent)
     [[ "$got" == "10G" ]] || { printf 'FAIL [mem override]: expected 10G, got %s\n' "$got" >&2; return 1; }
 
-    printf 'quack-cargo self-test: ok (7 cache-preservation/invalidation controls + 12 VM-memory controls passed)\n'
+    # 9. Apple target headroom pruning diagnostics go strictly to stderr (never stdout).
+    local hr_out="$td/headroom-debug.out" hr_err="$td/headroom-debug.err" hr_pruned="$td/headroom-debug.pruned"
+    (
+        df() {
+            printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+            printf '/dev/mock 16777216 14680064 2097152 88%% /target\n'
+        }
+        quack_prune_target_debug() {
+            printf 'prune:%s\n' "${1:-false}" >> "$hr_pruned"
+        }
+        quack_ensure_apple_target_headroom debug
+    ) >"$hr_out" 2>"$hr_err"
+    [[ ! -s "$hr_out" ]] || { printf 'FAIL [headroom-debug stdout]: expected empty stdout, got: %s\n' "$(cat "$hr_out")" >&2; return 1; }
+    grep -q 'Pruning stale workspace debug artifacts on /target (2048 MiB free < 4096 MiB)' "$hr_err" \
+        || { printf 'FAIL [headroom-debug stderr]: missing pruning diagnostic on stderr, got: %s\n' "$(cat "$hr_err")" >&2; return 1; }
+    grep -qx 'prune:false' "$hr_pruned" \
+        || { printf 'FAIL [headroom-debug prune]: expected quack_prune_target_debug false\n' >&2; return 1; }
+
+    local hr_rel_out="$td/headroom-rel.out" hr_rel_err="$td/headroom-rel.err" hr_rel_pruned="$td/headroom-rel.pruned"
+    (
+        df() {
+            printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+            printf '/dev/mock 16777216 15728640 1048576 94%% /target\n'
+        }
+        quack_prune_target_debug() {
+            printf 'prune:%s\n' "${1:-false}" >> "$hr_rel_pruned"
+        }
+        rm() {
+            printf 'rm:%s\n' "$*" >> "$hr_rel_pruned"
+        }
+        quack_ensure_apple_target_headroom release
+    ) >"$hr_rel_out" 2>"$hr_rel_err"
+    [[ ! -s "$hr_rel_out" ]] || { printf 'FAIL [headroom-release stdout]: expected empty stdout, got: %s\n' "$(cat "$hr_rel_out")" >&2; return 1; }
+    grep -q 'Pruning stale workspace debug artifacts on /target (1024 MiB free < 4096 MiB)' "$hr_rel_err" \
+        || { printf 'FAIL [headroom-release stderr]: missing stale-debug diagnostic on stderr\n' >&2; return 1; }
+    grep -q 'Pruning /target/debug (1024 MiB free < 3072 MiB)' "$hr_rel_err" \
+        || { printf 'FAIL [headroom-release stderr]: missing /target/debug diagnostic on stderr\n' >&2; return 1; }
+    grep -q 'Pruning /target/release-canary (1024 MiB free < 2048 MiB)' "$hr_rel_err" \
+        || { printf 'FAIL [headroom-release stderr]: missing /target/release-canary diagnostic on stderr\n' >&2; return 1; }
+    grep -qx 'prune:false' "$hr_rel_pruned" && grep -qx 'prune:true' "$hr_rel_pruned" && grep -qx 'rm:-rf /target/release-canary' "$hr_rel_pruned" \
+        || { printf 'FAIL [headroom-release actions]: unexpected prune actions: %s\n' "$(cat "$hr_rel_pruned")" >&2; return 1; }
+
+    printf 'quack-cargo self-test: ok (7 cache-preservation/invalidation controls + 12 VM-memory controls + 2 headroom-stderr controls passed)\n'
 }
 
 if (( $# == 0 )) || [[ $1 == -h || $1 == --help ]]; then

@@ -493,16 +493,16 @@ quack_ensure_apple_target_headroom() {
     local avail_kib
     avail_kib=$(df -Pk /target 2>/dev/null | awk 'NR==2 {print $4}')
     if [[ -n "${avail_kib:-}" ]] && (( avail_kib < min_kib )); then
-        printf 'Pruning stale workspace debug artifacts on /target (%s MiB free < %s MiB)...\n' "$(( avail_kib / 1024 ))" "$min_free_mib"
+        printf 'Pruning stale workspace debug artifacts on /target (%s MiB free < %s MiB)...\n' "$(( avail_kib / 1024 ))" "$min_free_mib" >&2
         quack_prune_target_debug false
         avail_kib=$(df -Pk /target 2>/dev/null | awk 'NR==2 {print $4}')
         if [[ "$keep_profile" != "debug" && -n "${avail_kib:-}" ]] && (( avail_kib < 3145728 )); then
-            printf 'Pruning /target/debug (%s MiB free < 3072 MiB)...\n' "$(( avail_kib / 1024 ))"
+            printf 'Pruning /target/debug (%s MiB free < 3072 MiB)...\n' "$(( avail_kib / 1024 ))" >&2
             quack_prune_target_debug true
             avail_kib=$(df -Pk /target 2>/dev/null | awk 'NR==2 {print $4}')
         fi
         if [[ "$keep_profile" == "release" && -n "${avail_kib:-}" ]] && (( avail_kib < 2097152 )); then
-            printf 'Pruning /target/release-canary (%s MiB free < 2048 MiB)...\n' "$(( avail_kib / 1024 ))"
+            printf 'Pruning /target/release-canary (%s MiB free < 2048 MiB)...\n' "$(( avail_kib / 1024 ))" >&2
             rm -rf /target/release-canary
         fi
     fi
