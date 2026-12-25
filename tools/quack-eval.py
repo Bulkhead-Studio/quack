@@ -4963,15 +4963,17 @@ def evaluate_soak_health_report(
     return gate, hard_failures, soak_deltas
 
 
-def _paired_runs(policy: dict, root: Path, reference_sha: str) -> list[dict]:
+def _paired_runs(policy: dict, root: Path, reference_sha: str,
+                 models: Collection[str] | None = None) -> list[dict]:
     """Score each model's recorded trials and prove which code produced them."""
     checks: list[dict] = []
     identity = None
+    selected = tuple(dict.fromkeys(models)) if models else tuple(policy["D"]["MODELS"])
 
     def replayed(*span: str) -> bool:
         return any(policy["REPLAYED"].match(name) for name in policy["voice_changes"](REPO_ROOT, *span))
 
-    for model in policy["D"]["MODELS"]:
+    for model in selected:
         try:
             sides = {side: next(iter(policy["read_runs"](root / model / side)))["git_sha"]
                      for side in ("reference", "candidate")}
@@ -5007,21 +5009,31 @@ def _paired_runs(policy: dict, root: Path, reference_sha: str) -> list[dict]:
 
 
 def run_promotion_gate(root: Path | None, *, reference: dict, target: str | None = None,
-                       gates: Collection[GateResult] = ()) -> GateResult:
+                       gates: Collection[GateResult] = (),
+                       models: Collection[str] | None = None) -> GateResult:
     """Decide what this build has earned, offline and without credentials.
 
-    `release` meets every agreed target. `canary` fixes a declared complaint, or is declared maintenance,
-    and loses nothing the household has. The fleet manifest names the displays that accept one, and the
-    deployer checks that the display really runs the build this verdict compares with.
+    `release` meets every agreed target across all configured voice models. `canary` fixes a declared
+    complaint, or is declared maintenance, and loses nothing the household has. Restricting `models`
+    explicitly caps the verdict at `canary` and records every unmeasured model as a shortfall. The fleet
+    manifest names the displays that accept a canary, and the deployer checks that the display really
+    runs the build this verdict compares with.
     """
     started = time.perf_counter()
     repro = ('python3 tools/quack-eval.py --gate household --voice-target "$complaint" '
              '--voice-evidence "$evidence" --json')
     policy = runpy.run_path(str(REPO_ROOT / "tools/quack-promotion-eval.py"))
+    all_models = tuple(policy["D"]["MODELS"])
+    selected_models = tuple(dict.fromkeys(models)) if models else all_models
+    unknown_models = [m for m in selected_models if m not in all_models]
+    omitted_models = [m for m in all_models if m not in selected_models]
     known, sha = reference["known_failures"], reference["git_sha"]
-    shortfalls = sorted({item for gate in gates for item in gate.shortfalls})
+    shortfalls = sorted({item for gate in gates for item in gate.shortfalls}
+                        | {f"{m} not measured" for m in omitted_models})
     fixed = sorted({name for gate in gates for name in gate.fixed} - set(shortfalls))
     problems = [f"known failure did not run: {name}" for name in sorted(set(known) - {*fixed, *shortfalls})]
+    if unknown_models:
+        problems.append(f"unknown voice model(s): {', '.join(unknown_models)}")
     try:
         changed = policy["voice_changes"](REPO_ROOT, sha)
         relabeled = policy["voice_changes"](REPO_ROOT, sha, reference["proofs_at"])
@@ -5030,7 +5042,7 @@ def run_promotion_gate(root: Path | None, *, reference: dict, target: str | None
         return GateResult("voice-promotion", "blocked", 0, f"Household build {sha} or its proofs_at commit "
                           f"{reference['proofs_at']} is not in this checkout", repro)
     replayed = any(policy["REPLAYED"].match(name) for name in changed)
-    pairs = _paired_runs(policy, root, sha) if root is not None else []
+    pairs = _paired_runs(policy, root, sha, models=selected_models) if root is not None and not unknown_models else []
     for pair in pairs:
         if changed and not pair["invalid"] and pair["comparison"]["candidate"]["voice_target"] != target:
             pair["invalid"].append("measured_for_another_target")
@@ -5039,7 +5051,8 @@ def run_promotion_gate(root: Path | None, *, reference: dict, target: str | None
         problems.append(f"proofs_at has other voice code than {sha}")
     valid = pairs and not any(pair["invalid"] for pair in pairs)
     missing = False
-    if valid and not shortfalls and not edited and all(pair["comparison"]["status"] == "pass" for pair in pairs):
+    if (valid and not omitted_models and not shortfalls and not edited
+            and all(pair["comparison"]["status"] == "pass" for pair in pairs)):
         tier, why = "release", "every agreed target met"
     elif not changed:
         tier, why = "canary", f"voice code unchanged since {sha}"
@@ -5078,6 +5091,7 @@ def run_promotion_gate(root: Path | None, *, reference: dict, target: str | None
         "voice-promotion", "pass" if earned else "blocked" if missing and len(problems) == 1 else "fail",
         (time.perf_counter() - started) * 1000, "; ".join(problems) or f"{tier}: {why}", repro, subchecks=checks,
         voice=dict(tier=earned, reference=sha, target=target, changed=changed, replayed=replayed,
+                   models=list(selected_models), unmeasured_models=omitted_models,
                    fixed=fixed, shortfalls=shortfalls))
 
 
@@ -5446,6 +5460,37 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             raise AssertionError(f"paired evidence, {label}: {found}")
     if any(c["invalid"] != ["unreadable_comparison"] for c in _paired_runs(policy, Path("/nonexistent"), "a" * 12)):
         raise AssertionError("missing trials were not rejected")
+    # Explicit --voice-model restriction caps the verdict at canary and records every unmeasured model.
+    single_model = policy["D"]["MODELS"][0]
+    other_models = list(policy["D"]["MODELS"][1:])
+    with (patch("runpy.run_path", return_value={
+              **policy, "edited_proofs": lambda *_: [],
+              "voice_changes": lambda _, base, head=None: [] if head else [agent]}),
+          patch(__name__ + "._paired_runs", return_value=[pair("pass", measured="maintenance")])):
+        capped = run_promotion_gate(Path("evidence"), reference=household, target="maintenance",
+                                    gates=[green], models=[single_model])
+    if (capped.status != "pass" or capped.voice["tier"] != "canary"
+            or capped.voice["models"] != [single_model]
+            or capped.voice["unmeasured_models"] != other_models
+            or any(f"{m} not measured" not in capped.voice["shortfalls"] for m in other_models)):
+        raise AssertionError(f"single-model restriction must cap at canary with shortfalls: {capped}")
+    with (patch("runpy.run_path", return_value={
+              **policy, "edited_proofs": lambda *_: [],
+              "voice_changes": lambda _, base, head=None: [] if head else [agent]}),
+          patch(__name__ + "._paired_runs", return_value=[pair(blockers=["lost_case"], measured="maintenance")])):
+        rejected = run_promotion_gate(Path("evidence"), reference=household, target="maintenance",
+                                      gates=[red], models=[single_model])
+    if (rejected.status, rejected.voice["tier"]) != ("fail", None):
+        raise AssertionError(f"single-model restriction must still fail on blocker: {rejected}")
+    with (patch("runpy.run_path", return_value={
+              **policy, "edited_proofs": lambda *_: [],
+              "voice_changes": lambda _, base, head=None: [] if head else [agent]})):
+        bad_model = run_promotion_gate(Path("evidence"), reference=household, target="maintenance",
+                                       gates=[red], models=["nonexistent-model"])
+    if (bad_model.status, bad_model.voice["tier"]) != ("fail", None):
+        raise AssertionError(f"unknown voice model must fail: {bad_model}")
+    if [c["id"] for c in _paired_runs(policy, Path("/nonexistent"), "a" * 12, models=[single_model])] != [single_model]:
+        raise AssertionError("explicit models filter was not honored by _paired_runs")
 
     signals = dict.fromkeys(runpy.run_path(str(REPO_ROOT / "tools/quack-field-eval.py"))["HOUSEHOLD_SIGNALS"], 0)
     for status, count, fields, expected in (
@@ -6876,14 +6921,16 @@ def main() -> int:
                         help="Candidate quackctl plus <model>/{reference,candidate} dialogue reports")
     parser.add_argument("--voice-target", choices=_dialogue_tool()["VOICE_TARGETS"],
                         help="The complaint a voice change fixes, or maintenance if it claims no improvement")
+    parser.add_argument("--voice-model", action="append", choices=_dialogue_tool()["MODELS"],
+                        help="Restrict paired voice evidence to specific model(s) (repeatable; caps verdict at canary when any model is omitted)")
     args = parser.parse_args()
     if args.self_test:
         return run_verdict_selftest(as_json=args.json)
 
     if args.gate and args.scope:
         parser.error("Choose a gate or a scope")
-    if (args.voice_evidence or args.voice_target) and args.gate not in ("release", "household"):
-        parser.error("--voice-evidence and --voice-target require --gate household or release")
+    if (args.voice_evidence or args.voice_target or args.voice_model) and args.gate not in ("release", "household"):
+        parser.error("--voice-evidence, --voice-target, and --voice-model require --gate household or release")
     if args.write_receipt and args.gate != "release":
         parser.error("Only --gate release writes deployment receipts")
     if args.gate == "release" and args.baseline.resolve() != DEFAULT_BASELINE_PATH.resolve():
@@ -6966,7 +7013,8 @@ def main() -> int:
         if args.gate == "household":
             gates.append(run_voice_duplex_scorecard_gate(True, known=known, household=interruptions))
             gates.append(run_promotion_gate(args.voice_evidence, reference=household,
-                                            target=args.voice_target, gates=gates))
+                                            target=args.voice_target, gates=gates,
+                                            models=args.voice_model))
         require_executed_gates(gates)
         repro_cmd = f"python3 tools/quack-eval.py --gate {args.gate} --json"
     elif args.gate == "fast":
@@ -6982,7 +7030,8 @@ def main() -> int:
         _run_gate_audio()
         gates.append(run_voice_duplex_scorecard_gate(True, known=known, household=interruptions))
         gates.append(run_promotion_gate(args.voice_evidence, reference=household,
-                                        target=args.voice_target, gates=gates))
+                                        target=args.voice_target, gates=gates,
+                                        models=args.voice_model))
         require_executed_gates(gates)
         repro_cmd = "python3 tools/quack-eval.py --gate release --json"
     elif args.gate == "live":
