@@ -1796,7 +1796,7 @@ def _parse_spatial_scorecard_gate(
         "gate2_directional_hood_mvdr_and_rollback",
         "gate3_reverberant_tiled_kitchen_cdr",
         "gate4_barge_in_aec3_first_vs_das",
-        "gate4b_full_duplex_walking_triple_threat",
+        "gate4b_full_duplex_walking_triple_threat", "gate4b_measured_htf_triple_threat_separated_azimuth",
         "gate5_fault_failover_and_polarity",
         "gate6_latency_chunk_invariance_and_cpu",
     }
