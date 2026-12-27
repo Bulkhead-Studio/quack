@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import glob
+import importlib.util
 import io
 import json
 import math
@@ -48,8 +49,22 @@ from typing import Any
 import wave
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BENCH_CACHE = Path.home() / ".cache" / "quack-wake-bench"
+
+
+def _load_wake_bench_eval() -> dict[str, Any]:
+    path = REPO_ROOT / "tools" / "lib" / "wake_bench_eval.py"
+    spec = importlib.util.spec_from_file_location("quack_wake_bench_eval", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return vars(mod)
+
+
+WB = _load_wake_bench_eval()
+
+DEFAULT_BENCH_CACHE = WB["discover_bench_cache"]()
 DEFAULT_WAKE_PACK = Path.home() / ".cache" / "quack-wake-pack"
+DEFAULT_BOARD = "thinksmart-view"
 
 QWAKE_MAGIC = b"QWK1"
 QWAKE_VERSION = 1
@@ -61,7 +76,7 @@ N_BINS = 5
 HIDDEN_DIMS = 768
 EMBED_DIMS = N_BINS * HIDDEN_DIMS
 SAMPLE_RATE = 16000
-COOLDOWN_SECS = 2.0
+COOLDOWN_SECS = WB["WHISPER_REFRACTORY_SAMPLES"] / float(SAMPLE_RATE)  # 1.8 s matching whisper_wake.rs
 STREAM_WIN_SAMPLES = 19200  # 1.20 s ring window (matches WHISPER_WAKE_WINDOW_SAMPLES)
 STREAM_HOP_SAMPLES = 6400   # 0.40 s streaming eval stride
 VAD_RMS_THRESHOLD = 0.008
@@ -69,10 +84,14 @@ VAD_RMS_THRESHOLD = 0.008
 # Hard audio gate thresholds (synchronized with eval/baseline.json)
 MAX_FAPH = 0.5
 MAX_FRR = 0.05
+MAX_MUSIC_AEC3_FRR = 0.20
 MAX_EVAL_DUTY_PCT = 15.0
 MAX_EVAL_TOTAL_CPU_PCT = 25.0
 MIN_ADAPT_MAX_NEG_MARGIN = 0.35
 MAX_ADAPT_DRIFT = 4.0
+BLACK_MAGIC_TARGET_FAPH = 0.10
+FRR_CURVE_FAPH_TARGETS = (0.05, 0.10, 0.25, 0.50, 1.00)
+QUICK_NEG_HOURS = 0.40
 
 
 def process_cpu_secs() -> float:
@@ -95,7 +114,87 @@ REQUIRED_DATA_PARQUETS = (
     "fleurs_ru_val.parquet",
     "librispeech_test_other.parquet",
 )
-OPTIONAL_CORPUS_PREFIXES = ("dipco", "musan", "audioset")
+# Dedicated 100%-held-out test and noise/music/TV corpora (full split used, not just tail half).
+FULL_HELDOUT_PARQUET_PREFIXES = (
+    "fleurs_en_test",
+    "fleurs_he_test",
+    "fleurs_ru_test",
+    "librispeech_test_clean",
+    "dipco",
+    "musan",
+    "audioset",
+    "esc50",
+)
+OPTIONAL_CORPUS_PREFIXES = ("dipco", "musan", "audioset", "esc50")
+
+
+def load_board_acoustic_profile(
+    *,
+    board: str = DEFAULT_BOARD,
+    profile_path: Path | None = None,
+    preset: str | None = None,
+) -> dict[str, Any]:
+    """Load and validate `os/boards/<board>/acoustic-profile.json` + optional `htf.wav` with Rust parity."""
+    return WB["load_validated_board_profile"](
+        REPO_ROOT, board=board, profile_path=profile_path, preset=preset
+    )
+
+
+def poisson_upper_95(k: int) -> float:
+    """Exact/Wilson-Hilferty 95% one-sided upper confidence bound on Poisson count `k`."""
+    exact_table = (2.9957, 4.7439, 6.2958, 7.7537, 9.1535, 10.5130, 11.8424, 13.1481, 14.4347, 15.7052, 16.9622)
+    if k < 0:
+        return 0.0
+    if k < len(exact_table):
+        return exact_table[k]
+    df = 2.0 * (k + 1)
+    z = 1.6448536269514722
+    t = 1.0 - 2.0 / (9.0 * df) + z * math.sqrt(2.0 / (9.0 * df))
+    return 0.5 * df * (t ** 3)
+
+
+def count_cooldown_triggers(
+    events: list[tuple[int, float]],
+    threshold: float,
+    cooldown_samples: int,
+) -> int:
+    """Count cooldown-gated false alarms at `threshold` from chronologically ordered `(sample_pos, score)` events."""
+    count = 0
+    last_pos = -cooldown_samples * 10
+    for pos, score in events:
+        if score >= threshold and (pos - last_pos) >= cooldown_samples:
+            count += 1
+            last_pos = pos
+    return count
+
+
+def compute_frr_at_faph_curve(
+    neg_events: list[tuple[int, float]],
+    neg_hours: float,
+    pos_scores: list[float],
+    music_pos_scores: list[float],
+    *,
+    target_faphs: tuple[float, ...] = FRR_CURVE_FAPH_TARGETS,
+    cooldown_samples: int = int(round(COOLDOWN_SECS * SAMPLE_RATE)),
+    nominal_threshold: float = 0.0,
+    unique_audio_hours: float | None = None,
+    requested_neg_hours: float | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Compute exact-threshold FRR @ fixed FAPH operating curve and `<= 0.10 FAPH` telemetry."""
+    return WB["compute_exact_frr_at_faph_curve"](
+        neg_events,
+        neg_hours,
+        pos_scores,
+        music_pos_scores,
+        target_faphs=target_faphs,
+        cooldown_samples=cooldown_samples,
+        nominal_threshold=nominal_threshold,
+        poisson_upper_95_fn=poisson_upper_95,
+        count_triggers_fn=count_cooldown_triggers,
+        black_magic_target_faph=BLACK_MAGIC_TARGET_FAPH,
+        unique_audio_hours=unique_audio_hours,
+        requested_neg_hours=requested_neg_hours,
+    )
 
 
 def fnv1a_64(data: bytes) -> int:
@@ -535,8 +634,33 @@ def evaluate_wake_bench_metrics(metrics: dict[str, Any], *, repro_cmd: str) -> t
     )
     margin = float(metrics.get("adapt_max_neg_margin", -999.0))
     adapt_steps = int(metrics.get("adapt_steps", 0))
+    neg_hours = float(metrics.get("neg_hours", 0.0))
+    unique_hours_raw = metrics.get("unique_audio_hours")
+    unique_hours = float(unique_hours_raw) if isinstance(unique_hours_raw, (int, float)) else neg_hours
+    req_hours_raw = metrics.get("requested_neg_hours")
+    req_hours = float(req_hours_raw) if isinstance(req_hours_raw, (int, float)) else 0.0
+    exposure_ok = unique_hours >= req_hours * 0.99 if req_hours > 0.0 else unique_hours > 0.0
 
-    faph_ok = math.isfinite(faph) and faph <= MAX_FAPH
+    music_m = metrics.get("wake_over_music_aec3")
+    has_music = isinstance(music_m, dict)
+    music_total = int(music_m.get("pos_total", 0)) if has_music else 0
+    music_frr = float(music_m.get("frr", 1.0)) if has_music else 1.0
+    music_ok = (not has_music) or (music_total > 0 and math.isfinite(music_frr) and music_frr <= MAX_MUSIC_AEC3_FRR)
+
+    faph_within_limit = math.isfinite(faph) and faph <= MAX_FAPH
+    faph_status = "pass" if (faph_within_limit and exposure_ok) else ("blocked" if faph_within_limit else "fail")
+    faph_details = (
+        (
+            f"blocked: under-hydrated negative corpus (unique_hours={unique_hours:.4f} < requested_hours={req_hours:.2f}; "
+            f"hydrate held-out corpora or pass --bench-cache / set QUACK_EVAL_CACHE; "
+            f"observed faph={faph:.3f}/hr, false_alarms={metrics.get('false_alarms')}, streamed_hours={neg_hours:.4f})"
+        )
+        if faph_status == "blocked"
+        else (
+            f"faph={faph:.3f}/hr (threshold <= {MAX_FAPH:.2f}, false_alarms={metrics.get('false_alarms')}, "
+            f"unique_hours={unique_hours:.4f}, requested_hours={req_hours:.2f}, streamed_hours={neg_hours:.4f})"
+        )
+    )
     frr_ok = math.isfinite(frr) and frr <= MAX_FRR
     duty_ok = math.isfinite(duty) and duty <= MAX_EVAL_DUTY_PCT
     total_cpu_ok = math.isfinite(total_cpu) and total_cpu <= MAX_EVAL_TOTAL_CPU_PCT
@@ -545,9 +669,9 @@ def evaluate_wake_bench_metrics(metrics: dict[str, Any], *, repro_cmd: str) -> t
     gates = [
         {
             "id": "whisper-wake-faph",
-            "status": "pass" if faph_ok else "fail",
+            "status": faph_status,
             "duration_ms": float(metrics.get("neg_eval_ms", 0.0)),
-            "details": f"faph={faph:.3f}/hr (threshold <= {MAX_FAPH:.2f}, false_alarms={metrics.get('false_alarms')}, neg_hours={metrics.get('neg_hours')})",
+            "details": faph_details,
             "repro_cmd": repro_cmd,
             "artifacts": [],
         },
@@ -584,6 +708,21 @@ def evaluate_wake_bench_metrics(metrics: dict[str, Any], *, repro_cmd: str) -> t
             "artifacts": [],
         },
     ]
+    if has_music:
+        gates.append(
+            {
+                "id": "whisper-wake-music-aec3-frr",
+                "status": "pass" if music_ok else "fail",
+                "duration_ms": 0.0,
+                "details": (
+                    f"music_frr={music_frr:.4f} (threshold <= {MAX_MUSIC_AEC3_FRR:.2f}, "
+                    f"missed={music_m.get('pos_missed')}/{music_total}, backend={music_m.get('aec3_backend')}, "
+                    f"measured={music_m.get('aec3_measured')})"
+                ),
+                "repro_cmd": repro_cmd,
+                "artifacts": [],
+            }
+        )
     return gates, all(g["status"] == "pass" for g in gates)
 
 
@@ -720,6 +859,200 @@ def _mix_snr(speech: Any, noise: Any, snr_db: float) -> Any:
     return np.clip(speech + noise * scale, -1.0, 1.0).astype(np.float32)
 
 
+def _read_htf_f32_16k(path: Path) -> Any:
+    return WB["read_validated_htf_f32_16k"](path)
+
+
+def _synth_music_bed_16k_np(n_samples: int, music_dbfs: float, seed: int) -> Any:
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    t = np.arange(n_samples, dtype=np.float32) / SAMPLE_RATE
+    chords = (
+        (110.0, 220.0, 261.63, 329.63, 493.88, 659.25),
+        (146.83, 220.0, 293.66, 349.23, 523.25, 659.25),
+    )
+    mus = np.zeros(n_samples, dtype=np.float32)
+    half = n_samples // 2
+    for f_hz in chords[0]:
+        mus[:half] += np.sin(2.0 * math.pi * f_hz * t[:half])
+    for f_hz in chords[1]:
+        mus[half:] += np.sin(2.0 * math.pi * f_hz * t[half:])
+    brush = rng.standard_normal(n_samples).astype(np.float32)
+    bf = np.fft.rfftfreq(n_samples, d=1.0 / SAMPLE_RATE)
+    brush = np.fft.irfft(np.fft.rfft(brush) * np.where((bf >= 200.0) & (bf <= 6000.0), 1.0, 0.0), n=n_samples).astype(np.float32)
+    brush /= float(np.std(brush)) + 1e-8
+    beat = 0.25 + 0.75 * np.exp(-((t * 2.0) % 1.0) * 10.0).astype(np.float32)
+    mix = mus / (float(np.max(np.abs(mus))) + 1e-8) * 0.60 + brush * beat * 0.35
+    rms = float(np.sqrt(np.mean(mix * mix))) + 1e-8
+    target = 10.0 ** (music_dbfs / 20.0)
+    return np.clip(mix * (target / rms), -0.98, 0.98).astype(np.float32)
+
+
+def _python_board_room_and_aec_fallback(
+    speech_16k: Any,
+    board_profile: dict[str, Any],
+    *,
+    music_dbfs: float,
+    speech_dbfs: float,
+    seed: int,
+) -> Any:
+    """Deterministic Python fallback modeling BoardAcousticProfile + AEC3 residual echo + double-talk."""
+    import numpy as np
+
+    sr = SAMPLE_RATE
+    warmup = sr * 2
+    tail = sr // 2
+    # Level near-end speech to active speech_dbfs
+    active = speech_16k[np.abs(speech_16k) > 0.0056]
+    s_rms = float(np.sqrt(np.mean(active * active))) if len(active) else (float(np.sqrt(np.mean(speech_16k * speech_16k))) + 1e-8)
+    s_target = 10.0 ** (speech_dbfs / 20.0)
+    speech_lvl = np.clip(speech_16k * min(s_target / max(s_rms, 1e-8), 0.95 / max(float(np.max(np.abs(speech_16k))), 1e-6)), -0.98, 0.98).astype(np.float32)
+
+    total = warmup + len(speech_lvl) + tail
+    music = _synth_music_bed_16k_np(total, music_dbfs, seed)
+    g = 10.0 ** (float(board_profile["coupling_db"]) / 20.0)
+    drive = float(board_profile["nonlinear_drive"])
+    delay_samp = (int(board_profile["delay_ms"]) * sr) // 1000
+    if board_profile.get("htf_path"):
+        rir = _read_htf_f32_16k(Path(board_profile["htf_path"]))
+    else:
+        rt60_s = max(0.05, int(board_profile["rt60_ms"]) / 1000.0)
+        r_len = max(64, int(rt60_s * sr))
+        rng = np.random.default_rng(int(board_profile["seed"]) & 0xFFFFFFFF)
+        t_r = np.arange(r_len, dtype=np.float32) / sr
+        rir = rng.standard_normal(r_len).astype(np.float32) * np.exp(-6.9077554 * t_r / rt60_s)
+        rir[0] = 0.0
+        refl_e = float(np.sum(rir * rir)) + 1e-12
+        rir *= math.sqrt((10.0 ** (-float(board_profile["direct_to_reverb_db"]) / 10.0)) / refl_e)
+        rir[0] = 1.0
+        rir /= float(np.linalg.norm(rir)) + 1e-12
+
+    u_lin = g * music
+    if drive > 1e-4:
+        u_nl = g * np.tanh(drive * music) / math.tanh(drive)
+    else:
+        u_nl = u_lin
+    # Linear AEC3 cancels ~92% (-22 dB) of the linear echo path while nonlinear distortion + late reverb
+    # beyond 200 ms survive as residual echo, and AEC3 double-talk suppressor modestly ducks near-end (~-2 dB).
+    n_fft = 1 << (total + len(rir) - 1).bit_length()
+    rir_f = np.fft.rfft(rir.astype(np.float64), n=n_fft)
+    u_del = np.zeros(total, dtype=np.float64)
+    u_lin_del = np.zeros(total, dtype=np.float64)
+    if delay_samp < total:
+        u_del[delay_samp:] = u_nl[: total - delay_samp]
+        u_lin_del[delay_samp:] = u_lin[: total - delay_samp]
+    echo_total = np.fft.irfft(np.fft.rfft(u_del, n=n_fft) * rir_f, n=n_fft)[:total]
+    # AEC3 linear filter covers first 200 ms of RIR
+    rir_aec = rir.copy()
+    rir_aec[min(len(rir_aec), 3200) :] = 0.0
+    echo_linear_est = np.fft.irfft(np.fft.rfft(u_lin_del, n=n_fft) * np.fft.rfft(rir_aec.astype(np.float64), n=n_fft), n=n_fft)[:total]
+    residual_echo = (echo_total - 0.92 * echo_linear_est).astype(np.float32)
+
+    near = np.zeros(total, dtype=np.float32)
+    near[warmup : warmup + len(speech_lvl)] = speech_lvl * 0.82  # mild double-talk attenuation
+    noise_rms = 10.0 ** (float(board_profile["noise_dbfs"]) / 20.0) if float(board_profile["noise_dbfs"]) > -119.0 else 0.0
+    rng_n = np.random.default_rng(seed ^ 0x5155)
+    noise = (rng_n.standard_normal(total).astype(np.float32) * noise_rms) if noise_rms > 0.0 else 0.0
+    out = np.clip(near + residual_echo + noise, -1.0, 1.0).astype(np.float32)
+    win_lo = max(0, warmup - int(0.15 * sr))
+    win_hi = min(total, warmup + len(speech_lvl) + int(0.35 * sr))
+    return out[win_lo:win_hi]
+
+
+def _build_wake_over_music_aec3_positives(
+    pos_wavs: list[Path],
+    board_profile: dict[str, Any],
+    *,
+    bench_cache: Path,
+    aec3_bin: Path | None = None,
+    aec3_cache_dir: Path | None = None,
+) -> tuple[list[tuple[str, Any]], str, bool, float | None, str]:
+    """Build wake-over-music-through-AEC3 positives with strict provenance verification."""
+    import hashlib
+
+    conditions = (
+        ("music20_sp22", -20.0, -22.0),
+        ("music17_sp22", -17.0, -22.0),
+        ("music20_sp26", -20.0, -26.0),
+    )
+    h = hashlib.sha256()
+    h.update(json.dumps(board_profile, sort_keys=True).encode("utf-8"))
+    if board_profile.get("htf_path"):
+        h.update(Path(board_profile["htf_path"]).read_bytes())
+    for wp in pos_wavs:
+        h.update(wp.name.encode("utf-8"))
+        h.update(wp.read_bytes())
+    key = f"{board_profile['board']}-{h.hexdigest()[:16]}"
+
+    cache_root = aec3_cache_dir or (bench_cache / "aec3-music-positives" / key)
+    samples: list[tuple[str, Any]] = []
+
+    cache_ok, prov_status, mean_erle = WB["verify_aec3_cache_provenance"](
+        cache_root, conditions=conditions, pos_wavs=pos_wavs, board_profile=board_profile
+    )
+
+    if aec3_bin is not None and aec3_bin.is_file() and os.access(aec3_bin, os.X_OK) and not cache_ok:
+        in_dir = pos_wavs[0].parent
+        for cond_id, m_db, s_db in conditions:
+            cdir = cache_root / cond_id
+            cdir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                str(aec3_bin),
+                "virtual-room-aec3",
+                "--board-profile",
+                board_profile["profile_path"],
+                "--preset",
+                board_profile["preset"],
+                "--in-dir",
+                str(in_dir),
+                "--out-dir",
+                str(cdir),
+                "--music-dbfs",
+                str(m_db),
+                "--speech-dbfs",
+                str(s_db),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=180)
+            for line in res.stdout.splitlines():
+                if line.startswith("RESULT "):
+                    meta = json.loads(line[len("RESULT ") :])
+                    meta["preset"] = board_profile["preset"]
+                    meta["profile_sha256"] = board_profile["profile_sha256"]
+                    meta["htf_sha256"] = board_profile.get("htf_sha256")
+                    in_shas = {wp.name: WB["sha256_file"](wp) for wp in pos_wavs}
+                    for row in meta.get("files") or []:
+                        fn = row.get("file")
+                        if fn in in_shas and (cdir / fn).is_file():
+                            row["input_sha256"] = in_shas[fn]
+                            row["output_sha256"] = WB["sha256_file"](cdir / fn)
+                    (cdir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+                    break
+        cache_ok, prov_status, mean_erle = WB["verify_aec3_cache_provenance"](
+            cache_root, conditions=conditions, pos_wavs=pos_wavs, board_profile=board_profile
+        )
+
+    if cache_ok:
+        for cond_id, _, _ in conditions:
+            cdir = cache_root / cond_id
+            for wp in pos_wavs:
+                samples.append((f"{wp.stem}:{cond_id}", _read_wav_f32_16k(cdir / wp.name)))
+        return samples, "webrtc-aec3", True, mean_erle, "verified"
+
+    for c_idx, (cond_id, m_db, s_db) in enumerate(conditions):
+        for w_idx, wp in enumerate(pos_wavs):
+            clean = _read_wav_f32_16k(wp)
+            post = _python_board_room_and_aec_fallback(
+                clean,
+                board_profile,
+                music_dbfs=m_db,
+                speech_dbfs=s_db,
+                seed=0xA3C3_0000 ^ (c_idx * 1000 + w_idx),
+            )
+            samples.append((f"{wp.stem}:{cond_id}", post))
+    return samples, "python-board-aec-fallback", False, None, f"fallback:{prov_status}"
+
+
 def run_real_audio_benchmark(
     *,
     pack_dir: Path,
@@ -728,14 +1061,25 @@ def run_real_audio_benchmark(
     neg_hours: float = 0.40,
     adapt_steps: int = 50,
     threads: int = 4,
+    board: str = DEFAULT_BOARD,
+    board_profile_path: Path | None = None,
+    board_preset: str | None = None,
+    aec3_bin: Path | None = None,
+    aec3_cache_dir: Path | None = None,
+    allow_legacy_pack: bool = False,
+    require_manifest: bool = False,
 ) -> dict[str, Any]:
-    """Run real WhisperWake streaming benchmark over cached multilingual corpora + RIRs + confusers."""
+    """Run real WhisperWake streaming benchmark over cached multilingual corpora + RIRs + AEC3 music positives."""
     import numpy as np
     import onnxruntime as ort
-    import pyarrow.parquet as pq
-    import soundfile as sf
 
     t_all = time.perf_counter()
+    train_cal_hashes, manifest_verified, manifest_status = WB["load_train_cal_pcm_manifest"](
+        pack_dir, allow_legacy_pack=allow_legacy_pack, require_manifest=require_manifest
+    )
+    board_profile = load_board_acoustic_profile(
+        board=board, profile_path=board_profile_path, preset=board_preset
+    )
     encoder_path = pack_dir / "tiny-encoder.int8.onnx"
     probe_path = pack_dir / "presets" / f"{probe_id}.qwake"
     neg_bank_path = pack_dir / "neg_bank.qnb1"
@@ -752,12 +1096,7 @@ def run_real_audio_benchmark(
     thr = float(probe.threshold)
 
     def _extract_windows(x: Any) -> tuple[list[Any], float]:
-        rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
-        if rms >= 1e-4:
-            gain = min(16.0, max(0.5, 0.10 / rms))
-            xn = np.clip(x * gain, -1.0, 1.0).astype(np.float32)
-        else:
-            xn = x.astype(np.float32)
+        xn = WB["window_rms_norm_parity"](x)
         xp = np.pad(xn, (200, 200), mode="reflect")
         nf = (len(xp) - 400) // 160 + 1
         frames = np.lib.stride_tricks.as_strided(
@@ -808,62 +1147,9 @@ def run_real_audio_benchmark(
         r[0] = 1.0
         rirs = [r / (float(np.sqrt(np.sum(r * r))) + 1e-12)]
 
-    # 1. Load held-out negative clips from FLEURS EN/HE/RU + LibriSpeech + optional DiPCo/MUSAN/AudioSet.
-    neg_clips: list[tuple[str, Any]] = []
-    corpora_loaded: list[str] = []
-    per_ds_sec = max(30.0, (neg_hours * 3600.0) / 4.0)
-
-    parquet_files = [data_dir / fn for fn in REQUIRED_DATA_PARQUETS if (data_dir / fn).is_file()]
-    for opt_p in sorted(data_dir.glob("*.parquet")):
-        if any(opt_p.name.lower().startswith(pref) for pref in OPTIONAL_CORPUS_PREFIXES):
-            if opt_p not in parquet_files:
-                parquet_files.append(opt_p)
-
-    for pq_path in parquet_files:
-        corpora_loaded.append(pq_path.name)
-        table = pq.read_table(pq_path, columns=["audio"])
-        rows = table.column("audio").to_pylist()
-        # Start from the tail half (held-out vs compile_whisper_wake_pack's head slice).
-        start_idx = len(rows) // 2
-        ds_sec = 0.0
-        for row in rows[start_idx:]:
-            raw_b = row["bytes"] if isinstance(row, dict) else row
-            audio, sr = sf.read(io.BytesIO(raw_b), dtype="float32")
-            if audio.ndim > 1:
-                audio = audio[:, 0]
-            if sr != SAMPLE_RATE and len(audio) > 1:
-                idx = np.linspace(0, len(audio) - 1, max(1, int(round(len(audio) * SAMPLE_RATE / sr))))
-                audio = np.interp(idx, np.arange(len(audio)), audio).astype(np.float32)
-            if len(audio) < 8000:
-                continue
-            if len(audio) > 80000:
-                audio = audio[:80000]
-            neg_clips.append((pq_path.stem, audio.astype(np.float32)))
-            ds_sec += len(audio) / SAMPLE_RATE
-            if ds_sec >= per_ds_sec:
-                break
-
-    # Optional raw WAV/FLAC files under dipco/musan/audioset subdirectories.
-    for pref in OPTIONAL_CORPUS_PREFIXES:
-        sub = data_dir / pref
-        if sub.is_dir():
-            opt_loaded = 0
-            for ap in sorted(sub.rglob("*")):
-                if ap.suffix.lower() not in (".wav", ".flac"):
-                    continue
-                audio, sr = sf.read(str(ap), dtype="float32")
-                if audio.ndim > 1:
-                    audio = audio[:, 0]
-                if sr != SAMPLE_RATE and len(audio) > 1:
-                    idx = np.linspace(0, len(audio) - 1, max(1, int(round(len(audio) * SAMPLE_RATE / sr))))
-                    audio = np.interp(idx, np.arange(len(audio)), audio).astype(np.float32)
-                neg_clips.append((pref, audio[:80000].astype(np.float32)))
-                opt_loaded += 1
-                if opt_loaded >= 24:
-                    break
-            if opt_loaded:
-                corpora_loaded.append(f"{pref}({opt_loaded})")
-
+    # 1. Discover held-out negative corpora lazily via the shared leak-free manifest loader
+    # (supports 10+ hours with <200 MB RAM and excludes every PCM SHA-256 in train_cal_pcm_hashes.json).
+    static_neg_clips: list[tuple[str, Any]] = []
     # Add phonetic confusers (rust-parity-wavs neg__* + repo negatives).
     for conf_dir in (bench_cache / "rust-parity-wavs", REPO_ROOT / "crates" / "wakeword" / "fixtures" / "negatives"):
         if not conf_dir.is_dir():
@@ -871,33 +1157,67 @@ def run_real_audio_benchmark(
         for wp in sorted(conf_dir.glob("*.wav")):
             if conf_dir.name == "rust-parity-wavs" and not wp.name.startswith("neg__"):
                 continue
-            neg_clips.append((f"confuser:{wp.stem}", _read_wav_f32_16k(wp)))
+            static_neg_clips.append((f"confuser:{wp.stem}", _read_wav_f32_16k(wp)))
 
-    # Add synthetic kitchen/TV noise + RIR-reverberated noisy variants.
+    # Add synthetic kitchen/TV noise.
     kitchen_noise = _make_kitchen_tv_noise(SAMPLE_RATE * 12, rng)
-    neg_clips.append(("synthetic_kitchen_tv", kitchen_noise * 0.08))
-    base_len = len(neg_clips)
-    for i in range(min(24, base_len)):
-        src_name, clip = neg_clips[i]
-        rev = np.convolve(clip, rirs[i % len(rirs)], mode="full")[: len(clip)].astype(np.float32)
-        noisy = _mix_snr(rev, kitchen_noise, [10.0, 5.0, 0.0][i % 3])
-        neg_clips.append((f"{src_name}_rir_noisy", noisy))
+    static_neg_clips.append(("synthetic_kitchen_tv", kitchen_noise * 0.08))
 
-    # 2. Stream negative audio with realistic ambient quiet intervals + VAD gating to measure
-    # FAPH, single-thread eval_duty_pct, and multi-thread total process CPU (eval_total_cpu_pct).
+    # Build round-robin lazy clip stream filtered by train_cal_pcm_hashes.json + PCM content SHA-256 dedup.
+    target_unique_samples = int(max(60.0, neg_hours * 3600.0) * SAMPLE_RATE)
+    seen_pcm_hashes: set[str] = set()
+    neg_stats: dict[str, Any] = {}
+    static_dedup_dropped = 0
+    static_manifest_excluded = 0
+
+    def _iter_all_negative_clips() -> Any:
+        nonlocal static_dedup_dropped, static_manifest_excluded
+        rir_aug_count = 0
+        for label, clip in static_neg_clips:
+            if train_cal_hashes and (WB["clip_pcm_hashes"](clip) & train_cal_hashes):
+                static_manifest_excluded += 1
+                continue
+            ch = WB["pcm_content_sha256"](clip)
+            if ch in seen_pcm_hashes:
+                static_dedup_dropped += 1
+                continue
+            seen_pcm_hashes.add(ch)
+            yield label, clip
+        for label, clip in WB["iter_heldout_cache_clips"](
+            bench_cache, train_cal_hashes=train_cal_hashes, stats_out=neg_stats
+        ):
+            clip_np = np.asarray(clip, dtype=np.float32)
+            ch = WB["pcm_content_sha256"](clip_np)
+            if ch in seen_pcm_hashes:
+                static_dedup_dropped += 1
+                continue
+            seen_pcm_hashes.add(ch)
+            yield label, clip_np
+            if rir_aug_count < 36:
+                rev = np.convolve(clip_np, rirs[rir_aug_count % len(rirs)], mode="full")[: len(clip_np)].astype(np.float32)
+                noisy = _mix_snr(rev, kitchen_noise, [10.0, 5.0, 0.0][rir_aug_count % 3])
+                yield f"{label}_rir_noisy", noisy
+                rir_aug_count += 1
+
+    # 2. Stream negative audio with realistic ambient quiet intervals + VAD gating.
+    # Track unique raw audio hours separately from quiet-padded streamed hours; retain ALL VAD-active scores.
     t_neg0 = time.perf_counter()
     cpu_neg0 = process_cpu_secs()
     false_alarms = 0
+    neg_clips_streamed = 0
     total_neg_samples = 0
+    unique_audio_samples = 0
     ort_eval_secs = 0.0
     vad_active_windows = 0
     total_stream_windows = 0
     hard_neg_embs: list[Any] = []
-    last_trigger_sample = -int(COOLDOWN_SECS * SAMPLE_RATE) * 10
+    neg_event_scores: list[tuple[int, float]] = []
+    corpus_seconds: dict[str, float] = {}
+    refractory_samples = int(round(COOLDOWN_SECS * SAMPLE_RATE))
+    last_trigger_sample = -refractory_samples * 10
     ambient_quiet = rng.standard_normal(SAMPLE_RATE * 4).astype(np.float32) * 0.0015
 
-    for idx_c, (_label, clip) in enumerate(neg_clips):
-        # Realistic household duty cycle: speech clip interleaved with quiet ambient gap.
+    for label, clip in _iter_all_negative_clips():
         seg = np.concatenate([ambient_quiet, clip, ambient_quiet[: SAMPLE_RATE * 2]])
         n_seg = len(seg)
         pos = 0
@@ -914,23 +1234,31 @@ def run_real_audio_benchmark(
                     best_idx = int(np.argmax(scores))
                     best_sc = scores[best_idx]
                     abs_sample = total_neg_samples + pos
-                    if best_sc >= thr and (abs_sample - last_trigger_sample) >= int(COOLDOWN_SECS * SAMPLE_RATE):
+                    neg_event_scores.append((abs_sample, best_sc))
+                    if best_sc >= thr and (abs_sample - last_trigger_sample) >= refractory_samples:
                         false_alarms += 1
                         last_trigger_sample = abs_sample
                     if best_sc >= thr - 1.2 and len(hard_neg_embs) < 32:
                         hard_neg_embs.append(feats[best_idx])
             pos += STREAM_HOP_SAMPLES
         total_neg_samples += n_seg
+        unique_audio_samples += len(clip)
+        neg_clips_streamed += 1
+        corpus_key = label.split(":")[0]
+        corpus_seconds[corpus_key] = corpus_seconds.get(corpus_key, 0.0) + (len(clip) / float(SAMPLE_RATE))
+        if unique_audio_samples >= target_unique_samples:
+            break
 
     neg_eval_ms = (time.perf_counter() - t_neg0) * 1000.0
     neg_cpu_secs = max(0.0, process_cpu_secs() - cpu_neg0)
     total_neg_secs = total_neg_samples / float(SAMPLE_RATE)
+    unique_audio_hours = unique_audio_samples / (3600.0 * SAMPLE_RATE)
     neg_hours_measured = max(total_neg_secs / 3600.0, 1e-6)
     faph = false_alarms / neg_hours_measured
     eval_duty_pct = (ort_eval_secs / max(total_neg_secs, 1e-6)) * 100.0
     eval_total_cpu_pct = (neg_cpu_secs / max(total_neg_secs, 1e-6)) * 100.0
 
-    # 3. Positive recall / FRR over real positive recordings + reverberant & noisy kitchen augmentations.
+    # 3. Positive recall / FRR: standard (clean + RIR + noisy) AND wake-over-music-through-AEC3.
     t_pos0 = time.perf_counter()
     pos_wavs = sorted((bench_cache / "rust-parity-wavs").glob(f"pos__{probe_id}__*.wav"))
     if not pos_wavs:
@@ -948,19 +1276,70 @@ def run_real_audio_benchmark(
             pos_samples.append((f"{wp.stem}:rir{ri}_snr5", _mix_snr(far, kitchen_noise, 5.0)))
 
     pos_hits = 0
+    pos_scores: list[float] = []
     pos_embs_for_adapt: list[Any] = []
     for _pname, clip in pos_samples:
         feats, _ = _extract_windows(clip)
         if feats:
             scores = [float(np.dot(f, w_np) + b_f) for f in feats]
             best_i = int(np.argmax(scores))
-            if scores[best_i] >= thr:
+            best_s = scores[best_i]
+            pos_scores.append(best_s)
+            if best_s >= thr:
                 pos_hits += 1
             pos_embs_for_adapt.append(feats[best_i])
+        else:
+            pos_scores.append(float("-inf"))
+
+    # 3b. Wake-over-music-through-AEC3 positives with runtime media_delta parity (`whisper_wake.rs`).
+    music_pos_samples, aec3_backend, aec3_measured, aec3_mean_erle, aec3_prov = _build_wake_over_music_aec3_positives(
+        pos_wavs,
+        board_profile,
+        bench_cache=bench_cache,
+        aec3_bin=aec3_bin,
+        aec3_cache_dir=aec3_cache_dir,
+    )
+    music_hits = 0
+    music_scores: list[float] = []
+    music_missed_cases: list[str] = []
+    for pname, clip in music_pos_samples:
+        # Estimate pre-speech residual media bleed from the 150 ms prefix matching `effective_threshold_with_bleed`.
+        pre_n = min(len(clip), int(0.15 * SAMPLE_RATE))
+        pre_rms = float(np.sqrt(np.mean(clip[:pre_n] ** 2))) if pre_n > 0 else 0.0
+        bleed_dbfs = 20.0 * math.log10(max(pre_rms, 1e-9))
+        eff_music_thr = WB["effective_media_threshold_parity"](
+            thr, probe.media_delta, media_playing=True, pre_agc_bleed_dbfs=bleed_dbfs
+        )
+        feats, _ = _extract_windows(clip)
+        if feats:
+            scores = [float(np.dot(f, w_np) + b_f) for f in feats]
+            best_s = max(scores)
+            music_scores.append(best_s)
+            if best_s >= eff_music_thr:
+                music_hits += 1
+            else:
+                music_missed_cases.append(f"{pname}({best_s:.2f}<{eff_music_thr:.2f})")
+        else:
+            music_scores.append(float("-inf"))
+            music_missed_cases.append(f"{pname}(empty)")
+
     pos_eval_ms = (time.perf_counter() - t_pos0) * 1000.0
     pos_total = len(pos_samples)
     pos_missed = pos_total - pos_hits
     frr = pos_missed / float(max(1, pos_total))
+    music_total = len(music_pos_samples)
+    music_missed = music_total - music_hits
+    music_frr = music_missed / float(max(1, music_total))
+
+    frr_at_faph_curve, black_magic = compute_frr_at_faph_curve(
+        neg_event_scores,
+        neg_hours_measured,
+        pos_scores,
+        music_scores,
+        nominal_threshold=thr,
+        unique_audio_hours=unique_audio_hours,
+        requested_neg_hours=neg_hours,
+    )
 
     # 4. 50-step Online MAP Drift Check against quantized neg_bank.qnb1.
     t_adapt0 = time.perf_counter()
@@ -983,16 +1362,50 @@ def run_real_audio_benchmark(
 
     metrics = {
         "probe_id": probe.phrase_id,
-        "threshold": round(thr, 4),
-        "corpora_loaded": corpora_loaded,
-        "neg_clips": len(neg_clips),
+        "board": board_profile["board"],
+        "board_preset": board_profile["preset"],
+        "board_calibration_status": board_profile["calibration_status"],
+        "board_profile_sha256": board_profile["profile_sha256"],
+        "board_htf_sha256": board_profile.get("htf_sha256"),
+        "bench_cache": str(bench_cache),
+        "threshold": thr,
+        "corpora_loaded": list(neg_stats.get("corpora_loaded") or []),
+        "corpus_hours": {k: round(v / 3600.0, 4) for k, v in sorted(corpus_seconds.items())},
+        "leakage_audit": {
+            "manifest_verified": manifest_verified,
+            "manifest_status": manifest_status,
+            "manifest_hashes_loaded": len(train_cal_hashes),
+            "manifest_excluded_clips": int(neg_stats.get("manifest_excluded_clips", 0)) + static_manifest_excluded,
+            "dedicated_holdout_only": bool(neg_stats.get("dedicated_holdout_only", False)),
+            "excluded_train_cal_files": list(neg_stats.get("excluded_train_cal_files") or []),
+            "content_dedup_dropped": int(neg_stats.get("content_dedup_dropped", 0)) + static_dedup_dropped,
+        },
+        "neg_clips": neg_clips_streamed,
+        "requested_neg_hours": round(float(neg_hours), 4),
+        "unique_audio_hours": round(unique_audio_hours, 4),
         "neg_hours": round(neg_hours_measured, 4),
+        "padded_hours": round(max(0.0, neg_hours_measured - unique_audio_hours), 4),
         "false_alarms": false_alarms,
         "faph": round(faph, 4),
+        "faph_95ci_upper": round(poisson_upper_95(false_alarms) / neg_hours_measured, 4),
         "pos_total": pos_total,
         "pos_hits": pos_hits,
         "pos_missed": pos_missed,
         "frr": round(frr, 4),
+        "wake_over_music_aec3": {
+            "aec3_backend": aec3_backend,
+            "aec3_measured": aec3_measured,
+            "provenance_status": aec3_prov,
+            "mean_erle_db": aec3_mean_erle,
+            "board": board_profile["board"],
+            "pos_total": music_total,
+            "pos_hits": music_hits,
+            "pos_missed": music_missed,
+            "frr": round(music_frr, 4),
+            "missed_cases": music_missed_cases[:15],
+        },
+        "frr_at_faph_curve": frr_at_faph_curve,
+        "black_magic_target": black_magic,
         "eval_duty_pct": round(eval_duty_pct, 3),
         "eval_total_cpu_pct": round(eval_total_cpu_pct, 3),
         "ort_allow_spinning": False,
@@ -1007,19 +1420,28 @@ def run_real_audio_benchmark(
         "adapt_ms": round(adapt_ms, 2),
         "total_ms": round((time.perf_counter() - t_all) * 1000.0, 2),
     }
-    repro = f"uv run --script tools/quack-wake-bench.py --probe {shlex.quote(probe_id)} --json"
+    repro = f"uv run --script tools/quack-wake-bench.py --probe {shlex.quote(probe_id)} --board {shlex.quote(board_profile['board'])} --neg-hours {neg_hours:g} --json"
     gates, all_ok = evaluate_wake_bench_metrics(metrics, repro_cmd=repro)
-    return {
-        "schema_version": 1,
+    passed_cnt = sum(1 for g in gates if g["status"] == "pass")
+    blocked_cnt = sum(1 for g in gates if g["status"] == "blocked")
+    failed_cnt = sum(1 for g in gates if g["status"] == "fail")
+    top_status = "fail" if failed_cnt > 0 else ("blocked" if blocked_cnt > 0 else ("pass" if all_ok else "fail"))
+    out_sc: dict[str, Any] = {
+        "schema_version": 2,
         "suite": "quack-wake-bench",
-        "status": "pass" if all_ok else "fail",
-        "passed": sum(1 for g in gates if g["status"] == "pass"),
+        "status": top_status,
+        "passed": passed_cnt,
+        "blocked": blocked_cnt,
         "skipped": 0,
-        "failed": sum(1 for g in gates if g["status"] == "fail"),
+        "failed": failed_cnt,
         "total_ms": metrics["total_ms"],
         "metrics": metrics,
         "gates": gates,
     }
+    if blocked_cnt > 0:
+        first_blk = next((g["details"] for g in gates if g["status"] == "blocked"), "under-hydrated corpus")
+        out_sc["blocked_reason"] = str(first_blk).removeprefix("blocked: ").strip()
+    return out_sc
 
 
 def run_self_test() -> dict[str, Any]:
@@ -1237,6 +1659,69 @@ def run_self_test() -> dict[str, Any]:
             }
         )
 
+        # 5. BoardAcousticProfile loader + FRR @ fixed FAPH curve (<= 0.10 FAPH black-magic target).
+        t0 = time.perf_counter()
+        bp_qemu = load_board_acoustic_profile(board="qemu-virt")
+        bp_ts = load_board_acoustic_profile(board="thinksmart-view")
+        # 10.0 h stream: 1 high-score cluster (2 events within 2s cooldown = 1 FA), 1 medium, 2 low.
+        neg_evs = [
+            (100_000, 1.50),
+            (110_000, 1.48),  # within 2s cooldown of 100_000 -> same FA
+            (500_000, 1.10),
+            (900_000, 0.80),
+            (1_300_000, 0.70),
+        ]
+        curve, bm = compute_frr_at_faph_curve(
+            neg_evs,
+            10.0,
+            pos_scores=[2.0, 1.8, 1.4, 1.2],
+            music_pos_scores=[1.6, 1.0, 0.9],
+            nominal_threshold=1.30,
+        )
+        pt_010 = curve["0.10"]
+        # At <= 0.10 FAPH over 10h, at most 1 FA is allowed -> threshold strictly above 1.10 (allows the 1.50 cluster).
+        curve_ok = (
+            bp_qemu["board"] == "qemu-virt"
+            and bp_qemu["delay_ms"] == 60
+            and bp_ts["board"] == "thinksmart-view"
+            and bp_ts["delay_ms"] == 70
+            and bp_ts["calibration_status"] == "measured"
+            and bool(bp_ts["htf_path"])
+            and pt_010["false_alarms"] == 1
+            and abs(pt_010["achieved_faph"] - 0.10) < 1e-4
+            and pt_010["threshold"] > 1.10
+            and pt_010["threshold"] < 1.1001
+            and pt_010["frr_standard"] == 0.0
+            and abs(pt_010["frr_wake_over_music_aec3"] - (2.0 / 3.0)) < 1e-3
+            and bm["exposure_10h_met"] is True
+            and bm["faph_95ci_upper_meets_0_10"] is False
+            and bm["nominal_threshold_meets_0_10_faph"] is True
+            and curve["0.05"]["false_alarms"] == 0
+        )
+        gates.append(
+            {
+                "id": "selftest-board-profile-and-frr-at-faph-curve",
+                "status": "pass" if curve_ok else "fail",
+                "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "details": (
+                    f"boards=({bp_qemu['board']},{bp_ts['board']}), "
+                    f"faph_0.10_thr={pt_010['threshold']}, frr_std={pt_010['frr_standard']}, "
+                    f"frr_music={pt_010['frr_wake_over_music_aec3']}, exposure_10h={bm['exposure_10h_met']}"
+                ),
+                "repro_cmd": repro,
+                "artifacts": [],
+            }
+        )
+        gates.append(
+            WB["run_r1_selftest_controls"](
+                REPO_ROOT,
+                poisson_upper_95_fn=poisson_upper_95,
+                count_triggers_fn=count_cooldown_triggers,
+                evaluate_metrics_fn=evaluate_wake_bench_metrics,
+                repro_cmd=repro,
+            )
+        )
+
     total_ms = round((time.perf_counter() - t_all) * 1000.0, 2)
     passed = sum(1 for g in gates if g["status"] == "pass")
     failed = sum(1 for g in gates if g["status"] == "fail")
@@ -1257,12 +1742,19 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true", help="Run offline $0 stdlib self-test + negative controls")
     ap.add_argument("--pack-dir", type=Path, default=None, help="WhisperWake pack dir containing tiny-encoder.int8.onnx + presets/")
-    ap.add_argument("--bench-cache", type=Path, default=DEFAULT_BENCH_CACHE, help="Cache dir with data/*.parquet, rirs/*.wav, rust-parity-wavs/")
+    ap.add_argument("--bench-cache", type=Path, default=DEFAULT_BENCH_CACHE, help="Cache dir with data/*.parquet, rirs/*.wav, rust-parity-wavs/ (override via QUACK_EVAL_CACHE)")
     ap.add_argument("--probe", default="hey_quack", help="Preset probe ID to benchmark (default: hey_quack)")
-    ap.add_argument("--neg-hours", type=float, default=0.40, help="Target speech hours sampled across negative corpora (default: 0.40)")
+    ap.add_argument("--quick", action="store_true", help="Fast CI mode (--neg-hours 0.40)")
+    ap.add_argument("--neg-hours", type=float, default=0.40, help="Target negative hours streamed across cached corpora (default: 0.40; use 10.0 for full FAPH confidence)")
+    ap.add_argument("--board", default=DEFAULT_BOARD, help="Board acoustic profile under os/boards/<board>/acoustic-profile.json (default: thinksmart-view)")
+    ap.add_argument("--board-profile", type=Path, default=None, help="Explicit path to acoustic-profile.json")
+    ap.add_argument("--board-preset", default=None, help="Optional named preset inside acoustic-profile.json")
+    ap.add_argument("--aec3-bin", type=Path, default=None, help="Optional audio-bench binary built with webrtc/webrtc-system for real WebRTC AEC3 wake-over-music positives")
+    ap.add_argument("--aec3-cache-dir", type=Path, default=None, help="Optional cache directory for pre-rendered WebRTC AEC3 wake-over-music positives")
     ap.add_argument("--adapt-steps", type=int, default=50, help="Sequential online MAP adaptation steps (default: 50)")
     ap.add_argument("--threads", type=int, default=4, help="ONNX Runtime intra-op threads (default: 4)")
     ap.add_argument("--auto-compile", action="store_true", help="Compile WhisperWake pack if presets are missing")
+    ap.add_argument("--allow-legacy-pack", action="store_true", help="Permit pre-manifest WhisperWake packs lacking train_cal_pcm_hashes.json (reports manifest_verified=false)")
     ap.add_argument("--out", type=Path, default=None, help="Optional output JSON scorecard path")
     ap.add_argument("--json", action="store_true", help="Print ONLY valid JSON scorecard to stdout")
     args = ap.parse_args(argv)
@@ -1271,14 +1763,22 @@ def main(argv: list[str] | None = None) -> int:
         sc = run_self_test()
     else:
         try:
+            eff_neg_hours = QUICK_NEG_HOURS if args.quick else args.neg_hours
             pack_dir = _locate_pack_dir(args.pack_dir, args.bench_cache, args.auto_compile)
             sc = run_real_audio_benchmark(
                 pack_dir=pack_dir,
                 bench_cache=args.bench_cache,
                 probe_id=args.probe,
-                neg_hours=args.neg_hours,
+                neg_hours=eff_neg_hours,
                 adapt_steps=args.adapt_steps,
                 threads=args.threads,
+                board=args.board,
+                board_profile_path=args.board_profile,
+                board_preset=args.board_preset,
+                aec3_bin=args.aec3_bin,
+                aec3_cache_dir=args.aec3_cache_dir,
+                allow_legacy_pack=args.allow_legacy_pack,
+                require_manifest=args.auto_compile,
             )
         except Exception as exc:
             repro = f"uv run --script tools/quack-wake-bench.py --probe {shlex.quote(args.probe)} --json"
@@ -1287,6 +1787,7 @@ def main(argv: list[str] | None = None) -> int:
                 "suite": "quack-wake-bench",
                 "status": "fail",
                 "passed": 0,
+                "blocked": 0,
                 "skipped": 0,
                 "failed": 1,
                 "total_ms": 0.0,
@@ -1310,10 +1811,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(sc, indent=2))
     else:
-        print(f"WhisperWake Bench ({sc.get('status', 'unknown').upper()}): {sc['passed']} passed, {sc['failed']} failed")
+        print(
+            f"WhisperWake Bench ({sc.get('status', 'unknown').upper()}): "
+            f"{sc['passed']} passed, {sc.get('blocked', 0)} blocked, {sc['failed']} failed"
+        )
         for g in sc.get("gates", []):
             print(f"  [{g['status'].upper()}] {g['id']}: {g['details']}")
-    return 0 if sc.get("failed", 1) == 0 else 1
+    return 0 if sc.get("status") == "pass" else 1
 
 
 if __name__ == "__main__":

@@ -18,24 +18,52 @@ Bit-accurate counterpart to `crates/wakeword/src/whisper_wake.rs` and `crates/wa
 
 Zero user recordings required. Strictly 0 dB silent (file/memory synthesis only).
 """
+from __future__ import annotations
+
 import argparse
+from array import array
 import glob
+import hashlib
 import io
 import json
+import math
 import os
 import struct
 import subprocess
 import tempfile
 import wave
 from pathlib import Path
+from typing import Any
 
-import numpy as np
-import onnxruntime as ort
+try:
+    import numpy as np  # type: ignore[import-not-found]
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 QWAKE_MAGIC = b"QWK1"
 QWAKE_VERSION = 1
 QNB_MAGIC = b"QNB1"
 QNB_VERSION = 1
+TRAIN_CAL_MANIFEST_NAME = "train_cal_pcm_hashes.json"
+TRAIN_CAL_PARQUETS = frozenset(
+    {
+        "fleurs_en_val.parquet",
+        "fleurs_he_val.parquet",
+        "fleurs_ru_val.parquet",
+        "librispeech_test_other.parquet",
+    }
+)
+HELDOUT_CORPUS_PREFIXES = (
+    "fleurs_en_test",
+    "fleurs_he_test",
+    "fleurs_ru_test",
+    "librispeech_test_clean",
+    "audioset",
+    "esc50",
+    "musan",
+    "dipco",
+    "wake_holdout",
+)
 SAMPLE_RATE = 16000
 WIN_MEL_FRAMES = 100
 HOP_MEL_FRAMES = 20
@@ -155,8 +183,8 @@ def build_whisper_mel_fb(sr: int = SAMPLE_RATE, n_fft: int = 400, n_mels: int = 
     return fb
 
 
-MEL_FB = build_whisper_mel_fb()
-HANN_400 = np.hanning(401)[:-1].astype(np.float32)
+MEL_FB = build_whisper_mel_fb() if np is not None else None
+HANN_400 = np.hanning(401)[:-1].astype(np.float32) if np is not None else None
 
 
 def window_rms_norm(
@@ -437,77 +465,170 @@ def trim_silence(x: np.ndarray, thr: float = 0.015) -> np.ndarray:
     return x[max(0, idx[0] - 800) : min(len(x), idx[-1] + 800)]
 
 
-def _to_mono_16k(data: np.ndarray, sr: int) -> np.ndarray:
+def is_holdout_corpus_path(path: Path) -> bool:
+    """Return True for held-out evaluation corpora that MUST never enter train or calibration."""
+    parts_low = [p.lower() for p in path.parts]
+    if any(p == "holdout" or p.startswith("holdout_") or p.startswith("holdout-") for p in parts_low[:-1]):
+        return True
+    name_low = path.name.lower()
+    if name_low in TRAIN_CAL_PARQUETS:
+        return False
+    if "holdout" in name_low:
+        return True
+    return any(name_low.startswith(pref) for pref in HELDOUT_CORPUS_PREFIXES)
+
+
+def pcm_content_sha256(samples: Any) -> str:
+    """Bit-exact SHA-256 of normalized 16 kHz mono PCM16LE matching `tools/lib/wake_bench_eval.py`."""
+    if np is not None and hasattr(samples, "tobytes") and hasattr(samples, "dtype"):
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        q = np.rint(np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
+        return hashlib.sha256(q.tobytes()).hexdigest()
+    vals = [max(-32768, min(32767, int(round(max(-1.0, min(1.0, float(v))) * 32767.0)))) for v in samples]
+    return hashlib.sha256(struct.pack(f"<{len(vals)}h", *vals)).hexdigest()
+
+
+def write_train_cal_pcm_manifest(
+    out_dir: Path,
+    hashes: set[str] | list[str],
+    *,
+    excluded_holdout_files: list[str] | None = None,
+) -> Path:
+    """Write sibling `train_cal_pcm_hashes.json` recording every normalized 16 kHz PCM clip used in train+cal."""
+    sorted_hashes = sorted({str(h) for h in hashes if isinstance(h, str) and len(h) == 64})
+    payload = {
+        "schema_version": 1,
+        "hash_format": "sha256_pcm16le_16khz_mono",
+        "clip_count": len(sorted_hashes),
+        "excluded_holdout_files": sorted(set(excluded_holdout_files or ())),
+        "hashes": sorted_hashes,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / TRAIN_CAL_MANIFEST_NAME
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
+
+
+def _to_mono_16k(data: Any, sr: int) -> Any:
+    if np is None:
+        arr = list(data)
+        if sr != SAMPLE_RATE and len(arr) > 1:
+            n_out = max(1, int(round(len(arr) * SAMPLE_RATE / sr)))
+            scale = (len(arr) - 1) / max(1, n_out - 1)
+            out: list[float] = []
+            for i in range(n_out):
+                pos = i * scale
+                lo = int(pos)
+                hi = min(len(arr) - 1, lo + 1)
+                frac = pos - lo
+                out.append(float(arr[lo]) * (1.0 - frac) + float(arr[hi]) * frac)
+            return array("f", out)
+        return array("f", (float(v) for v in arr))
     arr = np.asarray(data, dtype=np.float32)
     if arr.ndim > 1:
         arr = arr[:, 0]
     if sr != SAMPLE_RATE and len(arr) > 1:
-        n_out = max(1, int(round(len(arr) * SAMPLE_RATE / sr)))
-        idx = np.linspace(0, len(arr) - 1, n_out)
-        arr = np.interp(idx, np.arange(len(arr)), arr).astype(np.float32)
+        x = arr.astype(np.float64)
+        n_in = len(x)
+        n_out = max(1, int(round(n_in * SAMPLE_RATE / sr)))
+        xf = np.fft.rfft(x)
+        yf = np.zeros(n_out // 2 + 1, dtype=np.complex128)
+        k_copy = min(len(xf), len(yf))
+        taper = np.ones(k_copy, dtype=np.float64)
+        roll = max(4, int(round(0.04 * k_copy)))
+        if k_copy > roll:
+            t = np.linspace(0.0, math.pi, roll, dtype=np.float64)
+            taper[k_copy - roll :] = 0.5 * (1.0 + np.cos(t))
+        yf[:k_copy] = xf[:k_copy] * taper * (n_out / n_in)
+        arr = np.fft.irfft(yf, n=n_out).astype(np.float32)
     return arr
 
 
-def _chunk_audio(arr: np.ndarray) -> list[np.ndarray]:
+def _chunk_audio(arr: Any) -> list[Any]:
     """Slice long recordings into <=6.0 s windows so zero seconds are truncated by whisper_mel."""
-    chunks: list[np.ndarray] = []
+    chunks: list[Any] = []
     n = len(arr)
     if n < MIN_CLIP_SAMPLES:
         return chunks
     for start in range(0, n, MAX_CLIP_SAMPLES):
         seg = arr[start : start + MAX_CLIP_SAMPLES]
         if len(seg) >= MIN_CLIP_SAMPLES:
-            chunks.append(seg.astype(np.float32, copy=False))
+            chunks.append(seg.astype(np.float32, copy=False) if np is not None and hasattr(seg, "astype") else seg)
     return chunks
 
 
-def _read_audio_file(path: Path) -> tuple[np.ndarray, int] | None:
-    try:
-        import soundfile as sf
-
-        data, sr = sf.read(str(path), dtype="float32")
-        return np.asarray(data, dtype=np.float32), int(sr)
-    except Exception:
-        if path.suffix.lower() != ".wav":
-            return None
+def _read_audio_file(path: Path) -> tuple[Any, int] | None:
+    if np is not None:
         try:
-            with wave.open(str(path), "rb") as wf:
-                sr = wf.getframerate()
-                sw = wf.getsampwidth()
-                ch = wf.getnchannels()
-                raw = wf.readframes(wf.getnframes())
-            if sw != 2:
-                return None
+            import soundfile as sf
+
+            data, sr = sf.read(str(path), dtype="float32")
+            return np.asarray(data, dtype=np.float32), int(sr)
+        except Exception:
+            pass
+    if path.suffix.lower() != ".wav":
+        return None
+    try:
+        with wave.open(str(path), "rb") as wf:
+            sr = wf.getframerate()
+            sw = wf.getsampwidth()
+            ch = wf.getnchannels()
+            raw = wf.readframes(wf.getnframes())
+        if sw != 2:
+            return None
+        if np is not None:
             x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
             if ch > 1:
                 x = x[::ch]
             return x, sr
-        except Exception:
-            return None
+        n_samp = len(raw) // 2
+        ints = struct.unpack(f"<{n_samp}h", raw)
+        if ch > 1:
+            ints = ints[::ch]
+        return array("f", (v / 32768.0 for v in ints)), sr
+    except Exception:
+        return None
 
 
 def load_background_clips(
     data_dirs: list[Path],
     max_neg_hours: float = 0.0,
-) -> list[tuple[str, np.ndarray]]:
-    """Load ALL available negative speech/ambient clips across parquet + wav/flac/ogg corpora.
+    *,
+    hashes_out: set[str] | None = None,
+    excluded_out: list[str] | None = None,
+) -> list[tuple[str, Any]]:
+    """Load non-holdout negative speech/ambient clips across parquet + wav/flac/ogg corpora.
 
-    Returns `(source_group_id, chunk_f32)` tuples so train/val splitting keeps every chunk of a
-    given utterance or 60-second recording block on one side of the split (zero leakage).
-    When `max_neg_hours <= 0.0` (default), loads every available clip without an artificial cap.
+    Excludes held-out evaluation corpora (`holdout/` dirs, `*holdout*`, `wake_holdout_*`,
+    and dedicated `*_test`/`test_clean`/`audioset`/`esc50`/`musan`/`dipco` files) at the source.
+    When `hashes_out` is provided, records the PCM SHA-256 of every loaded clip and 6s chunk so
+    downstream evaluation can guarantee 0 train/cal overlap.
     """
-    sources: list[Path] = []
+    raw_sources: list[Path] = []
     for root in data_dirs:
         if not root.exists():
             continue
         for ext in ("*.parquet", "*.wav", "*.flac", "*.ogg"):
-            sources.extend(sorted(root.rglob(ext)))
-    sources = sorted(dict.fromkeys(p.resolve() for p in sources if p.is_file()))
+            raw_sources.extend(sorted(root.rglob(ext)))
+    sources: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for p in raw_sources:
+        if not p.is_file():
+            continue
+        rp = p.resolve()
+        if rp in seen_resolved:
+            continue
+        seen_resolved.add(rp)
+        if is_holdout_corpus_path(p) or is_holdout_corpus_path(rp):
+            if excluded_out is not None:
+                excluded_out.append(p.name)
+            continue
+        sources.append(rp)
     if not sources:
         return []
 
     per_file_cap_s = (max_neg_hours * 3600.0 / len(sources)) if max_neg_hours > 0.0 else float("inf")
-    clips: list[tuple[str, np.ndarray]] = []
+    clips: list[tuple[str, Any]] = []
     pq_mod = None
     sf_mod = None
 
@@ -536,7 +657,11 @@ def load_background_clips(
                     continue
                 mono = _to_mono_16k(data, int(sr))
                 group_id = f"{p.name}#row{row_idx}"
+                if hashes_out is not None and len(mono) >= MIN_CLIP_SAMPLES:
+                    hashes_out.add(pcm_content_sha256(mono[:160000]))
                 for seg in _chunk_audio(mono):
+                    if hashes_out is not None:
+                        hashes_out.add(pcm_content_sha256(seg))
                     clips.append((group_id, seg))
                     file_s += len(seg) / SAMPLE_RATE
                 if file_s >= per_file_cap_s:
@@ -547,9 +672,13 @@ def load_background_clips(
                 continue
             data, sr = loaded
             mono = _to_mono_16k(data, sr)
+            if hashes_out is not None and len(mono) >= MIN_CLIP_SAMPLES:
+                hashes_out.add(pcm_content_sha256(mono[:160000]))
             # Group long single-file ambient recordings in 60 s blocks (10 x 6 s chunks) so both
             # train and validation receive coverage without adjacent-chunk leakage.
             for ci, seg in enumerate(_chunk_audio(mono)):
+                if hashes_out is not None:
+                    hashes_out.add(pcm_content_sha256(seg))
                 group_id = f"{p.name}#blk{ci // 10}"
                 clips.append((group_id, seg))
                 file_s += len(seg) / SAMPLE_RATE
@@ -788,14 +917,25 @@ def main() -> None:
         r[0] = 1.0
         rirs = [r / np.sqrt(np.sum(r * r))]
 
+    if np is None:
+        raise SystemExit("numpy is required to compile WhisperWake packs")
+    import onnxruntime as ort
+
     so = ort.SessionOptions()
     so.intra_op_num_threads = args.threads
     so.inter_op_num_threads = 1
     enc = ort.InferenceSession(str(args.encoder), sess_options=so, providers=["CPUExecutionProvider"])
 
-    # 1. Load ALL available negative speech/ambient clips without artificial truncation or leakage.
+    # 1. Load non-holdout negative speech/ambient clips and record their normalized 16 kHz PCM SHA-256 hashes.
     neg_dirs = [args.bench_cache / "data", *args.extra_neg_dirs]
-    bg_grouped = load_background_clips(neg_dirs, max_neg_hours=args.max_neg_hours)
+    train_cal_hashes: set[str] = set()
+    excluded_holdout_files: list[str] = []
+    bg_grouped = load_background_clips(
+        neg_dirs,
+        max_neg_hours=args.max_neg_hours,
+        hashes_out=train_cal_hashes,
+        excluded_out=excluded_holdout_files,
+    )
     if not bg_grouped:
         raise SystemExit(f"No negative audio clips found under {[str(d) for d in neg_dirs]}")
 
@@ -803,6 +943,7 @@ def main() -> None:
     tr_clean: list[np.ndarray] = []
     va_clean: list[np.ndarray] = []
     for gid, clip in bg_grouped:
+        train_cal_hashes.add(pcm_content_sha256(clip))
         gidx = group_order.setdefault(gid, len(group_order))
         # Deterministic 60% train / 40% held-out validation split grouped by source utterance/block.
         if gidx % 10 < 6:
@@ -813,6 +954,13 @@ def main() -> None:
         split = max(1, len(tr_clean) // 2)
         va_clean = tr_clean[split:]
         tr_clean = tr_clean[:split]
+    manifest_path = write_train_cal_pcm_manifest(
+        args.out_dir, train_cal_hashes, excluded_holdout_files=excluded_holdout_files
+    )
+    log(
+        f"Wrote {manifest_path} ({len(train_cal_hashes)} train/cal PCM hashes; "
+        f"excluded {len(excluded_holdout_files)} holdout files)"
+    )
 
     # Build leak-free stratified augmentations for TRAIN and VALIDATION separately:
     # room RIRs + pink/kitchen appliance noise + multi-talker TV babble + quiet -46 dBFS room hum.
@@ -1038,6 +1186,8 @@ def main() -> None:
             "val_clips": len(va_neg_mats),
             "val_strata_hours": {k: round(v, 4) for k, v in va_strata_hours.items()},
             "neg_bank_rows": int(len(bank_arr)),
+            "train_cal_pcm_hashes": len(train_cal_hashes),
+            "excluded_holdout_files": len(excluded_holdout_files),
         },
         "probes": probe_reports,
     }

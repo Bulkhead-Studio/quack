@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "board": "thinksmart-view",
+  "description": "Lenovo ThinkSmart View (CD-18781Y) measured daytime acoustic profile (htf.wav) with reverberant kitchen stress preset.",
+  "calibration_status": "measured",
+  "sample_rate_hz": 16000,
+  "mic_channels": 2,
+  "mic_spacing_m": 0.14,
+  "speed_of_sound_mps": 343.0,
+  "default_preset": "living_room_75pct",
+  "speaker_channels": [
+    {
+      "mic_channel": 0,
+      "coupling_db": -19.54,
+      "extra_delay_samples": 0.0
+    },
+    {
+      "mic_channel": 1,
+      "coupling_db": -20.32,
+      "extra_delay_samples": 3.0
+    }
+  ],
+  "presets": {
+    "living_room_75pct": {
+      "coupling_db": -10.0,
+      "nonlinear_drive": 1.8,
+      "delay_ms": 70,
+      "rt60_ms": 357,
+      "direct_to_reverb_db": 0.78,
+      "noise_dbfs": -55.0,
+      "seed": 89426611161973,
+      "htf_wav": "htf.wav"
+    },
+    "measured_sweep": {
+      "coupling_db": -19.54,
+      "nonlinear_drive": 0.6369,
+      "delay_ms": 28,
+      "rt60_ms": 357,
+      "direct_to_reverb_db": 0.78,
+      "noise_dbfs": -60.6,
+      "seed": 89426611161973,
+      "htf_wav": "htf.wav"
+    },
+    "kitchen_reverberant_75pct": {
+      "coupling_db": -10.0,
+      "nonlinear_drive": 1.8,
+      "delay_ms": 70,
+      "rt60_ms": 500,
+      "direct_to_reverb_db": 0.0,
+      "noise_dbfs": -55.0,
+      "seed": 89426611161936,
+      "htf_wav": null
+    }
+  },
+  "measured": {
+    "htf_wav": "htf.wav",
+    "measured_at_utc": "2026-12-27T08:22:29Z",
+    "volume_levels_pct": [
+      35,
+      65,
+      85
+    ],
+    "bulk_delay_ms": 28,
+    "coupling_db": -19.54,
+    "nonlinear_drive": 0.6369,
+    "thd_pct_by_volume": {
+      "35": 0.05,
+      "65": 0.08,
+      "85": 0.13
+    },
+    "rt60_ms": 357,
+    "direct_to_reverb_db": 0.78,
+    "noise_dbfs": -60.6
+  }
+}

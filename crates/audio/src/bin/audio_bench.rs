@@ -7,9 +7,11 @@
 //! backend is `null`, so a mistyped command never makes a sound. Volume is never changed on
 //! the card (there is no mixer-control code in the crate).
 
+use audio::virtual_room::db_to_linear;
 use audio::{
-    Audio, AudioConfig, AudioEvent, Backend, ChannelPick, Clip, RecorderConfig, SourceId,
-    StreamFormat, cues,
+    Audio, AudioConfig, AudioEvent, Backend, BoardAcousticProfile, CAPTURE_RATE, ChannelPick,
+    Clip, FRAME_SAMPLES, RecorderConfig, SourceId, StreamFormat, VirtualAcousticRoom, cues,
+    erle_db, synth_broadband_jet_16k, synth_speech_band_16k, wav,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -31,6 +33,10 @@ commands:
             thread's CPU per second of audio (with --agc: WebRTC AGC2; --aec: WebRTC AEC3)
   levels    --seconds N [--every S]
             microphone RMS/peak per channel (left, right, average) every S seconds (default 1)
+  virtual-room-aec3 --in-dir DIR --out-dir DIR [--board NAME | --board-profile FILE]
+            [--preset NAME] [--music-dbfs DB] [--speech-dbfs DB]
+            0 dB offline batch processor: mixes deterministic broadband music through
+            BoardAcousticProfile + VirtualAcousticRoom + WebRTC AEC3 over every WAV in --in-dir
 
 backend options (all commands but probe):
   --backend null|file|alsa|cpal       (default null)
@@ -66,6 +72,13 @@ struct Args {
     every: f64,
     device: String,
     verbose: bool,
+    board: Option<String>,
+    board_profile: Option<PathBuf>,
+    preset: Option<String>,
+    in_dir: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    music_dbfs: f32,
+    speech_dbfs: f32,
 }
 
 fn parse() -> Result<Args, String> {
@@ -98,6 +111,13 @@ fn parse() -> Result<Args, String> {
         every: 1.0,
         device: "hw:0,0".into(),
         verbose: false,
+        board: None,
+        board_profile: None,
+        preset: None,
+        in_dir: None,
+        out_dir: None,
+        music_dbfs: -20.0,
+        speech_dbfs: -22.0,
     };
     let mut capture_device_set = false;
     while let Some(k) = it.next() {
@@ -139,6 +159,13 @@ fn parse() -> Result<Args, String> {
             "--aec" => a.aec = true,
             "--record" => a.record = Some(val()?.into()),
             "--every" => a.every = num(val()?)?,
+            "--board" => a.board = Some(val()?),
+            "--board-profile" => a.board_profile = Some(val()?.into()),
+            "--preset" => a.preset = Some(val()?),
+            "--in-dir" => a.in_dir = Some(val()?.into()),
+            "--out-dir" => a.out_dir = Some(val()?.into()),
+            "--music-dbfs" => a.music_dbfs = num(val()?)? as f32,
+            "--speech-dbfs" => a.speech_dbfs = num(val()?)? as f32,
             "-v" | "--verbose" => a.verbose = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -557,6 +584,171 @@ fn cmd_levels(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+fn synth_music_bed_16k(num_samples: usize, target_dbfs: f32, seed: u64) -> Vec<i16> {
+    let broad = synth_broadband_jet_16k(num_samples, seed, 0.42);
+    let speech_band = synth_speech_band_16k(num_samples, seed ^ 0x55AA_1234, 0.38);
+    let sr = CAPTURE_RATE as f32;
+    let mut raw = Vec::with_capacity(num_samples);
+    for i in 0..num_samples {
+        let t = i as f32 / sr;
+        let beat = ((t * 2.0) % 1.0) < 0.18;
+        let kick = if beat {
+            0.22 * (2.0 * std::f32::consts::PI * 92.0 * t).sin()
+        } else {
+            0.0
+        };
+        let chord = 0.14 * (2.0 * std::f32::consts::PI * 261.6 * t).sin()
+            + 0.10 * (2.0 * std::f32::consts::PI * 329.6 * t).sin()
+            + 0.08 * (2.0 * std::f32::consts::PI * 392.0 * t).sin();
+        raw.push((broad[i] as f32 * 0.45 + speech_band[i] as f32 * 0.45) / 32768.0 + kick + chord);
+    }
+    let rms = (raw.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+        / raw.len().max(1) as f64)
+        .sqrt()
+        .max(1e-6) as f32;
+    let gain = db_to_linear(target_dbfs) / rms;
+    raw.into_iter()
+        .map(|x| (x * gain * 32767.0).round().clamp(-32768.0, 32767.0) as i16)
+        .collect()
+}
+
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+fn level_speech_16k(samples: &[i16], target_dbfs: f32) -> Vec<i16> {
+    let thresh = db_to_linear(-45.0) * 32768.0;
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for &s in samples {
+        if (s as f32).abs() >= thresh {
+            sum_sq += (s as f64) * (s as f64);
+            count += 1;
+        }
+    }
+    let rms = if count > 0 {
+        (sum_sq / count as f64).sqrt() as f32
+    } else {
+        (samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+            / samples.len().max(1) as f64)
+            .sqrt() as f32
+    };
+    let peak = samples
+        .iter()
+        .map(|&s| (s as i32).abs())
+        .max()
+        .unwrap_or(1) as f32;
+    if rms <= 1e-3 {
+        return samples.to_vec();
+    }
+    let gain = ((db_to_linear(target_dbfs) * 32768.0) / rms).min(31_500.0 / peak);
+    samples
+        .iter()
+        .map(|&s| (s as f32 * gain).round().clamp(-32768.0, 32767.0) as i16)
+        .collect()
+}
+
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+fn cmd_virtual_room_aec3(a: &Args) -> Result<(), String> {
+    let in_dir = a.in_dir.as_deref().ok_or("--in-dir is required")?;
+    let out_dir = a.out_dir.as_deref().ok_or("--out-dir is required")?;
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+
+    let board = if let Some(p) = a.board_profile.as_deref() {
+        BoardAcousticProfile::load_from_file(p).map_err(|e| e.to_string())?
+    } else if let Some(name) = a.board.as_deref() {
+        BoardAcousticProfile::load_board(name).map_err(|e| e.to_string())?
+    } else {
+        BoardAcousticProfile::from_env_or_default().map_err(|e| e.to_string())?
+    };
+    let room_profile = board
+        .to_room_profile(a.preset.as_deref())
+        .map_err(|e| e.to_string())?;
+    let delay_hint_ms = u16::try_from(room_profile.delay_ms.min(500)).unwrap_or(70);
+
+    let mut wavs: Vec<PathBuf> = std::fs::read_dir(in_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wav"))
+        .collect();
+    wavs.sort();
+
+    let sr = CAPTURE_RATE as usize;
+    let warmup_samples = sr * 2; // 2.0 s music warmup so AEC3 converges before wake utterance
+    let tail_samples = sr / 2;
+    let mut processed = Vec::new();
+    let mut erle_vals = Vec::new();
+
+    for (idx, path) in wavs.iter().enumerate() {
+        let speech_raw = wav::read_mono_16k(path, ChannelPick::Left).map_err(|e| e.to_string())?;
+        let speech = level_speech_16k(&speech_raw, a.speech_dbfs);
+        let pad_after = speech.len() + tail_samples;
+        let total_raw = warmup_samples + pad_after;
+        let total = total_raw.div_ceil(FRAME_SAMPLES) * FRAME_SAMPLES;
+
+        let music = synth_music_bed_16k(total, a.music_dbfs, 0xA3C3_0001u64 ^ (idx as u64));
+        let mut near = vec![0i16; total];
+        near[warmup_samples..warmup_samples + speech.len()].copy_from_slice(&speech);
+
+        let mut room = VirtualAcousticRoom::new(room_profile.clone());
+        let mut aec = audio::Aec3::new(CAPTURE_RATE).map_err(|e| e.to_string())?;
+        let mut mic_raw_all = Vec::with_capacity(total);
+        let mut aec_out_all = Vec::with_capacity(total);
+
+        for off in (0..total).step_by(FRAME_SAMPLES) {
+            let far_f = &music[off..off + FRAME_SAMPLES];
+            let near_f = &near[off..off + FRAME_SAMPLES];
+            let mut mic = room.process_frame(far_f, near_f);
+            mic_raw_all.extend_from_slice(&mic);
+            aec.process_frame(far_f, &mut mic, Some(delay_hint_ms))
+                .map_err(|e| e.to_string())?;
+            aec_out_all.extend_from_slice(&mic);
+        }
+
+        // Measure converged music-only ERLE in [1.0 s .. 2.0 s].
+        let erle = erle_db(&mic_raw_all[sr..warmup_samples], &aec_out_all[sr..warmup_samples]);
+        erle_vals.push(erle);
+
+        // Save the post-AEC3 utterance window [warmup - 0.15 s .. warmup + speech + 0.35 s].
+        let win_lo = warmup_samples.saturating_sub(sr * 15 / 100);
+        let win_hi = (warmup_samples + speech.len() + sr * 35 / 100).min(total);
+        let fname = path.file_name().ok_or("missing file name")?;
+        let out_wav = out_dir.join(fname);
+        wav::write_mono(&out_wav, CAPTURE_RATE, &aec_out_all[win_lo..win_hi])
+            .map_err(|e| e.to_string())?;
+        processed.push(serde_json::json!({
+            "file": fname.to_string_lossy(),
+            "erle_db": r3(erle as f64),
+            "samples": win_hi - win_lo,
+        }));
+    }
+
+    let mean_erle = if erle_vals.is_empty() {
+        0.0
+    } else {
+        erle_vals.iter().map(|&v| v as f64).sum::<f64>() / erle_vals.len() as f64
+    };
+    let summary = serde_json::json!({
+        "cmd": "virtual-room-aec3",
+        "aec3_backend": "webrtc-aec3",
+        "board": board.board,
+        "calibration_status": board.calibration_status,
+        "uses_measured_htf": room_profile.measured_htf.is_some(),
+        "delay_ms": room_profile.delay_ms,
+        "nonlinear_drive": r3(room_profile.nonlinear_drive as f64),
+        "music_dbfs": r3(a.music_dbfs as f64),
+        "speech_dbfs": r3(a.speech_dbfs as f64),
+        "mean_erle_db": r3(mean_erle),
+        "files": processed,
+    });
+    println!("RESULT {summary}");
+    Ok(())
+}
+
+#[cfg(not(any(feature = "webrtc", feature = "webrtc-system")))]
+fn cmd_virtual_room_aec3(_a: &Args) -> Result<(), String> {
+    Err("virtual-room-aec3 requires compiling audio-bench with --features webrtc or webrtc-system".into())
+}
+
 fn main() {
     let a = match parse() {
         Ok(a) => a,
@@ -578,6 +770,7 @@ fn main() {
         "play" => cmd_play(&a),
         "duplex" => cmd_duplex(&a),
         "levels" => cmd_levels(&a),
+        "virtual-room-aec3" => cmd_virtual_room_aec3(&a),
         o => Err(format!("unknown command {o}\n\n{USAGE}")),
     };
     if let Err(e) = r {

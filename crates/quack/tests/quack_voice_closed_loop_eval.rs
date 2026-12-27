@@ -417,24 +417,8 @@ fn write_wav_pcm16_mono(path: &Path, samples: &[i16], sample_rate: u32) -> Resul
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
     }
-    let mut writer = hound::WavWriter::create(
-        path,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )
-    .map_err(|e| format!("create wav {}: {e}", path.display()))?;
-    for &s in samples {
-        writer
-            .write_sample(s)
-            .map_err(|e| format!("write wav {}: {e}", path.display()))?;
-    }
-    writer
-        .finalize()
-        .map_err(|e| format!("finalize wav {}: {e}", path.display()))
+    audio::wav::write_mono(path, sample_rate, samples)
+        .map_err(|e| format!("write wav {}: {e}", path.display()))
 }
 
 fn write_stereo_wav_16k(path: &Path, left: &[i16], right: &[i16]) -> Result<(), String> {
@@ -501,6 +485,7 @@ struct ContinuousSessionRecorder {
     ticks: u64,
     left_16k: Vec<i16>,
     right_16k: Vec<i16>,
+    aec_resid_16k: Vec<i16>,
     events: Vec<TimelineEvent>,
     turns: Vec<Vec<i16>>,
     isolate_wire_voice: bool,
@@ -2036,7 +2021,7 @@ impl ClosedLoopAppliance {
             ui_rx,
             driver,
             core,
-            room: VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct()),
+            room: VirtualAcousticRoom::new(VirtualRoomProfile::default()),
             aec,
             agc,
             downmixer: Downmixer48To16::new(),
@@ -2373,6 +2358,9 @@ impl ClosedLoopAppliance {
             let delay_ms = u16::try_from(self.room.profile().delay_ms).expect("bounded room delay");
             aec.process_frame(&far_16k, &mut mic_16k, Some(delay_ms))
                 .expect("WebRTC Aec3::process_frame");
+        }
+        if let Some(rec) = self.session_recorder.as_ref() {
+            rec.lock().unwrap().aec_resid_16k.extend_from_slice(&mic_16k);
         }
 
         self.recent_raw_echo_energy = mic_raw_copy.as_deref().map(sum_sq_i16);

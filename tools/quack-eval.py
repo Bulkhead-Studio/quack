@@ -3158,6 +3158,10 @@ def compare_metrics_against_baseline(
     return deltas, regressions
 
 
+def _validate_promotion_evidence(gates: Any) -> tuple[Any, bool]:
+    return runpy.run_path(str(REPO_ROOT / "tools/quack-promotion-eval.py"))["extract_promotion_evidence"](gates)
+
+
 def write_eval_receipt(
     receipt_path: Path, payload: dict[str, Any], *, baseline_path: Path = DEFAULT_BASELINE_PATH
 ) -> Path:
@@ -3167,37 +3171,29 @@ def write_eval_receipt(
     if baseline_path.resolve() != DEFAULT_BASELINE_PATH.resolve():
         raise ValueError("Deployment receipts require the canonical eval/baseline.json")
     voice = payload.get("voice")
+    voice_evidence, ev_has_fail = _validate_promotion_evidence(payload["gates"])
     if isinstance(voice, dict):
         voice_done_met = voice.get("done_met") is True
         voice_unmeasured = list(voice.get("unmeasured_models") or [])
         if payload["status"] == "pass" and (
-            voice.get("tier") != "release" or not voice_done_met or voice_unmeasured
+            voice.get("tier") != "release" or not voice_done_met or voice_unmeasured or ev_has_fail
         ):
-            raise ValueError(
-                "Refusing to stamp pass receipt when voice DONE targets are unmet or models are unmeasured"
-            )
-        done_met = voice_done_met
-        unmeasured_models = voice_unmeasured
+            raise ValueError("Refusing to stamp pass receipt when voice DONE targets are unmet, models are unmeasured, or voice_evidence failed")
+        done_met, unmeasured_models = voice_done_met, voice_unmeasured
     else:
-        done_met = payload["status"] == "pass"
-        unmeasured_models = []
+        if payload["status"] == "pass" and ev_has_fail:
+            raise ValueError("Refusing to stamp pass receipt when voice_evidence failed")
+        done_met, unmeasured_models = payload["status"] == "pass", []
     baseline_file_sha256 = hashlib.sha256(baseline_path.read_bytes()).hexdigest()
     receipt = {
-        "schema_version": 4,
-        "mode": "offline",
-        "gate": "release",
-        "status": payload["status"],
-        "done_met": done_met,
-        "canary_allowed": bool(payload.get("canary_allowed", False)),
-        "unmeasured_models": unmeasured_models,
-        "git_sha": payload["git_sha"],
-        "baseline_sha": payload["baseline_sha"],
-        "baseline_file_sha256": baseline_file_sha256,
+        "schema_version": 4, "mode": "offline", "gate": "release", "status": payload["status"],
+        "done_met": done_met, "canary_allowed": bool(payload.get("canary_allowed", False)),
+        "unmeasured_models": unmeasured_models, "git_sha": payload["git_sha"],
+        "baseline_sha": payload["baseline_sha"], "baseline_file_sha256": baseline_file_sha256,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hard_failures": payload["hard_failures"],
         "checks": {g["id"]: g["status"] for g in payload["gates"]},
-        "voice": payload.get("voice"),
-        "voice_evidence": next((g.get("subchecks") for g in payload["gates"] if g["id"] == "voice-promotion"), None),
+        "voice": payload.get("voice"), "voice_evidence": voice_evidence,
         "deltas_vs_baseline": payload["deltas_vs_baseline"],
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3967,20 +3963,23 @@ def run_whisper_wake_bench_gate(
     baseline: dict[str, Any] | None = None,
 ) -> tuple[GateResult, dict[str, float]]:
     """Run real WhisperWake streaming FAPH/FRR/CPU-duty/total-CPU + 50-step MAP drift benchmark ($0, 0 dB)."""
+    import importlib.util
+
     t0 = time.perf_counter()
     out_dir = Path(out_dir_override or DEFAULT_VOICE_OFFLINE_OUT).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     out_json = out_dir / "whisper-wake-bench.json"
     audio_cfg = (baseline or {}).get("audio_thresholds") or {}
     max_total_cpu_pct = float(audio_cfg.get("max_eval_total_cpu_pct", DEFAULT_MAX_EVAL_TOTAL_CPU_PCT))
+    wb_spec = importlib.util.spec_from_file_location("quack_wb_eval_h", REPO_ROOT / "tools" / "lib" / "wake_bench_eval.py")
+    assert wb_spec and wb_spec.loader
+    wb_mod = importlib.util.module_from_spec(wb_spec)
+    wb_spec.loader.exec_module(wb_mod)
+    bench_cache = wb_mod.discover_bench_cache()
     cmd = [
         *_python_script_cmd("tools/quack-wake-bench.py"),
-        "--neg-hours",
-        "1.6",
-        "--auto-compile",
-        "--out",
-        str(out_json),
-        "--json",
+        "--bench-cache", str(bench_cache), "--neg-hours", "1.6",
+        "--auto-compile", "--out", str(out_json), "--json",
     ]
     res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -3994,44 +3993,30 @@ def run_whisper_wake_bench_gate(
             if isinstance(m.get(k), (int, float)) and not isinstance(m.get(k), bool):
                 metrics_out[k] = float(m[k])
         subchecks = sc.get("gates") if isinstance(sc.get("gates"), list) else []
-        failed_cnt = int(sc.get("failed", 1))
+        sc_status = str(sc.get("status") or "").strip().lower()
+        failed_cnt, blocked_cnt = int(sc.get("failed", 1)), int(sc.get("blocked", 0))
         total_cpu = metrics_out.get("eval_total_cpu_pct")
-        total_cpu_ok = (
-            total_cpu is not None
-            and math.isfinite(total_cpu)
-            and total_cpu <= max_total_cpu_pct
-        )
-        ok = res.returncode == 0 and failed_cnt == 0 and bool(metrics_out) and total_cpu_ok
+        total_cpu_ok = total_cpu is not None and math.isfinite(total_cpu) and total_cpu <= max_total_cpu_pct
+        is_blocked = (sc_status == "blocked" or blocked_cnt > 0) and failed_cnt == 0 and total_cpu_ok
+        ok = res.returncode == 0 and sc_status == "pass" and failed_cnt == 0 and blocked_cnt == 0 and bool(metrics_out) and total_cpu_ok
         details = (
             f"faph={metrics_out.get('faph')}, frr={metrics_out.get('frr')}, "
             f"eval_duty_pct={metrics_out.get('eval_duty_pct')}%, "
             f"eval_total_cpu_pct={total_cpu}% (<={max_total_cpu_pct:.1f}%), "
             f"adapt_max_neg_margin={metrics_out.get('adapt_max_neg_margin')}"
         )
+        status = "pass" if ok else ("blocked" if is_blocked else "fail")
+        if is_blocked:
+            details = f"blocked: {sc.get('blocked_reason') or details}"
+        elif not ok:
+            details = f"rc={res.returncode}: {details}"
         return (
-            GateResult(
-                id="whisper-wake-bench",
-                status="pass" if ok else "fail",
-                duration_ms=elapsed_ms,
-                details=details if ok else f"rc={res.returncode}: {details}",
-                repro_cmd=WAKE_BENCH_REPRO,
-                artifacts=[str(out_json)] if out_json.is_file() else [],
-                subchecks=subchecks,
-            ),
+            GateResult("whisper-wake-bench", status, elapsed_ms, details, WAKE_BENCH_REPRO, [str(out_json)] if out_json.is_file() else [], subchecks),
             metrics_out,
         )
     except ValueError as exc:
         err_tail = _tail_line((res.stderr or "") + "\n" + (res.stdout or ""), str(exc))
-        return (
-            GateResult(
-                id="whisper-wake-bench",
-                status="fail",
-                duration_ms=elapsed_ms,
-                details=f"invalid whisper-wake-bench JSON (rc={res.returncode}): {err_tail}",
-                repro_cmd=WAKE_BENCH_REPRO,
-            ),
-            metrics_out,
-        )
+        return GateResult("whisper-wake-bench", "fail", elapsed_ms, f"invalid whisper-wake-bench JSON (rc={res.returncode}): {err_tail}", WAKE_BENCH_REPRO), metrics_out
 
 
 def run_stop_tflite_recall_gate(require_runnable: bool = True) -> GateResult:
@@ -5456,11 +5441,8 @@ def run_promotion_gate(root: Path | None, *, reference: dict, target: str | None
         for pair in pairs
     ]
     gate_status = policy["promotion_verdict_status"](
-        earned_tier=earned,
-        done_met=done_met,
-        unmeasured_models=omitted_models,
-        problems=problems,
-        missing=missing,
+        earned_tier=earned, done_met=done_met, unmeasured_models=omitted_models,
+        problems=problems, missing=missing, voice_evidence=checks,
     )
     if problems:
         details = "; ".join(problems)
@@ -5621,16 +5603,10 @@ def build_eval_scorecard_v2(
     blocked = sum(1 for g in gates if g.status == "blocked")
     known = sum(1 for g in gates if g.status == "known")
     voice = next((g.voice for g in gates if g.voice), None)
+    _, promo_ev_failed = _validate_promotion_evidence(gates)
     voice_degraded = bool(
-        canary_degraded > 0
-        or (
-            isinstance(voice, dict)
-            and (
-                voice.get("tier") != "release"
-                or voice.get("done_met") is not True
-                or bool(voice.get("unmeasured_models"))
-            )
-        )
+        canary_degraded > 0 or promo_ev_failed
+        or (isinstance(voice, dict) and (voice.get("tier") != "release" or voice.get("done_met") is not True or bool(voice.get("unmeasured_models"))))
     )
     hard_ok = ((passed > 0 or canary_degraded > 0 or known > 0) and failed == 0 and blocked == 0 and not hard_failures)
     overall_ok = (passed > 0 and hard_ok and not voice_degraded)
@@ -6243,49 +6219,41 @@ esac""",
             print(f"baseline regression not caught for {bad_key}={bad_val}", file=sys.stderr)
             return 1
 
-    # WhisperWake bench gate total-CPU extraction & ceiling enforcement
-    wb_clean_json = json.dumps(
-        {
-            "schema_version": 1,
-            "status": "pass",
-            "passed": 5,
-            "failed": 0,
-            "metrics": {
-                "faph": 0.2,
-                "frr": 0.01,
-                "eval_duty_pct": 9.5,
-                "eval_total_cpu_pct": 17.8,
-                "adapt_max_neg_margin": 0.42,
-            },
-            "gates": [],
-        }
-    )
-    wb_bad_cpu_json = json.dumps(
-        {
-            "schema_version": 1,
-            "status": "pass",
-            "passed": 5,
-            "failed": 0,
-            "metrics": {
-                "faph": 0.2,
-                "frr": 0.01,
-                "eval_duty_pct": 9.5,
-                "eval_total_cpu_pct": 28.4,
-                "adapt_max_neg_margin": 0.42,
-            },
-            "gates": [],
-        }
-    )
+    # WhisperWake bench gate: explicit --bench-cache, total-CPU ceiling, and blocked under-hydration refusal
+    wb_base_m = {"faph": 0.2, "frr": 0.01, "eval_duty_pct": 9.5, "eval_total_cpu_pct": 17.8, "adapt_max_neg_margin": 0.42}
+    wb_clean_json = json.dumps({"schema_version": 2, "status": "pass", "passed": 5, "blocked": 0, "failed": 0, "metrics": wb_base_m, "gates": []})
+    wb_bad_cpu_json = json.dumps({"schema_version": 2, "status": "pass", "passed": 5, "blocked": 0, "failed": 0, "metrics": {**wb_base_m, "eval_total_cpu_pct": 28.4}, "gates": []})
+    wb_blocked_json = json.dumps({"schema_version": 2, "status": "blocked", "passed": 4, "blocked": 1, "failed": 0, "blocked_reason": "under-hydrated negative corpus", "metrics": wb_base_m, "gates": []})
     with tempfile.TemporaryDirectory(prefix="quack-wb-selftest-") as wtd:
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, wb_clean_json, "")):
-            wb_g_ok, wb_m_ok = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
-        if wb_g_ok.status != "pass" or abs(wb_m_ok.get("eval_total_cpu_pct", 0.0) - 17.8) > 1e-6:
-            print(f"clean whisper-wake-bench total CPU check failed: {wb_g_ok} {wb_m_ok}", file=sys.stderr)
+        seen_cmds: list[list[str]] = []
+        def _wb_stub(payload: str, rc: int = 0) -> Any:
+            def _run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, rc, payload, "")
+            return _run
+        with patch.dict(os.environ, {"QUACK_EVAL_CACHE": str(Path(wtd) / "custom-cache")}, clear=False):
+            with patch.object(subprocess, "run", side_effect=_wb_stub(wb_clean_json, 0)):
+                wb_g_ok, wb_m_ok = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
+        if (
+            wb_g_ok.status != "pass" or abs(wb_m_ok.get("eval_total_cpu_pct", 0.0) - 17.8) > 1e-6
+            or "--bench-cache" not in seen_cmds[-1]
+            or seen_cmds[-1][seen_cmds[-1].index("--bench-cache") + 1] != str(Path(wtd) / "custom-cache")
+        ):
+            print(f"clean whisper-wake-bench check or --bench-cache wiring failed: {wb_g_ok} {seen_cmds[-1]}", file=sys.stderr)
             return 1
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, wb_bad_cpu_json, "")):
+        with patch.object(subprocess, "run", side_effect=_wb_stub(wb_bad_cpu_json, 0)):
             wb_g_bad, _ = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
         if wb_g_bad.status != "fail":
             print(f"whisper-wake-bench high eval_total_cpu_pct was not rejected: {wb_g_bad}", file=sys.stderr)
+            return 1
+        with patch.object(subprocess, "run", side_effect=_wb_stub(wb_blocked_json, 1)):
+            wb_g_blk, _ = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
+        blk_sc = build_eval_scorecard_v2(
+            gate_label="release", scope_label="voice", gates=[wb_g_blk], git_sha="0" * 12,
+            baseline_sha="0" * 12, deltas_vs_baseline={}, hard_failures=[], stochastic_rates={}, repro_cmd="", total_ms=1.0,
+        )
+        if wb_g_blk.status != "blocked" or blk_sc["status"] != "blocked" or blk_sc["status"] == "pass":
+            print(f"blocked whisper-wake-bench was not refused cleanly: {wb_g_blk} {blk_sc}", file=sys.stderr)
             return 1
 
     # Hard invariants (pass^3=100%) vs stochastic behavioral pass^3 / pass@3
@@ -6651,21 +6619,22 @@ esac""",
         ).hexdigest():
             raise AssertionError("release receipt missing canonical baseline_file_sha256")
         # Negative controls: write_eval_receipt MUST refuse to stamp "pass" when DONE is unmet or models are unmeasured.
-        for bogus_voice in (
-            {"tier": "canary", "done_met": False, "unmeasured_models": []},
-            {"tier": "release", "done_met": False, "unmeasured_models": []},
-            {"tier": "release", "done_met": True, "unmeasured_models": ["gpt-live-1.2-codex"]},
+        dup_g = [{"id": "voice-promotion", "status": "pass", "subchecks": []}] * 2
+        for bogus_payload in (
+            *({"gate": "release", "status": "pass", "git_sha": "a" * 12, "baseline_sha": "55ea2ae",
+               "hard_failures": [], "gates": [], "deltas_vs_baseline": {}, "voice": bv}
+              for bv in ({"tier": "canary", "done_met": False, "unmeasured_models": []},
+                         {"tier": "release", "done_met": False, "unmeasured_models": []},
+                         {"tier": "release", "done_met": True, "unmeasured_models": ["gpt-live-1.2-codex"]})),
+            {"gate": "release", "status": "pass", "git_sha": "a" * 12, "baseline_sha": "55ea2ae",
+             "hard_failures": [], "gates": dup_g, "deltas_vs_baseline": {}},
         ):
             try:
-                write_eval_receipt(
-                    Path(btd) / "bogus-receipt.json",
-                    {"gate": "release", "status": "pass", "git_sha": "a" * 12, "baseline_sha": "55ea2ae",
-                     "hard_failures": [], "gates": [], "deltas_vs_baseline": {}, "voice": bogus_voice},
-                )
+                write_eval_receipt(Path(btd) / "bogus-receipt.json", bogus_payload)
             except ValueError:
                 pass
             else:
-                raise AssertionError(f"write_eval_receipt allowed green-washed pass receipt for {bogus_voice}")
+                raise AssertionError(f"write_eval_receipt allowed invalid pass receipt: {bogus_payload}")
 
         # Preflight missing Gemini API key must fail fast with 0 subprocess calls
         calls_missing = 0
@@ -7296,10 +7265,18 @@ esac""",
         for canary_flags in (["--voice-target", "maintenance"], ["--allow-canary"]):
             rc, data = release_status(canary_flags)
             if (rc != 0 or data["status"] != "canary-degraded" or data["done_met"] is not False
-                    or data["canary_allowed"] is not True
-                    or data["unmeasured_models"] != ["gpt-live-1.2-codex"]
+                    or data["canary_allowed"] is not True or data["unmeasured_models"] != ["gpt-live-1.2-codex"]
                     or data["checks"]["voice-promotion"] != "canary-degraded"):
                 raise AssertionError(f"explicit canary flags {canary_flags} must keep honest canary-degraded receipt: rc={rc} data={data}")
+        # Negative control: write_eval_receipt refuses "pass" if voice_evidence comparison has status=="fail".
+        bad_ev_payload = dict(data, status="pass", done_met=True,
+                              voice=dict(tier="release", done_met=True, unmeasured_models=[]),
+                              gates=[dict(id="voice-promotion", status="pass", subchecks=[dict(id="grok-voice-latest", status="pass", comparison=dict(status="fail", done_met=False))])])
+        try:
+            write_eval_receipt(receipt, bad_ev_payload)
+            raise AssertionError("write_eval_receipt allowed pass with failing voice_evidence comparison")
+        except ValueError:
+            pass
         # A known failure stays visible in the receipt without blocking full release when voice DONE is met.
         compare_builds.return_value = full_release_promotion
         results[0].status = "known"
@@ -7736,16 +7713,10 @@ def main() -> int:
     nested_skipped = sum(_count_nested_skipped(g.subchecks) for g in gates)
 
     voice_obj = next((g.voice for g in gates if g.voice), None)
+    _, promo_ev_failed = _validate_promotion_evidence(gates)
     voice_incomplete = bool(
-        canary_degraded > 0
-        or (
-            isinstance(voice_obj, dict)
-            and (
-                voice_obj.get("tier") != "release"
-                or voice_obj.get("done_met") is not True
-                or bool(voice_obj.get("unmeasured_models"))
-            )
-        )
+        canary_degraded > 0 or promo_ev_failed
+        or (isinstance(voice_obj, dict) and (voice_obj.get("tier") != "release" or voice_obj.get("done_met") is not True or bool(voice_obj.get("unmeasured_models"))))
     )
     ok_hard = (
         (passed > 0 or canary_degraded > 0 or known_count > 0)

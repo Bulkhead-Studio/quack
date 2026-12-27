@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc as wire;
 
 use super::loopback_ws::{accept, base64_decode, base64_encode, ws_read_text, ws_send_text};
@@ -26,6 +27,14 @@ struct Plan {
     /// `stand_in`, or a signed-in provider preference such as `xai_grok`.
     provider: String,
     parallel: usize,
+    #[serde(default)]
+    board: Option<String>,
+    #[serde(default)]
+    board_preset: Option<String>,
+    #[serde(default)]
+    redacted: bool,
+    #[serde(default)]
+    synthetic_lab: bool,
     scenes: Vec<Scene>,
 }
 
@@ -530,7 +539,58 @@ fn install_packs(scratch: &Path) {
     }
 }
 
-fn run_scene(provider: &str, dir: &Path, out: &Path, auth_state: Option<&Path>, scene: &Scene) -> Value {
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn resolve_lab_board(
+    board: Option<&str>,
+    board_preset: Option<&str>,
+) -> (audio::BoardAcousticProfile, String, Value) {
+    let effective_preset = board_preset.map(str::to_string).or_else(|| {
+        std::env::var("QUACK_BOARD_PRESET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let profile = match board {
+        Some(board_ref) if Path::new(board_ref).is_file() => {
+            audio::BoardAcousticProfile::load_from_file(Path::new(board_ref))
+        }
+        Some(board_ref) => audio::BoardAcousticProfile::load_board(board_ref),
+        None => audio::BoardAcousticProfile::from_env_or_default(),
+    }
+    .expect("load lab board acoustic profile");
+    let (resolved_preset, profile_bytes, htf_bytes) = profile
+        .resolved_preset_artifacts(effective_preset.as_deref())
+        .expect("resolve lab board preset artifacts");
+    let profile_sha256 = sha256_hex(profile_bytes);
+    let htf_sha256 = htf_bytes.as_deref().map(sha256_hex);
+    let board_meta = json!({
+        "board": profile.board,
+        "board_preset": resolved_preset,
+        "profile_sha256": profile_sha256,
+        "htf_sha256": htf_sha256,
+    });
+    (profile, resolved_preset, board_meta)
+}
+
+fn run_scene(
+    provider: &str,
+    board_profile: &audio::BoardAcousticProfile,
+    board_preset: &str,
+    write_raw_forensics: bool,
+    dir: &Path,
+    out: &Path,
+    auth_state: Option<&Path>,
+    scene: &Scene,
+) -> Value {
     let stand_in = (provider == "stand_in").then(|| StandIn::start(dir, scene.connect_ms));
     let mut staged_auth: Option<RotatedAuth> = None;
     let mut app = ClosedLoopAppliance::new_with_runtime(true, |rt| {
@@ -556,6 +616,13 @@ fn run_scene(provider: &str, dir: &Path, out: &Path, auth_state: Option<&Path>, 
     });
     // INVARIANT: declared after `app`, so that it drops while the scratch directory still exists.
     let _renewed = staged_auth.take();
+    app.room = VirtualAcousticRoom::from_board_profile(board_profile, Some(board_preset))
+        .expect("build lab VirtualAcousticRoom from board profile");
+    let forensics_rec = write_raw_forensics.then(|| {
+        let rec = Arc::new(Mutex::new(ContinuousSessionRecorder::new()));
+        app.attach_session_recorder(Arc::clone(&rec));
+        rec
+    });
     let preference = if stand_in.is_some() { "local_realtime" } else { provider };
     app.controller
         .runtime()
@@ -674,6 +741,14 @@ fn run_scene(provider: &str, dir: &Path, out: &Path, auth_state: Option<&Path>, 
     assert_eq!(app.hw_nonzero_samples, 0, "the lab must stay silent");
 
     write_wav_pcm16_mono(&out.join(format!("{}.speaker.wav", scene.id)), &downsample_48k_to_24k_mono(&app.tap_48k), 24_000).unwrap();
+    let recorder_events = if let Some(rec) = &forensics_rec {
+        let rec_guard = rec.lock().unwrap();
+        write_wav_pcm16_mono(&out.join(format!(".raw-{}.room_mix.wav", scene.id)), &rec_guard.left_16k, CAPTURE_RATE).unwrap();
+        write_wav_pcm16_mono(&out.join(format!(".raw-{}.aec_resid.wav", scene.id)), &rec_guard.aec_resid_16k, CAPTURE_RATE).unwrap();
+        rec_guard.events.clone()
+    } else {
+        Vec::new()
+    };
     let mut wire_log = Vec::new();
     if let Some(server) = &stand_in {
         let heard = server.exchange.heard_pcm.lock().unwrap();
@@ -689,6 +764,7 @@ fn run_scene(provider: &str, dir: &Path, out: &Path, auth_state: Option<&Path>, 
         "scene": scene.id,
         "said": said,
         "events": witness.events,
+        "recorder_events": recorder_events,
         "provider": wire_log,
         "traces": app.controller.runtime().ctx.traces.snapshot(50).recent_turns,
         "history": serde_json::from_str::<Value>(&history).unwrap_or(json!([])),
@@ -745,9 +821,31 @@ fn household_lab() {
         _ => log::LevelFilter::Info,
     };
     log::set_max_level(max_level);
+    let write_raw_forensics = plan.synthetic_lab && !plan.redacted;
+    let (board_profile, resolved_preset, board_meta) =
+        resolve_lab_board(plan.board.as_deref(), plan.board_preset.as_deref());
     let stop = AtomicBool::new(false);
     let records = run_bounded_jobs(plan.scenes.clone(), plan.parallel.max(1), &stop, &|scene: Scene| {
-        run_scene(&plan.provider, &dir, &out, auth_state.as_deref(), &scene)
+        run_scene(
+            &plan.provider,
+            &board_profile,
+            &resolved_preset,
+            write_raw_forensics,
+            &dir,
+            &out,
+            auth_state.as_deref(),
+            &scene,
+        )
     });
-    std::fs::write(out.join("record.json"), serde_json::to_vec(&records).unwrap()).unwrap();
+    let payload = json!({
+        "schema_version": 2,
+        "synthetic_lab": plan.synthetic_lab,
+        "redacted": plan.redacted,
+        "provider": plan.provider,
+        "board": board_profile.board,
+        "board_preset": resolved_preset,
+        "board_meta": board_meta,
+        "records": records,
+    });
+    std::fs::write(out.join("record.json"), serde_json::to_vec(&payload).unwrap()).unwrap();
 }

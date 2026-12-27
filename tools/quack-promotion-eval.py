@@ -551,6 +551,41 @@ def score(reference, candidate, model, client, git_sha, retries=((), ())):
                 targets=dict(DONE, p50_ms=P50_MS, p95_ms=P95_MS, unrequested=0))
 
 
+def voice_evidence_has_failure(voice_evidence):
+    """Return True if any voice_evidence subcheck or its embedded comparison failed."""
+    if not isinstance(voice_evidence, (list, tuple)):
+        return False
+    for sub in voice_evidence:
+        if not isinstance(sub, dict):
+            return True
+        if sub.get("status") != "pass":
+            return True
+        comp = sub.get("comparison")
+        if isinstance(comp, dict) and (comp.get("status") == "fail" or comp.get("done_met") is False):
+            return True
+    return False
+
+
+def extract_promotion_evidence(gates):
+    """Validate uniqueness of `voice-promotion` gate and return `(subchecks, has_failure)`.
+
+    Shared single-source-of-truth validator across scorecard aggregation and receipt serialization.
+    Rejects duplicate `voice-promotion` gates instead of silently taking the first one.
+    """
+    promo_gates = []
+    for g in gates or ():
+        gid = g.get("id") if isinstance(g, dict) else getattr(g, "id", None)
+        if gid == "voice-promotion":
+            promo_gates.append(g)
+    if len(promo_gates) > 1:
+        raise ValueError(f"Duplicate voice-promotion gate ({len(promo_gates)} found)")
+    if not promo_gates:
+        return None, False
+    g0 = promo_gates[0]
+    subs = g0.get("subchecks") if isinstance(g0, dict) else getattr(g0, "subchecks", None)
+    return subs, voice_evidence_has_failure(subs)
+
+
 def pair_subcheck_status(comparison, *, invalid=(), changed=True):
     """Per-model voice-promotion subcheck status.
 
@@ -566,16 +601,17 @@ def pair_subcheck_status(comparison, *, invalid=(), changed=True):
     return "canary-degraded"
 
 
-def promotion_verdict_status(*, earned_tier, done_met, unmeasured_models, problems=(), missing=False):
+def promotion_verdict_status(*, earned_tier, done_met, unmeasured_models, problems=(), missing=False, voice_evidence=()):
     """Top-level voice-promotion gate status.
 
     INVARIANT: `"pass"` is strictly reserved for `earned_tier == "release"` with `done_met is True`,
-    empty `unmeasured_models`, and zero `problems`. Unmet `DONE` targets or unmeasured models
-    under canary non-regression emit `"canary-degraded"` and can never stamp `"pass"`.
+    empty `unmeasured_models`, zero failing `voice_evidence` comparisons, and zero `problems`.
+    Unmet `DONE` targets or unmeasured models under canary non-regression (including `--voice-target maintenance`)
+    emit `"canary-degraded"` and can never stamp `"pass"`.
     """
     if problems or earned_tier is None:
         return "blocked" if missing and len(problems) == 1 else "fail"
-    if earned_tier == "release" and done_met is True and not unmeasured_models:
+    if earned_tier == "release" and done_met is True and not unmeasured_models and not voice_evidence_has_failure(voice_evidence):
         return "pass"
     if earned_tier == "canary":
         return "canary-degraded"
@@ -688,13 +724,19 @@ def self_test():
                       "canary-degraded")
     check.assertEqual(promotion_verdict_status(earned_tier="release", done_met=False, unmeasured_models=[], problems=[]),
                       "fail")
-    # Negative control (2): non-empty unmeasured_models can NEVER produce "pass", even if measured model hit DONE.
+    # Negative control (2): non-empty unmeasured_models or failing voice_evidence can NEVER produce "pass".
     check.assertEqual(promotion_verdict_status(earned_tier="canary", done_met=False,
                                                unmeasured_models=["gpt-live-1.2-codex"], problems=[]),
                       "canary-degraded")
     check.assertEqual(promotion_verdict_status(earned_tier="release", done_met=True,
                                                unmeasured_models=["gpt-live-1.2-codex"], problems=[]),
                       "fail")
+    failing_ev = [dict(id=model, status="canary-degraded", comparison=steady)]
+    check.assertTrue(voice_evidence_has_failure(failing_ev))
+    check.assertEqual(promotion_verdict_status(earned_tier="release", done_met=True, unmeasured_models=[],
+                                               problems=[], voice_evidence=failing_ev), "fail")
+    check.assertEqual(promotion_verdict_status(earned_tier="canary", done_met=False, unmeasured_models=[],
+                                               problems=[], voice_evidence=failing_ev), "canary-degraded")
     full_done = against(today)
     check.assertEqual((full_done["status"], full_done["done_met"], full_done["done_gaps"]), ("pass", True, {}))
     check.assertEqual(pair_subcheck_status(full_done, invalid=(), changed=True), "pass")
@@ -981,6 +1023,9 @@ def self_test():
             check.assertEqual(edited_proofs(repo, recorded, proofs), edited, text)
             write(name, before)
         check.assertEqual(edited_proofs(repo, recorded, ["never_existed"]), ["never_existed"])
+        # Shared promotion-gate validator rejects duplicate voice-promotion gates.
+        with check.assertRaisesRegex(ValueError, "Duplicate voice-promotion"):
+            extract_promotion_evidence([{"id": "voice-promotion", "subchecks": []}, {"id": "voice-promotion", "subchecks": []}])
     return dict(status="pass", issues=[], family_cases=len(benchmark("family")[2]),
                 refused_regressions=refused, codes_classified=len(CODES))
 

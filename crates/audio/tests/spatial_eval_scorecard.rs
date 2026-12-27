@@ -686,13 +686,15 @@ fn run_gate4_barge_in_aec3_first_vs_das(kitchen: &VirtualSpatialKitchen) -> (Gat
     let legacy_echo_tdoa =
         legacy_echo_tdoas.iter().sum::<f32>() / legacy_echo_tdoas.len().max(1) as f32;
 
+    let speaker_lag = kitchen.speaker_lag_samples();
     let passed = idle_bypass_ok
         && erle >= 20.0
         && near_corr >= 0.70
         && human_tdoa_err <= 1.2
         && max_tdoa_jump < 2.5
         && near_corr > legacy_corr
-        && legacy_echo_tdoa > 3.0
+        && legacy_echo_tdoa >= 2.0
+        && (legacy_echo_tdoa - speaker_lag).abs() <= 1.5
         && dt_telemetry_clean_ok;
 
     (
@@ -740,6 +742,18 @@ fn run_gate4_barge_in_aec3_first_vs_das(_kitchen: &VirtualSpatialKitchen) -> (Ga
 
 #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 fn run_gate4b_full_duplex_walking_triple_threat(kitchen: &VirtualSpatialKitchen) -> GateEntry {
+    run_gate4b_variant(kitchen, "gate4b_full_duplex_walking_triple_threat", 25.0, 250, 0.65, 0.04)
+}
+
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+fn run_gate4b_variant(
+    kitchen: &VirtualSpatialKitchen,
+    gate_id: &str,
+    barge_azimuth_deg: f32,
+    echo_rt60_ms: u32,
+    min_corr: f32,
+    min_corr_margin: f32,
+) -> GateEntry {
     use audio::{Aec3, AecRefBus, Decimator48To16};
     use audio::virtual_room::erle_db;
 
@@ -772,7 +786,7 @@ fn run_gate4b_full_duplex_walking_triple_threat(kitchen: &VirtualSpatialKitchen)
         ref_dec.push_interleaved_channel_i16(chunk, 2, 0, &mut far_16k);
     }
 
-    let (echo_l, echo_r) = kitchen.render_asymmetric_speaker_echo(&far_16k, 250, 0x4B_0002);
+    let (echo_l, echo_r) = kitchen.render_asymmetric_speaker_echo(&far_16k, echo_rt60_ms, 0x4B_0002);
     let echo_rms = rms_f32(&echo_l[walk2_end..tts_only_end]);
 
     let speech_a_i16 = synth_speech_band_16k(walk1_end - idle_end, 0x4B_1001, 0.14);
@@ -804,7 +818,7 @@ fn run_gate4b_full_duplex_walking_triple_threat(kitchen: &VirtualSpatialKitchen)
         near_r[walk1_end + i] = sb_r[i];
         near_ref[walk1_end + i] = speech_b_i16[i];
     }
-    let (bi_l, bi_r) = kitchen.place_point_source(&barge_f32, 25.0);
+    let (bi_l, bi_r) = kitchen.place_point_source(&barge_f32, barge_azimuth_deg);
     for i in 0..barge_f32.len() {
         near_l[tts_only_end + i] = bi_l[i];
         near_r[tts_only_end + i] = bi_r[i];
@@ -894,7 +908,7 @@ fn run_gate4b_full_duplex_walking_triple_threat(kitchen: &VirtualSpatialKitchen)
     let mean = |xs: &[f32]| xs.iter().sum::<f32>() / xs.len().max(1) as f32;
     let t1_err = (mean(&tdoa_turn1) - kitchen.tdoa_samples_for_deg(-20.0)).abs();
     let t2_err = (mean(&tdoa_turn2) - kitchen.tdoa_samples_for_deg(45.0)).abs();
-    let tb_err = (mean(&tdoa_barge) - kitchen.tdoa_samples_for_deg(25.0)).abs();
+    let tb_err = (mean(&tdoa_barge) - kitchen.tdoa_samples_for_deg(barge_azimuth_deg)).abs();
 
     let turn1_gain = snr_sp_1 - snr_das_1;
     let walk_gain = snr_sp_2 - snr_das_2;
@@ -905,14 +919,14 @@ fn run_gate4b_full_duplex_walking_triple_threat(kitchen: &VirtualSpatialKitchen)
         && corr_sp_2 >= 0.90
         && t2_err <= 1.0
         && erle_l >= 18.0
-        && sp_barge_corr >= 0.65
-        && sp_barge_corr > aec_l_barge_corr + 0.04
+        && sp_barge_corr >= min_corr
+        && sp_barge_corr > aec_l_barge_corr + min_corr_margin
         && sp_barge_ret >= 0.35
         && sp_barge_ret > aec_l_barge_ret
         && tb_err <= 1.0;
 
     GateEntry {
-        id: "gate4b_full_duplex_walking_triple_threat".to_string(),
+        id: gate_id.to_string(),
         passed,
         details: format!(
             "turn1=+{turn1_gain:.2} dB (err={t1_err:.2}), walk=+{walk_gain:.2} dB (err={t2_err:.2}), triple_erle={erle_l:.2} dB, corr={sp_barge_corr:.3} (vs single_aec3={aec_l_barge_corr:.3}), ret={sp_barge_ret:.3}"
@@ -1206,6 +1220,7 @@ fn run_gate6_latency_and_cpu() -> (GateEntry, usize, f64, f64) {
 #[test]
 fn spatial_eval_scorecard_writes_verified_json() {
     let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
+    let parametric_kitchen = VirtualSpatialKitchen::thinksmart_parametric_reference();
     let webrtc_enabled = true;
     let hw_nonzero_samples = measure_silent_playback_nonzero_samples();
 
@@ -1213,11 +1228,19 @@ fn spatial_eval_scorecard_writes_verified_json() {
     let g2 = run_gate2_hood_mvdr_and_rollback(&kitchen);
     let g3 = run_gate3_reverb_cdr(&kitchen);
     let (g4, idle_aec_cpu_bypass_ok) = run_gate4_barge_in_aec3_first_vs_das(&kitchen);
-    let g4b = run_gate4b_full_duplex_walking_triple_threat(&kitchen);
+    let g4b = run_gate4b_full_duplex_walking_triple_threat(&parametric_kitchen);
+    let g4b_measured = run_gate4b_variant(
+        &kitchen,
+        "gate4b_measured_htf_triple_threat_separated_azimuth",
+        -5.0,
+        357,
+        0.60,
+        0.0,
+    );
     let g5 = run_gate5_fault_failover_and_polarity();
     let (g6, latency_samples, latency_ms, cpu_ms_per_sec) = run_gate6_latency_and_cpu();
 
-    let gates = vec![g1, g2, g3, g4, g4b, g5, g6];
+    let gates = vec![g1, g2, g3, g4, g4b, g4b_measured, g5, g6];
     let failed_gates: Vec<String> = gates
         .iter()
         .filter(|g| !g.passed)

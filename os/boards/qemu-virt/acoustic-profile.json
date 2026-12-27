@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "board": "qemu-virt",
+  "description": "Board-agnostic CI/offline QEMU virt acoustic profile (zero physical hardware required).",
+  "calibration_status": "parametric",
+  "sample_rate_hz": 16000,
+  "mic_channels": 2,
+  "mic_spacing_m": 0.14,
+  "speed_of_sound_mps": 343.0,
+  "default_preset": "linear_clean",
+  "speaker_channels": [
+    {
+      "mic_channel": 0,
+      "coupling_db": -10.0,
+      "extra_delay_samples": 0.0
+    },
+    {
+      "mic_channel": 1,
+      "coupling_db": -12.0,
+      "extra_delay_samples": 4.0
+    }
+  ],
+  "presets": {
+    "linear_clean": {
+      "coupling_db": -10.0,
+      "nonlinear_drive": 0.0,
+      "delay_ms": 60,
+      "rt60_ms": 250,
+      "direct_to_reverb_db": 3.0,
+      "noise_dbfs": -65.0,
+      "seed": 89426611161857,
+      "htf_wav": null
+    },
+    "nonlinear_75pct": {
+      "coupling_db": -10.0,
+      "nonlinear_drive": 1.6,
+      "delay_ms": 60,
+      "rt60_ms": 250,
+      "direct_to_reverb_db": 2.5,
+      "noise_dbfs": -55.0,
+      "seed": 89426611161875,
+      "htf_wav": null
+    },
+    "reverberant_75pct": {
+      "coupling_db": -10.0,
+      "nonlinear_drive": 1.6,
+      "delay_ms": 60,
+      "rt60_ms": 500,
+      "direct_to_reverb_db": 0.0,
+      "noise_dbfs": -55.0,
+      "seed": 89426611161850,
+      "htf_wav": null
+    }
+  },
+  "measured": {
+    "htf_wav": null,
+    "measured_at_utc": null,
+    "volume_levels_pct": [],
+    "bulk_delay_ms": null,
+    "coupling_db": null,
+    "nonlinear_drive": null,
+    "thd_pct_by_volume": {},
+    "rt60_ms": null,
+    "direct_to_reverb_db": null,
+    "noise_dbfs": null
+  }
+}

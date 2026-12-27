@@ -22,6 +22,7 @@ pub mod ambient;
 mod apm;
 mod backend;
 pub mod beamform;
+pub mod board_profile;
 mod capture;
 pub mod cues;
 pub mod meter;
@@ -45,6 +46,10 @@ pub use apm::{
 pub use beamform::{
     DualMicBeamformer, DualMicSpatialProcessor, MicArrayHealth, SPATIAL_LATENCY_SAMPLES,
     SpatialConfig, SpatialTelemetry, SpatialTurnWindow,
+};
+pub use board_profile::{
+    BoardAcousticProfile, CalibrationStatus, MeasuredCalibration, RoomPresetSpec,
+    SpeakerChannelCoupling, read_htf_wav,
 };
 pub use capture::{EchoTail, EchoWindow};
 pub use mixer::{AudioRail, TapStats};

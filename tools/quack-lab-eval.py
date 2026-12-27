@@ -43,6 +43,7 @@ DEFAULT_VOXCPM_VENV = DEFAULT_VOXCPM_CACHE / "venv"
 DEFAULT_HF_HOME = Path(os.environ.get("HF_HOME") or DEFAULT_VOXCPM_CACHE / "huggingface")
 DIALOGUE_RUNNER = Path(__file__).with_name("quack-dialogue-eval.py")
 D = runpy.run_path(str(DIALOGUE_RUNNER))
+FORENSICS = runpy.run_path(str(Path(__file__).parent / "lib" / "lab_forensics.py"))
 
 CAPTURE_RATE = 16000
 SPEAKER_RATE = 24000
@@ -118,6 +119,12 @@ def load_spec(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or "scenes" not in data or "voices" not in data:
         raise ValueError(f"invalid lab spec: {path}")
+    seen: set[str] = set()
+    for sc in data["scenes"]:
+        sid = FORENSICS["validate_safe_scene_id"](sc.get("id"))
+        if sid in seen:
+            raise ValueError(f"duplicate scene id in lab spec {path}: {sid!r}")
+        seen.add(sid)
     return data
 
 
@@ -915,7 +922,13 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
             srow = said.get(sid)
             if srow is None:
                 issues.append("waited_in_vain")
-                step_results.append(dict(id=sid, status="fail", issues=sorted(set(issues)), response_ms=None))
+                missing_row = dict(id=sid, status="fail", issues=sorted(set(issues)), response_ms=None)
+                if expect.get("interrupt_max_ms") is not None:
+                    missing_row["post_interruption_recovery"] = dict(
+                        cutoff_ok=False, context_preserved=False, no_repeat_bleed=False,
+                        request_completed=False, recovered_cleanly=False,
+                    )
+                step_results.append(missing_row)
                 continue
 
             from_ms = int(srow["from_ms"])
@@ -955,20 +968,20 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                     elif interrupt_ms > int(expect["interrupt_max_ms"]):
                         issues.append("slow_or_missed_interrupt")
 
-            # Sound events in this step.
+            # Sound events in this step (inspect ALL sound events to catch stale/wrong bleed).
             sound_evs = [ev for ev in _events_in(events, "sound", from_ms, win_hi) if ev["value"] is not None]
             take_evs = [ev for ev in _events_in(events, "sound_take", from_ms, win_hi) if ev["value"] is not None]
             played_sound = sound_evs[0]["value"] if sound_evs else None
             sound_start_ms = int(sound_evs[0]["ms"]) if sound_evs else None
             played_take = take_evs[0]["value"] if take_evs else None
 
-            if expect.get("no_sound") and played_sound is not None:
+            if expect.get("no_sound") and sound_evs:
                 issues.append("unrequested_sound")
             if expect.get("sound"):
                 want_sound = expect["sound"]
-                if played_sound is None:
+                if not sound_evs:
                     issues.append("missing_sound")
-                elif played_sound != want_sound:
+                elif any(ev["value"] != want_sound for ev in sound_evs):
                     issues.append("wrong_sound")
                 if expect.get("same_take") and prev_take is not None and played_take is not None and played_take != prev_take:
                     issues.append("wrong_take")
@@ -1134,6 +1147,36 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                 played_sound=played_sound,
                 played_take=played_take,
             )
+            if expect.get("interrupt_max_ms") is not None:
+                prev_expect = step_specs[idx - 1].get("expect", {}) if idx > 0 else {}
+                prev_sound = prev_expect.get("sound")
+                stale_prev_sound = bool(
+                    prev_sound and prev_sound != expect.get("sound")
+                    and any(ev["value"] == prev_sound for ev in sound_evs)
+                )
+                late_pre_cutoff_bleed = bool(
+                    cutoff_end_ms is not None
+                    and any(ev["value"] is True for ev in _events_in(events, "voice_now", cutoff_end_ms, min(win_hi, cutoff_end_ms + 80)))
+                )
+                cutoff_ok = interrupt_ms is not None and interrupt_ms <= int(expect["interrupt_max_ms"])
+                ctx_ok = not (set(issues) & {"session_dropped", "missed_wake", "waited_in_vain"})
+                no_bleed = (
+                    not stale_prev_sound
+                    and not late_pre_cutoff_bleed
+                    and not (set(issues) & {
+                        "voice_sound_overlap", "sound_withdrawn", "bad_announcement_audio",
+                        "wrong_speech_audio", "wrong_sound", "unrequested_sound",
+                        "wrong_canvas_pack", "wrong_canvas_tier", "unexpected_speaker_audio",
+                    })
+                )
+                req_ok = not (set(issues) - {"slow_or_missed_interrupt"}) and not stale_prev_sound
+                step_row["post_interruption_recovery"] = dict(
+                    cutoff_ok=cutoff_ok,
+                    context_preserved=ctx_ok,
+                    no_repeat_bleed=no_bleed,
+                    request_completed=req_ok,
+                    recovered_cleanly=bool(cutoff_ok and ctx_ok and no_bleed and req_ok),
+                )
             if not redact and asr_tokens is not None:
                 step_row["speaker_tokens"] = asr_tokens
             step_results.append(step_row)
@@ -1157,118 +1200,101 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
 
 
 def compare_runs(ref_report: dict, cand_report: dict, *, allow_spec_diff: bool = False) -> dict:
-    """Compare a full-path candidate lab report against a reference report with hard UX blockers."""
-    blockers: list[str] = []
-    # Grader and ASR provenance must always match; --allow-spec-diff exempts only spec/manifest.
-    required_fields = (
-        ("grader_sha256", "asr_sha256")
-        if allow_spec_diff
-        else ("spec_sha256", "manifest_sha256", "grader_sha256", "asr_sha256")
-    )
-    for field in required_fields:
-        rv, cv = ref_report.get(field), cand_report.get(field)
-        if not (isinstance(rv, str) and rv.strip()) or not (isinstance(cv, str) and cv.strip()):
-            blockers.append(f"missing:{field}")
-        elif rv != cv:
-            blockers.append(f"mismatch:{field}")
-
-    ref_by_id = {s["scene"]: s for s in ref_report.get("scenes", [])}
-    cand_by_id = {s["scene"]: s for s in cand_report.get("scenes", [])}
-    shared = sorted(set(ref_by_id) & set(cand_by_id))
-    missing_from_cand = sorted(set(ref_by_id) - set(cand_by_id))
-    if not cand_by_id:
-        blockers.append("empty_candidate")
-    if not shared:
-        blockers.append("no_shared_scenes")
-    if missing_from_cand:
-        blockers.append("missing_scenes")
-    lost = [sid for sid in shared if ref_by_id[sid]["status"] == "pass" and cand_by_id[sid]["status"] != "pass"]
-    gained = [sid for sid in shared if ref_by_id[sid]["status"] != "pass" and cand_by_id[sid]["status"] == "pass"]
-    if lost:
-        blockers.append("lost_scene")
-
-    hard_hits: dict[str, list[str]] = {}
-    for s in cand_report.get("scenes", []):
-        for issue in sorted(set(s.get("issues", [])) & HARD_UX_BLOCKERS):
-            hard_hits.setdefault(issue, []).append(s["scene"])
-    for issue in sorted(hard_hits):
-        blockers.append(f"hard_ux:{issue}")
-
-    def _delta(metric: str, stat: str) -> int | None:
-        a = (ref_report.get(metric) or {}).get(stat)
-        b = (cand_report.get(metric) or {}).get(stat)
-        return (int(b) - int(a)) if (a is not None and b is not None) else None
-
-    resp_p50_delta = _delta("response_ms", "p50")
-    resp_p95_delta = _delta("response_ms", "p95")
-    int_p95_delta = _delta("interrupt_ms", "p95")
-    if resp_p50_delta is not None and resp_p50_delta > 250:
-        blockers.append("slower_response_p50")
-    if resp_p95_delta is not None and resp_p95_delta > 400:
-        blockers.append("slower_response_p95")
-    if int_p95_delta is not None and int_p95_delta > 150:
-        blockers.append("slower_interrupt_p95")
-
-    return dict(
-        suite="quack-household-lab-compare",
-        status="pass" if not blockers else "fail",
-        ref_provider=ref_report.get("provider"),
-        cand_provider=cand_report.get("provider"),
-        ref_passed=f"{ref_report.get('passed', 0)}/{ref_report.get('total', 0)}",
-        cand_passed=f"{cand_report.get('passed', 0)}/{cand_report.get('total', 0)}",
-        shared_scenes=len(shared),
-        gained=gained,
-        lost=lost,
-        hard_ux_hits=hard_hits,
-        response_ms_delta=dict(p50=resp_p50_delta, p95=resp_p95_delta),
-        interrupt_ms_delta=dict(p50=_delta("interrupt_ms", "p50"), p95=int_p95_delta),
-        blockers=sorted(set(blockers)),
+    """Compare a full-path candidate lab report against a reference report with hard UX + board gates."""
+    return FORENSICS["compare_lab_runs"](
+        ref_report, cand_report, hard_ux_blockers=HARD_UX_BLOCKERS, allow_spec_diff=allow_spec_diff,
     )
 
 
 def grade_run(spec_path: Path, fixtures_dir: Path, out_dir: Path, asr_dir: Path | None,
-              *, provider: str = "stand_in", redact: bool = False) -> dict:
-    spec, manifest = verify_manifest(spec_path, fixtures_dir)
-    asr = D["check_asr"](asr_dir) if asr_dir else None
-    records = json.loads((out_dir / "record.json").read_text(encoding="utf-8"))
-    by_id = {r["scene"]: r for r in records}
-    spec_by_id = {s["id"]: s for s in spec["scenes"]}
-    graded = []
-    for r in records:
-        sspec = spec_by_id[r["scene"]]
-        spk = out_dir / f"{r['scene']}.speaker.wav"
-        graded.append(grade_scene(sspec, r, spk if spk.is_file() else None, asr,
-                                  take_ms=manifest.get("take_ms"), redact=redact))
+              *, provider: str = "stand_in", redact: bool = False,
+              board_meta: dict | None = None) -> dict:
+    try:
+        spec, manifest = verify_manifest(spec_path, fixtures_dir)
+        asr = D["check_asr"](asr_dir) if asr_dir else None
+        raw_record = json.loads((out_dir / "record.json").read_text(encoding="utf-8"))
+        if isinstance(raw_record, dict) and isinstance(raw_record.get("records"), list):
+            records = raw_record["records"]
+            verified_synthetic = raw_record.get("synthetic_lab") is True
+            record_redacted = raw_record.get("redacted") is not False
+            rec_board_meta = raw_record.get("board_meta") if isinstance(raw_record.get("board_meta"), dict) else None
+        elif isinstance(raw_record, list):
+            # Legacy/unprovenanced record list: default-deny synthetic forensics export and leave board_meta unbound.
+            records = raw_record
+            verified_synthetic = False
+            record_redacted = False
+            rec_board_meta = None
+        else:
+            raise ValueError(f"invalid record.json payload in {out_dir}")
+        effective_redact = (redact is not False) or record_redacted
+        # Never synthesize today's board digests onto pre-board legacy records: rely strictly on recorded board_meta.
+        bmeta = rec_board_meta if isinstance(rec_board_meta, dict) else (board_meta if isinstance(board_meta, dict) else None)
+        spec_by_id = {s["id"]: s for s in spec["scenes"]}
+        plan_by_id = {s["id"]: s for s in manifest.get("plan_scenes", [])}
+        graded = []
+        for r in records:
+            sid = FORENSICS["validate_safe_scene_id"](r.get("scene"))
+            sspec = spec_by_id[sid]
+            spk = out_dir / f"{sid}.speaker.wav"
+            row = grade_scene(sspec, r, spk if spk.is_file() else None, asr,
+                              take_ms=manifest.get("take_ms"), redact=effective_redact)
+            forensics = FORENSICS["export_failing_scene_forensics"](
+                out_dir=out_dir, scene_row=row, record=r,
+                speaker_wav=spk if spk.is_file() else None,
+                plan_scene=plan_by_id.get(sid), fixtures_dir=fixtures_dir,
+                redact=effective_redact, synthetic_lab=verified_synthetic,
+            )
+            if forensics:
+                row["forensics"] = forensics
+            graded.append(row)
 
-    passed = sum(1 for g in graded if g["status"] == "pass")
-    complaints = Counter(c for g in graded for c in g["complaints"])
-    # A slow answer fails its scene. Leaving it out would report only the fast ones.
-    latencies = [st["response_ms"] for g in graded for st in g["steps"]
-                 if st.get("response_ms") is not None and not set(st["issues"]) - {"slow_response"}]
-    interrupts = [st["interrupt_ms"] for g in graded for st in g["steps"]
-                  if st.get("interrupt_ms") is not None]
-    return dict(
-        suite="quack-household-lab",
-        provider=provider,
-        status="pass" if passed == len(graded) and graded else "fail",
-        spec_sha256=manifest["spec_sha256"],
-        manifest_sha256=sha256_file(fixtures_dir / "manifest.json"),
-        grader_sha256=sha256_file(Path(__file__)),
-        asr_sha256=D["ASR_SHA"] if asr else None,
-        redacted=redact,
-        passed=passed,
-        total=len(graded),
-        complaints=dict(complaints),
-        response_ms=D["stats"](latencies),
-        interrupt_ms=D["stats"](interrupts),
-        scenes=graded,
-    )
+        passed = sum(1 for g in graded if g["status"] == "pass")
+        complaints = Counter(c for g in graded for c in g["complaints"])
+        latencies = [st["response_ms"] for g in graded for st in g["steps"]
+                     if st.get("response_ms") is not None and not set(st["issues"]) - {"slow_response"}]
+        interrupts = [st["interrupt_ms"] for g in graded for st in g["steps"]
+                      if st.get("interrupt_ms") is not None]
+        rec_steps = [st["post_interruption_recovery"] for g in graded for st in g["steps"]
+                     if isinstance(st.get("post_interruption_recovery"), dict)]
+        recovery_summary = dict(
+            attempted=len(rec_steps),
+            cutoff_ok=sum(1 for x in rec_steps if x["cutoff_ok"]),
+            context_preserved=sum(1 for x in rec_steps if x["context_preserved"]),
+            no_repeat_bleed=sum(1 for x in rec_steps if x["no_repeat_bleed"]),
+            recovered_cleanly=sum(1 for x in rec_steps if x["recovered_cleanly"]),
+            recovery_rate=(round(sum(1 for x in rec_steps if x["recovered_cleanly"]) / len(rec_steps), 4)
+                           if rec_steps else None),
+        )
+        return dict(
+            suite="quack-household-lab",
+            provider=provider,
+            status="pass" if passed == len(graded) and graded else "fail",
+            spec_sha256=manifest["spec_sha256"],
+            manifest_sha256=sha256_file(fixtures_dir / "manifest.json"),
+            grader_sha256=sha256_file(Path(__file__)),
+            asr_sha256=D["ASR_SHA"] if asr else None,
+            board=bmeta.get("board") if bmeta else None,
+            board_preset=bmeta.get("board_preset") if bmeta else None,
+            board_profile_sha256=bmeta.get("profile_sha256") if bmeta else None,
+            board_htf_sha256=bmeta.get("htf_sha256") if bmeta else None,
+            redacted=effective_redact,
+            passed=passed,
+            total=len(graded),
+            complaints=dict(complaints),
+            response_ms=D["stats"](latencies),
+            interrupt_ms=D["stats"](interrupts),
+            post_interruption_recovery=recovery_summary,
+            scenes=graded,
+        )
+    finally:
+        FORENSICS["cleanup_all_raw_forensics"](out_dir)
 
 
 def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str,
             packs_dir: Path, auth_state: Path | None, asr_dir: Path | None,
             scene_filter: list[str] | None, parallel: int, redact: bool,
-            allow_holdout_live: bool = False) -> dict:
+            allow_holdout_live: bool = False, board: str | None = None,
+            board_preset: str | None = None, board_profile: Path | None = None) -> dict:
     if redact and provider != "stand_in" and not allow_holdout_live:
         raise ValueError("refusing to send redacted holdout audio to a live cloud provider without --allow-holdout-live")
     spec, manifest = verify_manifest(spec_path, fixtures_dir)
@@ -1291,19 +1317,35 @@ def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str
     if not plan_scenes:
         raise ValueError("no matching scenes to run")
 
+    binfo = FORENSICS["resolve_lab_board_profile"](
+        ROOT, board=board, board_preset=board_preset, board_profile=board_profile
+    )
+    board_meta = dict(
+        board=binfo["board"], board_preset=binfo["board_preset"],
+        profile_sha256=binfo["profile_sha256"], htf_sha256=binfo["htf_sha256"],
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    plan_file = fixtures_dir / "plan.json"
-    plan_file.write_text(json.dumps(dict(
-        provider=provider,
-        parallel=max(1, parallel),
-        scenes=plan_scenes,
-    ), ensure_ascii=False, indent=2), encoding="utf-8")
-
+    # Always mount the exact resolved board profile directory read-only and pass its file path
+    # via QUACK_BOARD_ACOUSTIC_PROFILE so copied/alt profiles inside or outside os/boards/ run verbatim.
+    container_board = f"/board-profile/{binfo['profile_path'].name}"
     mounts = [
         f"{fixtures_dir.resolve()}:/lab-plan:ro",
         f"{out_dir.resolve()}:/lab-out",
         f"{packs_dir.resolve()}:/lab-packs:ro",
+        f"{binfo['profile_path'].parent}:/board-profile:ro",
     ]
+    board_env = (
+        f"QUACK_BOARD_PRESET={shlex.quote(str(binfo['board_preset']))} "
+        f"QUACK_BOARD_ACOUSTIC_PROFILE={shlex.quote(container_board)} "
+    )
+    plan_file = fixtures_dir / "plan.json"
+    plan_obj: dict = dict(
+        provider=provider, parallel=max(1, parallel), scenes=plan_scenes,
+        board=container_board, board_preset=binfo["board_preset"],
+        redacted=bool(redact), synthetic_lab=True,
+    )
+    plan_file.write_text(json.dumps(plan_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
     auth_env = ""
     if auth_state is not None and provider != "stand_in":
         mounts.append(f"{auth_state.resolve()}:/lab-auth")
@@ -1312,7 +1354,7 @@ def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str
     log_lvl = os.environ.get("QUACK_LAB_LOG", "info")
     inner = (
         f"export QUACK_0DB_QA=1 QUACK_LAB_PLAN=/lab-plan QUACK_LAB_OUT=/lab-out "
-        f"QUACK_LAB_PACKS=/lab-packs {auth_env}QUACK_LAB_LOG={shlex.quote(log_lvl)}\n"
+        f"QUACK_LAB_PACKS=/lab-packs {board_env}{auth_env}QUACK_LAB_LOG={shlex.quote(log_lvl)}\n"
         'BIN=$(cargo test --locked -p quack --test quack_voice_closed_loop_eval '
         '--no-default-features --features fbdev,gpu,qa,webrtc-system --no-run 2>&1 '
         '| tee /lab-out/build.log | sed -n "s/.*Executable.*(\\(.*\\))/\\1/p" | tail -1)\n'
@@ -1322,15 +1364,29 @@ def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str
     )
     env = {**os.environ, "QUACK_CARGO_EXTRA_MOUNTS": ",".join(mounts)}
     model = dict(xai_grok="grok-voice-latest", openai_codex="gpt-live-1.2-codex").get(provider)
-    with D["only_conversation"](auth_state, model) if model else contextlib.nullcontext():
-        subprocess.run(
-            [str(ROOT / "tools/quack-cargo.sh"), "exec", inner],
-            cwd=ROOT,
-            env=env,
-            stdout=sys.stderr,
-            check=True,
-        )
-    return grade_run(spec_path, fixtures_dir, out_dir, asr_dir, provider=provider, redact=redact)
+    try:
+        with D["only_conversation"](auth_state, model) if model else contextlib.nullcontext():
+            subprocess.run(
+                [str(ROOT / "tools/quack-cargo.sh"), "exec", inner],
+                cwd=ROOT, env=env, stdout=sys.stderr, check=True,
+            )
+        rec_path = out_dir / "record.json"
+        effective_bmeta = board_meta
+        if rec_path.is_file():
+            rec_obj = json.loads(rec_path.read_text(encoding="utf-8"))
+            if isinstance(rec_obj, list):
+                rec_obj = dict(schema_version=2, synthetic_lab=True, redacted=bool(redact), provider=provider, board_meta=board_meta, records=rec_obj)
+            elif isinstance(rec_obj, dict):
+                if isinstance(rec_obj.get("board_meta"), dict):
+                    effective_bmeta = rec_obj["board_meta"]
+                else:
+                    rec_obj["board_meta"] = board_meta
+                rec_obj.setdefault("synthetic_lab", True)
+                rec_obj["redacted"] = (redact is not False) or (rec_obj.get("redacted") is not False)
+            rec_path.write_text(json.dumps(rec_obj, ensure_ascii=False), encoding="utf-8")
+        return grade_run(spec_path, fixtures_dir, out_dir, asr_dir, provider=provider, redact=redact, board_meta=effective_bmeta)
+    finally:
+        FORENSICS["cleanup_all_raw_forensics"](out_dir)
 
 
 def self_test() -> dict:
@@ -1499,6 +1555,18 @@ def self_test() -> dict:
     tc.assertEqual(res_int["steps"][1]["interrupt_ms"], 650)
     tc.assertEqual(res_int["steps"][1]["response_ms"], 600)
     tc.assertIn("clunky", res_int["complaints"])
+    tc.assertFalse(res_int["steps"][1]["post_interruption_recovery"]["recovered_cleanly"])
+    tc.assertFalse(res_int["steps"][1]["post_interruption_recovery"]["cutoff_ok"])
+    fast_int = json.loads(json.dumps(slow_int))
+    fast_int["events"][4]["ms"] = 5280
+    res_fast_int = grade_scene(int_spec, fast_int, None, None)
+    tc.assertEqual(res_fast_int["status"], "pass")
+    tc.assertTrue(res_fast_int["steps"][1]["post_interruption_recovery"]["recovered_cleanly"])
+    dropped_int = json.loads(json.dumps(fast_int))
+    dropped_int["events"].append(dict(ms=5400, kind="wakes", value=2))
+    res_drop_int = grade_scene(int_spec, dropped_int, None, None)
+    tc.assertFalse(res_drop_int["steps"][1]["post_interruption_recovery"]["context_preserved"])
+    tc.assertFalse(res_drop_int["steps"][1]["post_interruption_recovery"]["recovered_cleanly"])
 
     # Complaint 5b: false wake in loud kitchen chatter
     fw_spec = next(s for s in spec["scenes"] if s["id"] == "false-wake-kitchen")
@@ -1649,18 +1717,23 @@ def self_test() -> dict:
     pic_not_started["traces"][0]["tools"][0].update(ok=False, status="error", error_code="canvas.conflicting_picture_request")
     tc.assertIn("wrong_canvas_tier", grade_scene(pic_spec, pic_not_started, None, None)["issues"])
 
-    # Compare gate: blocks lost scenes, missing scenes, empty candidates, missing ASR, and hard UX regressions
+    # Compare gate: blocks lost scenes, missing scenes, empty candidates, missing ASR/board, and hard UX regressions
     base_rep = dict(
         provider="openai_codex", spec_sha256="a", manifest_sha256="b", grader_sha256="c", asr_sha256="d",
+        board="thinksmart-view", board_preset="living_room_75pct", board_profile_sha256="p1", board_htf_sha256="h1",
         passed=1, total=1, response_ms=dict(p50=1000, p95=1500), interrupt_ms=dict(p50=250, p95=300),
         scenes=[dict(scene="cow-he", status="pass", issues=[])],
     )
     good_cand = dict(
         provider="xai_grok", spec_sha256="a", manifest_sha256="b", grader_sha256="c", asr_sha256="d",
+        board="thinksmart-view", board_preset="living_room_75pct", board_profile_sha256="p1", board_htf_sha256="h1",
         passed=1, total=1, response_ms=dict(p50=800, p95=1200), interrupt_ms=dict(p50=240, p95=280),
         scenes=[dict(scene="cow-he", status="pass", issues=[])],
     )
     tc.assertEqual(compare_runs(base_rep, good_cand)["status"], "pass")
+    tc.assertIn("mismatch:board_profile_sha256", compare_runs(base_rep, dict(good_cand, board_profile_sha256="p2"))["blockers"])
+    tc.assertIn("mismatch:board_htf_sha256", compare_runs(base_rep, dict(good_cand, board_htf_sha256=None))["blockers"])
+    tc.assertEqual(compare_runs(base_rep, dict(good_cand, board_profile_sha256="p2", board_htf_sha256=None), allow_spec_diff=True)["status"], "pass")
     bad_cand = json.loads(json.dumps(good_cand))
     bad_cand["scenes"][0] = dict(scene="cow-he", status="fail", issues=["sound_withdrawn"])
     cmp_bad = compare_runs(base_rep, bad_cand)
@@ -1736,6 +1809,7 @@ def self_test() -> dict:
         fake_cargo.write_text(
             "#!/bin/sh\n"
             f"printf '%s\\n' {shlex.quote(chatter)}\n"
+            f"printf '%s\\n' \"$QUACK_CARGO_EXTRA_MOUNTS\" > {shlex.quote(str(fake_out / 'mounts.txt'))}\n"
             f"cat > {shlex.quote(str(fake_out / 'record.json'))} <<'EOF'\n"
             f"{json.dumps([clean_cow_rec], ensure_ascii=False)}\n"
             "EOF\n",
@@ -1743,6 +1817,14 @@ def self_test() -> dict:
         )
         fake_cargo.chmod(0o755)
 
+        # Copied/alt board profile living INSIDE fake_repo/os/boards/ whose JSON still says "board": "qemu-virt"
+        # must mount that exact file at /board-profile/alt.json and bind its own SHA-256 (never QUACK_BOARD=qemu-virt).
+        alt_dir = fake_repo / "os" / "boards" / "thinksmart-view"
+        alt_dir.mkdir(parents=True)
+        alt_prof = alt_dir / "alt.json"
+        alt_data = json.loads((ROOT / "os" / "boards" / "qemu-virt" / "acoustic-profile.json").read_text(encoding="utf-8"))
+        alt_data["presets"]["linear_clean"]["coupling_db"] = -9.25
+        alt_prof.write_text(json.dumps(alt_data), encoding="utf-8")
         driver = (
             "import importlib.util, sys\n"
             "from pathlib import Path\n"
@@ -1754,25 +1836,67 @@ def self_test() -> dict:
             "    sys.argv[1], '--run', '--json', '--provider', 'stand_in',\n"
             "    '--spec', sys.argv[3], '--fixtures', sys.argv[4],\n"
             "    '--out', sys.argv[5], '--packs-dir', sys.argv[6],\n"
-            "    '--scene', 'cow-he', '--parallel', '1',\n"
+            "    '--board-profile', sys.argv[7], '--scene', 'cow-he', '--parallel', '1',\n"
             "]\n"
             "raise SystemExit(mod.main())\n"
         )
         probe = subprocess.run(
             [sys.executable, "-c", driver, str(Path(__file__).resolve()),
              str(fake_repo), str(mini_spec_path), str(fake_fixtures),
-             str(fake_out), str(fake_packs)],
+             str(fake_out), str(fake_packs), str(alt_prof)],
             capture_output=True, text=True, check=True, timeout=30,
         )
         parsed_probe = json.loads(probe.stdout)
         tc.assertEqual(parsed_probe["status"], "pass")
-        tc.assertEqual(parsed_probe["passed"], 1)
-        tc.assertEqual(parsed_probe["total"], 1)
+        tc.assertEqual(parsed_probe["board_profile_sha256"], sha256_file(alt_prof))
+        tc.assertNotEqual(parsed_probe["board_profile_sha256"], sha256_file(ROOT / "os/boards/qemu-virt/acoustic-profile.json"))
+        tc.assertIn(":/board-profile:ro", (fake_out / "mounts.txt").read_text(encoding="utf-8"))
+        tc.assertEqual(json.loads((fake_fixtures / "plan.json").read_text(encoding="utf-8"))["board"], "/board-profile/alt.json")
         tc.assertIn(chatter, probe.stderr)
         tc.assertNotIn(chatter, probe.stdout)
+        tc.assertFalse((fake_out / "failures" / "cow-he").exists())
+
+        FORENSICS["run_forensics_selftest"](ROOT)
+        int_spec = next(s for s in spec["scenes"] if s["id"] == "interrupt-en")
+        miss_int = dict(scene="interrupt-en", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=300,
+                        said=[dict(id="story", from_ms=1000, until_ms=2000, waited_in_vain=False)], events=[])
+        tc.assertFalse(grade_scene(int_spec, miss_int, None, None)["steps"][1]["post_interruption_recovery"]["recovered_cleanly"])
+        # Standalone grade_run on legacy list leaves board_meta unbound (never stamps today's digests!),
+        # and compare_runs(legacy, new) fires missing:board* unless --allow-spec-diff.
+        for label, payload in (
+            ("unprov", [dict(clean_cow_rec, events=[])]),
+            ("redacted", dict(schema_version=2, synthetic_lab=True, redacted=True, records=[dict(clean_cow_rec, events=[])])),
+            ("missing_redact_key", dict(schema_version=2, synthetic_lab=True, records=[dict(clean_cow_rec, events=[])])),
+        ):
+            d_out = tmp_root / label
+            d_out.mkdir()
+            (d_out / "record.json").write_text(json.dumps(payload), encoding="utf-8")
+            (d_out / ".raw-cow-he.room_mix.wav").write_bytes(b"leak")
+            g_res = grade_run(mini_spec_path, fake_fixtures, d_out, None)
+            tc.assertEqual(g_res["status"], "fail")
+            tc.assertIsNone(g_res["board"])
+            tc.assertIsNone(g_res["board_profile_sha256"])
+            tc.assertFalse((d_out / "failures" / "cow-he").exists())
+            tc.assertFalse((d_out / ".raw-cow-he.room_mix.wav").exists())
+            if label == "missing_redact_key":
+                tc.assertTrue(g_res["redacted"], "missing redacted key in v2 record must fail closed")
+        legacy_cmp = compare_runs(
+            dict(parsed_probe, asr_sha256="d", board=None, board_preset=None, board_profile_sha256=None, board_htf_sha256=None),
+            dict(parsed_probe, asr_sha256="d"),
+        )
+        tc.assertEqual(legacy_cmp["status"], "fail")
+        tc.assertIn("missing:board_profile_sha256", legacy_cmp["blockers"])
+        tc.assertEqual(
+            compare_runs(
+                dict(parsed_probe, asr_sha256="d", board=None, board_preset=None, board_profile_sha256=None, board_htf_sha256=None),
+                dict(parsed_probe, asr_sha256="d"),
+                allow_spec_diff=True,
+            )["status"],
+            "pass",
+        )
 
     return dict(suite="quack-lab-eval-selftest", status="pass", scenes_in_spec=len(spec["scenes"]),
-                voices_in_spec=len(spec["voices"]), checks=23)
+                voices_in_spec=len(spec["voices"]), checks=35)
 
 
 def main() -> int:
@@ -1799,6 +1923,9 @@ def main() -> int:
     ap.add_argument("--voxcpm-cache", type=Path, default=DEFAULT_VOXCPM_CACHE)
     ap.add_argument("--hf-home", type=Path, default=DEFAULT_HF_HOME)
     ap.add_argument("--scene", action="append", help="Restrict --run to specific scene ID(s)")
+    ap.add_argument("--board", help="Board acoustic profile under os/boards/<board>/ or path to acoustic-profile.json")
+    ap.add_argument("--board-profile", type=Path, default=None, help="Explicit path to acoustic-profile.json (mounted read-only into container)")
+    ap.add_argument("--board-preset", help="Optional named preset inside acoustic-profile.json")
     ap.add_argument("--parallel", type=int, default=2, help="Parallel scenes for stand_in (live forces 1)")
     ap.add_argument("--redact-holdout", action="store_true", help="Redact phrases/transcripts/voices for private holdout")
     ap.add_argument("--allow-holdout-live", action="store_true",
@@ -1824,7 +1951,8 @@ def main() -> int:
         res = run_lab(args.spec, args.fixtures, args.out, provider=args.provider,
                       packs_dir=args.packs_dir, auth_state=args.auth_state, asr_dir=args.asr_dir,
                       scene_filter=args.scene, parallel=args.parallel, redact=args.redact_holdout,
-                      allow_holdout_live=args.allow_holdout_live)
+                      allow_holdout_live=args.allow_holdout_live,
+                      board=args.board, board_preset=args.board_preset, board_profile=args.board_profile)
     elif args.grade:
         if not args.fixtures or not args.out:
             ap.error("--grade requires --fixtures and --out")

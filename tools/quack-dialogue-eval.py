@@ -109,6 +109,133 @@ def summarize_failures(records):
                 by_bucket[name] += 1
                 break
     return dict(by_bucket=by_bucket, by_issue=dict(sorted(by_issue.items())))
+
+
+def summarize_interruption_recovery(records, spec):
+    """IHBench-style post-interruption recovery scoring across interrupted -> follow-up turn pairs.
+
+    After barge-in on an `interrupted` turn, verifies that BOTH the interrupted turn and the
+    subsequent spoken request in the same scene complete cleanly without repeating the interrupted
+    turn, emitting duplicate/stale completions or side-effects, or losing conversational context.
+    Missing expected follow-up turns in evaluated scenes count as failures in the denominator.
+    """
+    by_scene: dict[str, list[dict]] = {}
+    for row in records:
+        by_scene.setdefault(row.get("scene", ""), []).append(row)
+
+    cases_out = []
+    recovery_latencies = []
+    prev_stale_codes = frozenset((
+        "extra_completion", "repeated_tool", "continued_after_interrupt",
+        "late_audio_after_interrupt", "unexpected_speech",
+    ))
+    cur_stale_codes = frozenset((
+        "extra_completion", "repeated_tool", "response_before_input_finished",
+        "unexpected_interrupt", "wrong_tool_sequence", "unexpected_speech",
+        "wrong_spoken_content", "wrong_final_music_state",
+    ))
+
+    for scene, turns in catalogue(spec):
+        if scene not in by_scene:
+            continue
+        rows = by_scene[scene]
+        rows_by_id = {r.get("id"): r for r in rows}
+        for idx in range(1, len(turns)):
+            prev_case, prev_lang, _ = turns[idx - 1]
+            cur_case, cur_lang, _ = turns[idx]
+            if prev_case.get("reply") != "interrupted":
+                continue
+            prev_row = rows_by_id.get(prev_case["id"])
+            cur_row = rows_by_id.get(cur_case["id"])
+            prev_codes = (
+                (set(prev_row.get("issues") or ()) | set(prev_row.get("projected_issues") or ()))
+                if prev_row else {"missing_turn"}
+            )
+            cur_codes = (
+                (set(cur_row.get("issues") or ()) | set(cur_row.get("projected_issues") or ()))
+                if cur_row else {"missing_turn"}
+            )
+            interrupt_ok = bool(
+                prev_row
+                and prev_row.get("status") in ("passed", "failed")
+                and "missed_interrupt" not in prev_codes
+                and prev_row.get("interrupt_delay_ms") is not None
+            )
+            # Check BOTH the interrupted turn (for extra_completion / late bleed) AND the recovery
+            # turn + any later turns in the same scene for stale/wrong side-effects.
+            later_bleed = False
+            if cur_row is not None:
+                cur_pos = next((i for i, r in enumerate(rows) if r is cur_row), len(rows))
+                for later in rows[cur_pos + 1 :]:
+                    l_codes = set(later.get("issues") or ()) | set(later.get("projected_issues") or ())
+                    if l_codes & cur_stale_codes:
+                        later_bleed = True
+                        break
+            prev_bleed = bool(prev_codes & prev_stale_codes)
+            cur_bleed = bool(cur_codes & cur_stale_codes)
+            no_repeat_or_stale = bool(
+                prev_row
+                and cur_row
+                and prev_row.get("status") in ("passed", "failed")
+                and cur_row.get("status") in ("passed", "failed")
+                and not prev_bleed
+                and not cur_bleed
+                and not later_bleed
+            )
+            behavior_ok = bool(
+                cur_row
+                and cur_row.get("status") in ("passed", "failed")
+                and not (cur_codes - COMPLAINTS["slow"])
+            )
+            recovered_cleanly = bool(
+                interrupt_ok and no_repeat_or_stale and cur_row is not None and cur_row.get("status") == "passed"
+            )
+            behavior_recovered = bool(interrupt_ok and no_repeat_or_stale and behavior_ok)
+            reasons = []
+            if prev_row is None:
+                reasons.append("missing_interrupt_turn")
+            elif not interrupt_ok:
+                reasons.append("interrupt_missed")
+            if cur_row is None:
+                reasons.append("missing_recovery_turn")
+            if prev_bleed or cur_bleed or later_bleed:
+                reasons.append("duplicate_or_stale_completion")
+            if cur_row is not None and not behavior_ok:
+                if cur_row.get("status") not in ("passed", "failed"):
+                    reasons.append(f"turn_{cur_row.get('status')}")
+                else:
+                    reasons.append("context_lost_or_incomplete")
+            elif cur_row is not None and (cur_codes & COMPLAINTS["slow"]):
+                reasons.append("slow_recovery")
+            resp_ms = cur_row.get("projected_response_ms") if cur_row else None
+            if resp_ms is not None and behavior_recovered:
+                recovery_latencies.append(resp_ms)
+            cases_out.append(dict(
+                scene=scene,
+                lang=cur_lang or prev_lang,
+                interrupt_turn=prev_case["id"],
+                recovery_turn=cur_case["id"],
+                interrupt_ok=interrupt_ok,
+                no_repeat_or_stale=no_repeat_or_stale,
+                behavior_recovered=behavior_recovered,
+                recovered_cleanly=recovered_cleanly,
+                recovery_response_ms=resp_ms,
+                failure_reasons=reasons,
+            ))
+    n = len(cases_out)
+    clean_cnt = sum(1 for c in cases_out if c["recovered_cleanly"])
+    beh_cnt = sum(1 for c in cases_out if c["behavior_recovered"])
+    return dict(
+        attempted=n,
+        clean_interrupts=sum(1 for c in cases_out if c["interrupt_ok"]),
+        no_repeat_or_stale=sum(1 for c in cases_out if c["no_repeat_or_stale"]),
+        recovered_cleanly=clean_cnt,
+        behavior_recovered=beh_cnt,
+        recovery_rate=round(clean_cnt / n, 4) if n else None,
+        behavior_recovery_rate=round(beh_cnt / n, 4) if n else None,
+        recovery_response_ms=stats(recovery_latencies),
+        cases=cases_out,
+    )
 # What a voice change may claim. `compound` is any failure in a two-part request. `maintenance` claims nothing.
 VOICE_TARGETS = (*COMPLAINTS, "compound", "maintenance")
 SOUND_INTRO_REASONS = frozenset((
@@ -915,6 +1042,37 @@ def self_test():
     check.assertEqual(mixed_summary["by_issue"]["model_phrase_mismatch"], 1)
     check.assertEqual(mixed_summary["by_issue"]["no_speech"], 1)
     check.assertEqual(mixed_summary["by_issue"]["spoken_target_unverified"], 1)
+    # IHBench post-interruption recovery scoring: positive + negative controls on overlap-* scenes.
+    int_spec = json.loads(INTERACTIONS.read_bytes())
+    clean_cut = dict(scene="overlap-en", id="long_answer", lang="en", status="passed",
+                     issues=[], projected_issues=[], interrupt_delay_ms=300)
+    clean_rec = dict(scene="overlap-en", id="cut_in", lang="en", status="passed",
+                     issues=[], projected_issues=[], projected_response_ms=720)
+    ih_ok = summarize_interruption_recovery([clean_cut, clean_rec], int_spec)
+    check.assertEqual((ih_ok["attempted"], ih_ok["recovered_cleanly"], ih_ok["recovery_rate"]), (1, 1, 1.0))
+    ih_miss = summarize_interruption_recovery(
+        [dict(clean_cut, status="failed", issues=["missed_interrupt"], interrupt_delay_ms=None), clean_rec], int_spec
+    )
+    check.assertEqual((ih_miss["clean_interrupts"], ih_miss["recovered_cleanly"], ih_miss["recovery_rate"]), (0, 0, 0.0))
+    ih_dup = summarize_interruption_recovery(
+        [clean_cut, dict(clean_rec, status="failed", issues=["extra_completion"], projected_issues=["extra_completion"])], int_spec
+    )
+    check.assertEqual((ih_dup["no_repeat_or_stale"], ih_dup["recovered_cleanly"]), (0, 0))
+    check.assertIn("duplicate_or_stale_completion", ih_dup["cases"][0]["failure_reasons"])
+    ih_lost = summarize_interruption_recovery(
+        [clean_cut, dict(clean_rec, status="failed", issues=["wrong_tool_sequence"], projected_issues=["wrong_tool_sequence"])], int_spec
+    )
+    check.assertEqual((ih_lost["behavior_recovered"], ih_lost["recovered_cleanly"], ih_lost["no_repeat_or_stale"]), (0, 0, 0))
+    check.assertIn("context_lost_or_incomplete", ih_lost["cases"][0]["failure_reasons"])
+    # Interrupted turn stale bleed (extra_completion on prev_row) and missing recovery turn MUST fail.
+    ih_prev_bleed = summarize_interruption_recovery(
+        [dict(clean_cut, status="failed", issues=["extra_completion"], projected_issues=["extra_completion"]), clean_rec], int_spec
+    )
+    check.assertEqual((ih_prev_bleed["no_repeat_or_stale"], ih_prev_bleed["recovered_cleanly"]), (0, 0))
+    check.assertIn("duplicate_or_stale_completion", ih_prev_bleed["cases"][0]["failure_reasons"])
+    ih_missing_rec = summarize_interruption_recovery([clean_cut], int_spec)
+    check.assertEqual((ih_missing_rec["attempted"], ih_missing_rec["recovered_cleanly"], ih_missing_rec["recovery_rate"]), (1, 0, 0.0))
+    check.assertIn("missing_recovery_turn", ih_missing_rec["cases"][0]["failure_reasons"])
     turns, rejected = check_family(check, good)
     print(json.dumps(dict(status="pass", scenes=len(scenes), turns=len(ids), pronunciation_turns=18,
                           interaction_turns=36, choice_turns=len(choices), family_turns=turns,
@@ -1590,6 +1748,7 @@ def evaluate(args, spec):
                           projected_response_ms=stats(row.get("projected_response_ms") for row in records),
                           response_ms=stats(row.get("response_ms") for row in records),
                           failure_summary=summarize_failures(records),
+                          interruption_recovery=summarize_interruption_recovery(records, spec),
                           turns=records), ensure_ascii=True))
     return int(status == "fail" or args.family and status != "pass")
 
