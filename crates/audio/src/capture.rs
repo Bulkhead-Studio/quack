@@ -1039,27 +1039,16 @@ fn capture_loop(
                 // 2. Per-mic 16 kHz playback-gated AEC3 sharing one AecRefBus (0% CPU when idle).
                 let (aec_active, aec_erle_db) = if let Some((aec_l, aec_r_opt, bus)) = cfg.aec.as_mut() {
                     if let Some(aec_r) = aec_r_opt.as_mut() {
-                        let active = Aec3::process_stereo_if_active(
-                            aec_l,
-                            aec_r,
-                            &mut frame_l,
-                            &mut frame_r,
-                            bus,
-                        )?;
-                        let erle = if active {
-                            Aec3::combine_erle_db(aec_l.erle_db(), aec_r.erle_db())
-                        } else {
-                            None
-                        };
+                        let active = Aec3::process_stereo_if_active(aec_l, aec_r, &mut frame_l, &mut frame_r, bus)?;
+                        let erle = active.then(|| Aec3::combine_erle_db(aec_l.erle_db(), aec_r.erle_db())).flatten();
+                        stats.record_aec_shadow(crate::stats::AecShadowStats::combine(aec_l.shadow_stats(), aec_r.shadow_stats()));
                         (active, erle)
                     } else {
                         let active = aec_l.process_if_active(&mut frame_l, bus)?;
-                        let erle = if active { aec_l.erle_db() } else { None };
-                        (active, erle)
+                        stats.record_aec_shadow(aec_l.shadow_stats());
+                        (active, if active { aec_l.erle_db() } else { None })
                     }
-                } else {
-                    (false, None)
-                };
+                } else { (false, None) };
                 shared.observe_echo(aec_active, aec_erle_db);
 
                 // 3. Unified 16 kHz STFT spatial front-end (GCC-PHAT + VAD-frozen MVDR + CDR).
@@ -1127,10 +1116,9 @@ fn capture_loop(
                 }
                 let (aec_active, aec_erle_db) = if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
                     let active = aec_l.process_if_active(&mut samples, bus)?;
+                    stats.record_aec_shadow(aec_l.shadow_stats());
                     (active, if active { aec_l.erle_db() } else { None })
-                } else {
-                    (false, None)
-                };
+                } else { (false, None) };
                 shared.observe_echo(aec_active, aec_erle_db);
                 if let Some(dc) = mono_dc.as_mut() {
                     for s in &mut samples {

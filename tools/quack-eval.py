@@ -1404,7 +1404,7 @@ OFFLINE_DUPLEX_COUNTS = {
 OFFLINE_INTERRUPTIONS = 78  # Every echo phase from 22 to 60, in a quiet room and over kitchen noise.
 # First interrupting word to silence, and how often the person is talked over. Repeated runs of the
 # household's build give a [best, worst] range. The worst caps a canary. It never moves this finish line.
-INTERRUPTION_DONE = {"p95_ms": 400.0, "missed": 0}
+INTERRUPTION_DONE = {"p95_ms": 280.0, "missed": 0}
 HOUSEHOLD_DONE = {key: [limit, limit] for key, limit in INTERRUPTION_DONE.items()}
 
 
@@ -5706,10 +5706,10 @@ def run_verdict_selftest(as_json: bool = False) -> int:
 
         slow, quick = {"p95_ms": [520., 580.], "missed": [1, 2]}, {"p95_ms": [100., 100.], "missed": [0, 0]}
         for ms, missed, household, expected, better in (
-                (400., 0, HOUSEHOLD_DONE, "pass", False), (420., 0, HOUSEHOLD_DONE, "fail", False),
-                (390., 0, quick, "pass", False), (580., 2, slow, "known", False), (500., 1, slow, "known", False),
+                (280., 0, HOUSEHOLD_DONE, "pass", False), (300., 0, HOUSEHOLD_DONE, "fail", False),
+                (270., 0, quick, "pass", False), (580., 2, slow, "known", False), (500., 1, slow, "known", False),
                 (480., 1, slow, "known", True), (580., 0, slow, "known", True), (600., 0, slow, "fail", False),
-                (390., 3, slow, "fail", False), (390., 0, slow, "pass", True)):
+                (270., 3, slow, "fail", False), (270., 0, slow, "pass", True)):
             path.write_text(json.dumps(dict(card, **interrupted(ms, missed))))
             observed = judge(household)
             if ((observed.status, observed.fixed) != (expected, ["interruptions"] if better else [])

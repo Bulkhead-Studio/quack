@@ -6,6 +6,33 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+/// Lightweight zero-allocation telemetry snapshot from the linear AEC3 double-talk shadow filter.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AecShadowStats {
+    pub rescue_blocks: u64,
+    pub path_resets: u64,
+    pub base_delay_ms: Option<f64>,
+    pub running_erle_db: Option<f64>,
+}
+
+impl AecShadowStats {
+    /// Combines stereo left/right shadow counters without allocation.
+    pub(crate) fn combine(l: Self, r: Self) -> Self {
+        let erle = match (l.running_erle_db, r.running_erle_db) {
+            (Some(a), Some(b)) => Some((a + b) * 0.5),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            rescue_blocks: l.rescue_blocks.saturating_add(r.rescue_blocks),
+            path_resets: l.path_resets.saturating_add(r.path_resets),
+            base_delay_ms: l.base_delay_ms.or(r.base_delay_ms),
+            running_erle_db: erle,
+        }
+    }
+}
+
 /// A snapshot of the audio counters ([`crate::Audio::stats`]).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Stats {
@@ -32,6 +59,14 @@ pub struct Stats {
     pub capture_audio_s: f64,
     /// Seconds of audio written to the playback pcm.
     pub playback_audio_s: f64,
+    /// Cumulative 8 ms blocks rescued from AEC3 double-talk suppression by the linear shadow.
+    pub aec_shadow_rescue_blocks: u64,
+    /// Cumulative echo-path resets / delay re-acquisitions detected by the linear shadow.
+    pub aec_shadow_path_resets: u64,
+    /// Current linear shadow delay anchor in milliseconds (`None` until locked).
+    pub aec_shadow_delay_ms: Option<f64>,
+    /// Current linear shadow running ERLE in dB (`None` before convergence).
+    pub aec_shadow_erle_db: Option<f64>,
 }
 
 /// f64 stored in an AtomicU64.
@@ -61,6 +96,12 @@ pub(crate) struct StatsShared {
     pub queued_ms: AtomicF64,
     pub pcm_open: AtomicBool,
     pub playback_audio_s: AtomicF64,
+    pub aec_shadow_rescue_blocks: AtomicU64,
+    pub aec_shadow_path_resets: AtomicU64,
+    /// NaN = unknown.
+    pub aec_shadow_delay_ms: AtomicF64,
+    /// NaN = unknown.
+    pub aec_shadow_erle_db: AtomicF64,
     pub started: Instant,
 }
 
@@ -79,14 +120,34 @@ impl StatsShared {
             queued_ms: AtomicF64::default(),
             pcm_open: AtomicBool::new(false),
             playback_audio_s: AtomicF64::default(),
+            aec_shadow_rescue_blocks: AtomicU64::new(0),
+            aec_shadow_path_resets: AtomicU64::new(0),
+            aec_shadow_delay_ms: AtomicF64::default(),
+            aec_shadow_erle_db: AtomicF64::default(),
             started: Instant::now(),
         };
         s.queued_ms.set(f64::NAN);
+        s.aec_shadow_delay_ms.set(f64::NAN);
+        s.aec_shadow_erle_db.set(f64::NAN);
         s
+    }
+
+    /// Lock-free, zero-allocation real-time update of AEC3 linear shadow counters.
+    pub(crate) fn record_aec_shadow(&self, sh: AecShadowStats) {
+        self.aec_shadow_rescue_blocks
+            .store(sh.rescue_blocks, Ordering::Relaxed);
+        self.aec_shadow_path_resets
+            .store(sh.path_resets, Ordering::Relaxed);
+        self.aec_shadow_delay_ms
+            .set(sh.base_delay_ms.unwrap_or(f64::NAN));
+        self.aec_shadow_erle_db
+            .set(sh.running_erle_db.unwrap_or(f64::NAN));
     }
 
     pub fn snapshot(&self) -> Stats {
         let q = self.queued_ms.get();
+        let sh_delay = self.aec_shadow_delay_ms.get();
+        let sh_erle = self.aec_shadow_erle_db.get();
         let frames = self.capture_frames.load(Ordering::Relaxed);
         Stats {
             underruns: self.underruns.load(Ordering::Relaxed),
@@ -103,6 +164,10 @@ impl StatsShared {
             uptime_s: self.started.elapsed().as_secs_f64(),
             capture_audio_s: frames as f64 * crate::FRAME_MS as f64 / 1000.0,
             playback_audio_s: self.playback_audio_s.get(),
+            aec_shadow_rescue_blocks: self.aec_shadow_rescue_blocks.load(Ordering::Relaxed),
+            aec_shadow_path_resets: self.aec_shadow_path_resets.load(Ordering::Relaxed),
+            aec_shadow_delay_ms: sh_delay.is_finite().then_some(sh_delay),
+            aec_shadow_erle_db: sh_erle.is_finite().then_some(sh_erle),
         }
     }
 }

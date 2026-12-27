@@ -16,10 +16,7 @@
     "proofs_at": "e095cf08a796",
     "interruptions": { "p95_ms": [420, 480], "missed": [0, 2] },
     "known_failures": {},
-    "lab_standin_known_failures": {
-      "interrupt-en": "clunky",
-      "wake-over-music-he": "clunky"
-    }
+    "lab_standin_known_failures": {}
   },
   "hard_invariants": {
     "hw_nonzero_samples": 0,

@@ -298,9 +298,8 @@ impl AecRefBus {
         }
     }
 
-    /// Pops one 10 ms (160-sample) far-end reference frame for AEC3, filling zeros if the
-    /// queue momentarily drains during the reverb tail. Returns the current delay estimate (ms),
-    /// adjusted for any extra period buffered in the reference queue.
+    /// Pops one 10 ms (160-sample) far-end frame (zero-filled on drain) and returns delay (ms).
+    // WHY: consumed by Aec3 only when `webrtc` or `webrtc-system` feature is enabled.
     #[allow(dead_code)]
     pub fn pop_render_frame(&self, dst: &mut [f32; AEC_FRAME_SAMPLES]) -> u16 {
         let mut q = crate::lock(&self.queue);
@@ -325,6 +324,8 @@ impl AecRefBus {
 mod imp {
     use super::{AEC_FRAME_SAMPLES, AecRefBus, AecStats, CAPTURE_RATE, TAIL_FRAMES_10MS};
     use crate::Error;
+    use crate::aec_shadow::AecDoubleTalkShadow;
+    use crate::stats::AecShadowStats;
     use webrtc_audio_processing::Processor;
     use webrtc_audio_processing::config::{
         AdaptiveDigital, Config, EchoCanceller, GainController, GainController2,
@@ -473,6 +474,7 @@ mod imp {
         cold_cap_prev: [f32; AEC_FRAME_SAMPLES],
         cold_leak_hold_10ms: u8,
         has_active_render: bool,
+        shadow: AecDoubleTalkShadow,
     }
 
     impl Aec3 {
@@ -518,6 +520,7 @@ mod imp {
                 cold_cap_prev: [0.0; AEC_FRAME_SAMPLES],
                 cold_leak_hold_10ms: 0,
                 has_active_render: false,
+                shadow: AecDoubleTalkShadow::new(),
             })
         }
 
@@ -532,6 +535,7 @@ mod imp {
             self.cold_cap_prev.fill(0.0);
             self.cold_leak_hold_10ms = 0;
             self.has_active_render = false;
+            self.shadow.reset();
             Ok(())
         }
 
@@ -554,9 +558,9 @@ mod imp {
         /// Suppresses un-cancelled speaker echo leaks when WebRTC AEC3's `DominantNearendDetection`
         /// false-triggers during cold initial phase (`COLD_LEAK_CORR_THRESH = 0.64`) or after a
         /// sudden +20 dB post-ducking TTS onset (`WARM_LEAK_CORR_THRESH = 0.72`).
-        fn suppress_cold_unconverged_echo_leak(&mut self) {
+        fn suppress_cold_unconverged_echo_leak(&mut self) -> bool {
             if self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
-                return;
+                return false;
             }
             let corr_thresh = if self.converged {
                 WARM_LEAK_CORR_THRESH
@@ -629,10 +633,13 @@ mod imp {
                 for s in &mut self.cap_frame {
                     *s *= COLD_LEAK_ATTENUATION;
                 }
+                return true;
             }
+            false
         }
 
         fn finish_cold_burst_on_silence(&mut self) -> Result<(), Error> {
+            self.shadow.on_playback_idle();
             if self.converged || self.burst_active_frames == 0 {
                 return Ok(());
             }
@@ -736,10 +743,12 @@ mod imp {
             for (f, &s) in self.cap_frame.iter_mut().zip(cap_chunk.iter()) {
                 *f = s as f32 / 32768.0;
             }
+            let raw_cap = self.cap_frame;
             self.p
                 .process_capture_frame([self.cap_frame.as_mut_slice()])
                 .map_err(|e| Error::Device(format!("webrtc aec3 capture: {e}")))?;
-            self.suppress_cold_unconverged_echo_leak();
+            let leak_suppressed = self.suppress_cold_unconverged_echo_leak();
+            self.shadow.process_10ms(&self.ref_frame, &raw_cap, &mut self.cap_frame, stream_delay_ms, leak_suppressed);
             for (s, &f) in cap_chunk.iter_mut().zip(self.cap_frame.iter()) {
                 *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
             }
@@ -849,29 +858,8 @@ mod imp {
                     self.finish_cold_burst_on_silence()?;
                     continue;
                 }
-                self.maybe_update_stream_delay(stream_delay_ms);
-                for (f, &s) in self.ref_frame.iter_mut().zip(far_chunk.iter()) {
-                    *f = s as f32 / 32768.0;
-                }
-                self.gate_cold_leading_render_noise();
-                self.push_cold_far_hist();
-                self.p
-                    .analyze_render_frame([self.ref_frame.as_slice()])
-                    .map_err(|e| Error::Device(format!("webrtc aec3 render: {e}")))?;
-                if self.ref_frame.iter().any(|&s| s != 0.0) {
-                    self.has_active_render = true;
-                }
-                for (f, &s) in self.cap_frame.iter_mut().zip(cap_chunk.iter()) {
-                    *f = s as f32 / 32768.0;
-                }
-                self.p
-                    .process_capture_frame([self.cap_frame.as_mut_slice()])
-                    .map_err(|e| Error::Device(format!("webrtc aec3 capture: {e}")))?;
-                self.suppress_cold_unconverged_echo_leak();
-                for (s, &f) in cap_chunk.iter_mut().zip(self.cap_frame.iter()) {
-                    *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
-                }
-                self.track_cold_burst_frame()?;
+                let ref_frame = std::array::from_fn(|i| far_chunk[i] as f32 / 32768.0);
+                self.process_10ms_ref(&ref_frame, cap_chunk, stream_delay_ms)?;
             }
             Ok(())
         }
@@ -916,6 +904,11 @@ mod imp {
                 (None, Some(r)) => Some(r),
                 (None, None) => None,
             }
+        }
+
+        /// Zero-allocation snapshot of linear double-talk shadow counters for off-RT telemetry.
+        pub fn shadow_stats(&self) -> AecShadowStats {
+            self.shadow.stats()
         }
 
         #[cfg(test)]
@@ -1109,6 +1102,10 @@ mod imp {
 
         pub fn combine_erle_db(_left: Option<f32>, _right: Option<f32>) -> Option<f32> {
             None
+        }
+
+        pub fn shadow_stats(&self) -> crate::stats::AecShadowStats {
+            crate::stats::AecShadowStats::default()
         }
     }
 }

@@ -18,6 +18,8 @@
 //! (WAV in, WAV out; tests and CI). There is no mixer-control code in this crate: the volume
 //! is a software gain on the mix, the card's controls are never touched.
 
+#[cfg(any(feature = "webrtc", feature = "webrtc-system", test))]
+mod aec_shadow;
 pub mod ambient;
 mod apm;
 mod backend;

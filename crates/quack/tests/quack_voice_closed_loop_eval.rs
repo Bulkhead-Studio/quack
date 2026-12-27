@@ -3867,40 +3867,35 @@ fn compute_percentile_summary(samples: &[f64]) -> PercentileSummary {
 fn evaluate_duplex_scorecard_gates(scorecard: &mut DuplexScorecard) {
     let mut failed = Vec::new();
     if scorecard.hw_nonzero_samples > 0 {
-        failed.push(format!(
-            "0 dB violation: hw_nonzero_samples={} (must be 0)",
-            scorecard.hw_nonzero_samples
-        ));
+        failed.push(format!("0 dB violation: hw_nonzero_samples={} (must be 0)", scorecard.hw_nonzero_samples));
     }
     if scorecard.mode == "live" {
-        let local_p95 = scorecard
-            .barge_in_local_flush_ms
-            .as_ref()
-            .and_then(|s| s.p95_ms);
+        let local_p95 = scorecard.barge_in_local_flush_ms.as_ref().and_then(|s| s.p95_ms);
         match local_p95 {
             Some(ms) if ms <= 250.0 => {}
-            Some(ms) => failed.push(format!(
-                "barge_in_local_flush_ms.p95={ms:.1}ms > 250.0ms"
-            )),
+            Some(ms) => failed.push(format!("barge_in_local_flush_ms.p95={ms:.1}ms > 250.0ms")),
             None => match scorecard.barge_in_cutoff_ms.p95_ms {
                 Some(ms) if ms <= 250.0 => {}
-                Some(ms) => failed.push(format!(
-                    "barge_in_cutoff_ms.p95={ms:.1}ms > 250.0ms"
-                )),
-                None => failed.push(
-                    "missing barge_in_local_flush_ms / barge_in_cutoff_ms samples".into(),
-                ),
+                Some(ms) => failed.push(format!("barge_in_cutoff_ms.p95={ms:.1}ms > 250.0ms")),
+                None => failed.push("missing barge_in_local_flush_ms / barge_in_cutoff_ms samples".into()),
             },
         }
-    } else if scorecard.barge_in_cutoff_ms.p95_ms.is_none() {
-        // tools/quack-eval.py compares the time with the target and with the household's build.
-        failed.push("barge_in_cutoff_ms has 0 samples".into());
+    } else {
+        match scorecard.barge_in_cutoff_ms.p95_ms {
+            Some(ms) if ms <= 280.0 => {}
+            Some(ms) => failed.push(format!("barge_in_cutoff_ms.p95={ms:.1}ms > 280.0ms")),
+            None => failed.push("barge_in_cutoff_ms has 0 samples".into()),
+        }
+        match &scorecard.interruption_sweep {
+            Some(s) if s.attempted >= 78 && s.missed == 0 => {}
+            Some(s) if s.attempted < 78 => failed.push(format!("interruption_sweep.attempted={} < 78", s.attempted)),
+            Some(s) => failed.push(format!("interruption_sweep.missed={} > 0", s.missed)),
+            None => failed.push("missing interruption_sweep in offline duplex scorecard".into()),
+        }
     }
     match scorecard.false_interrupt_retract_ms.p95_ms {
         Some(ms) if ms <= 200.0 => {}
-        Some(ms) => failed.push(format!(
-            "false_interrupt_retract_ms.p95={ms:.1}ms > 200.0ms"
-        )),
+        Some(ms) => failed.push(format!("false_interrupt_retract_ms.p95={ms:.1}ms > 200.0ms")),
         None => failed.push("false_interrupt_retract_ms has 0 samples".into()),
     }
     match scorecard.overlap_ms.max_ms {
@@ -3909,20 +3904,14 @@ fn evaluate_duplex_scorecard_gates(scorecard: &mut DuplexScorecard) {
         None => failed.push("overlap_ms has 0 samples".into()),
     }
     if scorecard.self_barge_in_count > 0 {
-        failed.push(format!(
-            "self_barge_in_count={} > 0",
-            scorecard.self_barge_in_count
-        ));
+        failed.push(format!("self_barge_in_count={} > 0", scorecard.self_barge_in_count));
     }
     if scorecard.scenarios.is_empty() {
         failed.push("scenarios must not be empty".into());
     }
     for scenario in &scorecard.scenarios {
         if !scenario.passed {
-            failed.push(format!(
-                "scenario '{}' failed: {}",
-                scenario.name, scenario.details
-            ));
+            failed.push(format!("scenario '{}' failed: {}", scenario.name, scenario.details));
         }
     }
     scorecard.gates_passed = failed.is_empty();
@@ -4919,7 +4908,7 @@ fn closed_loop_duplex_scorecard_negative_control_falsification() {
         eos_to_first_tool_ms: compute_percentile_summary(&[18.0]),
         eos_to_first_audio_ms: compute_percentile_summary(&[35.0]),
         barge_in_cutoff_ms: compute_percentile_summary(&[40.0]),
-        interruption_sweep: None,
+        interruption_sweep: Some(InterruptionSweep { attempted: 78, missed: 0, missed_at: Vec::new() }),
         barge_in_local_flush_ms: None,
         false_interrupt_retract_ms: compute_percentile_summary(&[80.0]),
         overlap_ms: compute_percentile_summary(&[0.0]),
@@ -4944,56 +4933,53 @@ fn closed_loop_duplex_scorecard_negative_control_falsification() {
     assert!(!bad_0db.gates_passed);
     assert!(bad_0db.failed_gates.iter().any(|g| g.contains("hw_nonzero_samples")));
 
-    // 2. no interruption was measured (offline)
+    // 2. offline interruption regressions (empty, p95 > 280 ms, or missed > 0)
     let mut bad_cutoff = baseline.clone();
     bad_cutoff.barge_in_cutoff_ms = compute_percentile_summary(&[]);
     evaluate_duplex_scorecard_gates(&mut bad_cutoff);
     assert!(!bad_cutoff.gates_passed);
     assert!(bad_cutoff.failed_gates.iter().any(|g| g.contains("barge_in_cutoff_ms")));
 
+    let mut bad_p95 = baseline.clone();
+    bad_p95.barge_in_cutoff_ms = compute_percentile_summary(&[281.0]);
+    evaluate_duplex_scorecard_gates(&mut bad_p95);
+    assert!(!bad_p95.gates_passed && bad_p95.failed_gates.iter().any(|g| g.contains("280.0ms")));
+
+    let mut bad_missed = baseline.clone();
+    bad_missed.interruption_sweep = Some(InterruptionSweep { attempted: 78, missed: 1, missed_at: vec!["quiet:30".into()] });
+    evaluate_duplex_scorecard_gates(&mut bad_missed);
+    assert!(!bad_missed.gates_passed && bad_missed.failed_gates.iter().any(|g| g.contains("interruption_sweep.missed")));
+    for (sweep, pat) in [(None, "missing interruption_sweep"), (Some(InterruptionSweep { attempted: 77, missed: 0, missed_at: vec![] }), "attempted")] {
+        let mut c = baseline.clone();
+        c.interruption_sweep = sweep;
+        evaluate_duplex_scorecard_gates(&mut c);
+        assert!(!c.gates_passed && c.failed_gates.iter().any(|g| g.contains(pat)));
+    }
+
     // 3. live barge_in_local_flush_ms.p95 > 250 violation
     let mut bad_live_flush = baseline.clone();
     bad_live_flush.mode = "live".into();
     bad_live_flush.barge_in_local_flush_ms = Some(compute_percentile_summary(&[262.0]));
     evaluate_duplex_scorecard_gates(&mut bad_live_flush);
-    assert!(!bad_live_flush.gates_passed);
-    assert!(
-        bad_live_flush
-            .failed_gates
-            .iter()
-            .any(|g| g.contains("barge_in_local_flush_ms"))
-    );
+    assert!(!bad_live_flush.gates_passed && bad_live_flush.failed_gates.iter().any(|g| g.contains("barge_in_local_flush_ms")));
 
     // 4. false_interrupt_retract_ms.p95 > 200 violation
     let mut bad_retract = baseline.clone();
     bad_retract.false_interrupt_retract_ms = compute_percentile_summary(&[170.0, 215.0]);
     evaluate_duplex_scorecard_gates(&mut bad_retract);
-    assert!(!bad_retract.gates_passed);
-    assert!(
-        bad_retract
-            .failed_gates
-            .iter()
-            .any(|g| g.contains("false_interrupt_retract_ms"))
-    );
+    assert!(!bad_retract.gates_passed && bad_retract.failed_gates.iter().any(|g| g.contains("false_interrupt_retract_ms")));
 
     // 5. overlap_ms.max > 0 violation
     let mut bad_overlap = baseline.clone();
     bad_overlap.overlap_ms = compute_percentile_summary(&[0.0, 20.0]);
     evaluate_duplex_scorecard_gates(&mut bad_overlap);
-    assert!(!bad_overlap.gates_passed);
-    assert!(bad_overlap.failed_gates.iter().any(|g| g.contains("overlap_ms")));
+    assert!(!bad_overlap.gates_passed && bad_overlap.failed_gates.iter().any(|g| g.contains("overlap_ms")));
 
     // 6. self_barge_in_count > 0 violation
     let mut bad_self_barge = baseline.clone();
     bad_self_barge.self_barge_in_count = 1;
     evaluate_duplex_scorecard_gates(&mut bad_self_barge);
-    assert!(!bad_self_barge.gates_passed);
-    assert!(
-        bad_self_barge
-            .failed_gates
-            .iter()
-            .any(|g| g.contains("self_barge_in_count"))
-    );
+    assert!(!bad_self_barge.gates_passed && bad_self_barge.failed_gates.iter().any(|g| g.contains("self_barge_in_count")));
 
     // 7. failed scenario + all violations combined
     let mut bad_all = baseline;

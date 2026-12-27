@@ -534,14 +534,14 @@ impl Cov2x2 {
 }
 
 /// Precomputed radix-2 twiddle factors and bit-reversal table for zero-trig in-place FFTs.
-struct Radix2Fft<const N: usize> {
+pub(crate) struct Radix2Fft<const N: usize> {
     bit_rev: Box<[usize; N]>,
     cos_fwd: Box<[f32; N]>,
     sin_fwd: Box<[f32; N]>,
 }
 
 impl<const N: usize> Radix2Fft<N> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         assert!(N.is_power_of_two() && N >= 2);
         let mut bit_rev = Box::new([0usize; N]);
         let bits = N.trailing_zeros();
@@ -563,7 +563,7 @@ impl<const N: usize> Radix2Fft<N> {
         }
     }
 
-    fn process(&self, buf: &mut [(f32, f32); N], inverse: bool) {
+    pub(crate) fn process(&self, buf: &mut [(f32, f32); N], inverse: bool) {
         for i in 0..N {
             let j = self.bit_rev[i];
             if i < j {

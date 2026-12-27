@@ -135,6 +135,9 @@ struct Exchange {
     due: Mutex<VecDeque<Reply>>,
     heard_pcm: Mutex<Vec<i16>>,
     log: Mutex<Vec<Value>>,
+    /// Incremented deterministically by the simulated room loop whenever uplink transitions from
+    /// muted (`Off`/`Wake`) back to `Stream` after a prior stream turn (e.g. Sound Pack playback).
+    vad_reset_epoch: std::sync::atomic::AtomicU64,
     connect_ms: u64,
     dir: PathBuf,
 }
@@ -165,6 +168,7 @@ impl StandIn {
             due: Mutex::default(),
             heard_pcm: Mutex::default(),
             log: Mutex::default(),
+            vad_reset_epoch: std::sync::atomic::AtomicU64::new(0),
             connect_ms,
             dir: dir.to_path_buf(),
         });
@@ -213,6 +217,7 @@ async fn converse(mut sock: tokio::net::TcpStream, room: Arc<Exchange>) {
     let mut vad = audio::NeuralVad::new(audio::VadConfig::for_wake_gate());
     let (mut voiced_ms, mut quiet_ms, mut clock_ms) = (0u64, 0u64, 0u64);
     let mut onset: Option<u64> = None;
+    let mut seen_reset_epoch = room.vad_reset_epoch.load(std::sync::atomic::Ordering::Acquire);
     let mut speaking: Option<tokio::task::JoinHandle<()>> = None;
     let (results, _) = tokio::sync::broadcast::channel::<()>(32);
     let mut introduction: Option<Speech> = None;
@@ -220,6 +225,16 @@ async fn converse(mut sock: tokio::net::TcpStream, room: Arc<Exchange>) {
         let mut ended = false;
         match message["type"].as_str().unwrap_or("") {
             "input_audio_buffer.append" => {
+                let epoch = room.vad_reset_epoch.load(std::sync::atomic::Ordering::Acquire);
+                if epoch != seen_reset_epoch && onset.is_none() {
+                    // Deterministic simulated mute->stream boundary reset so stale Step-1 earshot
+                    // RNN decay cannot bleed across muted Sound Pack playback into Step-2
+                    // follow-ups, without cold-starting mid-stream during continuous kitchen noise.
+                    seen_reset_epoch = epoch;
+                    vad.reset();
+                    voiced_ms = 0;
+                    quiet_ms = 0;
+                }
                 let pcm: Vec<i16> = base64_decode(message["audio"].as_str().unwrap_or(""))
                     .chunks_exact(2)
                     .map(|b| i16::from_le_bytes([b[0], b[1]]))
@@ -248,7 +263,10 @@ async fn converse(mut sock: tokio::net::TcpStream, room: Arc<Exchange>) {
                         }
                     }
                     let span = room.due.lock().unwrap().front().map_or(0, |r| r.span_ms);
-                    if quiet_ms >= 450 && onset.is_some_and(|at| clock_ms - at >= span * 3 / 4) {
+                    // Wait until 7/8 of the fixture span so mid-clip pauses (e.g. cow-he's 840 ms
+                    // internal pause + ListeningAudioGate pre-roll flush) never endpoint prematurely
+                    // and self-cut on the clip's own final syllable.
+                    if quiet_ms >= 450 && onset.is_some_and(|at| clock_ms - at >= span * 7 / 8) {
                         ended = true;
                     }
                 }
@@ -647,6 +665,8 @@ fn run_scene(
 
     let room = scene.room.as_ref().map(|path| read_wav(&dir.join(path), CAPTURE_RATE));
     let mut witness = Witness::default();
+    let mut seen_stream = false;
+    let mut muted_after_stream = false;
     let mut said: Vec<Value> = Vec::new();
     let mut waiting: VecDeque<(Step, Vec<i16>)> = scene
         .steps
@@ -724,6 +744,21 @@ fn run_scene(
             app.core.tick_timers();
         }
         witness.look(&app, ms);
+        let mic_streaming = witness.last.get("microphone").and_then(Value::as_str) == Some("Stream");
+        if mic_streaming {
+            if muted_after_stream {
+                if let Some(server) = &stand_in {
+                    server
+                        .exchange
+                        .vad_reset_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                muted_after_stream = false;
+            }
+            seen_stream = true;
+        } else if seen_stream {
+            muted_after_stream = true;
+        }
         if ms > asked_at {
             begun |= match waiting.front().map(|(step, _)| step.after) {
                 Some(Cue::Sound) => witness.is("sound"),

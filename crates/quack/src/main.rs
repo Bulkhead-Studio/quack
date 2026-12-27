@@ -674,6 +674,7 @@ fn go<S: Screen>(
     let qa_spatial_live = Arc::clone(&shared_audio);
     let qa_spatial_turn = Arc::clone(&shared_audio);
     let qa_spatial_begin = Arc::clone(&shared_audio);
+    let last_shadow_rescue_blocks = Arc::new(std::sync::atomic::AtomicU64::new(0));
     quack_controller.runtime().ctx.traces.set_spatial_hooks(
         Arc::new(move || {
             let guard = qa_spatial_live.lock().ok()?;
@@ -682,7 +683,30 @@ fn go<S: Screen>(
         }),
         Arc::new(move || {
             let guard = qa_spatial_turn.lock().ok()?;
-            let win = guard.as_ref()?.take_spatial_turn_window()?;
+            let audio = guard.as_ref()?;
+            let st = audio.stats();
+            let prev = last_shadow_rescue_blocks.swap(
+                st.aec_shadow_rescue_blocks,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let delta = if st.aec_shadow_rescue_blocks >= prev {
+                st.aec_shadow_rescue_blocks - prev
+            } else {
+                // Counter restarted after Aec3::reset_cold; report all rescues since reset.
+                st.aec_shadow_rescue_blocks
+            };
+            if delta > 0 {
+                log::info!(
+                    event = "aec_double_talk_rescue",
+                    rescue_blocks = st.aec_shadow_rescue_blocks,
+                    delta_blocks = delta,
+                    path_resets = st.aec_shadow_path_resets,
+                    base_delay_ms = st.aec_shadow_delay_ms.unwrap_or(-1.0),
+                    running_erle_db = st.aec_shadow_erle_db.unwrap_or(-1.0);
+                    "AEC3 linear shadow rescued double-talk during voice turn"
+                );
+            }
+            let win = audio.take_spatial_turn_window()?;
             Some(snapshot_from_telem(win.latest, Some(win)))
         }),
         Arc::new(move || {

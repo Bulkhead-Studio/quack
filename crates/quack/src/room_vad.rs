@@ -16,14 +16,27 @@ const SUPPORT_CONFIDENCE: f32 = 0.62;
 // 8 dB above the conventional -30 dBFS playback threshold. Residual speech
 // from the speaker is periodic too, particularly in a reverberant room.
 const NEAR_SPEECH_DBFS: f32 = -22.;
+/// Coincident near-field speech level (`-24.5 dBFS`) for dual-neural corroboration: stays
+/// `+5.5 dB` above the `-30 dBFS` echo gate and `+3.5 dB` above `-28 dBFS` distant residual echo
+/// while capturing real `-22 dBFS` near speech whose 32 ms frames straddle `-20..-24 dBFS`.
+const DUAL_NEURAL_NEAR_DBFS: f32 = -24.5;
+/// Trailing release Silero probability floor (`0.50`) permitted on the final frame of a short
+/// word (e.g. unvoiced `/t/` release in `"Wait,"`) ONLY when the immediately prior window cleared
+/// `SUPPORT_CONFIDENCE` (`0.62`), coincident near-field support is active, and Earshot still
+/// reports high-confidence (`>= 0.90`) speech.
+const TRAILING_SUPPORT_CONFIDENCE: f32 = 0.50;
 const FLOOR_DBFS: f32 = -39.0;
 const FLOOR_MARGIN_DB: f32 = 8.0;
 const NOISY_ROOM_GATE_DBFS: f32 = -32.;
 const PEAK_MARGIN_DB: f32 = 10.;
 /// Sustained below-gate silence (`40 ms` = two 20 ms capture frames) required to hard-reset
-/// noisy-room interruption evidence: resets cleanly inside `120 ms` gaps between separate short
-/// transients even after room reverb and AEC3 tail consume the first 60–80 ms of the gap.
+/// noisy-room interruption evidence on uncorroborated gaps (e.g. a 120 ms inter-burst gap where
+/// room reverb keeps the first 80 ms above gate, leaving only 40 ms below gate).
 const RESET_SAMPLES: usize = 40 * 16;
+/// Extended below-gate bridge (`60 ms` = three 20 ms capture frames) permitted ONLY when
+/// continuing neural speech corroboration is still active right across a brief 40 ms unvoiced
+/// stop consonant (`/k/`, `/t/`) inside a single word.
+const CONSONANT_BRIDGE_RESET_SAMPLES: usize = 60 * 16;
 const NOISY_TTS_MIN_SUPPORT_WINDOWS: u32 = 6;
 const MEDIA_MIN_SUPPORT_WINDOWS: u32 = 7;
 const NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS: u32 = NOISY_TTS_MIN_SUPPORT_WINDOWS;
@@ -67,8 +80,10 @@ pub(crate) fn phrase_frames(voiced: impl DoubleEndedIterator<Item = bool>) -> us
 struct Evidence {
     streak: u32,
     support: u8,
+    soft_support: u8,
     high_conf: u8,
     near: u8,
+    joint_near_support: u8,
     periodic: u8,
     gap: u8,
     voiced: bool,
@@ -125,9 +140,13 @@ impl Evidence {
         quiet_followup: bool,
     ) -> bool {
         let above_floor = rms.is_finite() && rms >= floor;
-        self.support =
-            (self.support << 1) | u8::from(above_floor && probability >= SUPPORT_CONFIDENCE);
+        let supported_now = above_floor && probability >= SUPPORT_CONFIDENCE;
+        self.support = (self.support << 1) | u8::from(supported_now);
+        self.soft_support =
+            (self.soft_support << 1) | u8::from(above_floor && probability >= TRAILING_SUPPORT_CONFIDENCE);
         self.near = (self.near << 1) | u8::from(above_floor && rms >= NEAR_SPEECH_DBFS);
+        self.joint_near_support = (self.joint_near_support << 1)
+            | u8::from(supported_now && rms >= DUAL_NEURAL_NEAR_DBFS);
         // Active speaker playback/echo-tail keeps the strict 0.90 barge-in gate so residual
         // TTS/media echo never self-interrupts; quiet-room post-media follow-up listening
         // (zero speaker audio for > 500 ms) uses Silero's 0.62 speech gate plus the +4.5 dB
@@ -170,7 +189,10 @@ impl Evidence {
 
     /// Echo attenuation can break up individual model and energy streaks.
     /// Require sustained first-stage speech plus agreement over recent
-    /// windows. Only a strongly periodic signal can bridge a model dropout.
+    /// windows. Only a strongly periodic signal — or joint high-confidence
+    /// agreement from both independent neural speech detectors (`Silero` and
+    /// `Earshot`) across near-field voiced speech exceeding 160 ms — can
+    /// bridge a dropout or pitch-gliding short command (e.g. `"Wait, ..."`).
     fn corroborated(&self, base: VadFrameUpdate) -> bool {
         let harmonic = self.periodic.count_ones();
         // Deep cancellation can leave just one clear recurrent window.
@@ -178,10 +200,43 @@ impl Evidence {
         // were multiple strong windows and it still hears speech now.
         let near_voice = self.near.count_ones() >= 2 && base.peak_prob >= MIN_CONFIDENCE;
         let supported = self.support.count_ones() + u32::from(near_voice);
+        // Joint agreement from both independent neural VADs (`Silero` + `Earshot`) over
+        // coincident near-field speech windows (`joint_near_support`: same 32 ms window clears
+        // BOTH `>= -24.5 dBFS` AND Silero `>= 0.62`): rescues short pitch-gliding opening words
+        // before a comma pause (e.g. `"Wait, ..."`, ~180 ms diphthong at `-22 dBFS`) across all
+        // 16 ms/32 ms/TTS echo phases while strictly rejecting disjoint loud-bump + distant-echo
+        // (`-28 dBFS`) masks (`joint_near_support == 0`), expired bumps, single bumps, `<= 140 ms`
+        // transient bursts (`barge_in_streak < 160`), and unvoiced coughs (`soft_support == 0`).
+        let joint_votes = self.joint_near_support.count_ones();
+        let support_votes = self.support.count_ones();
+        let recent_joint = (self.joint_near_support & 0b0000_0111) != 0;
+        let active_silero = (self.support & 1 != 0)
+            || ((self.soft_support & 1 != 0)
+                && (self.support & 0b0000_0110 != 0)
+                && base.peak_prob >= MIN_CONFIDENCE);
+        let high_conf_near = self.voiced
+            && ((self.high_conf.trailing_ones() >= 3
+                && ((self.joint_near_support & self.high_conf) & 0b0000_0111) != 0
+                && self.near.count_ones() >= 2)
+                || (self.high_conf.trailing_ones() >= 2
+                    && self.support.trailing_ones() >= 3
+                    && recent_joint
+                    && joint_votes >= 2))
+            && base.sustained_speech_ms >= 160;
+        let sustained_joint_near = recent_joint
+            && joint_votes >= 2
+            && (support_votes >= 3 || base.sustained_speech_ms >= 192)
+            && base.sustained_speech_ms >= 176;
+        let dual_neural_near_speech = active_silero
+            && (self.near & self.support) != 0
+            && (high_conf_near || sustained_joint_near)
+            && base.barge_in_streak_ms >= 160
+            && base.peak_prob >= SUPPORT_CONFIDENCE;
         self.near != 0
-            && base.sustained_speech_ms >= 160
-            && ((harmonic >= 3 && supported >= 3 && base.barge_in_streak_ms >= 80)
-                || (harmonic >= 4 && supported >= 2 && base.barge_in_streak_ms >= 48))
+            && (dual_neural_near_speech
+                || (base.sustained_speech_ms >= 160
+                    && ((harmonic >= 3 && supported >= 3 && base.barge_in_streak_ms >= 80)
+                        || (harmonic >= 4 && supported >= 2 && base.barge_in_streak_ms >= 48))))
     }
 
     /// Six high-confidence (`>= MIN_CONFIDENCE`) above-floor windows within the last 8 windows
@@ -205,6 +260,27 @@ impl Evidence {
             && (self.support & 1 != 0)
             && self.support.count_ones() >= NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS
             && (self.voiced || peak_prob >= MIN_CONFIDENCE || self.high_conf.count_ones() >= 2)
+    }
+    /// Returns the below-gate hard-reset sample limit in noisy-room playback mode:
+    /// preserves the strict `40 ms` (`RESET_SAMPLES`) reset on uncorroborated gaps (so two
+    /// `140 ms` bursts separated by `80 ms` above-gate reverb tail + `40 ms` below-gate silence
+    /// never merge), and permits a `60 ms` (`CONSONANT_BRIDGE_RESET_SAMPLES`) bridge ONLY while
+    /// recent high-confidence (`>= 0.90`) or continuing neural speech spans a `<= 40 ms` stop
+    /// consonant (`1..2` Silero windows) inside one word.
+    fn noisy_below_gate_reset_limit(
+        &self,
+        last_chunk_voiced: bool,
+        sustained_speech_ms: u32,
+    ) -> usize {
+        let continuing_speech = (self.support & 1 != 0)
+            || last_chunk_voiced
+            || (self.high_conf & 0b0111 != 0)
+            || ((self.support & 0b0111 != 0) && sustained_speech_ms > 0);
+        if continuing_speech {
+            CONSONANT_BRIDGE_RESET_SAMPLES
+        } else {
+            RESET_SAMPLES
+        }
     }
 }
 
@@ -457,7 +533,11 @@ impl RoomVad {
                     verified.barge_in_threshold_dbfs = Some(gate);
                     if Level::of(samples).rms_dbfs < gate {
                         stream.below_gate = stream.below_gate.saturating_add(samples.len());
-                        if stream.below_gate >= RESET_SAMPLES {
+                        let reset_limit = stream.evidence.noisy_below_gate_reset_limit(
+                            self.base.last_chunk_voiced(),
+                            update.sustained_speech_ms,
+                        );
+                        if stream.below_gate >= reset_limit {
                             stream.evidence = Evidence::default();
                             verified.barge_in_streak_ms = 0;
                             verified.barge_in_triggered = false;
@@ -856,6 +936,216 @@ mod tests {
         // Distant/echo audio (not near-field >= -22 dBFS) MUST be rejected.
         rescued.near = 0;
         assert!(!rescued.noisy_corroborated(sustained, 0.95));
+    }
+
+    #[test]
+    fn dual_neural_near_speech_triggers_on_diphthong_glide_and_rejects_short_bursts_and_echo() {
+        // Positive: pitch-gliding ~180 ms opening word ("Wait") where fixed-lag periodic()
+        // passes on 0–1 windows and Silero dips mid-diphthong (0.78 -> 0.40 -> 0.72 -> 0.85),
+        // while near-field energy (>= -22 dBFS) and Earshot stay continuous (>= 176 ms).
+        let mut glide = Evidence {
+            periodic: 0b00001,
+            ..Default::default()
+        };
+        for p in [0.78, 0.40, 0.72, 0.85] {
+            assert!(!glide.observe(p, -19.0, -39.0, MIN_SPEECH_MS));
+        }
+        let earshot_ok = VadFrameUpdate {
+            peak_prob: 0.85,
+            sustained_speech_ms: 176,
+            barge_in_streak_ms: 160,
+            ..Default::default()
+        };
+        assert!(glide.corroborated(earshot_ok));
+
+        // Positive: heavy double-talk where only 2 Silero support windows clear 0.62, requiring
+        // >= 192 ms sustained Earshot speech and active support on the latest window.
+        let mut heavy_dt = Evidence::default();
+        for p in [0.65, 0.45, 0.60, 0.70] {
+            assert!(!heavy_dt.observe(p, -20.0, -39.0, MIN_SPEECH_MS));
+        }
+        assert!(!heavy_dt.corroborated(earshot_ok)); // 176 ms < 192 ms
+        assert!(heavy_dt.corroborated(VadFrameUpdate {
+            sustained_speech_ms: 192,
+            ..earshot_ok
+        }));
+
+        // Negative: 140 ms transient burst (< 176 ms sustained / < 160 ms barge-in streak).
+        assert!(!glide.corroborated(VadFrameUpdate {
+            sustained_speech_ms: 144,
+            barge_in_streak_ms: 144,
+            ..earshot_ok
+        }));
+        // Negative: trailing silence (first-stage prob dropped below SUPPORT_CONFIDENCE).
+        assert!(!glide.corroborated(VadFrameUpdate {
+            peak_prob: 0.20,
+            ..earshot_ok
+        }));
+        // Negative: far-end residual echo (below -22 dBFS near-field gate).
+        let mut echo = Evidence::default();
+        for p in [0.80, 0.85, 0.88, 0.90] {
+            echo.observe(p, -30.0, -39.0, MIN_SPEECH_MS);
+        }
+        assert!(!echo.corroborated(VadFrameUpdate {
+            sustained_speech_ms: 208,
+            barge_in_streak_ms: 192,
+            ..earshot_ok
+        }));
+        // Negative: unvoiced cough / non-speech (latest Silero window below 0.62).
+        glide.observe(0.20, -18.0, -39.0, MIN_SPEECH_MS);
+        assert!(!glide.corroborated(earshot_ok));
+
+        // Negative (P1 #3): disjoint loud non-speech bumps (`near=0b111000`) followed by distant
+        // echo (`support=0b000111`, `near & support == 0`) must NEVER trigger — even if the
+        // distant echo hits high confidence (>= 0.90).
+        for echo_prob in [0.75f32, 0.95] {
+            let mut disjoint = Evidence::default();
+            for _ in 0..3 {
+                disjoint.observe(0.15, -18.0, -39.0, MIN_SPEECH_MS);
+            }
+            for _ in 0..3 {
+                disjoint.observe(echo_prob, -28.0, -39.0, MIN_SPEECH_MS);
+            }
+            assert_eq!(disjoint.near & disjoint.support, 0);
+            assert!(
+                !disjoint.corroborated(VadFrameUpdate {
+                    sustained_speech_ms: 208,
+                    barge_in_streak_ms: 192,
+                    ..earshot_ok
+                }),
+                "disjoint near and support windows (echo_prob={echo_prob}) must never corroborate"
+            );
+        }
+
+        // Negative: single loud bump + distant high-conf echo (only 1 near window) stays rejected.
+        let mut single_bump = Evidence::default();
+        single_bump.observe(0.95, -18.0, -39.0, MIN_SPEECH_MS);
+        single_bump.observe(0.95, -28.0, -39.0, MIN_SPEECH_MS);
+        single_bump.observe(0.95, -28.0, -39.0, MIN_SPEECH_MS);
+        assert!(
+            !single_bump.corroborated(VadFrameUpdate {
+                sustained_speech_ms: 160,
+                barge_in_streak_ms: 160,
+                ..earshot_ok
+            }),
+            "single near bump with trailing distant echo must not trigger"
+        );
+
+        // Positive: crisp 180 ms opening word ("Wait,") with Silero GRU onset lag (2 near onset
+        // windows warming up + 3 high-conf >= 0.90 windows with >= 1 recent coincident near
+        // window) triggers cleanly at 160 ms before the comma pause.
+        let mut short_wait = Evidence::default();
+        short_wait.observe(0.55, -20.5, -39.0, MIN_SPEECH_MS);
+        short_wait.observe(0.45, -20.8, -39.0, MIN_SPEECH_MS);
+        short_wait.observe(0.92, -22.5, -39.0, MIN_SPEECH_MS);
+        short_wait.observe(0.91, -21.0, -39.0, MIN_SPEECH_MS);
+        short_wait.observe(0.95, -26.0, -39.0, MIN_SPEECH_MS);
+        assert!(short_wait.corroborated(VadFrameUpdate {
+            sustained_speech_ms: 160,
+            barge_in_streak_ms: 160,
+            ..earshot_ok
+        }));
+        assert!(!short_wait.corroborated(VadFrameUpdate {
+            sustained_speech_ms: 144,
+            barge_in_streak_ms: 144,
+            ..earshot_ok
+        }));
+
+        // Negative (R2 P2 #1): loud non-speech clink (-18 dBFS, p=0.15) followed by moderate
+        // -24 dBFS echo (p=0.65..0.90) has joint_near_support != 0 but near & support == 0;
+        // dual-neural corroboration must reject it.
+        let mut clink_then_echo = Evidence::default();
+        clink_then_echo.observe(0.15, -18.0, -39.0, MIN_SPEECH_MS);
+        for _ in 0..3 {
+            clink_then_echo.observe(0.65, -24.0, -39.0, MIN_SPEECH_MS);
+        }
+        assert_eq!(clink_then_echo.near & clink_then_echo.support, 0);
+        assert!(
+            !clink_then_echo.corroborated(VadFrameUpdate {
+                sustained_speech_ms: 208,
+                barge_in_streak_ms: 192,
+                ..earshot_ok
+            }),
+            "disjoint loud clink followed by -24 dBFS echo must not trigger dual-neural barge-in"
+        );
+
+        // Negative (P1 #3): expired joint windows followed by distant echo (`joint & 0b111 == 0`).
+        let mut expired_joint = Evidence::default();
+        for _ in 0..2 {
+            expired_joint.observe(0.85, -18.0, -39.0, MIN_SPEECH_MS);
+        }
+        for _ in 0..3 {
+            expired_joint.observe(0.75, -28.0, -39.0, MIN_SPEECH_MS);
+        }
+        assert_eq!(expired_joint.joint_near_support & 0b0111, 0);
+        assert!(
+            !expired_joint.corroborated(VadFrameUpdate {
+                sustained_speech_ms: 208,
+                barge_in_streak_ms: 192,
+                ..earshot_ok
+            }),
+            "expired near+support overlap must not combine with later distant echo"
+        );
+
+        // Positive: `-22 dBFS` opening word whose 32 ms frames straddle `-20..-24 dBFS` with
+        // trailing `/t/` release dipping to `0.55` while Earshot stays `>= 0.90` triggers cleanly.
+        let mut straddle = Evidence::default();
+        straddle.observe(0.68, -20.5, -39.0, MIN_SPEECH_MS);
+        straddle.observe(0.78, -23.0, -39.0, MIN_SPEECH_MS);
+        straddle.observe(0.55, -25.5, -39.0, MIN_SPEECH_MS);
+        assert!(straddle.corroborated(VadFrameUpdate {
+            peak_prob: 0.95,
+            sustained_speech_ms: 192,
+            barge_in_streak_ms: 160,
+            ..earshot_ok
+        }));
+        // Negative: trailing unvoiced cough (`0.20 < 0.50`) still rejected.
+        straddle.observe(0.20, -18.0, -39.0, MIN_SPEECH_MS);
+        assert!(!straddle.corroborated(VadFrameUpdate {
+            peak_prob: 0.95,
+            sustained_speech_ms: 208,
+            barge_in_streak_ms: 176,
+            ..earshot_ok
+        }));
+    }
+
+    #[test]
+    fn reverberant_gap_enforces_40ms_reset_while_active_consonant_bridges_to_60ms() {
+        // Codex P1 #4 counterexample: 140 ms burst (~4 Silero windows) followed by 80 ms
+        // above-gate unvoiced reverb + 40 ms below-gate silence (= 120 ms = 3..4 Silero
+        // windows without speech, Earshot sustained_speech_ms == 0). Every window cadence
+        // (3 or 4 non-speech windows) must enforce the strict 40 ms hard reset.
+        for unvoiced_windows in [3usize, 4] {
+            let mut ev = Evidence::default();
+            for _ in 0..4 {
+                ev.observe(0.95, -18.0, -32.0, MIN_SPEECH_MS);
+            }
+            for _ in 0..unvoiced_windows {
+                ev.observe(0.10, -28.0, -32.0, MIN_SPEECH_MS);
+            }
+            assert_eq!(
+                ev.noisy_below_gate_reset_limit(false, 0),
+                RESET_SAMPLES,
+                "80 ms reverb + 40 ms below-gate ({unvoiced_windows} unvoiced windows) must hard-reset at 40 ms"
+            );
+        }
+
+        // Positive: active vowel immediately followed by a 40 ms stop consonant (1..2 below-gate
+        // Silero windows) retains recent high-confidence evidence and bridges to 60 ms.
+        for consonant_windows in [1usize, 2] {
+            let mut ev = Evidence::default();
+            for _ in 0..3 {
+                ev.observe(0.95, -18.0, -32.0, MIN_SPEECH_MS);
+            }
+            for _ in 0..consonant_windows {
+                ev.observe(0.10, -40.0, -32.0, MIN_SPEECH_MS);
+            }
+            assert_eq!(
+                ev.noisy_below_gate_reset_limit(false, 0),
+                CONSONANT_BRIDGE_RESET_SAMPLES,
+                "fresh 40 ms stop consonant ({consonant_windows} windows) must bridge to 60 ms"
+            );
+        }
     }
 }
 

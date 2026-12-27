@@ -373,3 +373,358 @@ fn silero_v6_3_long_silence_and_residual_playback_soak_preserves_barge_in_under_
         }
     }
 }
+
+/// Regression test for `interrupt-en`: a brief (~220 ms) opening word followed by a 240 ms comma
+/// pause over active far-end TTS must interrupt on the opening word (`<= 280 ms`), rather than
+/// dropping through the comma pause and delaying interruption past 1 s.
+#[test]
+fn short_opening_word_before_comma_pause_interrupts_under_280ms() {
+    let mut vad = RoomVad::new(VadConfig::for_speaking_barge_in());
+    assert!(vad.is_recurrent(), "test requires Silero v6.3");
+
+    let audio = phrase();
+    let room = VirtualSpatialKitchen::thinksmart_kitchen();
+    let sr = CAPTURE_RATE as usize;
+    let total = 4 * sr;
+
+    // Active far-end TTS playback through full stereo AEC3 -> spatial -> AGC2 -> RoomVad chain.
+    let render: Vec<_> = audio[36 * 1600..46 * 1600]
+        .iter()
+        .cycle()
+        .take(total)
+        .flat_map(|&s| [s; 6])
+        .collect();
+    let mut direct = Vec::with_capacity(total);
+    Decimator48To16::new(48000).push_interleaved_channel_i16(&render, 2, 0, &mut direct);
+    let (el, er) = room.render_asymmetric_speaker_echo(&direct, 250, 0x4557);
+
+    // Extract a continuous 220 ms voiced opening word (+120..340 ms, avoiding the earlier 40 ms
+    // /k/ closure hole) + 240 ms comma pause + continuation (mirroring "Wait, play a duck sound!").
+    // Sweep 4 distinct 20 ms onset phases so frame-grid phase alignment cannot mask a miss.
+    let active_flat: Vec<i16> = audio
+        .chunks_exact(FRAME_SAMPLES)
+        .filter(|c| Level::of(c).rms_dbfs > -28.0)
+        .flat_map(|c| c.iter().copied())
+        .collect();
+    let word_src = &active_flat[(sr * 120) / 1000..];
+    let sq: f64 = word_src[..sr / 2]
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum();
+    let cur_rms = (sq / (sr / 2) as f64).sqrt().max(1.0);
+    let target = 10.0f64.powf(-18.0 / 20.0) * 32768.0;
+    let scale = (target / cur_rms) as f32 / 32768.0;
+    let word_len = (sr * 220) / 1000;
+    let pause_len = (sr * 240) / 1000;
+    let sample = |x: f32| (x * 32768.).round().clamp(-32768., 32767.) as i16;
+    let grace = quack_agent::duplex::FollowupPolicy::default()
+        .speaking_barge_in_grace
+        .as_millis() as usize;
+
+    for onset_ms in [2500usize, 2520, 2540, 2560] {
+        let onset = onset_ms * 16;
+        let mut spoken = vec![0.0f32; total];
+        for i in 0..word_len {
+            spoken[onset + i] = word_src[i] as f32 * scale;
+        }
+        for i in 0..(sr / 2) {
+            let idx = onset + word_len + pause_len + i;
+            if idx < total {
+                spoken[idx] = word_src[(word_len + i) % word_src.len()] as f32 * scale;
+            }
+        }
+
+        let (nl, nr) = room.place_point_source(&spoken, -30.0);
+        let bus = AecRefBus::new(48000);
+        let mut dec = Decimator48To16::new(48000);
+        let (mut l, mut r) = (
+            Aec3::new(CAPTURE_RATE).unwrap(),
+            Aec3::new(CAPTURE_RATE).unwrap(),
+        );
+        let mut spatial = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let mut agc = Agc::new(CAPTURE_RATE).unwrap();
+
+        vad.reset();
+        let mut hit_ms = None;
+        for start in (0..total).step_by(FRAME_SAMPLES) {
+            bus.push_playback(
+                &render[start * 6..(start + FRAME_SAMPLES) * 6],
+                2,
+                true,
+                Some(1920),
+                &mut dec,
+            );
+            let mut left: [i16; FRAME_SAMPLES] =
+                std::array::from_fn(|i| sample(el[start + i] + nl[start + i]));
+            let mut right: [i16; FRAME_SAMPLES] =
+                std::array::from_fn(|i| sample(er[start + i] + nr[start + i]));
+            let active =
+                Aec3::process_stereo_if_active(&mut l, &mut r, &mut left, &mut right, &bus).unwrap();
+            assert!(active);
+            let mut out = [0; FRAME_SAMPLES];
+            spatial.process_stereo_16k_into(&left, &right, false, active, &mut out);
+            agc.process(&mut out).unwrap();
+            if start / 16 < grace {
+                continue;
+            }
+            let upd = vad.feed_armed(&out, true);
+            if upd.barge_in_triggered {
+                let t_ms = (start + FRAME_SAMPLES) / 16;
+                assert!(
+                    t_ms > onset_ms,
+                    "far-end TTS must never self-interrupt at or before near speech onset (onset={onset_ms}, hit={t_ms} ms)"
+                );
+                hit_ms = Some(t_ms - onset_ms);
+                break;
+            }
+        }
+        let latency =
+            hit_ms.unwrap_or_else(|| panic!("opening word before comma pause must trigger (onset={onset_ms})"));
+        assert!(
+            latency <= 280,
+            "opening word before comma pause must interrupt <= 280 ms across phases (onset={onset_ms}), got {latency} ms (l={:?}, r={:?})",
+            l.shadow_stats(),
+            r.shadow_stats()
+        );
+
+        // Echo-only negative-control twin for this onset phase: identical far-end TTS + room +
+        // stereo AEC3 + spatial + AGC2 with zero near-end speech must produce 0 barge-in triggers.
+        let bus_neg = AecRefBus::new(48000);
+        let mut dec_neg = Decimator48To16::new(48000);
+        let (mut ln, mut rn) = (
+            Aec3::new(CAPTURE_RATE).unwrap(),
+            Aec3::new(CAPTURE_RATE).unwrap(),
+        );
+        let mut spatial_neg = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let mut agc_neg = Agc::new(CAPTURE_RATE).unwrap();
+        vad.reset();
+        for start in (0..total).step_by(FRAME_SAMPLES) {
+            bus_neg.push_playback(
+                &render[start * 6..(start + FRAME_SAMPLES) * 6],
+                2,
+                true,
+                Some(1920),
+                &mut dec_neg,
+            );
+            let mut left: [i16; FRAME_SAMPLES] = std::array::from_fn(|i| sample(el[start + i]));
+            let mut right: [i16; FRAME_SAMPLES] = std::array::from_fn(|i| sample(er[start + i]));
+            let active =
+                Aec3::process_stereo_if_active(&mut ln, &mut rn, &mut left, &mut right, &bus_neg)
+                    .unwrap();
+            assert!(active);
+            let mut out = [0; FRAME_SAMPLES];
+            spatial_neg.process_stereo_16k_into(&left, &right, false, active, &mut out);
+            agc_neg.process(&mut out).unwrap();
+            if start / 16 < grace {
+                continue;
+            }
+            let upd = vad.feed_armed(&out, true);
+            assert!(
+                !upd.barge_in_triggered,
+                "echo-only twin for onset={onset_ms} must never self-interrupt (hit={} ms)",
+                (start + FRAME_SAMPLES) / 16
+            );
+        }
+    }
+}
+
+/// Regression test for noisy-room (`-34 dBFS` kitchen) stop-consonant resilience vs transient
+/// separation: a 40 ms unvoiced stop dip inside speech must preserve evidence (`<= 280 ms`),
+/// while two 140 ms bursts separated by a 120 ms silence gap must reset and never trigger.
+#[test]
+fn noisy_kitchen_40ms_stop_consonant_survives_while_120ms_gap_resets() {
+    let mut vad = RoomVad::new(VadConfig::for_speaking_barge_in());
+    assert!(vad.is_recurrent(), "test requires Silero v6.3");
+
+    let mut rng: u64 = 0x2026_1227_cafe_1234;
+    let mut next_noise = || -> [i16; FRAME_SAMPLES] {
+        std::array::from_fn(|_| {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let u = ((rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32
+                / (1u64 << 24) as f32)
+                * 2.0
+                - 1.0;
+            (u * 1135.0).round().clamp(-32768.0, 32767.0) as i16
+        })
+    };
+
+    let audio = phrase();
+    let active_frames: Vec<[i16; FRAME_SAMPLES]> = audio
+        .chunks_exact(FRAME_SAMPLES)
+        .filter(|c| Level::of(c).rms_dbfs > -26.0)
+        .take(24)
+        .map(|src| {
+            let sq: f64 = src.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            let cur = (sq / src.len() as f64).sqrt().max(1.0);
+            let gain = (10.0f64.powf(-18.0 / 20.0) * 32768.0) / cur;
+            std::array::from_fn(|i| (f64::from(src[i]) * gain).round().clamp(-32768.0, 32767.0) as i16)
+        })
+        .collect();
+    assert!(active_frames.len() >= 16);
+
+    // 1. Negative control: two 140 ms (7-frame) bursts separated by a 120 ms (6-frame) gap in
+    //    -34 dBFS kitchen noise must reset in the gap and produce 0 barge-in triggers.
+    for _ in 0..80 {
+        let n = next_noise();
+        let _ = vad.feed(&n);
+    }
+    let mut reset_seen = false;
+    for tick in 0..24usize {
+        let mut frame = next_noise();
+        let in_burst1 = tick < 7;
+        let in_burst2 = (13..20).contains(&tick);
+        if in_burst1 || in_burst2 {
+            let sp = active_frames[tick % active_frames.len()];
+            for (d, s) in frame.iter_mut().zip(sp.iter()) {
+                *d = d.saturating_add(*s);
+            }
+        }
+        let upd = vad.feed_armed(&frame, true);
+        assert!(
+            !upd.barge_in_triggered,
+            "140 ms bursts separated by 120 ms gap must never trigger barge-in (tick={tick})"
+        );
+        if (7..13).contains(&tick) && upd.barge_in_streak_ms == 0 {
+            reset_seen = true;
+        }
+    }
+    assert!(reset_seen, "streak must reset cleanly inside the 120 ms gap");
+
+    // 2. Positive control: continuous speech with a 40 ms (2-frame) unvoiced stop-consonant dip
+    //    below gate at 100..140 ms must NOT wipe evidence and must trigger <= 280 ms.
+    vad.reset();
+    for _ in 0..80 {
+        let n = next_noise();
+        let _ = vad.feed(&n);
+    }
+    let mut hit_ms = None;
+    for tick in 0..20usize {
+        let mut frame = next_noise();
+        let in_40ms_stop = (5..7).contains(&tick);
+        if !in_40ms_stop {
+            let sp = active_frames[tick % active_frames.len()];
+            for (d, s) in frame.iter_mut().zip(sp.iter()) {
+                *d = d.saturating_add(*s);
+            }
+        }
+        let upd = vad.feed_armed(&frame, true);
+        if upd.barge_in_triggered {
+            hit_ms = Some((tick + 1) * 20);
+            break;
+        }
+    }
+    let ms = hit_ms.expect("speech with 40 ms stop-consonant dip in kitchen noise must trigger");
+    assert!(
+        ms <= 280,
+        "40 ms stop-consonant dip must preserve evidence and trigger <= 280 ms, got {ms} ms"
+    );
+}
+
+/// Regression test for R1 P1 #4: two 140 ms bursts separated by a 120 ms gap in a reverberant
+/// `-34 dBFS` noisy kitchen (where room reverb fills the first ~80 ms of the gap above gate,
+/// leaving only ~40 ms below gate) must hard-reset at 40 ms and NEVER merge into a barge-in.
+#[test]
+fn reverberant_kitchen_140ms_bursts_with_40ms_below_gate_never_merge() {
+    let audio = phrase();
+    let room = VirtualSpatialKitchen::thinksmart_kitchen();
+    let sr = CAPTURE_RATE as usize;
+    let total = 4 * sr;
+    let burst1_start = (sr * 25) / 10; // 2.50 s
+    let burst_len = (sr * 140) / 1000;
+    let gap_len = (sr * 120) / 1000;
+    let burst2_start = burst1_start + burst_len + gap_len;
+
+    let render: Vec<_> = audio[36 * 1600..46 * 1600]
+        .iter()
+        .cycle()
+        .take(total)
+        .flat_map(|&s| [s; 6])
+        .collect();
+    let mut direct = Vec::with_capacity(total);
+    Decimator48To16::new(48000).push_interleaved_channel_i16(&render, 2, 0, &mut direct);
+
+    let active_flat: Vec<i16> = audio
+        .chunks_exact(FRAME_SAMPLES)
+        .filter(|c| Level::of(c).rms_dbfs > -26.0)
+        .flat_map(|c| c.iter().copied())
+        .collect();
+    let sq: f64 = active_flat[..burst_len]
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum();
+    let cur_rms = (sq / burst_len as f64).sqrt().max(1.0);
+    let scale = (10.0f64.powf(-14.0 / 20.0) * 32768.0 / cur_rms) as f32 / 32768.0;
+
+    let mut spoken = vec![0.0f32; total];
+    for i in 0..burst_len {
+        spoken[burst1_start + i] = active_flat[i] as f32 * scale;
+        spoken[burst2_start + i] = active_flat[i] as f32 * scale;
+    }
+    let (nl, nr) = room.place_point_source(&spoken, -30.0);
+
+    // Build -34 dBFS continuous kitchen background noise.
+    let mut rng = 0x51A7_1234_9876_CAFEu64;
+    let mut next_noise = || -> f32 {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        let u = ((rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32
+            / (1u64 << 24) as f32)
+            * 2.0
+            - 1.0;
+        u * (1135.0 / 32768.0)
+    };
+    let noise_l: Vec<f32> = (0..total).map(|_| next_noise()).collect();
+    let noise_r: Vec<f32> = (0..total).map(|_| next_noise()).collect();
+
+    let sample = |x: f32| (x * 32768.).round().clamp(-32768., 32767.) as i16;
+    let grace = quack_agent::duplex::FollowupPolicy::default()
+        .speaking_barge_in_grace
+        .as_millis() as usize;
+
+    for rt60 in [250u32, 500] {
+        let (el, er) = room.render_asymmetric_speaker_echo(&direct, rt60, 0x4559);
+        let bus = AecRefBus::new(48000);
+        let mut dec = Decimator48To16::new(48000);
+        let (mut l, mut r) = (
+            Aec3::new(CAPTURE_RATE).unwrap(),
+            Aec3::new(CAPTURE_RATE).unwrap(),
+        );
+        let mut spatial = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        let mut agc = Agc::new(CAPTURE_RATE).unwrap();
+        let mut vad = RoomVad::new(VadConfig::for_speaking_barge_in());
+        vad.seed_noise_floor_dbfs(-34.0);
+
+        for start in (0..total).step_by(FRAME_SAMPLES) {
+            bus.push_playback(
+                &render[start * 6..(start + FRAME_SAMPLES) * 6],
+                2,
+                true,
+                Some(1920),
+                &mut dec,
+            );
+            let mut left: [i16; FRAME_SAMPLES] =
+                std::array::from_fn(|i| sample(el[start + i] + nl[start + i] + noise_l[start + i]));
+            let mut right: [i16; FRAME_SAMPLES] =
+                std::array::from_fn(|i| sample(er[start + i] + nr[start + i] + noise_r[start + i]));
+            let active =
+                Aec3::process_stereo_if_active(&mut l, &mut r, &mut left, &mut right, &bus)
+                    .unwrap();
+            assert!(active);
+            let mut out = [0; FRAME_SAMPLES];
+            spatial.process_stereo_16k_into(&left, &right, false, active, &mut out);
+            agc.process(&mut out).unwrap();
+            if start / 16 < grace {
+                continue;
+            }
+            let upd = vad.feed_armed(&out, true);
+            assert!(
+                !upd.barge_in_triggered,
+                "reverberant kitchen (RT60={rt60} ms): two 140 ms bursts separated by 120 ms gap must NEVER merge (hit={} ms)",
+                (start + FRAME_SAMPLES) / 16
+            );
+        }
+    }
+}
