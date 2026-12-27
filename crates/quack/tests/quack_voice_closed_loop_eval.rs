@@ -1863,6 +1863,18 @@ struct ClosedLoopAppliance {
     _scratch: TempDir,
 }
 
+thread_local!(static ROOM: std::cell::Cell<fn() -> VirtualRoomProfile> = const { std::cell::Cell::new(reference_room) });
+
+/// WHY: the household's recorded interruptions were measured in this room. The board's default preset joins the measured
+/// speaker response to an echo level 9.5 dB above the measured one, and no display sounds like that.
+fn reference_room() -> VirtualRoomProfile {
+    if std::env::var_os("QUACK_BOARD_ACOUSTIC_PROFILE").is_some() { return VirtualRoomProfile::default(); }
+    VirtualRoomProfile { rt60_ms: 250, direct_to_reverb_db: 2.5, seed: 0x5155_4143_4B75, measured_htf: None, ..VirtualRoomProfile::thinksmart_75pct() }
+}
+
+/// The ThinkSmart View as the daytime sweep measured it.
+fn measured_room() -> VirtualRoomProfile { VirtualRoomProfile::from_board("thinksmart-view", Some("measured_sweep")).unwrap() }
+
 impl ClosedLoopAppliance {
     fn new(with_sample_home: bool) -> Self {
         Self::new_with_runtime(with_sample_home, |_| {})
@@ -2021,7 +2033,7 @@ impl ClosedLoopAppliance {
             ui_rx,
             driver,
             core,
-            room: VirtualAcousticRoom::new(VirtualRoomProfile::default()),
+            room: VirtualAcousticRoom::new(ROOM.get()()),
             aec,
             agc,
             downmixer: Downmixer48To16::new(),
@@ -3822,6 +3834,8 @@ struct DuplexScorecard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interruption_sweep: Option<InterruptionSweep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    measured_room_sweep: Option<InterruptionSweep>, // Reported, never averaged in: a known weakness of the real display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     barge_in_local_flush_ms: Option<PercentileSummary>,
     false_interrupt_retract_ms: PercentileSummary,
     overlap_ms: PercentileSummary,
@@ -4576,17 +4590,8 @@ fn short_transients_after(render_frames: Option<u32>) -> OfflineScenarioOutcome 
     app.reset_window_metrics();
 
     // Speak long enough to cross speaking grace & warm AEC3 in the same continuous kitchen room.
-    start_speaking_and_warm_aec_with_bg(
-        &mut app,
-        &voice,
-        &monitor,
-        "What is the weather today?",
-        "Today will be sunny with a light afternoon breeze across the valley.",
-        120.0,
-        2_400,
-        Some(&mut noise),
-        render_frames,
-    );
+    start_speaking_and_warm_aec_with_bg(&mut app, &voice, &monitor, "What is the weather today?",
+        "Today will be sunny with a light afternoon breeze across the valley.", 120.0, 2_400, Some(&mut noise), render_frames);
 
     let pcm_before_burst = monitor.pcm_bytes_total();
     let retract_ms = transient_pair_reset_ms(&mut app, &monitor, -14.0, Some(&mut noise))
@@ -4701,17 +4706,8 @@ fn interrupt_over_kitchen_noise(render_frames: u32) -> Option<f64> {
     }));
     voice.push(VoiceEvent::SessionReady);
     app.prime_ambient(20, &mut noise, Some(&monitor));
-    start_speaking_and_warm_aec_with_bg(
-        &mut app,
-        &voice,
-        &monitor,
-        "Tell me a story.",
-        "The story begins.",
-        120.0,
-        2_400,
-        Some(&mut noise),
-        Some(render_frames),
-    );
+    start_speaking_and_warm_aec_with_bg(&mut app, &voice, &monitor, "Tell me a story.",
+        "The story begins.", 120.0, 2_400, Some(&mut noise), Some(render_frames));
     let mut speech = load_continuous_active_speech_frames(32, -18.);
     for period in &mut speech {
         for (sample, room) in period.iter_mut().zip(noise.next_frame(FRAME_SAMPLES)) {
@@ -4908,7 +4904,7 @@ fn closed_loop_duplex_scorecard_negative_control_falsification() {
         eos_to_first_tool_ms: compute_percentile_summary(&[18.0]),
         eos_to_first_audio_ms: compute_percentile_summary(&[35.0]),
         barge_in_cutoff_ms: compute_percentile_summary(&[40.0]),
-        interruption_sweep: Some(InterruptionSweep { attempted: 78, missed: 0, missed_at: Vec::new() }),
+        interruption_sweep: Some(InterruptionSweep { attempted: 78, missed: 0, missed_at: Vec::new() }), measured_room_sweep: None,
         barge_in_local_flush_ms: None,
         false_interrupt_retract_ms: compute_percentile_summary(&[80.0]),
         overlap_ms: compute_percentile_summary(&[0.0]),
@@ -5047,6 +5043,7 @@ fn closed_loop_offline_duplex_scorecard_export() {
     let (quiet_ms, quiet) = sweep_interruptions("quiet", interrupt_in_quiet_room);
     let (kitchen_ms, kitchen) = sweep_interruptions("kitchen", interrupt_over_kitchen_noise);
     cutoff_samples.extend(quiet_ms.into_iter().chain(kitchen_ms));
+    let (_, real) = sweep_interruptions("measured kitchen", |frames| { ROOM.set(measured_room); interrupt_over_kitchen_noise(frames) });
 
     let mut scorecard = DuplexScorecard {
         schema_version: 1,
@@ -5062,6 +5059,7 @@ fn closed_loop_offline_duplex_scorecard_export() {
             missed: quiet.missed + kitchen.missed,
             missed_at: [quiet.missed_at, kitchen.missed_at].concat(),
         }),
+        measured_room_sweep: Some(real),
         barge_in_local_flush_ms: None,
         false_interrupt_retract_ms: compute_percentile_summary(&retract_samples),
         overlap_ms: compute_percentile_summary(&overlap_samples),
@@ -7275,7 +7273,7 @@ fn live_closed_loop_voice_eval() {
         eos_to_first_tool_ms: compute_percentile_summary(&eos_to_first_tool_samples_ms),
         eos_to_first_audio_ms: compute_percentile_summary(&eos_to_first_audio_samples_ms),
         barge_in_cutoff_ms: compute_percentile_summary(&barge_cutoff_samples_ms),
-        interruption_sweep: None,
+        interruption_sweep: None, measured_room_sweep: None,
         barge_in_local_flush_ms: Some(compute_percentile_summary(&barge_local_flush_samples_ms)),
         false_interrupt_retract_ms: compute_percentile_summary(
             &false_interrupt_retract_samples_ms,

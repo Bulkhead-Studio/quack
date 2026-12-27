@@ -386,6 +386,7 @@ class GateResult:
     shortfalls: list[str] = field(default_factory=list)  # Still short of the finished standard.
     fixed: list[str] = field(default_factory=list)  # Red on the household's build, passing here.
     voice: dict | None = None  # What a build has earned. Only `voice-promotion` sets it.
+    wake_pack_sha256: str = ""  # The wake files that were measured. Displays install no others.
 
     def to_dict(self) -> dict:
         data = {
@@ -399,7 +400,7 @@ class GateResult:
         if self.subchecks is not None:
             data["subchecks"] = self.subchecks
         data.update({k: v for k, v in (("shortfalls", self.shortfalls), ("fixed", self.fixed),
-                                       ("voice", self.voice)) if v})
+                                       ("voice", self.voice), ("wake_pack_sha256", self.wake_pack_sha256)) if v})
         return data
 
 
@@ -1421,8 +1422,9 @@ def _complete_offline_duplex(sc: dict) -> bool:
                        for k in ("self_barge_in_count", "hw_nonzero_samples"))
                 or any(s["overlap_ms"] != 0 for s in scenarios)):
             return False
-        sweep = sc["interruption_sweep"]
-        if (sweep["attempted"] != OFFLINE_INTERRUPTIONS or sweep["missed"] != len(sweep["missed_at"])
+        sweep, real = sweeps = sc["interruption_sweep"], sc["measured_room_sweep"]
+        if ([s["attempted"] for s in sweeps] != [OFFLINE_INTERRUPTIONS, OFFLINE_INTERRUPTIONS // 2]
+                or any(s["missed"] != len(s["missed_at"]) for s in sweeps)
                 or sc["barge_in_cutoff_ms"]["count"] != 3 + sweep["attempted"] - sweep["missed"]):
             return False
         for key, minimum in OFFLINE_DUPLEX_COUNTS.items():
@@ -1524,20 +1526,17 @@ def _parse_duplex_scorecard_gate(
         audio_details = f"p95={audio_p95} ms, ceiling=2200 ms (scripted provider: appliance overhead only)"
     subchecks.append({"id": "invariant:eos-to-first-audio-p95", "status": "pass" if audio_ok else "fail",
                       "details": audio_details})
-    cutoff = sc.get("barge_in_cutoff_ms") or {}
-    local_flush = sc.get("barge_in_local_flush_ms") or {}
-    retract = sc.get("false_interrupt_retract_ms") or {}
-    overlap = sc.get("overlap_ms") or {}
-
-    barge_p95 = cutoff.get("p95_ms")
-    flush_p95 = local_flush.get("p95_ms") if isinstance(local_flush, dict) else None
-    retract_p95 = retract.get("p95_ms")
+    cutoff, local_flush, retract, overlap = (sc.get(key) or {} for key in (
+        "barge_in_cutoff_ms", "barge_in_local_flush_ms", "false_interrupt_retract_ms", "overlap_ms"))
+    barge_p95, flush_p95, retract_p95 = (metric.get("p95_ms") for metric in (cutoff, local_flush, retract))
     overlap_max = overlap.get("max_ms")
 
     shortfalls, fixed = [], []
     if mode == "offline":
         found = {"p95_ms": float(barge_p95), "missed": sc["interruption_sweep"]["missed"]}
-        cutoff_ok = all(found[key] <= max(*household[key], done) for key, done in INTERRUPTION_DONE.items())
+        real = sc["measured_room_sweep"]  # The display's own acoustics. Nothing may get worse there either.
+        cutoff_ok = (all(found[key] <= max(*household[key], done) for key, done in INTERRUPTION_DONE.items())
+                     and real["missed"] <= max(household.get("measured_missed", [0])))
         # Two 20 ms frames beyond the best run, or fewer misses than any run.
         if cutoff_ok and (found["p95_ms"] <= min(household["p95_ms"]) - 40 or found["missed"] < min(household["missed"])):
             fixed.append("interruptions")
@@ -1545,6 +1544,8 @@ def _parse_duplex_scorecard_gate(
             shortfalls.append(f"interruption p95 {found['p95_ms']:.0f} ms (target {INTERRUPTION_DONE['p95_ms']:.0f} ms)")
         if found["missed"]:
             shortfalls.append(f"{found['missed']} of {OFFLINE_INTERRUPTIONS} interruptions talked over")
+        if real["missed"]:
+            shortfalls.append(f"{real['missed']} of {real['attempted']} missed over kitchen noise in the display's own acoustics")
     else:
         cutoff_ok = ((flush_p95 is not None and float(flush_p95) <= 250.0)
                      or (barge_p95 is not None and float(barge_p95) <= 250.0))
@@ -3194,6 +3195,7 @@ def write_eval_receipt(
         "hard_failures": payload["hard_failures"],
         "checks": {g["id"]: g["status"] for g in payload["gates"]},
         "voice": payload.get("voice"), "voice_evidence": voice_evidence,
+        "wake_pack_sha256": next((g.get("wake_pack_sha256") for g in payload["gates"] if g["id"] == "whisper-wake-bench"), None),
         "deltas_vs_baseline": payload["deltas_vs_baseline"],
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3975,11 +3977,10 @@ def run_whisper_wake_bench_gate(
     assert wb_spec and wb_spec.loader
     wb_mod = importlib.util.module_from_spec(wb_spec)
     wb_spec.loader.exec_module(wb_mod)
-    household_pack = ((baseline or {}).get("voice_reference") or {}).get("wake_pack_sha256") or ""
     cmd = [
         *_python_script_cmd("tools/quack-wake-bench.py"),
         "--bench-cache", str(wb_mod.discover_bench_cache()), "--neg-hours", "1.6",
-        "--auto-compile", "--household-pack", household_pack, "--out", str(out_json), "--json",
+        "--auto-compile", *wb_mod.household_pack_args(baseline), "--out", str(out_json), "--json",
     ]
     res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -4006,13 +4007,12 @@ def run_whisper_wake_bench_gate(
             f"eval_total_cpu_pct={total_cpu}% (<={max_total_cpu_pct:.1f}%), "
             f"adapt_max_neg_margin={metrics_out.get('adapt_max_neg_margin')}"
         )
-        known = total_cpu_ok and wb_mod.known_household_false_wakes(
-            sc, household_pack, ((baseline or {}).get("measured_metrics") or {}).get("faph"))
+        known = total_cpu_ok and wb_mod.known_household_false_wakes(sc, baseline)
         status = "pass" if ok else "known" if known else "blocked" if is_blocked else "fail"
         if not ok:
             details = known or (f"blocked: {sc.get('blocked_reason') or details}" if is_blocked else f"rc={res.returncode}: {details}")
         return GateResult("whisper-wake-bench", status, elapsed_ms, details, WAKE_BENCH_REPRO, [str(out_json)] if out_json.is_file() else [],
-                          subchecks, shortfalls=[known] if status == "known" else []), metrics_out
+                          subchecks, shortfalls=[known] if status == "known" else [], wake_pack_sha256=str(m.get("pack_sha256") or "")), metrics_out
     except ValueError as exc:
         err_tail = _tail_line((res.stderr or "") + "\n" + (res.stdout or ""), str(exc))
         return GateResult("whisper-wake-bench", "fail", elapsed_ms, f"invalid whisper-wake-bench JSON (rc={res.returncode}): {err_tail}", WAKE_BENCH_REPRO), metrics_out
@@ -5684,9 +5684,10 @@ def run_verdict_selftest(as_json: bool = False) -> int:
                            for name in sorted(OFFLINE_DUPLEX_SCENARIOS)],
                 **{key:metric(n) for key, n in OFFLINE_DUPLEX_COUNTS.items()})
 
-    def interrupted(ms, missed=0):
+    def interrupted(ms, missed=0, real=0):
         return dict(barge_in_cutoff_ms=metric(3 + OFFLINE_INTERRUPTIONS - missed, ms), interruption_sweep=dict(
-            attempted=OFFLINE_INTERRUPTIONS, missed=missed, missed_at=["quiet:30"] * missed))
+            attempted=OFFLINE_INTERRUPTIONS, missed=missed, missed_at=["quiet:30"] * missed),
+            measured_room_sweep=dict(attempted=39, missed=real, missed_at=["kitchen:30"] * real))
 
     card.update(interrupted(0.))
     with tempfile.TemporaryDirectory() as td:
@@ -5703,7 +5704,11 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             return _parse_duplex_scorecard_gate("voice-duplex-scorecard", path, run_rc=0, duration_ms=0,
                                                 run_tail="", repro_cmd="", household=household)
 
-        slow, quick = {"p95_ms": [520., 580.], "missed": [1, 2]}, {"p95_ms": [100., 100.], "missed": [0, 0]}
+        slow, quick = {"p95_ms": [520., 580.], "missed": [1, 2], "measured_missed": [18, 19]}, {"p95_ms": [100., 100.], "missed": [0, 0]}
+        for real, household, expected in ((19, slow, "known"), (20, slow, "fail"), (1, quick, "fail"), (0, slow, "pass")):
+            path.write_text(json.dumps(dict(card, **interrupted(270., real=real))))
+            if (got := judge(household)).status != expected:
+                raise AssertionError(f"{real} missed in the measured room against {household}: {got}")
         for ms, missed, household, expected, better in (
                 (280., 0, HOUSEHOLD_DONE, "pass", False), (300., 0, HOUSEHOLD_DONE, "fail", False),
                 (270., 0, quick, "pass", False), (580., 2, slow, "known", False), (500., 1, slow, "known", False),
@@ -6220,14 +6225,14 @@ esac""",
 
     # WhisperWake bench gate: --bench-cache wiring, the CPU ceiling, blocked corpora, and the household's known false wakes.
     wb_m = {"faph": 0.2, "frr": 0.01, "eval_duty_pct": 9.5, "eval_total_cpu_pct": 17.8, "adapt_max_neg_margin": 0.42,
-            "leakage_audit": {"manifest_verified": False, "dedicated_holdout_only": True}, "unique_audio_hours": 1.6, "requested_neg_hours": 1.6}
+            "leakage_audit": {"manifest_verified": False, "pinned_corpora": True}, "unique_audio_hours": 1.6, "requested_neg_hours": 1.6}
     wb_red = {**wb_m, "faph": 1.0, "pack_sha256": "c" * 64}
     wb_base = {**baseline, "measured_metrics": {**baseline["measured_metrics"], "faph": 1.0},
-               "voice_reference": {**baseline["voice_reference"], "wake_pack_sha256": "c" * 64}}
-    def _wb_red(drop: str = "", frr: str = "pass", **metrics: Any) -> dict[str, Any]:
-        checks = {"faph": "fail", "frr": frr, "eval-duty": "pass", "eval-total-cpu": "pass", "50step-map-drift": "pass"}
-        return dict(status="fail", failed=1, metrics={**wb_red, **metrics},
-                    gates=[{"id": f"whisper-wake-{name}", "status": status} for name, status in checks.items() if name != drop])
+               "voice_reference": {**baseline["voice_reference"], "wake_pack_sha256": "c" * 64, "wake_unseen_corpora": {"new": "e" * 64}}}
+    def _wb_red(**metrics: Any) -> dict[str, Any]:  # Every other way to be refused: quack-wake-bench.py --self-test.
+        return dict(status="fail", failed=1, metrics={**wb_red, **metrics}, gates=[
+            {"id": f"whisper-wake-{name}", "status": "fail" if name == "faph" else "pass"}
+            for name in ("faph", "frr", "eval-duty", "eval-total-cpu", "50step-map-drift")])
     with tempfile.TemporaryDirectory(prefix="quack-wb-selftest-") as wtd, patch.dict(os.environ, {"QUACK_EVAL_CACHE": f"{wtd}/custom"}):
         for label, changes, expected in (
             ("clean", {}, "pass"),
@@ -6235,20 +6240,14 @@ esac""",
             ("too little audio", dict(status="blocked", blocked=1, blocked_reason="under-hydrated negative corpus"), "blocked"),
             ("the household's own pack", _wb_red(), "known"),
             ("another pack", _wb_red(pack_sha256="d" * 64), "fail"),
-            ("worse than the household", _wb_red(faph=1.3), "fail"),
-            ("audio it may have trained on", _wb_red(leakage_audit={}), "fail"),
-            ("a pass on audio it may have trained on", dict(metrics={**wb_m, "leakage_audit": {}}), "fail"),
-            ("too little audio to call it known", _wb_red(unique_audio_hours=0.58), "fail"),
-            ("a missing check", _wb_red(drop="frr"), "fail"),
-            ("a blocked check beside it", dict(_wb_red(), blocked=1), "fail"),
-            ("a second red check", _wb_red(frr="fail"), "fail"),
+            ("a pass on audio it may have trained on", dict(metrics={**wb_m, "leakage_audit": {"dedicated_holdout_only": True}}), "fail"),
             ("known pack over the CPU ceiling", _wb_red(eval_total_cpu_pct=28.4), "fail"),
         ):
             payload = json.dumps({"schema_version": 2, "status": "pass", "skipped": 0, "blocked": 0, "failed": 0, "metrics": wb_m, "gates": [], **changes})
-            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], int(expected != "pass"), payload, "")) as ran:
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], int(changes.get("status", "pass") != "pass"), payload, "")) as ran:
                 got, _ = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=wb_base)
             sent = ran.call_args.args[0]
-            if (got.status != expected or bool(got.shortfalls) != (expected == "known") or f"{wtd}/custom" not in sent or "c" * 64 not in sent
+            if (got.status != expected or bool(got.shortfalls) != (expected == "known") or f"{wtd}/custom" not in sent or not {"c" * 64, "e" * 64} <= {*sent}
                     or expected == "blocked" and build_eval_scorecard_v2(
                         gate_label="release", scope_label="voice", gates=[got], git_sha="0" * 12, baseline_sha="0" * 12, deltas_vs_baseline={},
                         hard_failures=[], stochastic_rates={}, repro_cmd="", total_ms=1.0)["status"] != "blocked"):

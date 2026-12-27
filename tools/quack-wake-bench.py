@@ -1068,6 +1068,7 @@ def run_real_audio_benchmark(
     aec3_cache_dir: Path | None = None,
     allow_legacy_pack: bool = False,
     require_manifest: bool = False,
+    unseen_corpora: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Run real WhisperWake streaming benchmark over cached multilingual corpora + RIRs + AEC3 music positives."""
     import numpy as np
@@ -1077,6 +1078,7 @@ def run_real_audio_benchmark(
     train_cal_hashes, manifest_verified, manifest_status = WB["load_train_cal_pcm_manifest"](
         pack_dir, allow_legacy_pack=allow_legacy_pack, require_manifest=require_manifest
     )
+    only = None if manifest_verified else unseen_corpora
     board_profile = load_board_acoustic_profile(
         board=board, profile_path=board_profile_path, preset=board_preset
     )
@@ -1152,8 +1154,8 @@ def run_real_audio_benchmark(
     static_neg_clips: list[tuple[str, Any]] = []
     # Add phonetic confusers (rust-parity-wavs neg__* + repo negatives).
     for conf_dir in (bench_cache / "rust-parity-wavs", REPO_ROOT / "crates" / "wakeword" / "fixtures" / "negatives"):
-        if not conf_dir.is_dir():
-            continue
+        if only is not None or not conf_dir.is_dir():
+            continue  # The pack may have trained on these confusers.
         for wp in sorted(conf_dir.glob("*.wav")):
             if conf_dir.name == "rust-parity-wavs" and not wp.name.startswith("neg__"):
                 continue
@@ -1184,7 +1186,7 @@ def run_real_audio_benchmark(
             seen_pcm_hashes.add(ch)
             yield label, clip
         for label, clip in WB["iter_heldout_cache_clips"](
-            bench_cache, train_cal_hashes=train_cal_hashes, stats_out=neg_stats
+            bench_cache, train_cal_hashes=train_cal_hashes, stats_out=neg_stats, only=only
         ):
             clip_np = np.asarray(clip, dtype=np.float32)
             ch = WB["pcm_content_sha256"](clip_np)
@@ -1378,6 +1380,8 @@ def run_real_audio_benchmark(
             "manifest_hashes_loaded": len(train_cal_hashes),
             "manifest_excluded_clips": int(neg_stats.get("manifest_excluded_clips", 0)) + static_manifest_excluded,
             "dedicated_holdout_only": bool(neg_stats.get("dedicated_holdout_only", False)),
+            # Checked again after use: a recording replaced during the run is not the pinned one.
+            "pinned_corpora": bool(neg_stats.get("pinned_corpora")) and all(WB["sha256_file"](Path(p)) in only for p in neg_stats["files"]),
             "excluded_train_cal_files": list(neg_stats.get("excluded_train_cal_files") or []),
             "content_dedup_dropped": int(neg_stats.get("content_dedup_dropped", 0)) + static_dedup_dropped,
         },
@@ -1756,7 +1760,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=4, help="ONNX Runtime intra-op threads (default: 4)")
     ap.add_argument("--auto-compile", action="store_true", help="Compile WhisperWake pack if presets are missing")
     ap.add_argument("--allow-legacy-pack", action="store_true", help="Permit pre-manifest WhisperWake packs lacking train_cal_pcm_hashes.json (reports manifest_verified=false)")
-    ap.add_argument("--household-pack", default="", metavar="SHA256", help="Also accept a pre-manifest pack that is byte-identical to the one the household runs")
+    ap.add_argument("--household-pack", default="", metavar="SHA256", help="Accept this pre-manifest pack, scored only on --unseen-corpus files")
+    ap.add_argument("--unseen-corpus", action="append", default=[], metavar="SHA256", help="A recording file the household pack cannot have trained on (repeatable)")
     ap.add_argument("--out", type=Path, default=None, help="Optional output JSON scorecard path")
     ap.add_argument("--json", action="store_true", help="Print ONLY valid JSON scorecard to stdout")
     args = ap.parse_args(argv)
@@ -1764,9 +1769,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         sc = run_self_test()
     else:
+        snapshot = tempfile.TemporaryDirectory(prefix="quack-wake-pack-")
         try:
             eff_neg_hours = QUICK_NEG_HOURS if args.quick else args.neg_hours
-            pack_dir = _locate_pack_dir(args.pack_dir, args.bench_cache, args.auto_compile)
+            # Score a private copy, so the reported digest always names the files that were scored.
+            pack_dir = Path(shutil.copytree(_locate_pack_dir(args.pack_dir, args.bench_cache, args.auto_compile), Path(snapshot.name) / "pack", symlinks=True))
             household = bool(args.household_pack) and WB["wake_pack_sha256"](pack_dir) == args.household_pack
             sc = run_real_audio_benchmark(
                 pack_dir=pack_dir,
@@ -1782,6 +1789,7 @@ def main(argv: list[str] | None = None) -> int:
                 aec3_cache_dir=args.aec3_cache_dir,
                 allow_legacy_pack=args.allow_legacy_pack or household,
                 require_manifest=args.auto_compile and not household,
+                unseen_corpora=frozenset(args.unseen_corpus) if household else None,
             )
         except Exception as exc:
             repro = f"uv run --script tools/quack-wake-bench.py --probe {shlex.quote(args.probe)} --json"
@@ -1806,6 +1814,8 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 ],
             }
+        finally:
+            snapshot.cleanup()
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

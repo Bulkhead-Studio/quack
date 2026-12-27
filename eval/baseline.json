@@ -14,10 +14,19 @@
   "voice_reference": {
     "git_sha": "8b6ceeff54af",
     "proofs_at": "8b6ceeff54af",
-    "interruptions": { "p95_ms": [420, 480], "missed": [0, 2] },
+    "interruptions": { "p95_ms": [420, 480], "missed": [0, 2], "measured_missed": [18, 18] },
     "known_failures": {},
     "lab_standin_known_failures": {},
-    "wake_pack_sha256": "48d8578ab4192da5df3949f15857401f098f92b2f1bff7e0669d18f252f7e77e"
+    "wake_pack_sha256": "baba9d815dcb50a77488b5173d5727b5a40ad95d8817ae9ea629b085737a82a2",
+    "wake_unseen_corpora": {
+      "audioset_balanced_test_0.parquet": "38baa63ea6ac649bb14d473bed61b891503d9a7b2a8c270ad42ced619d2ede24",
+      "audioset_balanced_test_1.parquet": "323783ee27baacabcd4e5273d0dc939f26420f2777f16e81f84e143b5ad67a31",
+      "esc50_0.parquet": "01fafd618bad0813b1c844466c35d0aea4ee02aeb0ffcde6e012ca48dcd38dbb",
+      "fleurs_en_test.parquet": "6428a4d04d3aac29e16b45e039bb1470a8bd7aa334cf92f7984c9c520d1f234d",
+      "fleurs_he_test.parquet": "a02a744c016aa48289cfc50368e88ed3762df12ccfb330a3b53668db718fdace",
+      "fleurs_ru_test.parquet": "1e5bbee150c05a219c6c318e95d765886d34b4d179e8ab06dbecdb2791ac9a5d",
+      "librispeech_test_clean.parquet": "7113aa4c3cf963fb54697145719a7725f984c8836d1c494a554cbb9f1a017df0"
+    }
   },
   "hard_invariants": {
     "hw_nonzero_samples": 0,
@@ -45,7 +54,7 @@
     "judge_min_kappa": 0.8
   },
   "measured_metrics": {
-    "faph": 1.0743,
+    "faph": 1.0777,
     "frr": 0.05,
     "eval_duty_pct": 15.0,
     "adapt_max_neg_margin": 0.35,

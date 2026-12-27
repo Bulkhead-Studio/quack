@@ -53,6 +53,8 @@ TRAIN_CAL_PARQUETS = frozenset(
         "librispeech_test_other.parquet",
     }
 )
+# Everything else in a wake pack counts: an encoder can keep its weights in a side file of any name.
+WAKE_NOTES = frozenset({"SHA256SUMS", "calibration-summary.json", "train_cal_pcm_hashes.json", ".DS_Store"})
 WAKE_CHECKS = frozenset(f"whisper-wake-{name}" for name in ("faph", "frr", "eval-duty", "eval-total-cpu", "50step-map-drift"))
 HELDOUT_CORPUS_PREFIXES = (
     "fleurs_en_test",
@@ -105,29 +107,43 @@ def discover_bench_cache(explicit: Path | None = None, env: dict[str, str] | Non
 
 
 def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def wake_pack_sha256(pack_dir: Path) -> str:
-    """Identity of the wake files a display runs: the encoder, the negative bank and every preset."""
-    names = ["tiny-encoder.int8.onnx", "neg_bank.qnb1", *sorted(f"presets/{p.name}" for p in (pack_dir / "presets").glob("*.qwake"))]
-    lines = "".join(f"{sha256_file(pack_dir / name)}  {name}\n" for name in names if (pack_dir / name).is_file())
+    """Identity of a wake pack: every file in it except notes the app never reads.
+
+    The installer on each display computes the same digest and accepts only the pack a release was measured with.
+    """
+    files = {p.relative_to(pack_dir).as_posix(): p for p in pack_dir.rglob("*") if (p.is_symlink() or p.is_file()) and p.name not in WAKE_NOTES}
+    lines = "".join(f"{'not a regular file' if p.is_symlink() else sha256_file(p)}  {name}\n" for name, p in sorted(files.items()))
     return hashlib.sha256(lines.encode()).hexdigest()
 
 
 def measured_on_unseen_audio(metrics: dict[str, Any]) -> bool:
-    """The pack provably never trained on the audio it was scored with."""
+    """The pack provably never trained on the audio it was scored with: its own training manifest excluded every
+    match, or every recording was pinned by content as newer than the pack. File names prove nothing."""
     audit = metrics.get("leakage_audit") or {}
-    return audit.get("manifest_verified") is True or audit.get("dedicated_holdout_only") is True
+    return audit.get("manifest_verified") is True or audit.get("pinned_corpora") is True
 
 
-def known_household_false_wakes(scorecard: dict[str, Any], household_pack: str, household_faph: Any) -> str | None:
+def household_pack_args(baseline: dict[str, Any] | None) -> list[str]:
+    """Let the benchmark score the household's own pack, which has no training manifest, on recordings newer than it."""
+    voice = (baseline or {}).get("voice_reference") or {}
+    corpora = (voice.get("wake_unseen_corpora") or {}).values()
+    return ["--household-pack", voice.get("wake_pack_sha256") or "", *(arg for sha in corpora for arg in ("--unseen-corpus", sha))]
+
+
+def known_household_false_wakes(scorecard: dict[str, Any], baseline: dict[str, Any] | None) -> str | None:
     """Mark the false-wake check `known` when the household already runs this exact pack. Returns the shortfall.
 
     WHY: on audio it never trained on, the installed pack wakes falsely more often than the limit allows.
     Refusing to ship the same files again protects no one. Another pack, a worse result, too little audio,
     audio the pack may have trained on, a missing check or a second red one still fails.
     """
+    household_pack = ((baseline or {}).get("voice_reference") or {}).get("wake_pack_sha256")
+    household_faph = ((baseline or {}).get("measured_metrics") or {}).get("faph")
     metrics, checks = scorecard.get("metrics") or {}, scorecard.get("gates") or []
     red = [g for g in checks if g.get("status") != "pass"]
     numbers = [metrics.get("faph"), household_faph, metrics.get("unique_audio_hours"), metrics.get("requested_neg_hours")]
@@ -612,8 +628,11 @@ def iter_heldout_cache_clips(
     *,
     train_cal_hashes: frozenset[str],
     stats_out: dict[str, Any] | None = None,
+    only: frozenset[str] | None = None,
 ) -> Any:
     """Real held-out negative clip loader shared by `quack-wake-bench.py` and self-tests.
+
+    `only` names files by SHA-256 for a pack without a training manifest, and nothing else is loaded.
 
     Discovers held-out parquets & raw audio (`holdout/` dirs, `*holdout*`, `wake_holdout_*`,
     `fleurs_*_test`, `librispeech_test_clean`, `audioset*`, `esc50*`, `musan*`, `dipco*`),
@@ -636,8 +655,11 @@ def iter_heldout_cache_clips(
                 if rp in seen_files:
                     continue
                 seen_files.add(rp)
-                # A held-out name on a link to a training corpus does not make its audio unseen.
-                is_ho = (is_holdout_corpus_path(p) or is_holdout_corpus_path(rp)) and rp.name.lower() not in TRAIN_CAL_PARQUETS
+                if only is not None:
+                    if sha256_file(rp) in only:
+                        (dedicated_pqs if rp.suffix.lower() == ".parquet" else dedicated_audio).append(p)
+                    continue
+                is_ho = is_holdout_corpus_path(p) or is_holdout_corpus_path(rp)
                 if p.suffix.lower() == ".parquet":
                     if is_ho:
                         dedicated_pqs.append(p)
@@ -655,6 +677,8 @@ def iter_heldout_cache_clips(
 
     stats: dict[str, Any] = {
         "dedicated_holdout_only": has_dedicated,
+        "pinned_corpora": only is not None and has_dedicated,
+        "files": [str(p) for p in (*active_pqs, *dedicated_audio)],
         "excluded_train_cal_files": excluded_train_cal_files,
         "corpora_loaded": [p.name for p in active_pqs] + ([f"holdout_audio({len(dedicated_audio)})"] if dedicated_audio else []),
         "manifest_excluded_clips": 0,
@@ -1031,6 +1055,46 @@ def run_r1_selftest_controls(
             and (not pq_checked or ho_pq_hash in bench_hashes)
             and pcm_content_sha256(tr_a) not in bench_hashes
         )
+
+        # Without a manifest only recordings pinned by content count. A held-out name on training audio does not.
+        (syn_data / "holdout" / "looks_unseen.wav").symlink_to(next(p for p in syn_data.rglob("*.wav") if pcm_content_sha256(_read_audio_clip_16k(p)) == pcm_content_sha256(tr_a)))
+        pin_stats: dict[str, Any] = {}
+        pinned = list(iter_heldout_cache_clips(syn_cache, train_cal_hashes=frozenset(), stats_out=pin_stats,
+                                               only=frozenset({sha256_file(syn_data / "wake_holdout_extra.wav")})))
+        named = list(iter_heldout_cache_clips(syn_cache, train_cal_hashes=frozenset()))
+        unpinned: dict[str, Any] = {}
+        p8_zero_overlap = (
+            p8_zero_overlap
+            and [pcm_content_sha256(clip) for _, clip in pinned] == [pcm_content_sha256(ho_d)]
+            and pcm_content_sha256(tr_a) in {pcm_content_sha256(clip) for _, clip in named}  # What pinning prevents.
+            and not list(iter_heldout_cache_clips(syn_cache, train_cal_hashes=frozenset(), stats_out=unpinned, only=frozenset()))
+            and measured_on_unseen_audio({"leakage_audit": pin_stats})
+            and not measured_on_unseen_audio({"leakage_audit": unpinned})
+            and not measured_on_unseen_audio({"leakage_audit": bench_stats})
+        )
+
+        # device deployment verification expects this same digest from the installer. Change both together.
+        for name, data in (("tiny-encoder.int8.onnx", "encoder"), ("neg_bank.qnb1", "bank"), ("presets/hey_quack.qwake", "preset"), *((n, "note") for n in WAKE_NOTES)):
+            (tmp / "digest-pack" / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / "digest-pack" / name).write_text(data)
+        p8_zero_overlap = p8_zero_overlap and wake_pack_sha256(tmp / "digest-pack") == "15cd286e53558ff01958e1aa2bded9ab1d9af6aaf2e7aed2e9622f07ceb0cb43"
+        (tmp / "digest-pack" / "encoder.weights").write_text("a side file the encoder loads")
+        p8_zero_overlap = p8_zero_overlap and wake_pack_sha256(tmp / "digest-pack") != "15cd286e53558ff01958e1aa2bded9ab1d9af6aaf2e7aed2e9622f07ceb0cb43"
+
+        # The household's own pack is `known` only for its false wakes, and only while nothing else is wrong.
+        house = {"voice_reference": {"wake_pack_sha256": "c" * 64}, "measured_metrics": {"faph": 1.0}}
+        red_faph = {"faph": 1.0, "pack_sha256": "c" * 64, "unique_audio_hours": 1.6, "requested_neg_hours": 1.6, "leakage_audit": pin_stats}
+
+        def _known(changes: dict[str, Any] | None = None, drop: str = "", also_red: str = "", baseline: Any = house, **counts: Any) -> bool:
+            card = {"failed": 1, "blocked": 0, "skipped": 0, **counts, "metrics": {**red_faph, **(changes or {})}, "gates": [
+                {"id": check, "status": "fail" if check in ("whisper-wake-faph", also_red) else "pass"} for check in sorted(WAKE_CHECKS) if check != drop]}
+            return known_household_false_wakes(card, baseline) is not None
+
+        p8_zero_overlap = p8_zero_overlap and _known() and not any((
+            _known({"pack_sha256": "d" * 64}), _known({"faph": 1.01}), _known({"faph": float("nan")}), _known({"faph": True}),
+            _known({"unique_audio_hours": 0.58}), _known({"leakage_audit": bench_stats}), _known(drop="whisper-wake-frr"),
+            _known(also_red="whisper-wake-frr"), _known(blocked=1), _known(skipped=1), _known(failed=2), _known(baseline={}),
+        ))
 
         # P1 #9 + P1 #3: Under-hydrated corpus reports status='blocked' (not 'pass' and not 'fail'),
         # real FAPH violation reports 'fail', zero-music-recall fails closed, 0/10h 95% CI upper != <=0.10.
