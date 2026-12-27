@@ -731,6 +731,8 @@ export component CompanionWindow inherits Window {
     in property <string> quack-canvas-hint-text: "";
     in property <bool> quack-canvas-hint-shown: false;
     in property <bool> quack-canvas-has-audio: false;
+    in property <bool> quack-canvas-clue-playing: false;
+    in property <bool> quack-canvas-revealing: false;
     in property <int> quack-canvas-score: 0;
     in property <int> quack-canvas-round-index: 0;
     in property <int> quack-canvas-total-rounds: 0;
@@ -4749,6 +4751,11 @@ export component CompanionWindow inherits Window {
         hint-text: root.quack-canvas-hint-text;
         hint-shown: root.quack-canvas-hint-shown;
         has-audio: root.quack-canvas-has-audio;
+        clue-playing: root.quack-canvas-clue-playing;
+        revealing: root.quack-canvas-revealing;
+        voice-configured: root.quack-voice-configured;
+        mic-off: root.mic-off;
+        voice-listening: root.state == "listening" || root.state == "thinking";
         score: root.quack-canvas-score;
         round-index: root.quack-canvas-round-index;
         total-rounds: root.quack-canvas-total-rounds;
@@ -4764,6 +4771,7 @@ export component CompanionWindow inherits Window {
         options: root.quack-canvas-options;
         close => { root.quack-canvas-close(); }
         save-pack => { root.quack-canvas-save-pack(); }
+        talk => { root.open-voice(); }
         interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
         // The helper renders the full viewport even while a voice or volume bar pushes the frame.
         wpe-touch(kind, tx, ty) => {

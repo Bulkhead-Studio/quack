@@ -248,7 +248,42 @@ impl SettledInput {
     }
 }
 
-fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str, Value)> {
+/// True when the latest screen context or tool receipt in `messages` indicates an active
+/// sound-based game (`choice_quiz` or `memory_grid`). Suppresses `final_sound` shortcut hijacks
+/// so parent coaching like "איזה צליל עושה כלב?" or "איך עושה כלב?" never covers an active quiz
+/// with Sound Packs (including touch-launched games with no prior `canvas_show` tool receipt).
+fn sound_game_active_in_messages(messages: &[Value]) -> bool {
+    for item in messages.iter().rev() {
+        if let Some(txt) = user_text(item)
+            && txt.starts_with("[Context]")
+        {
+            return ((txt.contains("foreground=canvas") && txt.contains("active_canvas="))
+                && (txt.contains("select_answer") || txt.contains("flip_card")))
+                || txt.contains("choice_quiz")
+                || txt.contains("memory_grid")
+                || txt.contains("builtin-guess-sound")
+                || txt.contains("builtin-sound-memory");
+        }
+        if item["type"] == "function_call_output"
+            && let Some(out) = item["output"].as_str()
+        {
+            if out.contains("\"was_active\":true") {
+                return false;
+            }
+            if out.contains("\"choice_quiz\"") || out.contains("\"memory_grid\"") {
+                return !out.contains("\"completed\":true");
+            }
+        }
+    }
+    false
+}
+
+fn media_call(
+    request: &str,
+    key: &str,
+    tools: &[Value],
+    sound_game_active: bool,
+) -> Option<(&'static str, Value)> {
     let command_safe = !request.contains(['?', ';', '\n', ':', '/', '"', '“', '”', '«', '»']);
     let (name, args) = match key {
         _ if let Some(control) = crate::voice::spoken::transport(request) => control.call(),
@@ -264,7 +299,7 @@ fn media_call(request: &str, key: &str, tools: &[Value]) -> Option<(&'static str
         {
             ("conversation_end", json!({"reason":"done"}))
         }
-        _ if let Some(args) = final_sound(request) => ("sounds", args),
+        _ if !sound_game_active && let Some(args) = final_sound(request) => ("sounds", args),
         _ => ("music", recording(request)?),
     };
     let tool = tools.iter().find(|t| t["name"] == name)?;
@@ -334,7 +369,7 @@ pub(super) fn local_step(input: &[Value], tools: &[Value]) -> Option<BrainStepOu
         }
         (name, question.arguments())
     } else {
-        media_call(request, &key, tools)?
+        media_call(request, &key, tools, sound_game_active_in_messages(before))?
     };
     Some(single_call(name, arguments))
 }
@@ -1417,4 +1452,83 @@ fn native_revision_wait_anchors_to_last_word_at() {
         "Поставь таймер на три минуты. Нет, не надо.",
     );
     assert!(rx.try_recv().is_err(), "withdrawn timer must not emit a step");
+}
+
+#[test]
+fn local_step_blocks_sound_shortcut_during_active_sound_quiz() {
+    let tools = vec![json!({
+        "name": "sounds",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["play", "replay", "different"] },
+                "subject": { "type": "string" },
+                "lang": { "type": "string", "enum": ["en", "he", "ru"] }
+            }
+        }
+    })];
+    let msg = |text: &str| {
+        json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": text }]
+        })
+    };
+    // Outside a game, "איזה צליל עושה כלב" resolves directly to sounds.play(dog).
+    let outside = local_step(&[msg("איזה צליל עושה כלב")], &tools);
+    assert!(outside.is_some(), "outside a quiz, sound question should still resolve locally");
+
+    // Build REAL screen context from a touch-launched ChoiceQuiz via `VisibleScreenSnapshot::capture`
+    // (zero hand-typed mock strings, zero prior `canvas_show` tool receipts) so production drift
+    // between `screen_context.rs` and `local_reply.rs` is structurally impossible.
+    let dir = tempfile::tempdir().unwrap();
+    let rt = crate::tools::QuackRuntime::new(crate::tools::QuackRuntimeConfig::new(dir.path())).unwrap();
+    let frame = rt
+        .ctx
+        .canvas
+        .open_builtin_or_pack(crate::canvas::BUILTIN_GUESS_SOUND_ID, "he", None)
+        .unwrap();
+    rt.ctx
+        .canvas
+        .set_render_state(frame.session_id, frame.round_id, "native");
+    let real_quiz_delta = crate::screen_context::VisibleScreenSnapshot::capture(
+        &rt.ctx,
+        &rt.ctx.settings.get(),
+    )
+    .delta();
+    assert!(
+        real_quiz_delta.contains("foreground=canvas")
+            && real_quiz_delta.contains("active_canvas=")
+            && real_quiz_delta.contains("select_answer"),
+        "unexpected real screen_context delta: {real_quiz_delta}"
+    );
+    let real_ctx = msg(&format!("[Context] {real_quiz_delta}"));
+    for coaching in [
+        "איזה צליל עושה כלב",
+        "איך עושה כלב",
+        "What sound does a dog make",
+        "How does a dog sound",
+    ] {
+        assert!(
+            local_step(&[real_ctx.clone(), msg(coaching)], &tools).is_none(),
+            "coaching '{coaching}' during real ChoiceQuiz context must not trigger sounds.play shortcut"
+        );
+    }
+    let mem_frame = rt
+        .ctx
+        .canvas
+        .open_builtin_or_pack(crate::canvas::BUILTIN_SOUND_MEMORY_ID, "en", None)
+        .unwrap();
+    rt.ctx
+        .canvas
+        .set_render_state(mem_frame.session_id, mem_frame.round_id, "native");
+    let real_mem_delta = crate::screen_context::VisibleScreenSnapshot::capture(
+        &rt.ctx,
+        &rt.ctx.settings.get(),
+    )
+    .delta();
+    let mem_ctx = msg(&format!("[Context] {real_mem_delta}"));
+    assert!(
+        local_step(&[mem_ctx, msg("איך עושה כלב")], &tools).is_none(),
+        "HE coaching during real MemoryGrid context must not trigger sounds.play shortcut"
+    );
 }

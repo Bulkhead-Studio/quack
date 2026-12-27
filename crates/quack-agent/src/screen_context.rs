@@ -1016,11 +1016,11 @@ fn project_affordances(
                                 },
                             );
                         }
-                        if !round.hint.trim().is_empty() && !cs.hint_shown {
+                        if !round.hint.trim().is_empty() {
                             push(
                                 AffordanceRole::Button,
                                 "Show hint",
-                                "",
+                                if cs.hint_shown { "shown" } else { "" },
                                 RiskTier::Safe,
                                 AffordanceTarget::CanvasChoice {
                                     session_id: cs.session_id,

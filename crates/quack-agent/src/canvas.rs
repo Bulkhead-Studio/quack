@@ -22,10 +22,10 @@ use crate::board::{BoardProgress, RowKind};
 use crate::canvas_templates::{
     CanvasCommandSpec, ChoiceOption, ChoiceQuizPack, CreativeCanvasPayload, FastPackPayload,
     MAX_CANVAS_HTML_BYTES, MemoryGridPack, MemoryPair, QuizRound, StoryCameo, TemplateKind,
-    build_default_story_pack, build_sounds_memory_pack, deal_sound_quiz, extra_choice_hint,
-    is_safe_slug, normalize_canvas_lang, playable_game_pack, render_mint_error_card_html,
-    render_template_html, sanitize_and_wrap_creative_html, sound_opening, sounds_quiz,
-    validate_audio_cue, validate_fast_pack,
+    build_default_story_pack, build_sounds_memory_pack, is_safe_slug, normalize_canvas_lang,
+    playable_game_pack, render_mint_error_card_html, render_template_html,
+    sanitize_and_wrap_creative_html, sound_opening, sounds_quiz, validate_audio_cue,
+    validate_fast_pack,
 };
 use crate::character::CharacterCatalog;
 use crate::jobs::{JobRegistry, JobStatus};
@@ -33,6 +33,9 @@ use crate::pack_index::{PackIndex, PackLibraryQuery, PackSearchHit};
 use crate::policy::{check_family_safe, sanitize_text};
 use crate::state::{FocusMode, SettingsStore, TimerStore};
 
+mod game_stage;
+pub use game_stage::{GameRevealState, QUIZ_REVEAL_BEAT};
+use game_stage::build_memory_deck;
 pub(crate) mod picture;
 pub use picture::{Picture, PictureMode};
 mod spoken;
@@ -610,7 +613,7 @@ impl CanvasGenerator for FixtureCanvasGenerator {
                 },
                 lang: lang.to_string(),
                 age_band: req.age_band,
-                host_mode: "co_host".into(),
+                host_mode: "sfx_only".into(),
                 character_id: req.character_id.or_else(|| Some("alfred".into())),
                 rounds: vec![
                     QuizRound {
@@ -928,6 +931,10 @@ pub struct CanvasSessionSnapshot {
     #[serde(default)]
     pub memory_has_audio: bool,
     pub hint_shown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revealing: Option<GameRevealState>,
+    #[serde(default)]
+    pub missed_choices: Vec<String>,
 }
 
 impl Default for CanvasSessionSnapshot {
@@ -967,6 +974,8 @@ impl Default for CanvasSessionSnapshot {
             memory_matched: Vec::new(),
             memory_has_audio: false,
             hint_shown: false,
+            revealing: None,
+            missed_choices: Vec::new(),
         }
     }
 }
@@ -1287,6 +1296,10 @@ struct CanvasSessionInner {
     narration_summary: String,
     /// Queued `(session_id, round_id, command, args)` bridge commands to dispatch to WPE WebKit.
     pending_bridge_commands: VecDeque<(u64, u64, String, Value)>,
+    reveal_until: Option<Instant>,
+    clue_preempted_count: u16,
+    unsolicited_tts_count: u16,
+    last_answer_source: Option<crate::trace::GameAnswerSource>,
 }
 
 /// A game action produces one frame and at most one sound. Mixing a correct
@@ -1295,314 +1308,6 @@ struct GameTurn {
     result: Value,
     cue: Option<String>,
     prompt: Option<String>,
-}
-
-impl CanvasSessionInner {
-    fn play_game(
-        &mut self,
-        mut game: FastPackPayload,
-        cmd: &str,
-        args: &Value,
-    ) -> Result<GameTurn, String> {
-        let s = &mut self.snapshot;
-        let idx = s.round_index as usize;
-        let mut cue = None;
-        let mut prompt = None;
-        let result = match (&mut game, cmd) {
-            (_, "restart") => {
-                match &mut game {
-                    FastPackPayload::ChoiceQuiz(q) => {
-                        if s.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
-                            deal_sound_quiz(q, self.last_quiz_opening.as_ref());
-                            self.last_quiz_opening = sound_opening(q);
-                        }
-                        cue = q.rounds.first().and_then(|r| r.audio_cue.clone());
-                        if q.host_mode == "co_host" {
-                            prompt = Some(localized_quiz_start_prompt(q));
-                        }
-                    }
-                    FastPackPayload::MemoryGrid(m) => {
-                        self.memory_deck =
-                            build_memory_deck(&m.pairs, s.session_id.wrapping_add(s.round_id));
-                    }
-                    FastPackPayload::SpotlightStory(story) => {
-                        cue = story
-                            .scenes
-                            .first()
-                            .and_then(|scene| scene.audio_cue.clone());
-                    }
-                    FastPackPayload::Board(_) => unreachable!(),
-                }
-                if s.pack_id.as_deref() == Some(BUILTIN_GUESS_SOUND_ID) {
-                    s.html = render_template_html(&game)?;
-                    s.payload = Some(game);
-                }
-                s.round_index = 0;
-                s.score = 0;
-                s.completed = false;
-                s.feedback.clear();
-                s.hint_shown = false;
-                s.memory_matched.clear();
-                s.memory_revealed.clear();
-                s.memory_has_audio = false;
-                cue.get_or_insert_with(|| "whoosh".into());
-                json!({"status":"restarted"})
-            }
-            (_, "replay_sound") => {
-                cue = match &game {
-                    FastPackPayload::ChoiceQuiz(q) => {
-                        q.rounds.get(idx).and_then(|r| r.audio_cue.clone())
-                    }
-                    FastPackPayload::SpotlightStory(story) => story
-                        .scenes
-                        .get(idx)
-                        .and_then(|scene| scene.audio_cue.clone()),
-                    FastPackPayload::MemoryGrid(_) => s
-                        .memory_revealed
-                        .last()
-                        .and_then(|&i| self.memory_deck.get(i))
-                        .and_then(|card| card.audio_cue.clone()),
-                    FastPackPayload::Board(_) => None,
-                };
-                if cue.is_none() {
-                    return Err("no sound to replay".into());
-                }
-                // The canonical sound ID often *is* the answer. Keep it out of the tool receipt.
-                json!({"status":"replayed"})
-            }
-            (FastPackPayload::ChoiceQuiz(q), "show_hint") => {
-                let round = q.rounds.get(idx).ok_or("quiz round missing")?;
-                let hint = round.hint.trim();
-                if hint.is_empty() {
-                    return Err("no hint for this round".into());
-                }
-                if !s.hint_shown {
-                    s.hint_shown = true;
-                    s.feedback = hint.to_owned();
-                } else {
-                    let correct_label = round
-                        .choices
-                        .iter()
-                        .find(|c| c.id == round.correct_choice_id)
-                        .map(|c| c.label.as_str())
-                        .unwrap_or("");
-                    s.feedback = extra_choice_hint(correct_label, &q.lang);
-                }
-                if q.host_mode != "sfx_only" {
-                    prompt = Some(s.feedback.clone());
-                }
-                json!({"status":"hint_shown"})
-            }
-            (
-                FastPackPayload::ChoiceQuiz(q),
-                "select_answer" | "next_round" | "next" | "advance",
-            ) => {
-                let round = q.rounds.get(idx).ok_or("quiz round missing")?;
-                let chosen = if cmd == "select_answer" {
-                    let i = choice_index(
-                        round
-                            .choices
-                            .iter()
-                            .map(|c| (c.id.as_str(), c.label.as_str())),
-                        args,
-                    )?;
-                    Some(&round.choices[i])
-                } else {
-                    None
-                };
-                let correct = chosen.is_some_and(|c| c.id == round.correct_choice_id);
-                if let Some(wrong) = chosen.filter(|_| !correct) {
-                    s.feedback = localized_retry_feedback(&q.lang);
-                    cue = Some("wrong".into());
-                    if q.host_mode != "sfx_only" {
-                        prompt = Some(localized_quiz_wrong_prompt(&q.lang, &wrong.label));
-                    }
-                    json!({"status":"try_again","choice_id":wrong.id,"correct":false})
-                } else {
-                    s.score += u32::from(correct);
-                    s.hint_shown = false;
-                    if let Some(next) = q.rounds.get(idx + 1) {
-                        s.round_index += 1;
-                        s.feedback = if correct {
-                            localized_correct_feedback(&q.lang)
-                        } else {
-                            String::new()
-                        };
-                        cue = next
-                            .audio_cue
-                            .clone()
-                            .or_else(|| correct.then(|| "correct".into()));
-                        if correct
-                            && q.host_mode != "sfx_only"
-                            && let Some(answer) = chosen
-                        {
-                            prompt =
-                                Some(localized_quiz_mid_correct_prompt(&q.lang, &answer.label));
-                        }
-                    } else {
-                        s.completed = true;
-                        s.feedback = localized_done_feedback(&q.lang);
-                        if correct {
-                            cue = Some("win".into());
-                        }
-                        if q.host_mode != "sfx_only" {
-                            prompt = Some(localized_quiz_complete_prompt(
-                                &q.lang,
-                                chosen.filter(|_| correct).map(|a| a.label.as_str()),
-                                &s.feedback,
-                                s.score,
-                                s.total_rounds,
-                            ));
-                        }
-                    }
-                    if let Some(answer) = chosen {
-                        json!({"status":"correct","choice_id":answer.id,"correct":true,"score":s.score,"completed":s.completed})
-                    } else {
-                        json!({"status":"advanced"})
-                    }
-                }
-            }
-            (FastPackPayload::MemoryGrid(m), "flip_card") => {
-                let index = card_index(args)
-                    .filter(|i| *i < self.memory_deck.len())
-                    .ok_or("expected a zero-based card index")?;
-                if !s.can_flip(index) {
-                    return Ok(GameTurn {
-                        result: json!({"status":"already_open","index":index}),
-                        cue: None,
-                        prompt: None,
-                    });
-                }
-                // A failed pair remains visible until the next valid flip. Either
-                // card can be picked again, including the first card of that pair.
-                if s.memory_revealed.len() == 2 {
-                    s.memory_revealed.clear();
-                }
-                s.hint_shown = false;
-                s.feedback.clear();
-                s.memory_revealed.push(index);
-                cue = self.memory_deck[index].audio_cue.clone();
-                s.memory_has_audio = cue.is_some();
-                let status = if let [a, b] = s.memory_revealed[..] {
-                    if self.memory_deck[a].pair_id == self.memory_deck[b].pair_id {
-                        s.memory_matched.extend([a, b]);
-                        s.memory_revealed.clear();
-                        s.memory_has_audio = false;
-                        s.score += 1;
-                        s.round_index = s.score;
-                        if s.memory_matched.len() == self.memory_deck.len() {
-                            s.completed = true;
-                            s.feedback = localized_done_feedback(&m.lang);
-                            if m.host_mode != "sfx_only" {
-                                prompt = Some(s.feedback.clone());
-                            }
-                            cue.get_or_insert_with(|| "win".into());
-                            "completed"
-                        } else {
-                            s.feedback = localized_correct_feedback(&m.lang);
-                            if m.host_mode != "sfx_only" {
-                                prompt = Some(s.feedback.clone());
-                            }
-                            cue.get_or_insert_with(|| "correct".into());
-                            "matched"
-                        }
-                    } else {
-                        s.feedback = localized_retry_feedback(&m.lang);
-                        cue.get_or_insert_with(|| "wrong".into());
-                        "mismatch"
-                    }
-                } else {
-                    cue.get_or_insert_with(|| "flip".into());
-                    "flipped"
-                };
-                json!({"status":status,"index":index,"matched_pairs":s.score})
-            }
-            (FastPackPayload::MemoryGrid(m), "hint_pair") => {
-                // A hint can point to an exposed or untried position, never
-                // disclose the location of its hidden twin.
-                let n = 1 + s
-                    .memory_revealed
-                    .first()
-                    .copied()
-                    .or_else(|| (0..self.memory_deck.len()).find(|i| !s.memory_matched.contains(i)))
-                    .ok_or("no pairs left")?;
-                s.feedback = match m.lang.as_str() {
-                    "he" => format!("זכרו מה יש בקלף {n} וחפשו קלף זהה."),
-                    "ru" => format!("Запомни карточку {n} и найди ей пару."),
-                    _ => format!("Remember card {n} and look for its twin."),
-                };
-                s.hint_shown = true;
-                json!({"status":"hint_pair"})
-            }
-            (FastPackPayload::SpotlightStory(story), "choose_branch" | "advance") => {
-                let scene = story.scenes.get(idx).ok_or("story scene missing")?;
-                let branch = if cmd == "choose_branch" {
-                    let i = choice_index(
-                        scene
-                            .choices
-                            .iter()
-                            .map(|c| (c.id.as_str(), c.label.as_str())),
-                        args,
-                    )?;
-                    Some(&scene.choices[i])
-                } else {
-                    match scene.choices.as_slice() {
-                        [] => None,
-                        [only] => Some(only),
-                        _ => return Err("choose a story branch".into()),
-                    }
-                };
-                let next = if let Some(id) = branch.and_then(|c| c.next_scene_id.as_deref()) {
-                    Some(
-                        story
-                            .scenes
-                            .iter()
-                            .position(|scene| &scene.id == id)
-                            .ok_or("unknown story branch")?,
-                    )
-                } else {
-                    (idx + 1 < story.scenes.len()).then_some(idx + 1)
-                };
-                if branch.is_some() {
-                    s.score += 1;
-                }
-                let scene_id = if let Some(i) = next {
-                    let next = &story.scenes[i];
-                    s.round_index = i as u32;
-                    s.feedback.clear();
-                    cue = Some(next.audio_cue.clone().unwrap_or_else(|| "whoosh".into()));
-                    if story.host_mode != "sfx_only"
-                        && !(s.pack_id.as_deref() == Some(BUILTIN_DUCK_STORY_ID)
-                            && s.cameo.is_none())
-                    {
-                        prompt = Some(format!("{} {}", next.heading, next.body));
-                    }
-                    &next.id
-                } else {
-                    s.completed = true;
-                    s.feedback = localized_done_feedback(&story.lang);
-                    cue = Some("win".into());
-                    &scene.id
-                };
-                if let Some(c) = branch {
-                    json!({"status":"branched","choice_id":c.id,"scene_id":scene_id})
-                } else {
-                    json!({"status":"advanced","scene_id":scene_id})
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "unsupported {} command '{cmd}'",
-                    game.template_kind().as_str()
-                ));
-            }
-        };
-        Ok(GameTurn {
-            result,
-            cue,
-            prompt,
-        })
-    }
 }
 
 /// Request options for `CanvasService::show` / `canvas.show`.
@@ -1669,20 +1374,115 @@ impl CanvasService {
     }
 
     pub(crate) fn telemetry(&self) -> Option<crate::trace::CanvasTelemetry> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.snapshot.active && !inner.snapshot.parked {
+            return None;
+        }
+        let clue_preempted_count = std::mem::take(&mut inner.clue_preempted_count);
+        let unsolicited_tts_count = std::mem::take(&mut inner.unsolicited_tts_count);
+        let answer_source = inner.last_answer_source.take();
         let s = &inner.snapshot;
-        (s.active || s.parked).then(|| crate::trace::CanvasTelemetry {
+        let is_game = matches!(
+            s.template_kind,
+            Some(
+                TemplateKind::ChoiceQuiz
+                    | TemplateKind::MemoryGrid
+                    | TemplateKind::SpotlightStory
+            )
+        );
+        Some(crate::trace::CanvasTelemetry {
             picture: matches!(s.tier.as_str(), "drawing" | "picture")
                 || s.picture_failure.is_some(),
             picture_failure: s.picture_failure,
-            game: s.rendered_game(),
+            game: is_game,
             board: s.template_kind == Some(TemplateKind::Board),
             render: s.render_state.clone(),
             stay_on: s.stay_on,
             parked: s.parked,
             checked: s.progress.checked.len(),
             step: (s.total_rounds > 0).then_some(s.round_index + 1),
+            completed: s.completed,
+            clue_preempted_count,
+            unsolicited_tts_count,
+            answer_source,
         })
+    }
+
+    pub fn is_sound_game_active(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let s = &inner.snapshot;
+        s.active
+            && !s.parked
+            && !s.completed
+            && matches!(
+                s.template_kind,
+                Some(TemplateKind::ChoiceQuiz | TemplateKind::MemoryGrid)
+            )
+    }
+
+    pub fn is_template_game_active(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let s = &inner.snapshot;
+        s.active
+            && !s.parked
+            && matches!(
+                s.template_kind,
+                Some(
+                    TemplateKind::ChoiceQuiz
+                        | TemplateKind::MemoryGrid
+                        | TemplateKind::SpotlightStory
+                )
+            )
+    }
+
+    pub fn is_stage_led_game_active(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let s = &inner.snapshot;
+        s.active
+            && !s.parked
+            && (matches!(
+                s.template_kind,
+                Some(
+                    TemplateKind::ChoiceQuiz
+                        | TemplateKind::MemoryGrid
+                        | TemplateKind::SpotlightStory
+                )
+            ) || s.tier == "creative_html")
+    }
+
+    pub fn advance_pending_reveal_at(&self, now: Instant) -> bool {
+        let sink = self.voice_sink.read().unwrap().clone();
+        let transition = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.advance_pending_reveal_locked(now)
+        };
+        let Some((sid, rid, ui_state, cue)) = transition else {
+            return false;
+        };
+        if let Some(c) = cue.as_deref() {
+            sink.on_canvas_sfx(c);
+        }
+        sink.on_canvas_state(sid, rid, ui_state);
+        true
+    }
+
+    pub fn reveal_deadline(&self) -> Option<Instant> {
+        self.inner.lock().unwrap().reveal_until
+    }
+
+    pub fn record_clue_preempted(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.clue_preempted_count = inner.clue_preempted_count.saturating_add(1);
+    }
+
+    pub fn record_unsolicited_tts(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.unsolicited_tts_count = inner.unsolicited_tts_count.saturating_add(1);
+    }
+
+    pub fn record_answer_source(&self, source: crate::trace::GameAnswerSource) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_answer_source = Some(source);
     }
 
     pub fn board_revision(&self) -> Option<(u64, u64)> {
@@ -2467,12 +2267,10 @@ impl CanvasService {
                         None,
                         Some(&job_id_bg),
                     )?;
-                    if snap.template_kind == Some(TemplateKind::Board)
-                        || matches!(
-                            snap.payload.as_ref(),
-                            Some(FastPackPayload::ChoiceQuiz(q)) if q.host_mode == "co_host"
-                        )
-                    {
+                    if matches!(
+                        snap.template_kind,
+                        Some(TemplateKind::Board | TemplateKind::ChoiceQuiz | TemplateKind::MemoryGrid)
+                    ) {
                         return Ok(snap);
                     }
                     let sink = svc.voice_sink.read().unwrap().clone();
@@ -2584,11 +2382,16 @@ impl CanvasService {
 
         let sink = self.voice_sink.read().unwrap().clone();
         let mut prompt_event: Option<(u64, u64, String, Value)> = None;
-        let state_event: (u64, u64, Value);
+        let mut state_event: Option<(u64, u64, Value)> = None;
         let mut game_cue = None;
+        let mut reveal_commit: Option<(u64, u64, Value, Option<String>)> = None;
 
-        let result_json = {
+        let outcome: Result<Value, String> = (|| {
             let mut inner = self.inner.lock().unwrap();
+            let now = Instant::now();
+            // INVARIANT: commit an expired reveal beat BEFORE validating `round_id` so a stale tap
+            // stamped with the reveal revision can never apply to Round N+1.
+            reveal_commit = inner.advance_pending_reveal_locked(now);
             if let Some(sid) = expected_session_id
                 && inner.snapshot.session_id != sid
             {
@@ -2695,9 +2498,9 @@ impl CanvasService {
                         mut result,
                         cue,
                         prompt,
-                    } = inner.play_game(game, &cmd, &args)?;
+                    } = inner.play_game(game, &cmd, &args, now)?;
                     let s = &mut inner.snapshot;
-                    if result["status"] == "already_open" {
+                    if matches!(result["status"].as_str(), Some("already_open" | "revealing")) {
                         result["session"] = s.summary_json();
                         return Ok(result);
                     }
@@ -2709,7 +2512,7 @@ impl CanvasService {
                     s.latest_ui_state["action"] = json!(cmd);
                     game_cue = cue;
                     s.pending_sfx = game_cue.iter().cloned().collect();
-                    state_event = (session_id, s.round_id, s.latest_ui_state.clone());
+                    state_event = Some((session_id, s.round_id, s.latest_ui_state.clone()));
                     let summary = s.summary_json();
                     if let Some(text) = prompt {
                         prompt_event = Some((session_id, s.round_id, text, summary.clone()));
@@ -2853,11 +2656,11 @@ impl CanvasService {
                         "last_command": cmd,
                         "args": args,
                     });
-                    state_event = (
+                    state_event = Some((
                         session_id,
                         inner.snapshot.round_id,
                         inner.snapshot.latest_ui_state.clone(),
-                    );
+                    ));
                     json!({
                         "status": "dispatched",
                         "command": cmd,
@@ -2875,14 +2678,22 @@ impl CanvasService {
             inner
                 .pending_bridge_commands
                 .push_back((sid, rid, cmd.clone(), args.clone()));
-            out
-        };
+            Ok(out)
+        })();
 
+        if let Some((rsid, rrid, rstate, rcue)) = reveal_commit {
+            if let Some(cue) = rcue.as_deref() {
+                sink.on_canvas_sfx(cue);
+            }
+            sink.on_canvas_state(rsid, rrid, rstate);
+        }
+        let result_json = outcome?;
         if let Some(cue) = game_cue {
             sink.on_canvas_sfx(&cue);
         }
-        let (sid, rid, state) = state_event;
-        sink.on_canvas_state(sid, rid, state);
+        if let Some((sid, rid, state)) = state_event {
+            sink.on_canvas_state(sid, rid, state);
+        }
         if let Some((sid, rid, text, payload)) = prompt_event {
             sink.on_canvas_prompt(sid, rid, text, payload);
         }
@@ -3273,6 +3084,10 @@ impl CanvasService {
 
             inner.memory_deck.clear();
             inner.pending_bridge_commands.clear();
+            inner.reveal_until = None;
+            inner.clue_preempted_count = 0;
+            inner.unsolicited_tts_count = 0;
+            inner.last_answer_source = None;
 
             let opening = match &payload {
                 FastPackPayload::ChoiceQuiz(q) => {
@@ -3290,12 +3105,7 @@ impl CanvasService {
                 }
                 FastPackPayload::Board(_) => None,
             };
-            let start_prompt = match &payload {
-                FastPackPayload::ChoiceQuiz(q) if q.host_mode == "co_host" => {
-                    Some(localized_quiz_start_prompt(q))
-                }
-                _ => None,
-            };
+            let start_prompt: Option<String> = None;
 
             inner.last_brief = brief;
             inner.narration_summary = format!("Started {}.", payload.title());
@@ -3638,194 +3448,6 @@ pub(crate) fn match_builtin_shortcut(brief: &str) -> Option<&'static str> {
     }
 }
 
-fn build_memory_deck(pairs: &[MemoryPair], seed: u64) -> Vec<MemoryCardSlot> {
-    let mut deck = Vec::with_capacity(pairs.len() * 2);
-    for pair in pairs {
-        for _ in 0..2 {
-            deck.push(MemoryCardSlot {
-                pair_id: pair.id.clone(),
-                label: pair.label.clone(),
-                audio_cue: pair.audio_cue.clone(),
-            });
-        }
-    }
-    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(17);
-    for j in (1..deck.len()).rev() {
-        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let k = ((s >> 33) as usize) % (j + 1);
-        deck.swap(j, k);
-    }
-    deck
-}
-
-fn card_index(args: &Value) -> Option<usize> {
-    if args.get("label").is_some() || args.get("choice_id").is_some() {
-        return None;
-    }
-    let index = args
-        .get("index")
-        .map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()));
-    let numeric_id = args
-        .get("id")
-        .map(|v| v.as_str().and_then(|id| id.parse::<usize>().ok()));
-    match (index, numeric_id) {
-        (Some(i), Some(j)) if i == j => i,
-        (Some(i), None) | (None, Some(i)) => i,
-        _ => None,
-    }
-}
-
-fn choice_index<'a>(
-    options: impl Iterator<Item = (&'a str, &'a str)> + Clone + ExactSizeIterator,
-    args: &Value,
-) -> Result<usize, String> {
-    let mut selected = None;
-    if let Some(value) = args.get("index") {
-        selected = Some(
-            value
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|i| *i < options.len())
-                .ok_or("choice index out of bounds")?,
-        );
-    }
-    for field in ["id", "choice_id", "label"] {
-        let Some(value) = args.get(field) else {
-            continue;
-        };
-        let text = value.as_str().ok_or("invalid choice")?;
-        // Numeric tap arguments can contain both the string and integer form.
-        if field != "label" && selected.is_some_and(|i| text == i.to_string()) {
-            continue;
-        }
-        let id = (field != "label")
-            .then(|| {
-                options
-                    .clone()
-                    .position(|(id, _)| id.eq_ignore_ascii_case(text))
-            })
-            .flatten();
-        let i = if let Some(i) = id {
-            i
-        } else {
-            let mut matches = options
-                .clone()
-                .enumerate()
-                .filter(|(_, (_, label))| label.to_lowercase() == text.to_lowercase());
-            let (i, _) = matches.next().ok_or("choice not found in current round")?;
-            if matches.next().is_some() {
-                return Err("ambiguous choice".into());
-            }
-            i
-        };
-        if selected.is_some_and(|n| n != i) {
-            return Err("conflicting choice selectors".into());
-        }
-        selected = Some(i);
-    }
-    selected.ok_or_else(|| "missing choice".into())
-}
-
-fn localized_correct_feedback(lang: &str) -> String {
-    match lang {
-        "he" => "כל הכבוד!".into(),
-        "ru" => "Молодец!".into(),
-        _ => "Great job!".into(),
-    }
-}
-
-fn localized_retry_feedback(lang: &str) -> String {
-    match lang {
-        "he" => "כמעט! נסו עוד אחד.".into(),
-        "ru" => "Почти! Попробуй ещё раз.".into(),
-        _ => "Nice try! Pick another one.".into(),
-    }
-}
-
-fn localized_done_feedback(lang: &str) -> String {
-    match lang {
-        "he" => "כל הכבוד! סיימתם!".into(),
-        "ru" => "Ура! Всё готово!".into(),
-        _ => "All done! Awesome job!".into(),
-    }
-}
-
-fn localized_quiz_start_prompt(quiz: &ChoiceQuizPack) -> String {
-    let is_notes = quiz
-        .rounds
-        .first()
-        .and_then(|r| r.audio_cue.as_deref())
-        .is_some_and(|cue| cue.starts_with("notes:"));
-    if is_notes {
-        match quiz.lang.as_str() {
-            "he" => "בואו נשחק! הקשיבו טוב לצלילים ובחרו את המנגינה המתאימה.".into(),
-            "ru" => "Давай сыграем! Слушай внимательно ноты и выбери подходящую мелодию.".into(),
-            _ => "Let's play! Listen closely to the notes and pick the matching tune.".into(),
-        }
-    } else {
-        match quiz.lang.as_str() {
-            "he" => "בואו נשחק! הקשיבו טוב לקול ונסו לנחש מי זה.".into(),
-            "ru" => "Давай сыграем! Слушай внимательно звук и угадай, кто это.".into(),
-            _ => "Let's play! Listen closely to the sound and guess who it is.".into(),
-        }
-    }
-}
-
-fn localized_quiz_wrong_prompt(lang: &str, wrong_label: &str) -> String {
-    match lang {
-        "he" => format!(
-            "ניסיון יפה! זה לא {wrong_label}. נסו עוד תשובה, או בקשו רמז או לשמוע שוב!"
-        ),
-        "ru" => format!(
-            "Хорошая попытка! Это не {wrong_label}. Попробуй другой ответ, попроси подсказку или послушай ещё раз!"
-        ),
-        _ => format!(
-            "Good try! That's not {wrong_label}. Pick another one, or ask me for a hint or to play it again!"
-        ),
-    }
-}
-
-fn localized_quiz_mid_correct_prompt(lang: &str, answer_label: &str) -> String {
-    match lang {
-        "he" => format!("נכון! זה היה {answer_label}! מוכנים לקול המסתורי הבא? הקשיבו טוב!"),
-        "ru" => {
-            format!("Верно! Это {answer_label}! Готовы к следующему загадочному звуку? Слушай внимательно!")
-        }
-        _ => format!(
-            "Yes! That was {answer_label}! Ready for the next mystery sound? Listen closely!"
-        ),
-    }
-}
-
-fn localized_quiz_complete_prompt(
-    lang: &str,
-    final_answer_label: Option<&str>,
-    done_feedback: &str,
-    score: u32,
-    total_rounds: u32,
-) -> String {
-    match (lang, final_answer_label) {
-        ("he", Some(ans)) => format!(
-            "נכון, {ans}! {done_feedback} עניתם נכון על {score} מתוך {total_rounds}! רוצים לשחק עוד פעם?"
-        ),
-        ("he", None) => {
-            format!("{done_feedback} עניתם נכון על {score} מתוך {total_rounds}! רוצים לשחק עוד פעם?")
-        }
-        ("ru", Some(ans)) => format!(
-            "Верно, {ans}! {done_feedback} Ты угадал {score} из {total_rounds}! Сыграем ещё раз?"
-        ),
-        ("ru", None) => {
-            format!("{done_feedback} Ты угадал {score} из {total_rounds}! Сыграем ещё раз?")
-        }
-        (_, Some(ans)) => format!(
-            "Yes, {ans}! {done_feedback} You got {score} out of {total_rounds}! Want to play again?"
-        ),
-        (_, None) => {
-            format!("{done_feedback} You got {score} out of {total_rounds}! Want to play again?")
-        }
-    }
-}
-
 fn slugify_pack_id(title: &str) -> String {
     let mut slug = String::new();
     let mut last_dash = false;
@@ -4079,11 +3701,39 @@ pub fn canvas_tools(service: Arc<CanvasService>) -> Vec<Arc<dyn Tool>> {
                             if args.get("board_session").is_some_and(|v| !v.is_null()) {
                                 return Err(canvas_tool_err("conflicting canvas sessions"));
                             }
-                            return svc.game_event(
-                                session.as_u64().ok_or_else(|| canvas_tool_err("invalid game session"))?,
-                                round_id.ok_or_else(|| canvas_tool_err("missing game revision"))?,
-                                command, cmd_args,
-                            ).map_err(canvas_tool_err);
+                            let res = svc
+                                .game_event(
+                                    session
+                                        .as_u64()
+                                        .ok_or_else(|| canvas_tool_err("invalid game session"))?,
+                                    round_id
+                                        .ok_or_else(|| canvas_tool_err("missing game revision"))?,
+                                    command,
+                                    cmd_args,
+                                )
+                                .map_err(canvas_tool_err)?;
+                            if tctx.user_scopes().iter().any(|scope| scope == "family:touch")
+                                && matches!(
+                                    command,
+                                    "select_answer" | "flip_card" | "choose_branch" | "choose"
+                                )
+                                && matches!(
+                                    res["status"].as_str(),
+                                    Some(
+                                        "correct"
+                                            | "try_again"
+                                            | "matched"
+                                            | "mismatch"
+                                            | "flipped"
+                                            | "branched"
+                                            | "advanced"
+                                            | "completed"
+                                    )
+                                )
+                            {
+                                svc.record_answer_source(crate::trace::GameAnswerSource::Touch);
+                            }
+                            return Ok(res);
                         }
                         if let Some(session)=args.get("board_session").and_then(Value::as_u64) {
                             if !tctx.user_scopes().iter().any(|scope|scope=="family:touch") {
@@ -4444,6 +4094,8 @@ duration_ms = 100
             .label
             .clone();
         assert_eq!(say(&svc, &label)["status"], "correct");
+        assert_eq!(svc.take_display_frame().pending_sfx, ["correct"]);
+        assert!(svc.advance_pending_reveal_at(Instant::now() + QUIZ_REVEAL_BEAT));
         assert_eq!(svc.take_display_frame().pending_sfx, cue(2));
         say(&svc, "דלג");
         assert_eq!(svc.take_display_frame().pending_sfx, cue(3));
@@ -4781,9 +4433,9 @@ duration_ms = 100
         assert_eq!(stale["status"], "stale_round");
         assert_eq!(svc.snapshot().score, 0);
 
-        // Answer every round correctly using payload truth.
+        // Answer every round correctly using payload truth, advancing each ~1.1 s reveal beat.
         let total = snap.total_rounds;
-        for _ in 0..total {
+        for round_i in 0..total {
             let cur = svc.snapshot();
             let round = match cur.payload.as_ref().unwrap() {
                 FastPackPayload::ChoiceQuiz(q) => q.rounds[cur.round_index as usize].clone(),
@@ -4797,10 +4449,16 @@ duration_ms = 100
                 )
                 .unwrap();
             assert_eq!(res["status"], "correct");
+            if round_i + 1 < total {
+                assert_eq!(svc.snapshot().round_index, round_i);
+                assert_eq!(svc.take_display_frame().pending_sfx, ["correct"]);
+                assert!(svc.advance_pending_reveal_at(Instant::now() + QUIZ_REVEAL_BEAT));
+                assert_eq!(svc.snapshot().round_index, round_i + 1);
+            }
         }
         assert!(svc.snapshot().completed);
         assert_eq!(svc.snapshot().score, total);
-        assert!(!sink.prompts.lock().unwrap().is_empty());
+        assert!(sink.prompts.lock().unwrap().is_empty());
         assert_eq!(svc.take_display_frame().pending_sfx, ["win"]);
 
         // Play through Sound Memory without any duplicate host turns or TTS prompts.
@@ -5568,7 +5226,7 @@ duration_ms = 100
             let (dir, svc, sink) = make_service();
             install_sounds(dir.path(), &svc);
 
-            // 1. Start emits a warm, non-spoiler co-host CanvasPrompt and safe summary_json.
+            // 1. Start emits zero VoiceInbox prompts (Stage-Led `sfx_only`) and safe summary_json.
             let snap = svc
                 .open_builtin_or_pack(BUILTIN_GUESS_SOUND_ID, lang, Some("alfred"))
                 .unwrap();
@@ -5576,13 +5234,6 @@ duration_ms = 100
                 panic!("expected ChoiceQuiz payload");
             };
             let round0 = &q.rounds[0];
-            let round0_answer = round0
-                .choices
-                .iter()
-                .find(|c| c.id == round0.correct_choice_id)
-                .unwrap()
-                .label
-                .clone();
             let round0_wrong = round0
                 .choices
                 .iter()
@@ -5592,16 +5243,8 @@ duration_ms = 100
 
             {
                 let prompts = sink.prompts.lock().unwrap();
-                assert_eq!(prompts.len(), 1, "start must emit 1 co-host prompt ({lang})");
-                let (_, _, ref start_text, ref start_summary) = prompts[0];
-                assert!(!start_text.trim().is_empty());
-                assert!(
-                    !start_text
-                        .to_lowercase()
-                        .contains(&round0_answer.to_lowercase()),
-                    "start prompt must never spoil the answer ({lang}): {start_text}"
-                );
-                assert!(!start_text.contains("sound:"));
+                assert!(prompts.is_empty(), "Stage-Led start must emit 0 VoiceInbox prompts ({lang})");
+                let start_summary = snap.summary_json();
                 assert_eq!(start_summary["current_round"], 1);
                 assert_eq!(start_summary["total_rounds"], q.rounds.len());
                 assert_eq!(
@@ -5613,118 +5256,72 @@ duration_ms = 100
                 );
                 assert_eq!(start_summary["hint_shown"], false);
                 assert!(start_summary["revealed_hint"].is_null());
-                assert_eq!(start_summary["host_mode"], "co_host");
+                assert_eq!(start_summary["host_mode"], "sfx_only");
                 let summary_str = start_summary.to_string();
                 assert!(!summary_str.contains("sound:"));
                 assert!(!summary_str.contains("correct_choice_id"));
             }
 
-            // 2. Wrong guess emits encouraging non-spoiler prompt naming the missed guess.
+            // 2. Wrong guess dims the card and plays "wrong" earcon with zero VoiceInbox lecture.
             let wrong_res = svc
                 .interact("select_answer", json!({ "id": round0_wrong.id }), None)
                 .unwrap();
             assert_eq!(wrong_res["status"], "try_again");
-            {
-                let prompts = sink.prompts.lock().unwrap();
-                assert_eq!(prompts.len(), 2, "wrong guess must emit co-host prompt ({lang})");
-                let wrong_text = &prompts[1].2;
-                assert!(wrong_text.contains(&round0_wrong.label));
-                assert!(
-                    !wrong_text
-                        .to_lowercase()
-                        .contains(&round0_answer.to_lowercase()),
-                    "wrong-guess prompt must never spoil the answer ({lang}): {wrong_text}"
-                );
-            }
+            assert!(svc.snapshot().missed_choices.contains(&round0_wrong.id));
+            assert!(sink.prompts.lock().unwrap().is_empty());
 
-            // 3. First show_hint speaks round.hint and exposes revealed_hint in summary_json.
+            // 3. First show_hint exposes safe revealed_hint without pushing unsolicited VoiceInbox text.
             let hint_res = svc.interact("show_hint", json!({}), None).unwrap();
             assert_eq!(hint_res["status"], "hint_shown");
             assert_eq!(hint_res["session"]["hint_shown"], true);
             assert_eq!(hint_res["session"]["revealed_hint"], round0.hint);
-            {
-                let prompts = sink.prompts.lock().unwrap();
-                assert_eq!(prompts.len(), 3, "show_hint must emit spoken hint ({lang})");
-                assert_eq!(prompts[2].2, round0.hint);
-                assert!(
-                    !prompts[2]
-                        .2
-                        .to_lowercase()
-                        .contains(&round0_answer.to_lowercase()),
-                    "hint prompt must never spoil the answer ({lang}): {}",
-                    prompts[2].2
-                );
-            }
+            assert!(sink.prompts.lock().unwrap().is_empty());
 
-            // 4. Second show_hint on the same round delivers a richer extra clue without spoiling.
+            // 4. Second show_hint delivers a richer extra clue without spoiling.
             let hint2_res = svc.interact("show_hint", json!({}), None).unwrap();
             assert_eq!(hint2_res["status"], "hint_shown");
-            {
-                let prompts = sink.prompts.lock().unwrap();
-                assert_eq!(prompts.len(), 4, "second show_hint must emit extra clue ({lang})");
-                assert_ne!(prompts[3].2, round0.hint);
-                assert!(
-                    !prompts[3]
-                        .2
-                        .to_lowercase()
-                        .contains(&round0_answer.to_lowercase()),
-                    "second-step hint must never spoil the full answer ({lang}): {}",
-                    prompts[3].2
-                );
-            }
+            assert_ne!(svc.snapshot().feedback, round0.hint);
+            assert!(sink.prompts.lock().unwrap().is_empty());
 
-            // 5. Mid-game correct answer celebrates the answered animal and teases the next
-            //    mystery sound without spoiling round 1's answer.
-            let round1_answer = q.rounds[1]
-                .choices
-                .iter()
-                .find(|c| c.id == q.rounds[1].correct_choice_id)
-                .unwrap()
-                .label
-                .clone();
+            // 5. Mid-game correct answer holds green reveal beat + "correct" chime before dealing Round 2.
             let mid_res = svc
                 .interact("select_answer", json!({ "id": round0.correct_choice_id }), None)
                 .unwrap();
             assert_eq!(mid_res["status"], "correct");
-            assert_eq!(mid_res["session"]["current_round"], 2);
-            assert_eq!(mid_res["session"]["hint_shown"], false);
-            assert!(mid_res["session"]["revealed_hint"].is_null());
-            {
-                let prompts = sink.prompts.lock().unwrap();
-                assert_eq!(
-                    prompts.len(),
-                    5,
-                    "mid-game correct answer must emit co-host prompt ({lang})"
-                );
-                let mid_text = &prompts[4].2;
-                assert!(
-                    mid_text.contains(&round0_answer),
-                    "mid-game prompt should celebrate the answered animal ({lang}): {mid_text}"
-                );
-                assert!(
-                    !mid_text
-                        .to_lowercase()
-                        .contains(&round1_answer.to_lowercase()),
-                    "mid-game prompt must never spoil next round's animal ({lang}): {mid_text}"
-                );
-            }
+            assert_eq!(mid_res["revealing"], true);
+            assert_eq!(svc.snapshot().round_index, 0);
+            assert_eq!(svc.take_display_frame().pending_sfx, ["correct"]);
+            assert!(svc.advance_pending_reveal_at(Instant::now() + QUIZ_REVEAL_BEAT));
+            assert_eq!(svc.snapshot().round_index, 1);
+            assert_eq!(svc.snapshot().hint_shown, false);
+            assert!(sink.prompts.lock().unwrap().is_empty());
 
-            // 6. Finish remaining rounds and verify celebratory completion prompt with score.
-            for r in &q.rounds[1..] {
+            // 6. Finish remaining rounds cleanly with zero mid-round VoiceInbox prompts.
+            for (offset, r) in q.rounds[1..].iter().enumerate() {
                 let res = svc
                     .interact("select_answer", json!({ "id": r.correct_choice_id }), None)
                     .unwrap();
                 assert_eq!(res["status"], "correct");
+                if offset + 2 < q.rounds.len() {
+                    assert!(svc.advance_pending_reveal_at(Instant::now() + QUIZ_REVEAL_BEAT));
+                }
             }
             assert!(svc.snapshot().completed);
-            {
-                let prompts = sink.prompts.lock().unwrap();
-                let finish_text = &prompts.last().unwrap().2;
-                assert!(
-                    finish_text.contains(&q.rounds.len().to_string()),
-                    "completion prompt must include score/total ({lang}): {finish_text}"
-                );
-            }
+            assert!(sink.prompts.lock().unwrap().is_empty());
+
+            // 7. Delta telemetry drains once per capture without double-counting across snapshots.
+            svc.record_clue_preempted();
+            svc.record_unsolicited_tts();
+            svc.record_answer_source(crate::trace::GameAnswerSource::Touch);
+            let t1 = svc.telemetry().expect("active game telemetry");
+            assert!(t1.game);
+            assert_eq!(t1.clue_preempted_count, 1);
+            assert_eq!(t1.unsolicited_tts_count, 1);
+            assert_eq!(t1.answer_source, Some(crate::trace::GameAnswerSource::Touch));
+            let t2 = svc.telemetry().expect("subsequent telemetry snapshot");
+            assert_eq!(t2.clue_preempted_count, 0);
+            assert_eq!(t2.unsolicited_tts_count, 0);
+            assert_eq!(t2.answer_source, None);
         }
     }
 }

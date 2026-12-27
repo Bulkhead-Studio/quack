@@ -6,6 +6,7 @@
 // rendering of `choice_quiz`, `memory_grid`, `spotlight_story`, and `creative_html` when false.
 
 import { Theme, Type, Grid, Motion } from "tokens.slint";
+import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Icon, Feedback } from "components.slint";
 import { CanvasOptionItem, BoardDetails, QuackBoard, StayOn } from "quack-board.slint";
@@ -364,6 +365,11 @@ export component QuackCanvasStage inherits Rectangle {
     in property <string> hint-text: "";
     in property <bool> hint-shown: false;
     in property <bool> has-audio: false;
+    in property <bool> clue-playing: false;
+    in property <bool> revealing: false;
+    in property <bool> voice-configured: false;
+    in property <bool> mic-off: false;
+    in property <bool> voice-listening: false;
     in property <int> score: 0;
     in property <int> round-index: 0;
     in property <int> total-rounds: 0;
@@ -382,6 +388,7 @@ export component QuackCanvasStage inherits Rectangle {
 
     callback close();
     callback save-pack();
+    callback talk();
     callback interact(string, string);
     // Forwarded to WPE WebKit when live canvas frames are active: (kind: 0=down,1=move,2=up,3=cancel, x, y).
     callback wpe-touch(int, float, float);
@@ -394,9 +401,20 @@ export component QuackCanvasStage inherits Rectangle {
         : (root.options.length > 6 ? 4 : root.options.length > 4 ? 3 : 2);
     property <string> listen-label: root.rtl ? "שוב" : root.lang == "ru" ? "Повтор" : "Replay";
     property <string> hint-label: root.rtl ? "רמז" : root.lang == "ru" ? "Подсказка" : "Hint";
-    property <string> choose-label: root.rtl ? "אמרו את התשובה או את המספר, או געו בכרטיס"
-        : root.lang == "ru" ? "Назови ответ, его номер или нажми на карточку"
-        : "Say the answer or its number, or tap a card";
+    property <string> answer-mic-label: root.voice-listening
+        ? (root.rtl ? "מקשיב" : root.lang == "ru" ? "Слушаю" : "Listening")
+        : (root.rtl ? "דברו" : root.lang == "ru" ? "Ответить" : "Answer");
+    property <bool> show-stage-mic: root.voice-configured && !root.mic-off && !root.completed
+        && root.tier != "error" && root.template-kind != "picture" && root.template-kind != "board";
+    property <string> choose-label: root.voice-listening
+        ? (root.rtl ? "מקשיב לתשובה…" : root.lang == "ru" ? "Слушаю ответ…" : "Listening for your answer…")
+        : (root.voice-configured && !root.mic-off)
+            ? (root.rtl ? "געו בכרטיס, לחצו על המיקרופון, או אמרו ״קוואק…״"
+                : root.lang == "ru" ? "Нажми на карточку, микрофон или скажи «Квак…»"
+                : "Tap a card, tap Answer, or say \"Quack…\"")
+            : (root.rtl ? "געו בכרטיס כדי לענות"
+                : root.lang == "ru" ? "Нажми на карточку, чтобы ответить"
+                : "Tap a card to answer");
     property <length> opt-gap: 16px;
 
     background: Theme.screen-bg;
@@ -504,7 +522,7 @@ export component QuackCanvasStage inherits Rectangle {
             Rectangle {
                 x: 22px;
                 y: 12px;
-                width: min(parent.width - (root.portrait ? 235px : 405px), stage-hdr.preferred-width);
+                width: min(parent.width - (root.portrait ? 286px : 620px), stage-hdr.preferred-width);
                 height: 64px;
                 border-radius: Grid.track-radius;
                 background: stage-back-touch.pressed ? Theme.raised-bg : transparent;
@@ -562,11 +580,11 @@ export component QuackCanvasStage inherits Rectangle {
                 }
             }
 
-            // Right utility actions: Replay Sound, Hint, Save/Pin.
+            // Right utility actions: Stage Mic Answer, Replay Sound, Hint, Save/Pin.
             HorizontalLayout {
                 x: parent.width - self.width - 24px;
                 y: 20px;
-                width: root.portrait ? 182px : 370px;
+                width: self.preferred-width;
                 height: 48px;
                 spacing: 10px;
                 alignment: end;
@@ -574,6 +592,18 @@ export component QuackCanvasStage inherits Rectangle {
                 if root.template-kind == "" && root.tier != "error": StayOn {
                     on: root.stay-on; lang: root.lang;
                     activated => { root.interact("stay_on", root.stay-on ? "false" : "true"); }
+                }
+                if root.show-stage-mic: PlayActionButton {
+                    icon: Icons.microphone-32;
+                    label: root.portrait ? "" : root.answer-mic-label;
+                    accessible-role: button;
+                    accessible-label: root.answer-mic-label;
+                    has-icon: true;
+                    primary: root.voice-listening;
+                    still: root.still;
+                    clicked => {
+                        root.talk();
+                    }
                 }
                 if root.has-audio && !root.completed: PlayActionButton {
                     icon: QuackIcons.replay;
@@ -797,14 +827,46 @@ export component QuackCanvasStage inherits Rectangle {
             width: root.content-w;
             height: max(360px, parent.height - 124px);
 
-            // Prompt banner + optional stage avatar.
+            // Big tappable Replay prompt banner + subtle live soundwave indicator.
             prompt-banner := Rectangle {
                 x: 0px;
                 y: 0px;
                 width: parent.width;
                 height: min(root.portrait ? 242px : 193px, max(116px, banner-text.preferred-height + 32px));
                 border-radius: 16px;
-                background: Theme.panel;
+                background: (root.has-audio && banner-touch.pressed) ? Theme.panel-alt : Theme.panel;
+                border-width: root.clue-playing ? 2px : 0px;
+                border-color: root.clue-playing ? Theme.butter : transparent;
+
+                if root.has-audio: Rectangle {
+                    x: root.rtl ? 18px : parent.width - 82px;
+                    y: (parent.height - self.height) / 2;
+                    width: 64px;
+                    height: 64px;
+                    border-radius: 14px;
+                    background: root.clue-playing ? Theme.butter : Theme.raised-bg;
+                    accessible-role: button;
+                    accessible-label: root.listen-label;
+
+                    if root.clue-playing: HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 6px;
+                        alignment: center;
+
+                        Rectangle { y: 20px; width: 6px; height: 24px; border-radius: 3px; background: Theme.butter-ink; }
+                        Rectangle { y: 12px; width: 6px; height: 40px; border-radius: 3px; background: Theme.butter-ink; }
+                        Rectangle { y: 22px; width: 6px; height: 20px; border-radius: 3px; background: Theme.butter-ink; }
+                    }
+                    if !root.clue-playing: Icon {
+                        x: 18px;
+                        y: 18px;
+                        width: 28px;
+                        height: 28px;
+                        source: QuackIcons.replay;
+                        color: Theme.ink-white;
+                    }
+                }
 
                 if root.has-character-avatar: Rectangle {
                     x: root.rtl ? parent.width - 104px : 18px;
@@ -823,10 +885,12 @@ export component QuackCanvasStage inherits Rectangle {
                     }
                 }
 
+                property <length> lead-pad: root.has-character-avatar ? 122px : 24px;
+                property <length> trail-pad: root.has-audio ? 100px : 24px;
                 banner-text := VerticalLayout {
-                    x: root.has-character-avatar ? (root.rtl ? 22px : 122px) : 24px;
+                    x: root.rtl ? parent.trail-pad : parent.lead-pad;
                     y: 0px;
-                    width: parent.width - (root.has-character-avatar ? 144px : 48px);
+                    width: max(120px, parent.width - parent.lead-pad - parent.trail-pad);
                     height: parent.height;
                     padding-top: 16px;
                     padding-bottom: 16px;
@@ -848,9 +912,17 @@ export component QuackCanvasStage inherits Rectangle {
                         text: root.hint-shown && root.hint-text != "" ? root.hint-text
                             : root.feedback != "" ? root.feedback : root.choose-label;
                         font-size: 20px;
-                        color: root.feedback != "" ? Theme.panel-accent : Theme.idle-ink;
+                        color: root.revealing ? Theme.ok : (root.feedback != "" ? Theme.panel-accent : Theme.idle-ink);
                         horizontal-alignment: root.rtl ? right : left;
                         wrap: word-wrap;
+                    }
+                }
+
+                banner-touch := TouchArea {
+                    enabled: root.has-audio && !root.revealing;
+                    clicked => {
+                        Feedback.tap();
+                        root.interact("replay_sound", "");
                     }
                 }
             }
@@ -886,13 +958,15 @@ export component QuackCanvasStage inherits Rectangle {
                     property <color> ink: mod(i, 4) == 0 ? Theme.sky-ink : mod(i, 4) == 1 ? Theme.butter-ink :
                         mod(i, 4) == 2 ? Theme.lime-ink : Theme.ice-ink;
                     property <bool> missed: opt.state == "wrong";
-                    background: opt-touch.pressed ? self.paper.darker(0.1) : self.paper;
-                    opacity: self.missed ? 0.63 : 1;
+                    property <bool> won: opt.state == "correct";
+                    property <bool> dimmed: opt.state == "dimmed";
+                    background: self.won ? Theme.lime-cream : (opt-touch.pressed ? self.paper.darker(0.1) : self.paper);
+                    opacity: self.missed ? 0.63 : self.dimmed ? 0.56 : 1;
                     border-radius: 22px;
                     clip: true;
                     accessible-role: button;
                     accessible-label: (i + 1) + ". " + opt.label;
-                    transform-scale: opt-touch.pressed ? 0.96 : 1.0;
+                    transform-scale: opt-touch.pressed ? 0.96 : (self.won && !root.still && !Theme.is-night ? 1.02 : 1.0);
                     animate transform-scale { duration: root.still || Theme.is-night ? 0ms : Motion.press-ms; }
                     if opt.art.width > 0: quiz-photo := Image {
                         x: parent.stacked || !root.rtl ? 0px : parent.width - self.width;
@@ -933,6 +1007,21 @@ export component QuackCanvasStage inherits Rectangle {
                         background: transparent; border-radius: 22px;
                         border-color: Theme.danger; border-width: 5px;
                     }
+                    if opt.state == "correct": Rectangle {
+                        width: parent.width; height: parent.height;
+                        background: transparent; border-radius: 22px;
+                        border-color: Theme.ok; border-width: 6px;
+                    }
+                    if opt.state == "correct": Rectangle {
+                        width: 44px; height: 44px; border-radius: 14px;
+                        x: root.rtl ? 12px : parent.width - 56px; y: 12px;
+                        background: Theme.ok;
+                        Icon {
+                            x: 9px; y: 9px;
+                            width: 26px; height: 26px;
+                            source: QuackIcons.check-small; color: Theme.screen-bg;
+                        }
+                    }
 
                     opt-touch := TouchArea {
                         clicked => {
@@ -961,9 +1050,14 @@ export component QuackCanvasStage inherits Rectangle {
                 y: 0px;
                 width: parent.width;
                 height: 32px;
-                text: root.feedback != "" ? root.feedback : root.rtl ? "אמרו מספר או געו בכרטיס כדי למצוא זוג"
-                    : root.lang == "ru" ? "Найди пару. Назови номер или нажми на карточку"
-                    : "Find a pair. Say a number or tap a card";
+                text: root.feedback != "" ? root.feedback
+                    : (root.voice-configured && !root.mic-off)
+                        ? (root.rtl ? "מצאו זוג! געו בכרטיס או לחצו על המיקרופון"
+                            : root.lang == "ru" ? "Найди пару! Нажми на карточку или на микрофон"
+                            : "Find a pair! Tap a card or tap Answer")
+                        : (root.rtl ? "מצאו זוג! געו בכרטיס כדי להפוך"
+                            : root.lang == "ru" ? "Найди пару! Нажми на карточку"
+                            : "Find a pair! Tap a card to flip");
                 font-size: 21px;
                 color: root.feedback != "" ? Theme.panel-accent : Theme.idle-ink;
                 horizontal-alignment: root.rtl ? right : left;

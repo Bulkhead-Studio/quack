@@ -241,22 +241,9 @@ pub struct AcousticLevels {
     pub peak_processed_rms_dbfs: f32,
 }
 
-/// Structural state only. Document text, labels and generated identifiers never enter traces.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CanvasTelemetry {
-    #[serde(default)]
-    pub game: bool,
-    #[serde(default)]
-    pub picture: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub picture_failure: Option<crate::sounds_pipeline::SoundCreateFailure>,
-    pub board: bool,
-    pub render: String,
-    pub stay_on: bool,
-    pub parked: bool,
-    pub checked: usize,
-    pub step: Option<u32>,
-}
+#[path = "trace/canvas_telemetry.rs"]
+mod canvas_telemetry;
+pub use canvas_telemetry::{CanvasTelemetry, GameAnswerSource};
 
 /// Separate provider reasoning calls made by the client during a voice turn.
 /// Active time overlaps other work. It must not be added to response latency.

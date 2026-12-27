@@ -258,6 +258,25 @@ def quality(rows):
         "home_retries_blocked": sum(t.get("home_retry_blocked", False) for _, t, _ in rows),
         "sound_followups_corrected": sum(t.get("sound_followup_corrected", False) for _, t, _ in rows),
         "game_turns": sum((t.get("canvas") or {}).get("game") is True for _, t, _ in rows),
+        "game_completed_turns": sum(
+            (t.get("canvas") or {}).get("game") is True and (t.get("canvas") or {}).get("completed") is True
+            for _, t, _ in rows
+        ),
+        "game_clue_preempted_count": sum(
+            int((t.get("canvas") or {}).get("clue_preempted_count") or 0)
+            for _, t, _ in rows
+            if (t.get("canvas") or {}).get("game") is True
+        ),
+        "game_unsolicited_tts_count": sum(
+            int((t.get("canvas") or {}).get("unsolicited_tts_count") or 0)
+            for _, t, _ in rows
+            if (t.get("canvas") or {}).get("game") is True
+        ),
+        "game_answer_sources": Counter(
+            src for _, t, _ in rows
+            if (t.get("canvas") or {}).get("game") is True
+            and (src := (t.get("canvas") or {}).get("answer_source")) in ("touch", "qcmd", "wake_voice", "stage_mic")
+        ),
         "picture_turns": sum((t.get("canvas") or {}).get("picture") is True for _, t, _ in rows),
         # A failed drawing can remain on screen across several turns. Count
         # observations separately from failed jobs in device.diagnostics.
@@ -1179,12 +1198,16 @@ def self_test():
     # One symptom, five different activities. Retries count as one observed turn.
     marked = dict(home, status="error", turn_id=None)
     sound = dict(marked, tools=[dict(tool="sounds.replay", ok=True)] * 2, sound_followup_corrected=True)
-    game = dict(marked, canvas=dict(game=True), tools=[])
+    game = dict(marked, canvas=dict(game=True, completed=True, clue_preempted_count=0,
+                                    unsolicited_tts_count=0, answer_source="touch"), tools=[])
     speech = dict(marked, saw_input_transcript=True, tools=[])
     unknown = dict(marked, tools=[dict(tool="PRIVATE", ok=True)])
     family = summarize(json.dumps([marked, sound, game, speech, unknown]), 600, now)["groups"][0]
     check.assertEqual(family["quality"]["activity_turns"],
                       {"home":1, "sounds":1, "games":1, "speech-without-tool":1, "other":1})
+    check.assertEqual(family["quality"]["game_completed_turns"], 1)
+    check.assertEqual(family["quality"]["game_clue_preempted_count"], 0)
+    check.assertEqual(family["quality"]["game_answer_sources"], {"touch": 1})
     check.assertEqual(family["quality"]["sound_followups_corrected"], 1)
     check.assertEqual(len(family["incidents"]), 5)
     check.assertNotIn("PRIVATE", json.dumps(family))

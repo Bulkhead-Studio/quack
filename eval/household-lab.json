@@ -1144,6 +1144,134 @@
           }
         }
       ]
+    },
+    {
+      "id": "game-parent-coaching-he",
+      "lang": "he",
+      "category": "canvas",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "open_quiz",
+          "voice": "he_man_b",
+          "seed": 721,
+          "tap": true,
+          "speech_dbfs": -26.0,
+          "text": "בוא נשחק נחש את הקול.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["נשחק", "לשחק"], ["נחש", "נחשו"], ["קול", "הקול", "הכל"]],
+          "expect": { "no_sound": true, "canvas_active": true, "canvas_pack": "builtin-guess-sound", "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "canvas_show", "arguments": { "brief": "Guess the sound game", "pack_id": "builtin-guess-sound", "lang": "he" } }]],
+            "say": "בוא נשחק.",
+            "think_ms": 240
+          }
+        },
+        {
+          "id": "parent_coaching",
+          "voice": "he_woman_a",
+          "seed": 722,
+          "speech_dbfs": -26.0,
+          "text": "איזו חיה עושה את הקול הזה? איזה צליל עושה כלב?",
+          "after": "canvas",
+          "ms": 1200,
+          "patience_ms": 9500,
+          "intent_terms": [["חיה", "החיה"], ["כלב"]],
+          "expect": { "no_speech": true, "no_sound": true, "no_rewake": true, "canvas_active": true, "canvas_pack": "builtin-guess-sound", "canvas_round_index": 0, "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "sounds", "arguments": { "action": "play", "subject": "dog", "lang": "he" } }]],
+            "say": "הנה כלב.",
+            "think_ms": 220
+          }
+        },
+        {
+          "id": "mid_game_timer",
+          "voice": "he_man_b",
+          "seed": 723,
+          "tap": true,
+          "after_stage_close": true,
+          "speech_dbfs": -26.0,
+          "text": "שים טיימר לשלוש דקות.",
+          "after": "pause",
+          "ms": 8500,
+          "patience_ms": 9500,
+          "intent_terms": [["טיימר"], ["דקות"]],
+          "expect": { "timer_secs": 180, "no_sound": true, "canvas_active": true, "canvas_pack": "builtin-guess-sound", "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "timer", "arguments": { "action": "set", "duration_secs": 180, "label": "kitchen" } }]],
+            "say": "שמתי טיימר לשלוש דקות.",
+            "think_ms": 240
+          }
+        }
+      ]
+    },
+    {
+      "id": "game-story-coaching-en",
+      "lang": "en",
+      "category": "canvas",
+      "room": "normal",
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "open_story",
+          "voice": "en_woman_a",
+          "seed": 731,
+          "wake": "Hey Quack",
+          "wake_gap_ms": 120,
+          "speech_dbfs": -26.0,
+          "text": "Let's play Little Duck's story.",
+          "after": "start",
+          "ms": 1800,
+          "patience_ms": 9500,
+          "intent_terms": [["duck"], ["story"]],
+          "expect": { "no_sound": true, "canvas_active": true, "canvas_pack": "builtin-duck-story", "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "canvas_show", "arguments": { "brief": "Little Duck's story", "pack_id": "builtin-duck-story", "lang": "en" } }]],
+            "say": "Let's begin the duck story.",
+            "think_ms": 240
+          }
+        },
+        {
+          "id": "branch_coaching",
+          "voice": "en_man_a",
+          "seed": 732,
+          "speech_dbfs": -26.0,
+          "text": "Should the duck go to the island or the meadow?",
+          "after": "canvas",
+          "ms": 1200,
+          "patience_ms": 9500,
+          "intent_terms": [["island"], ["meadow"]],
+          "expect": { "no_speech": true, "no_sound": true, "no_rewake": true, "canvas_active": true, "canvas_pack": "builtin-duck-story", "canvas_round_index": 0, "silent_ok": true },
+          "stand_in": {
+            "calls": [],
+            "say": "Let's swim to the island!",
+            "think_ms": 220
+          }
+        },
+        {
+          "id": "choose_one",
+          "voice": "en_woman_a",
+          "seed": 733,
+          "wake": "Hey Quack",
+          "wake_gap_ms": 120,
+          "after_stage_close": true,
+          "speech_dbfs": -26.0,
+          "text": "Choose number one.",
+          "after": "pause",
+          "ms": 8500,
+          "patience_ms": 9500,
+          "intent_terms": [["one"]],
+          "expect": { "no_sound": true, "canvas_active": true, "canvas_pack": "builtin-duck-story", "canvas_round_index": 1, "silent_ok": true },
+          "stand_in": {
+            "calls": [[{ "name": "screen_act", "arguments": { "id": "e1" } }]],
+            "say": "Swimming to Lily Pad Island.",
+            "think_ms": 240
+          }
+        }
+      ]
     }
   ]
 }

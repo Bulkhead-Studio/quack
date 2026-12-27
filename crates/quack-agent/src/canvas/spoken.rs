@@ -26,7 +26,9 @@ pub(super) enum Targets<'a> {
 /// Recognize the whole utterance. Searching inside it would also accept
 /// negatives, quotations, comparisons and unrelated requests about an animal.
 pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
-    if raw.len() > 384
+    let raw = strip_wake_prefix(raw);
+    if raw.is_empty()
+        || raw.len() > 384
         || raw.split_whitespace().any(|word| {
             matches!(word, "-" | "−" | "+")
                 || word.starts_with(['-', '−', '+']) && word.contains(|c: char| c.is_ascii_digit())
@@ -50,6 +52,63 @@ pub(super) fn resolve(raw: &str, targets: Targets<'_>) -> Option<Action> {
         }
     }
     single(raw, targets)
+}
+
+/// Strip an explicit EN/HE/RU wake-word address ("Hey Quack, cow" -> "cow", "קוואק, פרה" -> "פרה",
+/// "Эй Квак, утка" -> "утка") while leaving bare wake words empty and leaving non-wake greetings
+/// like "היי, איזו חיה..." untouched.
+fn strip_wake_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    let lower = trimmed.to_lowercase();
+    let prefixes = [
+        "hey quack",
+        "ok quack",
+        "okay quack",
+        "quack",
+        "היי קוואק",
+        "שלום קוואק",
+        "קוואק",
+        "эй квак",
+        "привет квак",
+        "квак",
+        "эй кряк",
+        "привет кряк",
+        "кряк",
+    ];
+    for prefix in prefixes {
+        if let Some(rest_lower) = lower.strip_prefix(prefix) {
+            let boundary_ok = rest_lower.is_empty()
+                || rest_lower
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_alphanumeric());
+            if !boundary_ok {
+                continue;
+            }
+            // Slice on char count from `trimmed` so mixed-case ASCII/Cyrillic offsets stay valid.
+            let prefix_chars = prefix.chars().count();
+            let byte_off = trimmed
+                .char_indices()
+                .nth(prefix_chars)
+                .map_or(trimmed.len(), |(idx, _)| idx);
+            let tail = trimmed[byte_off..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '،' | '—' | ':' | '!' | '.')
+            });
+            // Strip a dash separator ("Quack - cow") ONLY when not introducing a signed number ("Quack, -2").
+            let tail = if let Some(after_dash) = tail.strip_prefix('-')
+                && !after_dash
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+            {
+                after_dash.trim_start()
+            } else {
+                tail
+            };
+            return tail;
+        }
+    }
+    trimmed
 }
 
 fn single(raw: &str, targets: Targets<'_>) -> Option<Action> {
@@ -982,5 +1041,31 @@ mod tests {
             resolve("option two", Targets::Labels(&["2", "3"])),
             Some(Action::Pick(1))
         );
+    }
+
+    #[test]
+    fn wake_prefixed_answers_and_controls_resolve_in_en_he_ru_while_coaching_stays_none() {
+        let en = ["Duck", "Cow", "Dog", "Lion"];
+        assert_eq!(resolve("Hey Quack, cow", Targets::Labels(&en)), Some(Action::Pick(1)));
+        assert_eq!(resolve("Quack, duck!", Targets::Labels(&en)), Some(Action::Pick(0)));
+        assert_eq!(resolve("Hey Quack, 3", Targets::Labels(&en)), Some(Action::Pick(2)));
+        assert_eq!(resolve("Hey Quack, replay", Targets::Labels(&en)), Some(Action::Replay));
+        assert_eq!(resolve("Hey Quack, give me a hint", Targets::Labels(&en)), Some(Action::Hint));
+        assert_eq!(resolve("Hey Quack", Targets::Labels(&en)), None);
+        assert_eq!(resolve("Hey Quack, -2", Targets::Labels(&en)), None);
+        assert_eq!(resolve("Quack, -1", Targets::Labels(&en)), None);
+        assert_eq!(resolve("Quack - cow", Targets::Labels(&en)), Some(Action::Pick(1)));
+        assert_eq!(resolve("Hey Quack, set a 3 minute timer", Targets::Labels(&en)), None);
+
+        let he = ["ברווז", "פרה", "כלב", "אריה"];
+        assert_eq!(resolve("קוואק, פרה", Targets::Labels(&he)), Some(Action::Pick(1)));
+        assert_eq!(resolve("היי קוואק, 2", Targets::Labels(&he)), Some(Action::Pick(1)));
+        assert_eq!(resolve("קוואק, עוד פעם", Targets::Labels(&he)), Some(Action::Replay));
+        assert_eq!(resolve("היי, איזו חיה עושה את הקול הזה?", Targets::Labels(&he)), None);
+
+        let ru = ["Утка", "Корова", "Собака", "Лев"];
+        assert_eq!(resolve("Эй Квак, утка", Targets::Labels(&ru)), Some(Action::Pick(0)));
+        assert_eq!(resolve("Привет Кряк, 4", Targets::Labels(&ru)), Some(Action::Pick(3)));
+        assert_eq!(resolve("Квак, повтори", Targets::Labels(&ru)), Some(Action::Replay));
     }
 }

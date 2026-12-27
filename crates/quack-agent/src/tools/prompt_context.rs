@@ -330,6 +330,16 @@ impl QuackRuntime {
             .board_visible
     }
 
+    pub fn stage_led_game_visible(&self) -> bool {
+        self.ctx.canvas.is_stage_led_game_active()
+            && crate::screen_context::VisibleScreenSnapshot::capture(
+                &self.ctx,
+                &self.ctx.settings.get(),
+            )
+            .canvas
+            .is_some()
+    }
+
     /// Assemble the system prompt, refreshing the Home listing on a stale or cold cache.
     pub fn prompt_preview(&self, query_hint: Option<&str>) -> String {
         self.prompt_preview_with_wake_hint(query_hint, None)

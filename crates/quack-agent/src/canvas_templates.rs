@@ -115,7 +115,7 @@ pub struct ChoiceQuizPack {
     pub lang: String,
     #[serde(default = "default_age_band")]
     pub age_band: String,
-    #[serde(default = "default_co_host")]
+    #[serde(default = "default_sfx_only")]
     pub host_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_id: Option<String>,
@@ -437,10 +437,6 @@ pub(crate) fn default_lang() -> String {
 
 fn default_age_band() -> String {
     "early".to_string()
-}
-
-fn default_co_host() -> String {
-    "co_host".to_string()
 }
 
 fn default_sfx_only() -> String {
@@ -2549,7 +2545,7 @@ pub(crate) fn sounds_quiz(
         subtitle: subtitle.into(),
         lang: lang.into(),
         age_band: "early".into(),
-        host_mode: "co_host".into(),
+        host_mode: "sfx_only".into(),
         character_id: Some("alfred".into()),
         rounds,
     };

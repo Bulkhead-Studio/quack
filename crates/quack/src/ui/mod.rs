@@ -539,6 +539,8 @@ pub struct CanvasStageView {
     pub hint_text: String,
     pub hint_shown: bool,
     pub has_audio: bool,
+    pub clue_playing: bool,
+    pub revealing: bool,
     pub score: i32,
     pub round_index: i32,
     pub total_rounds: i32,
@@ -3933,6 +3935,8 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_quack_canvas_hint_text(self, stage.hint_text.as_str().into());
                 $m::CompanionWindow::set_quack_canvas_hint_shown(self, stage.hint_shown);
                 $m::CompanionWindow::set_quack_canvas_has_audio(self, stage.has_audio);
+                $m::CompanionWindow::set_quack_canvas_clue_playing(self, stage.clue_playing);
+                $m::CompanionWindow::set_quack_canvas_revealing(self, stage.revealing);
                 $m::CompanionWindow::set_quack_canvas_score(self, stage.score);
                 $m::CompanionWindow::set_quack_canvas_round_index(self, stage.round_index);
                 $m::CompanionWindow::set_quack_canvas_total_rounds(self, stage.total_rounds);
@@ -3961,24 +3965,12 @@ macro_rules! impl_screen {
                     $m, self, CanvasOptionItem, rows, get_quack_canvas_options, set_quack_canvas_options
                 );
             }
-            fn on_quack_play_open_pack(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_quack_play_open_pack(self, move |s| f(s.into()))
-            }
-            fn on_quack_play_toggle_pin(&self, f: impl Fn(String) + 'static) {
-                $m::CompanionWindow::on_quack_play_toggle_pin(self, move |s| f(s.into()))
-            }
-            fn on_quack_canvas_close(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_quack_canvas_close(self, f)
-            }
-            fn on_quack_canvas_save_pack(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_quack_canvas_save_pack(self, f)
-            }
-            fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static) {
-                $m::CompanionWindow::on_quack_canvas_interact(self, move |cmd, arg| f(cmd.into(), arg.into()))
-            }
-            fn on_quack_canvas_wpe_touch(&self, f: impl Fn(i32, f32, f32) + 'static) {
-                $m::CompanionWindow::on_quack_canvas_wpe_touch(self, f)
-            }
+            fn on_quack_play_open_pack(&self, f: impl Fn(String) + 'static) { $m::CompanionWindow::on_quack_play_open_pack(self, move |s| f(s.into())) }
+            fn on_quack_play_toggle_pin(&self, f: impl Fn(String) + 'static) { $m::CompanionWindow::on_quack_play_toggle_pin(self, move |s| f(s.into())) }
+            fn on_quack_canvas_close(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_quack_canvas_close(self, f) }
+            fn on_quack_canvas_save_pack(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_quack_canvas_save_pack(self, f) }
+            fn on_quack_canvas_interact(&self, f: impl Fn(String, String) + 'static) { $m::CompanionWindow::on_quack_canvas_interact(self, move |cmd, arg| f(cmd.into(), arg.into())) }
+            fn on_quack_canvas_wpe_touch(&self, f: impl Fn(i32, f32, f32) + 'static) { $m::CompanionWindow::on_quack_canvas_wpe_touch(self, f) }
             fn set_quack_auto_presence(&self, v: &QuackAutoPresenceView) {
                 $m::CompanionWindow::set_quack_presence_near(self, v.near);
                 $m::CompanionWindow::set_quack_presence_zone(self, v.zone.as_str().into());

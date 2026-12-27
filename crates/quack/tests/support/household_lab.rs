@@ -70,6 +70,9 @@ struct Step {
     /// The person taps the screen first, instead of saying the wake phrase.
     #[serde(default)]
     tap: bool,
+    /// Re-addressing Quack after a Stage-Led game intentionally closed the hot mic.
+    #[serde(default)]
+    after_stage_close: bool,
     #[serde(default)]
     reply: Reply,
 }
@@ -84,6 +87,8 @@ enum Cue {
     Voice,
     /// The requested recording has finished.
     Sound,
+    /// A Canvas game is active on screen and the hot mic has closed (works for silent or spoken launch).
+    Canvas,
     /// The appliance is in the middle of a sentence.
     WhileTalking,
     /// Nothing in particular.
@@ -427,6 +432,8 @@ impl Witness {
         self.see(ms, "canvas_active", json!(canvas.active));
         self.see(ms, "canvas_pack", json!(canvas.pack_id));
         self.see(ms, "canvas_tier", json!(canvas.tier));
+        self.see(ms, "canvas_round_index", json!(canvas.round_index));
+        self.see(ms, "canvas_score", json!(canvas.score));
         let screen = app.snap();
         for kind in ["state", "page", "voice_heard", "voice_answer", "voice_error", "sounds_title"] {
             self.see(ms, kind, screen[kind].clone());
@@ -701,6 +708,10 @@ fn run_scene(
                 Cue::Start | Cue::Pause => Some(asked_at),
                 Cue::Voice => (begun && !witness.is("voice")).then(|| *over_at.get_or_insert(ms)),
                 Cue::Sound => (begun && !witness.is("sound")).then(|| *over_at.get_or_insert(ms)),
+                Cue::Canvas => (witness.is("canvas_active")
+                    && !witness.is("voice")
+                    && witness.last.get("microphone").and_then(Value::as_str) != Some("Stream"))
+                    .then(|| *over_at.get_or_insert(ms)),
                 Cue::WhileTalking => begun.then(|| *over_at.get_or_insert(ms)),
             };
             let ready = watched.is_some_and(|at| ms >= at + step.ms);
@@ -716,7 +727,11 @@ fn run_scene(
                 if let Some(server) = &stand_in {
                     let mut reply = step.reply;
                     reply.span_ms = step.until_ms - step.from_ms;
-                    server.exchange.due.lock().unwrap().push_back(reply);
+                    let mut due = server.exchange.due.lock().unwrap();
+                    if step.after_stage_close {
+                        due.clear();
+                    }
+                    due.push_back(reply);
                 }
                 talking = Some((speech, 0));
                 if waiting.is_empty() {
@@ -742,6 +757,12 @@ fn run_scene(
         app.tick_20ms_with_wake(&near, None, Some(&wake_tx));
         if tick % 10 == 0 {
             app.core.tick_timers();
+            let canvas_svc = &app.controller.runtime().ctx.canvas;
+            canvas_svc.advance_pending_reveal_at(Instant::now());
+            let snap = canvas_svc.snapshot();
+            if snap.active && snap.payload.is_some() && snap.render_state == "loading" {
+                canvas_svc.set_render_state(snap.session_id, snap.round_id, "native");
+            }
         }
         witness.look(&app, ms);
         let mic_streaming = witness.last.get("microphone").and_then(Value::as_str) == Some("Stream");

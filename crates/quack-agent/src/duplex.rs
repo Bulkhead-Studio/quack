@@ -64,7 +64,7 @@ pub struct ToolTurnOutcome {
     pub sound_started: bool,
     pub silent_media_started: bool,
     pub read_only_action: bool,
-    /// Successful board navigation is terminal. Games still need their answer window.
+    /// Successful board or Stage-Led game display action yields the hot mic cleanly.
     pub terminal_display_action: bool,
     pub target_entity_id: Option<String>,
     pub observed_area_name: Option<String>,
@@ -123,36 +123,23 @@ impl ToolTurnOutcome {
         };
         let read_only_action = canonical_tool == "speaker.volume"
             && args.get("action").and_then(Value::as_str) == Some("status");
+        let stage_led = |v: &Value| {
+            matches!(v["session"]["template_kind"].as_str().or(v["template_kind"].as_str()),
+                Some("board" | "choice_quiz" | "memory_grid" | "spotlight_story"))
+                || matches!(v["session"]["tier"].as_str().or(v["tier"].as_str()), Some("creative_html"))
+        };
         let terminal_display_action = match canonical_tool {
             "canvas.close" => output["was_active"] == true,
-            "canvas.show" | "canvas.interact" => {
-                output["status"] != "stale_round"
-                    && (output["session"]["template_kind"] == "board"
-                        || output["template_kind"] == "board"
-                        || (canonical_tool == "canvas.show" && args["template_kind"] == "board"))
-            }
-            "screen.act" => {
-                output["status"] == "done"
-                    && (output["result"]["closed"]["was_active"] == true
-                        || output["result"]["template_kind"] == "board"
-                        || output["result"]["session"]["template_kind"] == "board")
-            }
+            "canvas.show" | "canvas.interact" => !matches!(output["status"].as_str(), Some("stale_round" | "error"))
+                && (stage_led(output) || (canonical_tool == "canvas.show"
+                    && (matches!(args["template_kind"].as_str(), Some("board" | "choice_quiz" | "memory_grid" | "spotlight_story"))
+                        || args["tier"] == "creative"))),
+            "screen.act" => output["status"] == "done" && (output["result"]["closed"]["was_active"] == true || stage_led(&output["result"])),
             _ => false,
         };
         let target_entity_id = match canonical_tool {
-            "home.set" => args
-                .get("entity_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            "home.scene" => args
-                .get("scene_id")
-                .or_else(|| args.get("entity_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            "home.set" => args.get("entity_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            "home.scene" => args.get("scene_id").or_else(|| args.get("entity_id")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             _ => None,
         };
         let observed_area_name = output
@@ -1717,7 +1704,7 @@ mod tests {
                 "canvas.interact",
                 json!({"command":"next_round"}),
                 json!({"session":{"template_kind":"choice_quiz"}}),
-                false,
+                true,
             ),
             (
                 "canvas.interact",

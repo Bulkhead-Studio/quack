@@ -14,7 +14,6 @@ from __future__ import annotations
 from array import array
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -873,8 +872,8 @@ def compare_lab_runs(
     )
 
 
-def run_forensics_selftest(repo_root: Path) -> None:
-    """Negative & positive controls for P0 containment, raw cleanup, regrade preservation, and board resolution."""
+def run_forensics_selftest(repo_root: Path, hard_ux_blockers: frozenset[str] = frozenset()) -> None:
+    """Negative & positive controls for P0 containment, raw cleanup, compare_lab_runs, and board resolution."""
     import tempfile
     from unittest import TestCase
 
@@ -1014,3 +1013,62 @@ def run_forensics_selftest(repo_root: Path) -> None:
         tc.assertTrue(bool(b_ext["htf_sha256"]))
         with tc.assertRaises(ValueError):
             resolve_lab_board_profile(repo_root, board="../evil", env={})
+
+    # 7. Compare gate: blocks lost/missing scenes, empty candidates, missing ASR/board, and hard UX regressions.
+    def _cmp(ref: dict, cand: dict, *, allow_spec_diff: bool = False) -> dict:
+        return compare_lab_runs(ref, cand, hard_ux_blockers=hard_ux_blockers, allow_spec_diff=allow_spec_diff)
+
+    base_rep = dict(
+        provider="openai_codex", spec_sha256="a", manifest_sha256="b", grader_sha256="c", asr_sha256="d",
+        board="thinksmart-view", board_preset="living_room_75pct", board_profile_sha256="p1", board_htf_sha256="h1",
+        passed=1, total=1, response_ms=dict(p50=1000, p95=1500), interrupt_ms=dict(p50=250, p95=300),
+        scenes=[dict(scene="cow-he", status="pass", issues=[])],
+    )
+    good_cand = dict(
+        provider="xai_grok", spec_sha256="a", manifest_sha256="b", grader_sha256="c", asr_sha256="d",
+        board="thinksmart-view", board_preset="living_room_75pct", board_profile_sha256="p1", board_htf_sha256="h1",
+        passed=1, total=1, response_ms=dict(p50=800, p95=1200), interrupt_ms=dict(p50=240, p95=280),
+        scenes=[dict(scene="cow-he", status="pass", issues=[])],
+    )
+    tc.assertEqual(_cmp(base_rep, good_cand)["status"], "pass")
+    tc.assertIn("mismatch:board_profile_sha256", _cmp(base_rep, dict(good_cand, board_profile_sha256="p2"))["blockers"])
+    tc.assertIn("mismatch:board_htf_sha256", _cmp(base_rep, dict(good_cand, board_htf_sha256=None))["blockers"])
+    tc.assertEqual(_cmp(base_rep, dict(good_cand, board_profile_sha256="p2", board_htf_sha256=None), allow_spec_diff=True)["status"], "pass")
+    bad_cand = json.loads(json.dumps(good_cand))
+    bad_cand["scenes"][0] = dict(scene="cow-he", status="fail", issues=["sound_withdrawn"])
+    cmp_bad = _cmp(base_rep, bad_cand)
+    tc.assertEqual(cmp_bad["status"], "fail")
+    tc.assertIn("lost_scene", cmp_bad["blockers"])
+    if "sound_withdrawn" in hard_ux_blockers:
+        tc.assertIn("hard_ux:sound_withdrawn", cmp_bad["blockers"])
+    cmp_empty = _cmp(base_rep, dict(good_cand, passed=0, total=0, scenes=[]))
+    tc.assertEqual(cmp_empty["status"], "fail")
+    tc.assertIn("empty_candidate", cmp_empty["blockers"])
+    tc.assertIn("missing_scenes", cmp_empty["blockers"])
+    cmp_disjoint = _cmp(base_rep, dict(good_cand, scenes=[dict(scene="cow-en", status="pass", issues=[])]))
+    tc.assertEqual(cmp_disjoint["status"], "fail")
+    tc.assertIn("no_shared_scenes", cmp_disjoint["blockers"])
+    tc.assertIn("missing_scenes", cmp_disjoint["blockers"])
+    no_asr_cand = dict(good_cand, asr_sha256=None)
+    tc.assertIn("missing:asr_sha256", _cmp(base_rep, no_asr_cand)["blockers"])
+    tc.assertIn("missing:asr_sha256", _cmp(base_rep, no_asr_cand, allow_spec_diff=True)["blockers"])
+    tc.assertIn("mismatch:grader_sha256", _cmp(base_rep, dict(good_cand, grader_sha256="x"), allow_spec_diff=True)["blockers"])
+    both_no_asr = _cmp(dict(base_rep, asr_sha256=None), no_asr_cand)
+    tc.assertEqual(both_no_asr["status"], "fail")
+    tc.assertIn("missing:asr_sha256", both_no_asr["blockers"])
+    omitted_prov = _cmp(
+        dict(provider="xai_grok", passed=1, total=1, scenes=[dict(scene="cow-he", status="pass", issues=[])]),
+        dict(provider="xai_grok", passed=1, total=1, scenes=[dict(scene="cow-he", status="pass", issues=[])]),
+    )
+    tc.assertEqual(omitted_prov["status"], "fail")
+    tc.assertIn("missing:spec_sha256", omitted_prov["blockers"])
+    ws_prov = _cmp(
+        dict(provider="xai_grok", grader_sha256=" ", asr_sha256=" ", passed=1, total=1,
+             scenes=[dict(scene="cow-he", status="pass", issues=[])]),
+        dict(provider="xai_grok", grader_sha256=" ", asr_sha256=" ", passed=1, total=1,
+             scenes=[dict(scene="cow-he", status="pass", issues=[])]),
+        allow_spec_diff=True,
+    )
+    tc.assertEqual(ws_prov["status"], "fail")
+    tc.assertIn("missing:grader_sha256", ws_prov["blockers"])
+    tc.assertIn("missing:asr_sha256", ws_prov["blockers"])

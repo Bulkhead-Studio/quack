@@ -16,7 +16,6 @@ from array import array
 from collections import Counter
 import contextlib
 import hashlib
-import io
 import json
 import math
 import os
@@ -29,7 +28,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 import wave
 
@@ -94,6 +92,7 @@ LAB_COMPLAINTS = {
     "wrong": frozenset((
         "missing_sound", "unrequested_sound", "wrong_take", "music_not_stopped", "missing_timer",
         "tool_error", "missing_canvas", "wrong_canvas_pack", "wrong_canvas_tier",
+        "wrong_canvas_round",
     )),
 }
 
@@ -594,6 +593,7 @@ def prepare_lab(spec_path: Path, fixtures_dir: Path, *, engine: str,
                 ms=int(step["ms"]),
                 patience_ms=int(step["patience_ms"]),
                 tap=bool(step.get("tap")),
+                after_stage_close=bool(step.get("after_stage_close")),
                 reply=reply_obj,
             ))
 
@@ -938,7 +938,9 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                 issues.append("waited_in_vain")
 
             wakes_before = int(_state_at(events, "wakes", max(0, from_ms - 1200), 0))
-            wakes_after = int(_state_at(events, "wakes", win_hi, wakes_before))
+            next_has_wake = idx + 1 < len(step_specs) and bool(step_specs[idx + 1].get("wake"))
+            wakes_hi = max(until_ms, win_hi - 1400) if next_has_wake else win_hi
+            wakes_after = int(_state_at(events, "wakes", wakes_hi, wakes_before))
             if sspec.get("wake") and wakes_after <= wakes_before:
                 issues.append("missed_wake")
             if expect.get("no_rewake") and wakes_after > wakes_before:
@@ -1018,15 +1020,21 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
 
             # Canvas state check (games, reference boards, and standalone pictures).
             canvas_start_ms = None
-            if expect.get("canvas_active") or expect.get("canvas_pack") or expect.get("canvas_tier"):
+            canvas_round_ms = None
+            if expect.get("canvas_active") or expect.get("canvas_pack") or expect.get("canvas_tier") or expect.get("canvas_round_index") is not None:
                 c_evs = [ev for ev in _events_in(events, "canvas_active", from_ms, win_hi) if ev["value"] is True]
                 c_final = bool(_state_at(events, "canvas_active", win_hi, False))
                 if c_evs:
                     canvas_start_ms = int(c_evs[0]["ms"])
-                elif c_final:
-                    canvas_start_ms = from_ms
-                else:
+                elif not c_final:
                     issues.append("missing_canvas")
+                if expect.get("canvas_round_index") is not None:
+                    want_r = int(expect["canvas_round_index"])
+                    r_evs = [ev for ev in _events_in(events, "canvas_round_index", from_ms, win_hi) if ev["value"] == want_r]
+                    if r_evs:
+                        canvas_round_ms = int(r_evs[0]["ms"])
+                    if _state_at(events, "canvas_round_index", win_hi, None) != want_r:
+                        issues.append("wrong_canvas_round")
                 if expect.get("canvas_pack"):
                     packs_seen = [ev["value"] for ev in _events_in(events, "canvas_pack", from_ms, win_hi) if ev["value"]]
                     final_pack = _state_at(events, "canvas_pack", win_hi, None)
@@ -1065,6 +1073,18 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
             # Voice intervals for this step (strictly after the interrupted reply fell silent).
             search_lo = (cutoff_end_ms + 80) if cutoff_end_ms is not None else from_ms
             voice_spans = _voice_intervals(events, search_lo, win_hi)
+            if expect.get("no_speech"):
+                if voice_spans:
+                    issues.append("unexpected_speaker_audio")
+                next_st = step_specs[idx + 1] if idx + 1 < len(step_specs) else None
+                next_lead = 1400 if (next_st and next_st.get("wake")) else (
+                    TAP_GAP_MS + 100 if (next_st and next_st.get("tap")) else 0
+                )
+                mic_hi = max(until_ms, win_hi - next_lead)
+                if _state_at(events, "microphone", from_ms, None) == "Stream" or any(
+                    ev["value"] == "Stream" for ev in _events_in(events, "microphone", from_ms, mic_hi)
+                ):
+                    issues.append("unexpected_speaker_audio")
 
             # Announcement check BEFORE sound + Whisper audit on actual speaker WAV (Complaint #3).
             # Group only the contiguous trailing speech immediately preceding sound onset (ending
@@ -1124,6 +1144,8 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                 useful_candidates.append(sound_start_ms)
             if canvas_start_ms is not None and expect.get("canvas_active"):
                 useful_candidates.append(canvas_start_ms)
+            if canvas_round_ms is not None and expect.get("canvas_round_index") is not None:
+                useful_candidates.append(canvas_round_ms)
             if expect.get("silent_ok") and music_stop_ms is not None:
                 useful_candidates.append(music_stop_ms)
             response_ms = (min(useful_candidates) - until_ms) if useful_candidates else None
@@ -1443,7 +1465,7 @@ def self_test() -> dict:
         tc.assertEqual(says_only(phrases, lang, D["words"](heard)), ok, (phrases, heard))
     for s in spec["scenes"]:
         for n, st in enumerate(s["steps"]):
-            tc.assertEqual(bool(st.get("wake")) + bool(st.get("tap")), int(n == 0), (s["id"], st["id"]))
+            tc.assertEqual(bool(st.get("wake")) + bool(st.get("tap")), int(n == 0 or bool(st.get("after_stage_close"))), (s["id"], st["id"]))
 
     # 3. Synthetic person-in-the-room records proving all 5 complaints + neighbors.
     cow_spec = next(s for s in spec["scenes"] if s["id"] == "cow-he")
@@ -1716,63 +1738,34 @@ def self_test() -> dict:
     pic_not_started = json.loads(json.dumps(pic_fast_unconfigured))
     pic_not_started["traces"][0]["tools"][0].update(ok=False, status="error", error_code="canvas.conflicting_picture_request")
     tc.assertIn("wrong_canvas_tier", grade_scene(pic_spec, pic_not_started, None, None)["issues"])
-
-    # Compare gate: blocks lost scenes, missing scenes, empty candidates, missing ASR/board, and hard UX regressions
-    base_rep = dict(
-        provider="openai_codex", spec_sha256="a", manifest_sha256="b", grader_sha256="c", asr_sha256="d",
-        board="thinksmart-view", board_preset="living_room_75pct", board_profile_sha256="p1", board_htf_sha256="h1",
-        passed=1, total=1, response_ms=dict(p50=1000, p95=1500), interrupt_ms=dict(p50=250, p95=300),
-        scenes=[dict(scene="cow-he", status="pass", issues=[])],
+    # Stage-Led multi-party coaching & round-advance controls (including silent shortcut launch!)
+    coach_spec = next(s for s in spec["scenes"] if s["id"] == "game-story-coaching-en")
+    coach_ok = dict(
+        scene="game-story-coaching-en", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=1000,
+        said=[
+            dict(id="open_story", from_ms=2000, until_ms=3400, waited_in_vain=False),
+            dict(id="branch_coaching", from_ms=5200, until_ms=7200, waited_in_vain=False),
+            dict(id="choose_one", from_ms=16500, until_ms=17800, waited_in_vain=False),
+        ],
+        events=[
+            dict(ms=2100, kind="wakes", value=1), dict(ms=3800, kind="canvas_active", value=True),
+            dict(ms=3800, kind="canvas_pack", value="builtin-duck-story"), dict(ms=3800, kind="canvas_round_index", value=0),
+            dict(ms=16100, kind="wakes", value=2), dict(ms=18200, kind="canvas_round_index", value=1),
+        ],
     )
-    good_cand = dict(
-        provider="xai_grok", spec_sha256="a", manifest_sha256="b", grader_sha256="c", asr_sha256="d",
-        board="thinksmart-view", board_preset="living_room_75pct", board_profile_sha256="p1", board_htf_sha256="h1",
-        passed=1, total=1, response_ms=dict(p50=800, p95=1200), interrupt_ms=dict(p50=240, p95=280),
-        scenes=[dict(scene="cow-he", status="pass", issues=[])],
-    )
-    tc.assertEqual(compare_runs(base_rep, good_cand)["status"], "pass")
-    tc.assertIn("mismatch:board_profile_sha256", compare_runs(base_rep, dict(good_cand, board_profile_sha256="p2"))["blockers"])
-    tc.assertIn("mismatch:board_htf_sha256", compare_runs(base_rep, dict(good_cand, board_htf_sha256=None))["blockers"])
-    tc.assertEqual(compare_runs(base_rep, dict(good_cand, board_profile_sha256="p2", board_htf_sha256=None), allow_spec_diff=True)["status"], "pass")
-    bad_cand = json.loads(json.dumps(good_cand))
-    bad_cand["scenes"][0] = dict(scene="cow-he", status="fail", issues=["sound_withdrawn"])
-    cmp_bad = compare_runs(base_rep, bad_cand)
-    tc.assertEqual(cmp_bad["status"], "fail")
-    tc.assertIn("lost_scene", cmp_bad["blockers"])
-    tc.assertIn("hard_ux:sound_withdrawn", cmp_bad["blockers"])
-    empty_cand = dict(good_cand, passed=0, total=0, scenes=[])
-    cmp_empty = compare_runs(base_rep, empty_cand)
-    tc.assertEqual(cmp_empty["status"], "fail")
-    tc.assertIn("empty_candidate", cmp_empty["blockers"])
-    tc.assertIn("missing_scenes", cmp_empty["blockers"])
-    disjoint_cand = dict(good_cand, scenes=[dict(scene="cow-en", status="pass", issues=[])])
-    cmp_disjoint = compare_runs(base_rep, disjoint_cand)
-    tc.assertEqual(cmp_disjoint["status"], "fail")
-    tc.assertIn("no_shared_scenes", cmp_disjoint["blockers"])
-    tc.assertIn("missing_scenes", cmp_disjoint["blockers"])
-    no_asr_cand = dict(good_cand, asr_sha256=None)
-    tc.assertIn("missing:asr_sha256", compare_runs(base_rep, no_asr_cand)["blockers"])
-    tc.assertIn("missing:asr_sha256", compare_runs(base_rep, no_asr_cand, allow_spec_diff=True)["blockers"])
-    tc.assertIn("mismatch:grader_sha256", compare_runs(base_rep, dict(good_cand, grader_sha256="x"), allow_spec_diff=True)["blockers"])
-    both_no_asr = compare_runs(dict(base_rep, asr_sha256=None), no_asr_cand)
-    tc.assertEqual(both_no_asr["status"], "fail")
-    tc.assertIn("missing:asr_sha256", both_no_asr["blockers"])
-    omitted_prov = compare_runs(
-        dict(provider="xai_grok", passed=1, total=1, scenes=[dict(scene="cow-he", status="pass", issues=[])]),
-        dict(provider="xai_grok", passed=1, total=1, scenes=[dict(scene="cow-he", status="pass", issues=[])]),
-    )
-    tc.assertEqual(omitted_prov["status"], "fail")
-    tc.assertIn("missing:spec_sha256", omitted_prov["blockers"])
-    ws_prov = compare_runs(
-        dict(provider="xai_grok", grader_sha256=" ", asr_sha256=" ", passed=1, total=1,
-             scenes=[dict(scene="cow-he", status="pass", issues=[])]),
-        dict(provider="xai_grok", grader_sha256=" ", asr_sha256=" ", passed=1, total=1,
-             scenes=[dict(scene="cow-he", status="pass", issues=[])]),
-        allow_spec_diff=True,
-    )
-    tc.assertEqual(ws_prov["status"], "fail")
-    tc.assertIn("missing:grader_sha256", ws_prov["blockers"])
-    tc.assertIn("missing:asr_sha256", ws_prov["blockers"])
+    tc.assertEqual(grade_scene(coach_spec, coach_ok, None, None)["status"], "pass")
+    coach_leak = json.loads(json.dumps(coach_ok))
+    coach_leak["events"].extend([dict(ms=7800, kind="voice_now", value=True), dict(ms=8400, kind="voice_now", value=False)])
+    tc.assertIn("unexpected_speaker_audio", grade_scene(coach_spec, coach_leak, None, None)["issues"])
+    coach_stuck = json.loads(json.dumps(coach_ok))
+    coach_stuck["events"] = [ev for ev in coach_stuck["events"] if not (ev["kind"] == "canvas_round_index" and ev["value"] == 1)]
+    tc.assertIn("wrong_canvas_round", grade_scene(coach_spec, coach_stuck, None, None)["issues"])
+    coach_stream = json.loads(json.dumps(coach_ok))
+    coach_stream["events"].append(dict(ms=5600, kind="microphone", value="Stream"))
+    tc.assertIn("unexpected_speaker_audio", grade_scene(coach_spec, coach_stream, None, None)["issues"])
+    coach_double_adv = json.loads(json.dumps(coach_ok))
+    coach_double_adv["events"].append(dict(ms=18500, kind="canvas_round_index", value=2))
+    tc.assertIn("wrong_canvas_round", grade_scene(coach_spec, coach_double_adv, None, None)["issues"])
 
     # Complaint coverage completeness
     all_codes = set().union(*LAB_COMPLAINTS.values())
@@ -1856,7 +1849,7 @@ def self_test() -> dict:
         tc.assertNotIn(chatter, probe.stdout)
         tc.assertFalse((fake_out / "failures" / "cow-he").exists())
 
-        FORENSICS["run_forensics_selftest"](ROOT)
+        FORENSICS["run_forensics_selftest"](ROOT, HARD_UX_BLOCKERS)
         int_spec = next(s for s in spec["scenes"] if s["id"] == "interrupt-en")
         miss_int = dict(scene="interrupt-en", hw_nonzero_samples=0, state_overlap_ms=0, aec_active=True, ticks=300,
                         said=[dict(id="story", from_ms=1000, until_ms=2000, waited_in_vain=False)], events=[])

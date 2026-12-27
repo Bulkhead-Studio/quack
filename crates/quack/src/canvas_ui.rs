@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use audio::{Clip, Player, SourceId};
-use quack_agent::board::RowKind;
 use quack_agent::canvas::CanvasSessionSnapshot;
 use quack_agent::canvas_templates::{FastPackPayload, TemplateKind};
 use quack_agent::pack_index::PackIndex;
@@ -23,8 +22,14 @@ use serde_json::{Value, json};
 
 #[path = "canvas_ui/cue_audio.rs"]
 mod cue_audio;
+#[path = "canvas_ui/stage_view.rs"]
+mod stage_view;
+#[cfg(all(test, feature = "qa"))]
+#[path = "canvas_ui/stage_tests.rs"]
+mod stage_tests;
 use cue_audio::{CLUE_MAX_DURATION, CueEvent, CueQueue, CueSink, StageKey};
 use slint::Image;
+use stage_view::{board_wire_state, build_interact_args, build_stage_view, empty_canvas_stage};
 use webview_proto as proto;
 
 use crate::quack_bridge::QuackApplianceController;
@@ -33,7 +38,7 @@ use crate::ui::webview::canvas::{
     CanvasWebConfig, CanvasWebController, DEFAULT_IDLE_TEARDOWN, resolve_quack_asset,
 };
 use crate::ui::sounds_bench::DecodedRgba;
-use crate::ui::{BoardView, CanvasLibraryCardView, CanvasOptionItemView, CanvasStageView, Screen};
+use crate::ui::{CanvasLibraryCardView, Screen};
 
 pub const CANVAS_STAGE_IDLE_RETURN: Duration = Duration::from_secs(90);
 
@@ -110,6 +115,8 @@ pub struct CanvasUiState {
     story_illustration: Image,
     cue_audio: CanvasCueAudio,
     game_art: GameArt,
+    /// `(session_id, round_id)` for which a reveal-beat wakeup timer has already been spawned.
+    reveal_wake_armed: Option<(u64, u64)>,
     /// Stage last handed to Slint; game taps are stamped with it, never with a newer service pair.
     rendered: Arc<Mutex<Option<RenderedStage>>>,
     pending_wpe_touches: Arc<Mutex<VecDeque<(i32, f32, f32)>>>,
@@ -345,6 +352,7 @@ struct CanvasCueAudio {
     results_rx: mpsc::Receiver<DecodeResult>,
     library_revision: Option<u64>,
     unavailable: Option<StageKey>,
+    clue_preempted: u64,
     #[cfg(feature = "qa")]
     clue_starts: u64,
 }
@@ -400,6 +408,7 @@ impl CanvasCueAudio {
             results_rx,
             library_revision: None,
             unavailable: None,
+            clue_preempted: 0,
             #[cfg(feature = "qa")]
             clue_starts: 0,
         }
@@ -407,6 +416,10 @@ impl CanvasCueAudio {
 
     fn busy(&self) -> bool {
         self.queue.busy()
+    }
+
+    fn is_clue_playing(&self) -> bool {
+        self.queue.is_clue_playing()
     }
 
     /// True once the clue of this stage was reported missing (for an honest Listen control).
@@ -467,6 +480,9 @@ impl CanvasCueAudio {
                     if self.unavailable == Some(*stage) {
                         self.unavailable = None;
                     }
+                }
+                CueEvent::Preempted { .. } => {
+                    self.clue_preempted += 1;
                 }
                 _ => {}
             }
@@ -536,6 +552,8 @@ struct StageFingerprint {
     wpe_frame_seq: Option<u64>,
     step_timer: Option<(bool, u64)>,
     clue_unavailable: bool,
+    clue_playing: bool,
+    revealing: bool,
 }
 
 impl CanvasUiState {
@@ -560,6 +578,7 @@ impl CanvasUiState {
             story_illustration: Image::default(),
             cue_audio: CanvasCueAudio::new(None),
             game_art: GameArt::default(),
+            reveal_wake_armed: None,
             rendered: Arc::new(Mutex::new(None)),
             pending_wpe_touches: Arc::new(Mutex::new(VecDeque::new())),
         }
@@ -572,6 +591,10 @@ impl CanvasUiState {
             self.cue_audio.unavailable.is_some(),
             self.game_art.images.len(),
         )
+    }
+
+    pub fn clue_preempted_count(&self) -> u64 {
+        self.cue_audio.clue_preempted
     }
 
     pub fn wpe_active(&self) -> bool {
@@ -824,9 +847,31 @@ impl CanvasUiState {
             }
         }
 
+        // Advance any elapsed ~1.1 s green celebration reveal beat before sampling the frame.
+        if canvas_svc.advance_pending_reveal_at(now) {
+            self.reveal_wake_armed = None;
+            controller.mark_ui_dirty();
+        }
+
         // Drain game cues against the snapshot they belong to, then let the cue queue fence,
         // decode off-thread and serialize them on the mixer (0 dB silent in QA AudioTap).
         let mut snap = canvas_svc.take_display_frame();
+        if snap.revealing.is_some() {
+            let key = (snap.session_id, snap.round_id);
+            if self.reveal_wake_armed != Some(key)
+                && let Some(deadline) = canvas_svc.reveal_deadline()
+            {
+                self.reveal_wake_armed = Some(key);
+                let wake_after = deadline.saturating_duration_since(now) + Duration::from_millis(15);
+                let ui_dirty = controller.ui_dirty_wake();
+                controller.tokio_handle().spawn(async move {
+                    tokio::time::sleep(wake_after).await;
+                    ui_dirty.mark();
+                });
+            }
+        } else {
+            self.reveal_wake_armed = None;
+        }
         let cues = std::mem::take(&mut snap.pending_sfx);
         let stage = RenderedStage::of(&snap).stage();
         let live_stage = (snap.active && !snap.parked).then_some(stage);
@@ -981,6 +1026,7 @@ impl CanvasUiState {
             let wpe_frame_seq = wpe_frame.as_ref().map(|(seq, _)| *seq);
             let mut stage_fp = StageFingerprint::from_snapshot(&snap, wpe_frame_seq);
             stage_fp.clue_unavailable = self.cue_audio.clue_unavailable(stage);
+            stage_fp.clue_playing = self.cue_audio.is_clue_playing();
             // Session and round IDs are part of the fingerprint, along with live WPE frame sequence.
             let changed = self.last_stage_fingerprint.as_ref() != Some(&stage_fp);
             let previous = self.last_stage_fingerprint.as_ref();
@@ -992,6 +1038,7 @@ impl CanvasUiState {
                 });
             let busy = phase == crate::core::Phase::Ringing
                 || snap.tier == "drawing"
+                || snap.revealing.is_some()
                 || self.story_illustration_rx.is_some()
                 || self.cue_audio.busy()
                 || has_incoming_cues;
@@ -1042,6 +1089,7 @@ impl CanvasUiState {
                 if game {
                     view.option_art = self.game_art.project(&snap, &deck_cards, controller);
                     view.has_audio = snap.can_replay() && !stage_fp.clue_unavailable;
+                    view.clue_playing = stage_fp.clue_playing;
                     if stage_fp.clue_unavailable {
                         view.prompt = match snap.lang.as_str() {
                             "he" => "הצליל לא זמין. אפשר לדלג לשאלה הבאה.",
@@ -1112,8 +1160,11 @@ impl CanvasUiState {
         // Advance game audio AFTER `*self.rendered` is updated for this tick so fresh rounds
         // and `replay_sound` revision bumps immediately satisfy `rendered == Some(stage)`.
         let was_unavailable = self.cue_audio.clue_unavailable(stage);
+        let was_clue_playing = self.cue_audio.is_clue_playing();
         self.step_cue_audio(controller, player, live_stage, cues, host_turn, now);
-        if self.cue_audio.clue_unavailable(stage) != was_unavailable {
+        if self.cue_audio.clue_unavailable(stage) != was_unavailable
+            || self.cue_audio.is_clue_playing() != was_clue_playing
+        {
             controller.mark_ui_dirty();
         }
 
@@ -1198,9 +1249,15 @@ impl CanvasUiState {
         let revision = controller.runtime().ctx.sounds.packs_revision();
         let handle = controller.tokio_handle();
         let ui_dirty = controller.ui_dirty_wake();
+        let prev_preempted = self.cue_audio.clue_preempted;
         self.cue_audio.step(
             player, &handle, &ui_dirty, stage, cues, host_turn, rendered, revision, now,
         );
+        if self.cue_audio.clue_preempted > prev_preempted {
+            for _ in prev_preempted..self.cue_audio.clue_preempted {
+                controller.runtime().ctx.canvas.record_clue_preempted();
+            }
+        }
         controller.set_game_audio_active(stage.is_some() && self.cue_audio.busy());
     }
 }
@@ -1224,6 +1281,8 @@ impl StageFingerprint {
             wpe_frame_seq,
             step_timer: snap.step_timer,
             clue_unavailable: false,
+            clue_playing: false,
+            revealing: snap.revealing.is_some(),
         }
     }
 }
@@ -1261,308 +1320,6 @@ fn resolve_canvas_web_config(roots: CanvasAssetRoots) -> CanvasWebConfig {
         }
     }
     cfg
-}
-
-fn build_interact_args(command: &str, arg: &str) -> Value {
-    let trimmed = arg.trim();
-    match command.to_ascii_lowercase().as_str() {
-        "select_answer" => {
-            if let Ok(idx) = trimmed.parse::<u64>() {
-                json!({ "id": trimmed, "index": idx })
-            } else {
-                json!({ "id": trimmed })
-            }
-        }
-        "flip_card" => {
-            if let Ok(idx) = trimmed.parse::<u64>() {
-                json!({ "index": idx })
-            } else {
-                json!({ "id": trimmed })
-            }
-        }
-        "choose_branch" => {
-            if let Ok(idx) = trimmed.parse::<u64>() {
-                json!({ "choice_id": trimmed, "index": idx })
-            } else {
-                json!({ "choice_id": trimmed })
-            }
-        }
-        "show_hint" | "hint_pair" | "replay_sound" | "restart" | "advance" | "next_round" => {
-            json!({})
-        }
-        _ => {
-            if trimmed.is_empty() {
-                json!({})
-            } else {
-                json!({ "value": trimmed })
-            }
-        }
-    }
-}
-
-fn empty_canvas_stage() -> CanvasStageView {
-    CanvasStageView::default()
-}
-
-fn build_stage_view(
-    snap: &CanvasSessionSnapshot,
-    memory_deck: &[(usize, String, String)],
-    cameo_illustration: &Image,
-    wpe_frame: Option<&Image>,
-) -> CanvasStageView {
-    let template_kind = match snap.template_kind {
-        Some(TemplateKind::ChoiceQuiz) => "choice_quiz".to_string(),
-        Some(TemplateKind::MemoryGrid) => "memory_grid".to_string(),
-        Some(TemplateKind::SpotlightStory) => "spotlight_story".to_string(),
-        Some(TemplateKind::Board) => "board".to_string(),
-        None if snap.tier == "loading" => "board".to_string(),
-        None if matches!(snap.tier.as_str(), "picture" | "drawing") => "picture".into(),
-        None => String::new(),
-    };
-
-    let mut board = BoardView {
-        lang: snap.lang.clone(),
-        stay_on: snap.stay_on,
-        parked: snap.parked,
-        loading: snap.tier == "loading",
-        ..Default::default()
-    };
-    let mut prompt = String::new();
-    let mut story_body = String::new();
-    let mut story_illustration = Image::default();
-    let mut hint_text = String::new();
-    let mut has_audio = false;
-    let mut options = Vec::new();
-
-    match snap.payload.as_ref() {
-        Some(FastPackPayload::ChoiceQuiz(quiz)) => {
-            if let Some(round) = quiz.rounds.get(snap.round_index as usize) {
-                prompt = round.prompt.clone();
-                hint_text = round.hint.clone();
-                has_audio = round.audio_cue.is_some();
-
-                let last_choice_id = snap
-                    .latest_ui_state
-                    .get("choice_id")
-                    .and_then(Value::as_str);
-                let last_correct = snap.latest_ui_state.get("correct").and_then(Value::as_bool);
-
-                options = round
-                    .choices
-                    .iter()
-                    .map(|ch| {
-                        let is_last = last_choice_id == Some(ch.id.as_str());
-                        let state = if is_last && last_correct == Some(false) {
-                            "wrong"
-                        } else if is_last && snap.completed && last_correct == Some(true) {
-                            "correct"
-                        } else {
-                            "idle"
-                        };
-                        CanvasOptionItemView {
-                            id: ch.id.clone(),
-                            label: ch.label.clone(),
-                            sublabel: ch.sublabel.clone(),
-                            // Embedded DM Sans subset lacks color emoji fonts; keep cards crisp & centered
-                            // in native Slint Mode B while WPE WebKit HTML keeps full color emoji.
-                            emoji: String::new(),
-                            selected: state != "idle",
-                            state: state.to_string(),
-                        }
-                    })
-                    .collect();
-            }
-        }
-        Some(FastPackPayload::MemoryGrid(mem)) => {
-            prompt = if mem.subtitle.trim().is_empty() {
-                "Find the matching pairs!".to_string()
-            } else {
-                mem.subtitle.clone()
-            };
-            has_audio = mem.pairs.iter().any(|p| p.audio_cue.is_some());
-            options = memory_deck
-                .iter()
-                .map(|(idx, pair_id, label)| {
-                    let matched = snap.memory_matched.contains(idx);
-                    let revealed = snap.memory_revealed.contains(idx);
-                    let state = if matched {
-                        "matched"
-                    } else if revealed {
-                        "revealed"
-                    } else {
-                        "hidden"
-                    };
-                    let _ = mem.pairs.iter().find(|p| p.id == *pair_id);
-                    CanvasOptionItemView {
-                        id: idx.to_string(),
-                        label: label.clone(),
-                        sublabel: String::new(),
-                        emoji: String::new(),
-                        selected: matched || revealed,
-                        state: state.to_string(),
-                    }
-                })
-                .collect();
-        }
-        Some(FastPackPayload::SpotlightStory(story)) => {
-            if let Some(scene) = story.scenes.get(snap.round_index as usize) {
-                prompt = scene.heading.clone();
-                story_body = scene.body.clone();
-                if snap.cameo.as_ref().is_some_and(|cameo| {
-                    scene.image_uri.as_deref() == Some(cameo.image_uri.as_str())
-                }) {
-                    story_illustration = cameo_illustration.clone();
-                }
-                has_audio = scene.audio_cue.is_some();
-                options = scene
-                    .choices
-                    .iter()
-                    .map(|ch| CanvasOptionItemView {
-                        id: ch.id.clone(),
-                        label: ch.label.clone(),
-                        sublabel: String::new(),
-                        emoji: ch.emoji.clone(),
-                        selected: false,
-                        state: "idle".to_string(),
-                    })
-                    .collect();
-            }
-        }
-        Some(FastPackPayload::Board(doc)) => {
-            let idx = snap.round_index as usize;
-            board.section = doc.section.clone();
-            if doc.has_scale() {
-                board.scale = format!("{}×", snap.progress.scale.unwrap_or(1));
-            }
-            let local =
-                |en: &'static str, he: &'static str, ru: &'static str| match snap.lang.as_str() {
-                    "he" => he,
-                    "ru" => ru,
-                    _ => en,
-                };
-            if doc.has_units() {
-                let target = usize::from(!snap.progress.alternate);
-                board.units = doc.unit_labels.as_ref()
-                    .map(|labels| labels[target].clone())
-                    .unwrap_or_else(|| local("Units", "יחידות", "Ед.").into());
-            }
-            board.rows = doc
-                .rows
-                .iter()
-                .map(|row| CanvasOptionItemView {
-                    id: row.id.clone(),
-                    label: row.label.clone(),
-                    sublabel: row.display_value(&snap.progress),
-                    selected: snap.progress.checked.contains(&row.id),
-                    state: match row.kind {
-                        RowKind::Check => "check",
-                        RowKind::Row => "row",
-                        RowKind::Heading => "heading",
-                        RowKind::Metric => "metric",
-                    }
-                    .into(),
-                    ..Default::default()
-                })
-                .collect();
-            if let Some(step) = doc.steps.get(idx) {
-                prompt = step.heading.clone();
-                story_body = step.body.clone();
-                board.detail = step.detail.clone();
-                board.next = doc
-                    .steps
-                    .get(idx + 1)
-                    .map(|s| s.heading.clone())
-                    .unwrap_or_default();
-                if let Some(seconds) = step.timer_secs {
-                    let (label, command, secs) = match snap.step_timer {
-                        Some((true, n)) => {
-                            (local("Resume", "המשך", "Продолжить"), "resume_timer", n)
-                        }
-                        Some((false, n)) => (local("Pause", "השהה", "Пауза"), "pause_timer", n),
-                        None => (
-                            local("Start", "התחל", "Старт"),
-                            "start_timer",
-                            u64::from(seconds),
-                        ),
-                    };
-                    board.timer = format!("{label} {}:{:02}", secs / 60, secs % 60);
-                    board.timer_command = command.into();
-                }
-            }
-        }
-        None if snap.picture.is_some() => {
-            if let Some(picture) = &snap.picture {
-                let data = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                    picture.rgba(),
-                    1280,
-                    800,
-                );
-                story_illustration = Image::from_rgba8(data);
-            }
-        }
-        None => {
-            prompt = snap.subtitle.clone();
-            options = snap
-                .commands
-                .iter()
-                .map(|cmd| CanvasOptionItemView {
-                    id: cmd.name.clone(),
-                    label: cmd.name.replace('_', " "),
-                    sublabel: cmd.description.clone(),
-                    emoji: String::new(),
-                    selected: false,
-                    state: "idle".to_string(),
-                })
-                .collect();
-        }
-    }
-
-    CanvasStageView {
-        board,
-        active: snap.active,
-        title: snap.title.clone(),
-        subtitle: snap.subtitle.clone(),
-        tier: snap.tier.clone(),
-        template_kind,
-        prompt,
-        story_body,
-        feedback: snap.feedback.clone(),
-        hint_text,
-        hint_shown: snap.hint_shown,
-        has_audio,
-        score: snap.score as i32,
-        round_index: snap.round_index as i32,
-        total_rounds: snap.total_rounds as i32,
-        completed: snap.completed,
-        pinned: snap.pinned,
-        rtl: snap.rtl,
-        has_wpe_frame: wpe_frame.is_some(),
-        wpe_frame: wpe_frame.cloned().unwrap_or_default(),
-        story_illustration,
-        story_scene: match &snap.payload {
-            Some(FastPackPayload::SpotlightStory(story))
-                if snap.pack_id.as_deref() == Some("builtin-duck-story") =>
-            {
-                story
-                    .scenes
-                    .get(snap.round_index as usize)
-                    .map(|s| s.id.clone())
-                    .unwrap_or_default()
-            }
-            _ => String::new(),
-        },
-        option_art: Vec::new(),
-        options,
-    }
-}
-
-fn board_wire_state(snap: &CanvasSessionSnapshot, view: &CanvasStageView) -> Value {
-    let board = &view.board;
-    let rows:Vec<_>=board.rows.iter().map(|r|json!({"id":r.id,"kind":r.state,"label":r.label,"value":r.sublabel,"checked":r.selected})).collect();
-    json!({"session":snap.session_id,"round":snap.round_id,"title":view.title,"subtitle":view.subtitle,
-        "stay":board.stay_on,"rows":rows,"section":board.section,"scale":board.scale,"units":board.units,
-        "index":view.round_index,"total":view.total_rounds,"heading":view.prompt,"body":view.story_body,
-        "detail":board.detail,"next":board.next,"timer":board.timer,"timer_command":board.timer_command})
 }
 
 /// Short synthesized UI feedback earcons. Game clues are never synthesized: `sound:<id>` plays

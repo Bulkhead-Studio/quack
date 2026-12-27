@@ -65,43 +65,9 @@ pub const SELF_BARGE_IN_WINDOW_MS: u64 = 2_000;
 /// Warn once this many sub-2 s local-VAD barge-ins accumulate in one window.
 pub const SUB2S_LOCAL_VAD_BARGE_IN_WARN: u64 = 3;
 
-/// Same-turn launch family for a canonical voice tool: at most one sound, canvas, or media launch
-/// may run per provider turn. Shared by the live voice loop guard and health scorecards.
-pub fn launch_tool_family(canonical_tool: &str) -> Option<&'static str> {
-    match canonical_tool {
-        "sounds.play" | "sounds.replay" | "sounds.different" => Some("sounds.play"),
-        "sounds.create" => Some("sounds.create"),
-        "canvas.show" => Some("canvas.show"),
-        "canvas.close" => Some("canvas.close"),
-        "youtube.play" | "music.play" => Some("media.play"),
-        _ => None,
-    }
-}
-
-/// Fast read-only query tools whose spoken answer comes strictly from the post-tool result.
-/// Shared by the live voice loop pre-tool filler fence and health scorecards so query-tool
-/// pre+post double speech is caught cleanly without ever suppressing the post-tool answer.
-pub fn is_query_tool(canonical_tool: &str) -> bool {
-    matches!(
-        canonical_tool,
-        "clock.now"
-            | "sounds.search"
-            | "weather.get"
-            | "calendar.next"
-            | "web.search"
-            | "home.list"
-            | "music.search"
-            | "youtube.search"
-            | "jobs.list"
-            | "timer.list"
-            | "device.status"
-            | "memory.search"
-            | "memory.list"
-            | "memory.plays"
-            | "memory.favorites"
-            | "memory.variety"
-    )
-}
+#[path = "health/game_health.rs"]
+mod game_health;
+pub use game_health::{GameHealthRollup, is_query_tool, launch_tool_family};
 
 /// Per-input-language (`he` / `en` / `ru` / `out_of_household` / ...) double-response rollup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -222,6 +188,8 @@ pub struct HealthShaRollup {
     #[serde(default)]
     pub sound_pack_local_vad_barge_in_count: u64,
     #[serde(default)]
+    pub game_health: GameHealthRollup,
+    #[serde(default)]
     pub by_input_language: BTreeMap<String, LanguageHealthRollup>,
     pub ttfa_p50_ms: Option<u64>,
     pub ttfa_p95_ms: Option<u64>,
@@ -301,6 +269,8 @@ pub struct HealthScorecard {
     pub sub2s_local_vad_barge_in_count: u64,
     #[serde(default)]
     pub sound_pack_local_vad_barge_in_count: u64,
+    #[serde(default)]
+    pub game_health: GameHealthRollup,
     #[serde(default)]
     pub by_input_language: BTreeMap<String, LanguageHealthRollup>,
     pub ttfa_p50_ms: Option<u64>,
@@ -2182,6 +2152,25 @@ fn compute_rollup(
         ));
     }
 
+    let game_health = game_health::summarize_game_health(traces);
+    if game_health.clue_preempted_count > 0 {
+        warnings.push(make_violation(
+            "game_clue_preempted",
+            "warn",
+            game_health.clue_preempted_count,
+            format!("{} game audio clue preemption(s) detected", game_health.clue_preempted_count),
+            SampleTurns::default(),
+        ));
+    }
+    if game_health.unsolicited_tts_count > 0 {
+        warnings.push(make_violation(
+            "game_unsolicited_tts",
+            "warn",
+            game_health.unsolicited_tts_count,
+            format!("{} unsolicited game TTS turn(s) detected", game_health.unsolicited_tts_count),
+            SampleTurns::default(),
+        ));
+    }
     let status = if !hard_violations.is_empty() {
         "fail"
     } else if !warnings.is_empty() {
@@ -2238,6 +2227,7 @@ fn compute_rollup(
         duplicate_same_turn_tool_count,
         sub2s_local_vad_barge_in_count,
         sound_pack_local_vad_barge_in_count,
+        game_health,
         by_input_language,
         ttfa_p50_ms,
         ttfa_p95_ms,
@@ -2360,6 +2350,7 @@ pub fn evaluate_health_window(
         duplicate_same_turn_tool_count: overall.duplicate_same_turn_tool_count,
         sub2s_local_vad_barge_in_count: overall.sub2s_local_vad_barge_in_count,
         sound_pack_local_vad_barge_in_count: overall.sound_pack_local_vad_barge_in_count,
+        game_health: overall.game_health,
         by_input_language: overall.by_input_language,
         ttfa_p50_ms: overall.ttfa_p50_ms,
         ttfa_p95_ms: overall.ttfa_p95_ms,

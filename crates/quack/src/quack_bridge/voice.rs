@@ -339,84 +339,9 @@ pub(crate) struct InFlightTool {
     pub(crate) handle: tokio::task::JoinHandle<()>,
 }
 
-/// "Stop" or "Stop the music" leaves nothing to play. "Stop the music and play a cow" asks for
-/// both. Until the last word is in, assume only the stop.
-fn only_asks_to_stop(heard: &str, finalized: bool) -> bool {
-    use quack_agent::voice::spoken::{Transport, key, transport};
-    if !finalized || heard.trim().is_empty() || transport(heard) == Some(Transport::Stop) {
-        return true;
-    }
-    let normalized = key(heard);
-    let words: Vec<&str> = normalized.split_whitespace().collect();
-    let mut slice = words.as_slice();
-    slice = match slice {
-        ["hey" | "ok" | "okay", "quack", rest @ ..]
-        | ["quack", rest @ ..]
-        | ["היי", "קוואק", rest @ ..]
-        | ["קוואק", rest @ ..]
-        | ["привет", "кряк", rest @ ..]
-        | ["кряк", rest @ ..] => rest,
-        _ => slice,
-    };
-    slice = match slice {
-        ["please" | "בבקשה" | "пожалуйста", rest @ ..] => rest,
-        _ => slice,
-    };
-    slice = match slice {
-        [rest @ .., "please" | "בבקשה" | "пожалуйста"] => rest,
-        _ => slice,
-    };
-    matches!(
-        slice,
-        ["stop" | "quiet" | "silence" | "enough" | "hush"]
-            | ["stop", "it" | "now" | "playing"]
-            | ["shut", "up"]
-            | ["עצור" | "תעצור" | "תפסיק" | "תפסיקי" | "די" | "שקט" | "מספיק"]
-            | ["תפסיק", "את", "זה"]
-            | [
-                "עצור" | "תעצור" | "תעצר" | "עצרי" | "תעצרי",
-                "את",
-                "המוזיקה" | "המוסיקה" | "השיר",
-            ]
-            | ["стоп" | "хватит" | "тихо" | "останови" | "остановись" | "выключи" | "замолчи"]
-    )
-}
-
-fn is_superseded_by_media_stop(canonical_tool: &str, canonical_args: &Value) -> bool {
-    match canonical_tool {
-        "music.play"
-        | "youtube.play"
-        | "sounds.play"
-        | "sounds.replay"
-        | "sounds.different"
-        | "sounds.remix"
-        | "sounds.ambient" => true,
-        "music.control" | "youtube.control" => matches!(
-            canonical_args.get("action").and_then(Value::as_str),
-            Some("play" | "resume" | "next" | "previous" | "toggle")
-        ),
-        _ => false,
-    }
-}
-
-/// Remove and return only in-flight media/music/YouTube/sound playback-starting tools superseded
-/// by a successful `media.stop`, leaving unrelated concurrent tools (e.g. `timer`, `home.set`) running.
-pub(crate) fn take_superseded_media_tools(
-    in_flight: &mut HashMap<String, InFlightTool>,
-) -> Vec<(String, InFlightTool)> {
-    let superseded_ids: Vec<String> = in_flight
-        .iter()
-        .filter(|(_, tool)| is_superseded_by_media_stop(&tool.canonical_tool, &tool.canonical_args))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let mut removed = Vec::with_capacity(superseded_ids.len());
-    for id in superseded_ids {
-        if let Some(tool) = in_flight.remove(&id) {
-            removed.push((id, tool));
-        }
-    }
-    removed
-}
+#[path = "voice/game_stage.rs"]
+mod game_stage;
+use game_stage::{is_superseded_by_media_stop, only_asks_to_stop, take_superseded_media_tools};
 
 /// Maximum grace window to keep the voice bar alive after `youtube.play` while waiting for the
 /// native `quack-video-player` helper to connect (`yt_player_ready` / first visible frame) so
@@ -4685,7 +4610,9 @@ impl QuackApplianceController {
                         let repeated = side_talk.is_some_and(|(turn, _)| turn == provider_turn);
                         let keep_listening = timer.trace.trigger.as_deref() == Some("followup")
                             && completed_confirmed_turns_in_session > 0
-                            && (repeated || side_talk_dismissals < MAX_SIDE_TALK_DISMISSALS)
+                            && (repeated
+                                || side_talk_dismissals < MAX_SIDE_TALK_DISMISSALS
+                                || runtime.stage_led_game_visible())
                             && !runtime.ctx.is_conversation_ended(turn_id);
                         for call in calls {
                             // WHY: running `conversation.end` would mark the whole conversation
@@ -5796,10 +5723,23 @@ impl QuackApplianceController {
                                 &home_snapshot,
                                 media_playing,
                             );
+                            let stage_silent = completed.res.ok
+                                && game_stage::is_silent_stage_led_game_move(
+                                    &completed.res.tool,
+                                    &completed.res.output,
+                                );
+                            if completed.res.ok {
+                                game_stage::record_voice_game_answer_source(
+                                    &runtime,
+                                    &completed.res.tool,
+                                    &completed.res.output,
+                                    &heard,
+                                );
+                            }
                             let chime_ack = in_flight_tools.is_empty()
                                 && ack_mode == crate::duplex::VoiceAckMode::ChimeOnly;
                             let silent_ack = in_flight_tools.is_empty()
-                                && ack_mode == crate::duplex::VoiceAckMode::Silent;
+                                && (ack_mode == crate::duplex::VoiceAckMode::Silent || stage_silent);
                             let pill_ttl = if crate::core::is_home_app(&runtime.ctx.settings.get().active_app) {
                                 // Keep the Home receipt alive across long spoken turns; `finish_receipt`
                                 // clamps it to the exact 6 s post-turn window once the turn ends.
@@ -6506,13 +6446,20 @@ impl QuackApplianceController {
                             }
                             finalized_input = true;
                             prefetch_deadline = None;
+                            activity_input.bind(&runtime);
                             if session.requires_transcribed_input() || activity_input.presented()
                                 || after_display == AfterDisplay::WaitingForWords
                                 || word_game.awaiting_cue() || quack_agent::voice::spoken::WordGame::setup_prefix(&heard)
                             {
-                                admission = admit(&heard, &runtime.ctx.locale().spoken_languages,
-                                    provider_turn > 0, asked_a_question,
-                                    admission == Admission::NativeRequest && !self_echo_suppressed_in_turn);
+                                admission = if activity_input.presented()
+                                    && game_stage::is_parent_game_coaching(&heard)
+                                {
+                                    Admission::Aside
+                                } else {
+                                    admit(&heard, &runtime.ctx.locale().spoken_languages,
+                                        provider_turn > 0, asked_a_question,
+                                        admission == Admission::NativeRequest && !self_echo_suppressed_in_turn)
+                                };
                                 if !admission.allows_reply() {
                                     pending_recognition.partial_words = false;
                                     memory_request.cancel();
@@ -6610,6 +6557,12 @@ impl QuackApplianceController {
                                             "Closing the voice stream after a confirmed display action");
                                         break;
                                     }
+                                    game_stage::record_voice_game_answer_source(
+                                        &runtime,
+                                        &res.tool,
+                                        &res.output,
+                                        &heard,
+                                    );
                                     turn_tool_outcomes.push(crate::duplex::ToolTurnOutcome::from_invocation(
                                         &res.tool, &proposal.args, true, &res.output, false,
                                     ));
@@ -7040,7 +6993,35 @@ impl QuackApplianceController {
                                 settle_pending_not_addressed_if_ready!();
                                 continue;
                             }
-                            if activity_input.speculative_game_move(&name) {
+                            if game_stage::blocks_sound_hijack_during_game(
+                                runtime.ctx.canvas.is_sound_game_active(),
+                                &name,
+                                &arguments,
+                                &heard,
+                            ) {
+                                log::info!(event = "quack_voice_game_sound_hijack_blocked";
+                                    "Blocked sound-quiz coaching question from hijacking with sounds.play");
+                                send_response!(&call_id, &name, json!({"ok":false,"superseded":true,"silent_ack":true,"reason":"game_coaching"}));
+                                settle_pending_not_addressed_if_ready!();
+                                continue;
+                            }
+                            let game_screen_act =
+                                matches!(name.as_str(), "screen_act" | "screen.act")
+                                    && (activity_input.presented()
+                                        || runtime.ctx.canvas.is_template_game_active());
+                            if (activity_input.speculative_game_move(&name) || game_screen_act)
+                                && !game_stage::allow_addressed_game_screen_act(
+                                    activity_input,
+                                    &runtime,
+                                    &name,
+                                    &mut arguments,
+                                    finalized_input,
+                                    saw_user_input_transcript,
+                                    provider_turn,
+                                    timer.trace.trigger.as_deref(),
+                                    &heard,
+                                )
+                            {
                                 log::info!(event = "quack_voice_game_unclear";
                                     "Ignored an inferred move without a matching spoken choice");
                                 send_response!(&call_id, &name, json!({"ok":false,"error":"choice_unclear",
@@ -8155,7 +8136,8 @@ impl QuackApplianceController {
                             admission = Admission::Pending;
                             // Side talk leaves a question open for whoever it was asked.
                             if !turn_side_talk {
-                                asked_a_question = answer.trim_end().ends_with('?');
+                                asked_a_question = !runtime.stage_led_game_visible()
+                                    && answer.trim_end().ends_with('?');
                             }
                             tool_loop_guard.reset();
                             native_revision_until = None;
@@ -8266,6 +8248,13 @@ impl QuackApplianceController {
     &voice_model_id,
     true,
 );
+                            game_stage::note_unsolicited_game_tts_before_trace(
+                                &runtime,
+                                turn_side_talk,
+                                saw_user_input_transcript,
+                                timer.trace.audio_chunks_pre_tool,
+                                timer.trace.audio_chunks_post_tool,
+                            );
                             runtime.ctx.traces.push(timer.finish(turn_status));
                             timer = ActiveTurnTimer::start(
                                 turn_id,
@@ -8358,22 +8347,16 @@ impl QuackApplianceController {
                             }
                             if std::mem::take(&mut defer_end_until_reply) {
                                 pending_turn_closure = Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession);
-                            } else if !turn_side_talk
-                                && !runtime.ctx.conversation_ended_preserves_resume(turn_id)
-                            {
-                                // An answer that still plays keeps its own closure over side talk.
-                                let classified = crate::duplex::classify_turn_closure(
+                            } else if !runtime.ctx.conversation_ended_preserves_resume(turn_id)
+                                && let Some(policy) = game_stage::resolve_stage_led_turn_closure(
+                                    &runtime,
                                     &turn_tool_outcomes,
-                                );
-                                pending_turn_closure = Some(
-                                    if (turn_output_suppressed && turn_had_chime_ack)
-                                        || (turn_tool_outcomes.is_empty() && runtime.board_visible())
-                                    {
-                                        crate::duplex::TurnClosurePolicy::CloseMicPreserveSession
-                                    } else {
-                                        classified
-                                    },
-                                );
+                                    turn_output_suppressed,
+                                    turn_had_chime_ack,
+                                    turn_side_talk,
+                                )
+                            {
+                                pending_turn_closure = Some(policy);
                             }
                             turn_tool_outcomes.clear();
                             pill_bridge.finish_receipt(&runtime.ctx.settings.get().active_app);
@@ -18903,5 +18886,10 @@ mod capture_tests {
     #[cfg(feature = "qa")]
     mod household_replay {
         include!("voice/household_replay.rs");
+    }
+
+    #[cfg(feature = "qa")]
+    mod game_stage_tests {
+        include!("voice/game_stage_tests.rs");
     }
 }

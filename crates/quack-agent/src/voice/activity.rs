@@ -18,6 +18,7 @@ pub enum ActivityInput {
     Presented {
         session: u64,
         round: u64,
+        screen_gen: u64,
     },
 }
 
@@ -32,10 +33,15 @@ impl ActivityInput {
     pub fn bind(&mut self, runtime: &QuackRuntime) {
         if matches!(self, Self::Unbound) {
             *self = Self::Outside;
-            if let Some((session, round)) = runtime.ctx.canvas.game_revision()
-                && visible(runtime)
-            {
-                *self = Self::Presented { session, round };
+            if let Some((session, round)) = runtime.ctx.canvas.game_revision() {
+                let snap = VisibleScreenSnapshot::capture(&runtime.ctx, &runtime.ctx.settings.get());
+                if snap.canvas.is_some() {
+                    *self = Self::Presented {
+                        session,
+                        round,
+                        screen_gen: snap.screen_gen,
+                    };
+                }
             }
         }
     }
@@ -44,11 +50,28 @@ impl ActivityInput {
         matches!(self, Self::Presented { .. })
     }
 
+    pub fn screen_gen(self) -> Option<u64> {
+        match self {
+            Self::Presented { screen_gen, .. } => Some(screen_gen),
+            _ => None,
+        }
+    }
+
+    /// True only when this turn bound to a live game at speech onset AND that exact
+    /// `(session_id, round_id, screen_gen)` is still the visible foreground game right now.
+    pub fn matches_live_game_revision(self, runtime: &QuackRuntime) -> bool {
+        matches!(self, Self::Presented { session, round, screen_gen }
+            if runtime.ctx.canvas.game_revision() == Some((session, round))
+                && VisibleScreenSnapshot::capture(&runtime.ctx, &runtime.ctx.settings.get())
+                    .screen_gen
+                    == screen_gen)
+    }
+
     pub fn resolve(self, runtime: &QuackRuntime, text: &str) -> Option<ActivityAction> {
         if text.is_empty() || text.len() > 512 {
             return None;
         }
-        if let Self::Presented { session, round } = self {
+        if let Self::Presented { session, round, .. } = self {
             let snap = runtime.ctx.canvas.snapshot();
             if (session, round) != (snap.session_id, snap.round_id) || !visible(runtime) {
                 return None;
