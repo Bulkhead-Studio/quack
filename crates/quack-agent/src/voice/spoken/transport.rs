@@ -3,7 +3,8 @@
 
 //! Exact music controls shared by the live speech adapters and the appliance.
 //! A verified pause or resume may never become a new recording lookup.
-//! Quoted examples and requests with a second clause stay outside this path.
+//! Quoted examples and requests with a second clause stay outside this path, with one exception:
+//! a seek without a target in "stop the music and play a cow".
 
 use serde_json::{Value, json};
 
@@ -38,7 +39,10 @@ pub fn constrain_transport(name: &str, args: &mut Value, text: &str) -> bool {
     if name != "music" || !args["action"].is_string() {
         return false;
     }
-    let Some(control) = transport(text) else {
+    // WHY: Grok now and then sends this for the stop in a two-part request. Carried out, it starts the song again.
+    let aimless_seek = args["action"].as_str().is_some_and(|a| a.eq_ignore_ascii_case("seek"))
+        && ["position_secs", "position_ms", "delta_secs"].iter().all(|key| args[*key].is_null());
+    let Some(control) = transport(text).or_else(|| aimless_seek.then(|| opening_control(text)).flatten()) else {
         return false;
     };
     let normalized = json!({"action":control.action()});
@@ -49,13 +53,46 @@ pub fn constrain_transport(name: &str, args: &mut Value, text: &str) -> bool {
     true
 }
 
+/// The playback control a longer request starts with. "Stop the music and play a cow" starts with a stop.
+fn opening_control(text: &str) -> Option<Transport> {
+    if text.len() > 256 || text.contains(['?', '"', '“', '”', '«', '»']) {
+        return None;
+    }
+    let key = super::key(text);
+    let words: Vec<&str> = key.split_whitespace().collect();
+    (2..words.len().min(10)).rev().find_map(|n| {
+        transport(&words[..n].join(" ")).or(match without_address(&words[..n]) {
+            // Alone, these words leave stop or pause to the model. A seek is neither.
+            ["תעצור" | "תעצר" | "עצור" | "תעצרי" | "עצרי", rest @ ..] if he_music_object(rest) => Some(Transport::Stop),
+            _ => None,
+        })
+    })
+}
+
+/// The words without "Hey Quack" and a leading "please".
+fn without_address<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let words = match words {
+        ["hey" | "ok" | "okay", "quack", rest @ ..]
+        | ["quack", rest @ ..]
+        | ["היי", "קוואק", rest @ ..]
+        | ["קוואק", rest @ ..]
+        | ["привет", "кряк", rest @ ..]
+        | ["кряк", rest @ ..] => rest,
+        _ => words,
+    };
+    match words {
+        ["please" | "actually" | "בבקשה" | "רגע" | "пожалуйста" | "подожди", rest @ ..] => rest,
+        _ => words,
+    }
+}
+
 fn en_music_object(words: &[&str]) -> bool {
     matches!(
         words,
         ["music" | "playback"]
             | ["the" | "my" | "this" | "current", "music"]
             | ["the", "current" | "playing", "music"]
-            | ["the" | "my" | "this", "song" | "track"]
+            | ["the" | "my" | "this" | "that", "song" | "track"]
             | ["the", "current", "song" | "track"]
             | ["music", "playback"]
             | ["the" | "my" | "this", "music", "playback"]
@@ -93,23 +130,7 @@ pub fn transport(text: &str) -> Option<Transport> {
     if words.is_empty() || words.len() > 10 {
         return None;
     }
-    let mut slice = words.as_slice();
-    slice = match slice {
-        ["hey" | "ok" | "okay", "quack", rest @ ..]
-        | ["quack", rest @ ..]
-        | ["היי", "קוואק", rest @ ..]
-        | ["קוואק", rest @ ..]
-        | ["привет", "кряк", rest @ ..]
-        | ["кряк", rest @ ..] => rest,
-        _ => slice,
-    };
-    slice = match slice {
-        [
-            "please" | "actually" | "בבקשה" | "רגע" | "пожалуйста" | "подожди",
-            rest @ ..,
-        ] => rest,
-        _ => slice,
-    };
+    let mut slice = without_address(&words);
     slice = match slice {
         [
             rest @ ..,
@@ -229,6 +250,40 @@ mod tests {
             let old = args.clone();
             assert!(!constrain_transport("music", &mut args, text));
             assert_eq!(args, old);
+        }
+    }
+
+    #[test]
+    fn a_seek_without_a_target_becomes_the_stop_that_was_asked_for() {
+        for text in [
+            "Stop the music and play a cow sound",
+            "Hey Quack, please stop playing the music, then play a cow",
+            "תעצור את המוזיקה ותשמיע לי קול של פרה",
+            "היי קוואק, תפסיק את המוזיקה ותשמיע פרה",
+            "Останови музыку и включи звук коровы",
+            // From eval/dialogue-household.json. Grok answered the Hebrew one with a seek in about 1 of 25 runs.
+            "Please stop that song and let me hear a cow.",
+            "עצור את השיר ואז תשמיע לי צליל של פרה.",
+            "Выключи песню и дай послушать корову.",
+        ] {
+            let mut args = json!({"action":"seek"});
+            assert!(constrain_transport("music", &mut args, text), "{text}");
+            assert_eq!(args, json!({"action":"stop"}));
+        }
+        for (args, text) in [
+            (json!({"action":"seek","position_secs":0}), "Stop the music and play a cow sound"),
+            (json!({"action":"seek","delta_secs":-30}), "Stop the music and play a cow sound"),
+            (json!({"action":"play","query":"jazz"}), "Stop the music and play jazz"),
+            (json!({"action":"seek"}), "Start the song again"),
+            (json!({"action":"seek"}), "תתחיל את השיר מהתחלה"),
+            (json!({"action":"seek"}), "Don't stop the music, play a cow"),
+            (json!({"action":"seek"}), "אל תעצור את המוזיקה, תשמיע פרה"),
+            (json!({"action":"seek"}), "Should I stop the music and play a cow?"),
+            (json!({"action":"seek"}), "Stop the timer and play a cow"),
+        ] {
+            let mut same = args.clone();
+            assert!(!constrain_transport("music", &mut same, text), "{text}");
+            assert_eq!(same, args);
         }
     }
 }
