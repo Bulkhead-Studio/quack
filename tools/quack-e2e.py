@@ -3358,9 +3358,9 @@ def run_workflows(
                             raise RuntimeError("disposable Restart Quack did not relaunch within 15s")
                         client.call("qa.lease", action="acquire", audible=audible, ttl_secs=360)
                         client.call("app.open", app="clock")
-                        home_snap = client.call("qa.wait_for", page="home",
-                                                timer_count=1, settled=True,
-                                                timeout_ms=5000)["snapshot"]
+                        _ = client.call("qa.wait_for", page="home",
+                                        timer_count=1, settled=True,
+                                        timeout_ms=5000)["snapshot"]
                         home_els = client.call("qa.ui_tree")["elements"]
                         timers_after = client.call("timer.list")["timers"]
                         persisted = next(
@@ -4943,7 +4943,7 @@ def run_workflows(
                         ev_add_json = json.loads(body_ev_add.decode("utf-8"))
                         ev_id = str((ev_add_json.get("event") or {}).get("id", ""))
 
-                        st_ev_sync, _, body_ev_sync = companion_http(
+                        st_ev_sync, _, _ = companion_http(
                             comp_port,
                             "POST",
                             "/api/events/sync",

@@ -34,7 +34,6 @@ import concurrent.futures
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
-import io
 import json
 import math
 import os
@@ -5190,7 +5189,7 @@ def run_self_test() -> dict[str, Any]:
         _mk_turn("ru_cat", lang="ru", det_lang="ru"),
         _mk_turn("adv_jet_8s", kind="non_speech", lang="none", det_lang="none"),
     ]
-    g_clean, m_clean = evaluate_release_gates(clean_cohort)
+    _, m_clean = evaluate_release_gates(clean_cohort)
     gate_sub.append(
         {
             "id": "negctrl-clean-cohort-passes",
@@ -5241,7 +5240,7 @@ def run_self_test() -> dict[str, Any]:
         _mk_turn("en_duck", lang="en", det_lang="en"),
         _mk_turn("he_duck", lang="he", det_lang="other", lang_ok=False, defects=["wrong_language"]),
     ]
-    g_lang, m_lang = evaluate_release_gates(bad_lang_cohort)
+    g_lang, _ = evaluate_release_gates(bad_lang_cohort)
     g_lang_map = {g.id: g.status for g in g_lang}
     gate_sub.append(
         {

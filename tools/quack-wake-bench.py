@@ -32,7 +32,6 @@ import argparse
 from dataclasses import dataclass
 import glob
 import importlib.util
-import io
 import json
 import math
 import os
@@ -1215,7 +1214,6 @@ def run_real_audio_benchmark(
         return [f for feats in looks for f in feats]
 
     rng = np.random.default_rng(20261208)
-    data_dir = bench_cache / "data"
     rirs = []
     for rp in sorted(glob.glob(str(bench_cache / "rirs" / "*.wav")))[:12]:
         r = _read_wav_f32_16k(Path(rp))

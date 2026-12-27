@@ -33,7 +33,6 @@ import io
 import json
 import math
 import os
-import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -1031,7 +1030,6 @@ def build_feature_dataset(
     seed: int,
 ) -> Path:
     """Compile augmented 2.4s (`240` frames = `80` strides) positive & hard-negative feature banks."""
-    rng = np.random.default_rng(seed)
     wav_root = corpus_dir / "wavs"
     other_target = "snooze" if target == "hey_quack" else "hey_quack"
 
@@ -1593,10 +1591,7 @@ def train_pytorch(
     tr_x = torch.from_numpy(data["tr_x"])  # [N, 240, 40] uint8
     tr_y = torch.from_numpy(data["tr_y"])  # [N, 80] float32
     tr_m = torch.from_numpy(data["tr_m"])  # [N, 80] float32
-    tr_p = data["tr_p"]
     va_x = torch.from_numpy(data["va_x"]).float() * (FEATURE_SCALE_MAX / 255.0)
-    va_y = torch.from_numpy(data["va_y"])
-    va_m = torch.from_numpy(data["va_m"])
     va_p = data["va_p"]
 
     class CausalMixedNet(nn.Module):

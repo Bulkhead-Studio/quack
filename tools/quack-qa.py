@@ -29,7 +29,6 @@ import argparse
 from array import array
 import asyncio
 import base64
-import concurrent.futures
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fnmatch
@@ -44,7 +43,6 @@ import random
 import re
 import shlex
 import shutil
-import socket
 import ssl
 import stat
 import statistics
@@ -52,7 +50,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
 import urllib.error
@@ -1591,7 +1588,6 @@ def _load_design_ethos_anchors() -> str:
         try:
             tok = json.loads(tokens_path.read_text(encoding="utf-8", errors="ignore"))
             b = tok.get("brand", {})
-            c = tok.get("colors", {})
             p = tok.get("palettes", {}).get(b.get("default_palette", "citrus"), {})
             t = tok.get("typography", {})
             r = tok.get("radii", {})

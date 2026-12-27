@@ -287,7 +287,7 @@ pub(crate) struct MixBus {
 }
 
 impl MixBus {
-    #[allow(dead_code)]
+    #[cfg(any(test, feature = "qa"))]
     pub fn new(rate: u32, volume: f32) -> Self {
         Self::with_ultrasonic(rate, volume, None)
     }

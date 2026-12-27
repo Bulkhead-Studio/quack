@@ -36,7 +36,6 @@ import math
 import os
 from pathlib import Path
 import random
-import re
 import struct
 import subprocess
 import sys
@@ -44,7 +43,6 @@ import tempfile
 import time
 import tomllib
 from typing import Any
-import wave
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CATALOG_PATH = REPO_ROOT / "packs" / "packs-catalog.toml"
@@ -2029,7 +2027,6 @@ class LocalPackAudioJudge:
         for idx, _fp, pcm16, pcm48, sha, dsp in decoded:
             feats = feat_map[sha]
             ast = feats["ast"]
-            ast_groups = ast["groups"]
             emb = np.asarray(feats["clap_embed"], dtype=np.float32)
 
             reject_reasons: list[str] = []

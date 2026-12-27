@@ -830,12 +830,10 @@ def compute_exact_frr_at_faph_curve(
     all_pos = [*pos_scores, *music_pos_scores]
     for target in target_faphs:
         chosen_thr = candidates[-1]
-        chosen_fa = count_triggers_fn(ordered, chosen_thr, cooldown_samples)
         for cand_thr in candidates:
             fa = count_triggers_fn(ordered, cand_thr, cooldown_samples)
             if (fa / hours) <= target + 1e-12:
                 chosen_thr = cand_thr
-                chosen_fa = fa
                 break
         # Re-verify counts at the exact serialized IEEE-754 float value (zero rounding drift!).
         serialized_thr = float(json.loads(json.dumps(chosen_thr)))

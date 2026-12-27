@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -3689,12 +3689,6 @@ def _resolve_verified_original_source(source_url: str) -> dict[str, str] | None:
     except Exception:
         return None
     return None
-
-
-def _resolve_original_source_audio_url(source_url: str) -> str | None:
-    """Resolve and verify an open-licensed Freesound or Wikimedia Commons audio URL ($0)."""
-    resolved = _resolve_verified_original_source(source_url)
-    return resolved["url"] if resolved else None
 
 
 def remaster_pack_durations(

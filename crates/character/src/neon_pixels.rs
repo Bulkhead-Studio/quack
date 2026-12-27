@@ -6,7 +6,7 @@
 /// Scalar reference implementation converting packed RGB24 (`3 * N` bytes) into
 /// RGBA32 (`4 * N` bytes) with opaque alpha (`0xFF`).
 #[inline]
-#[allow(dead_code)]
+#[allow(dead_code)] // WHY: scalar reference used on non-aarch64 targets and parity tests; aarch64 dispatches to NEON.
 pub(crate) fn rgb24_to_rgba32_scalar(src: &[u8], dst: &mut [u8]) {
     for (rgb, rgba) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
         rgba[0] = rgb[0];

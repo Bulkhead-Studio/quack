@@ -3459,34 +3459,6 @@ impl YouTubePlayer {
             (self.0.ui_wake)();
         }
     }
-
-    #[allow(dead_code)]
-    fn finish_eos_without_autoplay_locked(&self, st: &mut InnerState, vid: Option<&str>) {
-        st.eos_revisions = None;
-        clear_native_active();
-        NATIVE_YT_VISIBLE.store(false, Ordering::Release);
-        self.0.youtube.set_eos_countdown(None);
-        let target = if self.0.youtube.last_results().is_empty() {
-            YouTubeStatus::Idle
-        } else {
-            YouTubeStatus::Browsing
-        };
-        self.0
-            .youtube
-            .update_playback_progress(vid, None, None, Some(target), None);
-    }
-
-    #[allow(dead_code)]
-    fn finish_eos_without_autoplay(&self, generation: u64, vid: Option<&str>) {
-        {
-            let mut st = lock(&self.0.state);
-            if self.0.generation.load(Ordering::Acquire) != generation {
-                return;
-            }
-            self.finish_eos_without_autoplay_locked(&mut st, vid);
-        }
-        (self.0.ui_wake)();
-    }
 }
 
 /// UI-thread helper polling NV12 frames from `youtube-video.sock` through `Mirror`.

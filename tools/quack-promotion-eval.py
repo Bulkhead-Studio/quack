@@ -767,7 +767,7 @@ def self_test():
     def retried(old_right, new_right, tries=RETRIES, start=1):
         """Runs of one scene alone, where the first few get the digit right."""
         def side(first, right, build, start):
-            digest, version, cases = benchmark("family")
+            _digest, _version, cases = benchmark("family")
             cases = {key: case for key, case in cases.items() if key[0] == "digit-he"}
             runs = []
             for trial in range(tries):

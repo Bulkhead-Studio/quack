@@ -27,27 +27,25 @@ UI = os.path.join(ROOT, "crates/spike-ui/ui/design")
 # 24: inside the timer ring, captions; 64: a notice.
 USED = {
     # action band
-    "view-dashboard": [48, 32, 28], "dots-horizontal": [48], "home": [48, 44, 28],
+    "view-dashboard": [28], "home": [44, 28],
     "message-plus": [48], "delete": [48], "close": [48, 36], "timer-plus": [48],
-    "alarm-plus": [48], "skip-previous": [48, 36], "skip-next": [48, 36], "translate": [48, 28],
-    "refresh": [48, 44], "download": [44], "pause": [44, 28, 24], "play": [44, 28], "plus": [48, 36],
+    "skip-previous": [36], "skip-next": [36],
+    "refresh": [44], "pause": [44, 28, 24], "play": [44, 28], "plus": [48, 36],
     "minus": [36], "check": [44, 28],
     # tiles, headers, rows
-    "forum": [48, 32], "music-note": [48, 32], "timer": [48, 32, 24], "cog": [48], "chevron-left": [40],
-    "chevron-right": [28], "chevron-up": [48, 36], "brain": [48, 28], "account-voice": [48, 28],
+    "forum": [32], "music-note": [48, 32], "timer": [32, 24], "chevron-left": [40],
+    "chevron-right": [28],
     "volume-high": [28], "volume-medium": [28], "volume-low": [28], "volume-off": [28],
-    "brightness-6": [28], "information": [28], "qrcode": [28], "cast-audio": [32, 24],
-    "cast-connected": [32, 28],
-    "power-sleep": [48, 28], "weather-night": [28], "wifi": [32, 28], "wifi-off": [32, 28],
+    "information": [28], "qrcode": [28],
+    "cast-connected": [28],
+    "weather-night": [32, 28], "wifi": [28],
     # the control center's tiles
-    "bluetooth": [32], "bluetooth-off": [32], "microphone": [44, 32],
+    "microphone": [44, 32],
     # unlinking Home Assistant (its own sign, not the X that closes)
     "link-variant-off": [48],
-    # "falso allarme": the wake word heard by mistake
-    "ear-hearing-off": [48],
     # cards, status, dialogs
-    "bell": [32], "bell-off": [32, 28], "help-circle": [48], "cloud-off": [32], "cloud": [20], "sync": [28, 12], "camera": [44, 32], "image-multiple": [48], "microphone-off": [32], "alert-circle": [64, 32],
-    "wifi-strength-1": [32, 28], "wifi-strength-2": [32, 28], "wifi-strength-3": [32, 28], "wifi-strength-4": [32, 28], "wifi-strength-off-outline": [32, 28], "check-circle": [48, 32], "undo": [36], "cart": [48, 32], "calendar-clock": [48, 32], "alarm": [40, 32, 28, 24], "cellphone": [28], "timer-sand-full": [48],
+    "bell": [32], "bell-off": [28], "help-circle": [48], "cloud": [20], "sync": [12], "camera": [44, 32], "image-multiple": [48], "microphone-off": [32], "alert-circle": [64],
+    "wifi-strength-1": [32, 28], "wifi-strength-2": [32, 28], "wifi-strength-3": [32, 28], "wifi-strength-4": [32, 28], "wifi-strength-off-outline": [32, 28], "check-circle": [48, 32], "undo": [36], "calendar-clock": [32], "alarm": [32, 28], "cellphone": [28], "timer-sand-full": [48],
     # weather (the date line)
     "weather-sunny": [32], "weather-night-partly-cloudy": [32], "weather-partly-cloudy": [32],
     "weather-cloudy": [32], "weather-rainy": [32], "weather-pouring": [32],
@@ -55,7 +53,6 @@ USED = {
     "weather-hail": [32], "weather-lightning": [32], "weather-lightning-rainy": [32],
     "weather-windy": [32], "weather-windy-variant": [32],
 }
-USED["weather-night"] = [32, 28]
 VOLUME_GLYPHS = {"volume-high", "volume-medium", "volume-low", "volume-off"}
 
 

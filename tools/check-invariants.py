@@ -23,6 +23,16 @@ import tempfile
 import time
 from typing import Any, Callable
 
+_TOOLS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from lib.invariants_gates import (
+    check_dead_code_gate,
+    check_eval_harnesses_selftest,
+    run_dead_code_gate_selftest,
+)
+
 
 def _blank_preserving_newlines(text: str) -> str:
     return "".join("\n" if ch == "\n" else " " for ch in text)
@@ -1316,121 +1326,6 @@ def check_eval_baseline_contract(root: pathlib.Path) -> list[str]:
     return errs
 
 
-def check_eval_harnesses_selftest(root: pathlib.Path) -> list[str]:
-    """Verify `tools/quack-eval.py --self-test` and `tools/quack-qa.py --self-test` stay green."""
-    errs: list[str] = []
-    if os.environ.get("QUACK_SKIP_HARNESS_SELFTEST", "").strip() == "1":
-        return errs
-    eval_py = root / "tools" / "quack-eval.py"
-    if eval_py.is_file():
-        res = subprocess.run(
-            [sys.executable, str(eval_py), "--self-test"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if res.returncode != 0:
-            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
-            errs.append(
-                f"tools/quack-eval.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
-            )
-    qa_py = root / "tools" / "quack-qa.py"
-    if qa_py.is_file():
-        res = subprocess.run(
-            [sys.executable, str(qa_py), "--self-test", "--json"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if res.returncode != 0:
-            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
-            errs.append(
-                f"tools/quack-qa.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
-            )
-        else:
-            try:
-                sc = json.loads(res.stdout)
-                if not isinstance(sc, dict) or int(sc.get("failed", 1)) != 0:
-                    errs.append(f"tools/quack-qa.py --self-test reported failed={sc.get('failed') if isinstance(sc, dict) else 'invalid'}")
-            except json.JSONDecodeError as exc:
-                errs.append(f"tools/quack-qa.py --self-test returned invalid JSON: {exc}")
-    judge_py = root / "tools" / "quack-audio-judge.py"
-    if judge_py.is_file():
-        res = subprocess.run(
-            [sys.executable, str(judge_py), "--self-test", "--json"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if res.returncode != 0:
-            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
-            errs.append(
-                f"tools/quack-audio-judge.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
-            )
-        else:
-            try:
-                sc = json.loads(res.stdout)
-                if not isinstance(sc, dict) or int(sc.get("failed", 1)) != 0:
-                    errs.append(
-                        f"tools/quack-audio-judge.py --self-test reported failed={sc.get('failed') if isinstance(sc, dict) else 'invalid'}"
-                    )
-            except json.JSONDecodeError as exc:
-                errs.append(f"tools/quack-audio-judge.py --self-test returned invalid JSON: {exc}")
-    audit_py = root / "tools" / "quack-pack-builder" / "audit_packs.py"
-    if audit_py.is_file():
-        res = subprocess.run(
-            [sys.executable, str(audit_py), "--self-test"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if res.returncode != 0:
-            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
-            errs.append(
-                f"tools/quack-pack-builder/audit_packs.py --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
-            )
-    for tool_name in ("quack-promotion-eval.py", "quack-dialogue-eval.py", "quack-lab-eval.py"):
-        tool_py = root / "tools" / tool_name
-        if tool_py.is_file():
-            res = subprocess.run(
-                [sys.executable, str(tool_py), "--self-test", "--json"],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            if res.returncode != 0:
-                tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
-                errs.append(
-                    f"tools/{tool_name} --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
-                )
-    cargo_sh = root / "tools" / "quack-cargo.sh"
-    if cargo_sh.is_file():
-        res = subprocess.run(
-            ["bash", str(cargo_sh), "--self-test"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if res.returncode != 0:
-            tail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip().splitlines()
-            errs.append(
-                f"tools/quack-cargo.sh --self-test failed (rc={res.returncode}): {tail[-1] if tail else 'no output'}"
-            )
-    return errs
-
-
 def check_release_gate_honesty(root: pathlib.Path) -> list[str]:
     """Enforce honest release gating: lab-standin in release_checks and zero green-washed pass verdicts."""
     errs: list[str] = []
@@ -2371,6 +2266,7 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("eval_baseline_contract", check_eval_baseline_contract),
     ("unreplayed_backends", check_unreplayed_backends),
     ("eval_harnesses_selftest", check_eval_harnesses_selftest),
+    ("dead_code_gate", check_dead_code_gate),
     ("release_gate_honesty", check_release_gate_honesty),
     ("voice_facade_schema_cap", check_voice_facade_schema_cap),
     ("external_mcp_least_privilege_and_second_opinion", check_external_mcp_least_privilege_and_second_opinion),
@@ -3570,6 +3466,11 @@ def run_self_test() -> int:
                 ),
             ),
         ),
+        (
+            "dead_code_gate_ok",
+            check_dead_code_gate,
+            lambda r: _write_file(r / "tools/check-dead-code.sh", "#!/usr/bin/env bash\nexit 0\n"),
+        ),
     ]
 
     for name, declaration in [
@@ -3821,6 +3722,24 @@ def run_self_test() -> int:
             ),
             "write_eval_receipt must reject 'pass'",
         ),
+        (
+            "dead_code_gate_catches_failing_script",
+            check_dead_code_gate,
+            lambda r: _write_file(
+                r / "tools/check-dead-code.sh",
+                "#!/usr/bin/env bash\necho 'unused import' >&2\nexit 1\n",
+            ),
+            "tools/check-dead-code.sh failed",
+        ),
+        (
+            "dead_code_gate_catches_missing_when_enabled",
+            check_dead_code_gate,
+            lambda r: _write_file(
+                r / ".agents/contract.toml",
+                "[dead_code]\nenabled = true\n",
+            ),
+            "missing canonical dead-code gate",
+        ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:
             root = pathlib.Path(td)
@@ -3844,6 +3763,10 @@ def run_self_test() -> int:
                     file=sys.stderr,
                 )
                 failed += 1
+    dc_errs = run_dead_code_gate_selftest(pathlib.Path(__file__).resolve().parent.parent)
+    if dc_errs:
+        print(f"self-test FAIL: dead-code gate self-test: {dc_errs!r}", file=sys.stderr)
+        failed += 1
     if failed:
         return 1
     print(

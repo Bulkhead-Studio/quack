@@ -1427,7 +1427,7 @@ def _complete_offline_duplex(sc: dict) -> bool:
                        for k in ("self_barge_in_count", "hw_nonzero_samples"))
                 or any(s["overlap_ms"] != 0 for s in scenarios)):
             return False
-        sweep, real = sweeps = sc["interruption_sweep"], sc["measured_room_sweep"]
+        sweep, _real = sweeps = sc["interruption_sweep"], sc["measured_room_sweep"]
         if ([s["attempted"] for s in sweeps] != [OFFLINE_INTERRUPTIONS, OFFLINE_INTERRUPTIONS // 2]
                 or any(s["missed"] != len(s["missed_at"]) for s in sweeps)
                 or sc["barge_in_cutoff_ms"]["count"] != 3 + sweep["attempted"] - sweep["missed"]):
@@ -6630,7 +6630,7 @@ esac""",
             patch(__name__ + "._load_gemini_api_key_silent", return_value=None),
             patch.object(subprocess, "run", side_effect=_should_not_run),
         ):
-            pre_gates, pre_hf, pre_sr, pre_cm = run_live_v2_trials(3, btd, baseline)
+            pre_gates, _pre_hf, pre_sr, pre_cm = run_live_v2_trials(3, btd, baseline)
         if calls_missing != 0 or pre_gates[-1].status != "blocked" or not pre_sr.get("blocked_reason") or pre_cm:
             print(f"preflight missing key did not fail fast: calls={calls_missing} gates={pre_gates} sr={pre_sr}", file=sys.stderr)
             return 1

@@ -146,7 +146,7 @@ enum LoadResult {
     },
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // WHY: owns decoded Slint pose Image handles and byte counters for lifecycle/eviction accounting.
 struct LoadedCharacter {
     character: Character,
     lang: String,
@@ -166,7 +166,7 @@ struct WarmIdleEntry {
     bitmap_bytes: usize,
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // WHY: keeps outgoing LoadedCharacter bitmaps alive during the 300 ms crossfade before explicit drop.
 struct OutgoingTransition {
     character_id: String,
     bitmap_bytes: usize,

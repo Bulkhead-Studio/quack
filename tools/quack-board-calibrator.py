@@ -33,7 +33,6 @@ import re
 import shlex
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 from typing import Any

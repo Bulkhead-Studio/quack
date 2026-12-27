@@ -272,7 +272,7 @@ pub fn build_keel_checked_client(
 // ---- Keel Wire Schemas ----------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[allow(dead_code)]
+#[allow(dead_code)] // WHY: serde wire schema for Keel entity capabilities (forward-compatible JSON decoding & Debug).
 struct KeelCapabilities {
     #[serde(default)]
     supports_brightness: Option<bool>,
@@ -382,7 +382,7 @@ fn default_true_bool() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
+#[allow(dead_code)] // WHY: serde wire schema for Keel scene metadata (forward-compatible JSON decoding & Debug).
 struct KeelSceneView {
     #[serde(default)]
     hm_uuid: Option<String>,
@@ -414,7 +414,7 @@ struct KeelMapResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
+#[allow(dead_code)] // WHY: serde wire schema for Keel set-state responses (schema parity & Debug diagnostics).
 struct KeelSetResponse {
     #[serde(default)]
     ok: bool,
@@ -431,7 +431,7 @@ struct KeelSetResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
+#[allow(dead_code)] // WHY: serde wire schema for Keel scene-activate responses (schema parity & Debug diagnostics).
 struct KeelSceneActivateResponse {
     #[serde(default)]
     ok: bool,
