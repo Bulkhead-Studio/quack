@@ -476,9 +476,14 @@ fn go<S: Screen>(
         active_ids.join(", "),
         sensitivity.as_str()
     );
-    // Offline microWakeWord v2 stop-word manager (shared MwwFrontend for `stop` / `basta`).
+    // Offline microWakeWord v2 stop-word manager (shared MwwFrontend for `stop` / `basta`),
+    // complemented by WhisperWake's trilingual `.qcmd` bank (`probes/reflex.qcmd`) when present.
     let stop_manager = quack::build_quack_stop_manager(cfg);
-    let stop_word_enabled = stop_manager.is_some();
+    let stop_word_enabled = stop_manager.is_some()
+        || manager.has_cmd_kind(wakeword::ReflexCommandKind::Stop)
+        || manager.has_cmd_kind(wakeword::ReflexCommandKind::VolUp)
+        || manager.has_cmd_kind(wakeword::ReflexCommandKind::VolDown);
+    let snooze_word_enabled = manager.has_cmd_kind(wakeword::ReflexCommandKind::Snooze);
     let (enroll_tx, enroll_rx) = mpsc::sync_channel::<audio::CaptureFrame>(32);
     let refractory = Duration::from_secs_f32(cfg.wake_word.refractory_seconds.max(0.0));
     // Subscribe to capture frames immediately before spawning the draining wake thread so
@@ -525,6 +530,7 @@ fn go<S: Screen>(
         screenshot_dir: cfg.ui.screenshot_dir.clone().into(),
         aec_enabled: cfg.audio.aec,
         stop_word_enabled,
+        snooze_word_enabled,
         night_voice_cap_pct: cfg.audio.night_voice_cap_pct,
         ..Default::default()
     };

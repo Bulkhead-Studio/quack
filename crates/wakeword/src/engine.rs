@@ -213,6 +213,36 @@ pub trait WakeDetectorGroup: Send {
     fn adaptation_stats(&self) -> WakeAdaptationStats {
         WakeAdaptationStats::default()
     }
+    /// Returns `true` when this group has a loaded `.qcmd` reflex command bank.
+    fn has_cmd_bank(&self) -> bool {
+        false
+    }
+    /// Returns `true` when this group's `.qcmd` bank contains at least one entry of `kind`.
+    fn has_cmd_kind(&self, _kind: crate::whisper_probes::ReflexCommandKind) -> bool {
+        false
+    }
+    /// Sets the context-armed `.qcmd` reflex command bitmask and monotonic context epoch.
+    fn set_reflex_context(&mut self, _mask: crate::whisper_probes::ReflexCommandMask, _epoch: u64) {}
+    /// Drains the latest epoch-verified `.qcmd` reflex command hit emitted during `feed`, if any.
+    fn take_reflex_command(&mut self) -> Option<(crate::whisper_probes::ReflexCommandDetection, u64)> {
+        None
+    }
+    /// Rolls back per-command refractory when an outer gate (`WakeVadGate` / media SNR) rejects a `.qcmd` hit.
+    fn cancel_last_reflex_refractory(&mut self, _kind: crate::whisper_probes::ReflexCommandKind) {}
+    /// Returns `true` when this group has a loaded `.qturn` pause probe.
+    fn has_turn_probe(&self) -> bool {
+        false
+    }
+    /// Dispatches (or retains briefly if busy) one on-demand `.qturn` pause evaluation.
+    fn request_turn_probe(&mut self, _seq: u64) -> bool {
+        false
+    }
+    /// Cancels any retained pending `.qturn` request (e.g. speech resumed or left `MicMode::Stream`).
+    fn cancel_turn_probe(&mut self) {}
+    /// Drains the latest completed `(seq, TurnProbeVerdict)` from an on-demand `.qturn` evaluation.
+    fn take_turn_probe_verdict(&mut self) -> Option<(u64, crate::whisper_probes::TurnProbeVerdict)> {
+        None
+    }
     fn stats(&self) -> Stats;
     fn slot_count(&self) -> usize;
     /// Recommended pre-roll frames (20 ms each) so the first word after the wake phrase isn't clipped.
@@ -932,6 +962,71 @@ impl WakeManager {
         for g in &mut self.groups {
             g.set_speech_active(active);
         }
+    }
+
+    pub fn has_cmd_bank(&self) -> bool {
+        self.groups.iter().any(|g| g.has_cmd_bank())
+    }
+
+    pub fn has_cmd_kind(&self, kind: crate::whisper_probes::ReflexCommandKind) -> bool {
+        self.groups.iter().any(|g| g.has_cmd_kind(kind))
+    }
+
+    pub fn set_reflex_context(
+        &mut self,
+        mask: crate::whisper_probes::ReflexCommandMask,
+        epoch: u64,
+    ) {
+        for g in &mut self.groups {
+            g.set_reflex_context(mask, epoch);
+        }
+    }
+
+    pub fn take_reflex_command(
+        &mut self,
+    ) -> Option<(crate::whisper_probes::ReflexCommandDetection, u64)> {
+        let mut best: Option<(crate::whisper_probes::ReflexCommandDetection, u64)> = None;
+        for g in &mut self.groups {
+            if let Some((hit, epoch)) = g.take_reflex_command()
+                && best
+                    .as_ref()
+                    .is_none_or(|(cur, _)| hit.margin() > cur.margin())
+            {
+                best = Some((hit, epoch));
+            }
+        }
+        best
+    }
+
+    pub fn cancel_last_reflex_refractory(&mut self, kind: crate::whisper_probes::ReflexCommandKind) {
+        for g in &mut self.groups {
+            g.cancel_last_reflex_refractory(kind);
+        }
+    }
+
+    pub fn has_turn_probe(&self) -> bool {
+        self.groups.iter().any(|g| g.has_turn_probe())
+    }
+
+    pub fn request_turn_probe(&mut self, seq: u64) -> bool {
+        self.groups.iter_mut().any(|g| g.request_turn_probe(seq))
+    }
+
+    pub fn cancel_turn_probe(&mut self) {
+        for g in &mut self.groups {
+            g.cancel_turn_probe();
+        }
+    }
+
+    pub fn take_turn_probe_verdict(
+        &mut self,
+    ) -> Option<(u64, crate::whisper_probes::TurnProbeVerdict)> {
+        for g in &mut self.groups {
+            if let Some(v) = g.take_turn_probe_verdict() {
+                return Some(v);
+            }
+        }
+        None
     }
 
     pub fn reset(&mut self) {

@@ -19,6 +19,9 @@ mod ffi;
 mod manifest;
 pub mod ort_ffi;
 pub mod wav;
+pub mod whisper_bank;
+pub mod whisper_mel;
+pub mod whisper_probes;
 pub mod whisper_wake;
 mod window;
 
@@ -37,6 +40,13 @@ pub use enroll::{
 };
 pub use manifest::{Manifest, Micro, Model};
 pub use ort_ffi::{OrtSession, SileroVad};
+pub use whisper_probes::{
+    QCMD_MAGIC, QCMD_VERSION, QTURN_DEFAULT_MAX_HOLD_MS, QTURN_MAGIC, QTURN_MAX_HOLD_MS,
+    QTURN_MIN_HOLD_MS, QTURN_NUM_CLASSES, QTURN_VERSION, ReflexCommandDetection,
+    ReflexCommandEntry, ReflexCommandKind, ReflexCommandMask, TurnProbeLabel, TurnProbeVerdict,
+    WHISPER_QCMD_MAX_MEDIA_DELTA, WHISPER_QCMD_MAX_SENS_DELTA, WHISPER_QCMD_REFRACTORY_SAMPLES,
+    WhisperCommandBank, WhisperTurnProbe, redacted_qcmd_id,
+};
 pub use whisper_wake::{
     ADAPT_NEG_BANK_MAX_RISE, ADAPT_NEG_BANK_MIN_MARGIN, AdaptationOutcome, NegativeEmbeddingBank,
     WhisperMelExtractor, WhisperPhraseProbe, WhisperWakeEngine, WhisperWakeGroup, WhisperWakePack,
@@ -63,7 +73,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
-/// Allowlist helper mapping built-in wake/stop IDs to themselves while redacting custom
+/// Allowlist helper mapping built-in wake/stop/reflex IDs to themselves while redacting custom
 /// user-enrolled phrase IDs to `"custom_phrase"` for zero-PII logs.
 pub fn redacted_wake_id(id: &str) -> &'static str {
     match id.trim().to_ascii_lowercase().as_str() {
@@ -74,7 +84,14 @@ pub fn redacted_wake_id(id: &str) -> &'static str {
         "basta" => "basta",
         "alfred" => "alfred",
         "quack" => "quack",
-        _ => "custom_phrase",
+        other => {
+            let qcmd = redacted_qcmd_id(other);
+            if qcmd != "custom_qcmd" {
+                qcmd
+            } else {
+                "custom_phrase"
+            }
+        }
     }
 }
 

@@ -18,7 +18,6 @@
 //!   real `not_addressed` false wakes while enforcing strict negative-bank margin and drift guards.
 
 use std::collections::HashMap;
-use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -27,32 +26,24 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rustfft::num_complex::Complex;
-use rustfft::{Fft, FftPlanner};
-
 use crate::engine::{
     WakeAdaptationStats, WakeDetection, WakeDetectorGroup, WakeEngine, WakeEngineKind,
     WakeFeedback, WakeSensitivityLevel, WakeSlotSpec,
 };
-use crate::fbank::{WINDOW_RMS_DEFAULT_MAX_GAIN, window_rms_normalize};
 use crate::ort_ffi::OrtSession;
+pub use crate::whisper_bank::NegativeEmbeddingBank;
+pub use crate::whisper_mel::{
+    WHISPER_EMBED_DIMS, WHISPER_HIDDEN_DIMS, WHISPER_HOP_ENC_FRAMES, WHISPER_HOP_LENGTH,
+    WHISPER_N_FFT, WHISPER_N_MELS, WHISPER_PAD, WHISPER_PYRAMID_BINS, WHISPER_WIN_ENC_FRAMES,
+    WHISPER_WIN_MEL_FRAMES, WhisperMelExtractor, extract_pyramid_windows,
+};
+use crate::whisper_mel::fnv1a_64;
+use crate::whisper_probes::{
+    PendingTurnProbe, QTURN_PENDING_MAX_SAMPLES, ReflexCommandDetection, ReflexCommandKind,
+    ReflexCommandMask, TurnProbeVerdict, WHISPER_QCMD_REFRACTORY_SAMPLES, WhisperCommandBank,
+    WhisperTurnProbe, load_optional_pack_probes, redacted_qcmd_id,
+};
 use crate::{Error, SAMPLE_RATE, Stats};
-
-/// Whisper log-mel spectrogram constants (`16 kHz`, 25 ms FFT, 10 ms hop, 80 Slaney mel bins).
-pub const WHISPER_N_FFT: usize = 400;
-pub const WHISPER_HOP_LENGTH: usize = 160;
-pub const WHISPER_N_MELS: usize = 80;
-pub const WHISPER_PAD: usize = WHISPER_N_FFT / 2;
-
-/// Temporal-pyramid embedding geometry matching offline compiler (`5 bins x 768 dims = 3840`).
-pub const WHISPER_PYRAMID_BINS: usize = 5;
-pub const WHISPER_HIDDEN_DIMS: usize = 768;
-pub const WHISPER_EMBED_DIMS: usize = WHISPER_PYRAMID_BINS * WHISPER_HIDDEN_DIMS;
-
-/// Sliding window geometry (`1.00 s` = 100 mel frames = 50 encoder frames; `200 ms` hop = 10 enc).
-pub const WHISPER_WIN_MEL_FRAMES: usize = 100;
-pub const WHISPER_WIN_ENC_FRAMES: usize = WHISPER_WIN_MEL_FRAMES / 2;
-pub const WHISPER_HOP_ENC_FRAMES: usize = 10;
 
 /// Rolling ring buffer fed to the background encoder worker (`1.20 s` = `19,200` samples @ 16 kHz).
 pub const WHISPER_WAKE_WINDOW_SAMPLES: usize = 19_200;
@@ -151,8 +142,6 @@ const QWAKE_VERSION: u32 = 1;
 const QWAKE_VERSION_ADAPTED: u32 = 2;
 /// Hard ceiling on deserialized embedding entries per list in `QWK1` v2 files to bound memory.
 const MAX_PERSISTED_HISTORY_ENTRIES: usize = 256;
-const QNB_MAGIC: &[u8; 4] = b"QNB1";
-const QNB_VERSION: u32 = 1;
 
 /// Discovered WhisperWake model pack paths on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +285,22 @@ impl WhisperWakePack {
         }
         out
     }
+
+    /// Returns the optional `.qturn` end-of-turn pause probe (`probes/turn.qturn`) when present.
+    pub fn turn_probe_path(&self) -> Option<PathBuf> {
+        let p = self.dir.join("probes/turn.qturn");
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+            .then_some(p)
+    }
+
+    /// Returns the optional `.qcmd` reflex command bank (`probes/reflex.qcmd`) when present.
+    pub fn cmd_bank_path(&self) -> Option<PathBuf> {
+        let p = self.dir.join("probes/reflex.qcmd");
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+            .then_some(p)
+    }
 }
 
 /// Generates a stable, collision-free lowercase ASCII slug ID for a custom wake phrase.
@@ -355,16 +360,6 @@ fn sanitize_probe_slug(raw: &str) -> String {
         }
     }
     out.trim_matches('_').to_string()
-}
-
-/// Deterministic 64-bit FNV-1a checksum used to guard binary `.qwake` and `.qnb1` files.
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
 }
 
 /// Compiled L2-regularized linear hyperplane for one wake phrase (`~15.4 KB` on disk).
@@ -871,356 +866,6 @@ fn save_adapted_probe_atomic(
     write_atomic_bytes(path, &bytes)
 }
 
-/// Compact int8-quantized background negative embedding bank (`QNB1`, ~2 MB for 512 x 3840).
-/// Loaded lazily ONLY during online adaptation or custom-phrase compilation (0 MB idle RAM!).
-#[derive(Debug, Clone)]
-pub struct NegativeEmbeddingBank {
-    pub dims: usize,
-    pub scales: Vec<f32>,
-    /// Row-major `[num_rows * dims]` quantized values (`v ≈ q as f32 * scales[row]`).
-    pub data: Vec<i8>,
-}
-
-impl NegativeEmbeddingBank {
-    pub fn num_rows(&self) -> usize {
-        self.scales.len()
-    }
-
-    /// Quantizes float32 unit-norm embeddings `[num_rows][dims]` into a compact `QNB1` bank.
-    pub fn from_embeddings(embs: &[Vec<f32>]) -> Result<Self, String> {
-        let first = embs.first().ok_or_else(|| "empty negative bank".to_string())?;
-        let dims = first.len();
-        if dims == 0 || dims > 16_384 {
-            return Err(format!("invalid negative bank dims {dims}"));
-        }
-        let mut scales = Vec::with_capacity(embs.len());
-        let mut data = Vec::with_capacity(embs.len() * dims);
-        for row in embs {
-            if row.len() != dims {
-                return Err("inconsistent embedding dimension in negative bank".into());
-            }
-            let max_abs = row.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-            let scale = if max_abs > 1e-8 { max_abs / 127.0 } else { 1.0 };
-            scales.push(scale);
-            let inv = 1.0 / scale;
-            for &x in row {
-                let q = (x * inv).round().clamp(-127.0, 127.0) as i8;
-                data.push(q);
-            }
-        }
-        Ok(Self { dims, scales, data })
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let n = self.scales.len();
-        let mut buf = Vec::with_capacity(16 + n * (4 + self.dims) + 8);
-        buf.extend_from_slice(QNB_MAGIC);
-        buf.extend_from_slice(&QNB_VERSION.to_le_bytes());
-        buf.extend_from_slice(&(n as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.dims as u32).to_le_bytes());
-        for (i, &sc) in self.scales.iter().enumerate() {
-            buf.extend_from_slice(&sc.to_le_bytes());
-            let row = &self.data[i * self.dims..(i + 1) * self.dims];
-            buf.extend(row.iter().map(|&q| q as u8));
-        }
-        let csum = fnv1a_64(&buf);
-        buf.extend_from_slice(&csum.to_le_bytes());
-        buf
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 24 || &bytes[0..4] != QNB_MAGIC {
-            return Err("invalid qnb1 header".into());
-        }
-        let body = &bytes[..bytes.len() - 8];
-        let expected = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
-        let actual = fnv1a_64(body);
-        if actual != expected {
-            return Err("qnb1 checksum mismatch".into());
-        }
-        let rd_u32 = |o: usize| u32::from_le_bytes(body[o..o + 4].try_into().unwrap());
-        if rd_u32(4) != QNB_VERSION {
-            return Err("unsupported qnb1 version".into());
-        }
-        let n = rd_u32(8) as usize;
-        let dims = rd_u32(12) as usize;
-        if n == 0 || n > 8192 || dims == 0 || dims > 16_384 {
-            return Err(format!("invalid qnb1 shape ({n}, {dims})"));
-        }
-        let row_bytes = 4usize.checked_add(dims).ok_or("qnb1 row overflow")?;
-        let need = 16usize
-            .checked_add(n.checked_mul(row_bytes).ok_or("qnb1 size overflow")?)
-            .ok_or("qnb1 size overflow")?;
-        if body.len() != need {
-            return Err(format!("qnb1 length mismatch ({} != {need})", body.len()));
-        }
-        let mut scales = Vec::with_capacity(n);
-        let mut data = Vec::with_capacity(n * dims);
-        let mut off = 16;
-        for _ in 0..n {
-            let sc = f32::from_le_bytes(body[off..off + 4].try_into().unwrap());
-            if !sc.is_finite() || sc < 0.0 {
-                return Err("invalid qnb1 row scale".into());
-            }
-            scales.push(sc);
-            off += 4;
-            data.extend(body[off..off + dims].iter().map(|&u| u as i8));
-            off += dims;
-        }
-        Ok(Self { dims, scales, data })
-    }
-
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Self::from_bytes(&data)
-    }
-
-    /// Dot product of row `idx` against weight vector `w` plus `bias`.
-    #[inline]
-    pub fn score_row(&self, idx: usize, w: &[f32], bias: f32) -> f32 {
-        let row = &self.data[idx * self.dims..(idx + 1) * self.dims];
-        let mut acc = 0.0f64;
-        for (&q, &wi) in row.iter().zip(w.iter()) {
-            acc += (q as f64) * (wi as f64);
-        }
-        (acc * (self.scales[idx] as f64) + (bias as f64)) as f32
-    }
-
-    /// Maximum score achieved by any background negative row in the bank.
-    pub fn max_score(&self, w: &[f32], bias: f32) -> f32 {
-        let mut best = f32::NEG_INFINITY;
-        for i in 0..self.scales.len() {
-            let s = self.score_row(i, w, bias);
-            if s > best {
-                best = s;
-            }
-        }
-        best
-    }
-}
-
-/// Exact Whisper 80-bin Slaney log-mel spectrogram extractor (`16 kHz`, `n_fft=400`, `hop=160`).
-pub struct WhisperMelExtractor {
-    hann: [f32; WHISPER_N_FFT],
-    /// Sparse triangular Slaney mel filterbank weights: `(first_fft_bin, weights)` per mel bin.
-    mel_bins: Vec<(usize, Vec<f32>)>,
-    fft: Arc<dyn Fft<f32>>,
-}
-
-impl Default for WhisperMelExtractor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[inline]
-fn slaney_hz_to_mel(f: f32) -> f32 {
-    const F_SP: f32 = 200.0 / 3.0;
-    const MIN_LOG_HZ: f32 = 1000.0;
-    const MIN_LOG_MEL: f32 = MIN_LOG_HZ / F_SP;
-    let logstep = 6.4f32.ln() / 27.0;
-    if f >= MIN_LOG_HZ {
-        MIN_LOG_MEL + (f.max(1e-10) / MIN_LOG_HZ).ln() / logstep
-    } else {
-        f / F_SP
-    }
-}
-
-#[inline]
-fn slaney_mel_to_hz(m: f32) -> f32 {
-    const F_SP: f32 = 200.0 / 3.0;
-    const MIN_LOG_HZ: f32 = 1000.0;
-    const MIN_LOG_MEL: f32 = MIN_LOG_HZ / F_SP;
-    let logstep = 6.4f32.ln() / 27.0;
-    if m >= MIN_LOG_MEL {
-        MIN_LOG_HZ * (logstep * (m - MIN_LOG_MEL)).exp()
-    } else {
-        m * F_SP
-    }
-}
-
-/// Exact `numpy.pad(..., mode="reflect")` index mapping around array endpoints `0` and `n - 1`.
-#[inline]
-fn reflect_index(mut pos: i64, n: usize) -> usize {
-    if n <= 1 {
-        return 0;
-    }
-    let last = (n - 1) as i64;
-    while pos < 0 || pos > last {
-        if pos < 0 {
-            pos = -pos;
-        }
-        if pos > last {
-            pos = 2 * last - pos;
-        }
-    }
-    pos as usize
-}
-
-impl WhisperMelExtractor {
-    pub fn new() -> Self {
-        let mut hann = [0.0f32; WHISPER_N_FFT];
-        for (i, slot) in hann.iter_mut().enumerate() {
-            *slot = 0.5 - 0.5 * (2.0 * PI * (i as f32) / (WHISPER_N_FFT as f32)).cos();
-        }
-
-        let n_fft_bins = WHISPER_N_FFT / 2 + 1; // 201
-        let nyquist = (SAMPLE_RATE as f32) * 0.5;
-        let m_lo = slaney_hz_to_mel(0.0);
-        let m_hi = slaney_hz_to_mel(nyquist);
-        let mut f_pts = [0.0f32; WHISPER_N_MELS + 2];
-        for (i, slot) in f_pts.iter_mut().enumerate() {
-            let m = m_lo + (m_hi - m_lo) * (i as f32) / ((WHISPER_N_MELS + 1) as f32);
-            *slot = slaney_mel_to_hz(m);
-        }
-
-        let mut mel_bins = Vec::with_capacity(WHISPER_N_MELS);
-        for m in 0..WHISPER_N_MELS {
-            let f_l = f_pts[m];
-            let f_c = f_pts[m + 1];
-            let f_r = f_pts[m + 2];
-            let enorm = 2.0 / (f_r - f_l);
-            let mut first = None;
-            let mut weights = Vec::new();
-            for k in 0..n_fft_bins {
-                let fk = nyquist * (k as f32) / ((n_fft_bins - 1) as f32);
-                let lower = (fk - f_l) / (f_c - f_l);
-                let upper = (f_r - fk) / (f_r - f_c);
-                let w = lower.min(upper).max(0.0) * enorm;
-                if w > 0.0 {
-                    if first.is_none() {
-                        first = Some(k);
-                    }
-                    weights.push(w);
-                }
-            }
-            mel_bins.push((first.unwrap_or(0), weights));
-        }
-
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(WHISPER_N_FFT);
-        Self { hann, mel_bins, fft }
-    }
-
-    /// Runs window RMS normalization (`target_rms=0.10`, `max_gain=6.0`, `-44 dBFS` speech floor)
-    /// and computes exact Whisper `[80, T_even]` row-major Slaney log-mel features.
-    /// Returns `(T_even, flat_mel)`.
-    pub fn extract_pcm(&self, pcm: &[i16]) -> (usize, Vec<f32>) {
-        let norm = window_rms_normalize(pcm, 0.10, WINDOW_RMS_DEFAULT_MAX_GAIN);
-        self.extract_f32(&norm)
-    }
-
-    /// Computes exact Whisper `[80, T_even]` row-major Slaney log-mel features on float32 audio.
-    pub fn extract_f32(&self, samples: &[f32]) -> (usize, Vec<f32>) {
-        let n = samples.len();
-        if n < 2 {
-            return (0, Vec::new());
-        }
-        let padded_len = n + 2 * WHISPER_PAD;
-        if padded_len < WHISPER_N_FFT {
-            return (0, Vec::new());
-        }
-        let raw_frames = (padded_len - WHISPER_N_FFT) / WHISPER_HOP_LENGTH + 1;
-        let t_even = (raw_frames & !1).min(600);
-        if t_even < 2 {
-            return (0, Vec::new());
-        }
-
-        let n_bins = WHISPER_N_FFT / 2 + 1;
-        let mut fft_buf = [Complex::new(0.0f32, 0.0f32); WHISPER_N_FFT];
-        let mut power = [0.0f32; WHISPER_N_FFT / 2 + 1];
-        let mut mel = vec![0.0f32; WHISPER_N_MELS * t_even];
-        let mut max_log = f32::NEG_INFINITY;
-
-        for t in 0..t_even {
-            let start = (t * WHISPER_HOP_LENGTH) as i64 - (WHISPER_PAD as i64);
-            for i in 0..WHISPER_N_FFT {
-                let s = samples[reflect_index(start + i as i64, n)];
-                fft_buf[i] = Complex::new(s * self.hann[i], 0.0);
-            }
-            self.fft.process(&mut fft_buf);
-            for k in 0..n_bins {
-                let c = fft_buf[k];
-                power[k] = c.re * c.re + c.im * c.im;
-            }
-            for (m, (first, weights)) in self.mel_bins.iter().enumerate() {
-                let mut e = 0.0f32;
-                for (j, &w) in weights.iter().enumerate() {
-                    e += power[*first + j] * w;
-                }
-                let ls = e.max(1e-10).log10();
-                if ls > max_log {
-                    max_log = ls;
-                }
-                mel[m * t_even + t] = ls;
-            }
-        }
-
-        let floor = max_log - 8.0;
-        for v in &mut mel {
-            *v = (v.max(floor) + 4.0) * 0.25;
-        }
-        (t_even, mel)
-    }
-}
-
-/// Extracts L2-normalized `n_bins`-bin temporal-pyramid embeddings from row-major encoder hidden
-/// frames `[te, hidden_dims]`, sliding `win_enc` windows by `hop_enc` frames.
-pub fn extract_pyramid_windows(
-    hidden: &[f32],
-    te: usize,
-    hidden_dims: usize,
-    win_enc: usize,
-    hop_enc: usize,
-    n_bins: usize,
-) -> Vec<(usize, usize, Vec<f32>)> {
-    if te == 0 || hidden_dims == 0 || n_bins == 0 || hidden.len() < te * hidden_dims {
-        return Vec::new();
-    }
-    let mut bounds: Vec<(usize, usize)> = Vec::new();
-    if te <= win_enc {
-        bounds.push((0, te));
-    } else {
-        let mut s = 0;
-        while s + win_enc <= te {
-            bounds.push((s, s + win_enc));
-            s += hop_enc.max(1);
-        }
-        if bounds.last().is_some_and(|&(_, end)| end < te) {
-            bounds.push((te - win_enc, te));
-        }
-    }
-
-    let embed_dims = n_bins * hidden_dims;
-    let mut out = Vec::with_capacity(bounds.len());
-    for (s, e) in bounds {
-        let n = e - s;
-        let mut v = vec![0.0f32; embed_dims];
-        for b in 0..n_bins {
-            let i0 = (b * n) / n_bins;
-            let i1 = (((b + 1) * n) / n_bins).max(i0 + 1).min(n);
-            let inv = 1.0 / ((i1 - i0) as f32);
-            let dst = &mut v[b * hidden_dims..(b + 1) * hidden_dims];
-            for t in i0..i1 {
-                let src = &hidden[(s + t) * hidden_dims..(s + t + 1) * hidden_dims];
-                for (d_slot, &sv) in dst.iter_mut().zip(src.iter()) {
-                    *d_slot += sv;
-                }
-            }
-            for d_slot in dst.iter_mut() {
-                *d_slot *= inv;
-            }
-        }
-        let norm = (v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()).sqrt() as f32;
-        let inv_norm = 1.0 / (norm + 1e-8);
-        for x in &mut v {
-            *x *= inv_norm;
-        }
-        out.push((s, e, v));
-    }
-    out
-}
-
 /// Pure-Rust margin-centered MAP logistic solver (Barzilai-Borwein gradient descent with Armijo
 /// backtracking). Zero BLAS dependencies; solves `512 x 3840` in `~25-50 ms` on Cortex-A53.
 ///
@@ -1704,18 +1349,32 @@ impl WhisperWakeSyncEvaluator {
     }
 }
 
+enum WorkerJobKind {
+    WakeAndCmd {
+        sensitivity: WakeSensitivityLevel,
+        media_playing: bool,
+        low_media_bleed: bool,
+        cmd_mask: ReflexCommandMask,
+        cmd_epoch: u64,
+        cmd_armed_at_samples: u64,
+    },
+    TurnProbe {
+        seq: u64,
+    },
+}
+
 struct WorkerJob {
     pcm: Vec<i16>,
     at_samples: u64,
     generation: u64,
-    sensitivity: WakeSensitivityLevel,
-    media_playing: bool,
-    low_media_bleed: bool,
+    kind: WorkerJobKind,
 }
 
 struct WorkerResult {
     generation: u64,
     detection: Option<(WakeDetection, Vec<f32>)>,
+    cmd_detection: Option<(ReflexCommandDetection, u64)>,
+    turn_verdict: Option<(u64, TurnProbeVerdict)>,
     best_margin: f32,
     at_samples: u64,
     worker_cpu_s: f64,
@@ -1969,6 +1628,8 @@ struct SharedWhisperWakeState {
     adapt_revision: AtomicU64,
     reload_epoch: AtomicU64,
     neg_bank_path: Option<PathBuf>,
+    turn_probe: Option<Arc<WhisperTurnProbe>>,
+    cmd_bank: Option<Arc<WhisperCommandBank>>,
     in_flight: AtomicBool,
     generation: AtomicU64,
     last_trigger: Mutex<Option<PendingTrigger>>,
@@ -1980,7 +1641,17 @@ struct SharedWhisperWakeState {
 }
 
 impl SharedWhisperWakeState {
+    #[cfg(test)]
     fn new(loaded_slots: Vec<ProbeSlotState>, neg_bank_path: Option<PathBuf>) -> Self {
+        Self::with_probes(loaded_slots, neg_bank_path, None, None)
+    }
+
+    fn with_probes(
+        loaded_slots: Vec<ProbeSlotState>,
+        neg_bank_path: Option<PathBuf>,
+        turn_probe: Option<Arc<WhisperTurnProbe>>,
+        cmd_bank: Option<Arc<WhisperCommandBank>>,
+    ) -> Self {
         let shared = Self {
             slots: RwLock::new(loaded_slots),
             adapt_lock: Mutex::new(()),
@@ -1988,6 +1659,8 @@ impl SharedWhisperWakeState {
             adapt_revision: AtomicU64::new(0),
             reload_epoch: AtomicU64::new(0),
             neg_bank_path,
+            turn_probe,
+            cmd_bank,
             in_flight: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             last_trigger: Mutex::new(None),
@@ -2542,8 +2215,17 @@ pub struct WhisperWakeGroup {
     sensitivity: WakeSensitivityLevel,
     media_playing: bool,
     low_media_bleed: bool,
+    cmd_mask: ReflexCommandMask,
+    cmd_epoch: u64,
+    cmd_armed_at_samples: u64,
     last_hit_samples: Option<u64>,
     prev_hit_samples: Option<u64>,
+    last_cmd_hit_samples: [Option<u64>; 4],
+    prev_cmd_hit_samples: [Option<u64>; 4],
+    pending_cmd: Option<(ReflexCommandDetection, u64)>,
+    pending_turn_req: Option<PendingTurnProbe>,
+    pending_turn_verdict: Option<(u64, TurnProbeVerdict)>,
+    last_ring_at_samples: u64,
     stats: Stats,
 }
 
@@ -2562,12 +2244,25 @@ impl WhisperWakeGroup {
             .parent()
             .map(|p| p.join("neg_bank.qnb1"))
             .filter(|p| p.is_file());
+        let (turn_probe, cmd_bank) = load_optional_pack_probes(
+            &encoder_path,
+            WHISPER_EMBED_DIMS,
+            WHISPER_PYRAMID_BINS,
+            WHISPER_WIN_MEL_FRAMES,
+        );
 
         let mut loaded_slots = Vec::with_capacity(slots.len());
         for spec in slots {
             loaded_slots.push(build_probe_slot_from_spec(spec, true)?);
         }
-        Self::from_loaded_slots(encoder_path, loaded_slots, neg_bank_path, sensitivity)
+        Self::from_loaded_slots(
+            encoder_path,
+            loaded_slots,
+            neg_bank_path,
+            sensitivity,
+            turn_probe,
+            cmd_bank,
+        )
     }
 
     /// Builds a live-testing `WhisperWakeGroup` directly from in-memory [`WhisperPhraseProbe`]s
@@ -2577,6 +2272,25 @@ impl WhisperWakeGroup {
         probes: Vec<WhisperPhraseProbe>,
         neg_bank_path: Option<PathBuf>,
         sensitivity: WakeSensitivityLevel,
+    ) -> Result<Self, Error> {
+        Self::from_in_memory_with_probes(
+            encoder_path,
+            probes,
+            neg_bank_path,
+            sensitivity,
+            None,
+            None,
+        )
+    }
+
+    /// Builds a `WhisperWakeGroup` from in-memory probes with explicit `.qturn` / `.qcmd` heads.
+    pub fn from_in_memory_with_probes(
+        encoder_path: PathBuf,
+        probes: Vec<WhisperPhraseProbe>,
+        neg_bank_path: Option<PathBuf>,
+        sensitivity: WakeSensitivityLevel,
+        turn_probe: Option<WhisperTurnProbe>,
+        cmd_bank: Option<WhisperCommandBank>,
     ) -> Result<Self, Error> {
         let loaded_slots: Vec<ProbeSlotState> = probes
             .into_iter()
@@ -2592,7 +2306,14 @@ impl WhisperWakeGroup {
                 adapt_rev: 0,
             })
             .collect();
-        Self::from_loaded_slots(encoder_path, loaded_slots, neg_bank_path, sensitivity)
+        Self::from_loaded_slots(
+            encoder_path,
+            loaded_slots,
+            neg_bank_path,
+            sensitivity,
+            turn_probe.map(Arc::new),
+            cmd_bank.map(Arc::new),
+        )
     }
 
     fn from_loaded_slots(
@@ -2600,6 +2321,8 @@ impl WhisperWakeGroup {
         loaded_slots: Vec<ProbeSlotState>,
         neg_bank_path: Option<PathBuf>,
         sensitivity: WakeSensitivityLevel,
+        turn_probe: Option<Arc<WhisperTurnProbe>>,
+        cmd_bank: Option<Arc<WhisperCommandBank>>,
     ) -> Result<Self, Error> {
         if loaded_slots.is_empty() {
             return Err(Error::Model(
@@ -2614,7 +2337,26 @@ impl WhisperWakeGroup {
             .unwrap_or(DEFAULT_ORT_THREADS)
             .clamp(1, 8);
 
-        let shared = Arc::new(SharedWhisperWakeState::new(loaded_slots, neg_bank_path));
+        let turn_probe = turn_probe.filter(|p| {
+            p.matches_geometry(
+                WHISPER_EMBED_DIMS,
+                WHISPER_PYRAMID_BINS,
+                WHISPER_WIN_MEL_FRAMES,
+            )
+        });
+        let cmd_bank = cmd_bank.filter(|b| {
+            b.matches_geometry(
+                WHISPER_EMBED_DIMS,
+                WHISPER_PYRAMID_BINS,
+                WHISPER_WIN_MEL_FRAMES,
+            )
+        });
+        let shared = Arc::new(SharedWhisperWakeState::with_probes(
+            loaded_slots,
+            neg_bank_path,
+            turn_probe,
+            cmd_bank,
+        ));
         let worker_shared = Arc::clone(&shared);
         let worker_enc_path = encoder_path.clone();
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkerJob>(1);
@@ -2654,9 +2396,24 @@ impl WhisperWakeGroup {
                     }
                     let t0 = Instant::now();
                     let mut best_det: Option<(WakeDetection, Vec<f32>)> = None;
+                    let mut cmd_det: Option<(ReflexCommandDetection, u64)> = None;
+                    let mut turn_verdict: Option<(u64, TurnProbeVerdict)> = None;
                     let mut best_margin = f32::NEG_INFINITY;
 
-                    let (t_even, mel) = mel_ext.extract_pcm(&job.pcm);
+                    let padded_turn;
+                    let pcm_slice: &[i16] = match job.kind {
+                        WorkerJobKind::TurnProbe { .. } if job.pcm.len() < MIN_DISPATCH_SAMPLES => {
+                            padded_turn = [
+                                vec![0i16; MIN_DISPATCH_SAMPLES - job.pcm.len()],
+                                job.pcm.clone(),
+                            ]
+                            .concat();
+                            padded_turn.as_slice()
+                        }
+                        _ => job.pcm.as_slice(),
+                    };
+
+                    let (t_even, mel) = mel_ext.extract_pcm(pcm_slice);
                     if t_even >= 6
                         && job.generation == worker_shared.generation.load(Ordering::Acquire)
                     {
@@ -2673,77 +2430,119 @@ impl WhisperWakeGroup {
                                     WHISPER_HOP_ENC_FRAMES,
                                     WHISPER_PYRAMID_BINS,
                                 );
-                                let window_start_samples =
-                                    job.at_samples.saturating_sub(job.pcm.len() as u64);
-                                let slots = worker_shared
-                                    .slots
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                for slot in slots.iter() {
-                                    let p = &slot.active;
-                                    let thr = p.effective_threshold_with_bleed(
-                                        job.sensitivity,
-                                        job.media_playing,
-                                        job.low_media_bleed,
-                                    );
-                                    let mut best_score = f32::NEG_INFINITY;
-                                    let mut best_end_enc = 0usize;
-                                    let mut best_emb: Option<&[f32]> = None;
-                                    for &(_, end_enc, ref emb) in &windows {
-                                        let sc = p.score_embedding(emb);
-                                        if sc > best_score {
-                                            best_score = sc;
-                                            best_end_enc = end_enc;
-                                            best_emb = Some(emb.as_slice());
-                                        }
-                                    }
-                                    if best_score.is_finite() {
-                                        best_margin = best_margin.max(best_score - thr);
-                                    }
-                                    if best_score >= thr {
-                                        // 1 Whisper encoder frame = 20 ms = 320 samples @ 16 kHz.
-                                        let offset_samples = ((best_end_enc as u64) * 320)
-                                            .min(job.pcm.len() as u64);
-                                        let match_at_samples = window_start_samples + offset_samples;
-                                        let cand = WakeDetection {
-                                            id: p.id.clone(),
-                                            phrase: p.phrase.clone(),
-                                            engine: WakeEngineKind::WhisperWake,
-                                            language_hint: p.language_hint.clone(),
-                                            score: best_score,
-                                            threshold: thr,
-                                            at_samples: match_at_samples,
-                                            at: Duration::from_secs_f64(
-                                                match_at_samples as f64 / SAMPLE_RATE as f64,
-                                            ),
-                                        };
-                                        if best_det
-                                            .as_ref()
-                                            .is_none_or(|(cur, _)| cand.margin() > cur.margin())
-                                            && let Some(emb) = best_emb
-                                        {
-                                            best_det = Some((cand, emb.to_vec()));
-                                        }
-                                    } else if best_score >= thr - NEAR_MISS_LOG_MARGIN {
-                                        let now = Instant::now();
-                                        let mut should_log = false;
-                                        if let Ok(mut guard) = worker_shared.near_miss_log_at.lock()
-                                        {
-                                            let prev = guard.get(&p.id).copied();
-                                            if prev.is_none_or(|t| {
-                                                now.duration_since(t) >= NEAR_MISS_LOG_COOLDOWN
-                                            }) {
-                                                guard.insert(p.id.clone(), now);
-                                                should_log = true;
+                                match job.kind {
+                                    WorkerJobKind::WakeAndCmd {
+                                        sensitivity,
+                                        media_playing,
+                                        low_media_bleed,
+                                        cmd_mask,
+                                        cmd_epoch,
+                                        cmd_armed_at_samples,
+                                    } => {
+                                        let window_start_samples =
+                                            job.at_samples.saturating_sub(job.pcm.len() as u64);
+                                        let slots = worker_shared
+                                            .slots
+                                            .read()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        for slot in slots.iter() {
+                                            let p = &slot.active;
+                                            let thr = p.effective_threshold_with_bleed(
+                                                sensitivity,
+                                                media_playing,
+                                                low_media_bleed,
+                                            );
+                                            let mut best_score = f32::NEG_INFINITY;
+                                            let mut best_end_enc = 0usize;
+                                            let mut best_emb: Option<&[f32]> = None;
+                                            for &(_, end_enc, ref emb) in &windows {
+                                                let sc = p.score_embedding(emb);
+                                                if sc > best_score {
+                                                    best_score = sc;
+                                                    best_end_enc = end_enc;
+                                                    best_emb = Some(emb.as_slice());
+                                                }
+                                            }
+                                            if best_score.is_finite() {
+                                                best_margin = best_margin.max(best_score - thr);
+                                            }
+                                            if best_score >= thr {
+                                                // 1 Whisper encoder frame = 20 ms = 320 samples @ 16 kHz.
+                                                let offset_samples = ((best_end_enc as u64) * 320)
+                                                    .min(job.pcm.len() as u64);
+                                                let match_at_samples =
+                                                    window_start_samples + offset_samples;
+                                                let cand = WakeDetection {
+                                                    id: p.id.clone(),
+                                                    phrase: p.phrase.clone(),
+                                                    engine: WakeEngineKind::WhisperWake,
+                                                    language_hint: p.language_hint.clone(),
+                                                    score: best_score,
+                                                    threshold: thr,
+                                                    at_samples: match_at_samples,
+                                                    at: Duration::from_secs_f64(
+                                                        match_at_samples as f64
+                                                            / SAMPLE_RATE as f64,
+                                                    ),
+                                                };
+                                                if best_det
+                                                    .as_ref()
+                                                    .is_none_or(|(cur, _)| {
+                                                        cand.margin() > cur.margin()
+                                                    })
+                                                    && let Some(emb) = best_emb
+                                                {
+                                                    best_det = Some((cand, emb.to_vec()));
+                                                }
+                                            } else if best_score >= thr - NEAR_MISS_LOG_MARGIN {
+                                                let now = Instant::now();
+                                                let mut should_log = false;
+                                                if let Ok(mut guard) =
+                                                    worker_shared.near_miss_log_at.lock()
+                                                {
+                                                    let prev = guard.get(&p.id).copied();
+                                                    if prev.is_none_or(|t| {
+                                                        now.duration_since(t)
+                                                            >= NEAR_MISS_LOG_COOLDOWN
+                                                    }) {
+                                                        guard.insert(p.id.clone(), now);
+                                                        should_log = true;
+                                                    }
+                                                }
+                                                if should_log {
+                                                    log_whisper_wake_near_miss(
+                                                        &p.id,
+                                                        best_score,
+                                                        thr,
+                                                        media_playing,
+                                                    );
+                                                }
                                             }
                                         }
-                                        if should_log {
-                                            log_whisper_wake_near_miss(
-                                                &p.id,
-                                                best_score,
-                                                thr,
-                                                job.media_playing,
-                                            );
+                                        if !cmd_mask.is_empty()
+                                            && let Some(bank) = worker_shared.cmd_bank.as_deref()
+                                        {
+                                            cmd_det = bank
+                                                .score_windows_since(
+                                                    &windows,
+                                                    window_start_samples,
+                                                    job.pcm.len(),
+                                                    cmd_armed_at_samples,
+                                                    cmd_mask,
+                                                    sensitivity,
+                                                    media_playing,
+                                                    low_media_bleed,
+                                                )
+                                                .map(|det| (det, cmd_epoch));
+                                        }
+                                    }
+                                    WorkerJobKind::TurnProbe { seq } => {
+                                        if let Some(probe) = worker_shared.turn_probe.as_deref()
+                                            && let Some((_, _, emb)) = windows.last()
+                                            && let Some(verdict) =
+                                                probe.score_embedding(emb, job.at_samples)
+                                        {
+                                            turn_verdict = Some((seq, verdict));
                                         }
                                     }
                                 }
@@ -2766,6 +2565,8 @@ impl WhisperWakeGroup {
                         .send(WorkerResult {
                             generation: job.generation,
                             detection: best_det,
+                            cmd_detection: cmd_det,
+                            turn_verdict,
                             best_margin,
                             at_samples: job.at_samples,
                             worker_cpu_s,
@@ -2810,10 +2611,45 @@ impl WhisperWakeGroup {
             sensitivity,
             media_playing: false,
             low_media_bleed: false,
+            cmd_mask: ReflexCommandMask::NONE,
+            cmd_epoch: 0,
+            cmd_armed_at_samples: 0,
             last_hit_samples: None,
             prev_hit_samples: None,
+            last_cmd_hit_samples: [None; 4],
+            prev_cmd_hit_samples: [None; 4],
+            pending_cmd: None,
+            pending_turn_req: None,
+            pending_turn_verdict: None,
+            last_ring_at_samples: 0,
             stats: Stats::default(),
         })
+    }
+
+    fn try_dispatch_turn_probe(&mut self, seq: u64) -> bool {
+        if self.shared.turn_probe.is_none()
+            || self.ring_filled < MIN_TAIL_SPEECH_SAMPLES
+            || self.shared.in_flight.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some(tx) = &self.work_tx else {
+            return false;
+        };
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        let job = WorkerJob {
+            pcm: self.snapshot_ring(),
+            at_samples: self.last_ring_at_samples,
+            generation,
+            kind: WorkerJobKind::TurnProbe { seq },
+        };
+        self.shared.in_flight.store(true, Ordering::Release);
+        if tx.try_send(job).is_err() {
+            self.shared.in_flight.store(false, Ordering::Release);
+            false
+        } else {
+            true
+        }
     }
 
     fn push_ring(&mut self, samples: &[i16]) {
@@ -2849,9 +2685,14 @@ impl WhisperWakeGroup {
             pcm: self.snapshot_ring(),
             at_samples,
             generation,
-            sensitivity: self.sensitivity,
-            media_playing: self.media_playing,
-            low_media_bleed: self.low_media_bleed,
+            kind: WorkerJobKind::WakeAndCmd {
+                sensitivity: self.sensitivity,
+                media_playing: self.media_playing,
+                low_media_bleed: self.low_media_bleed,
+                cmd_mask: self.cmd_mask,
+                cmd_epoch: self.cmd_epoch,
+                cmd_armed_at_samples: self.cmd_armed_at_samples,
+            },
         };
         self.shared.in_flight.store(true, Ordering::Release);
         if tx.try_send(job).is_err() {
@@ -2943,6 +2784,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         self.push_ring(samples);
         self.stats.samples += samples.len() as u64;
         let at_end = at_samples_start + samples.len() as u64;
+        self.last_ring_at_samples = at_end;
         let cur_gen = self.shared.generation.load(Ordering::Acquire);
 
         let mut winner: Option<WakeDetection> = None;
@@ -2952,8 +2794,63 @@ impl WakeDetectorGroup for WhisperWakeGroup {
             if res.generation != cur_gen {
                 continue;
             }
+            if let Some((seq, verdict)) = res.turn_verdict {
+                log::debug!(
+                    event = "whisper_qturn_verdict",
+                    seq = seq,
+                    label = verdict.label.as_str(),
+                    p_incomplete = verdict.p_incomplete as f64,
+                    p_complete = verdict.p_complete as f64,
+                    should_hold = verdict.should_hold,
+                    eval_ms = res.eval_ms;
+                    "whisper_qturn seq={seq}: {} (p_inc={:.2} p_comp={:.2} hold={} eval={:.0}ms)",
+                    verdict.label.as_str(),
+                    verdict.p_incomplete,
+                    verdict.p_complete,
+                    verdict.should_hold,
+                    res.eval_ms
+                );
+                self.pending_turn_verdict = Some((seq, verdict));
+                continue;
+            }
             self.dispatch_gate
                 .on_eval_result(res.at_samples, res.best_margin);
+            if let Some((cmd, epoch)) = res.cmd_detection
+                && epoch == self.cmd_epoch
+                && self.cmd_mask.contains_kind(cmd.kind)
+                && cmd.at_samples >= self.cmd_armed_at_samples
+            {
+                let cidx = cmd.kind.index();
+                let inside_ref = self.last_cmd_hit_samples[cidx].is_some_and(|last| {
+                    cmd.at_samples.saturating_sub(last) < WHISPER_QCMD_REFRACTORY_SAMPLES
+                });
+                if !inside_ref {
+                    self.prev_cmd_hit_samples[cidx] = self.last_cmd_hit_samples[cidx];
+                    self.last_cmd_hit_samples[cidx] = Some(cmd.at_samples);
+                    let safe_id = redacted_qcmd_id(&cmd.id);
+                    log::info!(
+                        event = "whisper_qcmd_detected",
+                        id = safe_id,
+                        command = cmd.kind.as_str(),
+                        score = cmd.score as f64,
+                        threshold = cmd.threshold as f64,
+                        eval_ms = res.eval_ms;
+                        "whisper_qcmd {} ({}): score={:.3} thr={:.3} eval={:.0}ms",
+                        safe_id,
+                        cmd.kind.as_str(),
+                        cmd.score,
+                        cmd.threshold,
+                        res.eval_ms
+                    );
+                    if self
+                        .pending_cmd
+                        .as_ref()
+                        .is_none_or(|(cur, _)| cmd.margin() > cur.margin())
+                    {
+                        self.pending_cmd = Some((cmd, epoch));
+                    }
+                }
+            }
             if let Some((det, emb)) = res.detection {
                 let inside_ref = self.last_hit_samples.is_some_and(|last| {
                     det.at_samples.saturating_sub(last) < WHISPER_REFRACTORY_SAMPLES
@@ -2995,6 +2892,14 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                         winner = Some(det);
                     }
                 }
+            }
+        }
+
+        if let Some(pending) = self.pending_turn_req {
+            if at_end > pending.deadline_samples {
+                self.pending_turn_req = None;
+            } else if self.try_dispatch_turn_probe(pending.seq) {
+                self.pending_turn_req = None;
             }
         }
 
@@ -3075,6 +2980,65 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         self.speech_active = active;
     }
 
+    fn has_cmd_bank(&self) -> bool {
+        self.shared.cmd_bank.is_some()
+    }
+
+    fn has_cmd_kind(&self, kind: ReflexCommandKind) -> bool {
+        self.shared
+            .cmd_bank
+            .as_deref()
+            .is_some_and(|bank| bank.has_kind(kind))
+    }
+
+    fn set_reflex_context(&mut self, mask: ReflexCommandMask, epoch: u64) {
+        if self.cmd_mask != mask || self.cmd_epoch != epoch {
+            self.cmd_mask = mask;
+            self.cmd_epoch = epoch;
+            self.cmd_armed_at_samples = self.last_ring_at_samples;
+            self.pending_cmd = None;
+        }
+    }
+
+    fn take_reflex_command(&mut self) -> Option<(ReflexCommandDetection, u64)> {
+        self.pending_cmd.take()
+    }
+
+    fn cancel_last_reflex_refractory(&mut self, kind: ReflexCommandKind) {
+        let idx = kind.index();
+        self.last_cmd_hit_samples[idx] = self.prev_cmd_hit_samples[idx];
+    }
+
+    fn has_turn_probe(&self) -> bool {
+        self.shared.turn_probe.is_some()
+    }
+
+    fn request_turn_probe(&mut self, seq: u64) -> bool {
+        if self.shared.turn_probe.is_none() || self.work_tx.is_none() {
+            return false;
+        }
+        if self.try_dispatch_turn_probe(seq) {
+            self.pending_turn_req = None;
+            true
+        } else {
+            self.pending_turn_req = Some(PendingTurnProbe {
+                seq,
+                deadline_samples: self
+                    .last_ring_at_samples
+                    .saturating_add(QTURN_PENDING_MAX_SAMPLES),
+            });
+            true
+        }
+    }
+
+    fn cancel_turn_probe(&mut self) {
+        self.pending_turn_req = None;
+    }
+
+    fn take_turn_probe_verdict(&mut self) -> Option<(u64, TurnProbeVerdict)> {
+        self.pending_turn_verdict.take()
+    }
+
     fn reset(&mut self) {
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.ring.fill(0);
@@ -3083,6 +3047,12 @@ impl WakeDetectorGroup for WhisperWakeGroup {
         self.dispatch_gate.reset();
         self.last_hit_samples = None;
         self.prev_hit_samples = None;
+        self.last_cmd_hit_samples = [None; 4];
+        self.prev_cmd_hit_samples = [None; 4];
+        self.cmd_armed_at_samples = self.last_ring_at_samples;
+        self.pending_cmd = None;
+        self.pending_turn_req = None;
+        self.pending_turn_verdict = None;
         while self.result_rx.try_recv().is_ok() {}
     }
 
@@ -3135,6 +3105,8 @@ impl WakeEngine for WhisperWakeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::whisper_mel::reflect_index;
+    use std::f32::consts::PI;
 
     #[test]
     fn discovery_requires_an_encoder_negative_bank_and_preset() {
@@ -3639,6 +3611,8 @@ mod tests {
             adapt_revision: AtomicU64::new(0),
             reload_epoch: AtomicU64::new(0),
             neg_bank_path: None,
+            turn_probe: None,
+            cmd_bank: None,
             in_flight: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             last_trigger: Mutex::new(None),

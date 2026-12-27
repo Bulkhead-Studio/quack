@@ -75,8 +75,15 @@ if [[ "$skip_compile" == 0 ]]; then
             python3 "$script_dir/compile_whisper_wake_pack.py" \
             --encoder "$scratch/bundle/tiny-encoder.int8.onnx" \
             --out-dir "$scratch/bundle"
+        uv run --with numpy --with scipy --with onnxruntime --with pyarrow --with soundfile \
+            python3 "$script_dir/compile_whisper_probes.py" \
+            --encoder "$scratch/bundle/tiny-encoder.int8.onnx" \
+            --out-dir "$scratch/bundle"
     else
         python3 "$script_dir/compile_whisper_wake_pack.py" \
+            --encoder "$scratch/bundle/tiny-encoder.int8.onnx" \
+            --out-dir "$scratch/bundle"
+        python3 "$script_dir/compile_whisper_probes.py" \
             --encoder "$scratch/bundle/tiny-encoder.int8.onnx" \
             --out-dir "$scratch/bundle"
     fi
@@ -92,7 +99,7 @@ printf '%s  tiny-encoder.int8.onnx  extracted\n' "$encoder_sha" >> bundle/SOURCE
         files+=(neg_bank.qnb1)
     fi
     shopt -s nullglob
-    for p in presets/*.qwake; do
+    for p in presets/*.qwake probes/*.qturn probes/*.qcmd; do
         files+=("$p")
     done
     "${sha_cmd[@]}" "${files[@]}" > SHA256SUMS
