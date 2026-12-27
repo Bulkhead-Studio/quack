@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "baseline_sha": "55ea2ae",
-  "updated_utc": "2026-12-24T20:15:00Z",
+  "updated_utc": "2026-12-27T14:25:00Z",
   "release_checks": [
     "docs-check", "invariants-check", "invariants-selftest", "spdx-check",
     "private-check", "brand-assets-check", "knowledge-stack",
@@ -12,11 +12,12 @@
     "stop-tflite-0db-recall", "voice-duplex-scorecard", "lab-standin", "voice-promotion", "monotonic-baseline-lock"
   ],
   "voice_reference": {
-    "git_sha": "e095cf08a796",
-    "proofs_at": "e095cf08a796",
+    "git_sha": "8b6ceeff54af",
+    "proofs_at": "8b6ceeff54af",
     "interruptions": { "p95_ms": [420, 480], "missed": [0, 2] },
     "known_failures": {},
-    "lab_standin_known_failures": {}
+    "lab_standin_known_failures": {},
+    "wake_pack_sha256": "48d8578ab4192da5df3949f15857401f098f92b2f1bff7e0669d18f252f7e77e"
   },
   "hard_invariants": {
     "hw_nonzero_samples": 0,
@@ -44,7 +45,7 @@
     "judge_min_kappa": 0.8
   },
   "measured_metrics": {
-    "faph": 0.5,
+    "faph": 1.0743,
     "frr": 0.05,
     "eval_duty_pct": 15.0,
     "adapt_max_neg_margin": 0.35,

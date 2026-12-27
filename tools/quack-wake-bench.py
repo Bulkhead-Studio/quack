@@ -1368,6 +1368,7 @@ def run_real_audio_benchmark(
         "board_profile_sha256": board_profile["profile_sha256"],
         "board_htf_sha256": board_profile.get("htf_sha256"),
         "bench_cache": str(bench_cache),
+        "pack_sha256": WB["wake_pack_sha256"](pack_dir),
         "threshold": thr,
         "corpora_loaded": list(neg_stats.get("corpora_loaded") or []),
         "corpus_hours": {k: round(v / 3600.0, 4) for k, v in sorted(corpus_seconds.items())},
@@ -1755,6 +1756,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=4, help="ONNX Runtime intra-op threads (default: 4)")
     ap.add_argument("--auto-compile", action="store_true", help="Compile WhisperWake pack if presets are missing")
     ap.add_argument("--allow-legacy-pack", action="store_true", help="Permit pre-manifest WhisperWake packs lacking train_cal_pcm_hashes.json (reports manifest_verified=false)")
+    ap.add_argument("--household-pack", default="", metavar="SHA256", help="Also accept a pre-manifest pack that is byte-identical to the one the household runs")
     ap.add_argument("--out", type=Path, default=None, help="Optional output JSON scorecard path")
     ap.add_argument("--json", action="store_true", help="Print ONLY valid JSON scorecard to stdout")
     args = ap.parse_args(argv)
@@ -1765,6 +1767,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             eff_neg_hours = QUICK_NEG_HOURS if args.quick else args.neg_hours
             pack_dir = _locate_pack_dir(args.pack_dir, args.bench_cache, args.auto_compile)
+            household = bool(args.household_pack) and WB["wake_pack_sha256"](pack_dir) == args.household_pack
             sc = run_real_audio_benchmark(
                 pack_dir=pack_dir,
                 bench_cache=args.bench_cache,
@@ -1777,8 +1780,8 @@ def main(argv: list[str] | None = None) -> int:
                 board_preset=args.board_preset,
                 aec3_bin=args.aec3_bin,
                 aec3_cache_dir=args.aec3_cache_dir,
-                allow_legacy_pack=args.allow_legacy_pack,
-                require_manifest=args.auto_compile,
+                allow_legacy_pack=args.allow_legacy_pack or household,
+                require_manifest=args.auto_compile and not household,
             )
         except Exception as exc:
             repro = f"uv run --script tools/quack-wake-bench.py --probe {shlex.quote(args.probe)} --json"

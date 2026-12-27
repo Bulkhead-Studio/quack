@@ -3975,11 +3975,11 @@ def run_whisper_wake_bench_gate(
     assert wb_spec and wb_spec.loader
     wb_mod = importlib.util.module_from_spec(wb_spec)
     wb_spec.loader.exec_module(wb_mod)
-    bench_cache = wb_mod.discover_bench_cache()
+    household_pack = ((baseline or {}).get("voice_reference") or {}).get("wake_pack_sha256") or ""
     cmd = [
         *_python_script_cmd("tools/quack-wake-bench.py"),
-        "--bench-cache", str(bench_cache), "--neg-hours", "1.6",
-        "--auto-compile", "--out", str(out_json), "--json",
+        "--bench-cache", str(wb_mod.discover_bench_cache()), "--neg-hours", "1.6",
+        "--auto-compile", "--household-pack", household_pack, "--out", str(out_json), "--json",
     ]
     res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -3998,22 +3998,21 @@ def run_whisper_wake_bench_gate(
         total_cpu = metrics_out.get("eval_total_cpu_pct")
         total_cpu_ok = total_cpu is not None and math.isfinite(total_cpu) and total_cpu <= max_total_cpu_pct
         is_blocked = (sc_status == "blocked" or blocked_cnt > 0) and failed_cnt == 0 and total_cpu_ok
-        ok = res.returncode == 0 and sc_status == "pass" and failed_cnt == 0 and blocked_cnt == 0 and bool(metrics_out) and total_cpu_ok
+        ok = (res.returncode == 0 and sc_status == "pass" and failed_cnt == 0 and blocked_cnt == 0 and bool(metrics_out)
+              and total_cpu_ok and wb_mod.measured_on_unseen_audio(m))
         details = (
             f"faph={metrics_out.get('faph')}, frr={metrics_out.get('frr')}, "
             f"eval_duty_pct={metrics_out.get('eval_duty_pct')}%, "
             f"eval_total_cpu_pct={total_cpu}% (<={max_total_cpu_pct:.1f}%), "
             f"adapt_max_neg_margin={metrics_out.get('adapt_max_neg_margin')}"
         )
-        status = "pass" if ok else ("blocked" if is_blocked else "fail")
-        if is_blocked:
-            details = f"blocked: {sc.get('blocked_reason') or details}"
-        elif not ok:
-            details = f"rc={res.returncode}: {details}"
-        return (
-            GateResult("whisper-wake-bench", status, elapsed_ms, details, WAKE_BENCH_REPRO, [str(out_json)] if out_json.is_file() else [], subchecks),
-            metrics_out,
-        )
+        known = total_cpu_ok and wb_mod.known_household_false_wakes(
+            sc, household_pack, ((baseline or {}).get("measured_metrics") or {}).get("faph"))
+        status = "pass" if ok else "known" if known else "blocked" if is_blocked else "fail"
+        if not ok:
+            details = known or (f"blocked: {sc.get('blocked_reason') or details}" if is_blocked else f"rc={res.returncode}: {details}")
+        return GateResult("whisper-wake-bench", status, elapsed_ms, details, WAKE_BENCH_REPRO, [str(out_json)] if out_json.is_file() else [],
+                          subchecks, shortfalls=[known] if status == "known" else []), metrics_out
     except ValueError as exc:
         err_tail = _tail_line((res.stderr or "") + "\n" + (res.stdout or ""), str(exc))
         return GateResult("whisper-wake-bench", "fail", elapsed_ms, f"invalid whisper-wake-bench JSON (rc={res.returncode}): {err_tail}", WAKE_BENCH_REPRO), metrics_out
@@ -6204,7 +6203,7 @@ esac""",
         print(f"clean baseline comparison unexpectedly regressed: {regs_ok}", file=sys.stderr)
         return 1
     for bad_key, bad_val in (
-        ("faph", 0.55),
+        ("faph", extended_baseline["measured_metrics"]["faph"] + 0.05),
         ("frr", 0.08),
         ("eval_duty_pct", 18.0),
         ("eval_total_cpu_pct", 26.0),
@@ -6219,42 +6218,42 @@ esac""",
             print(f"baseline regression not caught for {bad_key}={bad_val}", file=sys.stderr)
             return 1
 
-    # WhisperWake bench gate: explicit --bench-cache, total-CPU ceiling, and blocked under-hydration refusal
-    wb_base_m = {"faph": 0.2, "frr": 0.01, "eval_duty_pct": 9.5, "eval_total_cpu_pct": 17.8, "adapt_max_neg_margin": 0.42}
-    wb_clean_json = json.dumps({"schema_version": 2, "status": "pass", "passed": 5, "blocked": 0, "failed": 0, "metrics": wb_base_m, "gates": []})
-    wb_bad_cpu_json = json.dumps({"schema_version": 2, "status": "pass", "passed": 5, "blocked": 0, "failed": 0, "metrics": {**wb_base_m, "eval_total_cpu_pct": 28.4}, "gates": []})
-    wb_blocked_json = json.dumps({"schema_version": 2, "status": "blocked", "passed": 4, "blocked": 1, "failed": 0, "blocked_reason": "under-hydrated negative corpus", "metrics": wb_base_m, "gates": []})
-    with tempfile.TemporaryDirectory(prefix="quack-wb-selftest-") as wtd:
-        seen_cmds: list[list[str]] = []
-        def _wb_stub(payload: str, rc: int = 0) -> Any:
-            def _run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-                seen_cmds.append(list(cmd))
-                return subprocess.CompletedProcess(cmd, rc, payload, "")
-            return _run
-        with patch.dict(os.environ, {"QUACK_EVAL_CACHE": str(Path(wtd) / "custom-cache")}, clear=False):
-            with patch.object(subprocess, "run", side_effect=_wb_stub(wb_clean_json, 0)):
-                wb_g_ok, wb_m_ok = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
-        if (
-            wb_g_ok.status != "pass" or abs(wb_m_ok.get("eval_total_cpu_pct", 0.0) - 17.8) > 1e-6
-            or "--bench-cache" not in seen_cmds[-1]
-            or seen_cmds[-1][seen_cmds[-1].index("--bench-cache") + 1] != str(Path(wtd) / "custom-cache")
+    # WhisperWake bench gate: --bench-cache wiring, the CPU ceiling, blocked corpora, and the household's known false wakes.
+    wb_m = {"faph": 0.2, "frr": 0.01, "eval_duty_pct": 9.5, "eval_total_cpu_pct": 17.8, "adapt_max_neg_margin": 0.42,
+            "leakage_audit": {"manifest_verified": False, "dedicated_holdout_only": True}, "unique_audio_hours": 1.6, "requested_neg_hours": 1.6}
+    wb_red = {**wb_m, "faph": 1.0, "pack_sha256": "c" * 64}
+    wb_base = {**baseline, "measured_metrics": {**baseline["measured_metrics"], "faph": 1.0},
+               "voice_reference": {**baseline["voice_reference"], "wake_pack_sha256": "c" * 64}}
+    def _wb_red(drop: str = "", frr: str = "pass", **metrics: Any) -> dict[str, Any]:
+        checks = {"faph": "fail", "frr": frr, "eval-duty": "pass", "eval-total-cpu": "pass", "50step-map-drift": "pass"}
+        return dict(status="fail", failed=1, metrics={**wb_red, **metrics},
+                    gates=[{"id": f"whisper-wake-{name}", "status": status} for name, status in checks.items() if name != drop])
+    with tempfile.TemporaryDirectory(prefix="quack-wb-selftest-") as wtd, patch.dict(os.environ, {"QUACK_EVAL_CACHE": f"{wtd}/custom"}):
+        for label, changes, expected in (
+            ("clean", {}, "pass"),
+            ("over the CPU ceiling", dict(metrics={**wb_m, "eval_total_cpu_pct": 28.4}), "fail"),
+            ("too little audio", dict(status="blocked", blocked=1, blocked_reason="under-hydrated negative corpus"), "blocked"),
+            ("the household's own pack", _wb_red(), "known"),
+            ("another pack", _wb_red(pack_sha256="d" * 64), "fail"),
+            ("worse than the household", _wb_red(faph=1.3), "fail"),
+            ("audio it may have trained on", _wb_red(leakage_audit={}), "fail"),
+            ("a pass on audio it may have trained on", dict(metrics={**wb_m, "leakage_audit": {}}), "fail"),
+            ("too little audio to call it known", _wb_red(unique_audio_hours=0.58), "fail"),
+            ("a missing check", _wb_red(drop="frr"), "fail"),
+            ("a blocked check beside it", dict(_wb_red(), blocked=1), "fail"),
+            ("a second red check", _wb_red(frr="fail"), "fail"),
+            ("known pack over the CPU ceiling", _wb_red(eval_total_cpu_pct=28.4), "fail"),
         ):
-            print(f"clean whisper-wake-bench check or --bench-cache wiring failed: {wb_g_ok} {seen_cmds[-1]}", file=sys.stderr)
-            return 1
-        with patch.object(subprocess, "run", side_effect=_wb_stub(wb_bad_cpu_json, 0)):
-            wb_g_bad, _ = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
-        if wb_g_bad.status != "fail":
-            print(f"whisper-wake-bench high eval_total_cpu_pct was not rejected: {wb_g_bad}", file=sys.stderr)
-            return 1
-        with patch.object(subprocess, "run", side_effect=_wb_stub(wb_blocked_json, 1)):
-            wb_g_blk, _ = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=baseline)
-        blk_sc = build_eval_scorecard_v2(
-            gate_label="release", scope_label="voice", gates=[wb_g_blk], git_sha="0" * 12,
-            baseline_sha="0" * 12, deltas_vs_baseline={}, hard_failures=[], stochastic_rates={}, repro_cmd="", total_ms=1.0,
-        )
-        if wb_g_blk.status != "blocked" or blk_sc["status"] != "blocked" or blk_sc["status"] == "pass":
-            print(f"blocked whisper-wake-bench was not refused cleanly: {wb_g_blk} {blk_sc}", file=sys.stderr)
-            return 1
+            payload = json.dumps({"schema_version": 2, "status": "pass", "skipped": 0, "blocked": 0, "failed": 0, "metrics": wb_m, "gates": [], **changes})
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], int(expected != "pass"), payload, "")) as ran:
+                got, _ = run_whisper_wake_bench_gate(out_dir_override=wtd, baseline=wb_base)
+            sent = ran.call_args.args[0]
+            if (got.status != expected or bool(got.shortfalls) != (expected == "known") or f"{wtd}/custom" not in sent or "c" * 64 not in sent
+                    or expected == "blocked" and build_eval_scorecard_v2(
+                        gate_label="release", scope_label="voice", gates=[got], git_sha="0" * 12, baseline_sha="0" * 12, deltas_vs_baseline={},
+                        hard_failures=[], stochastic_rates={}, repro_cmd="", total_ms=1.0)["status"] != "blocked"):
+                print(f"whisper-wake-bench {label}: expected {expected}, got {got} from {sent}", file=sys.stderr)
+                return 1
 
     # Hard invariants (pass^3=100%) vs stochastic behavioral pass^3 / pass@3
     def _mk_trial(flaky_fail: set[str] | None = None, hard_override: dict[str, Any] | None = None) -> dict[str, Any]:

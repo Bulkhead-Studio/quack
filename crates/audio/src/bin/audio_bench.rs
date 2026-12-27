@@ -7,11 +7,16 @@
 //! backend is `null`, so a mistyped command never makes a sound. Volume is never changed on
 //! the card (there is no mixer-control code in the crate).
 
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 use audio::virtual_room::db_to_linear;
+#[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 use audio::{
-    Audio, AudioConfig, AudioEvent, Backend, BoardAcousticProfile, CAPTURE_RATE, ChannelPick,
-    Clip, FRAME_SAMPLES, RecorderConfig, SourceId, StreamFormat, VirtualAcousticRoom, cues,
-    erle_db, synth_broadband_jet_16k, synth_speech_band_16k, wav,
+    BoardAcousticProfile, CAPTURE_RATE, FRAME_SAMPLES, VirtualAcousticRoom, erle_db,
+    synth_broadband_jet_16k, synth_speech_band_16k, wav,
+};
+use audio::{
+    Audio, AudioConfig, AudioEvent, Backend, ChannelPick, Clip, RecorderConfig, SourceId,
+    StreamFormat, cues,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, channel};

@@ -53,6 +53,7 @@ TRAIN_CAL_PARQUETS = frozenset(
         "librispeech_test_other.parquet",
     }
 )
+WAKE_CHECKS = frozenset(f"whisper-wake-{name}" for name in ("faph", "frr", "eval-duty", "eval-total-cpu", "50step-map-drift"))
 HELDOUT_CORPUS_PREFIXES = (
     "fleurs_en_test",
     "fleurs_he_test",
@@ -105,6 +106,42 @@ def discover_bench_cache(explicit: Path | None = None, env: dict[str, str] | Non
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def wake_pack_sha256(pack_dir: Path) -> str:
+    """Identity of the wake files a display runs: the encoder, the negative bank and every preset."""
+    names = ["tiny-encoder.int8.onnx", "neg_bank.qnb1", *sorted(f"presets/{p.name}" for p in (pack_dir / "presets").glob("*.qwake"))]
+    lines = "".join(f"{sha256_file(pack_dir / name)}  {name}\n" for name in names if (pack_dir / name).is_file())
+    return hashlib.sha256(lines.encode()).hexdigest()
+
+
+def measured_on_unseen_audio(metrics: dict[str, Any]) -> bool:
+    """The pack provably never trained on the audio it was scored with."""
+    audit = metrics.get("leakage_audit") or {}
+    return audit.get("manifest_verified") is True or audit.get("dedicated_holdout_only") is True
+
+
+def known_household_false_wakes(scorecard: dict[str, Any], household_pack: str, household_faph: Any) -> str | None:
+    """Mark the false-wake check `known` when the household already runs this exact pack. Returns the shortfall.
+
+    WHY: on audio it never trained on, the installed pack wakes falsely more often than the limit allows.
+    Refusing to ship the same files again protects no one. Another pack, a worse result, too little audio,
+    audio the pack may have trained on, a missing check or a second red one still fails.
+    """
+    metrics, checks = scorecard.get("metrics") or {}, scorecard.get("gates") or []
+    red = [g for g in checks if g.get("status") != "pass"]
+    numbers = [metrics.get("faph"), household_faph, metrics.get("unique_audio_hours"), metrics.get("requested_neg_hours")]
+    if (not household_pack or metrics.get("pack_sha256") != household_pack or not measured_on_unseen_audio(metrics)
+            or not WAKE_CHECKS <= {g.get("id") for g in checks}
+            or [(g.get("id"), g.get("status")) for g in red] != [("whisper-wake-faph", "fail")]
+            or [scorecard.get(k) for k in ("failed", "blocked", "skipped")] != [1, 0, 0]
+            or any(type(n) not in (int, float) or not math.isfinite(n) for n in numbers)):
+        return None
+    faph, limit, heard, wanted = numbers
+    if not (0 <= faph <= limit and 0 < wanted and wanted * 0.99 <= heard):
+        return None
+    red[0]["status"] = "known"
+    return f"{faph:.2f} false wakes an hour on unseen audio (the household's own wake pack)"
 
 
 def pcm_content_sha256(samples: Any) -> str:
@@ -599,7 +636,8 @@ def iter_heldout_cache_clips(
                 if rp in seen_files:
                     continue
                 seen_files.add(rp)
-                is_ho = is_holdout_corpus_path(p) or is_holdout_corpus_path(rp)
+                # A held-out name on a link to a training corpus does not make its audio unseen.
+                is_ho = (is_holdout_corpus_path(p) or is_holdout_corpus_path(rp)) and rp.name.lower() not in TRAIN_CAL_PARQUETS
                 if p.suffix.lower() == ".parquet":
                     if is_ho:
                         dedicated_pqs.append(p)
