@@ -1078,7 +1078,7 @@ def run_real_audio_benchmark(
     train_cal_hashes, manifest_verified, manifest_status = WB["load_train_cal_pcm_manifest"](
         pack_dir, allow_legacy_pack=allow_legacy_pack, require_manifest=require_manifest
     )
-    only = None if manifest_verified else unseen_corpora
+    only = unseen_corpora  # Set for the household's own pack, whatever manifest someone adds to it later.
     board_profile = load_board_acoustic_profile(
         board=board, profile_path=board_profile_path, preset=board_preset
     )

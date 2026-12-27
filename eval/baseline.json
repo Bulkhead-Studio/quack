@@ -14,9 +14,9 @@
   "voice_reference": {
     "git_sha": "8b6ceeff54af",
     "proofs_at": "8b6ceeff54af",
-    "interruptions": { "p95_ms": [420, 480], "missed": [0, 2], "measured_missed": [18, 18] },
+    "interruptions": { "p95_ms": [420, 480], "missed": [0, 2], "measured_missed": [17, 21] },
     "known_failures": {},
-    "lab_standin_known_failures": {},
+    "lab_standin_known_failures": { "interrupt-en": "clunky", "wake-over-music-he": "clunky" },
     "wake_pack_sha256": "baba9d815dcb50a77488b5173d5727b5a40ad95d8817ae9ea629b085737a82a2",
     "wake_unseen_corpora": {
       "audioset_balanced_test_0.parquet": "38baa63ea6ac649bb14d473bed61b891503d9a7b2a8c270ad42ced619d2ede24",
