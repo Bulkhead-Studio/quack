@@ -10,6 +10,12 @@ use quack_agent::voice::room::Admission;
 
 use super::*;
 
+#[path = "household_replay_evening.rs"]
+mod evening;
+use evening::{
+    configure_household_locale, drain_non_empty_captions, household_session, wait_until,
+};
+
 const DEADLINE: Duration = Duration::from_secs(4);
 const MIXER_CHUNK_FRAMES: usize = 960;
 
@@ -786,54 +792,6 @@ enum PostSoundEndpoint {
     LocalVad,
     ServerEosNoTranscript,
     ServerEosBlankTranscript,
-}
-
-fn household_session(barge_in_aware: bool) -> Arc<ScriptedResultVoiceSession> {
-    let mut session = ScriptedResultVoiceSession::new();
-    session.requires_transcript = true;
-    session.absorbs_subturn = true;
-    if barge_in_aware {
-        session = session
-            .with_explicit_barge_in_interrupt()
-            .with_drops_aborted_internally();
-    }
-    session.push_ok(VoiceEvent::SessionReady);
-    Arc::new(session)
-}
-
-fn configure_household_locale(controller: &QuackApplianceController) {
-    controller.runtime().ctx.set_locale(LocaleConfig {
-        ui_language: "en".into(),
-        spoken_languages: vec!["en".into(), "he".into(), "ru".into()],
-        follow_spoken_language: true,
-    });
-}
-
-fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    pred()
-}
-
-fn drain_non_empty_captions(ui_rx: &std::sync::mpsc::Receiver<UiCommand>) -> Vec<String> {
-    let mut captions = Vec::new();
-    while let Ok(cmd) = ui_rx.try_recv() {
-        if let UiCommand::Dialogue { update, .. } = cmd {
-            match update {
-                DialogueUpdate::Answer(text) if !text.trim().is_empty() => captions.push(text),
-                DialogueUpdate::Complete { answer, .. } if !answer.trim().is_empty() => {
-                    captions.push(answer);
-                }
-                _ => {}
-            }
-        }
-    }
-    captions
 }
 
 #[test]

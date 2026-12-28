@@ -135,6 +135,10 @@ pub(crate) struct ListeningAudioGate {
     pub(crate) state: ListeningGateState,
     qturn_holds_used: u8,
     active_turn_probe_seq: Option<u64>,
+    /// True only while the current post-speech/active utterance has accumulated fresh local
+    /// sustained speech (`>= POST_SPEECH_CONFIRM_MS` or explicit local confirmation). Cleared
+    /// upon entering `PostSpeechGated` so a later short transient cannot inherit confirmation.
+    fresh_confirmed_speech: bool,
 }
 
 impl Default for ListeningAudioGate {
@@ -155,6 +159,7 @@ impl ListeningAudioGate {
             },
             qturn_holds_used: 0,
             active_turn_probe_seq: None,
+            fresh_confirmed_speech: false,
         }
     }
 
@@ -182,6 +187,25 @@ impl ListeningAudioGate {
 
     pub(crate) fn is_speech_seen(&self) -> bool {
         !matches!(self.state, ListeningGateState::PreSpeechBuffering { .. })
+    }
+
+    /// True only when local neural VAD has confirmed sustained human speech (`>= 120 ms` in
+    /// initial listening or confirmed follow-up speech), excluding silence, `< 120 ms` clinks,
+    /// and uncorroborated server-only activity notices.
+    pub(crate) fn is_locally_confirmed(&self) -> bool {
+        match &self.state {
+            ListeningGateState::SpeechConfirmed { locally_confirmed, .. }
+            | ListeningGateState::PauseHold { locally_confirmed, .. }
+            | ListeningGateState::PostSpeechGated { locally_confirmed, .. } => *locally_confirmed,
+            _ => false,
+        }
+    }
+
+    /// True only when the utterance that just reached EOS accumulated fresh local confirmation
+    /// (`>= POST_SPEECH_CONFIRM_MS`), preventing a short transient after an earlier utterance
+    /// from renewing `LocalEosIdleGrace`.
+    pub(crate) fn is_freshly_locally_confirmed(&self) -> bool {
+        self.fresh_confirmed_speech && self.is_locally_confirmed()
     }
 
     #[cfg(test)]
@@ -298,6 +322,9 @@ impl ListeningAudioGate {
     }
 
     pub(crate) fn mark_speech_seen(&mut self, locally_confirmed: bool) -> Vec<CaptureFrame> {
+        if locally_confirmed {
+            self.fresh_confirmed_speech = true;
+        }
         match &mut self.state {
             ListeningGateState::PreSpeechBuffering {
                 preroll,
@@ -505,6 +532,7 @@ impl ListeningAudioGate {
                         wake,
                         noise_floor_dbfs,
                     );
+                    self.fresh_confirmed_speech = true;
                     self.state = ListeningGateState::SpeechConfirmed {
                         trailing_nonspeech: 0,
                         unambiguous_noise_frames: 0,
@@ -534,6 +562,7 @@ impl ListeningAudioGate {
                 rearm_preroll,
             } => {
                 if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
+                    self.fresh_confirmed_speech = true;
                     self.state = ListeningGateState::SpeechConfirmed {
                         trailing_nonspeech: 0,
                         unambiguous_noise_frames: 0,
@@ -567,7 +596,10 @@ impl ListeningAudioGate {
                 unambiguous_noise_frames,
                 locally_confirmed,
             } => {
-                *locally_confirmed |= update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS;
+                if update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS {
+                    *locally_confirmed = true;
+                    self.fresh_confirmed_speech = true;
+                }
                 if update.sustained_speech_ms > 0 {
                     *trailing_nonspeech = 0;
                     *unambiguous_noise_frames = 0;
@@ -601,6 +633,7 @@ impl ListeningAudioGate {
                     cng_state = 0x51a7_c0de_2026_u64;
                 }
                 let faded = Self::comfort_noise_frame_like(frame, &mut cng_state, true);
+                self.fresh_confirmed_speech = false;
                 self.state = ListeningGateState::PostSpeechGated {
                     lookback,
                     cng_state,
@@ -664,8 +697,9 @@ impl ListeningAudioGate {
                 if update.sustained_speech_ms > 0 {
                     let mut flushed: Vec<CaptureFrame> = lookback.drain(..).collect();
                     Self::apply_edge_fade_in(&mut flushed);
-                    let confirmed =
-                        *locally_confirmed || update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS;
+                    let fresh_now = update.sustained_speech_ms >= POST_SPEECH_CONFIRM_MS;
+                    self.fresh_confirmed_speech = fresh_now;
+                    let confirmed = *locally_confirmed || fresh_now;
                     self.state = ListeningGateState::SpeechConfirmed {
                         trailing_nonspeech: 0,
                         unambiguous_noise_frames: 0,

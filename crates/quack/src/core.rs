@@ -33,6 +33,13 @@ use crate::settings::{Settings, WakeSensitivity};
 use crate::timers::{TimerView, Timers, now_unix};
 use crate::volume::{Volume, VolumeRequest};
 
+#[path = "core_voice_guards.rs"]
+mod voice_guards;
+use voice_guards::{
+    CoreAlarmBackend, LocalEosIdleGrace, SilentAckBargeInGuard, alarm_to_summary,
+    barge_in_preroll_start_index, build_wake_detected_event, voice_start_error_notice,
+};
+
 /// Unified MixBus voice/ringing attenuation applied to every `AudioRail::Media` stream
 /// (~`-22 dB`: 0.08 linear) so YouTube Music, Spotify, AirPlay, YouTube video, Ambient, and WPE
 /// audio all hush consistently beneath voice conversations, proactive TTS, and ringing timers.
@@ -830,7 +837,7 @@ const BARS: usize = 72;
 /// Digital silence frames (8 x 20 ms = 160 ms) prepended on local `Speaking` barge-in before
 /// replaying `speaking_barge_in_preroll`, giving Gemini Live's server-side VAD a clean
 /// silence-to-speech onset edge after an active `Speaking` uplink hold.
-const SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES: usize = 8;
+pub(crate) const SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES: usize = 8;
 
 /// Primary inactivity period before returning a non-home page with NO active media playing
 /// (e.g. paused YouTube, YouTube browse, Sounds, Weather, Settings) back to `home`.
@@ -1219,102 +1226,14 @@ pub struct Core {
     /// VAD noise-floor adaptation while AEC3's residual echo suppressor (+ 500 ms reverb tail)
     /// is actively attenuating room noise (including right after the wake chime).
     last_playback_active_at: Option<Instant>,
+    silent_ack_guard: SilentAckBargeInGuard,
+    local_eos_grace: LocalEosIdleGrace,
     sunrise_dismissed: bool,
     sunrise_activity_seq: u64,
     sunrise_last_pct: Option<u8>,
     // Capture provider and playback session epoch with the fade so natural playlist track
     // advancement finishes the fade, while a source switch or explicit restart resets gain.
     music_sleep_fade_start: Option<(Instant, (Option<String>, u64))>,
-}
-
-/// Pick the starting frame in `speaking_barge_in_preroll` to replay on local barge-in:
-/// walk backward from the triggering speech frame, bridging short intra-phrase pauses up to
-/// 120 ms (6 frames, e.g. `"Stop the [pause] music"`), stop at any wider non-speech gap so
-/// earlier residual TTS echo blips are trimmed off, and back up 80 ms (4 frames) for consonant onset.
-fn barge_in_preroll_start_index(preroll: &VecDeque<(CaptureFrame, bool)>) -> usize {
-    let voiced = phrase_frames(preroll.iter().map(|(_, speech)| *speech));
-    let keep = if voiced == 0 { 20 } else { voiced + 4 };
-    preroll.len().saturating_sub(keep)
-}
-
-fn alarm_to_summary(a: &Alarm) -> quack_agent::AlarmSummary {
-    quack_agent::AlarmSummary {
-        id: a.id,
-        hour: a.hour,
-        minute: a.minute,
-        days: a.days,
-        on: a.on,
-        label: a.label.clone(),
-        sunrise_mins: a.sunrise_mins,
-        tone: a.tone.clone(),
-    }
-}
-
-struct CoreAlarmBackend {
-    core_tx: ChanSender<CoreEvent>,
-}
-
-impl CoreAlarmBackend {
-    fn invoke(&self, op: AlarmToolOp) -> Result<AlarmToolResp, String> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.core_tx
-            .send(CoreEvent::AlarmTool(op, tx))
-            .map_err(|_| "alarm core unavailable".to_string())?;
-        rx.recv()
-            .map_err(|_| "alarm core request cancelled".to_string())?
-    }
-}
-
-impl quack_agent::AlarmToolBackend for CoreAlarmBackend {
-    fn list_alarms(&self) -> Vec<quack_agent::AlarmSummary> {
-        match self.invoke(AlarmToolOp::List) {
-            Ok(AlarmToolResp::List(items)) => items,
-            _ => Vec::new(),
-        }
-    }
-
-    fn set_alarm(
-        &self,
-        hour: u8,
-        minute: u8,
-        days: u8,
-        label: Option<String>,
-        sunrise_mins: u8,
-        tone: Option<String>,
-    ) -> Result<quack_agent::AlarmSummary, String> {
-        match self.invoke(AlarmToolOp::Set {
-            hour,
-            minute,
-            days,
-            label,
-            sunrise_mins,
-            tone,
-        })? {
-            AlarmToolResp::One(a) => Ok(a),
-            AlarmToolResp::List(_) => Err("unexpected alarm response".into()),
-        }
-    }
-
-    fn toggle_alarm(
-        &self,
-        target: quack_agent::AlarmTarget,
-        enabled: Option<bool>,
-    ) -> Result<quack_agent::AlarmSummary, String> {
-        match self.invoke(AlarmToolOp::Toggle {
-            target,
-            enabled,
-        })? {
-            AlarmToolResp::One(a) => Ok(a),
-            AlarmToolResp::List(_) => Err("unexpected alarm response".into()),
-        }
-    }
-
-    fn cancel_alarm(&self, target: quack_agent::AlarmTarget) -> Result<quack_agent::AlarmSummary, String> {
-        match self.invoke(AlarmToolOp::Cancel { target })? {
-            AlarmToolResp::One(a) => Ok(a),
-            AlarmToolResp::List(_) => Err("unexpected alarm response".into()),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1477,6 +1396,8 @@ impl Core {
             thinking_render_started_at: None,
             barge_in_vad_epoch: 0,
             last_playback_active_at: None,
+            silent_ack_guard: SilentAckBargeInGuard::default(),
+            local_eos_grace: LocalEosIdleGrace::default(),
             sunrise_dismissed: false,
             sunrise_activity_seq: 0,
             sunrise_last_pct: None,
@@ -1541,7 +1462,7 @@ impl Core {
             }
         }
         self.shutdown();
-        self.summary
+        std::mem::take(&mut self.summary)
     }
 
     pub fn handle(&mut self, ev: CoreEvent) {
@@ -1783,6 +1704,8 @@ impl Core {
                     self.wedged_resume_retried = false;
                     self.wedged_retry_audio.clear();
                     self.mic_pause_started_at = None;
+                    self.silent_ack_guard.clear();
+                    self.local_eos_grace.clear();
                     self.vad.reset();
                     self.listening_gate.reset();
                     self.wave.clear();
@@ -1812,6 +1735,8 @@ impl Core {
                     self.wedged_resume_retried = false;
                     self.wedged_retry_audio.clear();
                     self.mic_pause_started_at = None;
+                    self.silent_ack_guard.clear();
+                    self.local_eos_grace.clear();
                     if self.duplex.on_speaking(Instant::now(), self.cfg.aec_enabled) {
                         self.vad.reset();
                         self.listening_gate.reset();
@@ -1903,6 +1828,8 @@ impl Core {
                 self.barge_in_vad_epoch = 0;
                 if self.quack_voice.is_some() {
                     self.mic_pause_started_at = None;
+                    self.silent_ack_guard.clear();
+                    self.local_eos_grace.clear();
                     if let Some(source) = self.duplex.on_interrupted(Instant::now()) {
                         self.d.player.stop(source);
                         self.quack.runtime().ctx.sounds.stop_audio();
@@ -2326,7 +2253,7 @@ impl Core {
             ev.adapt_pos = Some(snap.adapt_pos);
             ev.adapt_fp = Some(snap.adapt_fp);
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
-            this.quack.runtime().ctx.wake_telemetry.push(ev);
+            this.quack.push_wake_telemetry_async(ev);
         };
         if completed_turns > 0 {
             // Once a multi-turn session completes at least one confirmed addressed turn, ALWAYS
@@ -2414,6 +2341,8 @@ impl Core {
     fn go_idle(&mut self) {
         self.mic_pause_started_at = None;
         self.thinking_started_at = None;
+        self.silent_ack_guard.clear();
+        self.local_eos_grace.clear();
         self.wedged_resume_retried = false;
         self.pcm24k_dropout_retried = false;
         self.wedged_retry_audio.clear();
@@ -2462,6 +2391,7 @@ impl Core {
             self.last_wake_mode,
         ) {
             Ok(handle) => {
+                handle.enable_silent_ack_local_vad_gate();
                 let replayed = handle.push_recovery_replay(&replay);
                 self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
                 self.quack_voice = Some(handle);
@@ -2757,6 +2687,19 @@ impl Core {
         wake_language_hint: Option<String>,
         detection: Option<DetectedWake<'_>>,
     ) {
+        if let Some(rejection) =
+            self.start_conversation_returning_rejection(trigger, wake_language_hint, detection)
+        {
+            self.quack.push_wake_telemetry_async(rejection);
+        }
+    }
+
+    fn start_conversation_returning_rejection(
+        &mut self,
+        trigger: VoiceTrigger,
+        wake_language_hint: Option<String>,
+        detection: Option<DetectedWake<'_>>,
+    ) -> Option<quack_agent::trace::WakeTelemetryEvent> {
         let tracker = Arc::clone(&self.quack.runtime().ctx.wake_arbitration);
         if trigger == VoiceTrigger::Wake {
             let fl = Arc::clone(&self.quack.runtime().ctx.family_link);
@@ -2787,8 +2730,7 @@ impl Core {
                 log::info!(event = "peer_wake_yielded", trigger = trigger.name(); "same-home display won wake arbitration");
                 let mut event = quack_agent::trace::WakeTelemetryEvent::new("peer_wake_yielded");
                 event.wake_mode = Some(trigger.name().to_owned());
-                self.quack.runtime().ctx.wake_telemetry.push(event);
-                return;
+                return Some(event);
             }
         }
         let admission = if trigger == VoiceTrigger::Talk {
@@ -2800,10 +2742,10 @@ impl Core {
             log::info!(event = "voice_claim_suppressed", trigger = trigger.name(); "paired device owns this voice turn");
             let mut event = quack_agent::trace::WakeTelemetryEvent::new("voice_claim_suppressed");
             event.wake_mode = Some(trigger.name().to_owned());
-            self.quack.runtime().ctx.wake_telemetry.push(event);
-            return;
+            return Some(event);
         };
         self.start_admitted_conversation(admission, trigger, wake_language_hint, detection);
+        None
     }
 
     fn start_admitted_conversation(
@@ -2899,9 +2841,12 @@ impl Core {
             self.last_wake_mode,
         ) {
             Ok(handle) => {
+                handle.enable_silent_ack_local_vad_gate();
                 self.barge_in_vad_epoch = handle.current_barge_in_vad_epoch();
                 self.quack_voice = Some(handle);
                 self.mic_pause_started_at = None;
+                self.silent_ack_guard.clear();
+                self.local_eos_grace.clear();
                 self.duplex
                     .start_listening_for(Instant::now(), trigger == VoiceTrigger::Wake);
                 self.reset_vad_for_listening();
@@ -3170,20 +3115,19 @@ impl Core {
         );
         self.d.player.stop(sid);
         self.quack.runtime().ctx.sounds.stop_audio();
-        let _ = self
-            .quack
-            .runtime()
-            .ctx
-            .traces
-            .record_sound_pack_local_vad_barge_in();
         self.quack.mark_ui_dirty();
         self.mic_pause_started_at = None;
+        self.silent_ack_guard.clear();
+        self.local_eos_grace.clear();
         self.vad.reset();
         self.listening_gate.reset();
         self.set_mic_stream();
         self.wave.clear();
         self.set_phase(Phase::Listening);
         let _ = self.listening_gate.mark_speech_seen(true);
+        // Switch to listening before recording trace persistence, and run inside the shared
+        // Tokio runtime so JSONL fsync never stalls the Core event loop.
+        let _ = self.quack.record_sound_pack_local_vad_barge_in_async();
     }
 
     fn on_wake(&mut self, d: wakeword::Detection) {
@@ -3285,26 +3229,11 @@ impl Core {
             .len();
         let wake_language_hint =
             effective_wake_language_hint(&d.id, d.language_hint.as_deref(), spoken_languages_count);
-        {
-            let snap = crate::wake_thread::wake_telemetry_snapshot();
-            let mut ev = quack_agent::trace::WakeTelemetryEvent::new("wake_detected");
-            ev.wake_engine = Some(d.engine.as_str().to_string());
-            ev.wake_phrase_id = Some(safe_id.to_string());
-            ev.wake_mode = Some(if matches!(self.phase, Phase::Home | Phase::Offline | Phase::Error) {
-                "wake".to_string()
-            } else {
-                "stream".to_string()
-            });
-            ev.score = Some(d.score);
-            ev.threshold = Some(d.threshold);
-            ev.adapt_pos = Some(snap.adapt_pos);
-            ev.adapt_fp = Some(snap.adapt_fp);
-            ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
-            self.quack.runtime().ctx.wake_telemetry.push(ev);
-        }
+        let wake_telemetry_ev = build_wake_detected_event(&d, safe_id, self.phase);
+        let mut wake_rejection_ev = None;
         match self.phase {
             Phase::Home | Phase::Offline | Phase::Error | Phase::Ringing => {
-                self.start_conversation(
+                wake_rejection_ev = self.start_conversation_returning_rejection(
                     VoiceTrigger::Wake,
                     wake_language_hint,
                     Some(DetectedWake::Model(&d)),
@@ -3331,7 +3260,7 @@ impl Core {
                         self.cue("wake");
                     }
                 } else {
-                    self.start_conversation(
+                    wake_rejection_ev = self.start_conversation_returning_rejection(
                         VoiceTrigger::Wake,
                         wake_language_hint,
                         Some(DetectedWake::Model(&d)),
@@ -3371,6 +3300,7 @@ impl Core {
                     self.mic_idle();
                     self.d.mic.request_reset();
                 }
+                self.quack.push_wake_telemetry_async(wake_telemetry_ev);
                 return;
             }
             Phase::Speaking if quack_wake_barge_in_allowed(self.phase, true) => {
@@ -3389,6 +3319,7 @@ impl Core {
                                 self.d.mic.set(MicMode::Off);
                             }
                         }
+                        self.quack.push_wake_telemetry_async(wake_telemetry_ev);
                         return;
                     }
                     // In-session wake-word barge-in: flush speaker/sound immediately and resume
@@ -3414,7 +3345,7 @@ impl Core {
                         self.cue("wake");
                     }
                 } else {
-                    self.start_conversation(
+                    wake_rejection_ev = self.start_conversation_returning_rejection(
                         VoiceTrigger::Wake,
                         wake_language_hint,
                         Some(DetectedWake::Model(&d)),
@@ -3431,6 +3362,11 @@ impl Core {
         if self.phase != Phase::Listening && !keep_aec_stream {
             self.mic_idle();
             self.d.mic.request_reset();
+        }
+        // Switch to listening before recording wake telemetry, preserving detection -> rejection order.
+        self.quack.push_wake_telemetry_async(wake_telemetry_ev);
+        if let Some(rejection) = wake_rejection_ev {
+            self.quack.push_wake_telemetry_async(rejection);
         }
     }
 
@@ -3583,6 +3519,7 @@ impl Core {
                 && !voice_audible
                 && (self.cfg.aec_enabled || !self.quack.game_audio_active())
             {
+                self.local_eos_grace.push_listening_frame(&f.samples);
                 if self.followup_preroll.len() >= FOLLOWUP_RING_FRAMES {
                     self.followup_preroll.pop_front();
                 }
@@ -3617,6 +3554,7 @@ impl Core {
                 // while `ListeningAudioGate` is closed.
                 self.listening_gate.push_wake_preroll(&f);
             } else {
+                self.local_eos_grace.push_listening_frame(&f.samples);
                 // Always feed neural VAD during live `Phase::Listening` so wake/barge-in dead-air
                 // retract, follow-up extension, and bidirectional `ListeningAudioGate` run
                 // deterministically.
@@ -3650,12 +3588,20 @@ impl Core {
                         let seq = self.next_turn_probe_seq;
                         self.listening_gate.arm_turn_probe_seq(seq);
                         self.d.mic.request_turn_probe(seq);
+                        if self.listening_gate.is_freshly_locally_confirmed() {
+                            self.local_eos_grace.arm_if_confirmed(
+                                self.duplex.epoch(), now, self.duplex.listen_deadline(),
+                                self.duplex.is_media_origin_followup(), &mut self.vad,
+                            );
+                        }
                     } else if trailing == Some(0)
                         && prev_trailing.is_some_and(|n| n >= LOCAL_VAD_EOS_UNVOICED_FRAMES)
                     {
                         self.listening_gate.clear_turn_probe_seq();
                         self.d.mic.cancel_turn_probe();
                         handle.clear_local_vad_eos();
+                        self.local_eos_grace
+                            .on_speech_resumed(self.duplex.is_listen_expired(now));
                     }
                 }
                 match gate_out {
@@ -3690,6 +3636,12 @@ impl Core {
                                 handle.push_capture_frame(cng, true);
                             }
                         }
+                        if self.listening_gate.is_freshly_locally_confirmed() {
+                            self.local_eos_grace.arm_if_confirmed(
+                                self.duplex.epoch(), now, self.duplex.listen_deadline(),
+                                self.duplex.is_media_origin_followup(), &mut self.vad,
+                            );
+                        }
                     }
                 }
                 if self.listening_gate.take_local_commit_boundary()
@@ -3701,9 +3653,40 @@ impl Core {
         } else if !wake_preroll
             && let Some(handle) = self.quack_voice.as_ref()
         {
-            // Keep non-preroll Thinking/Speaking frames eligible when AEC3 streams so an early
-            // ordinary tool call before InputTranscriptComplete stays inside capture.
-            handle.push_capture_frame(&f, true);
+            if self.phase == Phase::Thinking && handle.is_silent_ack_closing() {
+                let media_active = aec_playback_active || self.external_media_playing();
+                if let Some((update, replay_frames)) = self.silent_ack_guard.evaluate(
+                    &mut self.vad,
+                    &f,
+                    media_active,
+                    self.d.mic.ambient_noise_floor_dbfs(),
+                ) && handle.try_claim_silent_ack_local_barge_in(&self.quack, &replay_frames)
+                {
+                    self.local_eos_grace.clear();
+                    self.duplex.on_interrupted(now);
+                    self.mic_pause_started_at = None;
+                    self.vad.reset();
+                    self.listening_gate.reset();
+                    self.clear_followup_preroll();
+                    self.wave.clear();
+                    self.set_mic_stream();
+                    self.set_phase(Phase::Listening);
+                    let _ = self.listening_gate.mark_speech_seen(true);
+                    log::info!(
+                        event = "quack_local_barge_in_silent_ack",
+                        detector = self.vad.detector(),
+                        media_active = media_active,
+                        peak_prob = update.peak_prob as f64,
+                        sustained_ms = update.sustained_speech_ms as u64,
+                        preroll_frames = replay_frames.len() as u64;
+                        "Local neural VAD confirmed user speech during silent-ack close window; keeping session open"
+                    );
+                    return;
+                }
+            } else {
+                self.silent_ack_guard.disarm_if_needed(&mut self.vad);
+                handle.push_capture_frame(&f, true);
+            }
         }
         if !quack_bg_stream {
             if self.wave.len() == BARS / 2 {
@@ -4169,6 +4152,8 @@ impl Core {
 
     fn resume_quack_listening_from(&mut self, opened_at: Instant, media_origin: bool) {
         self.mic_pause_started_at = None;
+        self.silent_ack_guard.clear();
+        self.local_eos_grace.clear();
         self.wedged_retry_audio.clear();
         self.duplex.resume_followup(opened_at, media_origin);
         self.reset_vad_for_listening();
@@ -4980,7 +4965,7 @@ impl Core {
                 ev.adapt_pos = Some(snap.adapt_pos);
                 ev.adapt_fp = Some(snap.adapt_fp);
                 ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
-                self.quack.runtime().ctx.wake_telemetry.push(ev);
+                self.quack.push_wake_telemetry_async(ev);
                 log::info!(
                     target: "quack::wake",
                     event = "wake_rollup",
@@ -5112,7 +5097,17 @@ impl Core {
         if self.phase == Phase::Listening && self.quack.game_audio_active() {
             self.duplex.on_game_audio(now);
         }
-        if self.phase == Phase::Listening && self.duplex.is_listen_expired(now) {
+        if self.phase == Phase::Listening
+            && self.duplex.is_listen_expired(now)
+            && !self.local_eos_grace.should_defer_expiry(
+                self.duplex.epoch(),
+                now,
+                self.duplex.is_wake_no_speech_expired(now)
+                    || self.duplex.is_barge_in_no_speech_expired(now),
+                self.listening_gate.is_locally_confirmed(),
+                self.duplex.is_media_origin_followup(),
+            )
+        {
             let mut dead_air_retract = false;
             let speech_seen_without_reply = if self.duplex.is_wake_no_speech_expired(now) {
                 log::info!(
@@ -5506,24 +5501,18 @@ fn quack_wake_barge_in_allowed(phase: Phase, quack_mode: bool) -> bool {
     quack_mode && phase == Phase::Speaking
 }
 
-/// Short, calm on-screen notice when a live voice turn cannot start due to a missing provider key.
-fn voice_start_error_notice(err: &str) -> Option<String> {
-    if !err.contains("missing voice API key") {
-        return None;
+impl Drop for Core {
+    fn drop(&mut self) {
+        if let Some(handle) = self.quack_voice.take() {
+            handle.cancel(&self.quack);
+        }
+        self.quack.flush_telemetry_sync();
     }
-    let (article, provider) = if err.contains("'openai'") || err.contains("OPENAI_API_KEY") {
-        ("an", "OpenAI")
-    } else if err.contains("'anthropic'") || err.contains("ANTHROPIC_API_KEY") {
-        ("an", "Anthropic")
-    } else if err.contains("'openrouter'") || err.contains("OPENROUTER_API_KEY") {
-        ("an", "OpenRouter")
-    } else {
-        ("a", "Gemini")
-    };
-    Some(format!(
-        "Voice needs {article} {provider} API key — add it in Phone Companion."
-    ))
 }
+
+#[cfg(all(test, feature = "qa"))]
+#[path = "core_evening_regressions.rs"]
+mod evening_regressions;
 
 #[cfg(test)]
 mod tests {

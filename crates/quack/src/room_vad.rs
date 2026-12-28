@@ -635,6 +635,44 @@ impl RoomVad {
     pub fn seed_noise_floor_dbfs(&mut self, db: f32) {
         self.base.seed_noise_floor_dbfs(db)
     }
+
+    /// One-shot recurrent Silero check over a recently buffered listening burst (`16 kHz` PCM)
+    /// when local endpointing fires near `listen_deadline`. Fails closed when Silero is absent or
+    /// fails prediction so Earshot music false-positives cannot earn extra grace. Admits short
+    /// crisp commands (`>= 128 ms` at `MIN_CONFIDENCE = 0.90`) on initial listening and sustained
+    /// speech (`>= FOLLOWUP_SPEECH_CONFIRM_MS` at `SUPPORT_CONFIDENCE = 0.62`) across all modes.
+    pub fn verify_speech_burst(&mut self, samples: &[i16], strict_media: bool) -> bool {
+        let Some(stream) = self.stream.as_mut() else {
+            return false;
+        };
+        if samples.len() < WINDOW {
+            return false;
+        }
+        let floor = (self.base.noise_floor_dbfs() + FOLLOWUP_MARGIN_DB).max(FOLLOWUP_FLOOR_DBFS);
+        let min_sustained_ms = crate::duplex::FOLLOWUP_SPEECH_CONFIRM_MS;
+        const SHORT_HIGH_CONF_MS: u32 = 4 * WINDOW_MS;
+        stream.reset();
+        let mut sustained = Evidence::default();
+        let mut high_conf = Evidence::default();
+        let mut confirmed = false;
+        for chunk in samples.chunks_exact(WINDOW) {
+            let arr: &[i16; WINDOW] = chunk.try_into().unwrap();
+            let Some(prob) = stream.model.predict(arr) else {
+                stream.reset();
+                return false;
+            };
+            let rms = Level::of(chunk).rms_dbfs;
+            let sustained_hit = sustained.observe_mode(prob, rms, floor, min_sustained_ms, true);
+            let high_conf_hit =
+                !strict_media && high_conf.observe_mode(prob, rms, floor, SHORT_HIGH_CONF_MS, false);
+            if sustained_hit || high_conf_hit {
+                confirmed = true;
+                break;
+            }
+        }
+        stream.reset();
+        confirmed
+    }
 }
 
 #[cfg(test)]

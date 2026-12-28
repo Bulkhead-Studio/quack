@@ -79,6 +79,7 @@ mod presence_ui;
 mod qa;
 mod recording;
 mod startup;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 mod ui_sync;
@@ -258,6 +259,7 @@ pub struct QuackApplianceController {
     game_audio_active: AtomicBool,
     voice_in_conversation: AtomicBool,
     live_turns: Arc<Mutex<usize>>,
+    active_voice_tasks: Mutex<Vec<telemetry::ActiveVoiceTask>>,
     voice_tool_pill: Arc<Mutex<Option<VoiceToolPillState>>>,
     camera: Option<CameraPrivacyMonitor>,
     voice_sound_boundary: Arc<AtomicU64>,
@@ -753,6 +755,7 @@ impl QuackApplianceController {
             game_audio_active: AtomicBool::new(false),
             voice_in_conversation: AtomicBool::new(false),
             live_turns: Arc::new(Mutex::new(0)),
+            active_voice_tasks: Mutex::new(Vec::new()),
             voice_tool_pill: Arc::new(Mutex::new(None)),
             voice_sound_boundary: Arc::new(AtomicU64::new(0)),
             dial: Arc::new(Mutex::new(None)),
@@ -2473,24 +2476,6 @@ impl QuackApplianceController {
 
     pub fn take_companion_avahi(&self) -> Option<crate::companion_ui::AvahiPublisher> {
         self.companion_avahi.lock().unwrap().take()
-    }
-
-}
-
-impl Drop for QuackApplianceController {
-    fn drop(&mut self) {
-        self.detach_home_state_ws();
-        self.stop_mcp_http();
-        if let Some(lounge) = self.youtube_lounge.lock().unwrap().take() {
-            lounge.shutdown();
-        }
-        if let Some(player) = self.youtube_player.lock().unwrap().take() {
-            player.shutdown();
-        }
-        if let Some(handle) = self.family_link_sync_task.lock().unwrap().take() {
-            handle.abort();
-        }
-        self.spotify.lock().unwrap().take();
     }
 }
 
