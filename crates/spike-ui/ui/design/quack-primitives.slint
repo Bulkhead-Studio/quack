@@ -145,7 +145,8 @@ export component QuackPhotoCard inherits Rectangle {
         easing: cubic-bezier(0.2, 0.9, 0.3, 1.0);
     }
 
-    if root.has-image: Image {
+    Image {
+        visible: root.has-image;
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -159,38 +160,32 @@ export component QuackPhotoCard inherits Rectangle {
         opacity: root.image-opacity;
     }
 
-    // Built-in 68% smooth bottom gradient scrim (brand/tokens.json scrims.photo_bottom).
-    if root.show-scrim && !root.cinema-vignette: Rectangle {
+    // Built-in 68% smooth bottom gradient scrim or top/bottom cinema vignette (brand/tokens.json).
+    Rectangle {
+        visible: root.show-scrim;
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
-        background: @linear-gradient(
-            180deg,
-            Theme.photo-scrim-clear 0%,
-            Theme.photo-scrim-clear 32%,
-            Theme.photo-scrim-18 42%,
-            Theme.photo-scrim-62 56%,
-            Theme.photo-scrim-84 74%,
-            Theme.photo-scrim-92 100%
-        );
-    }
-
-    // Optional light-center top/bottom cinema vignette (brand/tokens.json scrims.cinema_vignette).
-    if root.show-scrim && root.cinema-vignette: Rectangle {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
-        background: @linear-gradient(
-            180deg,
-            Theme.cinema-scrim-top 0%,
-            Theme.cinema-scrim-top-mid 18%,
-            Theme.photo-scrim-clear 36%,
-            Theme.photo-scrim-clear 60%,
-            Theme.photo-scrim-84 84%,
-            Theme.cinema-scrim-bottom 100%
-        );
+        background: root.cinema-vignette
+            ? @linear-gradient(
+                180deg,
+                Theme.cinema-scrim-top 0%,
+                Theme.cinema-scrim-top-mid 18%,
+                Theme.photo-scrim-clear 36%,
+                Theme.photo-scrim-clear 60%,
+                Theme.photo-scrim-84 84%,
+                Theme.cinema-scrim-bottom 100%
+            )
+            : @linear-gradient(
+                180deg,
+                Theme.photo-scrim-clear 0%,
+                Theme.photo-scrim-clear 32%,
+                Theme.photo-scrim-18 42%,
+                Theme.photo-scrim-62 56%,
+                Theme.photo-scrim-84 74%,
+                Theme.photo-scrim-92 100%
+            );
     }
 
     photo-touch := TouchArea {

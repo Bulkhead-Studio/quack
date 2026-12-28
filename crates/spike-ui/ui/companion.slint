@@ -49,7 +49,7 @@ import {
     QuackSoundsLibrary, SoundPackFraming, SoundPackTile
 } from "design/quack-libraries.slint";
 import {
-    MotionMath, QuackCardFlipStage
+    MotionMath, QuackCardFlipStage, SoundCardSnap, AmbientSoundSnap
 } from "design/quack-transitions.slint";
 export { SoundPackFraming, SoundPackTile } from "design/quack-libraries.slint";
 import {
@@ -1376,22 +1376,15 @@ export component CompanionWindow inherits Window {
             root.sounds-flip-mode = "";
             root.sounds-flip-t = 1.0;
             root.sounds-flip-snapping = false;
-            root.sounds-prev-image = @image-url("");
-            root.sounds-prev-title = "";
-            root.sounds-prev-subtitle = "";
+            root.sounds-prev = { focal-x: 0.5, focal-y: 0.25 };
             root.sounds-open-snapping = true;
             root.sounds-open-t = root.sounds-live ? 1.0 : 0.0;
             root.sounds-open-snapping = false;
             if (!root.sounds-live) {
-                root.sounds-cur-image = @image-url("");
-                root.sounds-cur-title = "";
-                root.sounds-cur-subtitle = "";
-                root.sounds-cur-key = "";
+                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
             }
             if (!root.sounds-ambient-live) {
-                root.ambient-held-title = "";
-                root.ambient-held-pose = @image-url("");
-                root.ambient-held-frame = @image-url("");
+                root.ambient-held = { bg: Theme.screen-bg };
             }
         }
     }
@@ -1400,21 +1393,8 @@ export component CompanionWindow inherits Window {
     property <bool> sounds-ambient-live: root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night;
     private property <string> effective-sound-key: root.sounds-visual-key != "" ? root.sounds-visual-key : root.sounds-title;
     private property <bool> sounds-was-live: false;
-    private property <image> sounds-cur-image;
-    private property <string> sounds-cur-title: "";
-    private property <string> sounds-cur-subtitle: "";
-    private property <float> sounds-cur-focal-x: 0.5;
-    private property <float> sounds-cur-focal-y: 0.25;
-    private property <string> sounds-cur-portrait-mode: "cover";
-    private property <bool> sounds-cur-generated: false;
-    private property <bool> sounds-cur-pinned: false;
-    private property <string> sounds-cur-key: "";
-    private property <image> sounds-prev-image;
-    private property <string> sounds-prev-title: "";
-    private property <string> sounds-prev-subtitle: "";
-    private property <float> sounds-prev-focal-x: 0.5;
-    private property <float> sounds-prev-focal-y: 0.25;
-    private property <bool> sounds-prev-pinned: false;
+    private property <SoundCardSnap> sounds-cur: { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
+    private property <SoundCardSnap> sounds-prev: { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
     private property <string> sounds-flip-mode: "";
     private property <string> sounds-flip-voice-phase: "speaking";
     private property <bool> sounds-flip-snapping: false;
@@ -1443,9 +1423,7 @@ export component CompanionWindow inherits Window {
         triggered => {
             self.running = false;
             root.sounds-flip-mode = "";
-            root.sounds-prev-image = @image-url("");
-            root.sounds-prev-title = "";
-            root.sounds-prev-subtitle = "";
+            root.sounds-prev = { focal-x: 0.5, focal-y: 0.25 };
         }
     }
     private property <bool> sounds-open-snapping: false;
@@ -1460,25 +1438,24 @@ export component CompanionWindow inherits Window {
         triggered => {
             self.running = false;
             if (!root.sounds-live) {
-                root.sounds-cur-image = @image-url("");
-                root.sounds-cur-title = "";
-                root.sounds-cur-subtitle = "";
-                root.sounds-cur-key = "";
+                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
             }
         }
     }
     property <bool> sounds-flipping: !root.motion-snap && root.sounds-flip-mode != "" && root.sounds-flip-t < 0.999;
     property <bool> sounds-stage-mounted: root.sounds-live || root.sounds-flipping || root.sounds-open-t > 0.001;
     function latch-current-sound() {
-        root.sounds-cur-image = root.sounds-image;
-        root.sounds-cur-title = root.sounds-title;
-        root.sounds-cur-subtitle = root.sounds-subtitle;
-        root.sounds-cur-focal-x = root.sounds-focal-x;
-        root.sounds-cur-focal-y = root.sounds-focal-y;
-        root.sounds-cur-portrait-mode = root.sounds-portrait-mode;
-        root.sounds-cur-generated = root.sounds-generated;
-        root.sounds-cur-pinned = root.sounds-pinned;
-        root.sounds-cur-key = root.effective-sound-key;
+        root.sounds-cur = {
+            image: root.sounds-image,
+            title: root.sounds-title,
+            subtitle: root.sounds-subtitle,
+            focal-x: root.sounds-focal-x,
+            focal-y: root.sounds-focal-y,
+            portrait-mode: root.sounds-portrait-mode,
+            generated: root.sounds-generated,
+            pinned: root.sounds-pinned,
+            key: root.effective-sound-key,
+        };
     }
     function sync-sound-stage() {
         if (root.sounds-live) {
@@ -1510,20 +1487,15 @@ export component CompanionWindow inherits Window {
                     root.sounds-open-t = 1.0;
                     root.sounds-open-snapping = false;
                 }
-            } else if (root.effective-sound-key != "" && root.effective-sound-key != root.sounds-cur-key) {
-                if (!root.motion-snap && root.sounds-cur-image.width > 0 && root.sounds-cur-title != "") {
+            } else if (root.effective-sound-key != "" && root.effective-sound-key != root.sounds-cur.key) {
+                if (!root.motion-snap && root.sounds-cur.image.width > 0 && root.sounds-cur.title != "") {
                     if (root.sounds-flip-mode != "" && root.sounds-flip-t < 0.5) {
                         // A new request before midpoint replaces the incoming payload cleanly.
                         root.latch-current-sound();
                     } else {
                         sounds-flip-kick.running = false;
                         sounds-flip-cleanup.running = false;
-                        root.sounds-prev-image = root.sounds-cur-image;
-                        root.sounds-prev-title = root.sounds-cur-title;
-                        root.sounds-prev-subtitle = root.sounds-cur-subtitle;
-                        root.sounds-prev-focal-x = root.sounds-cur-focal-x;
-                        root.sounds-prev-focal-y = root.sounds-cur-focal-y;
-                        root.sounds-prev-pinned = root.sounds-cur-pinned;
+                        root.sounds-prev = root.sounds-cur;
                         root.latch-current-sound();
                         root.sounds-flip-mode = "sound-to-sound";
                         root.sounds-flip-snapping = true;
@@ -1544,9 +1516,7 @@ export component CompanionWindow inherits Window {
             root.sounds-flip-mode = "";
             root.sounds-flip-t = 1.0;
             root.sounds-flip-snapping = false;
-            root.sounds-prev-image = @image-url("");
-            root.sounds-prev-title = "";
-            root.sounds-prev-subtitle = "";
+            root.sounds-prev = { focal-x: 0.5, focal-y: 0.25 };
             if (!root.motion-snap) {
                 root.sounds-open-snapping = false;
                 root.sounds-open-t = 0.0;
@@ -1556,10 +1526,7 @@ export component CompanionWindow inherits Window {
                 root.sounds-open-snapping = true;
                 root.sounds-open-t = 0.0;
                 root.sounds-open-snapping = false;
-                root.sounds-cur-image = @image-url("");
-                root.sounds-cur-title = "";
-                root.sounds-cur-subtitle = "";
-                root.sounds-cur-key = "";
+                root.sounds-cur = { focal-x: 0.5, focal-y: 0.25, portrait-mode: "cover" };
             }
         }
     }
@@ -1575,22 +1542,17 @@ export component CompanionWindow inherits Window {
         if (root.sounds-live && root.sounds-visual-key == "") { root.sync-sound-stage(); }
     }
     changed sounds-pinned => {
-        if (root.sounds-live) { root.sounds-cur-pinned = root.sounds-pinned; }
+        if (root.sounds-live) { root.sounds-cur.pinned = root.sounds-pinned; }
     }
     // Latched non-fullbleed ambient sound snapshot for smooth exit glide (freed once closed).
-    private property <string> ambient-held-title: "";
-    private property <color> ambient-held-bg: Theme.screen-bg;
-    private property <image> ambient-held-pose;
-    private property <image> ambient-held-frame;
+    private property <AmbientSoundSnap> ambient-held: { bg: Theme.screen-bg };
     ambient-exit-cleanup := Timer {
         interval: Motion.page-pop-ms + 24ms;
         running: false;
         triggered => {
             self.running = false;
             if (!root.sounds-ambient-live) {
-                root.ambient-held-title = "";
-                root.ambient-held-pose = @image-url("");
-                root.ambient-held-frame = @image-url("");
+                root.ambient-held = { bg: Theme.screen-bg };
             }
         }
     }
@@ -1598,15 +1560,15 @@ export component CompanionWindow inherits Window {
         root.overlays-snapped = false;
         if (root.sounds-ambient-live) {
             ambient-exit-cleanup.running = false;
-            root.ambient-held-title = root.sounds-title;
-            root.ambient-held-bg = root.sounds-background;
-            root.ambient-held-pose = root.sounds-pose;
-            root.ambient-held-frame = root.sounds-frame;
+            root.ambient-held = {
+                title: root.sounds-title,
+                bg: root.sounds-background,
+                pose: root.sounds-pose,
+                frame: root.sounds-frame,
+            };
         } else if (root.motion-snap) {
             ambient-exit-cleanup.running = false;
-            root.ambient-held-title = "";
-            root.ambient-held-pose = @image-url("");
-            root.ambient-held-frame = @image-url("");
+            root.ambient-held = { bg: Theme.screen-bg };
         } else {
             ambient-exit-cleanup.running = false;
             ambient-exit-cleanup.running = true;
@@ -1719,6 +1681,7 @@ export component CompanionWindow inherits Window {
     changed companion-open-cond => { root.overlays-snapped = false; }
     changed jobs-sheet-open-cond => { root.overlays-snapped = false; }
     changed quack-screensaver-setup-open => { root.overlays-snapped = false; }
+    changed clock-editor-open => { root.overlays-snapped = false; }
     property <bool> sleep-clock: root.quack-focus-mode == "sleep";
     // Photos can cover any page. Keep post-turn receipts above the photo
     // instead of sending them to the obscured Home tile.
@@ -2080,7 +2043,7 @@ export component CompanionWindow inherits Window {
         && MotionMath.settled(root.presence-setup-open-cond, root.presence-setup-eff)
         && MotionMath.settled(root.companion-open-cond, root.companion-eff)
         && MotionMath.settled(root.jobs-sheet-open-cond, root.jobs-sheet-eff)
-        && clock-editor.qa-settled
+        && MotionMath.settled(root.clock-editor-open, MotionMath.snap-t(root.clock-editor-open, root.clock-editor-t, root.overlay-snap-now))
         && MotionMath.settled(root.desk-dialog-open-cond, root.desk-dialog-t)
         && MotionMath.settled(root.done-popup-open-cond, root.done-popup-t)
         && MotionMath.settled(root.ha-result-open-cond, root.ha-result-t)
@@ -2563,6 +2526,11 @@ export component CompanionWindow inherits Window {
     property <bool> jobs-sheet-mounted: MotionMath.mounted(root.jobs-sheet-open-cond, root.jobs-sheet-t, root.overlay-snap-now);
     property <float> screensaver-setup-eff: MotionMath.snap-t(root.quack-screensaver-setup-open, root.quack-screensaver-setup-open-amt, root.overlay-snap-now);
     property <bool> screensaver-setup-mounted: root.desk && MotionMath.mounted(root.quack-screensaver-setup-open, root.quack-screensaver-setup-open-amt, root.overlay-snap-now);
+    property <float> clock-editor-t: root.clock-editor-open ? 1.0 : 0.0;
+    animate clock-editor-t {
+        duration: root.motion-snap ? 0ms : (root.clock-editor-open ? Motion.modal-enter-ms : Motion.page-pop-ms);
+        easing: root.clock-editor-open ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
     property <float> desk-dialog-t: root.desk-dialog-open-cond ? 1.0 : 0.0;
     animate desk-dialog-t {
         duration: root.motion-snap ? 0ms : (root.desk-dialog-open-cond ? Motion.modal-enter-ms : Motion.modal-exit-ms);
@@ -3124,12 +3092,14 @@ export component CompanionWindow inherits Window {
                         font-size: 24px; font-weight: 700; color: Theme.sky-ink;
                         horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
                     }
-                    if root.weather-kind == "sunny": Path {
+                    Path {
+                        visible: root.weather-kind == "sunny";
                         x: root.ui-rtl ? 24px : parent.width - 68px; y: 18px; width: 44px; height: 44px; viewbox-width: 32; viewbox-height: 32;
                         stroke: Theme.sky-ink; stroke-width: 2.2px; stroke-line-cap: round; fill: transparent;
                         commands: "M23 16 A7 7 0 1 1 9 16 A7 7 0 1 1 23 16 M16 1V4 M16 28V31 M1 16H4 M28 16H31 M5.4 5.4L7.6 7.6 M24.4 24.4L26.6 26.6 M5.4 26.6L7.6 24.4 M24.4 7.6L26.6 5.4";
                     }
-                    if root.weather-kind != "sunny": Icon {
+                    Icon {
+                        visible: root.weather-kind != "sunny";
                         x: root.ui-rtl ? 24px : parent.width - 68px; y: 18px; width: 44px; height: 44px;
                         source: root.weather-kind == "rainy" ? Icons.weather-rainy-32 : root.weather-kind == "cloudy" ? Icons.weather-cloudy-32 : root.weather-kind == "clear-night" ? Icons.weather-night-32 : Icons.weather-partly-cloudy-32;
                         color: Theme.sky-ink;
@@ -3242,8 +3212,8 @@ export component CompanionWindow inherits Window {
                 property <color> ink: i == 0 ? Theme.butter-ink : i == 1 ? Theme.sky-ink : i == 2 ? Theme.cream-ink : Theme.orange-ink;
                 VerticalLayout { alignment: center; spacing: 6px;
                     Rectangle { height: 38px;
-                        if i == 0: Path { x: (parent.width - self.width) / 2; width: 38px; height: 38px; viewbox-width: 32; viewbox-height: 32; stroke: dock-card.ink; stroke-width: 2.4px; stroke-line-cap: round; commands: "M3 14V18 M9 8V24 M16 3V29 M23 9V23 M29 14V18"; }
-                        if i != 0: Icon { x: (parent.width - self.width) / 2; width: 38px; height: 38px;
+                        Path { visible: i == 0; x: (parent.width - self.width) / 2; width: 38px; height: 38px; viewbox-width: 32; viewbox-height: 32; stroke: dock-card.ink; stroke-width: 2.4px; stroke-line-cap: round; commands: "M3 14V18 M9 8V24 M16 3V29 M23 9V23 M29 14V18"; }
+                        Icon { visible: i != 0; x: (parent.width - self.width) / 2; width: 38px; height: 38px;
                         source: i == 1 ? QuackIcons.youtube-play : i == 2 ? Icons.music-note-32 : QuackIcons.view-switch; color: dock-card.ink; } }
                     Text { text: item; color: dock-card.ink; horizontal-alignment: center; font-size: 22px; font-weight: 700; }
                 }
@@ -3765,7 +3735,7 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Pluggable Multilingual Wake Words Page (up to 4 active concurrently + Record New).
-    Rectangle {
+    wake-words-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "wake-words";
         property <bool> dismissing: root.desk && root.outgoing-page == "wake-words";
         x: self.visible ? root.subscreen-offset("wake-words") : 0px;
@@ -3775,7 +3745,7 @@ export component CompanionWindow inherits Window {
         background: Theme.screen-bg;
         visible: self.active || self.dismissing;
 
-        wake-words-view := QuackWakeWordsPage {
+        if wake-words-page.visible: QuackWakeWordsPage {
             width: parent.width;
             height: parent.height;
             items: root.wake-words-list;
@@ -5461,57 +5431,29 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Dialogs on the desk (viewport-centered across both orientations, animated modal lift).
-    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap) && root.held-dialog-kind == "photo-delete": Dialog {
+    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap)
+        && (root.held-dialog-kind == "photo-delete" || root.held-dialog-kind == "unlink" || root.held-dialog-kind == "clear"): Dialog {
         open-amt: MotionMath.snap-t(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap);
-        interactive: root.desk-dialog-open-cond && root.dialog == "photo-delete" && self.open-amt >= 0.85;
+        interactive: root.desk-dialog-open-cond && root.dialog == root.held-dialog-kind && self.open-amt >= 0.85;
         still: root.motion-snap;
         centre-x: root.width / 2;
-        icon: Icons.delete-48;
-        title: root.t.photo-delete-question;
+        icon: root.held-dialog-kind == "unlink" ? Icons.close-48 : Icons.delete-48;
+        title: root.held-dialog-kind == "photo-delete" ? root.t.photo-delete-question
+            : root.held-dialog-kind == "unlink" ? root.t.ha-unlink-question
+            : root.t.clear-question;
+        text: root.held-dialog-kind == "clear" ? root.t.clear-text : "";
         cancel: root.t.cancel;
-        confirm: root.t.photo-delete;
+        confirm: root.held-dialog-kind == "photo-delete" ? root.t.photo-delete
+            : root.held-dialog-kind == "unlink" ? root.t.ha-unlink
+            : root.t.clear;
         answered(yes) => {
-            if (root.desk-dialog-open-cond && root.dialog == "photo-delete") {
+            if (root.desk-dialog-open-cond && root.dialog == root.held-dialog-kind) {
+                let kind = root.dialog;
                 root.dialog = "";
                 if (yes) {
-                    root.photo-delete();
-                }
-            }
-        }
-    }
-    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap) && root.held-dialog-kind == "unlink": Dialog {
-        open-amt: MotionMath.snap-t(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap);
-        interactive: root.desk-dialog-open-cond && root.dialog == "unlink" && self.open-amt >= 0.85;
-        still: root.motion-snap;
-        centre-x: root.width / 2;
-        icon: Icons.close-48;
-        title: root.t.ha-unlink-question;
-        cancel: root.t.cancel;
-        confirm: root.t.ha-unlink;
-        answered(yes) => {
-            if (root.desk-dialog-open-cond && root.dialog == "unlink") {
-                root.dialog = "";
-                if (yes) {
-                    root.ha-unlink();
-                }
-            }
-        }
-    }
-    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap) && root.held-dialog-kind == "clear": Dialog {
-        open-amt: MotionMath.snap-t(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap);
-        interactive: root.desk-dialog-open-cond && root.dialog == "clear" && self.open-amt >= 0.85;
-        still: root.motion-snap;
-        centre-x: root.width / 2;
-        icon: Icons.delete-48;
-        title: root.t.clear-question;
-        text: root.t.clear-text;
-        cancel: root.t.cancel;
-        confirm: root.t.clear;
-        answered(yes) => {
-            if (root.desk-dialog-open-cond && root.dialog == "clear") {
-                root.dialog = "";
-                if (yes) {
-                    root.chat-clear();
+                    if (kind == "photo-delete") { root.photo-delete(); }
+                    else if (kind == "unlink") { root.ha-unlink(); }
+                    else if (kind == "clear") { root.chat-clear(); }
                 }
             }
         }
@@ -6014,13 +5956,21 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Apple TV-caliber Photo Screen Saver overlay (edge-to-edge under top-push-inset, zero outer padding) ----
-    screensaver-overlay := QuackScreensaverOverlay {
+    // Outer wrapper owns clip + visible so QuackScreensaverOverlay stays a non-inlined sub-component.
+    Rectangle {
         x: 0px;
         y: root.top-push-inset;
         width: root.width;
         height: root.height - root.top-push-inset;
         clip: true;
-        top-inset: root.top-push-inset;
+        visible: screensaver-overlay.open-progress > 0.001;
+
+        screensaver-overlay := QuackScreensaverOverlay {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            top-inset: root.top-push-inset;
         active: root.quack-screensaver-active && root.quack-focus-mode != "sleep" && root.desk
             && !root.ask-shown && !root.ask-done && !root.restart-confirmation-open
             && !root.has-back-overlay && !root.wake-enroll-open;
@@ -6071,15 +6021,7 @@ export component CompanionWindow inherits Window {
             root.quack-screensaver-setup-open = true;
             root.quack-screensaver-open-setup();
         }
-    }
-
-    // Destination veil behind Sound card during non-flip enter/exit glide (22% -> 0%).
-    if root.sounds-stage-mounted && !root.sounds-flipping && root.sounds-open-t < 0.999 && root.sounds-open-t > 0.001: Rectangle {
-        x: 0px;
-        y: root.top-push-inset;
-        width: root.width;
-        height: root.height - root.top-push-inset;
-        background: #000000.with-alpha(0.22 * root.sounds-open-t);
+        }
     }
 
     // Full-Bleed Sound Stage:
@@ -6105,6 +6047,16 @@ export component CompanionWindow inherits Window {
         height: self.stage-h;
         clip: self.gliding;
 
+        // Destination veil behind Sound card during non-flip enter/exit glide (22% -> 0%).
+        Rectangle {
+            visible: sounds-stage.gliding && sounds-stage.glide-t > 0.001;
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: #000000.with-alpha(0.22 * sounds-stage.glide-t);
+        }
+
         if !root.sounds-flipping: Rectangle {
             x: 0px;
             y: sounds-stage.glide-dy;
@@ -6120,15 +6072,15 @@ export component CompanionWindow inherits Window {
                 width: parent.width;
                 height: parent.height;
                 top-inset: root.top-push-inset;
-                image: root.sounds-live ? root.sounds-image : root.sounds-cur-image;
-                title: root.sounds-live ? root.sounds-title : root.sounds-cur-title;
-                subtitle: root.sounds-live ? root.sounds-subtitle : root.sounds-cur-subtitle;
-                generated: root.sounds-live ? root.sounds-generated : root.sounds-cur-generated;
-                pinned: root.sounds-live ? root.sounds-pinned : root.sounds-cur-pinned;
+                image: root.sounds-live ? root.sounds-image : root.sounds-cur.image;
+                title: root.sounds-live ? root.sounds-title : root.sounds-cur.title;
+                subtitle: root.sounds-live ? root.sounds-subtitle : root.sounds-cur.subtitle;
+                generated: root.sounds-live ? root.sounds-generated : root.sounds-cur.generated;
+                pinned: root.sounds-live ? root.sounds-pinned : root.sounds-cur.pinned;
                 toast: "";
-                focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur-focal-x;
-                focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur-focal-y;
-                portrait-mode: root.sounds-live ? root.sounds-portrait-mode : root.sounds-cur-portrait-mode;
+                focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur.focal-x;
+                focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur.focal-y;
+                portrait-mode: root.sounds-live ? root.sounds-portrait-mode : root.sounds-cur.portrait-mode;
                 presence-near: root.quack-presence-near;
                 controls-visible <=> root.sounds-controls-visible;
                 still: root.quiet-motion;
@@ -6176,17 +6128,17 @@ export component CompanionWindow inherits Window {
             if !sounds-flip-stage.incoming-face && root.sounds-flip-mode == "sound-to-sound": QuackSoundPhotoFace {
                 width: parent.width;
                 height: parent.height;
-                image: root.sounds-prev-image;
-                focal-x: root.sounds-prev-focal-x;
-                focal-y: root.sounds-prev-focal-y;
+                image: root.sounds-prev.image;
+                focal-x: root.sounds-prev.focal-x;
+                focal-y: root.sounds-prev.focal-y;
                 still: root.quiet-motion;
             }
             if sounds-flip-stage.incoming-face: QuackSoundPhotoFace {
                 width: parent.width;
                 height: parent.height;
-                image: root.sounds-live ? root.sounds-image : root.sounds-cur-image;
-                focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur-focal-x;
-                focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur-focal-y;
+                image: root.sounds-live ? root.sounds-image : root.sounds-cur.image;
+                focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur.focal-x;
+                focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur.focal-y;
                 still: root.quiet-motion;
             }
         }
@@ -6202,12 +6154,12 @@ export component CompanionWindow inherits Window {
             VerticalLayout {
                 width: parent.width; height: parent.height; spacing: 8px; alignment: end;
                 Text {
-                    width: parent.width; text: root.sounds-prev-title;
+                    width: parent.width; text: root.sounds-prev.title;
                     font-size: 42px; font-weight: 700; letter-spacing: -1px; color: #ffffff;
                     horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
                 }
-                if root.sounds-prev-subtitle != "" && root.sounds-prev-subtitle != "take-1" && root.sounds-prev-subtitle != "take-2" && root.sounds-prev-subtitle != "take-3": Text {
-                    width: parent.width; text: root.sounds-prev-subtitle;
+                if root.sounds-prev.subtitle != "" && root.sounds-prev.subtitle != "take-1" && root.sounds-prev.subtitle != "take-2" && root.sounds-prev.subtitle != "take-3": Text {
+                    width: parent.width; text: root.sounds-prev.subtitle;
                     font-size: 26px; font-weight: 500; color: #f4efe6e8;
                     horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
                 }
@@ -6223,7 +6175,7 @@ export component CompanionWindow inherits Window {
             VerticalLayout {
                 width: parent.width; height: parent.height; spacing: 8px; alignment: end;
                 Text {
-                    width: parent.width; text: root.sounds-live ? root.sounds-title : root.sounds-cur-title;
+                    width: parent.width; text: root.sounds-live ? root.sounds-title : root.sounds-cur.title;
                     font-size: 42px; font-weight: 700; letter-spacing: -1px; color: #ffffff;
                     horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
                 }
@@ -6235,23 +6187,26 @@ export component CompanionWindow inherits Window {
             }
         }
         if root.sounds-flipping && root.sounds-flip-mode == "sound-to-sound": Rectangle {
-            x: root.ui-rtl ? parent.width - 64px - 22px : 22px;
-            y: 18px; width: 64px; height: 64px;
+            x: 0px; y: 0px; width: parent.width; height: 96px;
             Rectangle {
-                x: 6px; y: 6px; width: 52px; height: 52px; border-radius: 26px;
-                background: #0e0d0cd1; border-width: 1px; border-color: #ffffff40;
-                Icon { x: 14px; y: 14px; width: 24px; height: 24px; source: QuackIcons.arrow-left; color: white; }
+                x: root.ui-rtl ? parent.width - 64px - 22px : 22px;
+                y: 18px; width: 64px; height: 64px;
+                Rectangle {
+                    x: 6px; y: 6px; width: 52px; height: 52px; border-radius: 26px;
+                    background: #0e0d0cd1; border-width: 1px; border-color: #ffffff40;
+                    Icon { x: 14px; y: 14px; width: 24px; height: 24px; source: QuackIcons.arrow-left; color: white; }
+                }
             }
-        }
-        if root.sounds-flipping && root.sounds-flip-mode == "sound-to-sound": GlassActionButton {
-            property <bool> shown-pin: root.sounds-flip-t >= 0.5 ? root.sounds-pinned : root.sounds-prev-pinned;
-            x: root.ui-rtl ? 28px : parent.width - self.width - 28px;
-            y: 24px; diameter: 52px; icon-size: 24px;
-            icon: self.shown-pin ? QuackIcons.pin-filled : QuackIcons.pin;
-            fill-color: self.shown-pin ? Theme.butter : #0e0d0cd1;
-            ring-color: #ffffff40;
-            icon-color: self.shown-pin ? Theme.butter-ink : white;
-            still: true; enabled-touch: false;
+            GlassActionButton {
+                property <bool> shown-pin: root.sounds-flip-t >= 0.5 ? root.sounds-pinned : root.sounds-prev.pinned;
+                x: root.ui-rtl ? 28px : parent.width - self.width - 28px;
+                y: 24px; diameter: 52px; icon-size: 24px;
+                icon: self.shown-pin ? QuackIcons.pin-filled : QuackIcons.pin;
+                fill-color: self.shown-pin ? Theme.butter : #0e0d0cd1;
+                ring-color: #ffffff40;
+                icon-color: self.shown-pin ? Theme.butter-ink : white;
+                still: true; enabled-touch: false;
+            }
         }
     }
 
@@ -6267,7 +6222,7 @@ export component CompanionWindow inherits Window {
 
     if root.sounds-ambient-mounted: Rectangle {
         property <length> stage-h: max(1px, parent.height - root.top-push-inset);
-        background: root.sounds-ambient-live ? root.sounds-background : root.ambient-held-bg;
+        background: root.sounds-ambient-live ? root.sounds-background : root.ambient-held.bg;
         x: 0px;
         y: root.top-push-inset + round((1.0 - root.sounds-ambient-eff) * self.stage-h / 1px) * 1px;
         width: parent.width;
@@ -6289,13 +6244,13 @@ export component CompanionWindow inherits Window {
             width: 620px;
             height: 620px;
             Image {
-                source: root.sounds-ambient-live ? root.sounds-pose : root.ambient-held-pose;
+                source: root.sounds-ambient-live ? root.sounds-pose : root.ambient-held.pose;
                 width: parent.width;
                 height: parent.height;
                 image-fit: contain;
             }
             Image {
-                source: root.sounds-ambient-live ? root.sounds-frame : root.ambient-held-frame;
+                source: root.sounds-ambient-live ? root.sounds-frame : root.ambient-held.frame;
                 x: root.sounds-x;
                 y: root.sounds-y;
                 width: root.sounds-width;
@@ -6306,7 +6261,7 @@ export component CompanionWindow inherits Window {
         Text {
             y: 697px;
             width: parent.width;
-            text: root.sounds-ambient-live ? root.sounds-title : root.ambient-held-title;
+            text: root.sounds-ambient-live ? root.sounds-title : root.ambient-held.title;
             horizontal-alignment: center;
             color: Theme.text;
             font-size: 44px;
@@ -6691,6 +6646,7 @@ export component CompanionWindow inherits Window {
     // ---- Guided 3-tap On-Device Wake Word Enrollment Overlay.
     if root.wake-enroll-mounted: QuackWakeEnrollOverlay {
         open-amt: root.wake-enroll-eff;
+        interactive: root.wake-enroll-open-cond;
         width: root.width;
         height: root.height;
         step: root.wake-enroll-step;
@@ -6719,14 +6675,12 @@ export component CompanionWindow inherits Window {
         save-clicked => { if (root.wake-enroll-open-cond) { root.wake-enroll-save-clicked(); } }
         cancel-clicked => { if (root.wake-enroll-open-cond) { root.wake-enroll-cancel-clicked(); } }
     }
-    if !root.wake-enroll-open-cond && root.wake-enroll-mounted: TouchArea {
-        width: root.width;
-        height: root.height;
-    }
 
-    // ---- Visual Clock Face Gallery & Editor overlay (long-press Clock or Settings -> Clock Face).
-    clock-editor := QuackClockEditorOverlay {
+    // ---- Visual Clock Face Gallery & Editor overlay (mounted on demand so 4 live preview clocks stay off boot stack).
+    if MotionMath.mounted(root.clock-editor-open, root.clock-editor-t, root.overlay-snap-now): QuackClockEditorOverlay {
         open <=> root.clock-editor-open;
+        open-amt: MotionMath.snap-t(root.clock-editor-open, root.clock-editor-t, root.overlay-snap-now);
+        interactive: root.clock-editor-open;
         orient-snapping: root.orient-snapping || root.orient-settle < 0.999;
         clock-face <=> root.clock-face;
         clock-text: root.clock;
@@ -6751,6 +6705,7 @@ export component CompanionWindow inherits Window {
     // ---- Photo Screen Saver Setup & Zero-Typing iCloud QR Link overlay ----
     if root.screensaver-setup-mounted: QuackScreensaverSetupOverlay {
         open-amt: root.screensaver-setup-eff;
+        interactive: root.quack-screensaver-setup-open;
         sleep: root.quack-focus-mode == "sleep";
         x: 0;
         y: 0;
@@ -6835,14 +6790,11 @@ export component CompanionWindow inherits Window {
             }
         }
     }
-    if !root.quack-screensaver-setup-open && root.screensaver-setup-mounted: TouchArea {
-        width: root.width;
-        height: root.height;
-    }
 
     // ---- Auto Presence & Auto-Wake Setup overlay ----
     if root.presence-setup-mounted: QuackPresenceSetupOverlay {
         open-amt: root.presence-setup-eff;
+        interactive: root.presence-setup-open-cond;
         x: 0;
         y: 0;
         width: root.width;
@@ -6882,14 +6834,11 @@ export component CompanionWindow inherits Window {
             if (root.presence-setup-open-cond) { root.quack-presence-empty-sleep-secs-changed(s); }
         }
     }
-    if !root.presence-setup-open-cond && root.presence-setup-mounted: TouchArea {
-        width: root.width;
-        height: root.height;
-    }
 
     // ---- Local Web Companion (Phone Companion QR & Pairing) overlay ----
     if root.companion-mounted: QuackCompanionOverlay {
         open-amt: root.companion-eff;
+        interactive: root.companion-open-cond;
         x: 0;
         y: 0;
         width: root.width;
@@ -6922,10 +6871,6 @@ export component CompanionWindow inherits Window {
             if (root.companion-open-cond) { root.quack-companion-unpair-all(); }
         }
     }
-    if !root.companion-open-cond && root.companion-mounted: TouchArea {
-        width: root.width;
-        height: root.height;
-    }
 
     // ---- Quiet off-home background job circular progress arc (just left of top-right corner icon).
     // Completely hidden when idle, hidden in Night mode, never shown over full-bleed Sounds playback,
@@ -6948,6 +6893,7 @@ export component CompanionWindow inherits Window {
     // ---- Background Tasks overlay sheet (tapped from corner arc, Control Tray, or Clock job card; never in Night mode).
     if root.jobs-sheet-mounted: QuackJobsSheet {
         open-amt: root.jobs-sheet-eff;
+        interactive: root.jobs-sheet-open-cond;
         still: root.motion-snap;
         jobs: root.jobs;
         close => {
@@ -6971,10 +6917,6 @@ export component CompanionWindow inherits Window {
         clear-all-clicked => {
             if (root.jobs-sheet-open-cond) { root.job-dismiss-clicked("__clear_all__"); }
         }
-    }
-    if !root.jobs-sheet-open-cond && root.jobs-sheet-mounted: TouchArea {
-        width: root.width;
-        height: root.height;
     }
 
     // ---- Camera Active Green Dot (top-right, #30D158, 8px — invisible when camera-streaming == false).
@@ -7105,6 +7047,7 @@ export component CompanionWindow inherits Window {
                             root.reveal-clock-controls();
                         } else if (direction == -1 && self.pressed-x < 64px && self.pressed-y + self.y < 88px
                             && (root.has-back-overlay
+                                || (root.sounds-live && !root.sounds-flipping && !root.ui-rtl)
                                 || (root.norm-page != "home" && root.sounds-title == ""
                                     && (root.is-quack-subscreen || root.norm-page == "timers" || root.norm-page == "camera"
                                         || root.norm-page == "photo" || root.norm-page == "photos" || root.norm-page == "ha"
@@ -7251,7 +7194,7 @@ export component CompanionWindow inherits Window {
         property <float> voice-chrome-alpha: root.motion-snap ? 1.0 : clamp((root.voice-reveal - 0.59) / 0.41, 0.0, 1.0);
         x: 0px; width: root.width;
         height: root.height - root.top-push-inset;
-        y: root.top-push-inset + (1 - root.voice-reveal) * self.height;
+        y: root.top-push-inset + (root.voice-reveal >= 0.999 ? 0px : round((1.0 - root.voice-reveal) * self.height / 1px) * 1px);
         QuackLiveWave { phase: root.last-voice-phase; samples: root.wave; active: root.full-voice; still: root.quiet-motion; }
         TouchArea {}
         ShellKey {

@@ -124,7 +124,8 @@ component ScreensaverFocalImage inherits Rectangle {
 
     clip: true;
 
-    if root.has-image: Image {
+    Image {
+        visible: root.has-image;
         width: root.img-w;
         height: root.img-h;
         x: (parent.width - self.width) / 2.0 + root.final-dx;
@@ -176,8 +177,6 @@ component ScreensaverSlotView inherits Rectangle {
     // Night mode gently dims photo luminance to 0.42 over pure #000000 backdrop.
     property <float> photo-opacity: self.leaf-opacity * (self.is-night ? 0.42 : 1.0);
 
-    width: 100%;
-    height: 100%;
     clip: true;
 
     // Single full-bleed photo with exact focal-point crop and bounded Ken Burns.
@@ -437,10 +436,7 @@ export component QuackScreensaverOverlay inherits Rectangle {
         }
     }
 
-    width: 100%;
-    height: 100%;
     background: transparent;
-    visible: root.open-progress > 0.001;
 
     // Solid #000000 backdrop prevents bleed-through without eclipsing the fading-in photo.
     Rectangle {
@@ -1290,13 +1286,11 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
     property <length> hidden-extra-h: root.hidden-count > 0 ? 78px : 0px;
     property <length> settings-h: 321px + 16px + 419px;
     in property <float> open-amt: root.open ? 1.0 : 0.0;
+    in property <bool> interactive: root.open;
 
     property <bool> body-touch: root.open && !root.qr-open;
 
-    width: 100%;
-    height: 100%;
     background: transparent;
-    visible: root.open || root.open-amt > 0.001;
 
     changed open => {
         if (root.open) {
@@ -1369,8 +1363,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 enabled: root.body-touch;
                 clicked => {
                     Feedback.back();
-                    root.open = false;
                     root.close-clicked();
+                    root.open = false;
                 }
             }
         }
@@ -1404,8 +1398,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 enabled: root.body-touch && !root.sleep;
                 clicked => {
                     Feedback.tap();
-                    root.open = false;
                     root.preview-clicked();
+                    root.open = false;
                 }
             }
         }
@@ -1946,7 +1940,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             border-width: album.selected ? 0px : 1.5px;
                             border-color: Theme.idle-ink;
 
-                            if album.selected: Icon {
+                            Icon {
+                                visible: album.selected;
                                 x: 6px;
                                 y: 6px;
                                 width: 16px;
@@ -2051,7 +2046,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                             border-width: album.selected ? 0px : 1.5px;
                             border-color: Theme.idle-ink;
 
-                            if album.selected: Icon {
+                            Icon {
+                                visible: album.selected;
                                 x: 6px;
                                 y: 6px;
                                 width: 16px;
@@ -2228,7 +2224,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                 background: root.qr-image.width > 0 ? #ffffff : Theme.raised-bg;
                 clip: true;
 
-                if root.qr-image.width > 0: Image {
+                Image {
+                    visible: root.qr-image.width > 0;
                     x: 12px;
                     y: 12px;
                     width: 196px;
@@ -2238,7 +2235,8 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
                     image-rendering: pixelated;
                 }
 
-                if root.qr-image.width == 0: Icon {
+                Icon {
+                    visible: root.qr-image.width == 0;
                     x: 82px;
                     y: 82px;
                     width: 56px;
@@ -2443,4 +2441,5 @@ export component QuackScreensaverSetupOverlay inherits Rectangle {
             }
         }
     }
+    TouchArea { enabled: !root.interactive; }
 }

@@ -3012,46 +3012,32 @@ def run_board_gate() -> GateResult:
                       (time.perf_counter() - started) * 1000, details, shlex.join(cmd))
 
 
+def run_screen_regressions_gate() -> GateResult:
+    """Run headless screen touch-navigation, idle-return, and transition regression suites."""
+    cmd = ["./tools/quack-cargo.sh", "cargo", "test", "--locked", "-p", "quack",
+           "--test", "quack_touch_navigation", "--test", "quack_overlay_idle_return",
+           "--test", "quack_ui_transitions", "--no-default-features", "--features",
+           "fbdev,gpu,qa,webrtc-system", "--", "--test-threads=1"]
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    passed = len(re.findall(r"^test .* \.\.\. ok$", combined, re.M))
+    ok = res.returncode == 0 and passed >= 30
+    details = f"{passed} screen regression tests passed" if ok else f"rc={res.returncode} ({passed} passed): {_tail_line(combined, 'screen test failed')}"
+    return GateResult("ui-screen-regressions", "pass" if ok else "fail", (time.perf_counter() - t0) * 1000.0, details, shlex.join(cmd))
+
+
 def run_ui_gate() -> GateResult:
     out_dir = Path(os.environ.get("QUACK_SIM_OUT") or DEFAULT_SIM_OUT)
-    cmd = ["./tools/quack-sim.sh", "e2e", "--out", str(out_dir)]
-    repro_cmd = "./tools/quack-sim.sh e2e"
-
-    t0 = time.perf_counter()
-    res = subprocess.run(
-        cmd,
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    cmd, repro_cmd, t0 = ["./tools/quack-sim.sh", "e2e", "--out", str(out_dir)], "./tools/quack-sim.sh e2e", time.perf_counter()
+    res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    artifacts: list[str] = []
-    for fname in ("workflow-contact-sheet.png", "motion-proof.mp4", "report.json"):
-        fpath = out_dir / fname
-        if fpath.is_file():
-            artifacts.append(str(fpath))
-
+    artifacts = [str(out_dir / f) for f in ("workflow-contact-sheet.png", "motion-proof.mp4", "report.json") if (out_dir / f).is_file()]
     combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
     details = _tail_line(combined, f"exit {res.returncode}")
-    if res.returncode == 0:
-        return GateResult(
-            id="ui-sim-e2e",
-            status="pass",
-            duration_ms=elapsed_ms,
-            details=details,
-            repro_cmd=repro_cmd,
-            artifacts=artifacts,
-        )
-    return GateResult(
-        id="ui-sim-e2e",
-        status="fail",
-        duration_ms=elapsed_ms,
-        details=f"rc={res.returncode}: {details}",
-        repro_cmd=repro_cmd,
-        artifacts=artifacts,
-    )
+    ok = res.returncode == 0
+    return GateResult(id="ui-sim-e2e", status="pass" if ok else "fail", duration_ms=elapsed_ms,
+                      details=details if ok else f"rc={res.returncode}: {details}", repro_cmd=repro_cmd, artifacts=artifacts)
 
 
 def require_executed_gates(gates: list[GateResult]) -> None:
@@ -7656,6 +7642,7 @@ def main() -> int:
         if effective_scope in ("ui", "all"):
             if effective_scope == "ui":
                 gates.append(run_quack_qa_selftest_gate())
+            gates.append(run_screen_regressions_gate())
             gates.append(run_ui_gate())
 
         if effective_scope in ("all", "voice", "media", "os"):

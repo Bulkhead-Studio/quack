@@ -98,49 +98,55 @@ export component PrimaryButton inherits Rectangle {
     property <bool> custom-fill: root.fill != Theme.accent && root.fill != Theme.danger;
     width: Grid.slot-width;
     height: Grid.slot-height;
-    opacity: root.enabled ? 1.0 : 0.55;
+    // Inner wrapper owns opacity so Slint keeps PrimaryButton as a shared sub-component instead of inlining all 7 copies.
     Rectangle {
-        x: 32px;
-        y: 0;
-        width: Grid.primary-size;
-        height: Grid.primary-size;
-        border-radius: self.width / 2;
-        transform-scale: touch.pressed ? 0.94 : 1.0;
-        background: touch.pressed
-            ? (root.custom-fill ? root.fill.brighter(0.5) : root.fill.darker(0.14))
-            : root.fill;
-        border-width: root.custom-fill ? 2px : 0px;
-        border-color: root.tint.with-alpha(0.9);
-        animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
-        animate border-color { duration: (root.still || Theme.is-night) ? 0ms : 160ms; }
-        if !root.stop: Icon {
-            x: 26px;
-            y: 26px;
-            width: 44px;
-            height: 44px;
-            source: root.icon;
-            color: root.custom-fill ? Theme.text : Theme.on-accent;
-            transform-rotation: root.spinning && !root.still && !Theme.is-night ? mod(animation-tick() / 1ms, 1200) / 1200 * 360deg : 0deg;
+        width: parent.width;
+        height: parent.height;
+        opacity: root.enabled ? 1.0 : 0.55;
+        Rectangle {
+            x: 32px;
+            y: 0;
+            width: Grid.primary-size;
+            height: Grid.primary-size;
+            border-radius: self.width / 2;
+            transform-scale: touch.pressed ? 0.94 : 1.0;
+            background: touch.pressed
+                ? (root.custom-fill ? root.fill.brighter(0.5) : root.fill.darker(0.14))
+                : root.fill;
+            border-width: root.custom-fill ? 2px : 0px;
+            border-color: root.tint.with-alpha(0.9);
+            animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
+            animate border-color { duration: (root.still || Theme.is-night) ? 0ms : 160ms; }
+            if !root.stop: Icon {
+                x: 26px;
+                y: 26px;
+                width: 44px;
+                height: 44px;
+                source: root.icon;
+                color: root.custom-fill ? Theme.text : Theme.on-accent;
+                transform-rotation: root.spinning && !root.still && !Theme.is-night ? mod(animation-tick() / 1ms, 1200) / 1200 * 360deg : 0deg;
+            }
+            Rectangle {
+                visible: root.stop;
+                x: 34px;
+                y: 34px;
+                width: 28px;
+                height: 28px;
+                border-radius: 5px;
+                background: root.custom-fill ? Theme.text : Theme.on-accent;
+            }
         }
-        if root.stop: Rectangle {
-            x: 34px;
-            y: 34px;
-            width: 28px;
-            height: 28px;
-            border-radius: 5px;
-            background: root.custom-fill ? Theme.text : Theme.on-accent;
+        if root.label != "": Text {
+            x: -20px;
+            y: 104px;
+            width: parent.width + 40px;
+            text: root.label;
+            font-size: 24px;
+            font-weight: 500;
+            color: Theme.text;
+            horizontal-alignment: center;
+            overflow: elide;
         }
-    }
-    if root.label != "": Text {
-        x: -20px;
-        y: 104px;
-        width: parent.width + 40px;
-        text: root.label;
-        font-size: 24px;
-        font-weight: 500;
-        color: Theme.text;
-        horizontal-alignment: center;
-        overflow: elide;
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -160,21 +166,25 @@ export component PillButton inherits Rectangle {
     in property <bool> still: Feedback.reduced-motion;
     callback clicked();
     height: 64px;
-    border-radius: Grid.track-radius;
-    transform-scale: touch.pressed ? 0.96 : 1.0;
-    background: root.primary
-        ? (touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
-        : (touch.pressed ? Theme.panel-alt : Theme.raised-bg);
-    border-width: root.primary ? 0px : 1px;
-    border-color: Theme.rule-top;
-    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
-    Text {
-        text: root.label;
-        font-size: 24px;
-        font-weight: 700;
-        color: root.primary ? Theme.butter-ink : Theme.ink-white;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: Grid.track-radius;
+        transform-scale: touch.pressed ? 0.96 : 1.0;
+        background: root.primary
+            ? (touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
+            : (touch.pressed ? Theme.panel-alt : Theme.raised-bg);
+        border-width: root.primary ? 0px : 1px;
+        border-color: Theme.rule-top;
+        animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
+        Text {
+            text: root.label;
+            font-size: 24px;
+            font-weight: 700;
+            color: root.primary ? Theme.butter-ink : Theme.ink-white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
     touch := TouchArea {
         enabled: root.enabled-touch;
@@ -547,14 +557,16 @@ export component PageHeader inherits Rectangle {
     callback back();
     width: Grid.col-width;
     height: 64px;
-    if root.back-shown: Rectangle {
+    Rectangle {
+        visible: root.back-shown;
         x: -16px;
         width: 64px;
         height: 64px;
         border-radius: 32px;
         background: back-touch.pressed ? Theme.surface-2 : transparent;
     }
-    if root.back-shown: Icon {
+    Icon {
+        visible: root.back-shown;
         x: -8px;
         y: 12px;
         width: 40px;
@@ -581,7 +593,8 @@ export component PageHeader inherits Rectangle {
         }
     }
     // The Wi-Fi signal, left of the clock.
-    if Status.wifi-level >= 0 && root.clock != "": Icon {
+    Icon {
+        visible: Status.wifi-level >= 0 && root.clock != "";
         x: clock-text.x - 12px - self.width;
         y: 18px;
         width: 28px;
@@ -832,7 +845,8 @@ export component Row inherits Rectangle {
         y: 0;
         width: parent.width - 72px;
     }
-    if root.icon.width > 0: Icon {
+    Icon {
+        visible: root.icon.width > 0;
         x: 24px;
         y: 24px;
         width: 28px;
@@ -862,7 +876,8 @@ export component Row inherits Rectangle {
         horizontal-alignment: right;
         overflow: elide;
     }
-    if root.kind == "page": Icon {
+    Icon {
+        visible: root.kind == "page";
         x: parent.width - 52px;
         y: 24px;
         width: 28px;
@@ -870,7 +885,8 @@ export component Row inherits Rectangle {
         source: Icons.chevron-right-28;
         color: Theme.text-3;
     }
-    if root.kind == "check" && root.on: Icon {
+    Icon {
+        visible: root.kind == "check" && root.on;
         x: parent.width - 52px;
         y: 24px;
         width: 28px;
@@ -942,22 +958,26 @@ export component Chip inherits Rectangle {
     in property <bool> still: Feedback.reduced-motion;
     callback clicked();
     height: 64px;
-    border-radius: Grid.track-radius;
-    transform-scale: touch.pressed ? 0.96 : 1.0;
-    background: root.chosen
-        ? (touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
-        : (touch.pressed ? Theme.panel-alt : Theme.raised-bg);
-    border-width: 1px;
-    border-color: root.chosen ? Theme.butter : Theme.rule-top;
-    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
-    animate background { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: ease-out; }
-    Text {
-        text: root.label;
-        font-size: 24px;
-        font-weight: 700;
-        color: root.chosen ? Theme.butter-ink : Theme.ink-white;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: Grid.track-radius;
+        transform-scale: touch.pressed ? 0.96 : 1.0;
+        background: root.chosen
+            ? (touch.pressed ? Theme.butter.darker(0.12) : Theme.butter)
+            : (touch.pressed ? Theme.panel-alt : Theme.raised-bg);
+        border-width: 1px;
+        border-color: root.chosen ? Theme.butter : Theme.rule-top;
+        animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.2, 0.9, 0.3, 1.0); }
+        animate background { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: ease-out; }
+        Text {
+            text: root.label;
+            font-size: 24px;
+            font-weight: 700;
+            color: root.chosen ? Theme.butter-ink : Theme.ink-white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
     touch := TouchArea {
         clicked => {
@@ -1304,9 +1324,14 @@ export component Dialog inherits Rectangle {
     property <float> box-alpha: clamp(self.amt / 0.72, 0.0, 1.0);
     property <float> start-scale: root.scrim ? 0.965 : 0.975;
     property <length> enter-lift: root.scrim ? 14px : 10px;
-    background: root.scrim ? #000000.with-alpha(0.80 * root.scrim-amt) : transparent;
-    // The question's window losing its scrim after the yes: a fade, not a jump.
-    animate background { duration: (root.still || Theme.is-night) ? 0ms : 160ms; }
+    // Inner scrim owns animated background so childless Dialog call sites share one sub-component instead of inlining 10x.
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: root.scrim ? #000000.with-alpha(0.80 * root.scrim-amt) : transparent;
+        // The question's window losing its scrim after the yes: a fade, not a jump.
+        animate background { duration: (root.still || Theme.is-night) ? 0ms : 160ms; }
+    }
     // Keep touch-blocking active across the full dismissal animation; only close when logically interactive.
     TouchArea {
         enabled: root.open-amt > 0.001;
@@ -1502,7 +1527,8 @@ export component Dialog inherits Rectangle {
             }
         }
         // The time left: a thin line that shrinks.
-        if root.left >= 0: Rectangle {
+        Rectangle {
+            visible: root.left >= 0;
             x: 48px;
             y: box.buttons-y + (root.buttons ? 88px + 24px : 0px);
             width: parent.width - 96px;
@@ -1511,7 +1537,7 @@ export component Dialog inherits Rectangle {
             background: Theme.line;
             Rectangle {
                 x: 0;
-                width: parent.width * root.left;
+                width: parent.width * max(0.0, root.left);
                 height: parent.height;
                 border-radius: 2px;
                 background: Theme.accent.with-alpha(0.8);

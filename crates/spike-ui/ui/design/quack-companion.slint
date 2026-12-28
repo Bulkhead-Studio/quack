@@ -109,10 +109,9 @@ export component QuackCompanionOverlay inherits Rectangle {
     property <length> card-h: root.portrait ? 736px : 480px;
     property <float> amt: (root.still || Theme.is-night) ? (root.open-amt > 0.001 ? 1.0 : 0.0) : clamp(root.open-amt, 0.0, 1.0);
     property <float> scrim-amt: clamp(self.amt / 0.82, 0.0, 1.0);
+    in property <bool> interactive: true;
     property <float> card-alpha: clamp(self.amt / 0.75, 0.0, 1.0);
 
-    width: 100%;
-    height: 100%;
     background: #000000.with-alpha(0.80 * root.scrim-amt);
 
     // Outside tap closes the overlay.
@@ -300,7 +299,8 @@ export component QuackCompanionOverlay inherits Rectangle {
             background: root.qr-image.width > 0 ? #ffffff : Theme.raised-bg;
             clip: true;
 
-            if root.qr-image.width > 0: Image {
+            Image {
+                visible: root.qr-image.width > 0;
                 x: 12px;
                 y: 12px;
                 width: 196px;
@@ -310,7 +310,8 @@ export component QuackCompanionOverlay inherits Rectangle {
                 image-rendering: pixelated;
             }
 
-            if root.qr-image.width == 0: Icon {
+            Icon {
+                visible: root.qr-image.width == 0;
                 x: 82px;
                 y: 82px;
                 width: 56px;
@@ -688,6 +689,7 @@ export component QuackCompanionOverlay inherits Rectangle {
             }
         }
     }
+    TouchArea { enabled: !root.interactive; }
 }
 
 export component QuackCompanionPairBanner inherits Rectangle {

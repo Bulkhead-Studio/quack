@@ -18,6 +18,29 @@ use slint::Model as _;
 
 const ANIMATE: Duration = Duration::from_millis(420);
 
+fn element_center(
+    app: &Appliance,
+    desc: &str,
+    pred: impl Fn(&serde_json::Value) -> bool,
+) -> [f32; 2] {
+    let (tree, _) = app.ui.screen.qa_ui_tree();
+    let el = tree["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| pred(e))
+        .unwrap_or_else(|| panic!("missing UI element: {desc}"));
+    let center = el["center"].as_array().unwrap();
+    [
+        center[0].as_f64().unwrap() as f32,
+        center[1].as_f64().unwrap() as f32,
+    ]
+}
+
+fn button_center(app: &Appliance, label: &str) -> [f32; 2] {
+    element_center(app, label, |e| e["role"] == "Button" && e["label"] == label)
+}
+
 #[test]
 fn test_quack_timer_projection_keeps_native_core_timer_rows() {
     let mut app = Appliance::new(false);
@@ -340,14 +363,32 @@ fn test_settings_brightness_writes_hardware_backlight() {
     app.gesture(&[[640.0, 20.0], [640.0, 90.0], [640.0, 180.0], [640.0, 260.0]]);
     app.settle(ANIMATE);
     assert_eq!(app.snap()["control_open"], true);
+    // Bento v3 Control Tray locks the Brightness TrayLevel while Auto Brightness is on;
+    // toggle the "Brightness" quick-control tile to Manual first, then drag the slider.
+    app.gesture(&[button_center(&app, "Brightness")]);
+    app.settle(Duration::from_millis(80));
     let before = std::fs::read_to_string(&app.backlight).unwrap();
     let brightness = app.snap()["brightness"].clone();
-    // Control Tray Brightness LevelBar spans y=348..420, x=238..890 (before Auto chip).
+    let (tree, _) = app.ui.screen.qa_ui_tree();
+    let b = tree["elements"]
+        .as_array()
+        .and_then(|els| {
+            els.iter().find(|e| {
+                e["role"].as_str() == Some("Slider") && e["label"].as_str() == Some("Brightness")
+            })
+        })
+        .and_then(|e| e["bounds"].as_array())
+        .expect("missing Brightness Slider in Control Tray");
+    let bx = b[0].as_f64().unwrap() as f32;
+    let by = b[1].as_f64().unwrap() as f32;
+    let bw = b[2].as_f64().unwrap() as f32;
+    let bh = b[3].as_f64().unwrap() as f32;
+    let cy = by + bh * 0.5;
     app.gesture(&[
-        [360.0, 384.0],
-        [450.0, 384.0],
-        [560.0, 384.0],
-        [680.0, 384.0],
+        [bx + bw * 0.20, cy],
+        [bx + bw * 0.35, cy],
+        [bx + bw * 0.50, cy],
+        [bx + bw * 0.65, cy],
     ]);
     let immediate = std::fs::read_to_string(&app.backlight).unwrap();
     app.settle(Duration::from_millis(100));
@@ -395,8 +436,8 @@ fn test_settings_volume_never_flashes_hud() {
 fn test_focus_tile_cycles_through_sleep_and_do_not_disturb() {
     let mut app = Appliance::new(true);
     for (mode, night, quiet) in [
-        ("sleep", true, true),
         ("do_not_disturb", false, true),
+        ("sleep", true, true),
         ("off", false, false),
     ] {
         app.ui.open_control();
@@ -406,11 +447,11 @@ fn test_focus_tile_cycles_through_sleep_and_do_not_disturb() {
             before["control_tiles"],
             json!(["wifi", "bluetooth", "mic", "focus", "presence", "settings"]),
         );
-        // Focus is the first tile on the second row.
-        app.gesture(&[[364.0, 176.0]]);
+        // Bento v3 Control Tray cycles Focus: off -> do_not_disturb -> sleep -> off.
+        app.gesture(&[button_center(&app, "Focus")]);
         assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == mode));
         if app.snap()["control_open"] == true {
-            app.gesture(&[[100.0, 250.0]]);
+            app.gesture(&[[640.0, 740.0]]);
         }
         app.settle(ANIMATE);
         let snap = app.snap();
@@ -426,9 +467,8 @@ fn test_settings_focus_segments_select_each_mode() {
     let mut app = Appliance::new(false);
     app.app("settings");
     app.settle(ANIMATE);
-    // Focus QuackSegmentedBar sits in left column x=68..606, y=287..331 (segments y=290..328).
-    for (x, mode) in [(516.0, "sleep"), (337.0, "do_not_disturb"), (158.0, "off")] {
-        app.gesture(&[[x, 309.0]]);
+    for (label, mode) in [("Sleep", "sleep"), ("DND", "do_not_disturb"), ("Off", "off")] {
+        app.gesture(&[button_center(&app, label)]);
         assert!(app.wait(Duration::from_secs(2), |a| {
             let snap = a.snap();
             snap["focus_mode"] == mode && snap["dnd"] == (mode != "off")
@@ -463,13 +503,12 @@ fn test_wake_enrollment_from_settings_in_both_orientations() {
         app.call("display.orientation_set", json!({"mode": orientation}));
         app.app("settings");
         app.settle(ANIMATE);
-        let (tree, _) = app.ui.screen.qa_ui_tree();
-        let manage = tree["elements"].as_array().unwrap().iter()
-            .find(|element| element["role"] == "Button"
-                && element["id"] == "QuackSettingsPage::wake-touch")
-            .expect("Wake Words management control");
-        let center = manage["center"].as_array().unwrap();
-        app.gesture(&[[center[0].as_f64().unwrap() as f32, center[1].as_f64().unwrap() as f32]]);
+        let center = element_center(&app, "Wake Words management control", |element| {
+            element["role"] == "Button"
+                && (element["id"] == "QuackSettingsPage::wake-touch"
+                    || element["label"] == "Wake Words")
+        });
+        app.gesture(&[center]);
         app.settle(ANIMATE);
         assert_eq!(app.snap()["page"], "wake-words", "{orientation}");
         app.gesture(&[record]);
@@ -506,7 +545,7 @@ fn test_home_focus_changes_respect_a_local_override() {
 
     app.app("settings");
     app.settle(ANIMATE);
-    app.gesture(&[[158.0, 309.0]]);
+    app.gesture(&[button_center(&app, "Off")]);
     assert!(app.wait(Duration::from_secs(2), |a| a.snap()["focus_mode"] == "off"));
 
     app.controller.runtime().ctx.attach_home(focus_fixture(" NIGHT ", "Refreshed Focus"));
@@ -839,9 +878,14 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
         "tile body tap did not re-open Climate control sheet: {}",
         app.snap()
     );
+    app.settle(ANIMATE);
 
-    // Landscape modal card is 780x520 at (250, 140); Hero '+' stepper sits at (498, 558).
-    app.gesture(&[[498.0, 558.0]]);
+    // Climate '+' stepper, HVAC 'Heat' mode, and Fan 'High' mode inside the 840x560 modal.
+    let plus_center = element_center(&app, "Climate '+' stepper", |e| {
+        e["label"].as_str() == Some("+")
+            || e["id"].as_str().is_some_and(|id| id.ends_with("::plus-touch"))
+    });
+    app.gesture(&[plus_center]);
     assert!(
         app.wait(Duration::from_secs(2), |_| {
             home.get_entity("climate.living_room")
@@ -852,8 +896,7 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
         home.get_entity("climate.living_room")
     );
 
-    // HVAC mode pill 'Heat' (index 2 in 3-col grid at right column x=600, y=248) -> center (941, 296).
-    app.gesture(&[[941.0, 296.0]]);
+    app.gesture(&[button_center(&app, "Heat")]);
     assert!(
         app.wait(Duration::from_secs(2), |_| {
             home.get_entity("climate.living_room")
@@ -863,8 +906,7 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
         home.get_entity("climate.living_room")
     );
 
-    // Fan mode pill 'High' (index 3 in 4-col grid at y=388+26=414..458) -> center (957, 436).
-    app.gesture(&[[957.0, 436.0]]);
+    app.gesture(&[button_center(&app, "High")]);
     assert!(
         app.wait(Duration::from_secs(2), |_| {
             home.get_entity("climate.living_room")
@@ -884,9 +926,13 @@ fn test_home_climate_sheet_opens_controls_and_closes() {
         "backdrop tap did not close control sheet: {}",
         app.snap()
     );
+    app.settle(ANIMATE);
 
-    // Icon badge tap at (82 + 48, 156 + 48) = (130, 204) toggles power directly without opening sheet.
-    app.gesture(&[[130.0, 204.0]]);
+    // Bento v3 places the direct power-toggle badge at the top-right of the tile (`badge-touch`).
+    let badge_center = element_center(&app, "Climate power badge", |e| {
+        e["id"].as_str().is_some_and(|id| id.ends_with("::badge-touch"))
+    });
+    app.gesture(&[badge_center]);
     assert!(
         app.wait(Duration::from_secs(2), |_| {
             home.get_entity("climate.living_room")

@@ -46,9 +46,10 @@ component WeatherGlyph inherits Rectangle {
         : root.kind == "partlycloudy" && !root.night
         ? "M3 9a4 4 0 0 1 7-3 M5 1v2M1 4l1 1m8-3-1 2 M5 20a4.5 4.5 0 0 1 0-9 5.6 5.6 0 0 1 10-2 5.5 5.5 0 1 1 2 11Z"
         : root.kind == "cloudy" ? "M6 18a5 5 0 0 1 0-10 6 6 0 0 1 11-1 5 5 0 1 1 1 11Z" : "";
-    if root.glyph != "": Path { width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+    Path { visible: root.glyph != ""; width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
         commands: root.glyph; fill: transparent; stroke: root.ink; stroke-width: self.width * 0.075; }
-    if root.glyph == "": Icon {
+    Icon {
+        visible: root.glyph == "";
         width: parent.width; height: parent.height; color: root.ink;
     source: root.kind == "sunny" ? (root.night ? Icons.weather-night-32 : Icons.weather-sunny-32)
         : root.kind == "clear-night" ? Icons.weather-night-32

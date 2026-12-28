@@ -13,6 +13,24 @@ import { Icon, Feedback } from "components.slint";
 import { QuackToggleSwitch } from "quack-components.slint";
 import { QuackBentoCard, QuackSegmentedTrack } from "quack-primitives.slint";
 
+// Shared non-inlined RTL-aware settings row chevron (avoids 10 duplicate ItemTrees).
+component SettingsChevron inherits Rectangle {
+    in property <bool> rtl: false;
+    width: 20px;
+    height: 20px;
+    Icon {
+        visible: !root.rtl;
+        x: 0px; y: 0px; width: 20px; height: 20px;
+        source: Icons.chevron-right-28; color: Theme.idle-ink;
+    }
+    Path {
+        visible: root.rtl;
+        x: 0px; y: 0px; width: 20px; height: 20px;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+    }
+}
+
 export component QuackSettingsPage inherits Rectangle {
     callback open-presence-setup();
     in-out property <string> clock-face: "flip";
@@ -145,8 +163,6 @@ export component QuackSettingsPage inherits Rectangle {
         : (root.land-row-h * 4 + root.grid-gap * 3))
         + (root.camera-available ? root.extra-cam-h + root.grid-gap : 0px) + 16px;
 
-    width: 100%;
-    height: 100%;
     background: Theme.screen-bg;
 
     // ---- Direction B Top Status Bar (Back + Settings | Power/Restart Icon + LTR Clock + Dot) ----
@@ -652,14 +668,10 @@ export component QuackSettingsPage inherits Rectangle {
                 }
             }
 
-            if !root.is-rtl: Icon {
-                x: parent.width - 36px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
-            }
-            if root.is-rtl: Path {
-                x: 16px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
-                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            SettingsChevron {
+                rtl: root.is-rtl;
+                x: root.is-rtl ? 16px : parent.width - 36px;
+                y: (parent.height - 20px) / 2;
             }
         }
 
@@ -756,14 +768,10 @@ export component QuackSettingsPage inherits Rectangle {
                 }
             }
 
-            if !root.is-rtl: Icon {
-                x: parent.width - 36px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
-            }
-            if root.is-rtl: Path {
-                x: 16px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
-                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            SettingsChevron {
+                rtl: root.is-rtl;
+                x: root.is-rtl ? 16px : parent.width - 36px;
+                y: (parent.height - 20px) / 2;
             }
         }
 
@@ -818,14 +826,10 @@ export component QuackSettingsPage inherits Rectangle {
                 }
             }
 
-            if !root.is-rtl: Icon {
-                x: parent.width - 36px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
-            }
-            if root.is-rtl: Path {
-                x: 16px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
-                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            SettingsChevron {
+                rtl: root.is-rtl;
+                x: root.is-rtl ? 16px : parent.width - 36px;
+                y: (parent.height - 20px) / 2;
             }
         }
 
@@ -882,14 +886,10 @@ export component QuackSettingsPage inherits Rectangle {
                 }
             }
 
-            if !root.is-rtl: Icon {
-                x: parent.width - 36px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
-            }
-            if root.is-rtl: Path {
-                x: 16px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
-                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            SettingsChevron {
+                rtl: root.is-rtl;
+                x: root.is-rtl ? 16px : parent.width - 36px;
+                y: (parent.height - 20px) / 2;
             }
         }
 
@@ -964,14 +964,10 @@ export component QuackSettingsPage inherits Rectangle {
                 }
             }
 
-            if !root.is-rtl: Icon {
-                x: parent.width - 36px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; source: Icons.chevron-right-28; color: Theme.idle-ink;
-            }
-            if root.is-rtl: Path {
-                x: 16px; y: (parent.height - 20px) / 2;
-                width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
-                commands: "M15 6l-6 6 6 6"; stroke: Theme.idle-ink; stroke-width: 2.2px; fill: transparent;
+            SettingsChevron {
+                rtl: root.is-rtl;
+                x: root.is-rtl ? 16px : parent.width - 36px;
+                y: (parent.height - 20px) / 2;
             }
         }
 

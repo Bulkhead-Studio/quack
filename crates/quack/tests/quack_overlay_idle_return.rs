@@ -340,7 +340,15 @@ fn canvas_interaction_and_work_reset_the_90_second_window() {
     f.poll(89_999, Phase::Home);
     f.assert_canvas(true);
     for (millis, command) in [(90_000, "show_hint"), (180_000, "next_round")] {
-        f.call("canvas.interact", json!({"command":command}));
+        let snap = f.controller.runtime().ctx.canvas.snapshot();
+        f.call(
+            "canvas.interact",
+            json!({
+                "command": command,
+                "session_id": snap.session_id,
+                "round_id": snap.round_id,
+            }),
+        );
         // Isolate the stage fingerprint from any SFX that could also hold it open.
         f.controller.runtime().ctx.canvas.take_display_frame();
         f.poll(millis, Phase::Home);
@@ -421,6 +429,24 @@ fn canvas_expiry_returns_to_playing_music() {
     f.call("app.open", json!({"app":"play"}));
     f.call("canvas.show", json!({"pack_id": BUILTIN_GUESS_SOUND_ID}));
     f.controller.runtime().ctx.canvas.take_display_frame();
+    // Launching a game stops pre-existing competing media so audio clues stay clear.
+    assert!(!f.controller.runtime().ctx.music.now_playing().playing);
+    // If external receiver playback starts while the canvas is open, idle expiry returns to it.
+    f.controller.runtime().ctx.music.ingest_receiver_state(
+        "spotify",
+        MusicProviderKind::Spotify,
+        "Spotify",
+        "Fixture track",
+        "Fixture artist",
+        None,
+        None,
+        true,
+        0,
+        Some(300_000),
+        0,
+        ClockConfidence::Exact,
+        None,
+    );
 
     f.poll(0, Phase::Home);
     f.assert_canvas(true);

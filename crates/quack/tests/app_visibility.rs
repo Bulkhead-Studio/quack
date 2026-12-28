@@ -205,8 +205,17 @@ fn home_rows_leave_clock_and_return_at_the_same_scroll() {
             assert_eq!(items(&screen, "MintDeviceTile").len(), expected);
         };
         open();
+        let rooms_btn = ElementHandle::find_by_accessible_label(&screen, "Rooms")
+            .next().expect("Rooms filter toggle");
+        let rpos = rooms_btn.absolute_position();
+        let rsz = rooms_btn.size();
+        // Tap lower half of the 44px header button (y=46px), cleanly below the 36px subpage tray drag strip.
+        touch(&screen, &[(rpos.x + rsz.width / 2.0, rpos.y + rsz.height - 8.0)]);
+        tick(32);
+        let _ = items(&screen, "MintChip");
         tap_element(&screen, ElementHandle::find_by_accessible_label(&screen, "Family Room")
             .next().expect("Family Room filter"));
+        tick(32);
         assert_eq!(screen.get_home_room(), "family-room");
         let before = first_row_y(&screen, "MintDeviceTile");
         // The portrait Home page fits its eight tiles without scrolling.

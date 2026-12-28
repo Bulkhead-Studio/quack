@@ -12,6 +12,26 @@
 
 import { Theme, Grid } from "tokens.slint";
 
+// Compact snapshots held across sound flip/exit animations (avoids 19 separate root properties on CompanionWindow).
+export struct SoundCardSnap {
+    image: image,
+    title: string,
+    subtitle: string,
+    focal-x: float,
+    focal-y: float,
+    portrait-mode: string,
+    generated: bool,
+    pinned: bool,
+    key: string,
+}
+
+export struct AmbientSoundSnap {
+    title: string,
+    bg: color,
+    pose: image,
+    frame: image,
+}
+
 // Shared pure motion math (single Rust codegen unit, zero per-surface ItemTree overhead).
 export global MotionMath {
     public pure function settled(open: bool, amt: float) -> bool {
@@ -64,23 +84,12 @@ export component QuackCardCorners inherits Rectangle {
     in property <length> radius: Grid.card-radius;
     in property <color> surround: Theme.screen-bg;
 
-    width: 100%;
-    height: 100%;
     background: transparent;
 
-    for i in 4: Path {
-        x: mod(i, 2) == 0 ? 0px : parent.width - self.width;
-        y: i < 2 ? 0px : parent.height - self.height;
-        width: root.radius;
-        height: root.radius;
-        viewbox-width: 32;
-        viewbox-height: 32;
-        commands: i == 0 ? "M0 0H32A32 32 0 0 0 0 32Z"
-            : i == 1 ? "M32 0V32A32 32 0 0 0 0 0Z"
-            : i == 2 ? "M0 32V0A32 32 0 0 0 32 32Z"
-            : "M32 32H0A32 32 0 0 0 32 0Z";
-        fill: root.surround;
-    }
+    Path { x: 0px; y: 0px; width: root.radius; height: root.radius; viewbox-width: 32; viewbox-height: 32; commands: "M0 0H32A32 32 0 0 0 0 32Z"; fill: root.surround; }
+    Path { x: parent.width - self.width; y: 0px; width: root.radius; height: root.radius; viewbox-width: 32; viewbox-height: 32; commands: "M32 0V32A32 32 0 0 0 0 0Z"; fill: root.surround; }
+    Path { x: 0px; y: parent.height - self.height; width: root.radius; height: root.radius; viewbox-width: 32; viewbox-height: 32; commands: "M0 32V0A32 32 0 0 0 32 32Z"; fill: root.surround; }
+    Path { x: parent.width - self.width; y: parent.height - self.height; width: root.radius; height: root.radius; viewbox-width: 32; viewbox-height: 32; commands: "M32 32H0A32 32 0 0 0 32 0Z"; fill: root.surround; }
 }
 
 // 2.5D horizontal card turn stage around the central vertical axis.
@@ -118,12 +127,11 @@ export component QuackCardFlipStage inherits Rectangle {
         min(card-clip.width, card-clip.height) / 2
     );
 
-    width: 100%;
-    height: 100%;
     background: transparent;
 
     // Opaque stationary table behind the turning card: Home and Screensaver never peek through corners.
-    if root.is-flipping: Rectangle {
+    Rectangle {
+        visible: root.is-flipping;
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -132,7 +140,8 @@ export component QuackCardFlipStage inherits Rectangle {
     }
 
     // Flat shadow beneath the turning card (no animated blur).
-    if root.is-flipping: Rectangle {
+    Rectangle {
+        visible: root.is-flipping;
         x: root.sw-x;
         y: root.sw-y + round(8px * root.lift / 1px) * 1px;
         width: root.projected-w;
@@ -160,41 +169,37 @@ export component QuackCardFlipStage inherits Rectangle {
             @children
         }
 
-        // Outgoing face directional darkening as it turns edge-on.
-        if root.is-flipping && !root.incoming-face: Rectangle {
+        // Outgoing face directional darkening / incoming face directional specular sheen.
+        Rectangle {
+            visible: root.is-flipping;
             x: 0px;
             y: 0px;
             width: parent.width;
             height: parent.height;
-            background: @linear-gradient(
-                90deg,
-                #000000.with-alpha(0.06 * root.fold) 0%,
-                #000000.with-alpha(root.shade-max * root.fold) 100%
-            );
-        }
-
-        // Incoming face directional specular sheen on the opposite edge as it unfolds.
-        if root.is-flipping && root.incoming-face: Rectangle {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            height: parent.height;
-            background: @linear-gradient(
-                90deg,
-                #ffffff.with-alpha(root.sheen-max * root.fold) 0%,
-                #ffffff00 58%
-            );
+            background: !root.incoming-face
+                ? @linear-gradient(
+                    90deg,
+                    #000000.with-alpha(0.06 * root.fold) 0%,
+                    #000000.with-alpha(root.shade-max * root.fold) 100%
+                )
+                : @linear-gradient(
+                    90deg,
+                    #ffffff.with-alpha(root.sheen-max * root.fold) 0%,
+                    #ffffff00 58%
+                );
         }
 
         // Dynamic rounded corners morphing 0 -> Grid.card-radius -> 0 via square-clip corner masks.
-        if root.is-flipping && root.card-radius > 0.5px: QuackCardCorners {
+        QuackCardCorners {
+            visible: root.is-flipping && root.card-radius > 0.5px;
             radius: root.card-radius;
             surround: root.table-color;
         }
     }
 
     // Crisp 2px physical card edge at maximum midpoint compression (no dwell).
-    if root.is-flipping && abs(root.t - 0.5) < 0.045: Rectangle {
+    Rectangle {
+        visible: root.is-flipping && abs(root.t - 0.5) < 0.045;
         x: round((root.width - 2px) / 2 / 1px) * 1px;
         y: root.sw-y;
         width: 2px;
@@ -203,5 +208,5 @@ export component QuackCardFlipStage inherits Rectangle {
     }
 
     // Block all taps during flip so touches never pierce through to an underlying library.
-    if root.is-flipping: TouchArea {}
+    TouchArea { enabled: root.is-flipping; }
 }

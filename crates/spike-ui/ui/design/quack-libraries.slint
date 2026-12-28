@@ -22,12 +22,14 @@ export component AppHeader inherits Rectangle {
     Rectangle {
         x: root.rtl ? parent.width - self.width - 24px : 24px;
         width: heading.preferred-width + 46px; height: parent.height;
-        if root.rtl: Path {
+        Path {
+            visible: root.rtl;
             x: parent.width - self.width; y: (parent.height - self.height) / 2;
             width: 22px; height: 22px; viewbox-width: 24; viewbox-height: 24;
             commands: "M4 12h15m-7-7 7 7-7 7"; stroke: Theme.ink-white; stroke-width: 2px; fill: transparent;
         }
-        if !root.rtl: Icon {
+        Icon {
+            visible: !root.rtl;
             x: 0px;
             y: (parent.height - self.height) / 2;
             width: 22px; height: 22px;
@@ -75,8 +77,6 @@ export component QuackSoundPhotoFace inherits Rectangle {
     in property <float> focal-y: 0.25;
     in property <bool> still: false;
 
-    width: 100%;
-    height: 100%;
     background: #000000;
     clip: true;
 
@@ -144,8 +144,6 @@ export component QuackSoundsOverlay inherits Rectangle {
         }
     }
 
-    width: 100%;
-    height: 100%;
     background: #000000;
     clip: true;
 
@@ -545,7 +543,8 @@ component SoundLibraryCard inherits Rectangle {
 
     clip: true;
 
-    if root.pack.thumb.width > 0: Image {
+    Image {
+        visible: root.pack.thumb.width > 0;
         width: root.width;
         height: root.height;
         source: root.pack.thumb;
@@ -620,7 +619,8 @@ component SoundLibraryCard inherits Rectangle {
         }
     }
 
-    if root.pack.generating: Rectangle {
+    Rectangle {
+        visible: root.pack.generating;
         x: 20px; y: parent.height - 14px; width: parent.width - 40px; height: 5px;
         background: #ffffff45;
         Rectangle { x: root.rtl ? parent.width - self.width : 0px; width: parent.width * clamp(root.pack.progress,0,1); height: parent.height; background: Theme.butter; }
@@ -640,41 +640,46 @@ component SoundLibraryKey inherits Rectangle {
 
     min-width: inner.preferred-width;
     height: root.key-height;
-    border-radius: Grid.key-radius;
-    transform-scale: key-touch.pressed ? 0.96 : 1.0;
-    background: root.selected
-        ? (key-touch.pressed ? Theme.cream.darker(0.12) : Theme.cream)
-        : root.accent-tint
-            ? (key-touch.pressed ? Theme.accent.with-alpha(0.26) : Theme.accent.with-alpha(0.16))
-            : (key-touch.pressed ? Theme.raised-bg : Theme.track-bg);
-    border-width: root.selected ? 0px : 1px;
-    border-color: root.accent-tint ? Theme.accent.with-alpha(0.65) : Theme.track-border;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
 
-    animate transform-scale {
-        duration: (root.still || Theme.is-night) ? 0ms : 120ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-    animate background {
-        duration: (root.still || Theme.is-night) ? 0ms : 140ms;
-        easing: ease-out;
-    }
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: Grid.key-radius;
+        transform-scale: key-touch.pressed ? 0.96 : 1.0;
+        background: root.selected
+            ? (key-touch.pressed ? Theme.cream.darker(0.12) : Theme.cream)
+            : root.accent-tint
+                ? (key-touch.pressed ? Theme.accent.with-alpha(0.26) : Theme.accent.with-alpha(0.16))
+                : (key-touch.pressed ? Theme.raised-bg : Theme.track-bg);
+        border-width: root.selected ? 0px : 1px;
+        border-color: root.accent-tint ? Theme.accent.with-alpha(0.65) : Theme.track-border;
 
-    inner := HorizontalLayout {
-        padding-left: 18px;
-        padding-right: 18px;
-        alignment: center;
+        animate transform-scale {
+            duration: (root.still || Theme.is-night) ? 0ms : 120ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+        animate background {
+            duration: (root.still || Theme.is-night) ? 0ms : 140ms;
+            easing: ease-out;
+        }
 
-        Text {
-            text: root.label;
-            font-size: root.label-size;
-            font-weight: (root.selected || root.accent-tint) ? 600 : 500;
-            color: root.selected
-                ? Theme.cream-ink
-                : root.accent-tint ? Theme.accent : Theme.idle-ink;
-            vertical-alignment: center;
+        inner := HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            alignment: center;
+
+            Text {
+                text: root.label;
+                font-size: root.label-size;
+                font-weight: (root.selected || root.accent-tint) ? 600 : 500;
+                color: root.selected
+                    ? Theme.cream-ink
+                    : root.accent-tint ? Theme.accent : Theme.idle-ink;
+                vertical-alignment: center;
+            }
         }
     }
 

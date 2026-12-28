@@ -22,14 +22,15 @@ export component QuackLiveWave inherits Rectangle {
     private property <angle> beat: root.frozen ? 0deg : animation-tick() / (root.phase == "thinking" ? 1400ms : 900ms) * 360deg;
     private property <color> ink: root.phase == "thinking" ? Theme.butter-ink
         : root.phase == "speaking" ? Theme.orange-ink : Theme.sky-ink;
-    background: root.phase == "thinking" ? Theme.butter : root.phase == "speaking" ? Theme.orange : Theme.sky;
+    private property <color> bg: root.phase == "thinking" ? Theme.butter : root.phase == "speaking" ? Theme.orange : Theme.sky;
     // A short reply can switch phase halfway through the full-screen entrance.
     // Use a steady blend across entry and settling. Easing both at once
     // concentrates the brightness change in the last frames of the slide.
-    animate background, ink {
+    animate bg, ink {
         duration: root.frozen || root.compact ? 0ms : Motion.page-push-ms + Motion.palette-morph-ms;
         easing: linear;
     }
+    background: root.bg;
     accessible-role: image;
     accessible-label: root.phase == "thinking" ? @tr("Thinking") : root.phase == "speaking" ? @tr("Speaking") : @tr("Listening");
     bars-area := Rectangle {
@@ -209,8 +210,6 @@ export component QuackWakeWordsPage inherits Rectangle {
     property <length> pad-x: root.width >= 900px ? 48px : 32px;
     out property <length> record-button-x: root.width - 24px - record-button.width;
 
-    width: 100%;
-    height: 100%;
     background: Theme.screen-bg;
 
     QuackPageHeader {
@@ -401,10 +400,9 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
 
     property <float> amt: (root.still || Theme.is-night) ? (root.open-amt > 0.001 ? 1.0 : 0.0) : clamp(root.open-amt, 0.0, 1.0);
     property <float> scrim-amt: clamp(self.amt / 0.82, 0.0, 1.0);
+    in property <bool> interactive: true;
     property <float> card-alpha: clamp(self.amt / 0.75, 0.0, 1.0);
 
-    width: 100%;
-    height: 100%;
     background: #000000.with-alpha(0.90 * root.scrim-amt);
 
     // Swallow taps behind the enrollment modal.
@@ -893,6 +891,7 @@ export component QuackWakeEnrollOverlay inherits Rectangle {
             }
         }
     }
+    TouchArea { enabled: !root.interactive; }
 }
 
 export component QuackPresenceSetupOverlay inherits Rectangle {
@@ -918,10 +917,9 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
 
     property <float> amt: (root.still || Theme.is-night) ? (root.open-amt > 0.001 ? 1.0 : 0.0) : clamp(root.open-amt, 0.0, 1.0);
     property <float> scrim-amt: clamp(self.amt / 0.82, 0.0, 1.0);
+    in property <bool> interactive: true;
     property <float> card-alpha: clamp(self.amt / 0.75, 0.0, 1.0);
 
-    width: 100%;
-    height: 100%;
     background: transparent;
 
     // Separate dim scrim sibling so the modal card never inherits parent opacity.
@@ -1355,4 +1353,5 @@ export component QuackPresenceSetupOverlay inherits Rectangle {
             overflow: elide;
         }
     }
+    TouchArea { enabled: !root.interactive; }
 }

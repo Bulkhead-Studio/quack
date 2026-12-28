@@ -150,8 +150,6 @@ export component QuackFamilyStage inherits Rectangle {
     // Keep in sync with Rust's exit delay before dropping a `leaving` member.
     out property <duration> exit-ms: (root.still || Theme.is-night || root.night) ? 0ms : 320ms;
 
-    width: 100%;
-    height: 100%;
     background: transparent;
 
     for m in root.members: FamilyMember {
@@ -604,11 +602,12 @@ component MintPresencePill inherits Rectangle {
     in property <MintPresence> person;
     in property <bool> still: false;
 
+    private property <color> bg: root.person.home ? Theme.panel-alt : transparent;
+    animate bg { duration: (root.still || Theme.is-night) ? 0ms : 240ms; easing: ease-out; }
     height: 48px;
     width: max(120px, name.preferred-width + 76px);
     border-radius: 10px;
-    background: root.person.home ? Theme.panel-alt : transparent;
-    animate background { duration: (root.still || Theme.is-night) ? 0ms : 240ms; easing: ease-out; }
+    background: root.bg;
 
     ring := Rectangle {
         x: 8px;
@@ -630,7 +629,8 @@ component MintPresencePill inherits Rectangle {
             vertical-alignment: center;
         }
         // Pet: a drawn paw (pad + four toes).
-        if root.person.kind == "pet": Rectangle {
+        Rectangle {
+            visible: root.person.kind == "pet";
             x: 0;
             y: 0;
             width: parent.width;
@@ -641,7 +641,8 @@ component MintPresencePill inherits Rectangle {
             Rectangle { x: 16.5px; y: 6px; width: 4.5px; height: 5.5px; border-radius: 2px; background: ring.ink; }
             Rectangle { x: 21.5px; y: 9px; width: 4.5px; height: 5.5px; border-radius: 2px; background: ring.ink; }
         }
-        if root.person.kind != "guest" && root.person.kind != "pet": Icon {
+        Icon {
+            visible: root.person.kind != "guest" && root.person.kind != "pet";
             x: 7px;
             y: 7px;
             width: 18px;
@@ -680,7 +681,8 @@ component MintStateCard inherits QuackBentoCard {
     if root.busy: QuackLoadingStage {
         label: root.title; subtitle: root.hint; still: root.still;
     }
-    if !root.busy: Rectangle {
+    Rectangle {
+        visible: !root.busy;
         x: (parent.width - 14px) / 2;
         y: 36px;
         width: 14px;
@@ -748,25 +750,30 @@ component MintSheetPill inherits Rectangle {
     callback clicked();
 
     height: 44px;
-    border-radius: Grid.key-radius;
-    transform-scale: touch.pressed ? 0.97 : 1.0;
-    background: root.active
-        ? (touch.pressed ? root.tint.darker(0.12) : root.tint)
-        : (touch.pressed ? Theme.raised-bg : Theme.panel-alt);
-    animate background { duration: (root.still || Theme.is-night) ? 0ms : 150ms; easing: ease-out; }
-    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : 100ms; easing: ease-out; }
 
-    Text {
-        x: 6px;
-        width: parent.width - 12px;
+    Rectangle {
+        width: parent.width;
         height: parent.height;
-        text: root.label;
-        font-size: 16px;
-        font-weight: root.active ? 600 : 500;
-        color: root.active ? Theme.on-accent : Theme.idle-ink;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
+        border-radius: Grid.key-radius;
+        transform-scale: touch.pressed ? 0.97 : 1.0;
+        background: root.active
+            ? (touch.pressed ? root.tint.darker(0.12) : root.tint)
+            : (touch.pressed ? Theme.raised-bg : Theme.panel-alt);
+        animate background { duration: (root.still || Theme.is-night) ? 0ms : 150ms; easing: ease-out; }
+        animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : 100ms; easing: ease-out; }
+
+        Text {
+            x: 6px;
+            width: parent.width - 12px;
+            height: parent.height;
+            text: root.label;
+            font-size: 16px;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? Theme.on-accent : Theme.idle-ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
 
     touch := TouchArea {
@@ -846,6 +853,7 @@ component MintDeviceSheet inherits Rectangle {
     in property <bool> still: false;
     in property <float> open-amt: 1.0;
     callback closed();
+    callback drag-dismissed();
     callback command(string, string, string);
 
     property <float> amt: (root.still || Theme.is-night) ? (root.open-amt > 0.001 ? 1.0 : 0.0) : clamp(root.open-amt, 0.0, 1.0);
@@ -924,7 +932,7 @@ component MintDeviceSheet inherits Rectangle {
         root.kelvin-dirty = false;
     }
     function send-command(action: string, arg: string) {
-        if !root.sheet.available {
+        if !root.sheet.available || root.dismissing {
             root.clear-optimism();
             return;
         }
@@ -1008,12 +1016,17 @@ component MintDeviceSheet inherits Rectangle {
         return k;
     }
 
-    background: root.portrait
-        ? #000000.with-alpha(clamp(1.0 - root.card-drag-y / max(1px, card.height), 0.0, 1.0) * 0.72 * root.scrim-amt)
-        : #000000.with-alpha(0.59 * root.scrim-amt);
-    animate background {
-        duration: (root.still || Theme.is-night || root.card-dragging) ? 0ms : 170ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    // Inner scrim owns animated background so MintDeviceSheet stays a separate sub-component.
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: root.portrait
+            ? #000000.with-alpha(clamp(1.0 - root.card-drag-y / max(1px, card.height), 0.0, 1.0) * 0.72 * root.scrim-amt)
+            : #000000.with-alpha(0.59 * root.scrim-amt);
+        animate background {
+            duration: (root.still || Theme.is-night || root.card-dragging) ? 0ms : 170ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
     }
 
     dismiss-timer := Timer {
@@ -1021,8 +1034,8 @@ component MintDeviceSheet inherits Rectangle {
         running: root.dismissing;
         triggered => {
             root.dismissing = false;
+            root.drag-dismissed();
             root.card-drag-y = 0px;
-            root.closed();
         }
     }
 
@@ -1790,8 +1803,8 @@ component MintDeviceSheet inherits Rectangle {
                     Feedback.back();
                     root.card-dragging = false;
                     if (root.still || Theme.is-night) {
+                        root.drag-dismissed();
                         root.card-drag-y = 0px;
-                        root.closed();
                     } else {
                         root.dismissing = true;
                         root.card-drag-y = card.height + 40px;
@@ -1809,6 +1822,9 @@ component MintDeviceSheet inherits Rectangle {
             }
         }
     }
+
+    // Consume all taps immediately once portrait swipe dismissal commits.
+    if root.dismissing: TouchArea {}
 }
 
 export component QuackMintHomeApp inherits Rectangle {
@@ -1934,8 +1950,6 @@ export component QuackMintHomeApp inherits Rectangle {
         }
     }
 
-    width: 100%;
-    height: 100%;
     background: Theme.screen-bg;
 
     in property <string> clock;
@@ -2271,7 +2285,11 @@ export component QuackMintHomeApp inherits Rectangle {
         }
     }
     property <bool> sheet-open-live: root.control-sheet.open;
-    changed sheet-open-live => { root.sheet-snapped = false; }
+    changed sheet-open-live => {
+        if (root.sheet-open-live) {
+            root.sheet-snapped = false;
+        }
+    }
     property <float> sheet-open-amt: root.sheet-open-live ? 1.0 : 0.0;
     animate sheet-open-amt {
         duration: root.home-motion-off ? 0ms : (root.sheet-open-live ? Motion.modal-enter-ms : Motion.modal-exit-ms);
@@ -2298,6 +2316,12 @@ export component QuackMintHomeApp inherits Rectangle {
             swing-modes: root.sheet-swing-modes;
             still: root.home-motion-off || root.sheet-snapped;
             closed => { if (root.sheet-open-live) { root.device-sheet-closed(); } }
+            drag-dismissed => {
+                if (root.sheet-open-live) {
+                    root.sheet-snapped = true;
+                    root.device-sheet-closed();
+                }
+            }
             command(id, action, arg) => { if (root.sheet-open-live) { root.device-command(id, action, arg); } }
         }
         // Stationary top-z shield prevents any departing sheet control (e.g. Cover Open) or

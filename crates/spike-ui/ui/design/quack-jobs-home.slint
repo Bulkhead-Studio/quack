@@ -42,242 +42,184 @@ export component QuackJobCard inherits Rectangle {
     property <float> pct: clamp(root.job.progress, 0.0, 1.0);
 
     height: root.compact ? 76px : 84px;
-    border-radius: root.compact ? Grid.tile-radius : Grid.card-radius;
-    transform-scale: card-touch.pressed ? 0.98 : 1.0;
-    background: card-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
-    border-width: 1px;
-    border-color: Theme.rule-top;
 
-    animate transform-scale {
-        duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-    }
-
-    // Tap card body (opens Jobs sheet on Clock or Control Tray).
-    card-touch := TouchArea {
-        clicked => {
-            Feedback.tap();
-            root.tapped(root.job.id);
-        }
-    }
-
-    // Leading status dot: butter/accent (running/queued), ok green (ready), danger coral (failed).
     Rectangle {
-        x: 24px;
-        y: (parent.height - 10px) / 2;
-        width: 10px;
-        height: 10px;
-        border-radius: 5px;
-        background: root.is-ready ? Theme.ok
-            : root.is-failed ? Theme.danger
-            : root.is-running ? Theme.panel-accent : Theme.idle-ink;
-    }
-
-    // Two-line label + stage/status/error.
-    Text {
-        x: 50px;
-        y: root.compact ? 11px : 14px;
-        width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 196px : root.is-cancelled ? 138px : root.show-cancel ? 148px : 96px);
-        text: root.job.label;
-        font-size: root.compact ? 22px : 24px;
-        font-weight: 600;
-        color: Theme.ink-white;
-        overflow: elide;
-    }
-    Text {
-        x: 50px;
-        y: root.compact ? 42px : 47px;
-        width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 196px : root.is-cancelled ? 138px : root.show-cancel ? 148px : 96px);
-        text: root.is-ready ? "Ready"
-            : root.is-failed ? (root.job.error != "" ? root.job.error : "Failed")
-            : root.is-cancelled ? "Cancelled"
-            : (root.job.stage != "" ? root.job.stage : "Working…");
-        font-size: root.compact ? 18px : 19px;
-        color: root.is-failed ? Theme.danger : Theme.idle-ink;
-        overflow: elide;
-    }
-
-    // Running / Queued right-side percentage (+ optional quiet Cancel button in Jobs sheet / Tray).
-    if root.is-running: Text {
-        x: parent.width - (root.show-cancel ? 78px : 24px) - self.width;
-        y: 0;
-        width: self.preferred-width;
-        height: parent.height - 4px;
-        text: round(root.pct * 100) + "%";
-        font-family: "DM Sans Tnum";
-        font-size: 22px;
-        color: Theme.idle-ink;
-        vertical-alignment: center;
-    }
-
-    if root.is-running && root.show-cancel: Rectangle {
-        x: parent.width - 62px;
-        y: (parent.height - 48px) / 2;
-        width: 48px;
-        height: 48px;
-
-        Rectangle {
-            x: 4px;
-            y: 4px;
-            width: 40px;
-            height: 40px;
-            border-radius: Grid.control-radius;
-            background: cancel-touch.pressed ? Theme.panel-alt : Theme.panel;
-            border-width: 1px;
-            border-color: Theme.rule-top;
-
-            Icon {
-                x: 10px;
-                y: 10px;
-                width: 20px;
-                height: 20px;
-                source: Icons.close-36;
-                color: Theme.idle-ink;
-            }
-        }
-
-        cancel-touch := TouchArea {
-            clicked => {
-                Feedback.tap();
-                root.cancel-clicked(root.job.id);
-            }
-        }
-    }
-
-    // Ready: solid butter action button ("Play" / "Open") + quiet Dismiss (×) button.
-    if root.is-ready: HorizontalLayout {
-        x: parent.width - 16px - self.preferred-width;
-        y: (parent.height - 46px) / 2;
-        width: self.preferred-width;
-        height: 46px;
-        spacing: 8px;
-
-        Rectangle {
-            width: max(88px, act-lbl.preferred-width + 36px);
-            height: 46px;
-            border-radius: Grid.track-radius;
-            background: act-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
-            border-width: 0px;
-
-            act-lbl := Text {
-                width: parent.width;
-                height: parent.height;
-                text: root.job.action-label != "" ? root.job.action-label : "Open";
-                font-size: 20px;
-                font-weight: 700;
-                color: Theme.butter-ink;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-
-            act-touch := TouchArea {
-                clicked => {
-                    Feedback.tap();
-                    root.action-clicked(root.job.id);
-                }
-            }
-        }
-
-        Rectangle {
-            width: 46px;
-            height: 46px;
-            border-radius: Grid.track-radius;
-            background: ready-dismiss-touch.pressed ? Theme.panel-alt : Theme.panel;
-            border-width: 1px;
-            border-color: Theme.rule-top;
-
-            Icon {
-                x: 13px;
-                y: 13px;
-                width: 20px;
-                height: 20px;
-                source: Icons.close-36;
-                color: Theme.idle-ink;
-            }
-
-            ready-dismiss-touch := TouchArea {
-                clicked => {
-                    Feedback.tap();
-                    root.dismiss-clicked(root.job.id);
-                }
-            }
-        }
-    }
-
-    // Cancelled: quiet Dismiss button so cancelled tasks can always be cleared.
-    if root.is-cancelled: Rectangle {
-        x: parent.width - 18px - self.width;
-        y: (parent.height - 44px) / 2;
-        width: max(100px, cancel-dismiss-lbl.preferred-width + 32px);
-        height: 44px;
-        border-radius: Grid.track-radius;
-        background: cancel-dismiss-touch.pressed ? Theme.panel-alt : transparent;
+        width: parent.width;
+        height: parent.height;
+        border-radius: root.compact ? Grid.tile-radius : Grid.card-radius;
+        transform-scale: card-touch.pressed ? 0.98 : 1.0;
+        background: card-touch.pressed ? Theme.panel-alt : Theme.raised-bg;
         border-width: 1px;
         border-color: Theme.rule-top;
 
-        cancel-dismiss-lbl := Text {
-            width: parent.width;
-            height: parent.height;
-            text: "Dismiss";
-            font-size: 19px;
+        animate transform-scale {
+            duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms;
+            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        }
+
+        // Tap card body (opens Jobs sheet on Clock or Control Tray).
+        card-touch := TouchArea {
+            clicked => {
+                Feedback.tap();
+                root.tapped(root.job.id);
+            }
+        }
+
+        // Leading status dot: butter/accent (running/queued), ok green (ready), danger coral (failed).
+        Rectangle {
+            x: 24px;
+            y: (parent.height - 10px) / 2;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: root.is-ready ? Theme.ok
+                : root.is-failed ? Theme.danger
+                : root.is-running ? Theme.panel-accent : Theme.idle-ink;
+        }
+
+        // Two-line label + stage/status/error.
+        Text {
+            x: 50px;
+            y: root.compact ? 11px : 14px;
+            width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 196px : root.is-cancelled ? 138px : root.show-cancel ? 148px : 96px);
+            text: root.job.label;
+            font-size: root.compact ? 22px : 24px;
             font-weight: 600;
+            color: Theme.ink-white;
+            overflow: elide;
+        }
+        Text {
+            x: 50px;
+            y: root.compact ? 42px : 47px;
+            width: parent.width - 50px - (root.is-failed ? 248px : root.is-ready ? 196px : root.is-cancelled ? 138px : root.show-cancel ? 148px : 96px);
+            text: root.is-ready ? "Ready"
+                : root.is-failed ? (root.job.error != "" ? root.job.error : "Failed")
+                : root.is-cancelled ? "Cancelled"
+                : (root.job.stage != "" ? root.job.stage : "Working…");
+            font-size: root.compact ? 18px : 19px;
+            color: root.is-failed ? Theme.danger : Theme.idle-ink;
+            overflow: elide;
+        }
+
+        // Running / Queued right-side percentage (+ optional quiet Cancel button in Jobs sheet / Tray).
+        if root.is-running: Text {
+            x: parent.width - (root.show-cancel ? 78px : 24px) - self.width;
+            y: 0;
+            width: self.preferred-width;
+            height: parent.height - 4px;
+            text: round(root.pct * 100) + "%";
+            font-family: "DM Sans Tnum";
+            font-size: 22px;
             color: Theme.idle-ink;
-            horizontal-alignment: center;
             vertical-alignment: center;
         }
 
-        cancel-dismiss-touch := TouchArea {
-            clicked => {
-                Feedback.tap();
-                root.dismiss-clicked(root.job.id);
-            }
-        }
-    }
+        if root.is-running && root.show-cancel: Rectangle {
+            x: parent.width - 62px;
+            y: (parent.height - 48px) / 2;
+            width: 48px;
+            height: 48px;
 
-    // Failed: quiet Retry + Dismiss buttons.
-    if root.is-failed: HorizontalLayout {
-        x: parent.width - 18px - self.preferred-width;
-        y: (parent.height - 44px) / 2;
-        width: self.preferred-width;
-        height: 44px;
-        spacing: 10px;
+            Rectangle {
+                x: 4px;
+                y: 4px;
+                width: 40px;
+                height: 40px;
+                border-radius: Grid.control-radius;
+                background: cancel-touch.pressed ? Theme.panel-alt : Theme.panel;
+                border-width: 1px;
+                border-color: Theme.rule-top;
 
-        Rectangle {
-            width: max(88px, retry-lbl.preferred-width + 32px);
-            height: 44px;
-            border-radius: Grid.track-radius;
-            background: retry-touch.pressed ? Theme.panel-alt : Theme.panel;
-            border-width: 1px;
-            border-color: Theme.rule-top;
-
-            retry-lbl := Text {
-                width: parent.width;
-                height: parent.height;
-                text: "Retry";
-                font-size: 19px;
-                font-weight: 600;
-                color: Theme.panel-accent;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+                Icon {
+                    x: 10px;
+                    y: 10px;
+                    width: 20px;
+                    height: 20px;
+                    source: Icons.close-36;
+                    color: Theme.idle-ink;
+                }
             }
 
-            retry-touch := TouchArea {
+            cancel-touch := TouchArea {
                 clicked => {
                     Feedback.tap();
-                    root.retry-clicked(root.job.id);
+                    root.cancel-clicked(root.job.id);
                 }
             }
         }
 
-        Rectangle {
-            width: max(100px, dismiss-lbl.preferred-width + 32px);
+        // Ready: solid butter action button ("Play" / "Open") + quiet Dismiss (×) button.
+        if root.is-ready: HorizontalLayout {
+            x: parent.width - 16px - self.preferred-width;
+            y: (parent.height - 46px) / 2;
+            width: self.preferred-width;
+            height: 46px;
+            spacing: 8px;
+
+            Rectangle {
+                width: max(88px, act-lbl.preferred-width + 36px);
+                height: 46px;
+                border-radius: Grid.track-radius;
+                background: act-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
+                border-width: 0px;
+
+                act-lbl := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.job.action-label != "" ? root.job.action-label : "Open";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: Theme.butter-ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                act-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.action-clicked(root.job.id);
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 46px;
+                height: 46px;
+                border-radius: Grid.track-radius;
+                background: ready-dismiss-touch.pressed ? Theme.panel-alt : Theme.panel;
+                border-width: 1px;
+                border-color: Theme.rule-top;
+
+                Icon {
+                    x: 13px;
+                    y: 13px;
+                    width: 20px;
+                    height: 20px;
+                    source: Icons.close-36;
+                    color: Theme.idle-ink;
+                }
+
+                ready-dismiss-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.dismiss-clicked(root.job.id);
+                    }
+                }
+            }
+        }
+
+        // Cancelled: quiet Dismiss button so cancelled tasks can always be cleared.
+        if root.is-cancelled: Rectangle {
+            x: parent.width - 18px - self.width;
+            y: (parent.height - 44px) / 2;
+            width: max(100px, cancel-dismiss-lbl.preferred-width + 32px);
             height: 44px;
             border-radius: Grid.track-radius;
-            background: dismiss-touch.pressed ? Theme.panel-alt : transparent;
+            background: cancel-dismiss-touch.pressed ? Theme.panel-alt : transparent;
             border-width: 1px;
             border-color: Theme.rule-top;
 
-            dismiss-lbl := Text {
+            cancel-dismiss-lbl := Text {
                 width: parent.width;
                 height: parent.height;
                 text: "Dismiss";
@@ -288,31 +230,95 @@ export component QuackJobCard inherits Rectangle {
                 vertical-alignment: center;
             }
 
-            dismiss-touch := TouchArea {
+            cancel-dismiss-touch := TouchArea {
                 clicked => {
                     Feedback.tap();
                     root.dismiss-clicked(root.job.id);
                 }
             }
         }
-    }
 
-    // Sleek 2px accent progress bar along the lower edge (neatly inset inside rounded corners).
-    if root.is-running: Rectangle {
-        x: 20px;
-        y: parent.height - 4px;
-        width: parent.width - 40px;
-        height: 2px;
-        border-radius: 1px;
-        background: Theme.rule-bottom;
+        // Failed: quiet Retry + Dismiss buttons.
+        if root.is-failed: HorizontalLayout {
+            x: parent.width - 18px - self.preferred-width;
+            y: (parent.height - 44px) / 2;
+            width: self.preferred-width;
+            height: 44px;
+            spacing: 10px;
 
+            Rectangle {
+                width: max(88px, retry-lbl.preferred-width + 32px);
+                height: 44px;
+                border-radius: Grid.track-radius;
+                background: retry-touch.pressed ? Theme.panel-alt : Theme.panel;
+                border-width: 1px;
+                border-color: Theme.rule-top;
+
+                retry-lbl := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Retry";
+                    font-size: 19px;
+                    font-weight: 600;
+                    color: Theme.panel-accent;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                retry-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.retry-clicked(root.job.id);
+                    }
+                }
+            }
+
+            Rectangle {
+                width: max(100px, dismiss-lbl.preferred-width + 32px);
+                height: 44px;
+                border-radius: Grid.track-radius;
+                background: dismiss-touch.pressed ? Theme.panel-alt : transparent;
+                border-width: 1px;
+                border-color: Theme.rule-top;
+
+                dismiss-lbl := Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "Dismiss";
+                    font-size: 19px;
+                    font-weight: 600;
+                    color: Theme.idle-ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                dismiss-touch := TouchArea {
+                    clicked => {
+                        Feedback.tap();
+                        root.dismiss-clicked(root.job.id);
+                    }
+                }
+            }
+        }
+
+        // Sleek 2px accent progress bar along the lower edge (neatly inset inside rounded corners).
         Rectangle {
-            x: 0;
-            y: 0;
-            width: max(4px, parent.width * root.pct);
+            visible: root.is-running;
+            x: 20px;
+            y: parent.height - 4px;
+            width: parent.width - 40px;
             height: 2px;
             border-radius: 1px;
-            background: Theme.panel-accent;
+            background: Theme.rule-bottom;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: max(4px, parent.width * root.pct);
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.panel-accent;
+            }
         }
     }
 }
@@ -406,10 +412,9 @@ export component QuackJobsSheet inherits Rectangle {
     property <length> card-h: clamp(118px + root.jobs.length * 96px, 240px, 560px);
     property <float> amt: (root.still || Theme.is-night) ? (root.open-amt > 0.001 ? 1.0 : 0.0) : clamp(root.open-amt, 0.0, 1.0);
     property <float> scrim-amt: clamp(self.amt / 0.82, 0.0, 1.0);
+    in property <bool> interactive: true;
     property <float> card-alpha: clamp(self.amt / 0.75, 0.0, 1.0);
 
-    width: 100%;
-    height: 100%;
     background: #000000.with-alpha(0.80 * root.scrim-amt);
 
     // Tap scrim outside sheet to close.
@@ -542,6 +547,7 @@ export component QuackJobsSheet inherits Rectangle {
             }
         }
     }
+    TouchArea { enabled: !root.interactive; }
 }
 
 // ---- 1. Home App (legacy helper kept compatible) ----
@@ -567,68 +573,73 @@ component HomeFavoriteTile inherits Rectangle {
 
     width: 356px;
     height: 184px;
-    border-radius: Grid.tile-radius;
-    transform-scale: touch.pressed ? 0.96 : 1.0;
-    background: touch.pressed
-        ? (root.tile.on ? Theme.butter.darker(0.12) : Theme.panel-alt)
-        : (root.tile.on ? Theme.butter : Theme.raised-bg);
-    border-width: root.tile.on ? 0px : 1px;
-    border-color: Theme.rule-top;
-
-    animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-    animate background { duration: (root.still || Theme.is-night) ? 0ms : 180ms; easing: ease-out; }
 
     Rectangle {
-        x: 22px;
-        y: 22px;
-        width: 52px;
-        height: 52px;
-        border-radius: Grid.track-radius;
-        background: root.tile.on ? Theme.butter-ink.with-alpha(0.12) : Theme.panel;
+        width: parent.width;
+        height: parent.height;
+        border-radius: Grid.tile-radius;
+        transform-scale: touch.pressed ? 0.96 : 1.0;
+        background: touch.pressed
+            ? (root.tile.on ? Theme.butter.darker(0.12) : Theme.panel-alt)
+            : (root.tile.on ? Theme.butter : Theme.raised-bg);
+        border-width: root.tile.on ? 0px : 1px;
+        border-color: Theme.rule-top;
 
-        Icon {
-            x: 12px;
-            y: 12px;
-            width: 28px;
-            height: 28px;
-            source: root.tile.kind == "light" ? QuackIcons.bulb
-                : root.tile.kind == "plug" || root.tile.kind == "switch" ? QuackIcons.plug
-                : root.tile.kind == "blinds" || root.tile.kind == "cover" ? QuackIcons.blinds
-                : root.tile.kind == "climate" ? QuackIcons.climate
-                : QuackIcons.home-house;
+        animate transform-scale { duration: (root.still || Theme.is-night) ? 0ms : Motion.press-ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate background { duration: (root.still || Theme.is-night) ? 0ms : 180ms; easing: ease-out; }
+
+        Rectangle {
+            x: 22px;
+            y: 22px;
+            width: 52px;
+            height: 52px;
+            border-radius: Grid.track-radius;
+            background: root.tile.on ? Theme.butter-ink.with-alpha(0.12) : Theme.panel;
+
+            Icon {
+                x: 12px;
+                y: 12px;
+                width: 28px;
+                height: 28px;
+                source: root.tile.kind == "light" ? QuackIcons.bulb
+                    : root.tile.kind == "plug" || root.tile.kind == "switch" ? QuackIcons.plug
+                    : root.tile.kind == "blinds" || root.tile.kind == "cover" ? QuackIcons.blinds
+                    : root.tile.kind == "climate" ? QuackIcons.climate
+                    : QuackIcons.home-house;
+                color: root.tile.on ? Theme.butter-ink : Theme.idle-ink;
+            }
+        }
+
+        Text {
+            x: parent.width - 24px - self.preferred-width;
+            y: 34px;
+            width: self.preferred-width;
+            text: root.tile.detail != "" ? root.tile.detail : (root.tile.on ? "On" : "Off");
+            font-family: "DM Sans Tnum";
+            font-size: 20px;
+            font-weight: 600;
             color: root.tile.on ? Theme.butter-ink : Theme.idle-ink;
         }
-    }
 
-    Text {
-        x: parent.width - 24px - self.preferred-width;
-        y: 34px;
-        width: self.preferred-width;
-        text: root.tile.detail != "" ? root.tile.detail : (root.tile.on ? "On" : "Off");
-        font-family: "DM Sans Tnum";
-        font-size: 20px;
-        font-weight: 600;
-        color: root.tile.on ? Theme.butter-ink : Theme.idle-ink;
-    }
-
-    Text {
-        x: 22px;
-        y: 102px;
-        width: parent.width - 44px;
-        text: root.tile.name;
-        font-size: 24px;
-        font-weight: 600;
-        color: root.tile.on ? Theme.butter-ink : Theme.ink-white;
-        overflow: elide;
-    }
-    Text {
-        x: 22px;
-        y: 136px;
-        width: parent.width - 44px;
-        text: root.tile.room;
-        font-size: 18px;
-        color: root.tile.on ? Theme.butter-ink.with-alpha(0.76) : Theme.idle-ink;
-        overflow: elide;
+        Text {
+            x: 22px;
+            y: 102px;
+            width: parent.width - 44px;
+            text: root.tile.name;
+            font-size: 24px;
+            font-weight: 600;
+            color: root.tile.on ? Theme.butter-ink : Theme.ink-white;
+            overflow: elide;
+        }
+        Text {
+            x: 22px;
+            y: 136px;
+            width: parent.width - 44px;
+            text: root.tile.room;
+            font-size: 18px;
+            color: root.tile.on ? Theme.butter-ink.with-alpha(0.76) : Theme.idle-ink;
+            overflow: elide;
+        }
     }
 
     touch := TouchArea {
@@ -657,8 +668,6 @@ export component QuackHomeApp inherits Rectangle {
     property <length> card-gap: root.portrait ? 20px : 24px;
     property <length> card-w: root.portrait ? (root.grid-w - root.card-gap) / 2 : 356px;
 
-    width: 100%;
-    height: 100%;
     background: Theme.screen-bg;
 
     QuackPageHeader {

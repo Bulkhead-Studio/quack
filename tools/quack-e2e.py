@@ -205,28 +205,25 @@ def run_clock_face_checks(client, dispatch, check, grab, record_clip, *, seed_ti
             client.call("app.open", app="clock")
             client.call("qa.wait_for", page="home", portrait=orientation == "portrait", settled=True, timeout_ms=4000)
             dismiss()
-            mic_overridden = True
-            client.call("qa.mic", muted=True, line="Microphone off", date="Wednesday 30 September")
             reveal()
-            mic_elements = tree()
-            mic_el = next((e for e in mic_elements if e.get("role") == "Text" and e.get("label") == "Microphone off"), None)
-            date_el = next((e for e in mic_elements if e.get("role") == "Text" and e.get("label") == "Wednesday 30 September"), None)
-            mic_bounds = mic_el["bounds"] if mic_el else None
-            date_bounds = date_el["bounds"] if date_el else None
+            mic_overridden = True
+            for _ in range(2):
+                # Retry once if a minute boundary between qa.mic and tree() restores the live date.
+                client.call("qa.mic", muted=True, line="Microphone off", date="Wednesday 30 September")
+                mic_elements = tree()
+                mic_el = next((e for e in mic_elements if e.get("role") == "Text" and e.get("label") == "Microphone off"), None)
+                date_el = next((e for e in mic_elements if e.get("role") == "Text" and e.get("label") == "Wednesday 30 September"), None)
+                if date_el is not None:
+                    break
+            mic_bounds, date_bounds = (mic_el["bounds"] if mic_el else None), (date_el["bounds"] if date_el else None)
             mic_clear = (
-                mic_bounds is not None
-                and date_bounds is not None
-                and (
+                mic_bounds is not None and date_bounds is not None and (
                     mic_bounds[1] + mic_bounds[3] + 8.0 <= date_bounds[1]
                     or date_bounds[0] + date_bounds[2] + 8.0 <= mic_bounds[0]
                     or mic_bounds[0] + mic_bounds[2] + 8.0 <= date_bounds[0]
                 )
             )
-            check(
-                f"01-clock-mic-off-{orientation}",
-                mic_clear,
-                f"mic={mic_bounds} date={date_bounds}",
-            )
+            check(f"01-clock-mic-off-{orientation}", mic_clear, f"mic={mic_bounds} date={date_bounds}")
             grab(f"01c-clock-mic-off-{orientation}", annotate=False, expected_size=size)
             client.call("qa.mic", muted=False)
             mic_overridden = False
@@ -5719,6 +5716,7 @@ def run_workflows(
                         client.call("qa.act", action="tap", dispatch=dispatch, ref=comp_el["ref"], settle_ms=240)
                         client.call("qa.wait_for", companion_open=True, timeout_ms=3500)
                         swipe_back("companion_overlay", y=400, expect={"companion_open": False, "page": "quack-settings"})
+                        client.call("qa.wait_for", settled=True, timeout_ms=3000)
                     else:
                         swipe_results["companion_overlay"] = False
 
