@@ -80,7 +80,7 @@ pub struct WakeAdaptationStats {
 pub enum WakeFeedback {
     /// Wake-triggered turn succeeded as an addressed user command.
     Confirmed { phrase_id: String },
-    /// Wake-triggered turn ended immediately as `not_addressed` (false wake / side-talk).
+    /// Someone pressed the false-alarm button. The only verdict that teaches a display to refuse a sound.
     RejectedFalseWake { phrase_id: String },
 }
 

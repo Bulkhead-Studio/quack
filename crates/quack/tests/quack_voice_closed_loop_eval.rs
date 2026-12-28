@@ -10430,7 +10430,7 @@ fn fast_wake_feedback_rejects_dead_air_and_preserves_multiturn_not_addressed() {
 
     let mut app = ClosedLoopAppliance::new(false);
 
-    // A. Dead-air wake retract -> RejectedFalseWake + WakeFeedbackKind::DeadAir.
+    // A. Nobody spoke after the wake: logged as DeadAir, but the display learns nothing from it.
     let m1 = Arc::new(SessionMonitor::default());
     let v1 = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m1)));
     v1.push(VoiceEvent::SessionReady);
@@ -10449,20 +10449,14 @@ fn fast_wake_feedback_rejects_dead_air_and_preserves_multiturn_not_addressed() {
         a.snap()["state"] == "home"
             && !a.controller.runtime().ctx.traces.snapshot(10).recent_turns.is_empty()
     }));
-    assert_eq!(
-        app.mic.take_wake_feedback(),
-        vec![wakeword::WakeFeedback::RejectedFalseWake {
-            phrase_id: "hey_quack".into()
-        }],
-        "dead-air wake retract must emit RejectedFalseWake"
-    );
+    assert_eq!(app.mic.take_wake_feedback(), vec![], "silence after a call is not proof of a false wake");
     let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
     assert_eq!(
         traces[0].wake_feedback.read_trace_wake_feedback(),
         Some(WakeFeedbackKind::DeadAir)
     );
 
-    // B. Immediate user Stop within < 4 s before any turn succeeds -> RejectedFalseWake + Stopped.
+    // B. A quick Stop before any turn succeeds: logged as Stopped, nothing learned.
     let traces_before = traces.len();
     let m2 = Arc::new(SessionMonitor::default());
     let v2 = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m2)));
@@ -10480,13 +10474,7 @@ fn fast_wake_feedback_rejects_dead_air_and_preserves_multiturn_not_addressed() {
         a.snap()["state"] == "home"
             && a.controller.runtime().ctx.traces.snapshot(10).recent_turns.len() > traces_before
     }));
-    assert_eq!(
-        app.mic.take_wake_feedback(),
-        vec![wakeword::WakeFeedback::RejectedFalseWake {
-            phrase_id: "hey_quack".into()
-        }],
-        "immediate Stop < 4 s before any completed turn must emit RejectedFalseWake"
-    );
+    assert_eq!(app.mic.take_wake_feedback(), vec![], "people also stop Quack right after a real call");
     let traces = app.controller.runtime().ctx.traces.snapshot(10).recent_turns;
     assert_eq!(
         traces[0].wake_feedback.read_trace_wake_feedback(),
@@ -10591,6 +10579,18 @@ fn fast_wake_feedback_rejects_dead_air_and_preserves_multiturn_not_addressed() {
             .any(|f| matches!(f, wakeword::WakeFeedback::Confirmed { .. })),
         "refusal/out-of-household turn must NEVER emit Confirmed (got {fb4:?})"
     );
+
+    // E. Kitchen, 28 December: a real request judged side talk on the first turn. Logged, not learned.
+    let m5 = Arc::new(SessionMonitor::default());
+    let v5 = Arc::new(ScriptedClosedLoopVoice::new(Arc::clone(&m5)));
+    v5.push(VoiceEvent::SessionReady);
+    app.controller.inject_qa_voice(v5.clone());
+    app.core_tx.send(CoreEvent::QuackWakeDetected(synth_whisper_wake_detection("hey_quack", "Hey Quack"))).unwrap();
+    assert!(app.wait_offline(WAIT, Some(&m5), |a| a.snap()["state"] == "listening"));
+    v5.push(VoiceEvent::InputTranscriptComplete(Some("We should leave at eight".into())));
+    v5.push(VoiceEvent::ToolCall { call_id: "na-1".into(), name: "conversation_end".into(), arguments: json!({ "reason": "not_addressed" }) });
+    assert!(app.wait_offline(WAIT, Some(&m5), |a| a.snap()["state"] == "home"));
+    assert_eq!(app.mic.take_wake_feedback(), vec![], "a side-talk verdict can be wrong");
     assert_eq!(app.hw_nonzero_samples, 0);
 }
 

@@ -2275,14 +2275,13 @@ impl Core {
                 .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
             return;
         }
+        // INVARIANT: only the false-alarm button teaches a display that a call was wrong. Silence, a
+        // quick stop and a side-talk verdict also follow real calls: logged, never learned.
         if dead_air_retract {
             if let Some(h) = handle {
                 h.mark_wake_dead_air();
             }
             record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::DeadAir);
-            self.d
-                .mic
-                .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
             return;
         }
         if immediate_stop {
@@ -2290,9 +2289,6 @@ impl Core {
                 h.mark_wake_stopped();
             }
             record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::Stopped);
-            self.d
-                .mic
-                .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
             return;
         }
         match outcome {
@@ -2302,12 +2298,7 @@ impl Core {
                     .mic
                     .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id });
             }
-            2 => {
-                record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::RejectedFp);
-                self.d
-                    .mic
-                    .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
-            }
+            2 => record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::RejectedFp),
             _ => {}
         }
     }

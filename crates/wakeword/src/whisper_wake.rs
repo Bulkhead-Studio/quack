@@ -95,6 +95,9 @@ pub const ADAPT_NEG_BANK_MAX_RISE: f32 = 0.15;
 const ADAPT_NEG_BANK_BARRIER_RISE: f32 = 0.10;
 /// Maximum age of a pending wake embedding eligible to receive voice-turn feedback.
 const FEEDBACK_MAX_AGE: Duration = Duration::from_secs(90);
+/// After a model change, a learned call this far under the new limit is dropped, not forced in. It
+/// also catches a changed encoder, which would make every stored call meaningless.
+const RELEARN_MAX_MISS: f32 = 1.0;
 /// Upper bound on the positive threshold boost applied during active media playback.
 /// Media bleed already lowers WhisperWake embedding similarity (while `WakeVadGate` and spatial
 /// speech gating block unvoiced music), so legacy `.qwake` headers carrying `media_delta = +0.10`
@@ -1520,6 +1523,8 @@ struct WorkerResult {
     cmd_detection: Option<(ReflexCommandDetection, u64)>,
     turn_verdict: Option<(u64, TurnProbeVerdict)>,
     best_margin: f32,
+    /// Heard only in AEC3's output, after a near miss in the usual signal.
+    suppressed_look: bool,
     at_samples: u64,
     worker_cpu_s: f64,
     pool_cpu_s: f64,
@@ -1717,11 +1722,15 @@ fn load_validated_adapted_probe(
         purge_degraded_persisted_probe(&base.id, path, base_path, "geometry mismatch");
         return fallback();
     }
-    if let Some(fp) = history.base_fingerprint
-        && fp != base_probe_fingerprint(base)
-    {
-        purge_degraded_persisted_probe(&base.id, path, base_path, "base probe changed");
-        return fallback();
+    if history.base_fingerprint.is_some_and(|fp| fp != base_probe_fingerprint(base)) {
+        // A better model arrived. The calls learned here are still this household's voices, so they
+        // are learned again on top of it. Sounds once booked as false wakes are not: see `Core`.
+        let mut pos_embs = history.pos_embs;
+        pos_embs.retain(|e| base.score_embedding(e) >= base.threshold - RELEARN_MAX_MISS);
+        return LoadedAdaptedProbe {
+            history: PersistedAdaptHistory { pos_embs, ..Default::default() },
+            ..fallback()
+        };
     }
     let drift_l2 = cand
         .weights
@@ -1750,6 +1759,29 @@ fn load_validated_adapted_probe(
     }
 }
 
+/// Solves a slot again from its base and the calls it has learned, and stores the result. False, and
+/// nothing changed, when there are no calls or the safety gates refuse.
+fn relearn(slot: &mut ProbeSlotState, neg_bank: Option<&NegativeEmbeddingBank>) -> bool {
+    let Ok((adapted, AdaptationOutcome::Updated { max_neg_score, threshold, .. })) =
+        adapt_probe_online(&slot.base, &slot.pos_embs, &[], neg_bank)
+    else {
+        return false;
+    };
+    slot.fp_embs.clear();
+    slot.last_max_neg_margin = max_neg_score.is_finite().then_some(threshold - max_neg_score);
+    if let Some(ref p) = slot.persist_path {
+        let history = PersistedAdaptHistory {
+            pos_embs: slot.pos_embs.clone(),
+            fp_embs: Vec::new(),
+            last_max_neg_margin: slot.last_max_neg_margin,
+            base_fingerprint: Some(base_probe_fingerprint(&slot.base)),
+        };
+        slot.has_persisted_adaptation |= save_adapted_probe_atomic(p, &adapted, &history).is_ok();
+    }
+    slot.active = adapted;
+    true
+}
+
 /// Self-heals a slot whose active adapted probe fails the canonical recall guard (e.g. legacy
 /// poisoned false-wake state): clears `fp_embs`, re-derives from canonical `base + pos_embs`
 /// when positives exist (or resets cleanly to `base`), and updates/removes disk persistence.
@@ -1762,35 +1794,8 @@ fn self_heal_slot_if_degraded(
     else {
         return false;
     };
-    let cleared_fp = slot.fp_embs.len();
-    let kept_pos = slot.pos_embs.len();
-    slot.fp_embs.clear();
-    let rebuilt = if !slot.pos_embs.is_empty() {
-        match adapt_probe_online(&slot.base, &slot.pos_embs, &[], neg_bank) {
-            Ok((adapted, AdaptationOutcome::Updated { max_neg_score, threshold, .. })) => {
-                let margin = max_neg_score.is_finite().then_some(threshold - max_neg_score);
-                if let Some(ref p) = slot.persist_path {
-                    let history = PersistedAdaptHistory {
-                        pos_embs: slot.pos_embs.clone(),
-                        fp_embs: Vec::new(),
-                        last_max_neg_margin: margin,
-                        base_fingerprint: Some(base_probe_fingerprint(&slot.base)),
-                    };
-                    if save_adapted_probe_atomic(p, &adapted, &history).is_ok() {
-                        slot.has_persisted_adaptation = true;
-                    }
-                }
-                slot.last_max_neg_margin = margin;
-                Some(adapted)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    if let Some(adapted) = rebuilt {
-        slot.active = adapted;
-    } else {
+    let cleared_fp = std::mem::take(&mut slot.fp_embs).len();
+    if !relearn(slot, neg_bank) {
         slot.active = slot.base.clone();
         slot.last_max_neg_margin = None;
         slot.has_persisted_adaptation = false;
@@ -1799,8 +1804,9 @@ fn self_heal_slot_if_degraded(
         }
     }
     log::warn!(
-        "whisper_wake_self_heal: recovered recall-degraded slot {} (reason={reason}, cleared_fp={cleared_fp}, kept_pos={kept_pos})",
-        crate::redacted_wake_id(&slot.base.id)
+        "whisper_wake_self_heal: recovered recall-degraded slot {} (reason={reason}, cleared_fp={cleared_fp}, kept_pos={})",
+        crate::redacted_wake_id(&slot.base.id),
+        slot.pos_embs.len()
     );
     true
 }
@@ -2027,26 +2033,7 @@ fn build_probe_slot_from_spec(
     }
     let loaded =
         load_validated_adapted_probe(&base, persist_path.as_deref(), Some(probe_path.as_path()));
-    if log_slot {
-        let safe_id = crate::redacted_wake_id(&base.id);
-        log::info!(
-            event = "whisper_wake_slot_loaded",
-            id = safe_id,
-            adapted = loaded.is_adapted,
-            adapt_pos = loaded.history.pos_embs.len() as u64,
-            adapt_fp = loaded.history.fp_embs.len() as u64;
-            "wake slot {} (whisper_wake 12MB MIT): dims={} thr={:.2} media_delta=+{:.2} adapted={} adapt_pos={} adapt_fp={} lang={:?}",
-            safe_id,
-            base.dims,
-            loaded.probe.threshold,
-            loaded.probe.effective_media_delta(),
-            loaded.is_adapted,
-            loaded.history.pos_embs.len(),
-            loaded.history.fp_embs.len(),
-            base.language_hint
-        );
-    }
-    Ok(ProbeSlotState {
+    let mut slot = ProbeSlotState {
         base,
         active: loaded.probe,
         pos_embs: loaded.history.pos_embs,
@@ -2056,7 +2043,32 @@ fn build_probe_slot_from_spec(
         has_persisted_adaptation: loaded.is_adapted,
         last_max_neg_margin: loaded.history.last_max_neg_margin,
         adapt_rev: 0,
-    })
+    };
+    let relearned = !loaded.is_adapted && {
+        let bank = NegativeEmbeddingBank::load(&spec.meta.path.with_file_name("neg_bank.qnb1"));
+        relearn(&mut slot, bank.ok().as_ref())
+    };
+    if log_slot {
+        let safe_id = crate::redacted_wake_id(&slot.base.id);
+        log::info!(
+            event = "whisper_wake_slot_loaded",
+            id = safe_id,
+            adapted = loaded.is_adapted || relearned,
+            relearned = relearned,
+            adapt_pos = slot.pos_embs.len() as u64,
+            adapt_fp = slot.fp_embs.len() as u64;
+            "wake slot {} (whisper_wake 12MB MIT): dims={} thr={:.2} media_delta=+{:.2} adapted={} relearned={relearned} adapt_pos={} adapt_fp={} lang={:?}",
+            safe_id,
+            slot.base.dims,
+            slot.active.threshold,
+            slot.active.effective_media_delta(),
+            loaded.is_adapted || relearned,
+            slot.pos_embs.len(),
+            slot.fp_embs.len(),
+            slot.base.language_hint
+        );
+    }
+    Ok(slot)
 }
 
 fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSpec]) -> bool {
@@ -2327,6 +2339,7 @@ impl WhisperWakeGroup {
                     let mut cmd_det: Option<(ReflexCommandDetection, u64)> = None;
                     let mut turn_verdict: Option<(u64, TurnProbeVerdict)> = None;
                     let mut best_margin = f32::NEG_INFINITY;
+                    let mut suppressed_look = false;
 
                     let padded_turn;
                     let pcm_slice: &[i16] = match job.kind {
@@ -2413,6 +2426,7 @@ impl WhisperWakeGroup {
                                                 // Close, but not enough. The suppressed signal has holes where
                                                 // this one has leftovers, and holds nothing of the playback.
                                                 let (det, margin) = score(&windows);
+                                                suppressed_look = det.is_some();
                                                 (best_det, best_margin) = (det, margin.max(best_margin));
                                             }
                                         }
@@ -2449,6 +2463,7 @@ impl WhisperWakeGroup {
                             cmd_detection: cmd_det,
                             turn_verdict,
                             best_margin,
+                            suppressed_look,
                             at_samples: job.at_samples,
                             worker_cpu_s,
                             pool_cpu_s,
@@ -2740,6 +2755,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                         score = det.score as f64,
                         threshold = det.threshold as f64,
                         second_look = self.dispatch_gate.was_recheck(res.at_samples),
+                        suppressed_look = res.suppressed_look,
                         eval_ms = res.eval_ms,
                         worker_cpu_ms = res.worker_cpu_s * 1000.0,
                         pool_cpu_ms = res.pool_cpu_s * 1000.0,
@@ -2956,6 +2972,9 @@ impl WakeEngine for WhisperWakeEngine {
         Ok(Box::new(WhisperWakeGroup::new(slots)?))
     }
 }
+
+#[cfg(test)]
+mod relearn_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4304,13 +4323,7 @@ mod tests {
             media_delta: 0.10,
             sens_delta: 0.25,
             bias: -0.50,
-            weights: w_v1.clone(),
-        };
-        let mut w_v2 = w_v1.clone();
-        w_v2[2] = 0.25;
-        let base_v2 = WhisperPhraseProbe {
-            weights: w_v2,
-            ..base_v1.clone()
+            weights: w_v1,
         };
         let mut w_other = vec![0.0f32; dims];
         w_other[3] = 2.0;
@@ -4418,19 +4431,6 @@ mod tests {
             )
             .is_none(),
             "queued feedback from a prior reload epoch must abort"
-        );
-
-        // 3. Re-enrolling with base_v2 rejects and purges any base_v1 adapted file via base_fingerprint.
-        fs::write(&base_path, base_v2.to_bytes().unwrap()).unwrap();
-        let loaded_v2 =
-            load_validated_adapted_probe(&base_v2, Some(&persist_path), Some(&base_path));
-        assert!(
-            !loaded_v2.is_adapted && loaded_v2.history.pos_embs.is_empty(),
-            "base_v2 must never load a base_v1 adapted file"
-        );
-        assert!(
-            !persist_path.exists(),
-            "mismatched base_v1 adapted file must be purged on load"
         );
         let _ = fs::remove_dir_all(&dir);
     }
