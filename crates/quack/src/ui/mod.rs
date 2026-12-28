@@ -23,7 +23,9 @@ pub mod orientation;
 pub mod platform_fb;
 pub mod renderer;
 pub mod screen;
+mod screensaver_types;
 pub mod sensors;
+pub use screensaver_types::{NeighborDir, ScreensaverAlbumView, ScreensaverSlideSlotView};
 pub mod sounds_bench;
 pub mod touch;
 pub mod weather;
@@ -422,67 +424,6 @@ pub struct WakeEnrollView {
     pub custom_selected: bool,
     pub presets: Vec<WakePresetItemView>,
     pub wave: Vec<f32>,
-}
-
-/// One album row in the Screen Saver setup sheet (`QuackScreensaverSetupOverlay`).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ScreensaverAlbumView {
-    pub id: String,
-    pub label: String,
-    pub photo_count: i32,
-    pub selected: bool,
-    pub status: String,
-    pub removable: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NeighborDir {
-    Prev,
-    Next,
-}
-
-/// One decoded slide slot (single full-bleed or Smart Diptych) in `QuackScreensaverOverlay`.
-#[derive(Debug, Clone)]
-pub struct ScreensaverSlideSlotView {
-    pub image: Image,
-    pub image_secondary: Image,
-    pub diptych: bool,
-    pub caption: String,
-    pub album_label: String,
-    pub memory_badge: String,
-    pub focal_x: f32,
-    pub focal_y: f32,
-    pub focal_x_secondary: f32,
-    pub focal_y_secondary: f32,
-    pub start_scale: f32,
-    pub end_scale: f32,
-    pub start_x: f32,
-    pub end_x: f32,
-    pub start_y: f32,
-    pub end_y: f32,
-}
-
-impl Default for ScreensaverSlideSlotView {
-    fn default() -> Self {
-        Self {
-            image: Image::default(),
-            image_secondary: Image::default(),
-            diptych: false,
-            caption: String::new(),
-            album_label: String::new(),
-            memory_badge: String::new(),
-            focal_x: 0.5,
-            focal_y: 0.35,
-            focal_x_secondary: 0.5,
-            focal_y_secondary: 0.35,
-            start_scale: 1.0,
-            end_scale: 1.0,
-            start_x: 0.0,
-            end_x: 0.0,
-            start_y: 0.0,
-            end_y: 0.0,
-        }
-    }
 }
 
 /// One Pack card in the Play Library (`QuackPlayLibrary`).
@@ -1077,6 +1018,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn set_screensaver_neighbor_slot(&self, dir: NeighborDir, slot: &ScreensaverSlideSlotView);
     fn screensaver_browsing(&self) -> bool;
     fn screensaver_committing(&self) -> bool;
+    fn screensaver_gliding(&self) -> bool;
+    fn screensaver_swipe_pending(&self) -> bool;
     fn set_screensaver_active_slot(&self, slot_index: i32);
     fn set_screensaver_slide_gen(&self, slide_gen: i32);
     fn set_screensaver_transition_ms(&self, ms: i32);
@@ -1090,6 +1033,7 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_quack_screensaver_exit(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_next(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_prev(&self, f: impl Fn() + 'static);
+    fn on_quack_screensaver_commit_settled(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_hide_current(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_undo_hide(&self, f: impl Fn() + 'static);
     fn on_quack_screensaver_restore_hidden(&self, f: impl Fn() + 'static);
@@ -3702,6 +3646,12 @@ macro_rules! impl_screen {
             fn screensaver_committing(&self) -> bool {
                 $m::CompanionWindow::get_quack_screensaver_committing(self)
             }
+            fn screensaver_gliding(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_gliding(self)
+            }
+            fn screensaver_swipe_pending(&self) -> bool {
+                $m::CompanionWindow::get_quack_screensaver_swipe_pending(self)
+            }
             fn set_screensaver_active_slot(&self, slot_index: i32) {
                 $m::CompanionWindow::set_quack_screensaver_active_slot(self, slot_index)
             }
@@ -3757,6 +3707,9 @@ macro_rules! impl_screen {
             }
             fn on_quack_screensaver_prev(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_prev(self, f)
+            }
+            fn on_quack_screensaver_commit_settled(&self, f: impl Fn() + 'static) {
+                $m::CompanionWindow::on_quack_screensaver_commit_settled(self, f)
             }
             fn on_quack_screensaver_hide_current(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_quack_screensaver_hide_current(self, f)

@@ -5874,12 +5874,12 @@ fn screensaver_follows_finger_then_hands_off_without_a_second_fade() {
         assert_rgb(&frame, seam - 2, y as usize, red);
         assert_rgb(&frame, seam + 2, y as usize, green);
         release(-2.0); // ThinkSmart release jumps back to the press point.
-        assert_eq!(nav.get(), 0, "commit must wait for the glide");
-        assert!(w.get_quack_screensaver_browsing());
+        assert_eq!(nav.get(), 1, "navigation dispatches on lift so N+2 prefetches during glide");
+        assert!(w.get_quack_screensaver_gliding() && w.get_quack_screensaver_browsing());
         let _ = w.window().take_snapshot().unwrap();
-        std::thread::sleep(Duration::from_millis(245));
+        std::thread::sleep(Duration::from_millis(180));
         slint::platform::update_timers_and_animations();
-        assert_eq!(nav.get(), 1);
+        assert!(!w.get_quack_screensaver_gliding() && w.get_quack_screensaver_committing());
         assert_rgb(&w.window().take_snapshot().unwrap(), 20, y as usize, green);
         Screen::set_screensaver_slot(w, 1, &solid(green));
         Screen::set_screensaver_active_slot(w, 1);
