@@ -1407,8 +1407,9 @@ OFFLINE_DUPLEX_COUNTS = {
     "barge_in_cutoff_ms": 3, "false_interrupt_retract_ms": 1, "overlap_ms": 4,
 }
 OFFLINE_INTERRUPTIONS = 78  # Every echo phase from 22 to 60, in a quiet room and over kitchen noise.
-# First interrupting word to silence, and how often the person is talked over. Repeated runs of the
-# household's build give a [best, worst] range. The worst caps a canary. It never moves this finish line.
+# First interrupting word to silence, and how often the person is talked over. Repeated runs of the household's
+# build give a [best, worst] range. The worst caps a canary, on the average as well, because one stop of 81 decides
+# the 95th percentile. It never moves this finish line.
 INTERRUPTION_DONE = {"p95_ms": 280.0, "missed": 0}
 HOUSEHOLD_DONE = {key: [limit, limit] for key, limit in INTERRUPTION_DONE.items()}
 
@@ -1539,20 +1540,19 @@ def _parse_duplex_scorecard_gate(
     if mode == "offline":
         found = {"p95_ms": float(barge_p95), "missed": sc["interruption_sweep"]["missed"]}
         real = sc["measured_room_sweep"]  # The display's own acoustics. One run varies by about two misses.
-        cutoff_ok = (all(found[key] <= max(*household[key], done) for key, done in INTERRUPTION_DONE.items())
+        average, usual = sum(cutoff["samples_ms"]) / len(cutoff["samples_ms"]), max(household.get("mean_ms", [math.inf]))
+        cutoff_ok = (average <= usual + 10 and all(found[key] <= max(*household[key], done) for key, done in INTERRUPTION_DONE.items())
                      and real["missed"] <= max(household.get("measured_missed", [0])) + 2)
         # Two 20 ms frames beyond the best run, or fewer misses than any run.
         if cutoff_ok and (found["p95_ms"] <= min(household["p95_ms"]) - 40 or found["missed"] < min(household["missed"])):
             fixed.append("interruptions")
-        if found["p95_ms"] > INTERRUPTION_DONE["p95_ms"]:
-            shortfalls.append(f"interruption p95 {found['p95_ms']:.0f} ms (target {INTERRUPTION_DONE['p95_ms']:.0f} ms)")
-        if found["missed"]:
-            shortfalls.append(f"{found['missed']} of {OFFLINE_INTERRUPTIONS} interruptions talked over")
-        if real["missed"]:
-            shortfalls.append(f"{real['missed']} of {real['attempted']} missed over kitchen noise in the display's own acoustics")
+        shortfalls = [text for wrong, text in (
+            (found["p95_ms"] > INTERRUPTION_DONE["p95_ms"], f"interruption p95 {found['p95_ms']:.0f} ms (target {INTERRUPTION_DONE['p95_ms']:.0f} ms)"),
+            (average > usual + 10, f"interruption average {average:.0f} ms (the household's build: {usual:.0f} ms)"),
+            (found["missed"], f"{found['missed']} of {OFFLINE_INTERRUPTIONS} interruptions talked over"),
+            (real["missed"], f"{real['missed']} of {real['attempted']} missed over kitchen noise in the display's own acoustics")) if wrong]
     else:
-        cutoff_ok = ((flush_p95 is not None and float(flush_p95) <= 250.0)
-                     or (barge_p95 is not None and float(barge_p95) <= 250.0))
+        cutoff_ok = any(p95 is not None and float(p95) <= 250.0 for p95 in (flush_p95, barge_p95))
     retract_ok = retract_p95 is not None and float(retract_p95) <= 200.0
     overlap_ok = overlap_max is not None and float(overlap_max) == 0.0
     all_scenarios_ok = bool(scenarios) and all(bool(s.get("passed")) for s in scenarios)
@@ -5692,18 +5692,17 @@ def run_verdict_selftest(as_json: bool = False) -> int:
             path.write_text(json.dumps(dict(card, **interrupted(270., real=real))))
             if (got := judge(household)).status != expected:
                 raise AssertionError(f"{real} missed in the measured room against {household}: {got}")
+        near = {"p95_ms": [280., 300.], "missed": [0, 0]}
         for ms, missed, household, expected, better in (
-                (280., 0, HOUSEHOLD_DONE, "pass", False), (300., 0, HOUSEHOLD_DONE, "fail", False),
-                (270., 0, quick, "pass", False), (580., 2, slow, "known", False), (500., 1, slow, "known", False),
-                (480., 1, slow, "known", True), (580., 0, slow, "known", True), (600., 0, slow, "fail", False),
-                (270., 3, slow, "fail", False), (270., 0, slow, "pass", True)):
+                (280., 0, near, "pass", False), (300., 0, near, "known", False), (320., 0, near, "fail", False), (280., 1, near, "fail", False),
+                (236., 0, {**near, "mean_ms": [223, 226]}, "pass", True), (241., 0, {**near, "mean_ms": [223, 226]}, "fail", False),
+                (280., 0, HOUSEHOLD_DONE, "pass", False), (300., 0, HOUSEHOLD_DONE, "fail", False), (270., 0, quick, "pass", False), (580., 2, slow, "known", False), (500., 1, slow, "known", False),
+                (480., 1, slow, "known", True), (580., 0, slow, "known", True), (600., 0, slow, "fail", False), (270., 3, slow, "fail", False), (270., 0, slow, "pass", True)):
             path.write_text(json.dumps(dict(card, **interrupted(ms, missed))))
             observed = judge(household)
-            if ((observed.status, observed.fixed) != (expected, ["interruptions"] if better else [])
-                    or (observed.status == "pass") != (not observed.shortfalls)):
+            if (observed.status, observed.fixed) != (expected, ["interruptions"] if better else []) or (observed.status == "pass") != (not observed.shortfalls):
                 raise AssertionError(f"interruptions {ms} ms, {missed} missed, against {household}: {observed}")
-        for hidden in (dict(interruption_sweep=None), dict(barge_in_cutoff_ms=metric(3, 100.)),
-                       dict(interruption_sweep=dict(attempted=OFFLINE_INTERRUPTIONS, missed=0, missed_at=["quiet:30"]))):
+        for hidden in (dict(interruption_sweep=None), dict(barge_in_cutoff_ms=metric(3, 100.)), dict(interruption_sweep=dict(attempted=OFFLINE_INTERRUPTIONS, missed=0, missed_at=["quiet:30"]))):
             path.write_text(json.dumps(dict(card, **{**interrupted(100.), **hidden})))
             if judge({"p95_ms": [500., 500.], "missed": [9, 9]}).status != "fail":
                 raise AssertionError(f"a missed interruption was hidden: {hidden}")
