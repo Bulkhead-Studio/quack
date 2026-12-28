@@ -43,6 +43,9 @@ const NOISY_CORROBORATED_MIN_SUPPORT_WINDOWS: u32 = NOISY_TTS_MIN_SUPPORT_WINDOW
 const NOISY_CORROBORATED_MIN_SUSTAINED_MS: u32 = 208;
 const FOLLOWUP_FLOOR_DBFS: f32 = -45.0;
 const FOLLOWUP_MARGIN_DB: f32 = 4.5;
+const CRISP_FOLLOWUP_MIN_MS: u32 = 6 * WINDOW_MS;
+const CRISP_FOLLOWUP_MIN_PROB: f32 = 0.85;
+const CRISP_FOLLOWUP_FLOOR_MARGIN_DB: f32 = 15.0;
 pub const MIN_SPEECH_MS: u32 = 6 * WINDOW_MS;
 
 /// A delayed confirmation can cut the beginning off a soft request. Keep
@@ -83,6 +86,7 @@ struct Evidence {
     soft_support: u8,
     high_conf: u8,
     near: u8,
+    crisp_near_voiced: u8,
     joint_near_support: u8,
     periodic: u8,
     gap: u8,
@@ -131,6 +135,7 @@ impl Evidence {
         self.observe_mode(probability, rms, floor, min_speech_ms, false)
     }
 
+    #[cfg(test)]
     fn observe_mode(
         &mut self,
         probability: f32,
@@ -138,6 +143,18 @@ impl Evidence {
         floor: f32,
         min_speech_ms: u32,
         quiet_followup: bool,
+    ) -> bool {
+        self.observe_window(probability, rms, floor, min_speech_ms, quiet_followup, false)
+    }
+
+    fn observe_window(
+        &mut self,
+        probability: f32,
+        rms: f32,
+        floor: f32,
+        min_speech_ms: u32,
+        quiet_followup: bool,
+        harmonic: bool,
     ) -> bool {
         let above_floor = rms.is_finite() && rms >= floor;
         let supported_now = above_floor && probability >= SUPPORT_CONFIDENCE;
@@ -150,7 +167,7 @@ impl Evidence {
         // Active speaker playback/echo-tail keeps the strict 0.90 barge-in gate so residual
         // TTS/media echo never self-interrupts; quiet-room post-media follow-up listening
         // (zero speaker audio for > 500 ms) uses Silero's 0.62 speech gate plus the +4.5 dB
-        // above-floor RMS and 260 ms sustained duration requirements so crisp adult follow-ups
+        // above-floor RMS and 256 ms sustained duration requirements so crisp adult follow-ups
         // ("Again!", "עוד פעם!") never drop on 0.70–0.88 unstressed syllables.
         let min_conf = if quiet_followup {
             SUPPORT_CONFIDENCE
@@ -177,6 +194,19 @@ impl Evidence {
             self.streak = 0;
         } else {
             self.gap = self.gap.saturating_add(1);
+        }
+        // Track coincident crisp near-field voiced evidence ONLY on quiet-followup windows inside
+        // the active candidate streak so unrelated bumps, distant speech, or echo-tail windows
+        // can never combine into a promotion.
+        if !quiet_followup || self.streak == 0 {
+            self.crisp_near_voiced = 0;
+        } else {
+            let coincident_crisp = above_floor
+                && harmonic
+                && probability >= CRISP_FOLLOWUP_MIN_PROB
+                && rms >= NEAR_SPEECH_DBFS
+                && rms >= floor + CRISP_FOLLOWUP_FLOOR_MARGIN_DB;
+            self.crisp_near_voiced = (self.crisp_near_voiced << 1) | u8::from(coincident_crisp);
         }
         self.voiced && self.streak >= min_speech_ms
     }
@@ -239,6 +269,19 @@ impl Evidence {
                         || (harmonic >= 4 && supported >= 2 && base.barge_in_streak_ms >= 48))))
     }
 
+    /// Crisp near-field periodic command in a quiet post-media follow-up window
+    /// (`echo_tail = false`): requires `>= 4` coincident 32 ms windows within the current
+    /// `>= 192 ms` quiet candidate streak where the SAME window simultaneously clears
+    /// `>= -22 dBFS`, `>= floor + 15 dB`, `Silero >= 0.85`, and harmonic `periodic()`, with at
+    /// least one coincident window in the latest 64 ms. Rejects mixed bump+distant sequences,
+    /// music/echo tails, aperiodic coughs/clatter, distant chatter, and `< 192 ms` grunts.
+    fn crisp_near_followup(&self) -> bool {
+        self.voiced
+            && self.streak >= CRISP_FOLLOWUP_MIN_MS
+            && self.crisp_near_voiced.count_ones() >= 4
+            && (self.crisp_near_voiced & 0b0000_0011) != 0
+    }
+
     /// Six high-confidence (`>= MIN_CONFIDENCE`) above-floor windows within the last 8 windows
     /// (`256 ms`), ending on a voiced window: bridges up to a `64 ms` (2-window) mid-word AEC3
     /// double-talk dip while rejecting pauses `>= 96 ms` (`>= 3` silent windows) and keeping
@@ -287,6 +330,7 @@ impl Evidence {
 struct Stream {
     model: SileroVad,
     started: bool,
+    last_echo_tail: bool,
     pending: [i16; WINDOW],
     used: usize,
     evidence: Evidence,
@@ -298,6 +342,7 @@ impl Stream {
     fn reset(&mut self) {
         self.model.reset();
         self.started = false;
+        self.last_echo_tail = false;
         self.evidence = Evidence::default();
         self.recent_peak = -120.;
         self.below_gate = 0;
@@ -341,17 +386,21 @@ impl Stream {
                     floor
                 };
                 update.barge_in_threshold_dbfs = Some(gate);
-                if tts_harmonic {
+                let harmonic = if tts_harmonic || quiet_followup {
                     let voiced = rms >= gate && periodic(&self.pending);
                     self.evidence.periodic =
                         (self.evidence.periodic << 1 | u8::from(voiced)) & 0b1_1111;
-                }
-                let observed = self.evidence.observe_mode(
+                    voiced
+                } else {
+                    false
+                };
+                let observed = self.evidence.observe_window(
                     probability,
                     rms,
                     gate,
                     min_speech_ms,
                     quiet_followup,
+                    harmonic,
                 );
                 update.barge_in_triggered |=
                     observed || (tts_harmonic && self.evidence.bridged_high_conf());
@@ -382,6 +431,7 @@ impl RoomVad {
             Box::new(Stream {
                 model,
                 started: false,
+                last_echo_tail: false,
                 pending: [0; WINDOW],
                 used: 0,
                 evidence: Evidence::default(),
@@ -514,7 +564,15 @@ impl RoomVad {
         let tts_harmonic = matches!(mode, RefineMode::Armed { tts: true });
         let followup = matches!(mode, RefineMode::Followup { .. });
         let quiet_followup = matches!(mode, RefineMode::Followup { echo_tail: false });
+        let is_echo_tail = matches!(mode, RefineMode::Followup { echo_tail: true });
         if let Some(stream) = self.stream.as_mut() {
+            // Reset the recurrent stream (pending PCM ring, GRU state, and evidence) when
+            // exiting echo-tail into quiet follow-up so buffered echo samples cannot blend into
+            // the first quiet 32 ms window or carry a partial streak across the boundary.
+            if stream.last_echo_tail && quiet_followup {
+                stream.reset();
+            }
+            stream.last_echo_tail = is_echo_tail;
             if let Some(mut verified) = stream.feed(
                 samples,
                 floor,
@@ -547,9 +605,16 @@ impl RoomVad {
                     }
                 }
                 if followup {
-                    verified.sustained_speech_ms = stream.evidence.streak;
-                    verified.followup_speech_triggered =
-                        stream.evidence.streak >= self.extension_ms;
+                    let promoted_ms = if quiet_followup && stream.evidence.crisp_near_followup() {
+                        stream
+                            .evidence
+                            .streak
+                            .max(crate::duplex::FOLLOWUP_SPEECH_CONFIRM_MS)
+                    } else {
+                        stream.evidence.streak
+                    };
+                    verified.sustained_speech_ms = promoted_ms;
+                    verified.followup_speech_triggered = promoted_ms >= self.extension_ms;
                     verified.barge_in_triggered = false;
                 } else if matches!(mode, RefineMode::Armed { tts: true }) {
                     if verified.barge_in_triggered && stream.evidence.bridged_high_conf() {
@@ -662,9 +727,13 @@ impl RoomVad {
                 return false;
             };
             let rms = Level::of(chunk).rms_dbfs;
-            let sustained_hit = sustained.observe_mode(prob, rms, floor, min_sustained_ms, true);
-            let high_conf_hit =
-                !strict_media && high_conf.observe_mode(prob, rms, floor, SHORT_HIGH_CONF_MS, false);
+            let harmonic = rms >= floor && periodic(arr);
+            sustained.periodic = (sustained.periodic << 1 | u8::from(harmonic)) & 0b1_1111;
+            let sustained_hit =
+                sustained.observe_window(prob, rms, floor, min_sustained_ms, true, harmonic)
+                    || sustained.crisp_near_followup();
+            let high_conf_hit = !strict_media
+                && high_conf.observe_window(prob, rms, floor, SHORT_HIGH_CONF_MS, false, false);
             if sustained_hit || high_conf_hit {
                 confirmed = true;
                 break;
@@ -1182,6 +1251,131 @@ mod tests {
                 ev.noisy_below_gate_reset_limit(false, 0),
                 CONSONANT_BRIDGE_RESET_SAMPLES,
                 "fresh 40 ms stop consonant ({consonant_windows} windows) must bridge to 60 ms"
+            );
+        }
+    }
+
+    #[test]
+    fn crisp_near_followup_admits_loud_short_voiced_commands_and_rejects_music_tail_cough_clatter_and_soft_chatter() {
+        // Synthetic voiced harmonic vowel (180 Hz + 360 Hz) is periodic; broadband noise cough
+        // and impulsive kitchen clatter are aperiodic.
+        let vowel: [i16; WINDOW] = std::array::from_fn(|i| {
+            let a = std::f32::consts::TAU * 180.0 * i as f32 / 16000.0;
+            (8_500.0 * a.sin() + 3_200.0 * (2.0 * a).sin()) as i16
+        });
+        assert!(periodic(&vowel), "synthetic voiced vowel must be periodic");
+
+        let mut seed: u32 = 0x5EED_CAFE;
+        let cough: [i16; WINDOW] = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 16) as i16) / 2
+        });
+        assert!(!periodic(&cough), "broadband cough noise must stay aperiodic");
+
+        let mut clatter = [0i16; WINDOW];
+        clatter[80] = 28_000;
+        clatter[81] = -24_000;
+        clatter[290] = 22_000;
+        assert!(!periodic(&clatter), "impulsive kitchen clatter must stay aperiodic");
+
+        // Positive (Kitchen Dec 28 07:58:45 & 07:57:36 shapes): 192 ms (6 windows) and 224 ms
+        // (7 windows) loud near-field voiced speech (-11.1 / -9.6 dBFS over -45 dBFS floor,
+        // prob 0.88..0.89) promotes cleanly to FOLLOWUP_SPEECH_CONFIRM_MS in quiet follow-up.
+        for (windows, rms, prob) in [(6usize, -11.1f32, 0.88f32), (7, -9.6, 0.89)] {
+            let mut ev = Evidence::default();
+            for _ in 0..windows {
+                let p = periodic(&vowel);
+                ev.observe_window(prob, rms, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, p);
+            }
+            assert_eq!(ev.streak, windows as u32 * WINDOW_MS);
+            assert!(
+                ev.crisp_near_followup(),
+                "{windows} crisp near-field periodic windows ({rms} dBFS, prob={prob}) must promote"
+            );
+            let promoted = ev.streak.max(crate::duplex::FOLLOWUP_SPEECH_CONFIRM_MS);
+            assert!(promoted >= crate::duplex::FOLLOWUP_SPEECH_CONFIRM_MS);
+        }
+
+        // Negative 1: Music / echo tail (`echo_tail = true` -> `quiet_followup = false`) keeps
+        // the strict 0.90 gate and NEVER accumulates crisp_near_voiced even on loud periodic frames.
+        let mut echo_tail = Evidence::default();
+        for _ in 0..7 {
+            echo_tail.observe_window(0.88, -11.1, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, false, true);
+        }
+        assert_eq!(echo_tail.streak, 0, "echo_tail must stay strict at 0.90");
+        assert!(!echo_tail.crisp_near_followup());
+        // Even a 0.95 loud periodic echo tail clears crisp_near_voiced across echo-tail windows.
+        let mut echo_loud = Evidence::default();
+        for _ in 0..6 {
+            echo_loud.observe_window(0.95, -11.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, false, true);
+        }
+        assert_eq!(echo_loud.crisp_near_voiced, 0);
+        assert!(!echo_loud.crisp_near_followup());
+
+        // Negative 2: Aperiodic cough (loud -11 dBFS, 224 ms, high Silero prob) has harmonic == false.
+        let mut cough_ev = Evidence::default();
+        for _ in 0..7 {
+            let p = periodic(&cough);
+            cough_ev.observe_window(0.88, -11.0, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, p);
+        }
+        assert!(
+            !cough_ev.crisp_near_followup(),
+            "aperiodic cough must NOT promote crisp_near_followup"
+        );
+        assert!(cough_ev.streak < crate::duplex::FOLLOWUP_SPEECH_CONFIRM_MS);
+
+        // Negative 3: Loud -6.2 dBFS kitchen clatter (impulsive, low/intermittent Silero prob).
+        let mut clatter_ev = Evidence::default();
+        for prob in [0.55f32, 0.62, 0.31, 0.45, 0.28, 0.40, 0.35] {
+            let p = periodic(&clatter);
+            clatter_ev.observe_window(prob, -6.2, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, p);
+        }
+        assert!(!clatter_ev.crisp_near_followup());
+        assert!(clatter_ev.streak < crate::duplex::FOLLOWUP_SPEECH_CONFIRM_MS);
+
+        // Negative 4: Mixed non-coincident sequence (2 aperiodic loud bumps at -11/0.20, 2 aperiodic
+        // loud bursts at -11/0.88, then 4 periodic distant windows at -32/0.88): zero single windows
+        // satisfy all four conditions simultaneously -> MUST NOT promote!
+        let mut mixed = Evidence::default();
+        for (prob, rms, harm) in [
+            (0.20f32, -11.0f32, false),
+            (0.20, -11.0, false),
+            (0.88, -11.0, false),
+            (0.88, -11.0, false),
+            (0.88, -32.0, true),
+            (0.88, -32.0, true),
+            (0.88, -32.0, true),
+            (0.88, -32.0, true),
+        ] {
+            mixed.observe_window(prob, rms, FOLLOWUP_FLOOR_DBFS, MIN_SPEECH_MS, true, harm);
+        }
+        assert_eq!(mixed.streak, 192);
+        assert_eq!(mixed.crisp_near_voiced, 0);
+        assert!(
+            !mixed.crisp_near_followup(),
+            "non-coincident loud bumps + distant periodic speech must NEVER promote"
+        );
+
+        // Negative 5: Soft/distant chatter (-28 dBFS < -22 dBFS), < 192 ms baby grunt (5 windows),
+        // marginal Silero confidence (0.76 < 0.85), and low-SNR noisy room (+10 dB < +15 dB)
+        // all stay rejected.
+        for (label, windows, rms, floor, prob) in [
+            ("distant chatter", 7usize, -28.0f32, FOLLOWUP_FLOOR_DBFS, 0.89f32),
+            ("160ms short grunt", 5, -11.0, FOLLOWUP_FLOOR_DBFS, 0.90),
+            ("marginal prob", 7, -11.0, FOLLOWUP_FLOOR_DBFS, 0.76),
+            ("noisy room low SNR", 7, -18.0, -28.0, 0.89),
+        ] {
+            let mut ev = Evidence::default();
+            for _ in 0..windows {
+                ev.observe_window(prob, rms, floor, MIN_SPEECH_MS, true, true);
+            }
+            assert!(
+                !ev.crisp_near_followup(),
+                "{label} must NOT promote crisp_near_followup"
+            );
+            assert!(
+                ev.streak < crate::duplex::FOLLOWUP_SPEECH_CONFIRM_MS,
+                "{label} must stay below FOLLOWUP_SPEECH_CONFIRM_MS"
             );
         }
     }

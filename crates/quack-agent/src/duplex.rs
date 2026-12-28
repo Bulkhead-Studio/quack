@@ -426,9 +426,9 @@ pub const BARGE_IN_NO_SPEECH_TIMEOUT: Duration = Duration::from_millis(6_000);
 pub const WAKE_SPEECH_CONFIRM_MS: u32 = 260;
 
 /// Sustained neural-VAD speech streak (ms) required to confirm a post-Sound-Pack follow-up
-/// utterance (`media_origin = true`) and flush the pre-roll ring to Gemini Live, blocking
-/// `< 250 ms` baby grunts / kitchen clinks.
-pub const FOLLOWUP_SPEECH_CONFIRM_MS: u32 = 260;
+/// (`media_origin = true`): aligned to exact `8 × 32 ms` Silero windows (`256 ms`) so 8-window
+/// adult commands confirm without a 9th window while blocking `< 256 ms` baby grunts / clinks.
+pub const FOLLOWUP_SPEECH_CONFIRM_MS: u32 = 256;
 
 /// Sustained neural-VAD speech streak (ms) required to confirm a conversational follow-up
 /// utterance (`media_origin = false`), letting crisp 1-syllable adult commands (`"Stop."`,
@@ -2324,40 +2324,34 @@ mod tests {
         assert!(!ctrl.is_followup_speech_confirmed());
         let initial_deadline = ctrl.listen_deadline().unwrap();
 
-        // 180 ms baby grunt does NOT confirm or extend follow-up speech.
-        let grunt = DuplexVadUpdate {
-            peak_prob: 0.85,
-            voice_active: true,
-            sustained_speech_ms: 180,
-            barge_in_triggered: false,
-            followup_speech_triggered: false,
-        };
-        assert_eq!(
-            ctrl.on_vad_frame(t0 + Duration::from_secs(1), grunt, true),
-            DuplexVadAction::None
-        );
-        assert!(!ctrl.is_followup_speech_confirmed());
-        assert_eq!(ctrl.listen_deadline(), Some(initial_deadline));
+        // < 256 ms unpromoted bursts (180 ms baby grunt, 224 ms blip) must NOT confirm or extend.
+        for short_ms in [180u32, 224u32] {
+            let burst = DuplexVadUpdate {
+                peak_prob: 0.88,
+                voice_active: true,
+                sustained_speech_ms: short_ms,
+                barge_in_triggered: false,
+                followup_speech_triggered: false,
+            };
+            assert_eq!(ctrl.on_vad_frame(t0 + Duration::from_secs(1), burst, true), DuplexVadAction::None);
+            assert!(!ctrl.is_followup_speech_confirmed());
+            assert_eq!(ctrl.listen_deadline(), Some(initial_deadline));
+        }
 
-        // 260 ms speech onset at t = 7.0 s (near end of 9 s window) confirms follow-up speech
-        // (releasing pre-roll) and grants ONE bounded completion grace (`t0 + 7.0 s + 3.5 s`,
-        // capped at `media_max`).
+        // Exact 8×32 ms = 256 ms onset confirms follow-up speech (releasing pre-roll) and grants
+        // ONE bounded completion grace (`t0 + 7.0 s + 3.5 s`, capped at `media_max`).
         let confirm_at = t0 + Duration::from_secs(7);
-        let expected_grace = (confirm_at + MEDIA_SPEECH_CONFIRM_GRACE)
-            .min(t0 + ctrl.policy().media_max);
+        let expected_grace = (confirm_at + MEDIA_SPEECH_CONFIRM_GRACE).min(t0 + ctrl.policy().media_max);
         let onset = DuplexVadUpdate {
             peak_prob: 0.92,
             voice_active: true,
-            sustained_speech_ms: FOLLOWUP_SPEECH_CONFIRM_MS,
+            sustained_speech_ms: 256,
             barge_in_triggered: false,
             followup_speech_triggered: false,
         };
         assert_eq!(
             ctrl.on_vad_frame(confirm_at, onset, true),
-            DuplexVadAction::ExtendedFollowup {
-                epoch: ctrl.epoch(),
-                deadline: expected_grace,
-            }
+            DuplexVadAction::ExtendedFollowup { epoch: ctrl.epoch(), deadline: expected_grace }
         );
         assert!(ctrl.is_followup_speech_confirmed());
         assert_eq!(ctrl.listen_deadline(), Some(expected_grace));
