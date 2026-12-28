@@ -173,16 +173,16 @@ impl WakeVadGate {
     }
 
     /// Feeds one pre-AGC2 capture frame with awareness of active external media playback.
-    /// When `external_media_playing` is `true`, freezes downward noise-floor adaptation, tracks
+    /// When `external_media_playing` is `true`, slows downward noise-floor adaptation, tracks
     /// low-level media bleed, and requires fresh `onset_energy_ok` to re-arm bounded (`<= 260 ms`)
     /// neural hangover so continuous `-45 dBFS` dialogue bleed never self-latches while overlaid
     /// wake speech still opens cleanly.
     pub fn feed_with_media(&mut self, samples: &[i16], external_media_playing: bool) -> bool {
-        self.feed_with_playback(samples, external_media_playing, external_media_playing)
+        self.feed_with_playback(samples, external_media_playing, false)
     }
 
     /// Feeds one capture frame while optionally freezing downward noise-floor adaptation
-    /// (`freeze_floor_down = true` during `MicMode::Stream` / TTS / Sound Packs / external media)
+    /// (`freeze_floor_down = true` during `MicMode::Stream` / TTS / Sound Packs)
     /// so WebRTC AEC3 silence squelch (`-55..-60 dBFS`) never collapses a kitchen noise floor.
     pub fn feed_with_playback(
         &mut self,
@@ -211,6 +211,8 @@ impl WakeVadGate {
         let frame_rms_dbfs = audio::Level::of(samples).rms_dbfs;
         let update = if freeze_floor_down {
             self.vad.feed_during_playback(samples)
+        } else if external_media_playing {
+            self.vad.feed_during_media(samples)
         } else {
             self.vad.feed(samples)
         };
@@ -549,32 +551,6 @@ fn log_wake_vad_suppressed(
         ctx.speech_gate,
         ctx.media_playing
     );
-}
-
-trait IntoWakeFrame: Send + 'static {
-    fn into_wake_frame(self) -> WakeCaptureFrame;
-}
-
-impl IntoWakeFrame for CaptureFrame {
-    fn into_wake_frame(self) -> WakeCaptureFrame {
-        let pre_agc_samples = Arc::clone(&self.samples);
-        let pre_agc_level = self.level;
-        WakeCaptureFrame {
-            frame: self,
-            pre_agc_samples,
-            pre_agc_level,
-            coherence: 1.0,
-            tdoa_samples: 0.0,
-            mvdr_suppression_db: 0.0,
-            speech_gate: None,
-        }
-    }
-}
-
-impl IntoWakeFrame for WakeCaptureFrame {
-    fn into_wake_frame(self) -> WakeCaptureFrame {
-        self
-    }
 }
 
 /// High-confidence `microWakeWord` bypass for far-field quiet-room speech (e.g. `-46 dBFS`) when
@@ -1005,7 +981,7 @@ pub fn spawn(
                         let wake_vad_open = wake_vad.feed_with_playback(
                             &frame.samples,
                             ext_media,
-                            local_barge || ext_media,
+                            local_barge,
                         );
                         let noise_floor_dbfs = wake_vad.noise_floor_dbfs();
                         if !local_barge && !ext_media && wake_vad.is_warmed_up() {
@@ -1292,7 +1268,7 @@ pub fn spawn_manager_with_snooze(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_manager_generic<F: IntoWakeFrame>(
+fn spawn_manager_generic<F: Into<WakeCaptureFrame> + Send + 'static>(
     frames: Receiver<F>,
     mut manager: Option<wakeword::WakeManager>,
     mut stop_manager: Option<wakeword::WakeManager>,
@@ -1335,7 +1311,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
             let mut stream_hangover_carry_ms: u64 = 0;
 
             while let Ok(raw_frame) = frames.recv() {
-                let wf = raw_frame.into_wake_frame();
+                let wf: WakeCaptureFrame = raw_frame.into();
                 if speech_gate.is_none()
                     && let Some(g) = &wf.speech_gate
                 {
@@ -1343,6 +1319,10 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                 }
                 let frame = wf.frame;
                 let wake_samples = wf.pre_agc_samples;
+                let (model_samples, own_playback) = match wf.over_playback {
+                    Some(over) => (over.linear, Some(over.playback)),
+                    None => (Arc::clone(&wake_samples), None),
+                };
                 let wake_level = wf.pre_agc_level;
                 let wake_tdoa_samples = wf.tdoa_samples as f64;
                 let wake_coherence = wf.coherence as f64;
@@ -1536,8 +1516,7 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                         || speech_gate.is_some()
                         || telemetry.is_some());
                 let local_barge_active = mic.local_barge_in_enabled();
-                let freeze_floor_down =
-                    mode == MicMode::Stream || local_barge_active || external_media_playing;
+                let freeze_floor_down = mode == MicMode::Stream || local_barge_active;
                 let wake_vad_open = if run_wake_vad {
                     // Feed clean post-AEC3 pre-AGC2 audio to WakeVadGate so AGC2's +24 dB quiet-room
                     // gain never lifts fridge/fan ambience above the VAD noise floor ceiling, while
@@ -1843,7 +1822,8 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                             m.cancel_turn_probe();
                             m.set_reflex_context(cmd_mask, reflex_epoch);
                             m.set_speech_active(neural_speech_active);
-                            let result = m.feed_with_taps(&frame.samples, &wake_samples);
+                            m.set_own_playback(own_playback.as_deref(), &wake_samples);
+                            let result = m.feed_with_taps(&frame.samples, &model_samples);
                             let cur_stats = m.stats();
                             if cur_stats.invocations >= last_mgr_invocations {
                                 active_telemetry.add_evals(cur_stats.invocations - last_mgr_invocations);
@@ -1979,7 +1959,8 @@ fn spawn_manager_generic<F: IntoWakeFrame>(
                                 if let Some(seq) = mic.take_turn_probe_request() {
                                     let _ = m.request_turn_probe(seq);
                                 }
-                                match m.feed_with_taps(&frame.samples, &wake_samples) {
+                                m.set_own_playback(own_playback.as_deref(), &wake_samples);
+                                match m.feed_with_taps(&frame.samples, &model_samples) {
                                     Ok(Some(det))
                                         if det.engine == wakeword::WakeEngineKind::WhisperWake =>
                                     {
@@ -2986,20 +2967,15 @@ mod tests {
         .unwrap();
 
         let make_wf = |idx: u64, chunk: &[i16], gate: &Arc<AtomicBool>| -> WakeCaptureFrame {
-            let arc: Arc<[i16]> = chunk.to_vec().into();
-            let level = audio::Level::of(chunk);
+            let frame = CaptureFrame {
+                samples: chunk.into(),
+                index: idx,
+                level: audio::Level::of(chunk),
+            };
             WakeCaptureFrame {
-                frame: CaptureFrame {
-                    samples: Arc::clone(&arc),
-                    index: idx,
-                    level,
-                },
-                pre_agc_samples: arc,
-                pre_agc_level: level,
                 coherence: 0.8,
-                tdoa_samples: 0.0,
-                mvdr_suppression_db: 0.0,
                 speech_gate: Some(Arc::clone(gate)),
+                ..frame.into()
             }
         };
 
@@ -3391,18 +3367,14 @@ mod tests {
         for (i, chunk) in pcm.chunks_exact(audio::FRAME_SAMPLES).enumerate() {
             let arc: Arc<[i16]> = chunk.to_vec().into();
             let level = audio::Level::of(chunk);
+            let frame = CaptureFrame {
+                samples: arc,
+                index: i as u64,
+                level,
+            };
             tx.send(WakeCaptureFrame {
-                frame: CaptureFrame {
-                    samples: Arc::clone(&arc),
-                    index: i as u64,
-                    level,
-                },
-                pre_agc_samples: arc,
-                pre_agc_level: level,
                 coherence: 0.85,
-                tdoa_samples: 0.0,
-                mvdr_suppression_db: 0.0,
-                speech_gate: None,
+                ..frame.into()
             })
             .unwrap();
         }
@@ -4200,18 +4172,16 @@ mod tests {
             expected_pre_firsts.push(pre[0]);
             let pre_arc: Arc<[i16]> = pre.to_vec().into();
             let pre_level = level_override.unwrap_or_else(|| audio::Level::of(&pre_arc));
+            let frame = CaptureFrame {
+                samples: Arc::clone(&post_arc),
+                index: idx,
+                level: post_level,
+            };
             frames_to_send.push(WakeCaptureFrame {
-                frame: CaptureFrame {
-                    samples: Arc::clone(&post_arc),
-                    index: idx,
-                    level: post_level,
-                },
                 pre_agc_samples: pre_arc,
                 pre_agc_level: pre_level,
                 coherence: 0.8,
-                tdoa_samples: 0.0,
-                mvdr_suppression_db: 0.0,
-                speech_gate: None,
+                ..frame.into()
             });
             idx += 1;
         };
@@ -4740,18 +4710,16 @@ mod tests {
             let pre_arc: Arc<[i16]> = pre_samples.into();
             pre_agc_peak = pre_agc_peak.max(pre_level.rms_dbfs);
             post_agc_peak = post_agc_peak.max(post_level.rms_dbfs);
+            let frame = CaptureFrame {
+                samples: post_arc,
+                index: idx as u64,
+                level: post_level,
+            };
             tx.send(WakeCaptureFrame {
-                frame: CaptureFrame {
-                    samples: post_arc,
-                    index: idx as u64,
-                    level: post_level,
-                },
                 pre_agc_samples: pre_arc,
                 pre_agc_level: pre_level,
                 coherence: 0.75,
-                tdoa_samples: 0.0,
-                mvdr_suppression_db: 0.0,
-                speech_gate: None,
+                ..frame.into()
             })
             .unwrap();
         }

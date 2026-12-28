@@ -20,6 +20,7 @@ mod manifest;
 pub mod ort_ffi;
 pub mod wav;
 pub mod whisper_bank;
+mod whisper_dispatch;
 pub mod whisper_mel;
 pub mod whisper_probes;
 pub mod whisper_wake;

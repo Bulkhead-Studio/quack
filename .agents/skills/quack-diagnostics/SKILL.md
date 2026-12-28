@@ -35,6 +35,8 @@ quackctl tool device.diagnostics '{}' --principal maintainer
 
 On a remote device, run `/opt/quack/quackctl traces --state-dir /var/lib/quack --last 20 --json` or `quackctl health --since 24h --json` over SSH.
 
+**"Hey Quack" missed over music:** a call that never opened the voice gate logs nothing, so a quiet log is no pass. Check three numbers: `noise_floor_dbfs` in `wake_spatial` (above `-45 dBFS` over music, only a loud voice close to the display is heard), `aec_linear_erle_db` in `stats` while music plays (`-1` means the subtraction that the wake model listens to never converged), and `second_look=true` in `whisper_wake_detected` (the first look missed it). `whisper_own_playback` with `refused=true` means the display's own speaker said the phrase.
+
 ## 3. Unified `0 dB` Eval Pyramid
 
 Always run the relevant scoped scorecard before and after fixes:

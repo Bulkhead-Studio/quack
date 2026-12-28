@@ -620,7 +620,7 @@ impl Injector {
         })
     }
 
-    fn replace(&mut self, frame: &mut [i16]) {
+    fn replace(&mut self, frame: &mut [i16]) -> bool {
         if self.pending.is_empty() && self.checked.elapsed() >= Duration::from_millis(100) {
             self.checked = Instant::now();
             if self.path.exists() {
@@ -639,7 +639,7 @@ impl Injector {
             }
         }
         if self.pending.is_empty() {
-            return;
+            return false;
         }
         for x in frame.iter_mut() {
             *x = self.pending.pop_front().unwrap_or(0);
@@ -647,6 +647,7 @@ impl Injector {
         if self.pending.is_empty() {
             log::info!("capture: injection over, the microphone again");
         }
+        true
     }
 }
 
@@ -929,12 +930,14 @@ fn capture_loop(
     let mut last_overruns = 0u64;
     let mut inject = Injector::from_env();
     let mut spatial_log = SpatialLogGate::new();
+    let mut linear_right = false;
     let mut cap_ch0_clip_total = 0u64;
     let mut cap_ch1_clip_total = 0u64;
     let mut post_clip_total = 0u64;
 
     let mut fan_out_prepared = |samples: &[i16],
                                 prep: PreparedFrame,
+                                over_playback: Option<crate::OverPlayback>,
                                 coherence: f32,
                                 tdoa_samples: f32,
                                 mvdr_suppression_db: f32| {
@@ -948,14 +951,14 @@ fn capture_loop(
             index,
             level,
         };
-        let has_pre_agc = prep.pre_agc_samples.is_some();
+        let (pre_agc_samples, pre_agc_level) = match prep.pre_agc_samples {
+            Some(pre) => (pre, prep.pre_agc_level),
+            None => (samples_arc, level),
+        };
         let wake_frame = WakeCaptureFrame {
-            pre_agc_samples: prep.pre_agc_samples.unwrap_or(samples_arc),
-            pre_agc_level: if has_pre_agc {
-                prep.pre_agc_level
-            } else {
-                level
-            },
+            pre_agc_samples,
+            pre_agc_level,
+            over_playback,
             coherence,
             tdoa_samples,
             mvdr_suppression_db,
@@ -1037,14 +1040,17 @@ fn capture_loop(
                 cap_ch1_clip_total = cap_ch1_clip_total.saturating_add(cap1_clips as u64);
 
                 // 2. Per-mic 16 kHz playback-gated AEC3 sharing one AecRefBus (0% CPU when idle).
+                let mut over_playback = None;
                 let (aec_active, aec_erle_db) = if let Some((aec_l, aec_r_opt, bus)) = cfg.aec.as_mut() {
                     if let Some(aec_r) = aec_r_opt.as_mut() {
                         let active = Aec3::process_stereo_if_active(aec_l, aec_r, &mut frame_l, &mut frame_r, bus)?;
+                        over_playback = Aec3::stereo_over_playback(aec_l, aec_r, bf.health(), &mut linear_right);
                         let erle = active.then(|| Aec3::combine_erle_db(aec_l.erle_db(), aec_r.erle_db())).flatten();
                         stats.record_aec_shadow(crate::stats::AecShadowStats::combine(aec_l.shadow_stats(), aec_r.shadow_stats()));
                         (active, erle)
                     } else {
                         let active = aec_l.process_if_active(&mut frame_l, bus)?;
+                        over_playback = aec_l.over_playback();
                         stats.record_aec_shadow(aec_l.shadow_stats());
                         (active, if active { aec_l.erle_db() } else { None })
                     }
@@ -1059,8 +1065,8 @@ fn capture_loop(
                 bf.set_external_speech_active(ext_speech);
                 bf.set_playback_active(aec_active);
                 bf.process_stereo_16k_into(&frame_l, &frame_r, &mut out_frame);
-                if let Some(i) = inject.as_mut() {
-                    i.replace(&mut out_frame);
+                if inject.as_mut().is_some_and(|i| i.replace(&mut out_frame)) {
+                    over_playback = None;
                 }
 
                 // 4. Optional WebRTC AGC2 runs before recording spatial telemetry so post-AGC2
@@ -1086,13 +1092,7 @@ fn capture_loop(
                 {
                     log_spatial_telemetry_window(reason, &telem, &win);
                 }
-                fan_out_prepared(
-                    &out_frame,
-                    prep,
-                    telem.coherence,
-                    telem.tdoa_samples,
-                    telem.mvdr_suppression_db,
-                );
+                fan_out_prepared(&out_frame, prep, over_playback, telem.coherence, telem.tdoa_samples, telem.mvdr_suppression_db);
             }
         } else {
             if let Some(dec) = dec_l.as_mut() {
@@ -1114,8 +1114,10 @@ fn capture_loop(
                 if let Some(i) = inject.as_mut() {
                     i.replace(&mut samples);
                 }
+                let mut over_playback = None;
                 let (aec_active, aec_erle_db) = if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
                     let active = aec_l.process_if_active(&mut samples, bus)?;
+                    over_playback = aec_l.over_playback();
                     stats.record_aec_shadow(aec_l.shadow_stats());
                     (active, if active { aec_l.erle_db() } else { None })
                 } else { (false, None) };
@@ -1127,7 +1129,7 @@ fn capture_loop(
                     }
                 }
                 let prep = prepare_output_frame(&mut samples, &mut cfg.agc)?;
-                fan_out_prepared(&samples, prep, 1.0, 0.0, 0.0);
+                fan_out_prepared(&samples, prep, over_playback, 1.0, 0.0, 0.0);
             }
         }
         let xr = be.xruns();
@@ -1171,19 +1173,17 @@ mod tests {
 
         let rx = shared.subscribe_wake(4);
         let stop = AtomicBool::new(false);
-        let samples: Arc<[i16]> = vec![0i16; FRAME_SAMPLES].into();
+        let frame = CaptureFrame {
+            samples: vec![0i16; FRAME_SAMPLES].into(),
+            index: 0,
+            level: Level::default(),
+        };
         let wf = WakeCaptureFrame {
-            frame: CaptureFrame {
-                samples: Arc::clone(&samples),
-                index: 0,
-                level: Level::default(),
-            },
-            pre_agc_samples: samples,
-            pre_agc_level: Level::default(),
             coherence: 0.9,
             tdoa_samples: 2.75,
             mvdr_suppression_db: 11.4,
             speech_gate: Some(shared.wake_speech_active_flag()),
+            ..frame.into()
         };
         assert_eq!(shared.fan_out(&wf, &stop), 0);
 
@@ -2005,12 +2005,9 @@ mod tests {
         assert_eq!(cw.cap_ch1_clip_delta(), 0);
         assert!(cl.out_rms_dbfs.is_finite() && cl.out_peak.is_finite());
         let last_f = frames.last().expect("emitted wake frame");
-        assert!(
-            (cl.out_peak - last_f.frame.level.peak).abs() < 1e-4,
-            "SpatialTelemetry out_peak ({}) must match post-AGC CaptureFrame peak ({})",
-            cl.out_peak,
-            last_f.frame.level.peak
-        );
+        let over = last_f.over_playback.as_ref().expect("the wake model needs the unsuppressed signal");
+        assert!(over.linear.len() == FRAME_SAMPLES && over.playback.len() == FRAME_SAMPLES);
+        assert!((cl.out_peak - last_f.frame.level.peak).abs() < 1e-4, "telemetry must match the emitted frame");
 
         // 2. Clipped playback + loud near-talk: pre-AEC3 capture clipping must stay recorded
         //    even while real WebRTC AEC3 actively suppresses the frame before spatial DSP.

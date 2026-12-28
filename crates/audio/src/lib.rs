@@ -271,6 +271,9 @@ pub struct WakeCaptureFrame {
     /// Post-AEC3, post-spatial-front-end, pre-AGC2 16 kHz mono samples (320 samples = 20 ms).
     pub pre_agc_samples: Arc<[i16]>,
     pub pre_agc_level: Level,
+    /// What only the wake model hears; `None` while the echo canceller is idle. Levels and speech
+    /// gating stay on `pre_agc_samples`.
+    pub over_playback: Option<OverPlayback>,
     /// Band-limited GCC-PHAT inter-mic directional coherence (`0.0..=1.0`).
     pub coherence: f32,
     /// Smoothed sub-sample inter-mic TDOA lag in 16 kHz samples (`-8.0..=+8.0`).
@@ -280,6 +283,32 @@ pub struct WakeCaptureFrame {
     /// Optional lock-free feedback flag shared with the capture thread's spatial front-end so
     /// wake-thread VAD (`WakeVadGate` / `MicMode::Stream`) can freeze MVDR covariance updates.
     pub speech_gate: Option<Arc<AtomicBool>>,
+}
+
+/// The same 20 ms for the wake model while Quack itself is playing.
+#[derive(Debug, Clone)]
+pub struct OverPlayback {
+    /// The capture with the playback subtracted but nothing suppressed: AEC3's suppressor erases
+    /// parts of "Hey Quack" over music.
+    pub linear: Arc<[i16]>,
+    /// The playback, so that Quack's own speaker saying "Hey Quack" can be told from a person.
+    pub playback: Arc<[i16]>,
+}
+
+/// A capture without an echo canceller, a second microphone or AGC: one signal serves every reader.
+impl From<CaptureFrame> for WakeCaptureFrame {
+    fn from(frame: CaptureFrame) -> Self {
+        Self {
+            pre_agc_samples: Arc::clone(&frame.samples),
+            pre_agc_level: frame.level,
+            over_playback: None,
+            coherence: 1.0,
+            tdoa_samples: 0.0,
+            mvdr_suppression_db: 0.0,
+            speech_gate: None,
+            frame,
+        }
+    }
 }
 
 impl WakeCaptureFrame {

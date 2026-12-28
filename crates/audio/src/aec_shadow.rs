@@ -19,7 +19,7 @@
 //!   the linear residual `e_lin` (delayed by WebRTC AEC3's exact `128`-sample capture group delay
 //!   for sample-exact, zero-added-latency phase coherence) is smoothly crossfaded in.
 
-use crate::spatial::Radix2Fft;
+use crate::spatial::{MicArrayHealth, Radix2Fft};
 use crate::stats::AecShadowStats;
 
 /// Shadow PBFDAF FFT length (16 ms @ 16 kHz).
@@ -97,9 +97,15 @@ const RESCUE_ATTACK_ALPHA: f32 = 0.0155;
 /// Per-sample smoothing rate on rescue release (`~18 ms` time constant at 16 kHz).
 const RESCUE_RELEASE_ALPHA: f32 = 0.0035;
 
+fn to_i16(sample: f32) -> i16 {
+    (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
 #[derive(Clone, Copy)]
 struct ReadyBlock {
     e_lin: [f32; HOP],
+    /// `e_lin` with a measured dose of the echo estimate, for the wake model.
+    tap: [f32; HOP],
     e_lin_e: f32,
     mic_e: f32,
     y_echo_e: f32,
@@ -117,6 +123,7 @@ impl Default for ReadyBlock {
     fn default() -> Self {
         Self {
             e_lin: [0.0; HOP],
+            tap: [0.0; HOP],
             e_lin_e: 0.0,
             mic_e: 0.0,
             y_echo_e: 0.0,
@@ -184,6 +191,12 @@ pub(crate) struct AecDoubleTalkShadow {
     rescue_gain: f32,
     rescue_blocks: u64,
     path_resets: u64,
+    /// Capture with the far end subtracted and nothing suppressed, sample-aligned with
+    /// `aec_out_10ms`. Collected since the owner last cleared it, normally one 20 ms frame.
+    pub(crate) linear: Vec<i16>,
+    /// The far end of the same frames.
+    pub(crate) playback: Vec<i16>,
+    tap_dose: f32,
 }
 
 impl AecDoubleTalkShadow {
@@ -231,6 +244,9 @@ impl AecDoubleTalkShadow {
             rescue_gain: 0.0,
             rescue_blocks: 0,
             path_resets: 0,
+            linear: Vec::with_capacity(crate::FRAME_SAMPLES),
+            playback: Vec::with_capacity(crate::FRAME_SAMPLES),
+            tap_dose: 0.0,
         };
         this.seed_alignment_block();
         this
@@ -265,6 +281,7 @@ impl AecDoubleTalkShadow {
         self.rescue_gain = 0.0;
         self.rescue_blocks = 0;
         self.path_resets = 0;
+        self.tap_dose = 0.0;
         self.seed_alignment_block();
     }
 
@@ -361,6 +378,7 @@ impl AecDoubleTalkShadow {
         }
 
         self.apply_delay_hint(stream_delay_ms);
+        self.playback.extend(far_10ms.iter().map(|&x| to_i16(x)));
 
         // 1. Feed all new `(far, raw_cap)` samples into the 128-sample PBFDAF block pipeline.
         let mut pushed = 0usize;
@@ -402,6 +420,8 @@ impl AecDoubleTalkShadow {
             };
 
             let blk = &self.ready[slot];
+            self.linear
+                .extend(blk.tap[start_pos..start_pos + take].iter().map(|&e| to_i16(e)));
             if echo_leak_suppressed {
                 // Hard bypass: zero crossfade state immediately and leave echo-leak-guarded
                 // samples completely untouched while preserving alignment and block stats.
@@ -445,6 +465,25 @@ impl AecDoubleTalkShadow {
                     self.update_stats_from_completed_block(&finished);
                 }
             }
+        }
+    }
+
+    /// Starts collecting a new frame of `linear` and `playback`.
+    pub(crate) fn begin_frame(&mut self) {
+        self.linear.clear();
+        self.playback.clear();
+    }
+
+    /// Of two microphones, whether to listen to the right one. If the array knows that one is dead, it
+    /// is the other. Otherwise it is whichever has the playback subtracted better, and it takes a
+    /// clear lead to switch, so that the wake model rarely hears a patchwork.
+    pub(crate) fn prefer_right(left: &Self, right: &Self, health: MicArrayHealth, now_right: bool) -> bool {
+        const LEAD: f32 = 1.5; // 1.8 dB
+        match health {
+            MicArrayHealth::LeftFallback => false,
+            MicArrayHealth::RightFallback => true,
+            MicArrayHealth::DualSteered if now_right => left.running_erle <= LEAD * right.running_erle,
+            MicArrayHealth::DualSteered => right.running_erle > LEAD * left.running_erle,
         }
     }
 
@@ -638,6 +677,7 @@ impl AecDoubleTalkShadow {
         let mut m_hp_sq = 0.0f32;
         let mut y_hp_sq = 0.0f32;
         let mut dot_ey_hp = 0.0f32;
+        let mut dot_my = 0.0f32;
         let mut prev_m = 0.0f32;
         let mut prev_y = 0.0f32;
         for i in 0..HOP {
@@ -648,6 +688,7 @@ impl AecDoubleTalkShadow {
             e_lin_sq += ev * ev;
             mic_sq += mv * mv;
             y_echo_sq += yv * yv;
+            dot_my += mv * yv;
             if i > 0 {
                 let dm = mv - prev_m;
                 let dy = yv - prev_y;
@@ -660,6 +701,18 @@ impl AecDoubleTalkShadow {
             prev_m = mv;
             prev_y = yv;
         }
+        // The wake model gets only as much of the echo estimate taken out as lowers the energy of this
+        // block. WHY: playback in short bursts, such as spoken rhymes, drives the filter wild in bands
+        // it has hardly heard. A full subtraction was then louder than the microphone in a quarter of
+        // all frames, and hid the very call it was meant to uncover.
+        let dose = (dot_my / (y_echo_sq + 1.0e-9)).clamp(0.0, 1.0);
+        let from = self.tap_dose.min(dose); // Less at once, more only gradually.
+        let step = (dose - from) / (HOP as f32);
+        let tap = std::array::from_fn(|i| {
+            let echo = self.in_mic[i] - e_lin[i];
+            self.in_mic[i] - (from + step * (i + 1) as f32) * echo
+        });
+        self.tap_dose = dose;
         let inv_hop = 1.0 / (HOP as f32);
         let inv_hp = 1.0 / ((HOP - 1) as f32);
         let e_lin_e = e_lin_sq * inv_hop;
@@ -834,6 +887,7 @@ impl AecDoubleTalkShadow {
 
         ReadyBlock {
             e_lin,
+            tap,
             e_lin_e,
             mic_e,
             y_echo_e,
@@ -1686,5 +1740,104 @@ mod tests {
                 shadow.rescue_blocks()
             );
         }
+    }
+
+    /// Music on the real display's own acoustics, then a voice from across the room. AEC3 keeps the
+    /// music out by erasing parts of the voice; the linear output must keep the voice.
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn linear_output_keeps_a_voice_over_music_that_aec3_suppresses() {
+        use crate::apm::Aec3;
+        use crate::virtual_room::{
+            VirtualAcousticRoom, VirtualRoomProfile, double_talk_correlation_and_retention, synth_speech_band_16k,
+        };
+        use crate::{CAPTURE_RATE, FRAME_SAMPLES, Level};
+
+        let at_dbfs = |src: Vec<i16>, dbfs: f32| -> Vec<i16> {
+            let gain = 10f32.powf((dbfs - Level::of(&src).rms_dbfs) / 20.0);
+            src.iter().map(|&s| (f32::from(s) * gain).clamp(-32768.0, 32767.0) as i16).collect()
+        };
+        let second = CAPTURE_RATE as usize;
+        let music = at_dbfs(synth_speech_band_16k(second * 6, 0x7051_C0DE, 0.75), -14.0);
+        let voice = at_dbfs(synth_speech_band_16k(second, 0x5111, 0.75), -34.0);
+        let mut near = vec![0i16; music.len()];
+        near[second * 5..].copy_from_slice(&voice);
+
+        let mut room = VirtualAcousticRoom::new(
+            VirtualRoomProfile::from_board("thinksmart-view", Some("measured_sweep")).expect("measured room"),
+        );
+        let mut aec = Aec3::new(CAPTURE_RATE).expect("init WebRTC AEC3");
+        assert!(aec.over_playback().is_none(), "an idle canceller has nothing to subtract");
+        let (mut mic_all, mut aec_all, mut lin_all) = (Vec::new(), Vec::new(), Vec::new());
+        for (far, near) in music.chunks_exact(FRAME_SAMPLES).zip(near.chunks_exact(FRAME_SAMPLES)) {
+            let mut mic = room.process_frame(far, near);
+            mic_all.extend_from_slice(&mic);
+            aec.process_frame(far, &mut mic, Some(28)).expect("process AEC3 frame");
+            aec_all.extend_from_slice(&mic);
+            let over = aec.over_playback().expect("the canceller is running");
+            assert_eq!(over.linear.len(), mic.len());
+            assert_eq!(*over.playback, *far, "the wake model must know what the speaker played");
+            lin_all.extend_from_slice(&over.linear);
+        }
+
+        let music_only = second * 3..second * 5;
+        let removed = Level::of(&mic_all[music_only.clone()]).rms_dbfs - Level::of(&lin_all[music_only]).rms_dbfs;
+        let (aec_match, _) = double_talk_correlation_and_retention(&voice, &aec_all[second * 5..]);
+        let (lin_match, lin_kept) = double_talk_correlation_and_retention(&voice, &lin_all[second * 5..]);
+        println!("music removed {removed:.1} dB; voice match: suppressed {aec_match:.2}, linear {lin_match:.2} (kept {lin_kept:.2})");
+        assert!(removed >= 10.0, "the music must still be subtracted, got {removed:.1} dB");
+        assert!(
+            lin_match >= 0.80 && lin_kept >= 0.80,
+            "the voice must come through, got match {lin_match:.2}, kept {lin_kept:.2}"
+        );
+        assert!(aec_match < lin_match - 0.1, "suppressed {aec_match:.2} against linear {lin_match:.2}");
+    }
+
+    /// Half a minute of rhymes: short bursts of playback in a room with some noise of its own. A plain
+    /// subtraction then often adds more than it removes. The wake model's signal never may.
+    #[test]
+    fn bursts_of_playback_never_make_the_wake_signal_louder_than_the_microphone() {
+        let mut rng = 0x5EED_0F_D0C5u64;
+        let mut shadow = AecDoubleTalkShadow::new();
+        shadow.apply_delay_hint(Some(28));
+        let (mut far_tail, mut low) = (std::collections::VecDeque::from(vec![0.0f32; 28 * 16]), 0.0f32);
+        let (mut blocks, mut plain_louder, mut tap_louder) = (0u32, 0u32, 0u32);
+        for n in 0..(30 * 125) {
+            // 0.6 s of sound, mostly low with a hiss in it now and then, and 0.4 s of silence.
+            let (sounding, hissing) = (n % 125 < 75, n % 125 > 60);
+            for i in 0..HOP {
+                let white = next_lcg(&mut rng);
+                low += 0.06 * (white - low);
+                let far = if !sounding { 0.0 } else if hissing { 0.3 * white } else { 0.9 * low };
+                far_tail.push_back(far);
+                shadow.in_far[i] = far;
+                shadow.in_mic[i] = 0.1 * far_tail.pop_front().unwrap() + 0.004 * next_lcg(&mut rng);
+            }
+            let block = shadow.run_pbfdaf_block();
+            let tap_e = block.tap.iter().map(|&s| s * s).sum::<f32>() / HOP as f32;
+            blocks += 1;
+            plain_louder += u32::from(block.e_lin_e > 2.0 * block.mic_e);
+            tap_louder += u32::from(tap_e > 1.3 * block.mic_e + 1.0e-7);
+        }
+        println!("louder than the microphone: plain subtraction {plain_louder}, wake signal {tap_louder} of {blocks} blocks");
+        assert!(plain_louder * 50 > blocks, "this playback must be hard on a plain subtraction");
+        assert!(tap_louder * 200 < blocks, "{tap_louder} of {blocks} blocks were louder than the microphone");
+    }
+
+    #[test]
+    fn the_better_cancelled_microphone_is_heard_and_a_dead_one_never() {
+        let with_erle = |erle: f32| AecDoubleTalkShadow { running_erle: erle, ..AecDoubleTalkShadow::new() };
+        let prefer = |l: f32, r: f32, health, now: bool| {
+            AecDoubleTalkShadow::prefer_right(&with_erle(l), &with_erle(r), health, now)
+        };
+        let right = |l: f32, r: f32, now: bool| prefer(l, r, MicArrayHealth::DualSteered, now);
+        assert!(right(4.0, 12.0, false) && right(4.0, 12.0, true), "the right one leads clearly");
+        assert!(!right(12.0, 4.0, false) && !right(12.0, 4.0, true), "the left one leads clearly");
+        assert!(!right(8.0, 10.0, false) && right(10.0, 8.0, true), "a small lead does not switch");
+        // A dead microphone learns no echo and stays at 1. Before the first loud playback neither has
+        // learned anything, and only the array's own verdict can tell which one is dead.
+        assert!(right(1.0, 6.0, false) && !right(6.0, 1.0, true));
+        assert!(prefer(1.0, 1.0, MicArrayHealth::RightFallback, false), "the left one is dead");
+        assert!(!prefer(1.0, 1.0, MicArrayHealth::LeftFallback, true), "the right one is dead");
     }
 }

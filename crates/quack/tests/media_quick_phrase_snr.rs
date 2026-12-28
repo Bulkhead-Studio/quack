@@ -557,18 +557,15 @@ fn post_agc_detector_stays_on_post_agc_tap_via_feed_with_taps_quiet_room_guard()
     let post_level = Level::of(&post_samples);
     let pre_level = Level::of(&pre_samples);
     for idx in 0..4u64 {
+        let frame = CaptureFrame {
+            samples: Arc::clone(&post_samples),
+            index: idx,
+            level: post_level,
+        };
         tx.send(WakeCaptureFrame {
-            frame: CaptureFrame {
-                samples: Arc::clone(&post_samples),
-                index: idx,
-                level: post_level,
-            },
             pre_agc_samples: Arc::clone(&pre_samples),
             pre_agc_level: pre_level,
-            coherence: 1.0,
-            tdoa_samples: 0.0,
-            mvdr_suppression_db: 0.0,
-            speech_gate: None,
+            ..frame.into()
         })
         .unwrap();
     }

@@ -2410,13 +2410,10 @@ impl ClosedLoopAppliance {
         self.capture_index = self.capture_index.wrapping_add(1);
         if let Some((tx, pre_agc_samples)) = wake_input {
             tx.send(audio::WakeCaptureFrame {
-                frame,
                 pre_agc_level: Level::of(&pre_agc_samples),
                 pre_agc_samples,
-                coherence: 1.0,
-                tdoa_samples: 0.0,
-                mvdr_suppression_db: 0.0,
-                speech_gate: None,
+                over_playback: self.aec.as_ref().and_then(audio::Aec3::over_playback),
+                ..frame.into()
             }).expect("wake worker consumed the capture stream");
         } else {
             self.core.handle(CoreEvent::MicFrame {

@@ -265,18 +265,16 @@ fn load_real_speech_frames() -> Vec<Vec<i16>> {
 fn mk_wake_frame(index: u64, post: Vec<i16>, pre: Vec<i16>) -> WakeCaptureFrame {
     let post_level = Level::of(&post);
     let pre_level = Level::of(&pre);
+    let frame = CaptureFrame {
+        samples: post.into(),
+        index,
+        level: post_level,
+    };
     WakeCaptureFrame {
-        frame: CaptureFrame {
-            samples: post.into(),
-            index,
-            level: post_level,
-        },
         pre_agc_samples: pre.into(),
         pre_agc_level: pre_level,
         coherence: 0.9,
-        tdoa_samples: 0.0,
-        mvdr_suppression_db: 0.0,
-        speech_gate: None,
+        ..frame.into()
     }
 }
 

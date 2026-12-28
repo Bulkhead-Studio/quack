@@ -109,6 +109,7 @@ CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = (
     "capture::tests::echo_windows_",
     "player::tests::clip_with_max_duration_",
 )
+ECHO_CANCELLER_FILTERS = ("aec_shadow::tests::", "vad::tests::", "capture::tests::capture_loop_")
 ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitchen_replay_",
                        "quack_bridge::voice::capture_tests::household_replay::",
                        "quack_bridge::voice::capture_tests::playback_tail_barge_in_vad_", "core::evening_regressions::",
@@ -278,6 +279,8 @@ CORE_LIB_TESTS_REPRO = (
     + " && ./tools/quack-cargo.sh cargo test --locked -p quack-agent "
     + "--test ai_flock_security_eval --test device_logs_eval"
     + " && ./tools/quack-cargo.sh cargo test --locked -p audio --lib -- " + " ".join(CORE_LIB_AUDIO_FILTERS)
+    + " && ./tools/quack-cargo.sh cargo test --locked -p wakeword --lib"
+    + " && ./tools/quack-cargo.sh cargo test --locked -p audio --features webrtc-system --lib -- " + " ".join(ECHO_CANCELLER_FILTERS)
     + " && ./tools/quack-cargo.sh " + shlex.join(ROOM_VOICE_ARGS)
 )
 FAST_VOICE_REPRO = (
@@ -3643,16 +3646,11 @@ def run_core_lib_tests_gate(require_runnable: bool = True, *, regressions_only: 
             ["cargo", "test", "--locked", "-p", "quack-agent", "--lib", "--", *CORE_LIB_AGENT_MODULES],
             CORE_LIB_AGENT_MODULES,
         ),
-        (
-            "quack-agent-ai-flock-security-eval",
-            ["cargo", "test", "--locked", "-p", "quack-agent", "--test", "ai_flock_security_eval"],
-            (),
-        ),
-        (
-            "quack-agent-device-logs-eval",
-            ["cargo", "test", "--locked", "-p", "quack-agent", "--test", "device_logs_eval"],
-            (),
-        ),
+        *((f"quack-agent-{name.replace('_', '-')}", ["cargo", "test", "--locked", "-p", "quack-agent", "--test", name], ())
+          for name in ("ai_flock_security_eval", "device_logs_eval")),
+        ("wakeword-lib", ["cargo", "test", "--locked", "-p", "wakeword", "--lib"], ()),
+        ("echo-canceller-lib", ["cargo", "test", "--locked", "-p", "audio", "--features", "webrtc-system", "--lib", "--",
+                                *ECHO_CANCELLER_FILTERS], ECHO_CANCELLER_FILTERS),
         (
             "audio-mixer-lib",
             ["cargo", "test", "--locked", "-p", "audio", "--lib", "--", *CORE_LIB_AUDIO_FILTERS],

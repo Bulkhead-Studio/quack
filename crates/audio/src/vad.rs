@@ -56,6 +56,10 @@ const NOISE_FLOOR_HUM_MAX_PROB: f32 = 0.40;
 const NOISE_FLOOR_ALPHA_UP: f32 = 0.05;
 /// Fast downward EMA factor per 16 ms chunk so the floor recovers rapidly when room noise stops.
 const NOISE_FLOOR_ALPHA_DOWN: f32 = 0.15;
+/// Slow downward EMA factor (`~8 s`) while music or a video plays.
+/// WHY: with the floor frozen, one clatter of dishes lifted it to `-30 dBFS` until the music ended,
+/// and only a loud voice next to the display could still open the wake gate.
+const NOISE_FLOOR_ALPHA_DOWN_MEDIA: f32 = 0.002;
 /// Required SNR margin above the adaptive ambient noise floor for voiced speech and barge-in.
 /// `8.0 dB` keeps barge-in immunity above `±5–6 dB` 16 ms pink-noise/AGC crest peaks in `-34 dBFS`
 /// noisy kitchens while leaving quiet bedrooms (`max(-32.0, -55 + 8) = -32.0 dBFS`) unchanged.
@@ -293,7 +297,7 @@ impl NeuralVad {
 
     /// Feeds an arbitrary slice of 16 kHz mono PCM16 samples with zero heap allocations.
     pub fn feed(&mut self, samples: &[i16]) -> VadFrameUpdate {
-        self.feed_inner(samples, true)
+        self.feed_inner(samples, NOISE_FLOOR_ALPHA_DOWN)
     }
 
     /// Feeds post-AEC3 capture samples during active far-end playback (or its reverb tail),
@@ -301,10 +305,16 @@ impl NeuralVad {
     /// room noise down to `-55..-60 dBFS` cannot erase the true room ambient floor and trigger
     /// false barge-ins when AEC3 releases at turn end.
     pub fn feed_during_playback(&mut self, samples: &[i16]) -> VadFrameUpdate {
-        self.feed_inner(samples, false)
+        self.feed_inner(samples, 0.0)
     }
 
-    fn feed_inner(&mut self, mut samples: &[i16], allow_floor_down: bool) -> VadFrameUpdate {
+    /// Feeds post-AEC3 capture samples while music or a video plays, which can last for hours: the
+    /// floor comes back down slowly instead of staying at the loudest noise since playback began.
+    pub fn feed_during_media(&mut self, samples: &[i16]) -> VadFrameUpdate {
+        self.feed_inner(samples, NOISE_FLOOR_ALPHA_DOWN_MEDIA)
+    }
+
+    fn feed_inner(&mut self, mut samples: &[i16], floor_alpha_down: f32) -> VadFrameUpdate {
         let mut peak_prob = 0.0f32;
         let mut any_voice_active = false;
         let mut any_chunk_voiced = false;
@@ -344,14 +354,14 @@ impl NeuralVad {
             if self.pending_len == VAD_FRAME_SAMPLES {
                 self.pending_len = 0;
                 let chunk = self.pending;
-                let outcome = self.process_chunk(&chunk, allow_floor_down);
+                let outcome = self.process_chunk(&chunk, floor_alpha_down);
                 accumulate(outcome, self.voice_active);
             }
         }
 
         while samples.len() >= VAD_FRAME_SAMPLES {
             let (head, tail) = samples.split_at(VAD_FRAME_SAMPLES);
-            let outcome = self.process_chunk(head, allow_floor_down);
+            let outcome = self.process_chunk(head, floor_alpha_down);
             accumulate(outcome, self.voice_active);
             samples = tail;
         }
@@ -384,13 +394,13 @@ impl NeuralVad {
         }
     }
 
-    fn process_chunk(&mut self, chunk: &[i16], allow_floor_down: bool) -> ChunkOutcome {
+    fn process_chunk(&mut self, chunk: &[i16], floor_alpha_down: f32) -> ChunkOutcome {
         let score = self.detector.predict(chunk);
         let prob = score.as_f32();
         let rms_dbfs = Level::of(chunk).rms_dbfs;
         let threshold = self.cfg.speech_threshold.clamp(0.0, 1.0);
         // Update ambient noise floor on unambiguous non-speech (`prob < 0.25`) in both directions
-        // (unless downward adaptation is frozen during AEC3 playback suppression), AND allow slow
+        // (downward at `floor_alpha_down`, `0.0` freezes it during AEC3 playback suppression), AND slow
         // upward-only adaptation on steady below-threshold room/motor hum (`prob < threshold`,
         // `<= -30 dBFS`) while no speech or hangover is active, so 60/120 Hz range-hood / fridge
         // hum never freezes the floor at quiet-bedroom `-55 dBFS`.
@@ -402,11 +412,9 @@ impl NeuralVad {
                 && prob < NOISE_FLOOR_HUM_MAX_PROB.min(threshold)
                 && rms_dbfs <= NOISE_FLOOR_MAX_DBFS
                 && target > self.noise_floor_dbfs;
-            if (clear_non_speech || steady_hum_upward)
-                && (allow_floor_down || target > self.noise_floor_dbfs)
-            {
+            if clear_non_speech || steady_hum_upward {
                 let alpha = if target < self.noise_floor_dbfs {
-                    NOISE_FLOOR_ALPHA_DOWN
+                    floor_alpha_down
                 } else {
                     NOISE_FLOOR_ALPHA_UP
                 };
@@ -1000,6 +1008,27 @@ mod tests {
             vad.noise_floor_dbfs() >= floor_before_playback - 0.01,
             "feed_during_playback must freeze downward floor pull ({:.2} -> {:.2})",
             floor_before_playback,
+            vad.noise_floor_dbfs()
+        );
+
+        // Music can play for hours: there the same quiet lets the floor back down, but not at once,
+        // because the stop word's own test measures music against it.
+        for chunk in aec_squelched.chunks_exact(FRAME_SAMPLES) {
+            let _ = vad.feed_during_media(chunk);
+        }
+        assert!(
+            vad.noise_floor_dbfs() >= floor_before_playback - 4.0,
+            "0.8 s of quiet music must not drop the floor yet, got {:.2}",
+            vad.noise_floor_dbfs()
+        );
+        for _ in 0..40 {
+            for chunk in aec_squelched.chunks_exact(FRAME_SAMPLES) {
+                let _ = vad.feed_during_media(chunk);
+            }
+        }
+        assert!(
+            vad.noise_floor_dbfs() <= -52.0,
+            "the floor must recover within half a minute of music, got {:.2}",
             vad.noise_floor_dbfs()
         );
     }

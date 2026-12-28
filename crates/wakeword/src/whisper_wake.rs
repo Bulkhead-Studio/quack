@@ -31,6 +31,10 @@ use crate::engine::{
     WakeFeedback, WakeSensitivityLevel, WakeSlotSpec,
 };
 use crate::ort_ffi::OrtSession;
+use crate::whisper_dispatch::{
+    DispatchRequest, MIN_DISPATCH_SAMPLES, MIN_TAIL_SPEECH_SAMPLES, WhisperSpeechDispatchGate,
+    is_near_miss,
+};
 pub use crate::whisper_bank::NegativeEmbeddingBank;
 pub use crate::whisper_mel::{
     WHISPER_EMBED_DIMS, WHISPER_HIDDEN_DIMS, WHISPER_HOP_ENC_FRAMES, WHISPER_HOP_LENGTH,
@@ -47,48 +51,16 @@ use crate::{Error, SAMPLE_RATE, Stats};
 
 /// Rolling ring buffer fed to the background encoder worker (`1.20 s` = `19,200` samples @ 16 kHz).
 pub const WHISPER_WAKE_WINDOW_SAMPLES: usize = 19_200;
-/// Minimum buffered speech before first evaluation (`0.70 s` = `11,200` samples).
-const MIN_DISPATCH_SAMPLES: usize = 11_200;
-/// Minimum accumulated active speech (`350 ms` = `5,600` samples) before first periodic dispatch
-/// so brief unvoiced coughs/clinks/chatter glitches never waste ONNX inferences.
-const MIN_SPEECH_BURST_SAMPLES: usize = 5_600;
-/// Minimum accumulated active speech (`300 ms` = `4,800` samples) required to schedule a
-/// post-speech tail evaluation.
-const MIN_TAIL_SPEECH_SAMPLES: usize = 4_800;
-/// Hop between consecutive active-speech evaluations (`200 ms` = `3,200` samples).
-const EVAL_HOP_SAMPLES: usize = 3_200;
-/// Backed-off eval hop during sustained continuous non-wake chatter (`400 ms` = `6,400` samples),
-/// halving ONNX encoder CPU without sacrificing utterance-onset or post-pause recall.
-const SUSTAINED_CHATTER_EVAL_HOP_SAMPLES: usize = 6_400;
-/// Capped backed-off eval hop while external media plays (`250 ms` = `4,000` samples @ 16 kHz)
-/// so a `1.0 s` `"Hey Quack"` peak over sustained playback never slips between `400 ms` hops.
-const MEDIA_CHATTER_EVAL_HOP_SAMPLES: usize = 4_000;
-/// Energy jump (`+4.0 dB` above active media RMS EMA) that immediately restores the `200 ms`
-/// onset hop during continuous active playback when foreground speech enters over music bleed.
-const MEDIA_HOP_ONSET_JUMP_DB: f32 = 4.0;
-/// Minimum active media duration (`200 ms` = `3,200` samples) before EMA onset jumps reset hop,
-/// paired with an absolute floor (`-42.0 dBFS`) so near-silence fluctuations never reset hop.
-const MEDIA_HOP_EMA_WARMUP_SAMPLES: usize = 3_200;
-const MEDIA_HOP_ONSET_MIN_DBFS: f32 = -42.0;
-/// Continuous uninterrupted active-speech duration (`2,500 ms` = `40,000` samples @ 16 kHz)
-/// before backing off from 200 ms to 400 ms hop when no near-miss scores occurred recently.
-const SUSTAINED_CHATTER_TRIGGER_SAMPLES: usize = 40_000;
-/// Score proximity to trigger threshold (`score >= threshold - 0.15`) that immediately holds or
-/// restores the full `200 ms` eval hop.
-const HOP_BACKOFF_NEAR_MISS_MARGIN: f32 = 0.15;
-/// Hold window (`1,500 ms` = `24,000` samples @ 16 kHz) keeping `200 ms` hop active after any
-/// near-miss score.
-const HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES: u64 = 24_000;
-/// Post-speech settling tail (`120 ms` = `1,920` samples) for final end-of-utterance check.
-const POST_SPEECH_TAIL_SAMPLES: usize = 1_920;
-/// Extended inter-syllable speech-credit bridge (`280 ms` = `4,480` samples @ 16 kHz) while
-/// external media plays so `120–240 ms` AEC3 double-talk dips between `"Hey"` and `"Quack"`
-/// preserve accumulated burst credit instead of zeroing `active_speech_samples`.
-const MEDIA_INTER_SYLLABLE_BRIDGE_SAMPLES: usize = 4_480;
-/// Capped residual burst credit (`150 ms` = `2,400` samples) retained across the media
-/// inter-syllable bridge after a tail evaluation fires at `120 ms`, letting a second syllable
-/// arriving within `280 ms` reach `MIN_SPEECH_BURST_SAMPLES` while blocking `< 150 ms` blips.
-const MEDIA_POST_TAIL_CARRY_SAMPLES: usize = MIN_TAIL_SPEECH_SAMPLES / 2;
+/// How much of its own playback the detector remembers (`1.60 s`): longer than the window above,
+/// because the speaker's reference runs up to about `0.1 s` ahead of the microphone.
+const OWN_PLAYBACK_SAMPLES: usize = 25_600;
+/// The device's own speaker caused a hit when the phrase is in the playback (at most this far below
+/// its limit) and gone from the capture with the playback suppressed (at least that far below).
+/// WHY: in simulated kitchens a "Hey Quack" from the speaker woke the display one time in four when
+/// people talked over it. The playback alone cannot decide: over a rhyme about ducks it sounds like
+/// a call all the time, and most real calls would be refused with it.
+const OWN_PLAYBACK_MARGIN: f32 = 0.5;
+const OWN_PLAYBACK_GONE_MARGIN: f32 = 0.75;
 /// Per-slot refractory after emitting a detection (`1.8 s` = `28,800` samples).
 const WHISPER_REFRACTORY_SAMPLES: u64 = 28_800;
 /// Default ORT intra-op threads on 8-core Cortex-A53 (`4` threads with `allow_spinning=0` ->
@@ -390,6 +362,13 @@ impl WhisperPhraseProbe {
             acc += (w as f64) * (x as f64);
         }
         acc as f32
+    }
+
+    fn best_score(&self, windows: &[EmbeddedWindow]) -> f32 {
+        windows
+            .iter()
+            .map(|(_, _, emb)| self.score_embedding(emb))
+            .fold(f32::NEG_INFINITY, f32::max)
     }
 
     /// Returns the effective media-playback threshold boost clamped to
@@ -1279,6 +1258,183 @@ pub fn adapt_probe_online(
     ))
 }
 
+/// The latest samples of one signal.
+struct PcmRing {
+    buf: Vec<i16>,
+    pos: usize,
+    len: usize,
+    /// Samples until the last sound has left the ring.
+    audible: usize,
+}
+
+impl PcmRing {
+    fn new(capacity: usize) -> Self {
+        Self { buf: vec![0; capacity], pos: 0, len: 0, audible: 0 }
+    }
+
+    fn push(&mut self, samples: &[i16]) {
+        let cap = self.buf.len();
+        for &s in samples {
+            self.buf[self.pos] = s;
+            self.pos = (self.pos + 1) % cap;
+        }
+        self.len = (self.len + samples.len()).min(cap);
+        self.audible = if samples.iter().any(|&s| s != 0) {
+            cap
+        } else {
+            self.audible.saturating_sub(samples.len())
+        };
+    }
+
+    fn push_silence(&mut self, samples: usize) {
+        const SILENCE: [i16; 320] = [0; 320];
+        for start in (0..samples).step_by(SILENCE.len()) {
+            self.push(&SILENCE[..SILENCE.len().min(samples - start)]);
+        }
+    }
+
+    fn is_audible(&self) -> bool {
+        self.audible > 0
+    }
+
+    /// Oldest first.
+    fn snapshot(&self) -> Vec<i16> {
+        if self.len < self.buf.len() {
+            return self.buf[..self.len].to_vec();
+        }
+        [&self.buf[self.pos..], &self.buf[..self.pos]].concat()
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0);
+        (self.pos, self.len, self.audible) = (0, 0, 0);
+    }
+}
+
+/// `(start_enc, end_enc, embedding)` of one second of audio.
+type EmbeddedWindow = (usize, usize, Vec<f32>);
+
+/// The best wake phrase in one second of a capture that spans `at` (in samples), if it clears its
+/// limit, and how far the best one is from it.
+fn best_wake(
+    shared: &SharedWhisperWakeState,
+    windows: &[EmbeddedWindow],
+    at: std::ops::Range<u64>,
+    sensitivity: WakeSensitivityLevel,
+    media_playing: bool,
+    low_media_bleed: bool,
+) -> (Option<(WakeDetection, Vec<f32>)>, f32) {
+    let mut best: Option<(WakeDetection, Vec<f32>)> = None;
+    let mut best_margin = f32::NEG_INFINITY;
+    let slots = shared.slots.read().unwrap_or_else(|e| e.into_inner());
+    for slot in slots.iter() {
+        let p = &slot.active;
+        let thr = p.effective_threshold_with_bleed(sensitivity, media_playing, low_media_bleed);
+        let scored = windows.iter().map(|(_, end, emb)| (p.score_embedding(emb), *end, emb));
+        let Some((score, end_enc, emb)) = scored.max_by(|a, b| a.0.total_cmp(&b.0)) else {
+            continue;
+        };
+        if score.is_finite() {
+            best_margin = best_margin.max(score - thr);
+        }
+        if score >= thr {
+            // 1 Whisper encoder frame = 20 ms = 320 samples @ 16 kHz.
+            let at_samples = (at.start + end_enc as u64 * 320).min(at.end);
+            let det = WakeDetection {
+                id: p.id.clone(),
+                phrase: p.phrase.clone(),
+                engine: WakeEngineKind::WhisperWake,
+                language_hint: p.language_hint.clone(),
+                score,
+                threshold: thr,
+                at_samples,
+                at: Duration::from_secs_f64(at_samples as f64 / SAMPLE_RATE as f64),
+            };
+            if best.as_ref().is_none_or(|(cur, _)| det.margin() > cur.margin()) {
+                best = Some((det, emb.clone()));
+            }
+        } else if score >= thr - NEAR_MISS_LOG_MARGIN
+            && let Ok(mut logged) = shared.near_miss_log_at.lock()
+        {
+            let now = Instant::now();
+            let due = logged
+                .get(&p.id)
+                .is_none_or(|t| now.duration_since(*t) >= NEAR_MISS_LOG_COOLDOWN);
+            if due {
+                logged.insert(p.id.clone(), now);
+                log_whisper_wake_near_miss(&p.id, score, thr, media_playing);
+            }
+        }
+    }
+    (best, best_margin)
+}
+
+/// Drops hits that the device's own speaker caused, and returns whether that was a wake phrase.
+/// The signal under test keeps a voice whole, and with it a little of the playback, so a hit has two
+/// possible authors. `embed` listens to what was played (`true`) and to the capture with the playback
+/// suppressed (`false`): the speaker is only in the first, a person also in the second.
+fn refuse_own_speaker(
+    shared: &SharedWhisperWakeState,
+    mut embed: impl FnMut(bool) -> Option<Vec<EmbeddedWindow>>,
+    wake: &mut Option<(WakeDetection, Vec<f32>)>,
+    cmd: &mut Option<(ReflexCommandDetection, u64)>,
+) -> bool {
+    let Some(played) = embed(true) else { return false };
+    let mut suppressed = None;
+    let mut own_speaker = |id: &'static str, over_limit: &dyn Fn(&[EmbeddedWindow]) -> f32| {
+        if over_limit(&played) < -OWN_PLAYBACK_MARGIN {
+            return false;
+        }
+        let person = suppressed.get_or_insert_with(|| embed(false));
+        let refused = person
+            .as_deref()
+            .is_some_and(|windows| over_limit(windows) < -OWN_PLAYBACK_GONE_MARGIN);
+        log::info!(event = "whisper_own_playback", id = id, refused = refused; "the playback holds the phrase too");
+        refused
+    };
+    let own_wake = wake.as_ref().is_some_and(|(det, _)| {
+        own_speaker(crate::redacted_wake_id(&det.id), &|windows: &[EmbeddedWindow]| {
+            let slots = shared.slots.read().unwrap_or_else(|e| e.into_inner());
+            let probe = slots.iter().find(|slot| slot.active.id == det.id);
+            probe.map_or(f32::NEG_INFINITY, |slot| slot.active.best_score(windows) - det.threshold)
+        })
+    });
+    if own_wake {
+        *wake = None;
+    }
+    if cmd.as_ref().is_some_and(|(det, _)| {
+        own_speaker(redacted_qcmd_id(&det.id), &|windows: &[EmbeddedWindow]| {
+            let bank = shared.cmd_bank.as_deref();
+            bank.map_or(f32::NEG_INFINITY, |bank| bank.best_over_limit(windows, det.kind))
+        })
+    }) {
+        *cmd = None;
+    }
+    own_wake
+}
+
+/// Encodes `pcm` (16 kHz mono) into 5-bin temporal-pyramid embeddings `(start_enc, end_enc, vec)`.
+fn embed_windows(
+    mel: &WhisperMelExtractor,
+    session: &mut OrtSession,
+    hidden: &mut Vec<f32>,
+    pcm: &[i16],
+) -> Result<Vec<EmbeddedWindow>, String> {
+    let (t_even, mel) = mel.extract_pcm(pcm);
+    if t_even < 6 {
+        return Ok(Vec::new());
+    }
+    let (te, dims) = session.run_whisper_enc(&mel, t_even, hidden)?;
+    Ok(extract_pyramid_windows(
+        &hidden[..te * dims],
+        te,
+        dims,
+        WHISPER_WIN_ENC_FRAMES,
+        WHISPER_HOP_ENC_FRAMES,
+        WHISPER_PYRAMID_BINS,
+    ))
+}
+
 /// Synchronous single-window evaluator for offline parity tests, CLI verification, and enrollment.
 pub struct WhisperWakeSyncEvaluator {
     session: OrtSession,
@@ -1302,21 +1458,7 @@ impl WhisperWakeSyncEvaluator {
 
     /// Encodes `pcm` (16 kHz mono) into 5-bin temporal-pyramid embeddings `(start_enc, end_enc, vec)`.
     pub fn extract_embeddings(&mut self, pcm: &[i16]) -> Result<Vec<(usize, usize, Vec<f32>)>, String> {
-        let (t_even, mel) = self.mel.extract_pcm(pcm);
-        if t_even < 6 {
-            return Ok(Vec::new());
-        }
-        let (te, dims) = self
-            .session
-            .run_whisper_enc(&mel, t_even, &mut self.hidden_buf)?;
-        Ok(extract_pyramid_windows(
-            &self.hidden_buf[..te * dims],
-            te,
-            dims,
-            WHISPER_WIN_ENC_FRAMES,
-            WHISPER_HOP_ENC_FRAMES,
-            WHISPER_PYRAMID_BINS,
-        ))
+        embed_windows(&self.mel, &mut self.session, &mut self.hidden_buf, pcm)
     }
 
     /// Scores every probe against the max-scoring temporal-pyramid window in `pcm`.
@@ -1365,6 +1507,8 @@ enum WorkerJobKind {
 
 struct WorkerJob {
     pcm: Vec<i16>,
+    /// What the device played lately, if anything, and the capture with that suppressed.
+    own_playback: Option<(Vec<i16>, Vec<i16>)>,
     at_samples: u64,
     generation: u64,
     kind: WorkerJobKind,
@@ -1380,222 +1524,6 @@ struct WorkerResult {
     worker_cpu_s: f64,
     pool_cpu_s: f64,
     eval_ms: f64,
-}
-
-/// Deterministic eval-hop backoff controller for sustained continuous ambient chatter:
-/// runs at `200 ms` (`EVAL_HOP_SAMPLES`) for utterance onset and `< 2.5 s` utterances, backs off
-/// to `400 ms` (`SUSTAINED_CHATTER_EVAL_HOP_SAMPLES`) in quiet rooms — or caps at `250 ms`
-/// (`MEDIA_CHATTER_EVAL_HOP_SAMPLES`) while external media plays — once continuous active speech
-/// exceeds `2.5 s` with no near-miss (`score >= threshold - 0.15`) in the last `1.5 s`, and
-/// immediately restores `200 ms` on any silence gap, near-miss score, or `+4.0 dB` foreground
-/// onset energy jump over media bleed.
-#[derive(Debug, Default, Clone, Copy)]
-struct ChatterEvalHopController {
-    continuous_speech_samples: usize,
-    last_near_miss_at_samples: Option<u64>,
-    media_rms_ema_dbfs: Option<f32>,
-    media_ema_samples: usize,
-}
-
-impl ChatterEvalHopController {
-    fn reset(&mut self) {
-        self.continuous_speech_samples = 0;
-        self.last_near_miss_at_samples = None;
-        self.media_rms_ema_dbfs = None;
-        self.media_ema_samples = 0;
-    }
-
-    fn on_eval_result(&mut self, at_samples: u64, best_margin: f32) {
-        if best_margin.is_finite() && best_margin >= -HOP_BACKOFF_NEAR_MISS_MARGIN {
-            self.last_near_miss_at_samples = Some(at_samples);
-        }
-    }
-
-    #[cfg(test)]
-    fn on_audio(&mut self, speech_active: bool, n_samples: usize) {
-        self.on_audio_with_media(speech_active, n_samples, false, f32::NEG_INFINITY);
-    }
-
-    fn on_audio_with_media(
-        &mut self,
-        speech_active: bool,
-        n_samples: usize,
-        media_playing: bool,
-        frame_rms_dbfs: f32,
-    ) {
-        if speech_active {
-            if media_playing && frame_rms_dbfs.is_finite() {
-                if let Some(ema) = self.media_rms_ema_dbfs {
-                    let onset_jump = self.media_ema_samples >= MEDIA_HOP_EMA_WARMUP_SAMPLES
-                        && frame_rms_dbfs >= MEDIA_HOP_ONSET_MIN_DBFS
-                        && frame_rms_dbfs >= ema + MEDIA_HOP_ONSET_JUMP_DB;
-                    if onset_jump {
-                        self.continuous_speech_samples = 0;
-                    }
-                    let alpha = if frame_rms_dbfs > ema { 0.05 } else { 0.02 };
-                    self.media_rms_ema_dbfs = Some(ema + alpha * (frame_rms_dbfs - ema));
-                } else {
-                    self.media_rms_ema_dbfs = Some(frame_rms_dbfs);
-                }
-                self.media_ema_samples = self.media_ema_samples.saturating_add(n_samples);
-            } else if !media_playing {
-                self.media_rms_ema_dbfs = None;
-                self.media_ema_samples = 0;
-            }
-            self.continuous_speech_samples =
-                self.continuous_speech_samples.saturating_add(n_samples);
-        } else {
-            self.continuous_speech_samples = 0;
-            self.media_rms_ema_dbfs = None;
-            self.media_ema_samples = 0;
-        }
-    }
-
-    #[cfg(test)]
-    fn current_hop_samples(&self, at_samples: u64) -> usize {
-        self.current_hop_samples_with_media(at_samples, false)
-    }
-
-    fn current_hop_samples_with_media(&self, at_samples: u64, media_playing: bool) -> usize {
-        if self.continuous_speech_samples <= SUSTAINED_CHATTER_TRIGGER_SAMPLES {
-            return EVAL_HOP_SAMPLES;
-        }
-        let recent_near_miss = self.last_near_miss_at_samples.is_some_and(|t| {
-            at_samples.saturating_sub(t) < HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES
-        });
-        if recent_near_miss {
-            EVAL_HOP_SAMPLES
-        } else if media_playing {
-            MEDIA_CHATTER_EVAL_HOP_SAMPLES
-        } else {
-            SUSTAINED_CHATTER_EVAL_HOP_SAMPLES
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DispatchRequest {
-    None,
-    Periodic,
-    Tail,
-}
-
-/// Deterministic speech-burst & inter-syllable bridge dispatch gate for [`WhisperWakeGroup`].
-#[derive(Debug, Default)]
-struct WhisperSpeechDispatchGate {
-    active_speech_samples: usize,
-    samples_since_eval: usize,
-    samples_since_speech_end: usize,
-    pending_tail_eval: bool,
-    hop_controller: ChatterEvalHopController,
-}
-
-impl WhisperSpeechDispatchGate {
-    fn reset(&mut self) {
-        self.active_speech_samples = 0;
-        self.samples_since_eval = 0;
-        self.samples_since_speech_end = 0;
-        self.pending_tail_eval = false;
-        self.hop_controller.reset();
-    }
-
-    fn reset_hop(&mut self) {
-        self.hop_controller.reset();
-    }
-
-    fn on_eval_result(&mut self, at_samples: u64, best_margin: f32) {
-        self.hop_controller.on_eval_result(at_samples, best_margin);
-    }
-
-    fn plan_step(
-        &mut self,
-        active: bool,
-        n_samples: usize,
-        at_end: u64,
-        media_playing: bool,
-        frame_rms_dbfs: f32,
-    ) -> DispatchRequest {
-        self.samples_since_eval = self.samples_since_eval.saturating_add(n_samples);
-        self.hop_controller
-            .on_audio_with_media(active, n_samples, media_playing, frame_rms_dbfs);
-        if active {
-            self.samples_since_speech_end = 0;
-            self.active_speech_samples = self
-                .active_speech_samples
-                .saturating_add(n_samples)
-                .min(WHISPER_WAKE_WINDOW_SAMPLES);
-            if self.active_speech_samples >= MIN_TAIL_SPEECH_SAMPLES {
-                self.pending_tail_eval = true;
-            }
-            let eval_hop = self
-                .hop_controller
-                .current_hop_samples_with_media(at_end, media_playing);
-            if self.active_speech_samples >= MIN_SPEECH_BURST_SAMPLES
-                && self.samples_since_eval >= eval_hop
-            {
-                return DispatchRequest::Periodic;
-            }
-        } else if self.pending_tail_eval {
-            self.samples_since_speech_end =
-                self.samples_since_speech_end.saturating_add(n_samples);
-            if self.samples_since_speech_end >= POST_SPEECH_TAIL_SAMPLES {
-                return DispatchRequest::Tail;
-            }
-        } else {
-            self.samples_since_speech_end =
-                self.samples_since_speech_end.saturating_add(n_samples);
-            let reset_after = if media_playing {
-                MEDIA_INTER_SYLLABLE_BRIDGE_SAMPLES
-            } else {
-                POST_SPEECH_TAIL_SAMPLES
-            };
-            if self.samples_since_speech_end >= reset_after {
-                self.active_speech_samples = 0;
-            }
-        }
-        DispatchRequest::None
-    }
-
-    fn complete_step(&mut self, req: DispatchRequest, dispatched: bool, media_playing: bool) {
-        if dispatched {
-            self.samples_since_eval = 0;
-        }
-        if req == DispatchRequest::Tail
-            && (dispatched || self.samples_since_speech_end >= 16_000)
-        {
-            self.pending_tail_eval = false;
-            self.active_speech_samples = if media_playing
-                && self.samples_since_speech_end < MEDIA_INTER_SYLLABLE_BRIDGE_SAMPLES
-            {
-                self.active_speech_samples.min(MEDIA_POST_TAIL_CARRY_SAMPLES)
-            } else {
-                0
-            };
-        }
-    }
-
-    #[cfg(test)]
-    fn step<F>(
-        &mut self,
-        active: bool,
-        n_samples: usize,
-        at_end: u64,
-        media_playing: bool,
-        frame_rms_dbfs: f32,
-        mut try_dispatch: F,
-    ) -> bool
-    where
-        F: FnMut(u64) -> bool,
-    {
-        let req = self.plan_step(active, n_samples, at_end, media_playing, frame_rms_dbfs);
-        let dispatched = if req != DispatchRequest::None {
-            try_dispatch(at_end)
-        } else {
-            false
-        };
-        self.complete_step(req, dispatched, media_playing);
-        dispatched
-    }
 }
 
 struct ProbeSlotState {
@@ -2206,9 +2134,9 @@ pub struct WhisperWakeGroup {
     work_tx: Option<SyncSender<WorkerJob>>,
     result_rx: Receiver<WorkerResult>,
     worker: Option<JoinHandle<()>>,
-    ring: Vec<i16>,
-    ring_pos: usize,
-    ring_filled: usize,
+    ring: PcmRing,
+    played: PcmRing,
+    suppressed: PcmRing,
     speech_hint_seen: bool,
     speech_active: bool,
     dispatch_gate: WhisperSpeechDispatchGate,
@@ -2441,84 +2369,17 @@ impl WhisperWakeGroup {
                                     } => {
                                         let window_start_samples =
                                             job.at_samples.saturating_sub(job.pcm.len() as u64);
-                                        let slots = worker_shared
-                                            .slots
-                                            .read()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        for slot in slots.iter() {
-                                            let p = &slot.active;
-                                            let thr = p.effective_threshold_with_bleed(
+                                        let score = |windows: &[EmbeddedWindow]| {
+                                            best_wake(
+                                                &worker_shared,
+                                                windows,
+                                                window_start_samples..job.at_samples,
                                                 sensitivity,
                                                 media_playing,
                                                 low_media_bleed,
-                                            );
-                                            let mut best_score = f32::NEG_INFINITY;
-                                            let mut best_end_enc = 0usize;
-                                            let mut best_emb: Option<&[f32]> = None;
-                                            for &(_, end_enc, ref emb) in &windows {
-                                                let sc = p.score_embedding(emb);
-                                                if sc > best_score {
-                                                    best_score = sc;
-                                                    best_end_enc = end_enc;
-                                                    best_emb = Some(emb.as_slice());
-                                                }
-                                            }
-                                            if best_score.is_finite() {
-                                                best_margin = best_margin.max(best_score - thr);
-                                            }
-                                            if best_score >= thr {
-                                                // 1 Whisper encoder frame = 20 ms = 320 samples @ 16 kHz.
-                                                let offset_samples = ((best_end_enc as u64) * 320)
-                                                    .min(job.pcm.len() as u64);
-                                                let match_at_samples =
-                                                    window_start_samples + offset_samples;
-                                                let cand = WakeDetection {
-                                                    id: p.id.clone(),
-                                                    phrase: p.phrase.clone(),
-                                                    engine: WakeEngineKind::WhisperWake,
-                                                    language_hint: p.language_hint.clone(),
-                                                    score: best_score,
-                                                    threshold: thr,
-                                                    at_samples: match_at_samples,
-                                                    at: Duration::from_secs_f64(
-                                                        match_at_samples as f64
-                                                            / SAMPLE_RATE as f64,
-                                                    ),
-                                                };
-                                                if best_det
-                                                    .as_ref()
-                                                    .is_none_or(|(cur, _)| {
-                                                        cand.margin() > cur.margin()
-                                                    })
-                                                    && let Some(emb) = best_emb
-                                                {
-                                                    best_det = Some((cand, emb.to_vec()));
-                                                }
-                                            } else if best_score >= thr - NEAR_MISS_LOG_MARGIN {
-                                                let now = Instant::now();
-                                                let mut should_log = false;
-                                                if let Ok(mut guard) =
-                                                    worker_shared.near_miss_log_at.lock()
-                                                {
-                                                    let prev = guard.get(&p.id).copied();
-                                                    if prev.is_none_or(|t| {
-                                                        now.duration_since(t)
-                                                            >= NEAR_MISS_LOG_COOLDOWN
-                                                    }) {
-                                                        guard.insert(p.id.clone(), now);
-                                                        should_log = true;
-                                                    }
-                                                }
-                                                if should_log {
-                                                    log_whisper_wake_near_miss(
-                                                        &p.id,
-                                                        best_score,
-                                                        thr,
-                                                        media_playing,
-                                                    );
-                                                }
-                                            }
-                                        }
+                                            )
+                                        };
+                                        (best_det, best_margin) = score(&windows);
                                         if !cmd_mask.is_empty()
                                             && let Some(bank) = worker_shared.cmd_bank.as_deref()
                                         {
@@ -2534,6 +2395,26 @@ impl WhisperWakeGroup {
                                                     low_media_bleed,
                                                 )
                                                 .map(|det| (det, cmd_epoch));
+                                        }
+                                        if let Some((played, suppressed)) = &job.own_playback {
+                                            let mut embed = |own: bool| {
+                                                let pcm = if own { played } else { suppressed };
+                                                embed_windows(&mel_ext, &mut session, &mut hidden_buf, pcm)
+                                                    .inspect_err(|e| log::warn!("whisper_wake own playback: {e}"))
+                                                    .ok()
+                                            };
+                                            if best_det.is_some() || cmd_det.is_some() {
+                                                if refuse_own_speaker(&worker_shared, embed, &mut best_det, &mut cmd_det) {
+                                                    best_margin = f32::NEG_INFINITY;
+                                                }
+                                            } else if is_near_miss(best_margin)
+                                                && let Some(windows) = embed(false)
+                                            {
+                                                // Close, but not enough. The suppressed signal has holes where
+                                                // this one has leftovers, and holds nothing of the playback.
+                                                let (det, margin) = score(&windows);
+                                                (best_det, best_margin) = (det, margin.max(best_margin));
+                                            }
                                         }
                                     }
                                     WorkerJobKind::TurnProbe { seq } => {
@@ -2602,9 +2483,9 @@ impl WhisperWakeGroup {
             work_tx: Some(work_tx),
             result_rx,
             worker: Some(worker),
-            ring: vec![0i16; WHISPER_WAKE_WINDOW_SAMPLES],
-            ring_pos: 0,
-            ring_filled: 0,
+            ring: PcmRing::new(WHISPER_WAKE_WINDOW_SAMPLES),
+            played: PcmRing::new(OWN_PLAYBACK_SAMPLES),
+            suppressed: PcmRing::new(WHISPER_WAKE_WINDOW_SAMPLES),
             speech_hint_seen: false,
             speech_active: false,
             dispatch_gate: WhisperSpeechDispatchGate::default(),
@@ -2628,7 +2509,7 @@ impl WhisperWakeGroup {
 
     fn try_dispatch_turn_probe(&mut self, seq: u64) -> bool {
         if self.shared.turn_probe.is_none()
-            || self.ring_filled < MIN_TAIL_SPEECH_SAMPLES
+            || self.ring.len < MIN_TAIL_SPEECH_SAMPLES
             || self.shared.in_flight.load(Ordering::Acquire)
         {
             return false;
@@ -2638,7 +2519,8 @@ impl WhisperWakeGroup {
         };
         let generation = self.shared.generation.load(Ordering::Acquire);
         let job = WorkerJob {
-            pcm: self.snapshot_ring(),
+            pcm: self.ring.snapshot(),
+            own_playback: None,
             at_samples: self.last_ring_at_samples,
             generation,
             kind: WorkerJobKind::TurnProbe { seq },
@@ -2652,29 +2534,8 @@ impl WhisperWakeGroup {
         }
     }
 
-    fn push_ring(&mut self, samples: &[i16]) {
-        let cap = self.ring.len();
-        for &s in samples {
-            self.ring[self.ring_pos] = s;
-            self.ring_pos = (self.ring_pos + 1) % cap;
-        }
-        self.ring_filled = (self.ring_filled + samples.len()).min(cap);
-    }
-
-    fn snapshot_ring(&self) -> Vec<i16> {
-        let cap = self.ring.len();
-        if self.ring_filled < cap {
-            return self.ring[..self.ring_filled].to_vec();
-        }
-        let mut out = Vec::with_capacity(cap);
-        out.extend_from_slice(&self.ring[self.ring_pos..]);
-        out.extend_from_slice(&self.ring[..self.ring_pos]);
-        out
-    }
-
     fn maybe_dispatch(&mut self, at_samples: u64) -> bool {
-        if self.ring_filled < MIN_DISPATCH_SAMPLES || self.shared.in_flight.load(Ordering::Acquire)
-        {
+        if self.ring.len < MIN_DISPATCH_SAMPLES || self.shared.in_flight.load(Ordering::Acquire) {
             return false;
         }
         let Some(tx) = &self.work_tx else {
@@ -2682,7 +2543,11 @@ impl WhisperWakeGroup {
         };
         let generation = self.shared.generation.load(Ordering::Acquire);
         let job = WorkerJob {
-            pcm: self.snapshot_ring(),
+            pcm: self.ring.snapshot(),
+            own_playback: self
+                .played
+                .is_audible()
+                .then(|| (self.played.snapshot(), self.suppressed.snapshot())),
             at_samples,
             generation,
             kind: WorkerJobKind::WakeAndCmd {
@@ -2781,7 +2646,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
     }
 
     fn feed(&mut self, samples: &[i16], at_samples_start: u64) -> Result<Option<WakeDetection>, Error> {
-        self.push_ring(samples);
+        self.ring.push(samples);
         self.stats.samples += samples.len() as u64;
         let at_end = at_samples_start + samples.len() as u64;
         self.last_ring_at_samples = at_end;
@@ -2874,6 +2739,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                         id = safe_id,
                         score = det.score as f64,
                         threshold = det.threshold as f64,
+                        second_look = self.dispatch_gate.was_recheck(res.at_samples),
                         eval_ms = res.eval_ms,
                         worker_cpu_ms = res.worker_cpu_s * 1000.0,
                         pool_cpu_ms = res.pool_cpu_s * 1000.0,
@@ -2903,45 +2769,26 @@ impl WakeDetectorGroup for WhisperWakeGroup {
             }
         }
 
-        let need_rms = !self.speech_hint_seen || (self.media_playing && self.speech_active);
-        let (frame_rms, frame_rms_dbfs) = if need_rms && !samples.is_empty() {
-            let sq: f64 = samples
-                .iter()
-                .map(|&s| {
-                    let f = s as f64 / 32768.0;
-                    f * f
-                })
-                .sum();
-            let rms = (sq / samples.len() as f64).sqrt() as f32;
-            let dbfs = if rms > 0.0 {
-                20.0 * rms.log10()
-            } else {
-                f32::NEG_INFINITY
-            };
-            (rms, dbfs)
-        } else {
-            (0.0, f32::NEG_INFINITY)
-        };
         let active = if self.speech_hint_seen {
             self.speech_active
         } else {
-            frame_rms >= FALLBACK_ACTIVE_RMS
+            let sq: f64 = samples
+                .iter()
+                .map(|&s| (f64::from(s) / 32768.0).powi(2))
+                .sum();
+            (sq / samples.len().max(1) as f64).sqrt() as f32 >= FALLBACK_ACTIVE_RMS
         };
 
-        let req = self.dispatch_gate.plan_step(
-            active,
-            samples.len(),
-            at_end,
-            self.media_playing,
-            frame_rms_dbfs,
-        );
+        let req = self
+            .dispatch_gate
+            .plan_step(active, samples.len(), at_end, self.media_playing);
         let dispatched = if req != DispatchRequest::None {
             self.maybe_dispatch(at_end)
         } else {
             false
         };
         self.dispatch_gate
-            .complete_step(req, dispatched, self.media_playing);
+            .complete_step(req, dispatched, at_end, self.media_playing);
 
         Ok(winner)
     }
@@ -2973,6 +2820,14 @@ impl WakeDetectorGroup for WhisperWakeGroup {
             bleed_dbfs < WHISPER_WAKE_LOW_BLEED_DBFS
         };
         self.low_media_bleed = next;
+    }
+
+    fn set_own_playback(&mut self, played: Option<&[i16]>, suppressed: &[i16]) {
+        match played {
+            Some(played) => self.played.push(played),
+            None => self.played.push_silence(suppressed.len()),
+        }
+        self.suppressed.push(suppressed);
     }
 
     fn set_speech_active(&mut self, active: bool) {
@@ -3041,9 +2896,9 @@ impl WakeDetectorGroup for WhisperWakeGroup {
 
     fn reset(&mut self) {
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
-        self.ring.fill(0);
-        self.ring_pos = 0;
-        self.ring_filled = 0;
+        self.ring.clear();
+        self.played.clear();
+        self.suppressed.clear();
         self.dispatch_gate.reset();
         self.last_hit_samples = None;
         self.prev_hit_samples = None;
@@ -5090,219 +4945,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn chatter_eval_hop_backoff_halves_sustained_low_score_evals_and_restores_on_pause_or_near_miss()
-    {
-        let mut hop = ChatterEvalHopController::default();
-        let frame = 320usize; // 20 ms @ 16 kHz
-        let mut at = 0u64;
-
-        // (a) Onset & <= 2.5 s (125 x 20 ms = 40,000 samples) run at full 200 ms hop.
-        let mut onset_dispatches = 0usize;
-        let mut since_eval = 0usize;
-        for _ in 0..125 {
-            at += frame as u64;
-            since_eval += frame;
-            hop.on_audio(true, frame);
-            assert_eq!(hop.current_hop_samples(at), EVAL_HOP_SAMPLES);
-            if since_eval >= hop.current_hop_samples(at) {
-                onset_dispatches += 1;
-                since_eval = 0;
-                hop.on_eval_result(at, -0.45);
-            }
-        }
-        assert_eq!(
-            onset_dispatches, 12,
-            "2.5 s continuous speech at 200 ms hop must dispatch 12 evals"
-        );
-
-        // (b) Next 4.0 s (200 x 20 ms) of continuous low-score chatter backs off to 400 ms hop,
-        //     cutting eval frequency in half (10 evals vs 20 evals at 200 ms).
-        let mut chatter_dispatches = 0usize;
-        since_eval = 0;
-        for _ in 0..200 {
-            at += frame as u64;
-            since_eval += frame;
-            hop.on_audio(true, frame);
-            assert_eq!(
-                hop.current_hop_samples(at),
-                SUSTAINED_CHATTER_EVAL_HOP_SAMPLES
-            );
-            if since_eval >= hop.current_hop_samples(at) {
-                chatter_dispatches += 1;
-                since_eval = 0;
-                hop.on_eval_result(at, -0.35);
-            }
-        }
-        assert_eq!(
-            chatter_dispatches, 10,
-            "4.0 s sustained low-score chatter must halve evals to 10 (400 ms hop)"
-        );
-
-        // (c1) Near-miss (`score >= threshold - 0.15`, i.e. margin = -0.12) immediately restores
-        //      200 ms hop for 1.5 s (24,000 samples), then gracefully returns to 400 ms if quiet.
-        hop.on_eval_result(at, -0.12);
-        assert_eq!(hop.current_hop_samples(at), EVAL_HOP_SAMPLES);
-        assert_eq!(
-            hop.current_hop_samples(at + HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES - 1),
-            EVAL_HOP_SAMPLES
-        );
-        assert_eq!(
-            hop.current_hop_samples(at + HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES),
-            SUSTAINED_CHATTER_EVAL_HOP_SAMPLES
-        );
-
-        // (c2) Any silence gap (`speech_active == false`) immediately restores 200 ms hop for the
-        //      next utterance's onset.
-        at += HOP_BACKOFF_NEAR_MISS_HOLD_SAMPLES;
-        assert_eq!(
-            hop.current_hop_samples(at),
-            SUSTAINED_CHATTER_EVAL_HOP_SAMPLES
-        );
-        hop.on_audio(false, frame);
-        at += frame as u64;
-        hop.on_audio(true, frame);
-        at += frame as u64;
-        assert_eq!(hop.current_hop_samples(at), EVAL_HOP_SAMPLES);
-    }
-
-    #[test]
-    fn whisper_speech_dispatch_gate_bridges_160ms_media_dip_and_suppresses_steady_bleed() {
-        let frame = 320usize; // 20 ms @ 16 kHz
-
-        // 1. Media playing: "Hey" (240 ms = 12 frames) -> 160 ms AEC3 dip (8 frames inactive) ->
-        //    "Quack" (260 ms = 13 frames) -> 140 ms trailing silence must preserve burst credit
-        //    across the 160 ms dip and dispatch both periodic and tail evaluations.
-        let mut media_gate = WhisperSpeechDispatchGate::default();
-        let mut at = 0u64;
-        let mut media_dispatches = 0usize;
-        for _ in 0..12 {
-            at += frame as u64;
-            if media_gate.step(true, frame, at, true, -32.0, |_| true) {
-                media_dispatches += 1;
-            }
-        }
-        assert_eq!(media_dispatches, 0, "240 ms 'Hey' alone is below 350 ms burst floor");
-        for _ in 0..8 {
-            at += frame as u64;
-            if media_gate.step(false, frame, at, true, -36.5, |_| true) {
-                media_dispatches += 1;
-            }
-        }
-        assert_eq!(media_dispatches, 0, "160 ms AEC3 dip must not dispatch prematurely");
-        for _ in 0..13 {
-            at += frame as u64;
-            if media_gate.step(true, frame, at, true, -33.0, |_| true) {
-                media_dispatches += 1;
-            }
-        }
-        assert!(
-            media_dispatches >= 1,
-            "'Quack' after 160 ms media dip must carry over 'Hey' burst credit and dispatch, got {media_dispatches}"
-        );
-        let before_tail = media_dispatches;
-        for _ in 0..7 {
-            at += frame as u64;
-            if media_gate.step(false, frame, at, true, -36.5, |_| true) {
-                media_dispatches += 1;
-            }
-        }
-        assert_eq!(
-            media_dispatches,
-            before_tail + 1,
-            "post-speech tail eval must fire once after 'Quack' ends"
-        );
-
-        // 2. Pure steady music bleed (inactive gate for 10 s) and isolated 200 ms blips
-        //    separated by >= 300 ms inactive bleed must dispatch 0 times.
-        let mut bleed_gate = WhisperSpeechDispatchGate::default();
-        let mut bleed_dispatches = 0usize;
-        for _ in 0..500 {
-            at += frame as u64;
-            if bleed_gate.step(false, frame, at, true, -36.5, |_| true) {
-                bleed_dispatches += 1;
-            }
-        }
-        for _ in 0..3 {
-            for _ in 0..10 {
-                at += frame as u64;
-                if bleed_gate.step(true, frame, at, true, -35.0, |_| true) {
-                    bleed_dispatches += 1;
-                }
-            }
-            for _ in 0..15 {
-                at += frame as u64;
-                if bleed_gate.step(false, frame, at, true, -36.5, |_| true) {
-                    bleed_dispatches += 1;
-                }
-            }
-        }
-        assert_eq!(
-            bleed_dispatches, 0,
-            "pure steady bleed and isolated 200 ms blips separated by 300 ms must not dispatch ONNX"
-        );
-
-        // 3. Quiet mode preserves the 120 ms reset so short non-media glitches never accumulate.
-        let mut quiet_gate = WhisperSpeechDispatchGate::default();
-        let mut quiet_dispatches = 0usize;
-        for _ in 0..12 {
-            at += frame as u64;
-            if quiet_gate.step(true, frame, at, false, -32.0, |_| true) {
-                quiet_dispatches += 1;
-            }
-        }
-        for _ in 0..8 {
-            at += frame as u64;
-            if quiet_gate.step(false, frame, at, false, -55.0, |_| true) {
-                quiet_dispatches += 1;
-            }
-        }
-        for _ in 0..13 {
-            at += frame as u64;
-            if quiet_gate.step(true, frame, at, false, -32.0, |_| true) {
-                quiet_dispatches += 1;
-            }
-        }
-        assert_eq!(
-            quiet_dispatches, 0,
-            "quiet mode must keep 120 ms reset on < 300 ms isolated bursts"
-        );
-    }
-
-    #[test]
-    fn chatter_eval_hop_caps_media_backoff_and_resets_on_foreground_onset_jump() {
-        let mut hop = ChatterEvalHopController::default();
-        let frame = 320usize;
-        let mut at = 0u64;
-
-        // Sustain 3.0 s (150 x 20 ms) of continuous -36 dBFS media bleed with low scores:
-        // hop must cap at 250 ms (MEDIA_CHATTER_EVAL_HOP_SAMPLES), never backing off to 400 ms.
-        for _ in 0..150 {
-            at += frame as u64;
-            hop.on_audio_with_media(true, frame, true, -36.0);
-        }
-        assert_eq!(
-            hop.current_hop_samples_with_media(at, true),
-            MEDIA_CHATTER_EVAL_HOP_SAMPLES,
-            "media-active chatter hop must cap at 250 ms instead of 400 ms"
-        );
-        assert_eq!(
-            hop.current_hop_samples_with_media(at, false),
-            SUSTAINED_CHATTER_EVAL_HOP_SAMPLES,
-            "non-media sustained chatter must keep full 400 ms backoff"
-        );
-
-        // Fresh foreground speech onset jump (+5.5 dB above -36 dBFS EMA) immediately snaps hop
-        // back to 200 ms (EVAL_HOP_SAMPLES) so a 1.0 s "Hey Quack" peak is never skipped.
-        at += frame as u64;
-        hop.on_audio_with_media(true, frame, true, -30.5);
-        assert_eq!(
-            hop.current_hop_samples_with_media(at, true),
-            EVAL_HOP_SAMPLES,
-            "foreground onset energy jump over media bleed must immediately restore 200 ms hop"
-        );
     }
 
     #[test]

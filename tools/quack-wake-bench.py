@@ -897,7 +897,7 @@ def _python_board_room_and_aec_fallback(
     speech_dbfs: float,
     seed: int,
 ) -> Any:
-    """Deterministic Python fallback modeling BoardAcousticProfile + AEC3 residual echo + double-talk."""
+    """Deterministic Python fallback modeling BoardAcousticProfile + the linear echo subtraction the wake model hears."""
     import numpy as np
 
     sr = SAMPLE_RATE
@@ -933,8 +933,8 @@ def _python_board_room_and_aec_fallback(
         u_nl = g * np.tanh(drive * music) / math.tanh(drive)
     else:
         u_nl = u_lin
-    # Linear AEC3 cancels ~92% (-22 dB) of the linear echo path while nonlinear distortion + late reverb
-    # beyond 200 ms survive as residual echo, and AEC3 double-talk suppressor modestly ducks near-end (~-2 dB).
+    # The subtraction removes 80% (-14 dB) of the linear echo path, as measured on a real display with music
+    # (10 to 16 dB). Distortion and late reverb survive, and nothing suppresses the near end.
     n_fft = 1 << (total + len(rir) - 1).bit_length()
     rir_f = np.fft.rfft(rir.astype(np.float64), n=n_fft)
     u_del = np.zeros(total, dtype=np.float64)
@@ -947,10 +947,10 @@ def _python_board_room_and_aec_fallback(
     rir_aec = rir.copy()
     rir_aec[min(len(rir_aec), 3200) :] = 0.0
     echo_linear_est = np.fft.irfft(np.fft.rfft(u_lin_del, n=n_fft) * np.fft.rfft(rir_aec.astype(np.float64), n=n_fft), n=n_fft)[:total]
-    residual_echo = (echo_total - 0.92 * echo_linear_est).astype(np.float32)
+    residual_echo = (echo_total - 0.80 * echo_linear_est).astype(np.float32)
 
     near = np.zeros(total, dtype=np.float32)
-    near[warmup : warmup + len(speech_lvl)] = speech_lvl * 0.82  # mild double-talk attenuation
+    near[warmup : warmup + len(speech_lvl)] = speech_lvl
     noise_rms = 10.0 ** (float(board_profile["noise_dbfs"]) / 20.0) if float(board_profile["noise_dbfs"]) > -119.0 else 0.0
     rng_n = np.random.default_rng(seed ^ 0x5155)
     noise = (rng_n.standard_normal(total).astype(np.float32) * noise_rms) if noise_rms > 0.0 else 0.0

@@ -194,6 +194,10 @@ pub trait WakeDetectorGroup: Send {
     /// Optional live pre-AGC residual media-bleed floor (dBFS) so wake engines avoid stacking
     /// full media threshold penalties when AEC3 already suppresses speaker bleed below `-38 dBFS`.
     fn set_media_bleed_dbfs(&mut self, _bleed_dbfs: f32) {}
+    /// Optional, before each [`Self::feed`]: what the device itself played meanwhile (`None` while
+    /// nothing plays) and the capture with that suppressed, so that an engine can refuse to be woken
+    /// by its own speaker.
+    fn set_own_playback(&mut self, _played: Option<&[i16]>, _suppressed: &[i16]) {}
     /// Optional voice-activity hint (`true` while room speech is active) so async VAD-gated
     /// engines stay at `0.0%` CPU during silence.
     fn set_speech_active(&mut self, _active: bool) {}
@@ -955,6 +959,12 @@ impl WakeManager {
     pub fn set_media_bleed_dbfs(&mut self, bleed_dbfs: f32) {
         for g in &mut self.groups {
             g.set_media_bleed_dbfs(bleed_dbfs);
+        }
+    }
+
+    pub fn set_own_playback(&mut self, played: Option<&[i16]>, suppressed: &[i16]) {
+        for g in &mut self.groups {
+            g.set_own_playback(played, suppressed);
         }
     }
 

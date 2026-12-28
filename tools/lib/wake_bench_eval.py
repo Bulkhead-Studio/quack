@@ -753,6 +753,8 @@ def verify_aec3_cache_provenance(
             return False, f"corrupt {cond_id}/meta.json: {exc}", None
         if meta.get("aec3_backend") != "webrtc-aec3":
             return False, f"{cond_id}: non-webrtc backend {meta.get('aec3_backend')!r}", None
+        if meta.get("wake_tap") != "linear":
+            return False, f"{cond_id}: not recorded from the signal the wake model hears", None
         if meta.get("board") != want_board:
             return False, f"{cond_id}: board mismatch ({meta.get('board')!r} != {want_board!r})", None
         if meta.get("preset") != want_preset:
@@ -1167,6 +1169,7 @@ def run_r1_selftest_controls(
         _write_f32_wav(out_wav, [0.15, -0.15] * 400)
         good_meta = {
             "aec3_backend": "webrtc-aec3",
+            "wake_tap": "linear",
             "board": bp["board"],
             "preset": bp["preset"],
             "profile_sha256": bp["profile_sha256"],
@@ -1180,6 +1183,12 @@ def run_r1_selftest_controls(
         ok_good, _, erle_good = verify_aec3_cache_provenance(
             croot, conditions=(("music20_sp22", -20.0, -22.0),), pos_wavs=[in_wav], board_profile=bp
         )
+        # A recording of the suppressed signal, as made before the wake model heard the linear one
+        (cdir / "meta.json").write_text(json.dumps({**good_meta, "wake_tap": None}), encoding="utf-8")
+        ok_stale, _, _ = verify_aec3_cache_provenance(
+            croot, conditions=(("music20_sp22", -20.0, -22.0),), pos_wavs=[in_wav], board_profile=bp
+        )
+        (cdir / "meta.json").write_text(json.dumps(good_meta), encoding="utf-8")
         # Tamper output wav -> provenance MUST reject
         _write_f32_wav(out_wav, [0.05, -0.05] * 400)
         ok_tamper, _, _ = verify_aec3_cache_provenance(
@@ -1196,7 +1205,7 @@ def run_r1_selftest_controls(
             and abs(effective_media_threshold_parity(0.54, 0.10, media_playing=True, pre_agc_bleed_dbfs=-30.0) - 0.56) < 1e-6
             and abs(effective_media_threshold_parity(0.54, 0.10, media_playing=True, pre_agc_bleed_dbfs=-40.0) - 0.54) < 1e-6
         )
-        p11_ok = ok_good and erle_good == 28.5 and (not ok_tamper) and p11_rms
+        p11_ok = ok_good and erle_good == 28.5 and not (ok_tamper or ok_stale) and p11_rms
 
     all_ok = all(
         [

@@ -323,9 +323,9 @@ impl AecRefBus {
 #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
 mod imp {
     use super::{AEC_FRAME_SAMPLES, AecRefBus, AecStats, CAPTURE_RATE, TAIL_FRAMES_10MS};
-    use crate::Error;
     use crate::aec_shadow::AecDoubleTalkShadow;
     use crate::stats::AecShadowStats;
+    use crate::{Error, MicArrayHealth, OverPlayback};
     use webrtc_audio_processing::Processor;
     use webrtc_audio_processing::config::{
         AdaptiveDigital, Config, EchoCanceller, GainController, GainController2,
@@ -547,9 +547,6 @@ mod imp {
         }
 
         fn push_cold_far_hist(&mut self) {
-            if self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
-                return;
-            }
             let keep = COLD_FAR_HIST_SAMPLES - AEC_FRAME_SAMPLES;
             self.cold_far_hist.copy_within(AEC_FRAME_SAMPLES.., 0);
             self.cold_far_hist[keep..].copy_from_slice(&self.ref_frame);
@@ -559,9 +556,6 @@ mod imp {
         /// false-triggers during cold initial phase (`COLD_LEAK_CORR_THRESH = 0.64`) or after a
         /// sudden +20 dB post-ducking TTS onset (`WARM_LEAK_CORR_THRESH = 0.72`).
         fn suppress_cold_unconverged_echo_leak(&mut self) -> bool {
-            if self.cold_far_hist.len() < COLD_FAR_HIST_SAMPLES {
-                return false;
-            }
             let corr_thresh = if self.converged {
                 WARM_LEAK_CORR_THRESH
             } else {
@@ -763,6 +757,7 @@ mod imp {
             samples: &mut [i16],
             bus: &AecRefBus,
         ) -> Result<bool, Error> {
+            self.shadow.begin_frame();
             if !bus.is_active() {
                 self.finish_cold_burst_on_silence()?;
                 return Ok(false);
@@ -787,6 +782,8 @@ mod imp {
             right: &mut [i16],
             bus: &AecRefBus,
         ) -> Result<bool, Error> {
+            aec_l.shadow.begin_frame();
+            aec_r.shadow.begin_frame();
             if !bus.is_active() {
                 aec_l.finish_cold_burst_on_silence()?;
                 aec_r.finish_cold_burst_on_silence()?;
@@ -811,21 +808,6 @@ mod imp {
             Ok(true)
         }
 
-        /// Directly processes matching 16 kHz stereo capture frames against one far-end render
-        /// stream in place (for offline / in-process dual-mic acoustic harnesses).
-        pub fn process_stereo_frame(
-            aec_l: &mut Self,
-            aec_r: &mut Self,
-            far_end_16k: &[i16],
-            left_16k: &mut [i16],
-            right_16k: &mut [i16],
-            stream_delay_ms: Option<u16>,
-        ) -> Result<(), Error> {
-            aec_l.process_frame(far_end_16k, left_16k, stream_delay_ms)?;
-            aec_r.process_frame(far_end_16k, right_16k, stream_delay_ms)?;
-            Ok(())
-        }
-
         /// Directly processes matching 16 kHz mono far-end render and near-end capture frames in
         /// place (for offline / in-process acoustic loop harnesses such as [`crate::VirtualAcousticRoom`]).
         ///
@@ -845,6 +827,7 @@ mod imp {
                     capture_16k.len()
                 )));
             }
+            self.shadow.begin_frame();
             for (far_chunk, cap_chunk) in far_end_16k
                 .chunks_exact(AEC_FRAME_SAMPLES)
                 .zip(capture_16k.chunks_exact_mut(AEC_FRAME_SAMPLES))
@@ -856,12 +839,28 @@ mod imp {
                     self.direct_tail_remaining_10ms -= 1;
                 } else {
                     self.finish_cold_burst_on_silence()?;
+                    self.shadow.linear.extend_from_slice(cap_chunk);
+                    self.shadow.playback.extend_from_slice(far_chunk);
                     continue;
                 }
                 let ref_frame = std::array::from_fn(|i| far_chunk[i] as f32 / 32768.0);
                 self.process_10ms_ref(&ref_frame, cap_chunk, stream_delay_ms)?;
             }
             Ok(())
+        }
+
+        /// The latest processed frame for the wake model; `None` while the canceller is idle.
+        pub fn over_playback(&self) -> Option<OverPlayback> {
+            (!self.shadow.linear.is_empty()).then(|| OverPlayback {
+                linear: self.shadow.linear.as_slice().into(),
+                playback: self.shadow.playback.as_slice().into(),
+            })
+        }
+
+        /// The same, from the live microphone that hears the least playback; `right` remembers which.
+        pub fn stereo_over_playback(l: &Self, r: &Self, health: MicArrayHealth, right: &mut bool) -> Option<OverPlayback> {
+            *right = AecDoubleTalkShadow::prefer_right(&l.shadow, &r.shadow, health, *right);
+            if *right { r.over_playback() } else { l.over_playback() }
         }
 
         /// Feature-independent snapshot of WebRTC AEC3 internal metrics.
@@ -1026,7 +1025,7 @@ mod imp {
 #[cfg(not(any(feature = "webrtc", feature = "webrtc-system")))]
 mod imp {
     use super::{AecRefBus, AecStats};
-    use crate::Error;
+    use crate::{Error, MicArrayHealth, OverPlayback};
 
     /// Stand-in without the webrtc features: creating it fails with `Error::Feature`.
     pub enum Agc {}
@@ -1072,17 +1071,6 @@ mod imp {
             match aec_l.0 {}
         }
 
-        pub fn process_stereo_frame(
-            aec_l: &mut Self,
-            _aec_r: &mut Self,
-            _far_end_16k: &[i16],
-            _left_16k: &mut [i16],
-            _right_16k: &mut [i16],
-            _stream_delay_ms: Option<u16>,
-        ) -> Result<(), Error> {
-            match aec_l.0 {}
-        }
-
         pub fn process_frame(
             &mut self,
             _far_end_16k: &[i16],
@@ -1090,6 +1078,14 @@ mod imp {
             _stream_delay_ms: Option<u16>,
         ) -> Result<(), Error> {
             match self.0 {}
+        }
+
+        pub fn over_playback(&self) -> Option<OverPlayback> {
+            match self.0 {}
+        }
+
+        pub fn stereo_over_playback(l: &Self, _: &Self, _: MicArrayHealth, _: &mut bool) -> Option<OverPlayback> {
+            match l.0 {}
         }
 
         pub fn aec_stats(&self) -> AecStats {

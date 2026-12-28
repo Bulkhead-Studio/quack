@@ -730,6 +730,15 @@ impl WhisperCommandBank {
         self.entries.iter().any(|e| e.kind == kind)
     }
 
+    /// How far the best entry of this `kind` scores above its limit anywhere in `windows`.
+    pub(crate) fn best_over_limit(&self, windows: &[(usize, usize, Vec<f32>)], kind: ReflexCommandKind) -> f32 {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == kind)
+            .flat_map(|e| windows.iter().map(|(_, _, emb)| e.score_embedding(emb) - e.threshold))
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
     pub fn matches_geometry(&self, dims: usize, n_bins: usize, win_mel_frames: usize) -> bool {
         self.dims == dims
             && self.n_bins == n_bins

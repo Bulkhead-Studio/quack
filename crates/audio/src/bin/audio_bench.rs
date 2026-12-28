@@ -698,6 +698,7 @@ fn cmd_virtual_room_aec3(a: &Args) -> Result<(), String> {
         let mut aec = audio::Aec3::new(CAPTURE_RATE).map_err(|e| e.to_string())?;
         let mut mic_raw_all = Vec::with_capacity(total);
         let mut aec_out_all = Vec::with_capacity(total);
+        let mut wake_tap_all = Vec::with_capacity(total);
 
         for off in (0..total).step_by(FRAME_SAMPLES) {
             let far_f = &music[off..off + FRAME_SAMPLES];
@@ -707,18 +708,19 @@ fn cmd_virtual_room_aec3(a: &Args) -> Result<(), String> {
             aec.process_frame(far_f, &mut mic, Some(delay_hint_ms))
                 .map_err(|e| e.to_string())?;
             aec_out_all.extend_from_slice(&mic);
+            wake_tap_all.extend_from_slice(aec.over_playback().as_ref().map_or(mic.as_slice(), |o| &o.linear[..]));
         }
 
         // Measure converged music-only ERLE in [1.0 s .. 2.0 s].
         let erle = erle_db(&mic_raw_all[sr..warmup_samples], &aec_out_all[sr..warmup_samples]);
         erle_vals.push(erle);
 
-        // Save the post-AEC3 utterance window [warmup - 0.15 s .. warmup + speech + 0.35 s].
+        // Save what the wake model hears: [warmup - 0.15 s .. warmup + speech + 0.35 s].
         let win_lo = warmup_samples.saturating_sub(sr * 15 / 100);
         let win_hi = (warmup_samples + speech.len() + sr * 35 / 100).min(total);
         let fname = path.file_name().ok_or("missing file name")?;
         let out_wav = out_dir.join(fname);
-        wav::write_mono(&out_wav, CAPTURE_RATE, &aec_out_all[win_lo..win_hi])
+        wav::write_mono(&out_wav, CAPTURE_RATE, &wake_tap_all[win_lo..win_hi])
             .map_err(|e| e.to_string())?;
         processed.push(serde_json::json!({
             "file": fname.to_string_lossy(),
@@ -735,6 +737,7 @@ fn cmd_virtual_room_aec3(a: &Args) -> Result<(), String> {
     let summary = serde_json::json!({
         "cmd": "virtual-room-aec3",
         "aec3_backend": "webrtc-aec3",
+        "wake_tap": "linear",
         "board": board.board,
         "calibration_status": board.calibration_status,
         "uses_measured_htf": room_profile.measured_htf.is_some(),

@@ -5310,16 +5310,9 @@ impl Core {
         let cpu = audio::process_cpu_seconds();
         let cpu_pct = (cpu - self.last_cpu) / wall * 100.0;
         self.last_cpu = cpu;
-        let a = self
-            .d
-            .audio
-            .as_ref()
-            .and_then(|audio| {
-                audio
-                    .lock()
-                    .ok()
-                    .and_then(|a| a.as_ref().map(audio::Audio::stats))
-            })
+        let audio = self.d.audio.as_ref();
+        let a = audio
+            .and_then(|a| a.lock().ok()?.as_ref().map(audio::Audio::stats))
             .unwrap_or_default();
         let w = self
             .d
@@ -5353,6 +5346,10 @@ impl Core {
                 eval_duty_pct = wake_snap.eval_duty_pct as f64,
                 eval_total_cpu_pct = wake_snap.eval_total_cpu_pct as f64,
                 aec_erle_db = erle_rounded,
+                aec_linear_erle_db = a.aec_shadow_erle_db.unwrap_or(-1.0),
+                aec_linear_delay_ms = a.aec_shadow_delay_ms.unwrap_or(-1.0),
+                aec_linear_resets = a.aec_shadow_path_resets,
+                aec_rescue_blocks = a.aec_shadow_rescue_blocks,
                 timers = self.d.timers.len() as u64;
                 "stats"
             );
