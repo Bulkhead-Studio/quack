@@ -268,51 +268,16 @@ fn voice_sound_owning_speaker(
 }
 
 
+#[path = "voice/not_addressed.rs"]
+mod not_addressed;
+use not_addressed::{
+    NotAddressedKeep, PendingNotAddressedCall, SIDE_TALK_TURN_COMPLETE_WAIT,
+    classify_not_addressed, deferred_not_addressed_response, ignored_side_talk_response,
+};
+
 struct VoiceAudioFeeder {
     tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     task: tokio::task::JoinHandle<()>,
-}
-
-struct PendingNotAddressedCall {
-    call_id: String,
-    wire_name: String,
-    arguments: Value,
-    started_ms: u64,
-}
-
-fn deferred_not_addressed_response(already_replied: bool) -> Value {
-    if already_replied {
-        json!({
-            "status": "deferred_until_reply_spoken",
-            "conversation_ended": false,
-            "speak_answer_now": false,
-            "instruction": "The reply is already spoken; emit no additional speech. The device closes the microphone after playback."
-        })
-    } else {
-        json!({
-            "status": "deferred_until_reply_spoken",
-            "conversation_ended": false,
-            "speak_answer_now": true,
-            "instruction": "Use the domain tool result to finish answering in the user's language. The device closes the microphone after playback."
-        })
-    }
-}
-
-/// Side talk in a row that a conversation ignores. The next one ends it.
-const MAX_SIDE_TALK_DISMISSALS: u32 = 3;
-
-/// How long a provider may take to close the turn it was told to forget.
-const SIDE_TALK_TURN_COMPLETE_WAIT: Duration = Duration::from_secs(3);
-
-/// Silent on every transport, see `quack_agent::voice::is_silent_tool_response_payload`.
-fn ignored_side_talk_response() -> Value {
-    json!({
-        "ok": true,
-        "silent_ack": true,
-        "status": "side_talk_ignored",
-        "conversation_ended": false,
-        "instruction": "Stay silent. The conversation is still open."
-    })
 }
 
 /// How long the provider may take to start the words it was asked for a second time.
@@ -4065,6 +4030,8 @@ impl QuackApplianceController {
             // The provider turn the model ruled out as side talk, and when it did.
             let mut side_talk: Option<(u64, Instant)> = None;
             let mut side_talk_dismissals: u32 = 0;
+            let mut wake_tail_dismissals: u32 = 0;
+            let mut wake_tail_ignored_turn: Option<u64> = None;
             let mut deferred_voice_event: Option<VoiceEvent> = None;
             let mut side_talk_superseded_by_speech = false;
             let mut ignore_next_stale_side_talk_turn_complete = false;
@@ -4489,12 +4456,17 @@ impl QuackApplianceController {
                         pending_not_addressed_captions.clear();
                         pending_not_addressed_audio.clear();
                         let repeated = side_talk.is_some_and(|(turn, _)| turn == provider_turn);
-                        let keep_listening = timer.trace.trigger.as_deref() == Some("followup")
-                            && completed_confirmed_turns_in_session > 0
-                            && (repeated
-                                || side_talk_dismissals < MAX_SIDE_TALK_DISMISSALS
-                                || runtime.stage_led_game_visible())
-                            && !runtime.ctx.is_conversation_ended(turn_id);
+                        let na_keep = classify_not_addressed(
+                            timer.trace.trigger.as_deref(),
+                            completed_confirmed_turns_in_session,
+                            repeated,
+                            side_talk_dismissals,
+                            wake_tail_dismissals,
+                            &heard,
+                            runtime.stage_led_game_visible(),
+                            runtime.ctx.is_conversation_ended(turn_id),
+                        );
+                        let keep_listening = na_keep != NotAddressedKeep::Close;
                         for call in calls {
                             // WHY: running `conversation.end` would mark the whole conversation
                             // ended, so an ignored utterance only gets a silent receipt.
@@ -4537,7 +4509,19 @@ impl QuackApplianceController {
                         // provider's `TurnComplete`, which resets it for the next utterance.
                         if !repeated {
                             side_talk = Some((provider_turn, Instant::now()));
-                            side_talk_dismissals += 1;
+                            if na_keep == NotAddressedKeep::KeepWakeTailOnce {
+                                wake_tail_dismissals += 1;
+                                wake_tail_ignored_turn = Some(provider_turn);
+                                log::info!(
+                                    event = "quack_voice_wake_tail_not_addressed_ignored",
+                                    turn_id = turn_id,
+                                    provider_turn = provider_turn,
+                                    wake_tail_dismissals = wake_tail_dismissals;
+                                    "Ignored bare wake-phrase not_addressed once and kept listening"
+                                );
+                            } else {
+                                side_talk_dismissals += 1;
+                            }
                         }
                         if let Some(previous) = word_game_before_turn.take() {
                             word_game = previous;
@@ -5227,6 +5211,9 @@ impl QuackApplianceController {
                         // This can be the end of the reply before it, with its own turn still open.
                         let ignored_side_talk =
                             side_talk.take_if(|(turn, _)| *turn != provider_turn);
+                        let ignored_wake_tail = wake_tail_ignored_turn
+                            .take_if(|turn| *turn != provider_turn)
+                            .is_some();
                         let close_now = pending_turn_closure.take()
                             == Some(crate::duplex::TurnClosurePolicy::CloseMicPreserveSession)
                             && close_on_terminal_turn
@@ -5288,8 +5275,9 @@ impl QuackApplianceController {
                                     let _ = core_tx.send(CoreEvent::QuackVoiceSideTalkIgnored {
                                         session_turn_id: initial_turn_id,
                                         turn_id,
-                                        dismissals: side_talk_dismissals,
-                                        at: (!had_assistant_playback).then_some(at),
+                                        dismissals: side_talk_dismissals.max(wake_tail_dismissals),
+                                        at: (!had_assistant_playback && !ignored_wake_tail)
+                                            .then_some(at),
                                     });
                                 }
                                 None => {

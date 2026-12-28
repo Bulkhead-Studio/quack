@@ -579,3 +579,308 @@ fn music_play_local_barge_in_replays_onset_pcm_strictly_after_session_interrupt(
             .any(|ev| matches!(ev, CoreEvent::QuackVoiceDone { ok: true, .. }))
     }));
 }
+
+#[test]
+fn bare_wake_fragment_detector_matches_multilingual_wake_phrases_and_rejects_room_chatter() {
+    for wake_only in [
+        "Hey Quack",
+        "Hey, Quack!",
+        "Quack.",
+        "quack quack",
+        "היי קוואק",
+        "היי־קוואק",
+        "הֵיי קְוָואק!",
+        "קוואק",
+        "Эй Квак",
+        "Квак!",
+    ] {
+        assert!(
+            not_addressed::is_bare_wake_fragment(wake_only),
+            "expected bare wake fragment for {wake_only:?}"
+        );
+    }
+    for non_wake in [
+        "",
+        "   ",
+        "Hey!",
+        "היי",
+        "Эй",
+        "Pass the salt please",
+        "תעביר את המלח",
+        "Передай соль",
+        "Hey Quack set a timer",
+        "היי קוואק מה השעה",
+    ] {
+        assert!(
+            !not_addressed::is_bare_wake_fragment(non_wake),
+            "must NOT treat {non_wake:?} as a bare wake fragment"
+        );
+    }
+}
+
+#[test]
+fn bare_wake_fragment_not_addressed_keeps_listening_once_while_ambient_false_wake_closes() {
+    // 1. Positive (EN, HE, RU, plus Kitchen mixed EN wake -> HE request): a bare wake phrase
+    //    dismissed as `not_addressed` on Turn 1 keeps listening once with a fresh window (`at: None`)
+    //    and fulfills the user's immediately following request.
+    for (wake_tail, question, reply, script) in [
+        ("Hey Quack", "What time is it?", "It is noon.", TranscriptClass::En),
+        ("Hey Quack.", "מה השעה?", "עכשיו צהריים.", TranscriptClass::He),
+        ("היי קוואק", "מה השעה?", "עכשיו צהריים.", TranscriptClass::He),
+        ("Эй Квак", "Который час?", "Сейчас полдень.", TranscriptClass::Ru),
+    ] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(true);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(wake_tail.into())));
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "wake-tail-na".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        assert_eq!(
+            receipt_for(&session, "wake-tail-na")["status"],
+            "side_talk_ignored",
+            "bare wake tail {wake_tail:?} must keep listening once"
+        );
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(
+            wait_until(DEADLINE, || {
+                core_rx.try_iter().any(|ev| {
+                    matches!(
+                        ev,
+                        CoreEvent::QuackVoiceSideTalkIgnored {
+                            dismissals: 1,
+                            at: None,
+                            ..
+                        }
+                    )
+                })
+            }),
+            "bare wake tail {wake_tail:?} must resume with a fresh listening window (at: None)"
+        );
+        assert!(!session.is_closed(), "session must remain open for {wake_tail:?}");
+
+        // Immediately following real request succeeds cleanly.
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some(question.into())));
+        session.push_ok(VoiceEvent::OutputTranscript(reply.into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![28u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        assert!(
+            wait_until(DEADLINE, || {
+                let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+                controller.runtime().ctx.traces.recent(4).len() >= 2
+            }),
+            "follow-up request after bare wake tail must complete for {wake_tail:?} -> {question:?}"
+        );
+        let traces = controller.runtime().ctx.traces.recent(4);
+        assert_eq!(traces[0].status, "ok");
+        assert_eq!(traces[0].input_transcript_class, Some(script));
+        assert!(traces[0].first_audio_ms.is_some());
+        assert_eq!(traces[1].status, "not_addressed");
+        assert!(drain_non_empty_captions(&ui_rx).iter().any(|c| c.contains(reply)));
+        handle.cancel(&controller);
+    }
+
+    // 2. Negative control: ambient false wakes (room chatter or empty) still close immediately.
+    for chatter in ["Pass the salt please.", "תעביר את המלח.", "Передай соль.", ""] {
+        let (_dir, controller) = duck_sound_controller();
+        configure_household_locale(&controller);
+        let player = Player::headless(48_000);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let session = household_session(true);
+        controller.inject_qa_voice(session.clone());
+        let handle = controller
+            .start_live_voice_turn(player, core_tx, ui_tx, None)
+            .unwrap();
+
+        session.push_ok(VoiceEvent::InputSpeechStarted);
+        if !chatter.is_empty() {
+            session.push_ok(VoiceEvent::InputTranscriptComplete(Some(chatter.into())));
+        } else {
+            session.push_ok(VoiceEvent::InputSpeechEnded);
+        }
+        session.push_ok(VoiceEvent::ToolCall {
+            call_id: "ambient-na".into(),
+            name: "conversation_end".into(),
+            arguments: json!({ "reason": "not_addressed" }),
+        });
+        assert!(
+            wait_until(DEADLINE, || {
+                core_rx
+                    .try_iter()
+                    .any(|ev| matches!(ev, CoreEvent::QuackVoiceDone { .. }))
+            }),
+            "ambient false wake {chatter:?} must close immediately"
+        );
+        handle.cancel(&controller);
+    }
+
+    // 3. Bounded 1-shot guard: a second `not_addressed` before any confirmed turn closes cleanly.
+    let (_dir, controller) = duck_sound_controller();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(true);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player, core_tx, ui_tx, None)
+        .unwrap();
+
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Hey Quack".into())));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "wake-tail-1".into(),
+        name: "conversation_end".into(),
+        arguments: json!({ "reason": "not_addressed" }),
+    });
+    assert_eq!(receipt_for(&session, "wake-tail-1")["status"], "side_talk_ignored");
+    session.push_ok(VoiceEvent::TurnComplete);
+    assert!(wait_until(DEADLINE, || {
+        core_rx
+            .try_iter()
+            .any(|ev| matches!(ev, CoreEvent::QuackVoiceSideTalkIgnored { .. }))
+    }));
+
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Hey Quack".into())));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "wake-tail-2".into(),
+        name: "conversation_end".into(),
+        arguments: json!({ "reason": "not_addressed" }),
+    });
+    assert!(
+        wait_until(DEADLINE, || {
+            core_rx
+                .try_iter()
+                .any(|ev| matches!(ev, CoreEvent::QuackVoiceDone { .. }))
+        }),
+        "second unconfirmed not_addressed must close instead of looping"
+    );
+    handle.cancel(&controller);
+}
+
+#[test]
+fn hebrew_sound_repair_with_barge_in_replaces_wrong_sound_without_stale_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let packs_dir = dir.path().join("packs");
+    for (name, rgb, amp) in [
+        ("owl", [80u8, 120, 210, 255], 120i16),
+        ("duck", [240u8, 200, 40, 255], 220i16),
+    ] {
+        std::fs::create_dir_all(packs_dir.join(name)).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba(rgb))
+            .save(packs_dir.join(format!("{name}/visual.png")))
+            .unwrap();
+        audio::wav::write_mono(
+            &packs_dir.join(format!("{name}/{name}-take-1.wav")),
+            24_000,
+            &vec![amp; 36_000],
+        )
+        .unwrap();
+    }
+    let mut cfg = crate::config::Config::default();
+    cfg.paths.state_dir = dir.path().display().to_string();
+    let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+    rt_cfg.packs_dir = Some(packs_dir);
+    let controller =
+        QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+    configure_household_locale(&controller);
+    let player = Player::headless(48_000);
+    let (core_tx, core_rx) = std::sync::mpsc::channel();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let session = household_session(true);
+    controller.inject_qa_voice(session.clone());
+    let handle = controller
+        .start_live_voice_turn(player.clone(), core_tx, ui_tx, Some("he".into()))
+        .unwrap();
+
+    // Turn 1: misunderstood Hebrew request starts a competing "owl" Sound Pack, then user barges in.
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some("תשמיע צליל של ברווז".into())));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "wrong-owl".into(),
+        name: "sounds".into(),
+        arguments: json!({ "action": "play", "subject": "owl", "lang": "he" }),
+    });
+    assert!(wait_until(DEADLINE, || {
+        session.tool_response_count.load(Ordering::Acquire) == 1
+    }));
+    let owl_id = controller
+        .runtime()
+        .ctx
+        .sounds
+        .active()
+        .expect("competing owl sound active")
+        .presentation_id;
+    session.push_ok(VoiceEvent::OutputTranscript("הנה ינשוף.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![19u8; 4_800]));
+    assert!(wait_until(DEADLINE, || {
+        let _ = player.render_frames(MIXER_CHUNK_FRAMES, 2);
+        !drain_non_empty_captions(&ui_rx).is_empty()
+    }));
+
+    handle.local_barge_in(&controller);
+    assert!(wait_until(DEADLINE, || {
+        session.interrupt_calls.load(Ordering::Acquire) == 1
+    }));
+    // Inject delayed stale caption + PCM from the interrupted turn before Interrupted lands.
+    session.push_ok(VoiceEvent::OutputTranscript("הנה ינשוף ישן.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![7u8; 4_800]));
+    session.push_ok(VoiceEvent::Interrupted);
+
+    // Turn 2: Hebrew repair request cleanly replaces "owl" with the "duck" Sound Pack.
+    session.push_ok(VoiceEvent::InputSpeechStarted);
+    session.push_ok(VoiceEvent::InputTranscriptComplete(Some(
+        "לא, תשמיע צליל של ברווז".into(),
+    )));
+    session.push_ok(VoiceEvent::ToolCall {
+        call_id: "repair-duck".into(),
+        name: "sounds".into(),
+        arguments: json!({ "action": "play", "subject": "duck", "lang": "he" }),
+    });
+    assert!(wait_until(DEADLINE, || {
+        session.tool_response_count.load(Ordering::Acquire) == 2
+    }));
+    let duck_id = controller
+        .runtime()
+        .ctx
+        .sounds
+        .active()
+        .expect("repaired duck sound active")
+        .presentation_id;
+    assert_ne!(duck_id, owl_id, "repair must install a distinct replacement presentation");
+    session.push_ok(VoiceEvent::OutputTranscript("הנה ברווז.".into()));
+    session.push_ok(VoiceEvent::AudioPcm24k(vec![29u8; 4_800]));
+    session.push_ok(VoiceEvent::TurnComplete);
+    drain_leadin_to_sound_boundary(&controller, &player, 2, duck_id, "hebrew repair");
+    play_and_drain_sound_pack(&controller, &player, duck_id, "hebrew repair");
+    let captions = drain_non_empty_captions(&ui_rx);
+    assert!(
+        captions.iter().all(|c| !c.contains("ינשוף ישן")),
+        "delayed stale caption must never reach UI after barge-in: {captions:?}"
+    );
+    assert!(
+        captions.iter().any(|c| c.contains("הנה ברווז")),
+        "repaired Hebrew sound lead-in must render cleanly: {captions:?}"
+    );
+    let traces = controller.runtime().ctx.traces.recent(3);
+    assert!(
+        traces[0].suppressed_audio_chunks >= 1,
+        "delayed stale audio chunk from competing sound must be suppressed"
+    );
+    let _ = core_rx.try_iter().count();
+    handle.cancel(&controller);
+}
