@@ -401,6 +401,7 @@ impl QuackApplianceController {
         }
 
         // 8. Active Sounds overlay, independent of the library page.
+        let pending_first_sound = live_driver && screen.get_sounds_pending_handoff();
         let overlay_image = ctx.sounds.active().filter(|s| s.playing).and_then(|active| {
             if live_driver {
                 match sound_image.filter(|(_, img)| img.size().width > 0) {
@@ -410,6 +411,8 @@ impl QuackApplianceController {
                     // Keep the previous animal's complete full-bleed photo, title, and framing
                     // intact while the next animal's image decodes on the background thread.
                     Some(_) => Some((active, None)),
+                    // Hold pending first artwork while decoding so voice hands off cleanly without flashing.
+                    None if pending_first_sound => Some((active, None)),
                     None => None,
                 }
             } else {
@@ -432,12 +435,20 @@ impl QuackApplianceController {
                     .find(|job| job.kind == "sounds.create" && matches!(job.status.as_str(), "queued" | "running"))
                     .map(|job| localize_create_toast(&job.label, &locale.ui_language))
                     .unwrap_or_default();
+                let visual_key = format!(
+                    "{}|{}|{}",
+                    active_sound.pack_id, active_sound.take_id, active_sound.visual_path
+                );
+                let already_showing = screen.is_sounds_overlay_active();
                 screen.set_sounds_pinned(ctx.sounds.is_pack_pinned(&active_sound.pack_id));
                 screen.set_sounds_framing(
                     active_sound.focal_x,
                     active_sound.focal_y,
                     &active_sound.portrait_mode,
                 );
+                if !already_showing {
+                    screen.set_sounds_visual_key(&visual_key);
+                }
                 screen.set_sounds_fullbleed(
                     &active_sound.title,
                     &overlay_subtitle,
@@ -445,6 +456,9 @@ impl QuackApplianceController {
                     active_sound.generated,
                     &active_create_toast,
                 );
+                if already_showing {
+                    screen.set_sounds_visual_key(&visual_key);
+                }
             }
             Some((_, None)) => {}
             None => screen.clear_sounds_fullbleed(),

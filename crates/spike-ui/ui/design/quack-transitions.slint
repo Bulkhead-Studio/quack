@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Guy Dahan
+// SPDX-FileCopyrightText: 2026 Andrea Mattera
+
+// Quack OS v3 GPU-safe motion choreography primitives:
+// - MotionMath: zero-component pure functions for pill 2px-overshoot reveals and settled checks
+//   (avoids duplicating Slint Rectangle/VTable codegen across 20 overlay/pill drivers).
+// - QuackCardCorners: square-clip corner masks for fast FemtoVG scissor paths.
+// - QuackCardFlipStage: 2.5D horizontal card turn (GPU transform-scale-x + SW integer clip fallback,
+//   opaque Theme.screen-bg table, flat cast shadow, directional shade/sheen, dynamic corner masks,
+//   and zero extra layer/clip cost at rest).
+
+import { Theme, Grid } from "tokens.slint";
+
+// Shared pure motion math (single Rust codegen unit, zero per-surface ItemTree overhead).
+export global MotionMath {
+    public pure function settled(open: bool, amt: float) -> bool {
+        return open ? amt >= 0.999 : amt <= 0.001;
+    }
+
+    // Immediate snap-safe effective progress: bypasses already-running Slint animations when
+    // rotation, Night/Sleep, or reduced-motion activates mid-flight.
+    public pure function snap-t(open: bool, anim-t: float, snap: bool) -> float {
+        return snap ? (open ? 1.0 : 0.0) : clamp(anim-t, 0.0, 1.0);
+    }
+
+    public pure function mounted(open: bool, anim-t: float, snap: bool) -> bool {
+        return open || (!snap && anim-t > 0.001);
+    }
+
+    // Restrained arrival overshoot (reaches +overshoot at 75% of entry, settles cleanly over 25%)
+    // and clean overshoot-free depart exit.
+    public pure function pill-dy(
+        reveal: float,
+        open: bool,
+        from-bottom: bool,
+        travel: length,
+        overshoot: length,
+        motion-off: bool,
+    ) -> length {
+        if (motion-off) { return 0px; }
+        let sign = from-bottom ? -1.0 : 1.0;
+        if (!open) {
+            return -travel * (1.0 - reveal * reveal) * sign;
+        }
+        if (reveal <= 0.75) {
+            let u = clamp(reveal / 0.75, 0.0, 1.0);
+            let e = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u);
+            return (-travel + (travel + overshoot) * e) * sign;
+        }
+        let v = clamp((reveal - 0.75) / 0.25, 0.0, 1.0);
+        let s = v * v * (3.0 - 2.0 * v);
+        return overshoot * (1.0 - s) * sign;
+    }
+
+    public pure function pill-alpha(reveal: float, open: bool, motion-off: bool) -> float {
+        if (motion-off) { return open ? 1.0 : 0.0; }
+        return open ? clamp(reveal / 0.70, 0.0, 1.0) : reveal;
+    }
+}
+
+// Corner mask for square clip: true containers (fast FemtoVG scissor path with crisp rounded corners).
+export component QuackCardCorners inherits Rectangle {
+    in property <length> radius: Grid.card-radius;
+    in property <color> surround: Theme.screen-bg;
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    for i in 4: Path {
+        x: mod(i, 2) == 0 ? 0px : parent.width - self.width;
+        y: i < 2 ? 0px : parent.height - self.height;
+        width: root.radius;
+        height: root.radius;
+        viewbox-width: 32;
+        viewbox-height: 32;
+        commands: i == 0 ? "M0 0H32A32 32 0 0 0 0 32Z"
+            : i == 1 ? "M32 0V32A32 32 0 0 0 0 0Z"
+            : i == 2 ? "M0 32V0A32 32 0 0 0 32 32Z"
+            : "M32 32H0A32 32 0 0 0 32 0Z";
+        fill: root.surround;
+    }
+}
+
+// 2.5D horizontal card turn stage around the central vertical axis.
+// Mounted only while flipping so resting cost is strictly zero.
+export component QuackCardFlipStage inherits Rectangle {
+    in property <bool> active: false;
+    in property <float> turn-t: 1.0;
+    in property <bool> gpu-transforms: false;
+    in property <bool> still: false;
+    in property <bool> orient-snapping: false;
+    in property <color> table-color: Theme.screen-bg;
+    in property <float> depth-drop: 0.05;
+    in property <float> shadow-max: 0.18;
+    in property <float> shade-max: 0.32;
+    in property <float> sheen-max: 0.10;
+
+    property <bool> motion-off: root.still || Theme.is-night || root.orient-snapping;
+    property <float> t: root.motion-off ? 1.0 : clamp(root.turn-t, 0.0, 1.0);
+    property <float> p: clamp(self.t * 2.0, 0.0, 1.0);
+    property <float> q: clamp((self.t - 0.5) * 2.0, 0.0, 1.0);
+    property <float> fold: self.t < 0.5 ? self.p * self.p : (1.0 - self.q) * (1.0 - self.q);
+    property <float> sx: max(0.02, cos(self.fold * 90deg));
+    property <float> lift: sin(self.t * 180deg);
+    property <float> depth: 1.0 - root.depth-drop * self.lift;
+
+    out property <bool> incoming-face: self.t >= 0.5;
+    out property <bool> is-flipping: !root.motion-off && (root.active || (self.t > 0.001 && self.t < 0.999));
+
+    property <length> projected-w: max(2px, round(root.width * self.sx * self.depth / 1px) * 1px);
+    property <length> projected-h: max(2px, round(root.height * self.depth / 1px) * 1px);
+    property <length> sw-x: round((root.width - self.projected-w) / 2 / 1px) * 1px;
+    property <length> sw-y: round((root.height - self.projected-h) / 2 / 1px) * 1px;
+    property <length> card-radius: min(
+        Grid.card-radius * self.lift,
+        min(card-clip.width, card-clip.height) / 2
+    );
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    // Opaque stationary table behind the turning card: Home and Screensaver never peek through corners.
+    if root.is-flipping: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: root.table-color;
+    }
+
+    // Flat shadow beneath the turning card (no animated blur).
+    if root.is-flipping: Rectangle {
+        x: root.sw-x;
+        y: root.sw-y + round(8px * root.lift / 1px) * 1px;
+        width: root.projected-w;
+        height: root.projected-h;
+        border-radius: min(Grid.card-radius * root.lift, min(self.width, self.height) / 2);
+        background: #000000.with-alpha(root.shadow-max * root.lift);
+    }
+
+    // Card viewport: GPU transform-scale-x/y around exact center, or integer SW square clip fallback.
+    card-clip := Rectangle {
+        x: root.is-flipping && !root.gpu-transforms ? root.sw-x : 0px;
+        y: root.is-flipping && !root.gpu-transforms ? root.sw-y : 0px;
+        width: root.is-flipping && !root.gpu-transforms ? root.projected-w : root.width;
+        height: root.is-flipping && !root.gpu-transforms ? root.projected-h : root.height;
+        clip: root.is-flipping;
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        transform-scale-x: root.is-flipping && root.gpu-transforms ? root.sx * root.depth : 1.0;
+        transform-scale-y: root.is-flipping && root.gpu-transforms ? root.depth : 1.0;
+
+        Rectangle {
+            x: root.is-flipping && !root.gpu-transforms ? -root.sw-x : 0px;
+            y: root.is-flipping && !root.gpu-transforms ? -root.sw-y : 0px;
+            width: root.width;
+            height: root.height;
+            @children
+        }
+
+        // Outgoing face directional darkening as it turns edge-on.
+        if root.is-flipping && !root.incoming-face: Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: @linear-gradient(
+                90deg,
+                #000000.with-alpha(0.06 * root.fold) 0%,
+                #000000.with-alpha(root.shade-max * root.fold) 100%
+            );
+        }
+
+        // Incoming face directional specular sheen on the opposite edge as it unfolds.
+        if root.is-flipping && root.incoming-face: Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: @linear-gradient(
+                90deg,
+                #ffffff.with-alpha(root.sheen-max * root.fold) 0%,
+                #ffffff00 58%
+            );
+        }
+
+        // Dynamic rounded corners morphing 0 -> Grid.card-radius -> 0 via square-clip corner masks.
+        if root.is-flipping && root.card-radius > 0.5px: QuackCardCorners {
+            radius: root.card-radius;
+            surround: root.table-color;
+        }
+    }
+
+    // Crisp 2px physical card edge at maximum midpoint compression (no dwell).
+    if root.is-flipping && abs(root.t - 0.5) < 0.045: Rectangle {
+        x: round((root.width - 2px) / 2 / 1px) * 1px;
+        y: root.sw-y;
+        width: 2px;
+        height: root.projected-h;
+        background: Theme.plate-border;
+    }
+
+    // Block all taps during flip so touches never pierce through to an underlying library.
+    if root.is-flipping: TouchArea {}
+}

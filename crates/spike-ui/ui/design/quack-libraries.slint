@@ -67,6 +67,39 @@ export component AppPhotoCorners inherits Rectangle {
     }
 }
 
+// Pure photo + bottom scrim face used inside QuackCardFlipStage during horizontal card flips
+// (keeps text/controls outside the squashing geometry so letters never distort or mirror).
+export component QuackSoundPhotoFace inherits Rectangle {
+    in property <image> image;
+    in property <float> focal-x: 0.5;
+    in property <float> focal-y: 0.25;
+    in property <bool> still: false;
+
+    width: 100%;
+    height: 100%;
+    background: #000000;
+    clip: true;
+
+    QuackPhotoCard {
+        width: parent.width;
+        height: parent.height;
+        radius: 0px;
+        source: root.image;
+        focal-x: root.focal-x;
+        focal-y: root.focal-y;
+        show-scrim: false;
+        still: root.still || Theme.is-night;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(180deg, Theme.photo-scrim-clear 38%, Theme.photo-scrim-92 100%);
+    }
+}
+
 export component QuackSoundsOverlay inherits Rectangle {
     in property <image> image;
     in property <string> title;
@@ -83,6 +116,9 @@ export component QuackSoundsOverlay inherits Rectangle {
     in-out property <bool> controls-visible: false;
     in property <bool> still: false;
     in property <length> top-inset: 0px;
+    in property <float> chrome-opacity: 1.0;
+    in property <length> chrome-lift: 0px;
+    in property <bool> interactive-enabled: true;
     callback again();
     callback different();
     callback pin-toggled();
@@ -207,6 +243,7 @@ export component QuackSoundsOverlay inherits Rectangle {
 
     // A photo tap replays the active pack and reveals its controls.
     TouchArea {
+        enabled: root.interactive-enabled;
         accessible-role: button;
         accessible-label: "Replay " + root.title;
         accessible-action-default => {
@@ -226,7 +263,8 @@ export component QuackSoundsOverlay inherits Rectangle {
         y: 18px;
         width: 64px;
         height: 64px;
-        visible: true;
+        opacity: root.chrome-opacity;
+        visible: self.opacity > 0.01;
 
         QuackCornerButton {
             x: 0;
@@ -240,7 +278,7 @@ export component QuackSoundsOverlay inherits Rectangle {
             }
             glass: true;
             still: root.motion-off;
-            enabled-touch: true;
+            enabled-touch: root.interactive-enabled;
             clicked => {
                 Feedback.back();
                 root.back();
@@ -251,6 +289,9 @@ export component QuackSoundsOverlay inherits Rectangle {
     GlassActionButton {
         x: root.rtl ? 28px : parent.width - self.width - 28px;
         y: 24px;
+        opacity: root.chrome-opacity;
+        visible: self.opacity > 0.01;
+        enabled-touch: root.interactive-enabled;
         accessible-role: button;
         accessible-label: root.pinned ? "Unpin" : "Pin";
         diameter: 52px;
@@ -278,6 +319,7 @@ export component QuackSoundsOverlay inherits Rectangle {
         height: 44px;
         border-radius: Grid.stamp-radius;
         background: Theme.sky;
+        opacity: root.chrome-opacity;
         Icon {
             x: 11px; y: 11px;
             width: 22px; height: 22px;
@@ -289,9 +331,10 @@ export component QuackSoundsOverlay inherits Rectangle {
     // The title follows the leading edge for the active language.
     Rectangle {
         x: root.rtl ? parent.width - self.width - 44px : 44px;
-        y: parent.height - 36px - 204px;
+        y: parent.height - 36px - 204px + root.chrome-lift;
         width: min(820px, parent.width - (root.actions-shown ? 352px : 88px));
         height: 204px;
+        opacity: root.chrome-opacity;
 
         VerticalLayout {
             width: parent.width;
@@ -362,10 +405,11 @@ export component QuackSoundsOverlay inherits Rectangle {
     // Lower-right row of 3 circular glass icon-only buttons: opaque slide-in/out on tap or presence-near.
     controls-row := Rectangle {
         x: root.rtl ? 36px : parent.width - self.width - 36px;
-        y: parent.height + 24px - (136px * root.controls-reveal);
+        y: parent.height + 24px - (136px * root.controls-reveal) + root.chrome-lift;
         width: 212px;
         height: 76px;
-        visible: root.controls-reveal > 0.001;
+        opacity: root.chrome-opacity;
+        visible: root.controls-reveal > 0.001 && self.opacity > 0.01;
 
         // 1. Dice — Different
         different-button := GlassActionButton {

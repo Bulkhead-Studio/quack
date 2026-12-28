@@ -906,17 +906,11 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
         false
     }
     fn canvas_stay_on(&self) -> bool;
-    fn is_sounds_overlay_active(&self) -> bool {
-        false
-    }
-    fn set_sounds_fullbleed(
-        &self,
-        title: &str,
-        subtitle: &str,
-        image: Image,
-        generated: bool,
-        toast: &str,
-    );
+    fn is_sounds_overlay_active(&self) -> bool { false }
+    fn set_sounds_pending_handoff(&self, pending: bool);
+    fn get_sounds_pending_handoff(&self) -> bool;
+    fn set_sounds_visual_key(&self, key: &str);
+    fn set_sounds_fullbleed(&self, title: &str, subtitle: &str, image: Image, generated: bool, toast: &str);
     fn set_sounds_framing(&self, focal_x: f32, focal_y: f32, portrait_mode: &str);
     fn clear_sounds_fullbleed(&self);
     fn set_sounds_controls_visible(&self, visible: bool);
@@ -2943,14 +2937,10 @@ macro_rules! impl_screen {
             fn on_voice_tool_undo(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_voice_tool_undo(self, f)
             }
-            fn set_sounds_fullbleed(
-                &self,
-                title: &str,
-                subtitle: &str,
-                image: Image,
-                generated: bool,
-                toast: &str,
-            ) {
+            fn set_sounds_pending_handoff(&self, pending: bool) { $m::CompanionWindow::set_sounds_pending_handoff(self, pending); }
+            fn get_sounds_pending_handoff(&self) -> bool { $m::CompanionWindow::get_sounds_pending_handoff(self) }
+            fn set_sounds_visual_key(&self, key: &str) { $m::CompanionWindow::set_sounds_visual_key(self, key.into()); }
+            fn set_sounds_fullbleed(&self, title: &str, subtitle: &str, image: Image, generated: bool, toast: &str) {
                 $m::CompanionWindow::set_sounds_fullbleed(self, true);
                 $m::CompanionWindow::set_sounds_image(self, image);
                 $m::CompanionWindow::set_sounds_subtitle(self, subtitle.into());
@@ -2964,8 +2954,10 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_sounds_portrait_mode(self, portrait_mode.into());
             }
             fn clear_sounds_fullbleed(&self) {
+                $m::CompanionWindow::set_sounds_pending_handoff(self, false);
                 $m::CompanionWindow::set_sounds_fullbleed(self, false);
                 $m::CompanionWindow::set_sounds_title(self, "".into());
+                $m::CompanionWindow::set_sounds_visual_key(self, "".into());
                 $m::CompanionWindow::set_sounds_subtitle(self, "".into());
                 $m::CompanionWindow::set_sounds_toast(self, "".into());
                 $m::CompanionWindow::set_sounds_focal_x(self, 0.5);
@@ -2975,24 +2967,12 @@ macro_rules! impl_screen {
                 $m::CompanionWindow::set_sounds_controls_visible(self, false);
                 $m::CompanionWindow::set_sounds_image(self, Image::default());
             }
-            fn set_sounds_controls_visible(&self, visible: bool) {
-                $m::CompanionWindow::set_sounds_controls_visible(self, visible)
-            }
-            fn get_sounds_controls_visible(&self) -> bool {
-                $m::CompanionWindow::get_sounds_controls_visible(self)
-            }
-            fn on_sounds_clicked(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_sounds_clicked(self, f)
-            }
-            fn on_sounds_again(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_sounds_again(self, f)
-            }
-            fn on_sounds_different(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_sounds_different(self, f)
-            }
-            fn on_sounds_stop(&self, f: impl Fn() + 'static) {
-                $m::CompanionWindow::on_sounds_stop(self, f)
-            }
+            fn set_sounds_controls_visible(&self, visible: bool) { $m::CompanionWindow::set_sounds_controls_visible(self, visible) }
+            fn get_sounds_controls_visible(&self) -> bool { $m::CompanionWindow::get_sounds_controls_visible(self) }
+            fn on_sounds_clicked(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_sounds_clicked(self, f) }
+            fn on_sounds_again(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_sounds_again(self, f) }
+            fn on_sounds_different(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_sounds_different(self, f) }
+            fn on_sounds_stop(&self, f: impl Fn() + 'static) { $m::CompanionWindow::on_sounds_stop(self, f) }
             fn on_sounds_back(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_sounds_back(self, f)
             }
@@ -3906,13 +3886,27 @@ macro_rules! impl_screen {
             }
             fn set_canvas_stage(&self, stage: &CanvasStageView) {
                 let board = &stage.board;
-                // Ringing hides clock controls and can leave Home in standby.
-                // Reveal Resume once, then let the normal idle clock take over.
-                if board.parked && !self.get_quack_board().parked {
-                    self.set_standby(false);
-                }
-                self.set_quack_canvas_active(stage.active && !board.parked);
+                if board.parked && !self.get_quack_board().parked { self.set_standby(false); }
+                let (was_active, was_wpe) = (self.get_quack_canvas_active(), self.get_quack_canvas_has_wpe_frame());
+                let active_now = stage.active && !board.parked;
+                self.set_quack_canvas_active(active_now);
                 self.set_quack_canvas_stay_on(board.stay_on);
+                if !active_now {
+                    $m::CompanionWindow::set_quack_canvas_has_wpe_frame(self, false);
+                    $m::CompanionWindow::set_quack_canvas_wpe_frame(self, Image::default());
+                    if !was_wpe && !self.get_still() && !self.get_night()
+                        && (was_active || (board.parked && !$m::CompanionWindow::get_quack_canvas_template_kind(self).is_empty()))
+                    {
+                        if board.parked {
+                            let mut cur = self.get_quack_board();
+                            cur.parked = true;
+                            cur.lang = board.lang.as_str().into();
+                            self.set_quack_board(cur);
+                            $m::CompanionWindow::set_quack_canvas_title(self, stage.title.as_str().into());
+                        }
+                        return;
+                    }
+                }
                 self.set_quack_board($m::BoardDetails {
                     lang: board.lang.as_str().into(),
                     section: board.section.as_str().into(),

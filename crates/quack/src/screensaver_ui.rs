@@ -595,18 +595,16 @@ impl ScreensaverUiState {
             .started_on_page
             .as_deref()
             .is_some_and(|start_page| start_page != page);
+        let sound_pending = screen.get_sounds_pending_handoff();
         let app_switched = settings.active_app != "photos"
-            && self
-                .started_active_app
-                .as_deref()
-                .is_some_and(|start_app| start_app != settings.active_app);
-        // Active voice conversations dock cleanly in the top Nest Hub bar and push the screensaver
-        // down instead of closing it; urgent alarms/offline and modal overlays still suppress it.
+            && !(settings.active_app == "sounds" && sound_pending)
+            && self.started_active_app.as_deref().is_some_and(|start_app| start_app != settings.active_app);
+        // Active voice conversations dock cleanly in the top bar; alarms, modals, and live media suppress saver.
         let suppressed_now = settings.focus_mode == FocusMode::Sleep
             || matches!(phase, Phase::Ringing | Phase::Offline)
             || modal_overlay_open
             || video_keeps_awake
-            || sound_playing
+            || (sound_playing && !sound_pending)
             || canvas_active;
 
         if self.active && (suppressed_now || page_switched || app_switched) {

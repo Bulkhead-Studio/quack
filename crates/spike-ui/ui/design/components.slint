@@ -1291,14 +1291,27 @@ export component Dialog inherits Rectangle {
     in property <length> content-height: 0px;
     // Viewport-centered by default; callers can still override for split surfaces.
     in property <length> centre-x: self.width / 2;
+    // Normalized enter/exit progress (0 = dismissed, 1 = resting). Defaults to 1 for direct callers.
+    in property <float> open-amt: 1.0;
+    // Live interactivity gate; callers disable immediately when closing so dismissing dialogs cannot fire actions.
+    in property <bool> interactive: self.amt >= 0.85;
+    // Optional content lift (e.g. ask -> working -> done phase change without replaying modal entrance).
+    in property <length> content-lift: 0px;
     callback answered(bool);
     callback closed();
-    background: root.scrim ? Theme.scrim : transparent;
+    property <float> amt: (root.still || Theme.is-night) ? (root.open-amt > 0.001 ? 1.0 : 0.0) : clamp(root.open-amt, 0.0, 1.0);
+    property <float> scrim-amt: clamp(self.amt / 0.82, 0.0, 1.0);
+    property <float> box-alpha: clamp(self.amt / 0.72, 0.0, 1.0);
+    property <float> start-scale: root.scrim ? 0.965 : 0.975;
+    property <length> enter-lift: root.scrim ? 14px : 10px;
+    background: root.scrim ? #000000.with-alpha(0.80 * root.scrim-amt) : transparent;
     // The question's window losing its scrim after the yes: a fade, not a jump.
     animate background { duration: (root.still || Theme.is-night) ? 0ms : 160ms; }
+    // Keep touch-blocking active across the full dismissal animation; only close when logically interactive.
     TouchArea {
+        enabled: root.open-amt > 0.001;
         clicked => {
-            if (!root.scrim) {
+            if (!root.scrim && root.interactive) {
                 root.closed();
             }
         }
@@ -1311,26 +1324,33 @@ export component Dialog inherits Rectangle {
         property <length> buttons-y: self.body-y + 32px + root.content-height
             + (root.content-height > 0 ? 24px : 0px);
         x: root.centre-x - self.width / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2
+            + round((1.0 - root.amt) * root.enter-lift / 1px) * 1px
+            + root.content-lift;
         width: root.box-width;
         height: self.buttons-y + (root.buttons ? 88px + 24px : 0px)
             + (root.left >= 0 || root.busy-bar ? 4px + 24px : 0px)
             + (root.buttons || root.left >= 0 || root.busy-bar ? 12px : 8px);
+        transform-scale: root.start-scale + (1.0 - root.start-scale) * root.amt;
+        opacity: root.box-alpha;
         border-radius: Grid.card-radius;
         background: Theme.panel;
         border-width: 1px;
         border-color: root.border;
         drop-shadow-blur: 24px;
-        drop-shadow-color: #000000a0;
+        drop-shadow-color: #000000.with-alpha(0.63 * root.box-alpha);
         TouchArea { }
         if root.closable: close-touch := TouchArea {
+            enabled: root.interactive;
             x: parent.width - 12px - 72px;
             y: 12px;
             width: 72px;
             height: 72px;
             clicked => {
-                Feedback.tap();
-                root.closed();
+                if (root.interactive) {
+                    Feedback.tap();
+                    root.closed();
+                }
             }
             Rectangle {
                 x: 12px;
@@ -1408,11 +1428,15 @@ export component Dialog inherits Rectangle {
                 vertical-alignment: center;
             }
             cancel-touch := TouchArea {
+                enabled: root.interactive;
                 accessible-role: button;
+                accessible-enabled: root.interactive;
                 accessible-label: root.cancel;
                 clicked => {
-                    Feedback.tap();
-                    root.answered(false);
+                    if (root.interactive) {
+                        Feedback.tap();
+                        root.answered(false);
+                    }
                 }
             }
         }
@@ -1447,11 +1471,15 @@ export component Dialog inherits Rectangle {
                 }
             }
             confirm-touch := TouchArea {
+                enabled: root.interactive;
                 accessible-role: button;
+                accessible-enabled: root.interactive;
                 accessible-label: root.confirm;
                 clicked => {
-                    Feedback.tap();
-                    root.answered(true);
+                    if (root.interactive) {
+                        Feedback.tap();
+                        root.answered(true);
+                    }
                 }
             }
         }

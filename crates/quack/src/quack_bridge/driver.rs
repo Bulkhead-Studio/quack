@@ -787,6 +787,22 @@ impl QuackUiDriver {
         // another pass on the next tick.
         self.projected_settings = Some(self.controller.runtime.ctx.settings.get());
         self.prepare_sound();
+        let active_sound = self.controller.runtime.ctx.sounds.active().filter(|s| s.playing);
+        let sound_has_decodable_visual = active_sound
+            .as_ref()
+            .is_some_and(|active| !active.visual_path.is_empty() && Path::new(&active.visual_path).is_file());
+        let sound_image_matches = active_sound.as_ref().is_some_and(|active| {
+            self.sound
+                .image_ref()
+                .is_some_and(|(path, img)| path == active.visual_path && img.size().width > 0)
+        });
+        let sound_awaiting_first_image = sound_has_decodable_visual
+            && !sound_image_matches
+            && !screen.is_sounds_overlay_active()
+            && self.sound.image_rx.is_some();
+        if sound_awaiting_first_image {
+            screen.set_sounds_pending_handoff(true);
+        }
         let mirror_entered = screen.get_mirror_active() && !self.last_mirror_active;
         self.project_music(screen);
         self.last_music_revision = self.controller.runtime.ctx.music.state_revision();
@@ -809,6 +825,9 @@ impl QuackUiDriver {
             self.sound.image_ref(),
             true,
         );
+        if !sound_awaiting_first_image {
+            screen.set_sounds_pending_handoff(false);
+        }
         self.project_home_if_changed(screen);
         if let Some(camera) = &self.controller.camera {
             screen.set_camera_privacy(&camera.snapshot());
@@ -822,7 +841,29 @@ impl QuackUiDriver {
         let passive_photos_exit =
             !seq_changed && self.last_active_app == "photos" && settings.active_app == "clock";
         let app_changed = seq_changed || settings.active_app != self.last_active_app;
-        if app_changed {
+        // Revalidate active sound right before routing to `sounds-library`: async voice tools
+        // can publish a new sound after the initial `prepare_sound()` check but before `settings`
+        // is read above, so never publish the library route while the first sound lacks artwork.
+        let mut defer_sounds_page_for_handoff =
+            sound_awaiting_first_image && settings.active_app == "sounds";
+        if app_changed && settings.active_app == "sounds" && !defer_sounds_page_for_handoff {
+            if let Some(live_sound) = self.controller.runtime.ctx.sounds.active().filter(|s| s.playing) {
+                let has_visual = !live_sound.visual_path.is_empty()
+                    && Path::new(&live_sound.visual_path).is_file();
+                let decoded_matches = self
+                    .sound
+                    .image_ref()
+                    .is_some_and(|(path, img)| path == live_sound.visual_path && img.size().width > 0);
+                if has_visual && !decoded_matches && !screen.is_sounds_overlay_active() {
+                    self.prepare_sound();
+                    if self.sound.image_rx.is_some() {
+                        screen.set_sounds_pending_handoff(true);
+                        defer_sounds_page_for_handoff = true;
+                    }
+                }
+            }
+        }
+        if app_changed && !defer_sounds_page_for_handoff {
             if !passive_photos_exit
                 && let Some(page) = quack_app_to_slint_page(&settings.active_app)
             {

@@ -1411,5 +1411,117 @@ mod slint_gpu_parity {
         println!(
             "GPU orientation asymmetric corner marker OK: 270->0=({cx_l2p:.1},{cy_l2p:.1}) CCW, 0->270=({cx_p2l:.1},{cy_p2l:.1}) CW"
         );
+
+        // Live GPU 2.5D horizontal card-flip parity & resting-cost check (Voice -> Sound + A -> B)
+        // in both Landscape (1280x800) and Portrait (800x1280).
+        fn solid_img(w: u32, h: u32, rgb: [u8; 3]) -> Image {
+            let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+            buf.make_mut_slice().fill(Rgba8Pixel::new(rgb[0], rgb[1], rgb[2], 255));
+            Image::from_rgba8(buf)
+        }
+        fn citrus_bg_count(buf: &SharedPixelBuffer<Rgba8Pixel>) -> usize {
+            buf.as_slice()
+                .iter()
+                .filter(|p| p.r.abs_diff(36) <= 4 && p.g.abs_diff(33) <= 4 && p.b.abs_diff(30) <= 4)
+                .count()
+        }
+        fn green_count(buf: &SharedPixelBuffer<Rgba8Pixel>) -> usize {
+            buf.as_slice()
+                .iter()
+                .filter(|p| p.g >= 150 && p.r <= 90 && p.b <= 110)
+                .count()
+        }
+
+        for (label, (w_px, h_px)) in [("landscape", (1280u32, 800u32)), ("portrait", (800u32, 1280u32))] {
+            Screen::set_still(&screen, true);
+            Screen::clear_sounds_fullbleed(&screen);
+            Screen::set_page(&screen, "home");
+            Screen::set_state(&screen, "speaking");
+            screen.window().set_size(PhysicalSize::new(w_px, h_px));
+            slint::platform::update_timers_and_animations();
+            let _ = screen.window().take_snapshot().expect("gpu voice settle");
+
+            Screen::set_still(&screen, false);
+            slint::platform::update_timers_and_animations();
+            Screen::set_sounds_visual_key(&screen, &format!("cow|{label}|v1"));
+            Screen::set_sounds_fullbleed(
+                &screen,
+                "Cow",
+                "",
+                solid_img(640, 400, [30, 200, 60]),
+                false,
+                "",
+            );
+            // Flush changed sounds-live -> 4ms kick -> sample mid-turn GPU foreshortening (~130ms).
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(std::time::Duration::from_millis(115));
+            slint::platform::update_timers_and_animations();
+            let t0 = std::time::Instant::now();
+            let mid_snap = screen.window().take_snapshot().expect("gpu mid-flip frame");
+            let max_flip_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let gpu_table_px = citrus_bg_count(&mid_snap);
+            assert!(
+                gpu_table_px > 20_000,
+                "GPU {label}: expected foreshortened card over Theme.screen-bg table during flip (table_px={gpu_table_px})"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !Screen::is_transitions_settled(&screen) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                slint::platform::update_timers_and_animations();
+            }
+            assert!(
+                Screen::is_transitions_settled(&screen),
+                "GPU {label}: card flip must settle cleanly"
+            );
+            let t_rest = std::time::Instant::now();
+            let rest_snap = screen.window().take_snapshot().expect("gpu resting sound");
+            let rest_ms = t_rest.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                green_count(&rest_snap) > 200_000,
+                "GPU {label}: settled card must render full-bleed artwork"
+            );
+
+            // Also verify Sound A -> Sound B swap flip on real Mesa GLES3 (same title, new key).
+            slint::platform::update_timers_and_animations();
+            Screen::set_sounds_fullbleed(
+                &screen,
+                "Cow",
+                "",
+                solid_img(640, 400, [40, 120, 230]),
+                false,
+                "",
+            );
+            Screen::set_sounds_visual_key(&screen, &format!("cow|{label}|v2"));
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(std::time::Duration::from_millis(95));
+            slint::platform::update_timers_and_animations();
+            let swap_snap = screen.window().take_snapshot().expect("gpu swap mid-flip");
+            let swap_table_px = citrus_bg_count(&swap_snap);
+            assert!(
+                swap_table_px > 15_000,
+                "GPU {label}: A->B swap must show foreshortened card over Theme.screen-bg table (table_px={swap_table_px})"
+            );
+            let swap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !Screen::is_transitions_settled(&screen) && std::time::Instant::now() < swap_deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                slint::platform::update_timers_and_animations();
+            }
+            assert!(
+                Screen::is_transitions_settled(&screen),
+                "GPU {label}: A->B card flip must settle cleanly"
+            );
+
+            let flip_gl_err = unsafe { (api.gl_get_error)() };
+            let flip_slint_err = SLINT_GL_ERR.swap(0, Ordering::SeqCst);
+            assert_eq!(flip_gl_err, 0, "GPU {label}: card-flip glGetError()=0x{flip_gl_err:04x}");
+            assert_eq!(flip_slint_err, 0, "GPU {label}: card-flip femtovg glGetError()=0x{flip_slint_err:04x}");
+            println!(
+                "GPU card-flip {label} OK: llvmpipe_max_flip={max_flip_ms:.1}ms llvmpipe_rest={rest_ms:.1}ms swap_table={swap_table_px}px gl_err=0"
+            );
+        }
     }
 }

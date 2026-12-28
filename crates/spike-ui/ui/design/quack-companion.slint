@@ -87,6 +87,7 @@ component QuackSplitFlapCode inherits Rectangle {
 
 export component QuackCompanionOverlay inherits Rectangle {
     in property <bool> still: Feedback.reduced-motion;
+    in property <float> open-amt: 1.0;
     in property <image> qr-image;
     in property <string> friendly-address: "";
     in property <string> status-text: "Open Quack on your iPhone on the same Wi-Fi";
@@ -106,13 +107,17 @@ export component QuackCompanionOverlay inherits Rectangle {
     property <bool> portrait: root.width < root.height;
     property <length> card-w: root.portrait ? min(680px, root.width - 64px) : 840px;
     property <length> card-h: root.portrait ? 736px : 480px;
+    property <float> amt: (root.still || Theme.is-night) ? (root.open-amt > 0.001 ? 1.0 : 0.0) : clamp(root.open-amt, 0.0, 1.0);
+    property <float> scrim-amt: clamp(self.amt / 0.82, 0.0, 1.0);
+    property <float> card-alpha: clamp(self.amt / 0.75, 0.0, 1.0);
 
     width: 100%;
     height: 100%;
-    background: Theme.scrim;
+    background: #000000.with-alpha(0.80 * root.scrim-amt);
 
     // Outside tap closes the overlay.
     TouchArea {
+        enabled: root.amt >= 0.85;
         clicked => {
             Feedback.back();
             root.show-browser-qr = false;
@@ -122,9 +127,11 @@ export component QuackCompanionOverlay inherits Rectangle {
 
     Rectangle {
         x: (parent.width - root.card-w) / 2;
-        y: (parent.height - root.card-h) / 2;
+        y: (parent.height - root.card-h) / 2 + round((1.0 - root.amt) * 18px / 1px) * 1px;
         width: root.card-w;
         height: root.card-h;
+        transform-scale: 0.97 + 0.03 * root.amt;
+        opacity: root.card-alpha;
         border-radius: Grid.card-radius;
         background: Theme.panel;
         border-width: 1px;

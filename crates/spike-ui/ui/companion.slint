@@ -45,9 +45,12 @@ import {
     QuackFlipClock, QuackMinimalClock, QuackAnalogClock, QuackClockEditorOverlay
 } from "design/quack-clocks.slint";
 import {
-    QuackSoundsOverlay, QuackAppsLauncher,
+    QuackSoundsOverlay, QuackSoundPhotoFace, QuackAppsLauncher,
     QuackSoundsLibrary, SoundPackFraming, SoundPackTile
 } from "design/quack-libraries.slint";
+import {
+    MotionMath, QuackCardFlipStage
+} from "design/quack-transitions.slint";
 export { SoundPackFraming, SoundPackTile } from "design/quack-libraries.slint";
 import {
     JobCardRow, QuackJobCard, QuackJobCornerArc, QuackJobsSheet
@@ -310,6 +313,10 @@ export component CompanionWindow inherits Window {
         let delta = root.orient-delta-deg;
         root.orient-delta-deg = 0;
         root.reset-gestures();
+        root.canvas-snapped = true;
+        root.overlays-snapped = true;
+        canvas-exit-cleanup.running = false;
+        if (!root.quack-canvas-active) { root.clear-exited-canvas-payload(); }
         if (!root.is-night && root.quack-focus-mode != "sleep" && !root.still && abs(delta) == 90) {
             orient-settle-timer.running = false;
             root.orient-snapping = true;
@@ -328,8 +335,11 @@ export component CompanionWindow inherits Window {
     // Translate the incoming shell directly; no composited fade or screenshot.
     property <bool> page-snapping: false;
     property <float> page-settle: 1.0;
+    property <string> previous-subpage: "";
+    property <bool> subpage-switching: false;
+    property <int> subpage-push-dir: 1;
     animate page-settle {
-        duration: (root.quiet-motion || root.page-snapping) ? 0ms : Motion.page-push-ms;
+        duration: (root.motion-snap || root.page-snapping) ? 0ms : Motion.page-push-ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
     }
     page-settle-timer := Timer {
@@ -339,6 +349,15 @@ export component CompanionWindow inherits Window {
             self.running = false;
             root.page-snapping = false;
             root.page-settle = 1.0;
+        }
+    }
+    subpage-cleanup-timer := Timer {
+        interval: Motion.page-push-ms + 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.subpage-switching = false;
+            root.previous-subpage = "";
         }
     }
     property <string> last-norm-page: "home";
@@ -362,16 +381,36 @@ export component CompanionWindow inherits Window {
             root.reset-gestures();
         }
         page-settle-timer.running = false;
+        subpage-cleanup-timer.running = false;
+        root.subpage-switching = false;
+        root.previous-subpage = "";
         root.page-snapping = true;
         if (!root.quiet-motion && !was-back-drag && root.norm-page != "home") {
-            root.page-settle = 0.0;
-            page-settle-timer.running = true;
+            if (previous != "home" && previous != root.norm-page && !root.sounds-live && !root.sounds-flipping) {
+                let going-back = root.norm-page == "apps"
+                    || (previous == "wake-words" && (root.norm-page == "quack-settings" || root.norm-page == "settings"))
+                    || (previous == "chat" && (root.norm-page == "quack-settings" || root.norm-page == "settings"))
+                    || (previous == "ha" && (root.norm-page == "quack-settings" || root.norm-page == "settings"))
+                    || (previous == "screen" && (root.norm-page == "quack-settings" || root.norm-page == "settings"));
+                root.previous-subpage = previous;
+                root.subpage-switching = true;
+                root.subpage-push-dir = (going-back ? -1 : 1) * (root.ui-rtl ? -1 : 1);
+                subpage-cleanup-timer.running = true;
+            }
+            if (!root.sounds-live && !root.sounds-flipping) {
+                root.page-settle = 0.0;
+                page-settle-timer.running = true;
+            } else {
+                root.page-settle = 1.0;
+                root.page-snapping = false;
+            }
         } else {
             root.page-settle = 1.0;
             root.page-snapping = false;
             // Back, swipe-up and voice share the same pop. A committed edge
             // swipe already owns its offset and timer, even after pointer-up.
-            if (root.norm-page == "home" && previous != "home" && !was-back-drag && !root.quiet-motion) {
+            if (root.norm-page == "home" && previous != "home" && !was-back-drag && !root.quiet-motion
+                && !root.sounds-live && !root.sounds-flipping) {
                 root.back-dismiss-page = previous;
                 // reset-gestures snapped the offset to zero above.
                 root.back-snapping = false;
@@ -627,8 +666,8 @@ export component CompanionWindow inherits Window {
     in-out property <bool> quack-screensaver-setup-open: false;
     property <float> quack-screensaver-setup-open-amt: root.quack-screensaver-setup-open ? 1.0 : 0.0;
     animate quack-screensaver-setup-open-amt {
-        duration: (root.quiet-motion || root.orient-snapping) ? 0ms : 220ms;
-        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+        duration: root.motion-snap ? 0ms : (root.quack-screensaver-setup-open ? Motion.modal-enter-ms : Motion.page-pop-ms);
+        easing: root.quack-screensaver-setup-open ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
     }
     in-out property <bool> quack-screensaver-show-clock: true;
     in-out property <bool> quack-screensaver-show-caption: true;
@@ -721,14 +760,14 @@ export component CompanionWindow inherits Window {
     in property <BoardDetails> quack-board;
     in property <bool> quack-canvas-stay-on: false;
     in property <bool> quack-canvas-active: false;
-    in property <string> quack-canvas-title: "";
-    in property <string> quack-canvas-subtitle: "";
-    in property <string> quack-canvas-tier: "";
-    in property <string> quack-canvas-template-kind: "";
-    in property <string> quack-canvas-prompt: "";
-    in property <string> quack-canvas-story-body: "";
-    in property <string> quack-canvas-feedback: "";
-    in property <string> quack-canvas-hint-text: "";
+    in-out property <string> quack-canvas-title: "";
+    in-out property <string> quack-canvas-subtitle: "";
+    in-out property <string> quack-canvas-tier: "";
+    in-out property <string> quack-canvas-template-kind: "";
+    in-out property <string> quack-canvas-prompt: "";
+    in-out property <string> quack-canvas-story-body: "";
+    in-out property <string> quack-canvas-feedback: "";
+    in-out property <string> quack-canvas-hint-text: "";
     in property <bool> quack-canvas-hint-shown: false;
     in property <bool> quack-canvas-has-audio: false;
     in property <bool> quack-canvas-clue-playing: false;
@@ -741,9 +780,9 @@ export component CompanionWindow inherits Window {
     in property <bool> quack-canvas-rtl: false;
     in property <bool> quack-canvas-has-wpe-frame: false;
     in property <image> quack-canvas-wpe-frame;
-    in property <image> quack-canvas-story-illustration;
-    in property <string> quack-canvas-story-scene;
-    in property <[CanvasOptionItem]> quack-canvas-options: [];
+    in-out property <image> quack-canvas-story-illustration;
+    in-out property <string> quack-canvas-story-scene;
+    in-out property <[CanvasOptionItem]> quack-canvas-options: [];
     callback quack-canvas-close();
     callback quack-canvas-save-pack();
     callback quack-canvas-interact(string, string);
@@ -826,6 +865,8 @@ export component CompanionWindow inherits Window {
     in property <bool> false-wake-shown: false;
     // Full-bleed 1280x800 Quack Voices (Sounds) overlay state.
     in property <bool> sounds-fullbleed: false;
+    in property <bool> sounds-pending-handoff: false;
+    in property <string> sounds-visual-key: "";
     in property <image> sounds-image;
     in property <string> sounds-subtitle: "";
     in property <bool> sounds-generated: false;
@@ -1260,7 +1301,12 @@ export component CompanionWindow inherits Window {
     property <bool> voice-turn-suppressed: root.state != "error" && root.voice-dismissed;
     property <bool> voice-surface-active: (root.conversation && !root.voice-error-suppressed && !root.voice-turn-suppressed) || root.live-thread-visible;
     private property <string> last-voice-phase: "listening";
-    property <bool> voice-bar-visible: !root.live-thread-visible && root.conversation && root.desk
+    property <bool> voice-bar-suppressed-by-flip: (root.sounds-flip-mode == "voice-to-sound"
+        && root.sounds-flip-t < 0.5)
+        || (root.sounds-live && !root.sounds-was-live && root.voice-reveal > 0.5)
+        || (root.sounds-pending-handoff && root.voice-reveal > 0.5);
+    property <bool> voice-bar-visible: !root.live-thread-visible && !root.voice-bar-suppressed-by-flip
+        && root.conversation && root.desk
         && !root.voice-error-suppressed && !root.voice-turn-suppressed;
     property <length> voice-bar-target-height: 112px;
     property <length> volume-hud-inset: volume-hud.inset-height;
@@ -1294,14 +1340,385 @@ export component CompanionWindow inherits Window {
     in-out property <bool> full-screen-clock-active: false;
     in-out property <bool> standby <=> root.full-screen-clock-active;
     property <bool> quiet-motion: root.night-palette || root.still;
+    property <bool> motion-snap: root.quiet-motion || root.orient-snapping || root.orient-settle < 0.999;
     changed quiet-motion => {
         if (root.quiet-motion) {
             page-settle-timer.running = false;
+            subpage-cleanup-timer.running = false;
+            root.subpage-switching = false;
+            root.previous-subpage = "";
             root.page-snapping = false;
             root.page-settle = 1.0;
             if (root.back-dismiss-page != "") { root.reset-gestures(); }
         }
     }
+    changed motion-snap => {
+        if (root.motion-snap) {
+            page-settle-timer.running = false;
+            subpage-cleanup-timer.running = false;
+            root.subpage-switching = false;
+            root.previous-subpage = "";
+            root.page-snapping = false;
+            root.page-settle = 1.0;
+            if (root.back-dismiss-page != "") { root.reset-gestures(); }
+            sounds-flip-kick.running = false;
+            sounds-flip-cleanup.running = false;
+            sounds-exit-cleanup.running = false;
+            ambient-exit-cleanup.running = false;
+            canvas-exit-cleanup.running = false;
+            ask-phase-kick.running = false;
+            root.ask-phase-snapping = false;
+            root.ask-phase-settle = 1.0;
+            root.canvas-snapped = true;
+            root.overlays-snapped = true;
+            if (!root.quack-canvas-active) { root.clear-exited-canvas-payload(); }
+            root.sounds-flip-snapping = true;
+            root.sounds-flip-mode = "";
+            root.sounds-flip-t = 1.0;
+            root.sounds-flip-snapping = false;
+            root.sounds-prev-image = @image-url("");
+            root.sounds-prev-title = "";
+            root.sounds-prev-subtitle = "";
+            root.sounds-open-snapping = true;
+            root.sounds-open-t = root.sounds-live ? 1.0 : 0.0;
+            root.sounds-open-snapping = false;
+            if (!root.sounds-live) {
+                root.sounds-cur-image = @image-url("");
+                root.sounds-cur-title = "";
+                root.sounds-cur-subtitle = "";
+                root.sounds-cur-key = "";
+            }
+            if (!root.sounds-ambient-live) {
+                root.ambient-held-title = "";
+                root.ambient-held-pose = @image-url("");
+                root.ambient-held-frame = @image-url("");
+            }
+        }
+    }
+    // ---- Sound Presentation Choreography (Voice->Sound 360ms card flip, A->B 300ms flip, 240ms exit glide) ----
+    property <bool> sounds-live: root.sounds-title != "" && root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night;
+    property <bool> sounds-ambient-live: root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night;
+    private property <string> effective-sound-key: root.sounds-visual-key != "" ? root.sounds-visual-key : root.sounds-title;
+    private property <bool> sounds-was-live: false;
+    private property <image> sounds-cur-image;
+    private property <string> sounds-cur-title: "";
+    private property <string> sounds-cur-subtitle: "";
+    private property <float> sounds-cur-focal-x: 0.5;
+    private property <float> sounds-cur-focal-y: 0.25;
+    private property <string> sounds-cur-portrait-mode: "cover";
+    private property <bool> sounds-cur-generated: false;
+    private property <bool> sounds-cur-pinned: false;
+    private property <string> sounds-cur-key: "";
+    private property <image> sounds-prev-image;
+    private property <string> sounds-prev-title: "";
+    private property <string> sounds-prev-subtitle: "";
+    private property <float> sounds-prev-focal-x: 0.5;
+    private property <float> sounds-prev-focal-y: 0.25;
+    private property <bool> sounds-prev-pinned: false;
+    private property <string> sounds-flip-mode: "";
+    private property <string> sounds-flip-voice-phase: "speaking";
+    private property <bool> sounds-flip-snapping: false;
+    property <float> sounds-flip-t: 1.0;
+    animate sounds-flip-t {
+        duration: (root.motion-snap || root.sounds-flip-snapping) ? 0ms
+            : (root.sounds-flip-mode == "voice-to-sound" ? Motion.sound-flip-ms : Motion.sound-swap-ms);
+        easing: linear;
+    }
+    sounds-flip-kick := Timer {
+        interval: 4ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.sounds-flip-snapping = false;
+            root.sounds-flip-t = 1.0;
+            sounds-flip-cleanup.interval = (root.sounds-flip-mode == "voice-to-sound"
+                ? Motion.sound-flip-ms : Motion.sound-swap-ms) + 20ms;
+            sounds-flip-cleanup.running = false;
+            sounds-flip-cleanup.running = true;
+        }
+    }
+    sounds-flip-cleanup := Timer {
+        interval: Motion.sound-flip-ms + 20ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.sounds-flip-mode = "";
+            root.sounds-prev-image = @image-url("");
+            root.sounds-prev-title = "";
+            root.sounds-prev-subtitle = "";
+        }
+    }
+    private property <bool> sounds-open-snapping: false;
+    property <float> sounds-open-t: 0.0;
+    animate sounds-open-t {
+        duration: (root.motion-snap || root.sounds-open-snapping) ? 0ms : Motion.sound-exit-ms;
+        easing: root.sounds-live ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.42, 0.0, 0.58, 1.0);
+    }
+    sounds-exit-cleanup := Timer {
+        interval: Motion.sound-exit-ms + 24ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (!root.sounds-live) {
+                root.sounds-cur-image = @image-url("");
+                root.sounds-cur-title = "";
+                root.sounds-cur-subtitle = "";
+                root.sounds-cur-key = "";
+            }
+        }
+    }
+    property <bool> sounds-flipping: !root.motion-snap && root.sounds-flip-mode != "" && root.sounds-flip-t < 0.999;
+    property <bool> sounds-stage-mounted: root.sounds-live || root.sounds-flipping || root.sounds-open-t > 0.001;
+    function latch-current-sound() {
+        root.sounds-cur-image = root.sounds-image;
+        root.sounds-cur-title = root.sounds-title;
+        root.sounds-cur-subtitle = root.sounds-subtitle;
+        root.sounds-cur-focal-x = root.sounds-focal-x;
+        root.sounds-cur-focal-y = root.sounds-focal-y;
+        root.sounds-cur-portrait-mode = root.sounds-portrait-mode;
+        root.sounds-cur-generated = root.sounds-generated;
+        root.sounds-cur-pinned = root.sounds-pinned;
+        root.sounds-cur-key = root.effective-sound-key;
+    }
+    function sync-sound-stage() {
+        if (root.sounds-live) {
+            sounds-exit-cleanup.running = false;
+            if (!root.sounds-was-live) {
+                let from-voice = root.voice-reveal > 0.5;
+                root.sounds-was-live = true;
+                root.latch-current-sound();
+                if (!root.motion-snap && from-voice) {
+                    sounds-flip-kick.running = false;
+                    sounds-flip-cleanup.running = false;
+                    root.sounds-flip-mode = "voice-to-sound";
+                    root.sounds-flip-voice-phase = root.last-voice-phase;
+                    root.sounds-open-snapping = true;
+                    root.sounds-open-t = 1.0;
+                    root.sounds-open-snapping = false;
+                    root.sounds-flip-snapping = true;
+                    root.sounds-flip-t = 0.0;
+                    sounds-flip-kick.running = true;
+                } else if (!root.motion-snap) {
+                    root.sounds-flip-mode = "";
+                    root.sounds-flip-t = 1.0;
+                    root.sounds-open-snapping = false;
+                    root.sounds-open-t = 1.0;
+                } else {
+                    root.sounds-flip-mode = "";
+                    root.sounds-flip-t = 1.0;
+                    root.sounds-open-snapping = true;
+                    root.sounds-open-t = 1.0;
+                    root.sounds-open-snapping = false;
+                }
+            } else if (root.effective-sound-key != "" && root.effective-sound-key != root.sounds-cur-key) {
+                if (!root.motion-snap && root.sounds-cur-image.width > 0 && root.sounds-cur-title != "") {
+                    if (root.sounds-flip-mode != "" && root.sounds-flip-t < 0.5) {
+                        // A new request before midpoint replaces the incoming payload cleanly.
+                        root.latch-current-sound();
+                    } else {
+                        sounds-flip-kick.running = false;
+                        sounds-flip-cleanup.running = false;
+                        root.sounds-prev-image = root.sounds-cur-image;
+                        root.sounds-prev-title = root.sounds-cur-title;
+                        root.sounds-prev-subtitle = root.sounds-cur-subtitle;
+                        root.sounds-prev-focal-x = root.sounds-cur-focal-x;
+                        root.sounds-prev-focal-y = root.sounds-cur-focal-y;
+                        root.sounds-prev-pinned = root.sounds-cur-pinned;
+                        root.latch-current-sound();
+                        root.sounds-flip-mode = "sound-to-sound";
+                        root.sounds-flip-snapping = true;
+                        root.sounds-flip-t = 0.0;
+                        sounds-flip-kick.running = true;
+                    }
+                } else {
+                    root.latch-current-sound();
+                }
+            } else {
+                root.latch-current-sound();
+            }
+        } else if (root.sounds-was-live) {
+            root.sounds-was-live = false;
+            sounds-flip-kick.running = false;
+            sounds-flip-cleanup.running = false;
+            root.sounds-flip-snapping = true;
+            root.sounds-flip-mode = "";
+            root.sounds-flip-t = 1.0;
+            root.sounds-flip-snapping = false;
+            root.sounds-prev-image = @image-url("");
+            root.sounds-prev-title = "";
+            root.sounds-prev-subtitle = "";
+            if (!root.motion-snap) {
+                root.sounds-open-snapping = false;
+                root.sounds-open-t = 0.0;
+                sounds-exit-cleanup.running = false;
+                sounds-exit-cleanup.running = true;
+            } else {
+                root.sounds-open-snapping = true;
+                root.sounds-open-t = 0.0;
+                root.sounds-open-snapping = false;
+                root.sounds-cur-image = @image-url("");
+                root.sounds-cur-title = "";
+                root.sounds-cur-subtitle = "";
+                root.sounds-cur-key = "";
+            }
+        }
+    }
+    changed sounds-live => { root.sync-sound-stage(); }
+    changed sounds-visual-key => {
+        if (root.sounds-live) { root.sync-sound-stage(); }
+    }
+    changed sounds-title => {
+        root.sounds-controls-visible = false;
+        if (root.sounds-title != "") {
+            root.jobs-sheet-open = false;
+        }
+        if (root.sounds-live && root.sounds-visual-key == "") { root.sync-sound-stage(); }
+    }
+    changed sounds-pinned => {
+        if (root.sounds-live) { root.sounds-cur-pinned = root.sounds-pinned; }
+    }
+    // Latched non-fullbleed ambient sound snapshot for smooth exit glide (freed once closed).
+    private property <string> ambient-held-title: "";
+    private property <color> ambient-held-bg: Theme.screen-bg;
+    private property <image> ambient-held-pose;
+    private property <image> ambient-held-frame;
+    ambient-exit-cleanup := Timer {
+        interval: Motion.page-pop-ms + 24ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (!root.sounds-ambient-live) {
+                root.ambient-held-title = "";
+                root.ambient-held-pose = @image-url("");
+                root.ambient-held-frame = @image-url("");
+            }
+        }
+    }
+    changed sounds-ambient-live => {
+        root.overlays-snapped = false;
+        if (root.sounds-ambient-live) {
+            ambient-exit-cleanup.running = false;
+            root.ambient-held-title = root.sounds-title;
+            root.ambient-held-bg = root.sounds-background;
+            root.ambient-held-pose = root.sounds-pose;
+            root.ambient-held-frame = root.sounds-frame;
+        } else if (root.motion-snap) {
+            ambient-exit-cleanup.running = false;
+            root.ambient-held-title = "";
+            root.ambient-held-pose = @image-url("");
+            root.ambient-held-frame = @image-url("");
+        } else {
+            ambient-exit-cleanup.running = false;
+            ambient-exit-cleanup.running = true;
+        }
+    }
+    // Latched dialog kind + floating pill copy so exit animations preserve their last label cleanly.
+    private property <string> held-dialog-kind: "";
+    changed dialog => {
+        if (root.dialog != "") { root.held-dialog-kind = root.dialog; }
+    }
+    private property <string> held-timer-glance-text: "";
+    private property <bool> held-timer-glance-urgent: false;
+    changed active-timer-glance-text => {
+        if (root.active-timer-glance-text != "") {
+            root.held-timer-glance-text = root.active-timer-glance-text;
+            root.held-timer-glance-urgent = root.active-timer-glance-urgent;
+        }
+    }
+    private property <string> held-voice-tool-text: "";
+    private property <bool> held-voice-tool-ok: true;
+    private property <bool> held-voice-tool-undo: false;
+    changed voice-tool-text => {
+        root.receipt-hidden = false;
+        if (root.voice-tool-text != "") {
+            root.held-voice-tool-text = root.voice-tool-text;
+            root.held-voice-tool-ok = root.voice-tool-ok;
+            root.held-voice-tool-undo = root.voice-tool-undo-shown;
+        }
+    }
+    private property <string> held-pack-ready-message: "";
+    changed pack-ready-message => {
+        if (root.pack-ready-message != "") { root.held-pack-ready-message = root.pack-ready-message; }
+    }
+    private property <string> held-sounds-toast: "";
+    changed sounds-toast => {
+        if (root.sounds-toast != "") { root.held-sounds-toast = root.sounds-toast; }
+    }
+    private property <string> held-now-playing-text: "";
+    private property <bool> held-now-playing-yt: false;
+    changed now-playing-mini-pill-visible => {
+        if (root.now-playing-mini-pill-visible) {
+            root.held-now-playing-text = root.now-playing-mini-pill-text;
+            root.held-now-playing-yt = root.youtube-receiver-active && !root.music-playing;
+        }
+    }
+    private property <bool> canvas-from-voice: false;
+    private property <bool> canvas-was-wpe: false;
+    private property <bool> canvas-snapped: false;
+    private property <bool> overlays-snapped: false;
+    function clear-exited-canvas-payload() {
+        // Never erase payload while Canvas remains logically active (e.g. preempted by ringing/Night).
+        if (root.quack-canvas-active) {
+            return;
+        }
+        if (!root.quack-board.parked) {
+            root.quack-canvas-title = "";
+        }
+        root.quack-canvas-subtitle = "";
+        root.quack-canvas-tier = "";
+        root.quack-canvas-template-kind = "";
+        root.quack-canvas-prompt = "";
+        root.quack-canvas-story-body = "";
+        root.quack-canvas-feedback = "";
+        root.quack-canvas-hint-text = "";
+        root.quack-canvas-story-illustration = @image-url("");
+        root.quack-canvas-story-scene = "";
+        root.quack-canvas-options = [];
+    }
+    canvas-exit-cleanup := Timer {
+        interval: Motion.canvas-exit-ms + 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (!root.quack-canvas-active) {
+                root.clear-exited-canvas-payload();
+            }
+        }
+    }
+    changed quack-canvas-active => {
+        if (!root.quack-canvas-active && root.canvas-eff-t <= 0.001) {
+            canvas-exit-cleanup.running = false;
+            root.clear-exited-canvas-payload();
+        }
+    }
+    changed quack-canvas-has-wpe-frame => {
+        if (root.showing-canvas && root.quack-canvas-has-wpe-frame) {
+            root.canvas-was-wpe = true;
+        }
+    }
+    changed showing-canvas => {
+        root.canvas-snapped = false;
+        if (root.showing-canvas) {
+            canvas-exit-cleanup.running = false;
+            root.canvas-from-voice = root.voice-reveal > 0.5;
+            root.canvas-was-wpe = root.quack-canvas-has-wpe-frame;
+        } else if (!root.quack-canvas-active) {
+            if (root.motion-snap || root.canvas-was-wpe) {
+                canvas-exit-cleanup.running = false;
+                root.clear-exited-canvas-payload();
+            } else {
+                canvas-exit-cleanup.running = false;
+                canvas-exit-cleanup.running = true;
+            }
+        } else {
+            canvas-exit-cleanup.running = false;
+        }
+    }
+    changed wake-enroll-open-cond => { root.overlays-snapped = false; }
+    changed presence-setup-open-cond => { root.overlays-snapped = false; }
+    changed companion-open-cond => { root.overlays-snapped = false; }
+    changed jobs-sheet-open-cond => { root.overlays-snapped = false; }
+    changed quack-screensaver-setup-open => { root.overlays-snapped = false; }
     property <bool> sleep-clock: root.quack-focus-mode == "sleep";
     // Photos can cover any page. Keep post-turn receipts above the photo
     // instead of sending them to the obscured Home tile.
@@ -1312,15 +1729,22 @@ export component CompanionWindow inherits Window {
     changed home-voice-surface => { root.voice-thread-open = false; }
     changed full-screen-clock-active => { root.voice-thread-open = false; }
     out property <bool> home-receipt-surface: root.home-voice-surface && !root.standby && !root.quack-screensaver-active;
-    property <bool> auto-full-voice: root.home-voice-surface && root.conversation && root.desk
+    private property <bool> voice-handoff-latched: false;
+    changed sounds-pending-handoff => {
+        root.voice-handoff-latched = root.sounds-pending-handoff && root.voice-reveal > 0.5;
+    }
+    property <bool> auto-full-voice: root.home-voice-surface
+        && (root.conversation || (root.sounds-pending-handoff && root.voice-handoff-latched)) && root.desk
         && root.state != "error" && !root.voice-turn-suppressed
         && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup) && !root.wake-enroll-open;
     property <bool> full-voice: root.live-thread-visible;
     property <float> voice-reveal: root.full-voice ? 1 : 0;
-    animate voice-reveal { duration: root.quiet-motion ? 0ms : Motion.page-push-ms; easing: ease-out; }
+    animate voice-reveal {
+        duration: root.motion-snap ? 0ms : (root.full-voice ? Motion.page-push-ms : Motion.page-pop-ms);
+        easing: root.full-voice ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
     property <bool> show-home-receipt: !root.receipt-hidden && !root.voice-turn-suppressed && root.voice-tool-text != "" && !root.conversation;
     in-out property <bool> receipt-hidden: false;
-    changed voice-tool-text => { root.receipt-hidden = false; }
     Timer {
         running: root.show-home-receipt && root.home-receipt-surface && !root.conversation;
         interval: 6s;
@@ -1484,12 +1908,6 @@ export component CompanionWindow inherits Window {
             root.clock-controls-seconds = 0;
         }
     }
-    changed sounds-title => {
-        root.sounds-controls-visible = false;
-        if (root.sounds-title != "") {
-            root.jobs-sheet-open = false;
-        }
-    }
     // The desk page drawn under the mirrored screen is the one it opened over: the home steps
     // back as it was while the mirror comes in (and comes forward as it is), not an empty desk.
     property <string> page-under: "home";
@@ -1585,10 +2003,27 @@ export component CompanionWindow inherits Window {
     // Slint can update conditional children before changed norm-page runs.
     // Preserve the same page instance (and scroll position) across that pass.
     property <string> outgoing-page: root.back-dismiss-page != "" ? root.back-dismiss-page
+        : root.subpage-switching ? root.previous-subpage
         : root.norm-page == "home" && !root.quiet-motion && root.last-norm-page != "home"
             ? root.last-norm-page : "";
     pure function subscreen-mounted(id: string) -> bool {
         return root.desk && (root.norm-page == id || root.outgoing-page == id);
+    }
+    // Zero-seam adjacent viewport push for subpage <-> subpage transitions (leaves Home entry/pop untouched).
+    pure function subscreen-offset(id: string) -> length {
+        if (root.subpage-switching) {
+            let is-incoming = root.norm-page == id || (id == "quack-settings" && root.norm-page == "settings");
+            let is-outgoing = root.previous-subpage == id || (id == "quack-settings" && root.previous-subpage == "settings");
+            if (is-incoming || is-outgoing) {
+                let fwd = root.subpage-push-dir >= 0;
+                let seam = round(root.width * (fwd ? (1.0 - root.page-settle) : root.page-settle) / 1px) * 1px;
+                if (is-incoming) {
+                    return fwd ? seam : (seam - root.width);
+                }
+                return fwd ? (seam - root.width) : seam;
+            }
+        }
+        return root.subscreen-x;
     }
     out property <string> qa-back-dismiss-page: root.back-dismiss-page;
     out property <length> qa-subscreen-x: root.subscreen-x;
@@ -1628,9 +2063,39 @@ export component CompanionWindow inherits Window {
         && (root.ha-configured ? home-view.home-share >= 0.999 : home-view.home-share <= 0.001)
         && (root.quiet-motion || root.norm-page == root.last-norm-page)
         && root.page-settle >= 0.999 && !page-settle-timer.running
+        && !root.subpage-switching && root.previous-subpage == "" && !subpage-cleanup-timer.running
         && root.orient-settle >= 0.999 && !orient-settle-timer.running
         && !back-dismiss-timer.running && !root.revealing-home
         && screensaver-overlay.qa-screensaver-settled
+        && root.sounds-flip-mode == "" && root.sounds-flip-t >= 0.999
+        && !sounds-flip-kick.running && !sounds-flip-cleanup.running
+        && (root.sounds-live ? root.sounds-open-t >= 0.999 : root.sounds-open-t <= 0.001)
+        && !sounds-exit-cleanup.running
+        && MotionMath.settled(root.sounds-ambient-live, root.sounds-ambient-eff)
+        && !ambient-exit-cleanup.running
+        && MotionMath.settled(root.quack-screensaver-setup-open, root.screensaver-setup-eff)
+        && MotionMath.settled(root.showing-canvas, root.canvas-eff-t)
+        && !canvas-exit-cleanup.running
+        && MotionMath.settled(root.wake-enroll-open-cond, root.wake-enroll-eff)
+        && MotionMath.settled(root.presence-setup-open-cond, root.presence-setup-eff)
+        && MotionMath.settled(root.companion-open-cond, root.companion-eff)
+        && MotionMath.settled(root.jobs-sheet-open-cond, root.jobs-sheet-eff)
+        && clock-editor.qa-settled
+        && MotionMath.settled(root.desk-dialog-open-cond, root.desk-dialog-t)
+        && MotionMath.settled(root.done-popup-open-cond, root.done-popup-t)
+        && MotionMath.settled(root.ha-result-open-cond, root.ha-result-t)
+        && MotionMath.settled(root.ha-popup-open-cond, root.ha-popup-t)
+        && MotionMath.settled(root.ask-dialog-open-cond, root.ask-dialog-t)
+        && !ask-phase-kick.running && root.ask-phase-settle >= 0.999
+        && MotionMath.settled(root.restart-dialog-open-cond, root.restart-dialog-t)
+        && MotionMath.settled(root.mic-hud-shown, root.mic-hud-t)
+        && MotionMath.settled(root.timer-glance-visible, root.timer-glance-t)
+        && MotionMath.settled(root.floating-voice-tool-visible, root.voice-tool-t)
+        && MotionMath.settled(root.now-playing-mini-pill-visible, root.now-playing-t)
+        && MotionMath.settled(root.pack-ready-message != "", root.pack-ready-t)
+        && MotionMath.settled(root.sounds-toast-open-cond, root.sounds-toast-t)
+        && MotionMath.settled(root.companion-banner-open-cond, root.companion-banner-t)
+        && MotionMath.settled(root.done-card-open-cond, root.done-card-t)
         && (home-view.standby ? home-view.expanded >= 0.999 : home-view.expanded <= 0.001);
     property <bool> timer-glance-page-allowed: root.quack-screensaver-active
         || root.norm-page == "home"
@@ -2031,6 +2496,170 @@ export component CompanionWindow inherits Window {
         } else {
             root.reset-gestures();
         }
+    }
+
+    // ---- Lightweight scalar transition progress (zero extra Slint sub-components / VTables) ----
+    property <bool> wake-enroll-open-cond: root.wake-enroll-open && !root.ringing && !root.starting;
+    property <bool> presence-setup-open-cond: root.quack-presence-setup-open && root.desk && !root.is-night;
+    property <bool> companion-open-cond: root.quack-companion-open && root.desk && !root.is-night;
+    property <bool> jobs-sheet-open-cond: root.jobs-sheet-open && root.desk && !root.is-night && root.sounds-title == "";
+    property <bool> desk-dialog-open-cond: root.dialog != "" && root.desk && !root.is-night;
+    property <bool> done-popup-open-cond: root.done-shown && root.done-popup && !root.done-from-ask && !root.starting;
+    property <bool> ha-result-open-cond: !root.ha-busy && root.ha-line != "" && root.desk && root.desk-page == "ha" && !root.is-night;
+    property <bool> ha-popup-open-cond: root.ha-popup && root.desk && root.desk-page == "ha" && !root.is-night;
+    property <bool> ask-dialog-open-cond: (root.ask-shown || root.ask-done) && !root.starting;
+    property <bool> restart-dialog-open-cond: root.restart-confirmation-open && !root.restart-confirmation-blocked;
+    property <bool> sounds-toast-open-cond: root.sounds-fullbleed && root.sounds-title != "" && root.sounds-toast != "" && root.desk && !root.is-night;
+    property <bool> companion-banner-open-cond: root.quack-companion-pending-open && !root.quack-companion-open && root.quack-focus-mode != "sleep"
+        && root.desk && !root.is-night;
+    property <bool> done-card-open-cond: root.done-shown && !root.done-popup && !root.night-home && !root.starting && !root.ringing
+        && (CasaBridge.visible || root.mirror-t > 0.001 || root.conversation);
+    property <bool> done-card-from-bottom: (CasaBridge.visible || (root.mirror-t > 0.999 && !root.mirror-sides)) && root.conversation;
+
+    property <float> canvas-t: root.showing-canvas ? 1.0 : 0.0;
+    animate canvas-t {
+        duration: (root.motion-snap || (!root.showing-canvas && root.canvas-was-wpe)) ? 0ms
+            : (root.showing-canvas ? (root.canvas-from-voice ? 300ms : 260ms) : Motion.canvas-exit-ms);
+        easing: root.showing-canvas ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <bool> canvas-snap-now: root.motion-snap || root.canvas-snapped || (!root.showing-canvas && root.canvas-was-wpe);
+    property <float> canvas-eff-t: MotionMath.snap-t(root.showing-canvas, root.canvas-t, root.canvas-snap-now);
+    property <bool> canvas-mounted: MotionMath.mounted(root.showing-canvas, root.canvas-t, root.canvas-snap-now);
+    property <float> sounds-ambient-t: root.sounds-ambient-live ? 1.0 : 0.0;
+    animate sounds-ambient-t {
+        duration: root.motion-snap ? 0ms : (root.sounds-ambient-live ? 240ms : Motion.page-pop-ms);
+        easing: root.sounds-ambient-live ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> sounds-ambient-eff: MotionMath.snap-t(root.sounds-ambient-live, root.sounds-ambient-t, root.overlay-snap-now);
+    property <bool> sounds-ambient-mounted: MotionMath.mounted(root.sounds-ambient-live, root.sounds-ambient-t, root.overlay-snap-now);
+    property <bool> overlay-snap-now: root.motion-snap || root.overlays-snapped;
+    property <float> wake-enroll-t: root.wake-enroll-open-cond ? 1.0 : 0.0;
+    animate wake-enroll-t {
+        duration: root.motion-snap ? 0ms : (root.wake-enroll-open-cond ? Motion.modal-enter-ms : Motion.page-pop-ms);
+        easing: root.wake-enroll-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> wake-enroll-eff: MotionMath.snap-t(root.wake-enroll-open-cond, root.wake-enroll-t, root.overlay-snap-now);
+    property <bool> wake-enroll-mounted: MotionMath.mounted(root.wake-enroll-open-cond, root.wake-enroll-t, root.overlay-snap-now);
+    property <float> presence-setup-t: root.presence-setup-open-cond ? 1.0 : 0.0;
+    animate presence-setup-t {
+        duration: root.motion-snap ? 0ms : (root.presence-setup-open-cond ? Motion.modal-enter-ms : Motion.page-pop-ms);
+        easing: root.presence-setup-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> presence-setup-eff: MotionMath.snap-t(root.presence-setup-open-cond, root.presence-setup-t, root.overlay-snap-now);
+    property <bool> presence-setup-mounted: MotionMath.mounted(root.presence-setup-open-cond, root.presence-setup-t, root.overlay-snap-now);
+    property <float> companion-t: root.companion-open-cond ? 1.0 : 0.0;
+    animate companion-t {
+        duration: root.motion-snap ? 0ms : (root.companion-open-cond ? Motion.modal-enter-ms : Motion.page-pop-ms);
+        easing: root.companion-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> companion-eff: MotionMath.snap-t(root.companion-open-cond, root.companion-t, root.overlay-snap-now);
+    property <bool> companion-mounted: MotionMath.mounted(root.companion-open-cond, root.companion-t, root.overlay-snap-now);
+    property <float> jobs-sheet-t: root.jobs-sheet-open-cond ? 1.0 : 0.0;
+    animate jobs-sheet-t {
+        duration: root.motion-snap ? 0ms : (root.jobs-sheet-open-cond ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.jobs-sheet-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> jobs-sheet-eff: MotionMath.snap-t(root.jobs-sheet-open-cond, root.jobs-sheet-t, root.overlay-snap-now);
+    property <bool> jobs-sheet-mounted: MotionMath.mounted(root.jobs-sheet-open-cond, root.jobs-sheet-t, root.overlay-snap-now);
+    property <float> screensaver-setup-eff: MotionMath.snap-t(root.quack-screensaver-setup-open, root.quack-screensaver-setup-open-amt, root.overlay-snap-now);
+    property <bool> screensaver-setup-mounted: root.desk && MotionMath.mounted(root.quack-screensaver-setup-open, root.quack-screensaver-setup-open-amt, root.overlay-snap-now);
+    property <float> desk-dialog-t: root.desk-dialog-open-cond ? 1.0 : 0.0;
+    animate desk-dialog-t {
+        duration: root.motion-snap ? 0ms : (root.desk-dialog-open-cond ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.desk-dialog-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> done-popup-t: root.done-popup-open-cond ? 1.0 : 0.0;
+    animate done-popup-t {
+        duration: root.motion-snap ? 0ms : Motion.modal-exit-ms;
+        easing: root.done-popup-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> ha-result-t: root.ha-result-open-cond ? 1.0 : 0.0;
+    animate ha-result-t {
+        duration: root.motion-snap ? 0ms : (root.ha-result-open-cond ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.ha-result-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> ha-popup-t: root.ha-popup-open-cond ? 1.0 : 0.0;
+    animate ha-popup-t {
+        duration: root.motion-snap ? 0ms : (root.ha-popup-open-cond ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.ha-popup-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> ask-dialog-t: root.ask-dialog-open-cond ? 1.0 : 0.0;
+    animate ask-dialog-t {
+        duration: root.motion-snap ? 0ms : (root.ask-dialog-open-cond ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.ask-dialog-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <string> ask-phase: root.ask-done ? "done" : root.ask-working ? "working" : root.ask-shown ? "ask" : "";
+    property <bool> ask-phase-snapping: false;
+    property <float> ask-phase-settle: 1.0;
+    animate ask-phase-settle {
+        duration: (root.motion-snap || root.ask-phase-snapping) ? 0ms : Motion.modal-exit-ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    ask-phase-kick := Timer {
+        interval: 8ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.ask-phase-snapping = false;
+            root.ask-phase-settle = 1.0;
+        }
+    }
+    changed ask-phase => {
+        if (!root.motion-snap && root.ask-dialog-t >= 0.85 && root.ask-phase != "") {
+            ask-phase-kick.running = false;
+            root.ask-phase-snapping = true;
+            root.ask-phase-settle = 0.0;
+            ask-phase-kick.running = true;
+        } else {
+            ask-phase-kick.running = false;
+            root.ask-phase-snapping = false;
+            root.ask-phase-settle = 1.0;
+        }
+    }
+    property <float> restart-dialog-t: root.restart-dialog-open-cond ? 1.0 : 0.0;
+    animate restart-dialog-t {
+        duration: root.motion-snap ? 0ms : (root.restart-dialog-open-cond ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.restart-dialog-open-cond ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> mic-hud-t: root.mic-hud-shown ? 1.0 : 0.0;
+    animate mic-hud-t {
+        duration: root.motion-snap ? 0ms : Motion.modal-exit-ms;
+        easing: root.mic-hud-shown ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> timer-glance-t: root.timer-glance-visible ? 1.0 : 0.0;
+    animate timer-glance-t {
+        duration: root.motion-snap ? 0ms : (root.timer-glance-visible ? Motion.pill-enter-ms : Motion.pill-exit-ms);
+        easing: linear;
+    }
+    property <float> voice-tool-t: root.floating-voice-tool-visible ? 1.0 : 0.0;
+    animate voice-tool-t {
+        duration: root.motion-snap ? 0ms : (root.floating-voice-tool-visible ? Motion.pill-enter-ms : Motion.pill-exit-ms);
+        easing: linear;
+    }
+    property <float> now-playing-t: root.now-playing-mini-pill-visible ? 1.0 : 0.0;
+    animate now-playing-t {
+        duration: root.motion-snap ? 0ms : (root.now-playing-mini-pill-visible ? Motion.pill-enter-ms : Motion.pill-exit-ms);
+        easing: linear;
+    }
+    property <float> pack-ready-t: root.pack-ready-message != "" ? 1.0 : 0.0;
+    animate pack-ready-t {
+        duration: root.motion-snap ? 0ms : (root.pack-ready-message != "" ? Motion.pill-enter-ms : Motion.pill-exit-ms);
+        easing: linear;
+    }
+    property <float> sounds-toast-t: root.sounds-toast-open-cond ? 1.0 : 0.0;
+    animate sounds-toast-t {
+        duration: root.motion-snap ? 0ms : (root.sounds-toast-open-cond ? Motion.pill-enter-ms : Motion.pill-exit-ms);
+        easing: linear;
+    }
+    property <float> companion-banner-t: root.companion-banner-open-cond ? 1.0 : 0.0;
+    animate companion-banner-t {
+        duration: root.motion-snap ? 0ms : (root.companion-banner-open-cond ? Motion.modal-enter-ms : Motion.pill-exit-ms);
+        easing: linear;
+    }
+    property <float> done-card-t: root.done-card-open-cond ? 1.0 : 0.0;
+    animate done-card-t {
+        duration: root.motion-snap ? 0ms : (root.done-card-open-cond ? Motion.modal-enter-ms : Motion.pill-exit-ms);
+        easing: linear;
     }
 
     // This opaque transform contains every native page and overlay during rotation.
@@ -2683,7 +3312,7 @@ export component CompanionWindow inherits Window {
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "apps";
         property <bool> dismissing: root.desk && root.outgoing-page == "apps";
-        x: self.visible ? root.subscreen-x : 0px;
+        x: self.visible ? root.subscreen-offset("apps") : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
@@ -2715,7 +3344,7 @@ export component CompanionWindow inherits Window {
     }
 
     if root.subscreen-mounted("cameras"): QuackCamerasApp {
-        x: root.subscreen-x;
+        x: root.subscreen-offset("cameras");
         clock: root.display-clock;
         rtl: root.ui-rtl;
         width: parent.width;
@@ -2725,7 +3354,7 @@ export component CompanionWindow inherits Window {
         cameras: root.camera-wall-choices;
         presets: root.camera-wall-presets;
         constant-monitor: root.camera-wall-monitor;
-        still: root.quiet-motion;
+        still: root.motion-snap;
         back => { root.camera-action("back", 0, ""); }
         set-layout(n) => { root.camera-action("layout", n, ""); }
         select-camera(n, id) => { root.camera-action("select", n, id); }
@@ -2746,7 +3375,7 @@ export component CompanionWindow inherits Window {
         property <bool> active: root.desk && root.norm-page == "sounds-library";
         property <bool> dismissing: root.desk && root.outgoing-page == "sounds-library";
         property <length> scroll-y: 0px;
-        x: self.visible ? root.subscreen-x : 0px;
+        x: self.visible ? root.subscreen-offset("sounds-library") : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
@@ -2813,7 +3442,7 @@ export component CompanionWindow inherits Window {
     mint-home-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "home-app";
         property <bool> dismissing: root.desk && root.outgoing-page == "home-app";
-        x: self.visible ? root.subscreen-x : 0px;
+        x: self.visible ? root.subscreen-offset("home-app") : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
@@ -2823,7 +3452,7 @@ export component CompanionWindow inherits Window {
         QuackMintHomeApp {
             clock: root.display-clock;
             scene-undo-receipt: root.home-scene-undo-receipt;
-            undo-scene(receipt) => { root.home-scene-undo(receipt); }
+            undo-scene(receipt) => { if (mint-home-page.active) { root.home-scene-undo(receipt); } }
             mount-device-tiles: mint-home-page.active || mint-home-page.visible;
             devices: root.home-tiles;
             scenes: root.home-scenes;
@@ -2838,18 +3467,18 @@ export component CompanionWindow inherits Window {
             sheet-hvac-modes: root.home-sheet-hvac-modes;
             sheet-fan-modes: root.home-sheet-fan-modes;
             sheet-swing-modes: root.home-sheet-swing-modes;
-            still: root.quiet-motion || !mint-home-page.active;
-            device-toggled(id) => { root.home-tile-toggled(id); }
-            device-level-changed(id, level) => { root.home-level-changed(id, level); }
-            device-sheet-opened(id) => { root.home-sheet-opened(id); }
+            still: root.motion-snap || !mint-home-page.active;
+            device-toggled(id) => { if (mint-home-page.active) { root.home-tile-toggled(id); } }
+            device-level-changed(id, level) => { if (mint-home-page.active) { root.home-level-changed(id, level); } }
+            device-sheet-opened(id) => { if (mint-home-page.active) { root.home-sheet-opened(id); } }
             device-sheet-closed => { root.home-sheet-closed(); }
-            device-command(id, action, arg) => { root.home-device-command(id, action, arg); }
-            scene-activated(id) => { root.home-scene-clicked(id); }
-            room-selected(room) => { root.home-room-selected(); }
-            guest-mode-toggled(allow) => { root.home-guest-changed(allow); }
-            retry-clicked => { root.home-retry(); }
-            reauth-clicked => { root.page = "ha"; }
-            back => { root.move-shell(-1); }
+            device-command(id, action, arg) => { if (mint-home-page.active) { root.home-device-command(id, action, arg); } }
+            scene-activated(id) => { if (mint-home-page.active) { root.home-scene-clicked(id); } }
+            room-selected(room) => { if (mint-home-page.active) { root.home-room-selected(); } }
+            guest-mode-toggled(allow) => { if (mint-home-page.active) { root.home-guest-changed(allow); } }
+            retry-clicked => { if (mint-home-page.active) { root.home-retry(); } }
+            reauth-clicked => { if (mint-home-page.active) { root.page = "ha"; } }
+            back => { if (mint-home-page.active) { root.move-shell(-1); } }
         }
     }
 
@@ -2857,7 +3486,7 @@ export component CompanionWindow inherits Window {
     youtube-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "youtube";
         property <bool> dismissing: root.desk && root.outgoing-page == "youtube";
-        x: self.visible ? root.subscreen-x : 0px;
+        x: self.visible ? root.subscreen-offset("youtube") : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
@@ -2897,7 +3526,7 @@ export component CompanionWindow inherits Window {
             sponsor-bands: root.youtube-sponsor-bands;
             kids-blocked: root.youtube-kids-blocked;
             kids-block-reason: root.youtube-kids-block-reason;
-            still: root.quiet-motion || !youtube-page.active;
+            still: root.motion-snap || !youtube-page.active;
             talk-label: root.t.talk;
             video-clicked(id) => {
                 root.youtube-video-clicked(id);
@@ -2961,7 +3590,7 @@ export component CompanionWindow inherits Window {
     airplay-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "airplay";
         property <bool> dismissing: root.desk && root.outgoing-page == "airplay";
-        x: self.visible ? root.subscreen-x : 0px;
+        x: self.visible ? root.subscreen-offset("airplay") : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
@@ -2994,7 +3623,7 @@ export component CompanionWindow inherits Window {
             lyrics-is-plain: root.music-lyrics-is-plain;
             plain-lyrics-text: root.music-plain-lyrics;
             lyrics-available: root.music-lyrics-available;
-            still: root.quiet-motion;
+            still: root.motion-snap;
             talk-label: root.t.talk;
             progress-ms: root.airplay-progress-ms;
             duration-ms: root.airplay-duration-ms;
@@ -3038,7 +3667,7 @@ export component CompanionWindow inherits Window {
     quack-settings-page := Rectangle {
         property <bool> active: root.desk && (root.norm-page == "quack-settings" || root.norm-page == "settings");
         property <bool> dismissing: root.desk && (root.outgoing-page == "quack-settings" || root.outgoing-page == "settings");
-        x: self.visible ? root.subscreen-x : 0px;
+        x: self.visible ? root.subscreen-offset("quack-settings") : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
@@ -3139,7 +3768,7 @@ export component CompanionWindow inherits Window {
     Rectangle {
         property <bool> active: root.desk && root.norm-page == "wake-words";
         property <bool> dismissing: root.desk && root.outgoing-page == "wake-words";
-        x: self.visible ? root.subscreen-x : 0px;
+        x: self.visible ? root.subscreen-offset("wake-words") : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
@@ -3171,7 +3800,7 @@ export component CompanionWindow inherits Window {
     play-library-page := Rectangle {
         property <bool> active: root.desk && root.norm-page == "play";
         property <bool> dismissing: root.desk && root.outgoing-page == "play";
-        x: self.visible ? root.subscreen-x : 0px;
+        x: self.visible ? root.subscreen-offset("play") : 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
@@ -3396,7 +4025,7 @@ export component CompanionWindow inherits Window {
     // a countdown over it, Shoot in the middle of the band, the gallery on its left. The photo
     // just taken shows in the same frame for a moment, its line on it.
     if root.subscreen-mounted("camera"): Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("camera"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         PageHeader {
@@ -3447,7 +4076,7 @@ export component CompanionWindow inherits Window {
     // ---- One photo of the gallery: the same frame as the camera, its date as the title, Delete
     // in the middle of the band (asked first).
     if root.subscreen-mounted("photo"): Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("photo"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         PageHeader {
@@ -3476,7 +4105,7 @@ export component CompanionWindow inherits Window {
 
     // ---- The gallery: the photos kept, three to a row, newest first; a tap shows one whole.
     if root.subscreen-mounted("photos"): Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("photos"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         PageHeader {
@@ -3536,7 +4165,7 @@ export component CompanionWindow inherits Window {
     // ---- Conversations: grouped by session (newest session first); tap a session card to read
     // that thread cleanly, with a calm opt-in privacy history toggle instead of a bulky banner.
     if root.subscreen-mounted("chat"): chat-page := Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("chat"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         property <length> margin: 48px;
@@ -4038,7 +4667,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Timers and alarms: what runs and what is set; new ones by touch or by voice.
     if root.subscreen-mounted("timers"): timers-page := Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("timers"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         QuackPageHeader {
@@ -4201,7 +4830,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Settings → Home Assistant: one row per check of the setup after the QR link.
     if root.subscreen-mounted("ha"): Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("ha"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         property <length> ha-w: min(Grid.col-width, parent.width - 48px);
@@ -4281,7 +4910,7 @@ export component CompanionWindow inherits Window {
 
     // ---- The weather: native full-bleed QuackWeatherApp when ready, calm recovery shell otherwise.
     if root.subscreen-mounted("weather"): Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("weather"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
 
@@ -4388,7 +5017,7 @@ export component CompanionWindow inherits Window {
 
         if root.quack-weather-ready: QuackWeatherApp {
             language: root.ui-lang;
-            still: root.quiet-motion;
+            still: root.motion-snap;
             day-readings: root.quack-weather-day-readings;
             x: 0px;
             y: 0px;
@@ -4425,7 +5054,7 @@ export component CompanionWindow inherits Window {
 
     // ---- Settings → Screen: the night hours.
     if root.subscreen-mounted("screen"): Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("screen"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         PageHeader {
@@ -4523,7 +5152,7 @@ export component CompanionWindow inherits Window {
     // The code opens Home Assistant's authorisation page on the phone; once confirmed there, the
     // body gets its tokens (crates/quack/src/ha/link.rs).
     if root.subscreen-mounted("setup"): Rectangle {
-        x: root.subscreen-x; y: 0px;
+        x: root.subscreen-offset("setup"); y: 0px;
         width: parent.width; height: parent.height;
         background: Theme.screen-bg;
         property <length> setup-w: root.portrait ? (root.width - 80px) : min(820px, root.width - 96px);
@@ -4630,8 +5259,8 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    // A departing page must not dispatch a second action against Home.
-    if root.back-dismiss-page != "": TouchArea {}
+    // A departing page (Home pop or subpage push) must not dispatch actions while animating away.
+    if root.back-dismiss-page != "" || root.subpage-switching: TouchArea {}
 
     // ---- The undo chip after a timer or an alarm was removed (5 s), centered above the action band.
     if root.desk && root.undo-text != "": Rectangle {
@@ -4732,51 +5361,92 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Project Quack Interactive Canvas Stage (mounted below Voice Mode & Control Tray).
-    if root.showing-canvas: QuackCanvasStage {
+    // Voice -> Game (300ms): opaque canvas pushes up from below while wave drifts up 16% behind it.
+    // Play Library -> Game (260ms) and all exits (220ms): reveal real destination through a 20% veil
+    // (never resurrecting a synthetic voice wave behind an exiting Canvas).
+    if root.showing-canvas && root.canvas-from-voice && root.canvas-eff-t < 0.999: Rectangle {
+        x: 0px;
+        y: -round(0.16 * root.canvas-eff-t * parent.height / 1px) * 1px;
+        width: parent.width;
+        height: parent.height;
+        QuackLiveWave {
+            phase: root.last-voice-phase;
+            samples: root.wave;
+            active: false;
+            still: root.quiet-motion;
+        }
+    }
+    if root.canvas-mounted && (!root.showing-canvas || !root.canvas-from-voice) && root.canvas-eff-t < 0.999: Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
-        title: root.quack-canvas-title;
-        board: root.quack-board;
-        lang: root.quack-board.lang == "" ? root.ui-lang : root.quack-board.lang;
-        stay-on: root.quack-canvas-stay-on;
-        has-timer: root.board-timer;
-        subtitle: root.quack-canvas-subtitle;
-        tier: root.quack-canvas-tier;
-        template-kind: root.quack-canvas-template-kind;
-        prompt: root.quack-canvas-prompt;
-        story-body: root.quack-canvas-story-body;
-        feedback: root.quack-canvas-feedback;
-        hint-text: root.quack-canvas-hint-text;
-        hint-shown: root.quack-canvas-hint-shown;
-        has-audio: root.quack-canvas-has-audio;
-        clue-playing: root.quack-canvas-clue-playing;
-        revealing: root.quack-canvas-revealing;
-        voice-configured: root.quack-voice-configured;
-        mic-off: root.mic-off;
-        voice-listening: root.state == "listening" || root.state == "thinking";
-        score: root.quack-canvas-score;
-        round-index: root.quack-canvas-round-index;
-        total-rounds: root.quack-canvas-total-rounds;
-        completed: root.quack-canvas-completed;
-        pinned: root.quack-canvas-pinned;
-        rtl: root.quack-canvas-rtl;
-        portrait: root.portrait;
-        still: root.quiet-motion;
-        has-wpe-frame: root.quack-canvas-has-wpe-frame;
-        wpe-frame: root.quack-canvas-wpe-frame;
-        story-illustration: root.quack-canvas-story-illustration;
-        story-scene: root.quack-canvas-story-scene;
-        options: root.quack-canvas-options;
-        close => { root.quack-canvas-close(); }
-        save-pack => { root.quack-canvas-save-pack(); }
-        talk => { root.open-voice(); }
-        interact(cmd, arg) => { root.quack-canvas-interact(cmd, arg); }
-        // The helper renders the full viewport even while a voice or volume bar pushes the frame.
-        wpe-touch(kind, tx, ty) => {
-            root.quack-canvas-wpe-touch(kind, tx, ty * (root.height / max(1px, active-stage.height)));
+        background: #000000.with-alpha(0.20 * root.canvas-eff-t);
+    }
+    if root.canvas-mounted: Rectangle {
+        x: root.canvas-from-voice ? 0px
+            : round((root.ui-rtl ? -1.0 : 1.0) * (1.0 - root.canvas-eff-t) * parent.width / 1px) * 1px;
+        y: root.canvas-from-voice
+            ? round((1.0 - root.canvas-eff-t) * parent.height / 1px) * 1px
+            : 0px;
+        width: parent.width;
+        height: parent.height;
+
+        QuackCanvasStage {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            title: root.quack-canvas-title;
+            board: root.quack-board;
+            lang: root.quack-board.lang == "" ? root.ui-lang : root.quack-board.lang;
+            stay-on: root.quack-canvas-stay-on;
+            has-timer: root.board-timer;
+            subtitle: root.quack-canvas-subtitle;
+            tier: root.quack-canvas-tier;
+            template-kind: root.quack-canvas-template-kind;
+            prompt: root.quack-canvas-prompt;
+            story-body: root.quack-canvas-story-body;
+            feedback: root.quack-canvas-feedback;
+            hint-text: root.quack-canvas-hint-text;
+            hint-shown: root.quack-canvas-hint-shown;
+            has-audio: root.quack-canvas-has-audio;
+            clue-playing: root.quack-canvas-clue-playing;
+            revealing: root.quack-canvas-revealing;
+            voice-configured: root.quack-voice-configured;
+            mic-off: root.mic-off;
+            voice-listening: root.state == "listening" || root.state == "thinking";
+            score: root.quack-canvas-score;
+            round-index: root.quack-canvas-round-index;
+            total-rounds: root.quack-canvas-total-rounds;
+            completed: root.quack-canvas-completed;
+            pinned: root.quack-canvas-pinned;
+            rtl: root.quack-canvas-rtl;
+            portrait: root.portrait;
+            still: root.quiet-motion;
+            has-wpe-frame: root.quack-canvas-has-wpe-frame;
+            wpe-frame: root.quack-canvas-wpe-frame;
+            story-illustration: root.quack-canvas-story-illustration;
+            story-scene: root.quack-canvas-story-scene;
+            options: root.quack-canvas-options;
+            close => { if (root.showing-canvas) { root.quack-canvas-close(); } }
+            save-pack => { if (root.showing-canvas) { root.quack-canvas-save-pack(); } }
+            talk => { if (root.showing-canvas) { root.open-voice(); } }
+            interact(cmd, arg) => { if (root.showing-canvas) { root.quack-canvas-interact(cmd, arg); } }
+            // The helper renders the full viewport even while a voice or volume bar pushes the frame.
+            wpe-touch(kind, tx, ty) => {
+                if (root.showing-canvas) {
+                    root.quack-canvas-wpe-touch(kind, tx, ty * (root.height / max(1px, active-stage.height)));
+                }
+            }
         }
+    }
+    // Stationary full-stage shield blocks gameplay and underlying taps while Canvas enters or exits.
+    if root.canvas-mounted && !(root.showing-canvas && root.canvas-eff-t >= 0.85): TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
     }
 
     // Remain on the current step when opening the tray to manage another timer.
@@ -4790,34 +5460,47 @@ export component CompanionWindow inherits Window {
         clicked => { root.show-tray(); }
     }
 
-    // ---- Dialogs on the desk (viewport-centered across both orientations).
-    if root.dialog == "photo-delete" && root.desk && !root.is-night: Dialog {
+    // ---- Dialogs on the desk (viewport-centered across both orientations, animated modal lift).
+    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap) && root.held-dialog-kind == "photo-delete": Dialog {
+        open-amt: MotionMath.snap-t(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap);
+        interactive: root.desk-dialog-open-cond && root.dialog == "photo-delete" && self.open-amt >= 0.85;
+        still: root.motion-snap;
         centre-x: root.width / 2;
         icon: Icons.delete-48;
         title: root.t.photo-delete-question;
         cancel: root.t.cancel;
         confirm: root.t.photo-delete;
         answered(yes) => {
-            root.dialog = "";
-            if (yes) {
-                root.photo-delete();
+            if (root.desk-dialog-open-cond && root.dialog == "photo-delete") {
+                root.dialog = "";
+                if (yes) {
+                    root.photo-delete();
+                }
             }
         }
     }
-    if root.dialog == "unlink" && root.desk && !root.is-night: Dialog {
+    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap) && root.held-dialog-kind == "unlink": Dialog {
+        open-amt: MotionMath.snap-t(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap);
+        interactive: root.desk-dialog-open-cond && root.dialog == "unlink" && self.open-amt >= 0.85;
+        still: root.motion-snap;
         centre-x: root.width / 2;
         icon: Icons.close-48;
         title: root.t.ha-unlink-question;
         cancel: root.t.cancel;
         confirm: root.t.ha-unlink;
         answered(yes) => {
-            root.dialog = "";
-            if (yes) {
-                root.ha-unlink();
+            if (root.desk-dialog-open-cond && root.dialog == "unlink") {
+                root.dialog = "";
+                if (yes) {
+                    root.ha-unlink();
+                }
             }
         }
     }
-    if root.dialog == "clear" && root.desk && !root.is-night: Dialog {
+    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap) && root.held-dialog-kind == "clear": Dialog {
+        open-amt: MotionMath.snap-t(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap);
+        interactive: root.desk-dialog-open-cond && root.dialog == "clear" && self.open-amt >= 0.85;
+        still: root.motion-snap;
         centre-x: root.width / 2;
         icon: Icons.delete-48;
         title: root.t.clear-question;
@@ -4825,13 +5508,18 @@ export component CompanionWindow inherits Window {
         cancel: root.t.cancel;
         confirm: root.t.clear;
         answered(yes) => {
-            root.dialog = "";
-            if (yes) {
-                root.chat-clear();
+            if (root.desk-dialog-open-cond && root.dialog == "clear") {
+                root.dialog = "";
+                if (yes) {
+                    root.chat-clear();
+                }
             }
         }
     }
-    if root.dialog == "new-timer" && root.desk && !root.is-night: new-timer := Dialog {
+    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap) && root.held-dialog-kind == "new-timer": new-timer := Dialog {
+        open-amt: MotionMath.snap-t(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap);
+        interactive: root.desk-dialog-open-cond && root.dialog == "new-timer" && self.open-amt >= 0.85;
+        still: root.motion-snap;
         centre-x: root.width / 2;
         property <int> minutes: 5;
         title: root.t.new-timer;
@@ -4858,13 +5546,18 @@ export component CompanionWindow inherits Window {
             }
         }
         answered(yes) => {
-            root.dialog = "";
-            if (yes) {
-                root.timer-start(new-timer.minutes);
+            if (root.desk-dialog-open-cond && root.dialog == "new-timer") {
+                root.dialog = "";
+                if (yes) {
+                    root.timer-start(new-timer.minutes);
+                }
             }
         }
     }
-    if root.dialog == "new-alarm" && root.desk && !root.is-night: new-alarm := Dialog {
+    if MotionMath.mounted(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap) && root.held-dialog-kind == "new-alarm": new-alarm := Dialog {
+        open-amt: MotionMath.snap-t(root.desk-dialog-open-cond, root.desk-dialog-t, root.motion-snap);
+        interactive: root.desk-dialog-open-cond && root.dialog == "new-alarm" && self.open-amt >= 0.85;
+        still: root.motion-snap;
         centre-x: root.width / 2;
         property <int> hour: 7;
         property <int> minute: 0;
@@ -4916,9 +5609,11 @@ export component CompanionWindow inherits Window {
             }
         }
         answered(yes) => {
-            root.dialog = "";
-            if (yes) {
-                root.alarm-save(new-alarm.hour, new-alarm.minute, new-alarm.days);
+            if (root.desk-dialog-open-cond && root.dialog == "new-alarm") {
+                root.dialog = "";
+                if (yes) {
+                    root.alarm-save(new-alarm.hour, new-alarm.minute, new-alarm.days);
+                }
             }
         }
     }
@@ -5212,17 +5907,16 @@ export component CompanionWindow inherits Window {
     // ---- A house command went through: a card over the desk for 8 s (over Home Assistant's
     // view or a mirrored screen: the same card, centred at the top). In the home's
     // third card slot, above the action band.
-    // (On the home it is the first card of the context band instead: cards.rs; on the other
-    // desk pages none, it would cover them.)
-    if root.done-shown && !root.done-popup && !root.night-home && !root.starting && !root.ringing
-        && (CasaBridge.visible || root.mirror-t > 0.001 || root.conversation): DoneCard {
+    if root.done-card-open-cond || root.done-card-t > 0.001: DoneCard {
         property <bool> full: CasaBridge.visible || (root.mirror-t > 0.999 && !root.mirror-sides);
         width: min(Grid.col-width, root.width - 48px);
         x: (root.width - self.width) / 2;
         // Over a full view: top centre (bottom centre while the conversation bar is at the top).
-        y: self.full ? (root.conversation ? root.height - 24px - self.height : root.top-push-inset + 24px)
+        y: (self.full ? (root.conversation ? root.height - 24px - self.height : root.top-push-inset + 24px)
             : root.top-push-inset > 0px ? root.top-push-inset + 24px
-            : root.conversation ? 24px : Grid.cards-y + 2 * (Grid.card-height + Grid.card-gap);
+            : root.conversation ? 24px : Grid.cards-y + 2 * (Grid.card-height + Grid.card-gap))
+            + MotionMath.pill-dy(root.done-card-t, root.done-card-open-cond, root.done-card-from-bottom, 16px, 2px, root.motion-snap);
+        opacity: MotionMath.pill-alpha(root.done-card-t, root.done-card-open-cond, root.motion-snap);
         line: root.done-line;
         undo-label: root.done-undo ? root.t.undo : "";
         undo => {
@@ -5232,7 +5926,10 @@ export component CompanionWindow inherits Window {
 
     // ---- The same command, undoable: the big pop-up first, over everything (Home Assistant's
     // view and a mirrored screen included), centred on the screen as the microphone's card.
-    if root.done-shown && root.done-popup && !root.done-from-ask && !root.starting: Dialog {
+    if MotionMath.mounted(root.done-popup-open-cond, root.done-popup-t, root.motion-snap): Dialog {
+        open-amt: MotionMath.snap-t(root.done-popup-open-cond, root.done-popup-t, root.motion-snap);
+        interactive: root.done-popup-open-cond && self.open-amt >= 0.85;
+        still: root.motion-snap;
         scrim: false;
         closable: true;
         box-width: 520px;
@@ -5245,29 +5942,31 @@ export component CompanionWindow inherits Window {
         confirm-icon: Icons.undo-36;
         left: root.done-left;
         answered(yes) => {
-            root.done-undo-clicked();
+            if (root.done-popup-open-cond) { root.done-undo-clicked(); }
         }
         closed => {
-            root.done-ok-clicked();
+            if (root.done-popup-open-cond) { root.done-ok-clicked(); }
         }
     }
 
-    // ---- Home Assistant's setup at work (after a choice, Configure, Check and repair): the
-    // pop-up with a turning icon over the page, nothing to touch until it is done.
-    // ---- Home Assistant's setup ended badly: its reason, until OK.
-    // Its end: "All set" (done) with the gold check, or what went wrong in red.
-    if !root.ha-busy && root.ha-line != "" && root.desk && root.desk-page == "ha" && !root.is-night: Dialog {
+    // ---- Home Assistant's setup at work / ended badly.
+    if MotionMath.mounted(root.ha-result-open-cond, root.ha-result-t, root.motion-snap): Dialog {
+        open-amt: MotionMath.snap-t(root.ha-result-open-cond, root.ha-result-t, root.motion-snap);
+        interactive: root.ha-result-open-cond && self.open-amt >= 0.85;
+        still: root.motion-snap;
         centre-x: root.width / 2;
         icon: root.ha-done ? Icons.check-circle-48 : Icons.alert-circle-64;
         icon-color: root.ha-done ? Theme.accent : Theme.danger;
         title: root.ha-line;
         confirm: root.t.ok;
         answered(yes) => {
-            root.ha-dismiss();
+            if (root.ha-result-open-cond) { root.ha-dismiss(); }
         }
     }
 
-    if root.ha-popup && root.desk && root.desk-page == "ha" && !root.is-night: Dialog {
+    if MotionMath.mounted(root.ha-popup-open-cond, root.ha-popup-t, root.motion-snap): Dialog {
+        open-amt: MotionMath.snap-t(root.ha-popup-open-cond, root.ha-popup-t, root.motion-snap);
+        still: root.motion-snap;
         centre-x: root.width / 2;
         icon: Icons.refresh-44;
         spinning: true;
@@ -5276,14 +5975,14 @@ export component CompanionWindow inherits Window {
         text: root.ha-step != "" ? root.ha-step : root.t.ha-working-wait;
     }
 
-    // ---- A house command waits for a yes (covers, valves): the question, No and Yes, the time
-    // left as a thin line. Over everything but the volume (Home Assistant's view and a mirrored
-    // screen included: then centred on the screen); it wakes the screen.
-    // After the yes the SAME window goes on: "Doing it…" with a turning icon and Cancel (a no
-    // within a spoken yes's seconds, else an undo as soon as it is done), then the done ("Closed",
-    // Cancel = Undo, its time left), then it closes. One window, one Cancel in one place.
-    if (root.ask-shown || root.ask-done) && !root.starting: Dialog {
+    // ---- A house command waits for a yes (covers, valves): single persistent Dialog morphing
+    // smoothly through ask -> working -> done with an 8px content lift (never replaying modal entrance).
+    if MotionMath.mounted(root.ask-dialog-open-cond, root.ask-dialog-t, root.motion-snap): Dialog {
         property <bool> asking: root.ask-shown && !root.ask-working;
+        open-amt: MotionMath.snap-t(root.ask-dialog-open-cond, root.ask-dialog-t, root.motion-snap);
+        interactive: root.ask-dialog-open-cond && self.open-amt >= 0.85;
+        still: root.motion-snap;
+        content-lift: round((1.0 - root.ask-phase-settle) * 8px / 1px) * 1px;
         // The veil stays to the end: one window, and the page under it does not read through.
         scrim: true;
         closable: root.ask-done;
@@ -5337,7 +6036,7 @@ export component CompanionWindow inherits Window {
         paused: root.quack-screensaver-paused;
         motion-paused: root.quack-screensaver-motion-paused;
         still: root.quiet-motion;
-        orient-snapping: root.orient-snapping;
+        orient-snapping: root.orient-snapping || root.sounds-live || root.sounds-flipping;
         clock-time: root.display-clock;
         clock-date: root.clock-show-date ? root.date : "";
         show-clock: root.quack-screensaver-show-clock;
@@ -5374,54 +6073,205 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.sounds-title != "" && root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: QuackSoundsOverlay {
-        rtl: root.ui-rtl;
+    // Destination veil behind Sound card during non-flip enter/exit glide (22% -> 0%).
+    if root.sounds-stage-mounted && !root.sounds-flipping && root.sounds-open-t < 0.999 && root.sounds-open-t > 0.001: Rectangle {
         x: 0px;
         y: root.top-push-inset;
         width: root.width;
         height: root.height - root.top-push-inset;
-        top-inset: root.top-push-inset;
-        image: root.sounds-image;
-        title: root.sounds-title;
-        subtitle: root.sounds-subtitle;
-        generated: root.sounds-generated;
-        pinned: root.sounds-pinned;
-        toast: "";
-        focal-x: root.sounds-focal-x;
-        focal-y: root.sounds-focal-y;
-        portrait-mode: root.sounds-portrait-mode;
-        presence-near: root.quack-presence-near;
-        controls-visible <=> root.sounds-controls-visible;
-        still: root.quiet-motion;
-        again => {
-            root.sounds-again();
-        }
-        different => {
-            root.sounds-different();
-        }
-        pin-toggled => {
-            root.sounds-active-pin-toggled();
-        }
-        stop => {
-            root.sounds-stop();
-        }
-        back => {
-            root.sounds-back();
-        }
+        background: #000000.with-alpha(0.22 * root.sounds-open-t);
     }
 
-    if root.sounds-fullbleed && root.sounds-title != "" && root.sounds-toast != "" && root.desk && !root.is-night: QuackLoadingStage {
-        x: (parent.width - self.width) / 2; y: root.top-push-inset + 12px;
-        width: min(440px, parent.width - 160px); height: 86px; compact: true;
-        border-radius: Grid.card-radius; background: Theme.panel; label: root.sounds-toast; still: root.quiet-motion;
-    }
-
-    if root.sounds-title != "" && !root.sounds-fullbleed && !root.ringing && root.desk && !root.is-night: Rectangle {
-        background: root.sounds-background;
+    // Full-Bleed Sound Stage:
+    // - Settled rest: renders ONLY standard QuackSoundsOverlay (zero extra layers/clips).
+    // - Voice -> Sound (360ms) & Sound A -> Sound B (300ms): signature 2.5D horizontal card turn
+    //   via QuackCardFlipStage with opaque Theme.screen-bg table and un-squashed chrome outside.
+    // - Non-flip enter & 240ms exit: smooth vertical glide with 1 -> 0.97 scale and 0 -> 18px corners.
+    if root.sounds-stage-mounted: sounds-stage := Rectangle {
+        property <length> stage-h: max(1px, root.height - root.top-push-inset);
+        property <bool> gliding: !root.sounds-flipping && root.sounds-open-t < 0.999;
+        property <float> glide-t: clamp(root.sounds-open-t, 0.0, 1.0);
+        property <length> glide-dy: !self.gliding ? 0px
+            : (root.sounds-live
+                ? round((1.0 - self.glide-t) * 28px / 1px) * 1px
+                : round((1.0 - self.glide-t) * self.stage-h / 1px) * 1px);
+        property <float> glide-chrome: !self.gliding ? 1.0
+            : (root.sounds-live
+                ? (0.12 + 0.88 * self.glide-t)
+                : clamp((self.glide-t - 0.66) / 0.34, 0.0, 1.0));
         x: 0px;
         y: root.top-push-inset;
+        width: root.width;
+        height: self.stage-h;
+        clip: self.gliding;
+
+        if !root.sounds-flipping: Rectangle {
+            x: 0px;
+            y: sounds-stage.glide-dy;
+            width: parent.width;
+            height: parent.height;
+            transform-origin: { x: self.width / 2, y: self.height / 2 };
+            transform-scale: sounds-stage.gliding && root.gpu-renderer ? (0.97 + 0.03 * sounds-stage.glide-t) : 1.0;
+
+            QuackSoundsOverlay {
+                rtl: root.ui-rtl;
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                top-inset: root.top-push-inset;
+                image: root.sounds-live ? root.sounds-image : root.sounds-cur-image;
+                title: root.sounds-live ? root.sounds-title : root.sounds-cur-title;
+                subtitle: root.sounds-live ? root.sounds-subtitle : root.sounds-cur-subtitle;
+                generated: root.sounds-live ? root.sounds-generated : root.sounds-cur-generated;
+                pinned: root.sounds-live ? root.sounds-pinned : root.sounds-cur-pinned;
+                toast: "";
+                focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur-focal-x;
+                focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur-focal-y;
+                portrait-mode: root.sounds-live ? root.sounds-portrait-mode : root.sounds-cur-portrait-mode;
+                presence-near: root.quack-presence-near;
+                controls-visible <=> root.sounds-controls-visible;
+                still: root.quiet-motion;
+                chrome-opacity: sounds-stage.glide-chrome;
+                chrome-lift: sounds-stage.gliding ? round((1.0 - sounds-stage.glide-chrome) * 8px / 1px) * 1px : 0px;
+                interactive-enabled: root.sounds-live;
+                again => { if (root.sounds-live) { root.sounds-again(); } }
+                different => { if (root.sounds-live) { root.sounds-different(); } }
+                pin-toggled => { if (root.sounds-live) { root.sounds-active-pin-toggled(); } }
+                stop => { if (root.sounds-live) { root.sounds-stop(); } }
+                back => { if (root.sounds-live) { root.sounds-back(); } }
+            }
+        }
+        // Stationary full-stage exit shield (sits outside the translated card so underlying library
+        // cards exposed above y=glide-dy can never be tapped during the 240ms dismissal glide).
+        if !root.sounds-live && !root.sounds-flipping: TouchArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+        }
+
+        if root.sounds-flipping: sounds-flip-stage := QuackCardFlipStage {
+            active: true;
+            width: parent.width;
+            height: parent.height;
+            turn-t: root.sounds-flip-t;
+            gpu-transforms: root.gpu-renderer;
+            still: root.quiet-motion;
+            orient-snapping: root.orient-snapping || root.orient-settle < 0.999;
+            table-color: Theme.screen-bg;
+            depth-drop: root.sounds-flip-mode == "voice-to-sound" ? 0.05 : 0.035;
+            shadow-max: root.sounds-flip-mode == "voice-to-sound" ? 0.18 : 0.14;
+            shade-max: root.sounds-flip-mode == "voice-to-sound" ? 0.32 : 0.24;
+            sheen-max: root.sounds-flip-mode == "voice-to-sound" ? 0.10 : 0.08;
+
+            if !sounds-flip-stage.incoming-face && root.sounds-flip-mode == "voice-to-sound": QuackLiveWave {
+                width: parent.width;
+                height: parent.height;
+                phase: root.sounds-flip-voice-phase;
+                samples: root.wave;
+                active: true;
+                still: root.quiet-motion;
+            }
+            if !sounds-flip-stage.incoming-face && root.sounds-flip-mode == "sound-to-sound": QuackSoundPhotoFace {
+                width: parent.width;
+                height: parent.height;
+                image: root.sounds-prev-image;
+                focal-x: root.sounds-prev-focal-x;
+                focal-y: root.sounds-prev-focal-y;
+                still: root.quiet-motion;
+            }
+            if sounds-flip-stage.incoming-face: QuackSoundPhotoFace {
+                width: parent.width;
+                height: parent.height;
+                image: root.sounds-live ? root.sounds-image : root.sounds-cur-image;
+                focal-x: root.sounds-live ? root.sounds-focal-x : root.sounds-cur-focal-x;
+                focal-y: root.sounds-live ? root.sounds-focal-y : root.sounds-cur-focal-y;
+                still: root.quiet-motion;
+            }
+        }
+
+        // Un-squashed chrome outside the card geometry during horizontal turn.
+        if root.sounds-flipping && root.sounds-flip-t < 0.25 && root.sounds-flip-mode == "sound-to-sound": Rectangle {
+            property <float> fade: clamp(1.0 - root.sounds-flip-t / 0.25, 0.0, 1.0);
+            x: root.ui-rtl ? parent.width - self.width - 44px : 44px;
+            y: parent.height - 36px - 204px;
+            width: min(820px, parent.width - 88px);
+            height: 204px;
+            opacity: self.fade;
+            VerticalLayout {
+                width: parent.width; height: parent.height; spacing: 8px; alignment: end;
+                Text {
+                    width: parent.width; text: root.sounds-prev-title;
+                    font-size: 42px; font-weight: 700; letter-spacing: -1px; color: #ffffff;
+                    horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
+                }
+                if root.sounds-prev-subtitle != "" && root.sounds-prev-subtitle != "take-1" && root.sounds-prev-subtitle != "take-2" && root.sounds-prev-subtitle != "take-3": Text {
+                    width: parent.width; text: root.sounds-prev-subtitle;
+                    font-size: 26px; font-weight: 500; color: #f4efe6e8;
+                    horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
+                }
+            }
+        }
+        if root.sounds-flipping && root.sounds-flip-t > 0.79: Rectangle {
+            property <float> reveal: clamp((root.sounds-flip-t - 0.79) / 0.21, 0.0, 1.0);
+            x: root.ui-rtl ? parent.width - self.width - 44px : 44px;
+            y: parent.height - 36px - 204px + round((1.0 - self.reveal) * 8px / 1px) * 1px;
+            width: min(820px, parent.width - 88px);
+            height: 204px;
+            opacity: self.reveal;
+            VerticalLayout {
+                width: parent.width; height: parent.height; spacing: 8px; alignment: end;
+                Text {
+                    width: parent.width; text: root.sounds-live ? root.sounds-title : root.sounds-cur-title;
+                    font-size: 42px; font-weight: 700; letter-spacing: -1px; color: #ffffff;
+                    horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
+                }
+                if root.sounds-subtitle != "" && root.sounds-subtitle != "take-1" && root.sounds-subtitle != "take-2" && root.sounds-subtitle != "take-3": Text {
+                    width: parent.width; text: root.sounds-subtitle;
+                    font-size: 26px; font-weight: 500; color: #f4efe6e8;
+                    horizontal-alignment: root.ui-rtl ? right : left; overflow: elide;
+                }
+            }
+        }
+        if root.sounds-flipping && root.sounds-flip-mode == "sound-to-sound": Rectangle {
+            x: root.ui-rtl ? parent.width - 64px - 22px : 22px;
+            y: 18px; width: 64px; height: 64px;
+            Rectangle {
+                x: 6px; y: 6px; width: 52px; height: 52px; border-radius: 26px;
+                background: #0e0d0cd1; border-width: 1px; border-color: #ffffff40;
+                Icon { x: 14px; y: 14px; width: 24px; height: 24px; source: QuackIcons.arrow-left; color: white; }
+            }
+        }
+        if root.sounds-flipping && root.sounds-flip-mode == "sound-to-sound": GlassActionButton {
+            property <bool> shown-pin: root.sounds-flip-t >= 0.5 ? root.sounds-pinned : root.sounds-prev-pinned;
+            x: root.ui-rtl ? 28px : parent.width - self.width - 28px;
+            y: 24px; diameter: 52px; icon-size: 24px;
+            icon: self.shown-pin ? QuackIcons.pin-filled : QuackIcons.pin;
+            fill-color: self.shown-pin ? Theme.butter : #0e0d0cd1;
+            ring-color: #ffffff40;
+            icon-color: self.shown-pin ? Theme.butter-ink : white;
+            still: true; enabled-touch: false;
+        }
+    }
+
+    if root.sounds-toast-open-cond || root.sounds-toast-t > 0.001: QuackLoadingStage {
+        x: (parent.width - self.width) / 2;
+        y: root.top-push-inset + 12px + MotionMath.pill-dy(root.sounds-toast-t, root.sounds-toast-open-cond, false, 12px, 2px, root.motion-snap);
+        width: min(440px, parent.width - 160px); height: 86px; compact: true;
+        opacity: MotionMath.pill-alpha(root.sounds-toast-t, root.sounds-toast-open-cond, root.motion-snap);
+        border-radius: Grid.card-radius; background: Theme.panel;
+        label: root.sounds-toast != "" ? root.sounds-toast : root.held-sounds-toast;
+        still: root.quiet-motion;
+    }
+
+    if root.sounds-ambient-mounted: Rectangle {
+        property <length> stage-h: max(1px, parent.height - root.top-push-inset);
+        background: root.sounds-ambient-live ? root.sounds-background : root.ambient-held-bg;
+        x: 0px;
+        y: root.top-push-inset + round((1.0 - root.sounds-ambient-eff) * self.stage-h / 1px) * 1px;
         width: parent.width;
-        height: parent.height - root.top-push-inset;
+        height: self.stage-h;
         clip: true;
         TouchArea {}
         Text {
@@ -5431,20 +6281,21 @@ export component CompanionWindow inherits Window {
             horizontal-alignment: center;
             color: #dbe7e4;
             font-size: 27px;
+            opacity: clamp(root.sounds-ambient-eff / 0.72, 0.0, 1.0);
         }
         Rectangle {
             x: (parent.width - self.width) / 2;
-            y: 77px;
+            y: 77px + round((1.0 - root.sounds-ambient-eff) * 12px / 1px) * 1px;
             width: 620px;
             height: 620px;
             Image {
-                source: root.sounds-pose;
+                source: root.sounds-ambient-live ? root.sounds-pose : root.ambient-held-pose;
                 width: parent.width;
                 height: parent.height;
                 image-fit: contain;
             }
             Image {
-                source: root.sounds-frame;
+                source: root.sounds-ambient-live ? root.sounds-frame : root.ambient-held-frame;
                 x: root.sounds-x;
                 y: root.sounds-y;
                 width: root.sounds-width;
@@ -5455,11 +6306,18 @@ export component CompanionWindow inherits Window {
         Text {
             y: 697px;
             width: parent.width;
-            text: root.sounds-title;
+            text: root.sounds-ambient-live ? root.sounds-title : root.ambient-held-title;
             horizontal-alignment: center;
             color: Theme.text;
             font-size: 44px;
+            opacity: clamp(root.sounds-ambient-eff / 0.72, 0.0, 1.0);
         }
+    }
+    if !root.sounds-ambient-live && root.sounds-ambient-mounted: TouchArea {
+        x: 0px;
+        y: root.top-push-inset;
+        width: parent.width;
+        height: max(1px, parent.height - root.top-push-inset);
     }
 
     // ---- Live finger-tracking Control & Notification Tray:
@@ -5562,11 +6420,11 @@ export component CompanionWindow inherits Window {
         }
     }
     // ---- Phone Companion tap-to-approve banner (hidden during Sleep focus or when overlay is open) ----
-    if root.quack-companion-pending-open && !root.quack-companion-open && root.quack-focus-mode != "sleep"
-        && root.desk && !root.is-night: QuackCompanionPairBanner {
+    if root.companion-banner-open-cond || root.companion-banner-t > 0.001: QuackCompanionPairBanner {
         x: (root.width - self.width) / 2;
-        y: root.top-push-inset + 16px;
+        y: root.top-push-inset + 16px + MotionMath.pill-dy(root.companion-banner-t, root.companion-banner-open-cond, false, 20px, 2px, root.motion-snap);
         width: min(720px, root.width - 48px);
+        opacity: MotionMath.pill-alpha(root.companion-banner-t, root.companion-banner-open-cond, root.motion-snap);
         still: root.quiet-motion;
         pending-device-name: root.quack-companion-pending-device;
         pending-code: root.quack-companion-pending-code;
@@ -5831,7 +6689,8 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Guided 3-tap On-Device Wake Word Enrollment Overlay.
-    if root.wake-enroll-open && !root.ringing && !root.starting: QuackWakeEnrollOverlay {
+    if root.wake-enroll-mounted: QuackWakeEnrollOverlay {
+        open-amt: root.wake-enroll-eff;
         width: root.width;
         height: root.height;
         step: root.wake-enroll-step;
@@ -5851,19 +6710,24 @@ export component CompanionWindow inherits Window {
         custom-selected: root.wake-enroll-custom-selected;
         presets: root.wake-enroll-presets;
         wave: root.wake-enroll-wave;
-        still: root.quiet-motion;
-        preset-selected(i) => { root.wake-enroll-preset-selected(i); }
-        custom-selected-clicked => { root.wake-enroll-custom-clicked(); }
-        start-recording => { root.wake-enroll-start-clicked(); }
-        add-another-voice => { root.wake-enroll-add-voice-clicked(); }
-        re-record => { root.wake-enroll-rerecord-clicked(); }
-        save-clicked => { root.wake-enroll-save-clicked(); }
-        cancel-clicked => { root.wake-enroll-cancel-clicked(); }
+        still: root.motion-snap;
+        preset-selected(i) => { if (root.wake-enroll-open-cond) { root.wake-enroll-preset-selected(i); } }
+        custom-selected-clicked => { if (root.wake-enroll-open-cond) { root.wake-enroll-custom-clicked(); } }
+        start-recording => { if (root.wake-enroll-open-cond) { root.wake-enroll-start-clicked(); } }
+        add-another-voice => { if (root.wake-enroll-open-cond) { root.wake-enroll-add-voice-clicked(); } }
+        re-record => { if (root.wake-enroll-open-cond) { root.wake-enroll-rerecord-clicked(); } }
+        save-clicked => { if (root.wake-enroll-open-cond) { root.wake-enroll-save-clicked(); } }
+        cancel-clicked => { if (root.wake-enroll-open-cond) { root.wake-enroll-cancel-clicked(); } }
+    }
+    if !root.wake-enroll-open-cond && root.wake-enroll-mounted: TouchArea {
+        width: root.width;
+        height: root.height;
     }
 
     // ---- Visual Clock Face Gallery & Editor overlay (long-press Clock or Settings -> Clock Face).
-    QuackClockEditorOverlay {
+    clock-editor := QuackClockEditorOverlay {
         open <=> root.clock-editor-open;
+        orient-snapping: root.orient-snapping || root.orient-settle < 0.999;
         clock-face <=> root.clock-face;
         clock-text: root.clock;
         clock-hours: root.clock-hours;
@@ -5874,19 +6738,19 @@ export component CompanionWindow inherits Window {
         still: root.quiet-motion;
         gpu-transforms: root.gpu-renderer;
         clock-face-changed(face) => {
-            root.quack-clock-face-changed(face);
+            if (root.clock-editor-open) { root.quack-clock-face-changed(face); }
         }
         show-date-changed(v) => {
-            root.clock-show-date-changed(v);
+            if (root.clock-editor-open) { root.clock-show-date-changed(v); }
         }
         use-24h-changed(v) => {
-            root.clock-24h-changed(v);
+            if (root.clock-editor-open) { root.clock-24h-changed(v); }
         }
     }
 
     // ---- Photo Screen Saver Setup & Zero-Typing iCloud QR Link overlay ----
-    if root.desk && (root.quack-screensaver-setup-open || root.quack-screensaver-setup-open-amt > 0.001): QuackScreensaverSetupOverlay {
-        open-amt: root.quack-screensaver-setup-open-amt;
+    if root.screensaver-setup-mounted: QuackScreensaverSetupOverlay {
+        open-amt: root.screensaver-setup-eff;
         sleep: root.quack-focus-mode == "sleep";
         x: 0;
         y: 0;
@@ -5908,72 +6772,83 @@ export component CompanionWindow inherits Window {
         qr-image: root.quack-screensaver-qr-image;
         qr-status: root.quack-screensaver-qr-status;
         still: root.quiet-motion;
-        orient-snapping: root.orient-snapping;
+        orient-snapping: root.orient-snapping || root.orient-settle < 0.999;
         enabled-changed(en) => {
-            root.quack-screensaver-enabled-changed(en);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-enabled-changed(en); }
         }
         slide-seconds-changed(sec) => {
-            root.quack-screensaver-slide-seconds-changed(sec);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-slide-seconds-changed(sec); }
         }
         idle-seconds-changed(sec) => {
-            root.quack-screensaver-idle-seconds-changed(sec);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-idle-seconds-changed(sec); }
         }
         style-changed(s) => {
-            root.quack-screensaver-style-changed(s);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-style-changed(s); }
         }
         mix-mode-changed(m) => {
-            root.quack-screensaver-mix-mode-changed(m);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-mix-mode-changed(m); }
         }
         show-clock-changed(en) => {
-            root.quack-screensaver-show-clock-changed(en);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-show-clock-changed(en); }
         }
         show-caption-changed(en) => {
-            root.quack-screensaver-show-caption-changed(en);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-show-caption-changed(en); }
         }
         on-this-day-changed(en) => {
-            root.quack-screensaver-on-this-day-changed(en);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-on-this-day-changed(en); }
         }
         album-toggled(id) => {
-            root.quack-screensaver-album-toggled(id);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-album-toggled(id); }
         }
         album-removed(id) => {
-            root.quack-screensaver-album-removed(id);
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-album-removed(id); }
         }
         restore-hidden => {
-            root.quack-screensaver-restore-hidden();
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-restore-hidden(); }
         }
         start-qr-link => {
-            root.quack-screensaver-qr-image = @image-url("");
-            root.quack-screensaver-qr-status = "Preparing the link…";
-            root.quack-screensaver-qr-open = true;
-            root.quack-screensaver-start-qr-link();
+            if (root.quack-screensaver-setup-open) {
+                root.quack-screensaver-qr-image = @image-url("");
+                root.quack-screensaver-qr-status = "Preparing the link…";
+                root.quack-screensaver-qr-open = true;
+                root.quack-screensaver-start-qr-link();
+            }
         }
         stop-qr-link => {
-            root.quack-screensaver-stop-qr-link();
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-stop-qr-link(); }
         }
         sync-now => {
-            root.quack-screensaver-sync-now();
+            if (root.quack-screensaver-setup-open) { root.quack-screensaver-sync-now(); }
         }
         preview-clicked => {
-            root.quack-screensaver-setup-open = false;
-            root.quack-screensaver-qr-open = false;
-            root.quack-screensaver-preview();
+            if (root.quack-screensaver-setup-open) {
+                root.quack-screensaver-setup-open = false;
+                root.quack-screensaver-qr-open = false;
+                root.quack-screensaver-preview();
+            }
         }
         close-clicked => {
-            root.quack-screensaver-setup-open = false;
-            root.quack-screensaver-qr-open = false;
-            root.quack-screensaver-setup-closed();
+            if (root.quack-screensaver-setup-open) {
+                root.quack-screensaver-setup-open = false;
+                root.quack-screensaver-qr-open = false;
+                root.quack-screensaver-setup-closed();
+            }
         }
+    }
+    if !root.quack-screensaver-setup-open && root.screensaver-setup-mounted: TouchArea {
+        width: root.width;
+        height: root.height;
     }
 
     // ---- Auto Presence & Auto-Wake Setup overlay ----
-    if root.quack-presence-setup-open && root.desk && !root.is-night: QuackPresenceSetupOverlay {
+    if root.presence-setup-mounted: QuackPresenceSetupOverlay {
+        open-amt: root.presence-setup-eff;
         x: 0;
         y: 0;
         width: root.width;
         height: root.height;
         portrait: root.portrait;
-        still: root.quiet-motion;
+        still: root.motion-snap;
         zone-label: root.quack-presence-zone;
         sensor-status: root.quack-presence-sensor-status;
         auto-wake <=> root.quack-presence-auto-wake;
@@ -5983,36 +6858,43 @@ export component CompanionWindow inherits Window {
         ultrasonic-pet-pause <=> root.quack-presence-ultrasonic-pet-pause;
         empty-sleep-secs <=> root.quack-presence-empty-sleep-secs;
         close-requested => {
-            root.quack-presence-setup-open = false;
-            root.quack-presence-setup-closed();
+            if (root.presence-setup-open-cond) {
+                root.quack-presence-setup-open = false;
+                root.quack-presence-setup-closed();
+            }
         }
         auto-wake-changed(v) => {
-            root.quack-presence-auto-wake-changed(v);
+            if (root.presence-setup-open-cond) { root.quack-presence-auto-wake-changed(v); }
         }
         dark-sleep-changed(v) => {
-            root.quack-presence-dark-sleep-changed(v);
+            if (root.presence-setup-open-cond) { root.quack-presence-dark-sleep-changed(v); }
         }
         wave-gestures-changed(v) => {
-            root.quack-presence-wave-gestures-changed(v);
+            if (root.presence-setup-open-cond) { root.quack-presence-wave-gestures-changed(v); }
         }
         ultrasonic-changed(v) => {
-            root.quack-presence-ultrasonic-changed(v);
+            if (root.presence-setup-open-cond) { root.quack-presence-ultrasonic-changed(v); }
         }
         ultrasonic-pet-pause-changed(v) => {
-            root.quack-presence-ultrasonic-pet-pause-changed(v);
+            if (root.presence-setup-open-cond) { root.quack-presence-ultrasonic-pet-pause-changed(v); }
         }
         empty-sleep-secs-changed(s) => {
-            root.quack-presence-empty-sleep-secs-changed(s);
+            if (root.presence-setup-open-cond) { root.quack-presence-empty-sleep-secs-changed(s); }
         }
+    }
+    if !root.presence-setup-open-cond && root.presence-setup-mounted: TouchArea {
+        width: root.width;
+        height: root.height;
     }
 
     // ---- Local Web Companion (Phone Companion QR & Pairing) overlay ----
-    if root.quack-companion-open && root.desk && !root.is-night: QuackCompanionOverlay {
+    if root.companion-mounted: QuackCompanionOverlay {
+        open-amt: root.companion-eff;
         x: 0;
         y: 0;
         width: root.width;
         height: root.height;
-        still: root.quiet-motion;
+        still: root.motion-snap;
         qr-image: root.quack-companion-qr-image;
         friendly-address: root.quack-companion-address;
         status-text: root.quack-companion-status;
@@ -6022,21 +6904,27 @@ export component CompanionWindow inherits Window {
         pending-device-name: root.quack-companion-pending-device;
         pending-code: root.quack-companion-pending-code;
         close => {
-            root.quack-companion-open = false;
-            root.quack-companion-close-requested();
+            if (root.companion-open-cond) {
+                root.quack-companion-open = false;
+                root.quack-companion-close-requested();
+            }
         }
         rotate-code => {
-            root.quack-companion-rotate-code();
+            if (root.companion-open-cond) { root.quack-companion-rotate-code(); }
         }
         approve-pairing => {
-            root.quack-companion-approve-pairing();
+            if (root.companion-open-cond) { root.quack-companion-approve-pairing(); }
         }
         deny-pairing => {
-            root.quack-companion-deny-pairing();
+            if (root.companion-open-cond) { root.quack-companion-deny-pairing(); }
         }
         unpair-all => {
-            root.quack-companion-unpair-all();
+            if (root.companion-open-cond) { root.quack-companion-unpair-all(); }
         }
+    }
+    if !root.companion-open-cond && root.companion-mounted: TouchArea {
+        width: root.width;
+        height: root.height;
     }
 
     // ---- Quiet off-home background job circular progress arc (just left of top-right corner icon).
@@ -6058,27 +6946,35 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Background Tasks overlay sheet (tapped from corner arc, Control Tray, or Clock job card; never in Night mode).
-    if root.jobs-sheet-open && root.desk && !root.is-night && root.sounds-title == "": QuackJobsSheet {
+    if root.jobs-sheet-mounted: QuackJobsSheet {
+        open-amt: root.jobs-sheet-eff;
+        still: root.motion-snap;
         jobs: root.jobs;
         close => {
-            root.jobs-sheet-open = false;
+            if (root.jobs-sheet-open-cond) { root.jobs-sheet-open = false; }
         }
         action-clicked(id) => {
-            root.jobs-sheet-open = false;
-            root.job-action-clicked(id);
+            if (root.jobs-sheet-open-cond) {
+                root.jobs-sheet-open = false;
+                root.job-action-clicked(id);
+            }
         }
         cancel-clicked(id) => {
-            root.job-cancel-clicked(id);
+            if (root.jobs-sheet-open-cond) { root.job-cancel-clicked(id); }
         }
         retry-clicked(id) => {
-            root.job-retry-clicked(id);
+            if (root.jobs-sheet-open-cond) { root.job-retry-clicked(id); }
         }
         dismiss-clicked(id) => {
-            root.job-dismiss-clicked(id);
+            if (root.jobs-sheet-open-cond) { root.job-dismiss-clicked(id); }
         }
         clear-all-clicked => {
-            root.job-dismiss-clicked("__clear_all__");
+            if (root.jobs-sheet-open-cond) { root.job-dismiss-clicked("__clear_all__"); }
         }
+    }
+    if !root.jobs-sheet-open-cond && root.jobs-sheet-mounted: TouchArea {
+        width: root.width;
+        height: root.height;
     }
 
     // ---- Camera Active Green Dot (top-right, #30D158, 8px — invisible when camera-streaming == false).
@@ -6266,11 +7162,14 @@ export component CompanionWindow inherits Window {
         }
     }
 
-    if root.pack-ready-message != "": Rectangle {
+    if root.pack-ready-message != "" || root.pack-ready-t > 0.001: Rectangle {
+        property <length> anchor-y: root.timer-glance-visible ? 68px : 20px;
+        animate anchor-y { duration: root.quiet-motion ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
         width: min(620px, parent.width - 48px);
         height: 56px;
         x: (parent.width - self.width) / 2;
-        y: root.top-push-inset + (root.timer-glance-visible ? 68px : 20px);
+        y: root.top-push-inset + self.anchor-y + MotionMath.pill-dy(root.pack-ready-t, root.pack-ready-message != "", false, 12px, 2px, root.motion-snap);
+        opacity: MotionMath.pill-alpha(root.pack-ready-t, root.pack-ready-message != "", root.motion-snap);
         background: Theme.surface;
         border-color: Theme.line;
         border-width: 1px;
@@ -6279,7 +7178,7 @@ export component CompanionWindow inherits Window {
             width: parent.width - 40px;
             height: parent.height;
             x: 20px;
-            text: root.pack-ready-message;
+            text: root.pack-ready-message != "" ? root.pack-ready-message : root.held-pack-ready-message;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -6288,13 +7187,14 @@ export component CompanionWindow inherits Window {
         }
     }
     // ---- Persistent Active Timer Glance Pill (#48): top-center (top-left offset on Weather) ----
-    if root.timer-glance-visible: QuackTimerGlancePill {
+    if root.timer-glance-visible || root.timer-glance-t > 0.001: QuackTimerGlancePill {
         property <bool> on-weather: root.norm-page == "weather" && !root.quack-screensaver-active;
         x: self.on-weather ? 84px : (root.width - self.width) / 2;
-        y: root.top-push-inset + 16px;
+        y: root.top-push-inset + 16px + MotionMath.pill-dy(root.timer-glance-t, root.timer-glance-visible, false, 12px, 2px, root.motion-snap);
+        opacity: MotionMath.pill-alpha(root.timer-glance-t, root.timer-glance-visible, root.motion-snap);
         max-w: self.on-weather ? max(160px, root.width / 2 - 180px) : min(320px, root.width - 420px);
-        text: root.active-timer-glance-text;
-        urgent: root.active-timer-glance-urgent;
+        text: root.active-timer-glance-text != "" ? root.active-timer-glance-text : root.held-timer-glance-text;
+        urgent: root.active-timer-glance-text != "" ? root.active-timer-glance-urgent : root.held-timer-glance-urgent;
         still: root.quiet-motion;
         clicked => {
             if (root.quack-screensaver-active) {
@@ -6306,27 +7206,32 @@ export component CompanionWindow inherits Window {
     }
 
     // ---- Floating Voice Tool Confirmation Pill (#47) when docked voice bar closes after chime-only ack ----
-    if root.floating-voice-tool-visible: QuackVoiceToolPill {
+    if root.floating-voice-tool-visible || root.voice-tool-t > 0.001: QuackVoiceToolPill {
+        property <length> anchor-y: (root.timer-glance-visible || (root.desk && root.norm-page == "weather" && !root.quack-screensaver-active)) ? 68px : 18px;
+        animate anchor-y { duration: root.quiet-motion ? 0ms : 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
         x: (root.width - self.width) / 2;
-        y: root.top-push-inset + ((root.timer-glance-visible || (root.desk && root.norm-page == "weather" && !root.quack-screensaver-active)) ? 68px : 18px);
+        y: root.top-push-inset + self.anchor-y + MotionMath.pill-dy(root.voice-tool-t, root.floating-voice-tool-visible, false, 12px, 2px, root.motion-snap);
         height: 44px;
+        opacity: MotionMath.pill-alpha(root.voice-tool-t, root.floating-voice-tool-visible, root.motion-snap);
         max-w: min(640px, root.width - 200px);
-        text: root.voice-tool-text;
-        ok: root.voice-tool-ok;
-        undo-shown: root.voice-tool-undo-shown;
+        text: root.voice-tool-text != "" ? root.voice-tool-text : root.held-voice-tool-text;
+        ok: root.voice-tool-text != "" ? root.voice-tool-ok : root.held-voice-tool-ok;
+        undo-shown: root.voice-tool-text != "" ? root.voice-tool-undo-shown : root.held-voice-tool-undo;
         undo-label: root.t.undo;
         still: root.quiet-motion;
         undo-clicked => { root.voice-tool-undo(); }
     }
 
     // ---- Background Now Playing Mini-Pill (#50): bottom-centered on sub-pages when Near ----
-    if root.now-playing-mini-pill-visible: QuackNowPlayingMiniPill {
+    if root.now-playing-mini-pill-visible || root.now-playing-t > 0.001: QuackNowPlayingMiniPill {
         x: (root.width - self.width) / 2;
-        y: root.norm-page == "home-app" ? root.height - 48px : root.height - 56px;
+        y: (root.norm-page == "home-app" ? root.height - 48px : root.height - 56px)
+            + MotionMath.pill-dy(root.now-playing-t, root.now-playing-mini-pill-visible, true, 14px, 2px, root.motion-snap);
         height: 44px;
+        opacity: MotionMath.pill-alpha(root.now-playing-t, root.now-playing-mini-pill-visible, root.motion-snap);
         max-w: min(480px, root.width - 96px);
-        text: root.now-playing-mini-pill-text;
-        youtube: root.youtube-receiver-active && !root.music-playing;
+        text: root.now-playing-mini-pill-visible ? root.now-playing-mini-pill-text : root.held-now-playing-text;
+        youtube: root.now-playing-mini-pill-visible ? (root.youtube-receiver-active && !root.music-playing) : root.held-now-playing-yt;
         still: root.quiet-motion;
         clicked => {
             if (root.music-playing) {
@@ -6340,7 +7245,10 @@ export component CompanionWindow inherits Window {
     }
 
     if root.voice-reveal > 0.001 && root.home-voice-surface && root.state != "error"
-        && root.desk && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup): Rectangle {
+        && root.desk && !root.ask-shown && !root.ask-done && !(root.done-shown && root.done-popup)
+        && !(root.sounds-flipping && root.sounds-flip-mode == "voice-to-sound")
+        && !((root.showing-canvas || root.canvas-t > 0.001) && root.canvas-from-voice): Rectangle {
+        property <float> voice-chrome-alpha: root.motion-snap ? 1.0 : clamp((root.voice-reveal - 0.59) / 0.41, 0.0, 1.0);
         x: 0px; width: root.width;
         height: root.height - root.top-push-inset;
         y: root.top-push-inset + (1 - root.voice-reveal) * self.height;
@@ -6348,11 +7256,13 @@ export component CompanionWindow inherits Window {
         TouchArea {}
         ShellKey {
             x: parent.width - 84px; y: 24px; width: 60px; height: 60px;
+            opacity: parent.voice-chrome-alpha;
             name: root.t.stop; glyph: QuackIcons.stop-square;
             activated => { root.dismiss-voice(); }
         }
         if root.show-false-wake: ShellKey {
             x: 24px; y: 24px;
+            opacity: parent.voice-chrome-alpha;
             label: root.t.false-wake != "" ? root.t.false-wake : root.localized("False wake", "Ложное срабатывание", "זיהוי שווא");
             name: self.label;
             activated => { root.false-wake-clicked(); }
@@ -6362,6 +7272,7 @@ export component CompanionWindow inherits Window {
             width: min(parent.width - 48px, self.preferred-width);
             height: 52px;
             spacing: 10px;
+            opacity: parent.voice-chrome-alpha;
             Rectangle {
                 horizontal-stretch: 1;
                 min-width: 140px;
@@ -6484,7 +7395,10 @@ export component CompanionWindow inherits Window {
     }
 
     // The alarm and reminder surfaces take priority over an unconfirmed restart.
-    if root.restart-confirmation-open && !root.restart-confirmation-blocked: Dialog {
+    if MotionMath.mounted(root.restart-dialog-open-cond, root.restart-dialog-t, root.motion-snap): Dialog {
+        open-amt: MotionMath.snap-t(root.restart-dialog-open-cond, root.restart-dialog-t, root.motion-snap);
+        interactive: root.restart-dialog-open-cond && self.open-amt >= 0.85;
+        still: root.motion-snap;
         centre-x: root.width / 2;
         box-width: min(560px, root.width - 48px);
         border: Theme.line;
@@ -6493,15 +7407,19 @@ export component CompanionWindow inherits Window {
         cancel: root.t.cancel;
         confirm: root.t.restart;
         answered(yes) => {
-            root.restart-confirmation-open = false;
-            if (yes) {
-                root.quack-restart-confirmed();
+            if (root.restart-dialog-open-cond) {
+                root.restart-confirmation-open = false;
+                if (yes) {
+                    root.quack-restart-confirmed();
+                }
             }
         }
     }
 
     // ---- The microphone's switch moved: a big card in the middle, over everything.
-    if root.mic-hud-shown: Dialog {
+    if MotionMath.mounted(root.mic-hud-shown, root.mic-hud-t, root.motion-snap): Dialog {
+        open-amt: MotionMath.snap-t(root.mic-hud-shown, root.mic-hud-t, root.motion-snap);
+        still: root.motion-snap;
         scrim: false;
         box-width: 420px;
         centre-x: root.dialog-cx;

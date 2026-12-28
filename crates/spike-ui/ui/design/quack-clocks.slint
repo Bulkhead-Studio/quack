@@ -7,6 +7,7 @@
 // clip containers for FemtoVG scissor path, 440ms split-flap physics gated to 0ms in Night/Sleep/still.
 
 import { Theme, Grid, Motion } from "tokens.slint";
+import { MotionMath } from "quack-transitions.slint";
 import { Icons } from "icons.slint";
 import { QuackIcons } from "quack-icons.slint";
 import { Feedback } from "components.slint";
@@ -874,6 +875,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
     in-out property <bool> show-date: true;
     in-out property <bool> use-24h: true;
     in property <bool> still: Feedback.reduced-motion;
+    in property <bool> orient-snapping: false;
     in property <bool> gpu-transforms: false;
     callback clock-face-changed(string);
     callback show-date-changed(bool);
@@ -881,6 +883,22 @@ export component QuackClockEditorOverlay inherits Rectangle {
     callback closed();
 
     property <bool> is-still: root.still || Theme.is-night;
+    property <bool> is-portrait: root.width < root.height;
+    property <bool> motion-off: root.is-still || root.orient-snapping;
+    private property <bool> editor-snapped: false;
+    changed is-portrait => { root.editor-snapped = true; }
+    changed motion-off => { if (root.motion-off) { root.editor-snapped = true; } }
+    changed open => { root.editor-snapped = false; }
+    property <float> open-amt: root.open ? 1.0 : 0.0;
+    animate open-amt {
+        duration: root.motion-off ? 0ms : (root.open ? Motion.modal-enter-ms : Motion.page-pop-ms);
+        easing: root.open ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> eff-amt: MotionMath.snap-t(root.open, root.open-amt, root.motion-off || root.editor-snapped);
+    property <bool> eff-mounted: MotionMath.mounted(root.open, root.open-amt, root.motion-off || root.editor-snapped);
+    out property <bool> qa-settled: MotionMath.settled(root.open, root.eff-amt);
+    property <float> content-alpha: (root.motion-off || root.editor-snapped) ? (root.open ? 1.0 : 0.0) : clamp(root.eff-amt / 0.78, 0.0, 1.0);
+    property <length> content-lift: (root.motion-off || root.editor-snapped) ? 0px : round((1.0 - root.eff-amt) * 18px / 1px) * 1px;
     property <int> selected-index: root.clock-face == "flip" ? 1
         : root.clock-face == "analog" ? 2
         : root.clock-face == "night" ? 3 : 0;
@@ -909,12 +927,20 @@ export component QuackClockEditorOverlay inherits Rectangle {
 
     width: 100%;
     height: 100%;
-    background: Theme.screen-bg.with-alpha(0.95);
-    visible: root.open;
+    background: transparent;
+    visible: root.eff-mounted;
+
+    // Opaque resting surface so the underlying clock never reads through the preview gallery.
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.screen-bg;
+        opacity: (root.motion-off || root.editor-snapped) ? 1.0 : clamp(root.eff-amt * 1.35, 0.0, 1.0);
+    }
 
     property <length> gallery-card-w: min(660px, root.width - 140px);
     TouchArea {
-        enabled: root.open;
+        enabled: root.open && root.eff-amt >= 0.85;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.dragging = false;
@@ -959,7 +985,7 @@ export component QuackClockEditorOverlay inherits Rectangle {
     // Top bar: title + Zero-Pill butter Done button.
     Text {
         x: 24px;
-        y: 22px;
+        y: 22px + root.content-lift;
         width: parent.width - 160px;
         height: 48px;
         text: "Clock Face";
@@ -967,14 +993,16 @@ export component QuackClockEditorOverlay inherits Rectangle {
         font-weight: 700;
         color: Theme.ink-white;
         vertical-alignment: center;
+        opacity: root.content-alpha;
     }
 
     Rectangle {
         x: parent.width - 24px - self.width;
-        y: 22px;
+        y: 22px + root.content-lift;
         width: 108px;
         height: 48px;
         border-radius: Grid.track-radius;
+        opacity: root.content-alpha;
         transform-scale: done-touch.pressed ? 0.96 : 1.0;
         background: done-touch.pressed ? Theme.butter.darker(0.12) : Theme.butter;
         border-width: 0px;
@@ -1010,16 +1038,12 @@ export component QuackClockEditorOverlay inherits Rectangle {
     // Horizontal swipe gallery of 4 real faces (Minimal, Flip, Analog, Night).
     Rectangle {
         x: 0px;
-        y: root.body-y;
+        y: root.body-y + root.content-lift;
         width: parent.width;
         height: 444px;
         clip: true;
-        transform-scale: root.open ? 1.0 : 0.97;
-
-        animate transform-scale {
-            duration: root.is-still ? 0ms : 220ms;
-            easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-        }
+        opacity: root.content-alpha;
+        transform-scale: (root.motion-off || root.editor-snapped) ? 1.0 : (0.97 + 0.03 * root.eff-amt);
 
         for face-idx in 4: Rectangle {
             property <int> rel: face-idx - root.selected-index;
@@ -1140,10 +1164,11 @@ export component QuackClockEditorOverlay inherits Rectangle {
     // Zero-Pill interactive pagination indicators (48x48px touch targets around squared segments).
     HorizontalLayout {
         x: (parent.width - self.preferred-width) / 2;
-        y: root.body-y + 433px;
+        y: root.body-y + 433px + root.content-lift;
         width: self.preferred-width;
         height: 48px;
         spacing: 2px;
+        opacity: root.content-alpha;
 
         for dot-idx in 4: Rectangle {
             width: root.selected-index == dot-idx ? 48px : 36px;
@@ -1183,10 +1208,11 @@ export component QuackClockEditorOverlay inherits Rectangle {
     // Zero-Pill household toggles: Show Date & 24-Hour Time.
     HorizontalLayout {
         x: (parent.width - self.preferred-width) / 2;
-        y: root.body-y + 498px;
+        y: root.body-y + 498px + root.content-lift;
         width: self.preferred-width;
         height: 56px;
         spacing: 16px;
+        opacity: root.content-alpha;
 
         // Toggle 1: Show Date
         Rectangle {
@@ -1285,11 +1311,15 @@ export component QuackClockEditorOverlay inherits Rectangle {
             h24-toggle-touch := TouchArea {
                 enabled: root.open;
                 clicked => {
-                    Feedback.tap();
-                    root.use-24h = !root.use-24h;
-                    root.use-24h-changed(root.use-24h);
+                    if (root.open) {
+                        Feedback.tap();
+                        root.use-24h = !root.use-24h;
+                        root.use-24h-changed(root.use-24h);
+                    }
                 }
             }
         }
     }
+
+    if !root.open && root.eff-mounted: TouchArea {}
 }

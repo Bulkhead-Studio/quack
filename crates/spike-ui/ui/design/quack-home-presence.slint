@@ -15,7 +15,8 @@
 // room happens in Rust on `room-selected`; an exiting gathering member is kept in the model with
 // `leaving: true` for `exit-ms` before Rust drops it.
 
-import { Grid, Theme } from "tokens.slint";
+import { Grid, Theme, Motion } from "tokens.slint";
+import { MotionMath } from "quack-transitions.slint";
 import { AppHeader } from "quack-libraries.slint";
 import { Icons } from "icons.slint";
 import { QuackBentoCard, QuackSegmentedTrack, QuackSegmentOption } from "quack-primitives.slint";
@@ -843,8 +844,13 @@ component MintDeviceSheet inherits Rectangle {
     in property <[string]> fan-modes: [];
     in property <[string]> swing-modes: [];
     in property <bool> still: false;
+    in property <float> open-amt: 1.0;
     callback closed();
     callback command(string, string, string);
+
+    property <float> amt: (root.still || Theme.is-night) ? (root.open-amt > 0.001 ? 1.0 : 0.0) : clamp(root.open-amt, 0.0, 1.0);
+    property <float> scrim-amt: clamp(self.amt / 0.82, 0.0, 1.0);
+    property <float> card-alpha: clamp(self.amt / 0.72, 0.0, 1.0);
 
     property <bool> portrait: root.width < root.height;
     property <bool> is-climate: root.sheet.kind == "climate";
@@ -1003,8 +1009,8 @@ component MintDeviceSheet inherits Rectangle {
     }
 
     background: root.portrait
-        ? #000000.with-alpha(clamp(1.0 - root.card-drag-y / max(1px, card.height), 0.0, 1.0) * 0.72)
-        : #00000096;
+        ? #000000.with-alpha(clamp(1.0 - root.card-drag-y / max(1px, card.height), 0.0, 1.0) * 0.72 * root.scrim-amt)
+        : #000000.with-alpha(0.59 * root.scrim-amt);
     animate background {
         duration: (root.still || Theme.is-night || root.card-dragging) ? 0ms : 170ms;
         easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
@@ -1022,18 +1028,26 @@ component MintDeviceSheet inherits Rectangle {
 
     // Backdrop tap dismisses the control sheet.
     TouchArea {
+        enabled: root.amt >= 0.85;
         clicked => {
             Feedback.back();
             root.closed();
         }
     }
 
+    property <bool> bottom-sheet: root.portrait && !root.is-climate;
+    property <length> enter-dy: self.bottom-sheet
+        ? round((1.0 - root.amt) * (card.height + 24px) / 1px) * 1px
+        : round((1.0 - root.amt) * 24px / 1px) * 1px;
+
     card := QuackBentoCard {
         width: root.is-climate ? min(parent.width - 48px,840px) : root.portrait ? parent.width - 48px : 780px;
         height: root.is-climate ? min(parent.height - 32px,560px) : root.portrait ? 760px : 520px;
         x: root.portrait ? 24px : (parent.width - self.width) / 2;
-        y: (root.portrait && !root.is-climate ? parent.height - self.height - 24px : (parent.height - self.height) / 2)
-            + (root.portrait ? root.card-drag-y : 0px);
+        y: (root.bottom-sheet ? parent.height - self.height - 24px : (parent.height - self.height) / 2)
+            + (root.portrait ? root.card-drag-y : 0px) + root.enter-dy;
+        transform-scale: root.bottom-sheet ? 1.0 : (0.97 + 0.03 * root.amt);
+        opacity: root.bottom-sheet ? 1.0 : root.card-alpha;
         role: "panel";
         still: root.still || Theme.is-night;
 
@@ -2243,31 +2257,79 @@ export component QuackMintHomeApp inherits Rectangle {
     }
 
     // ---- Device Control Sheet (Climate, Light, Fan, Cover) ----
-    if root.control-sheet.open: MintDeviceSheet {
+    property <bool> home-motion-off: root.still || Theme.is-night;
+    private property <bool> sheet-snapped: false;
+    private property <bool> lock-snapped: false;
+    changed portrait => {
+        root.sheet-snapped = true;
+        root.lock-snapped = true;
+    }
+    changed home-motion-off => {
+        if (root.home-motion-off) {
+            root.sheet-snapped = true;
+            root.lock-snapped = true;
+        }
+    }
+    property <bool> sheet-open-live: root.control-sheet.open;
+    changed sheet-open-live => { root.sheet-snapped = false; }
+    property <float> sheet-open-amt: root.sheet-open-live ? 1.0 : 0.0;
+    animate sheet-open-amt {
+        duration: root.home-motion-off ? 0ms : (root.sheet-open-live ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.sheet-open-live ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> sheet-eff: MotionMath.snap-t(root.sheet-open-live, root.sheet-open-amt, root.home-motion-off || root.sheet-snapped);
+    property <bool> sheet-mounted: MotionMath.mounted(root.sheet-open-live, root.sheet-open-amt, root.home-motion-off || root.sheet-snapped);
+    property <MintControlSheet> held-control-sheet;
+    changed control-sheet => {
+        if (root.control-sheet.open) {
+            root.held-control-sheet = root.control-sheet;
+        }
+    }
+    if root.sheet-mounted: Rectangle {
         width: root.width;
         height: root.height;
-        sheet: root.control-sheet;
-        hvac-modes: root.sheet-hvac-modes;
-        fan-modes: root.sheet-fan-modes;
-        swing-modes: root.sheet-swing-modes;
-        still: root.still || Theme.is-night;
-        closed => { root.device-sheet-closed(); }
-        command(id, action, arg) => { root.device-command(id, action, arg); }
+        MintDeviceSheet {
+            width: parent.width;
+            height: parent.height;
+            sheet: root.sheet-open-live ? root.control-sheet : root.held-control-sheet;
+            open-amt: root.sheet-eff;
+            hvac-modes: root.sheet-hvac-modes;
+            fan-modes: root.sheet-fan-modes;
+            swing-modes: root.sheet-swing-modes;
+            still: root.home-motion-off || root.sheet-snapped;
+            closed => { if (root.sheet-open-live) { root.device-sheet-closed(); } }
+            command(id, action, arg) => { if (root.sheet-open-live) { root.device-command(id, action, arg); } }
+        }
+        // Stationary top-z shield prevents any departing sheet control (e.g. Cover Open) or
+        // underlying Home tile from firing during the 180ms dismissal animation.
+        if !root.sheet-open-live: TouchArea {}
     }
 
-    // ---- Lock confirm sheet (static scrim, explicit confirm for every lock change) ----
-    if root.confirm-open && root.confirm-valid: Rectangle {
+    // ---- Lock confirm sheet (animated modal, explicit confirm for every lock change) ----
+    property <bool> lock-confirm-shown: root.confirm-open && root.confirm-valid;
+    changed lock-confirm-shown => { root.lock-snapped = false; }
+    property <float> lock-confirm-amt: self.lock-confirm-shown ? 1.0 : 0.0;
+    animate lock-confirm-amt {
+        duration: root.home-motion-off ? 0ms : (root.lock-confirm-shown ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.lock-confirm-shown ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> lock-eff: MotionMath.snap-t(root.lock-confirm-shown, root.lock-confirm-amt, root.home-motion-off || root.lock-snapped);
+    property <bool> lock-mounted: MotionMath.mounted(root.lock-confirm-shown, root.lock-confirm-amt, root.home-motion-off || root.lock-snapped);
+    if root.lock-mounted: Rectangle {
         width: root.width;
         height: root.height;
-        background: Theme.scrim;
+        background: #000000.with-alpha(0.80 * clamp(root.lock-eff / 0.82, 0.0, 1.0));
         TouchArea {
-            clicked => { root.confirm-open = false; }
+            enabled: root.lock-confirm-shown && root.lock-eff >= 0.85;
+            clicked => { if (root.lock-confirm-shown) { root.confirm-open = false; } }
         }
         Rectangle {
             x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
+            y: (parent.height - self.height) / 2 + round((1.0 - root.lock-eff) * 14px / 1px) * 1px;
             width: 600px;
             height: 280px;
+            transform-scale: 0.965 + 0.035 * root.lock-eff;
+            opacity: clamp(root.lock-eff / 0.72, 0.0, 1.0);
             border-radius: 20px;
             background: Theme.panel;
             border-width: 1px;
@@ -2328,10 +2390,11 @@ export component QuackMintHomeApp inherits Rectangle {
                         vertical-alignment: center;
                     }
                     ok-touch := TouchArea {
+                        enabled: root.lock-confirm-shown;
                         clicked => {
-                            Feedback.tap();
-                            root.confirm-open = false;
-                            if root.confirm-valid {
+                            if (root.lock-confirm-shown && root.confirm-valid) {
+                                Feedback.tap();
+                                root.confirm-open = false;
                                 root.lock-confirmed(root.confirm-id, !root.confirm-locked-now);
                             }
                         }
@@ -2339,6 +2402,7 @@ export component QuackMintHomeApp inherits Rectangle {
                 }
             }
         }
+        if !root.lock-confirm-shown: TouchArea {}
     }
 
     // ---- Inline Home command failure toast (self-contained inside QuackMintHomeApp) ----

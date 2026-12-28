@@ -4,7 +4,8 @@
 
 // Project Quack YouTube browse/playback shell and AirPlay / Music Now Playing app.
 
-import { Theme, Grid } from "tokens.slint";
+import { Theme, Grid, Motion } from "tokens.slint";
+import { MotionMath } from "quack-transitions.slint";
 import { QuackBentoCard, QuackPhotoCard, QuackSegmentedTrack } from "quack-primitives.slint";
 import { AppHeader, AppPhotoCorners } from "quack-libraries.slint";
 import { Icons } from "icons.slint";
@@ -632,6 +633,7 @@ export component QuackYouTubeApp inherits Rectangle {
         root.pending-seek = false;
         root.control-held = false;
         root.browse-scroll-y = 0px;
+        root.queue-snapped = true;
         if (root.playing) { root.bump-hud(); }
     }
 
@@ -1654,20 +1656,47 @@ export component QuackYouTubeApp inherits Rectangle {
         }
     }
 
-    if !root.kids-blocked && root.playing && root.queue-open: Rectangle {
-        background: Theme.scrim;
-        TouchArea { clicked => { root.queue-open = false; } }
+    private property <bool> queue-shown: !root.kids-blocked && root.playing && root.queue-open;
+    private property <bool> queue-motion-off: root.still || Theme.is-night;
+    private property <bool> queue-snapped: false;
+    changed queue-motion-off => { if (root.queue-motion-off) { root.queue-snapped = true; } }
+    changed queue-shown => { root.queue-snapped = false; }
+    private property <float> queue-amt: self.queue-shown ? 1.0 : 0.0;
+    animate queue-amt {
+        duration: root.queue-motion-off ? 0ms : (root.queue-shown ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.queue-shown ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    private property <float> queue-eff: MotionMath.snap-t(root.queue-shown, root.queue-amt, root.queue-motion-off || root.queue-snapped);
+    private property <bool> queue-mounted: MotionMath.mounted(root.queue-shown, root.queue-amt, root.queue-motion-off || root.queue-snapped);
+
+    if root.queue-mounted: Rectangle {
+        background: #000000.with-alpha(0.80 * clamp(root.queue-eff / 0.82, 0.0, 1.0));
+        clip: true;
+        TouchArea {
+            enabled: root.queue-shown && root.queue-eff >= 0.85;
+            clicked => { if (root.queue-shown) { root.queue-open = false; } }
+        }
         Rectangle {
-            x: 20px; y: 95px; width: min(560px, parent.width - 40px); height: min(parent.height - 190px, root.up-next.length * 120px);
+            property <length> panel-w: min(560px, parent.width - 40px);
+            x: 20px - round((1.0 - root.queue-eff) * (self.panel-w + 20px) / 1px) * 1px;
+            y: 95px;
+            width: self.panel-w;
+            height: min(parent.height - 190px, root.up-next.length * 120px);
             background: Theme.panel; border-radius: 16px; clip: true;
             Flickable {
                 content-height: root.up-next.length * 120px;
                 for v[i] in root.up-next: YouTubeUpNextRow {
                     y: i * 120px; width: parent.width; video: v; still: root.still;
-                    clicked(id) => { root.queue-open = false; root.video-clicked(id); }
+                    clicked(id) => {
+                        if (root.queue-shown) {
+                            root.queue-open = false;
+                            root.video-clicked(id);
+                        }
+                    }
                 }
             }
         }
+        if !root.queue-shown: TouchArea {}
     }
 }
 
@@ -1740,13 +1769,29 @@ export component QuackAirPlayApp inherits Rectangle {
         - root.scrub-band-h - root.rooms-band-h;
     private property <length> divider-y: root.body-bottom + (root.duration-ms > 0 ? 58px : 8px);
     private property <length> mode-track-x: root.width - 222px - 36px - (root.volume-hud-open || root.volume-percent < 0 ? 58px : 108px);
-    private property <length> music-card-w: !root.portrait && root.lyrics-open ? (root.width - 64px) * 0.47 : root.width - 48px;
-    private property <length> music-card-h: (root.body-bottom - root.body-top) * (root.lyrics-open && root.portrait ? 0.47 : 1.0);
+    private property <bool> motion-off: root.still || Theme.is-night;
+    private property <bool> lyrics-snapped: false;
+    changed portrait => { root.lyrics-snapped = true; }
+    private property <float> lyrics-reveal: root.lyrics-open ? 1.0 : 0.0;
+    animate lyrics-reveal {
+        duration: root.motion-off ? 0ms : (root.lyrics-open ? 240ms : Motion.page-pop-ms);
+        easing: root.lyrics-open ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    private property <float> lyrics-eff: MotionMath.snap-t(root.lyrics-open, root.lyrics-reveal, root.motion-off || root.lyrics-snapped);
+    private property <bool> lyrics-mounted: MotionMath.mounted(root.lyrics-open, root.lyrics-reveal, root.motion-off || root.lyrics-snapped);
+    private property <length> full-card-w: root.width - 48px;
+    private property <length> split-card-w: (root.width - 64px) * 0.47;
+    private property <length> full-card-h: root.body-bottom - root.body-top;
+    private property <length> music-card-w: !root.portrait
+        ? root.full-card-w + (root.split-card-w - root.full-card-w) * root.lyrics-eff
+        : root.full-card-w;
+    private property <length> music-card-h: root.portrait
+        ? root.full-card-h * (1.0 - 0.53 * root.lyrics-eff)
+        : root.full-card-h;
     private property <length> cover-size: min(270px, max(65px, root.music-card-h - 110px));
-    private property <bool> center-art: root.portrait || !root.lyrics-open;
+    private property <bool> center-art: root.portrait || root.lyrics-eff < 0.5;
     private property <bool> lyric-easing: false;
     private property <duration> lyric-start;
-    private property <bool> motion-off: root.still || Theme.is-night;
     private property <float> lyric-remaining: root.lyric-easing && !root.motion-off
         ? 1.0 - clamp((animation-tick() - root.lyric-start) / 240ms, 0.0, 1.0) : 0.0;
     private property <length> lyric-lift: 14px * root.lyric-remaining * root.lyric-remaining * root.lyric-remaining;
@@ -1757,7 +1802,12 @@ export component QuackAirPlayApp inherits Rectangle {
             lyric-timer.restart();
         }
     }
-    changed motion-off => { if (root.motion-off) { root.lyric-easing = false; } }
+    changed motion-off => {
+        if (root.motion-off) {
+            root.lyric-easing = false;
+            root.lyrics-snapped = true;
+        }
+    }
     changed progress-ms => {
         if (root.pending-seek && abs(root.prog-ratio - root.scrub-ratio) <= 0.03) {
             root.pending-seek = false;
@@ -1841,7 +1891,10 @@ export component QuackAirPlayApp inherits Rectangle {
         border-radius: 4px;
         background: Theme.orange;
     }
-    changed lyrics-open => { mode-track.selected-id = root.lyrics-open ? "lyrics" : "cover"; }
+    changed lyrics-open => {
+        root.lyrics-snapped = false;
+        mode-track.selected-id = root.lyrics-open ? "lyrics" : "cover";
+    }
 
     if root.playing: Rectangle {
         x: parent.width - self.width - 24px;
@@ -1968,18 +2021,15 @@ export component QuackAirPlayApp inherits Rectangle {
         QuackBentoCard {
             x: root.portrait ? 24px : root.music-card-w + 40px;
             y: root.portrait ? root.body-top + root.music-card-h + 16px : root.body-top;
-            width: parent.width - self.x - 24px;
-            height: root.body-bottom - self.y;
+            width: max(0px, parent.width - self.x - 24px);
+            height: max(0px, root.body-bottom - self.y);
             role: "panel"; radius: 30px;
             outline-color: Theme.tile-outline;
             still: root.still || Theme.is-night;
-            visible: root.lyrics-open;
-            animate x {
-                duration: (root.still || Theme.is-night) ? 0ms : 240ms;
-                easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
-            }
+            opacity: clamp(root.lyrics-eff / 0.72, 0.0, 1.0);
+            visible: root.lyrics-mounted;
 
-            if root.lyrics-open && root.lyrics-is-plain && root.plain-lyrics-text != "": Rectangle {
+            if root.lyrics-mounted && root.lyrics-is-plain && root.plain-lyrics-text != "": Rectangle {
                 x: 24px;
                 y: 18px;
                 width: static-badge-lbl.preferred-width + 20px;
@@ -2002,7 +2052,7 @@ export component QuackAirPlayApp inherits Rectangle {
                 }
             }
 
-            if root.lyrics-open && root.lyrics-is-plain && root.plain-lyrics-text != "": Flickable {
+            if root.lyrics-mounted && root.lyrics-is-plain && root.plain-lyrics-text != "": Flickable {
                 x: 24px;
                 y: 58px;
                 width: parent.width - 48px;

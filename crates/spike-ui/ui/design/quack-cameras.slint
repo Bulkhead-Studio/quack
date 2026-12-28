@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Andrea Mattera
 
 import { ScrollView } from "std-widgets.slint";
-import { Theme, Type, Grid } from "tokens.slint";
+import { Theme, Type, Grid, Motion } from "tokens.slint";
+import { MotionMath } from "quack-transitions.slint";
 import { QuackPhotoCard, QuackSegmentedTrack } from "quack-primitives.slint";
 import { AppHeader, AppPhotoCorners } from "quack-libraries.slint";
 import { QuackLoadingStage } from "quack-components.slint";
@@ -271,6 +272,20 @@ export component QuackCamerasApp inherits Rectangle {
     in property <bool> constant-monitor: true;
     out property <bool> picker-open: false;
     out property <bool> hud-shown: false;
+    property <bool> picker-shown: root.active && root.picker-open;
+    property <bool> is-portrait: root.width < root.height;
+    property <bool> motion-off: root.still || Theme.is-night;
+    private property <bool> picker-snapped: false;
+    changed is-portrait => { root.picker-snapped = true; }
+    changed motion-off => { if (root.motion-off) { root.picker-snapped = true; } }
+    changed picker-shown => { root.picker-snapped = false; }
+    property <float> picker-amt: self.picker-shown ? 1.0 : 0.0;
+    animate picker-amt {
+        duration: root.motion-off ? 0ms : (root.picker-shown ? Motion.page-push-ms : Motion.page-pop-ms);
+        easing: root.picker-shown ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    property <float> picker-eff: MotionMath.snap-t(root.picker-shown, root.picker-amt, root.motion-off || root.picker-snapped);
+    property <bool> picker-mounted: MotionMath.mounted(root.picker-shown, root.picker-amt, root.motion-off || root.picker-snapped);
     callback back;
     callback set-layout(int);
     callback select-camera(int, string);
@@ -505,17 +520,21 @@ export component QuackCamerasApp inherits Rectangle {
         }
     }
 
-    if root.active && root.picker-open: Rectangle {
+    if root.picker-mounted: Rectangle {
         width: parent.width;
         height: parent.height;
-        background: Theme.scrim;
+        background: #000000.with-alpha(0.80 * clamp(root.picker-eff / 0.82, 0.0, 1.0));
+        clip: true;
 
-        TouchArea { clicked => { root.dismiss-picker(); } }
+        TouchArea {
+            enabled: root.picker-shown && root.picker-eff >= 0.85;
+            clicked => { if (root.picker-shown) { root.dismiss-picker(); } }
+        }
 
         Rectangle {
             width: min(440px, parent.width);
             height: parent.height;
-            x: parent.width - self.width;
+            x: parent.width - self.width + round((1.0 - root.picker-eff) * self.width / 1px) * 1px;
             background: Theme.surface;
             border-width: 1px;
             border-color: Theme.line;
@@ -537,7 +556,7 @@ export component QuackCamerasApp inherits Rectangle {
                         height: 44px;
                         selected: true;
                         label: @tr("Done");
-                        activate => { root.dismiss-picker(); }
+                        activate => { if (root.picker-shown) { root.dismiss-picker(); } }
                     }
                 }
                 VerticalLayout {
@@ -555,7 +574,7 @@ export component QuackCamerasApp inherits Rectangle {
                             width: 120px;
                             height: 38px;
                             label: @tr("+ Pin view");
-                            activate => { root.pin-preset(); }
+                            activate => { if (root.picker-shown) { root.pin-preset(); } }
                         }
                     }
                     if root.presets.length > 0: HorizontalLayout {
@@ -566,11 +585,15 @@ export component QuackCamerasApp inherits Rectangle {
                             label: preset.name + " · " + preset.layout;
                             supports-hold: true;
                             activate => {
-                                root.open-preset(preset.id);
-                                root.dismiss-picker();
+                                if (root.picker-shown) {
+                                    root.open-preset(preset.id);
+                                    root.dismiss-picker();
+                                }
                             }
                             hold => {
-                                root.delete-preset(preset.id);
+                                if (root.picker-shown) {
+                                    root.delete-preset(preset.id);
+                                }
                             }
                         }
                     }
@@ -664,12 +687,14 @@ export component QuackCamerasApp inherits Rectangle {
                                 }
                                 choice-touch := TouchArea {
                                     clicked => {
-                                        Feedback.tap();
-                                        let slot = root.selected-slot;
-                                        root.select-camera(slot, camera.id);
-                                        root.picker-slot = slot;
-                                        root.selected-source = camera.id;
-                                        root.dismiss-picker();
+                                        if (root.picker-shown) {
+                                            Feedback.tap();
+                                            let slot = root.selected-slot;
+                                            root.select-camera(slot, camera.id);
+                                            root.picker-slot = slot;
+                                            root.selected-source = camera.id;
+                                            root.dismiss-picker();
+                                        }
                                     }
                                 }
                             }
@@ -682,10 +707,12 @@ export component QuackCamerasApp inherits Rectangle {
                         width: 112px;
                         height: 44px;
                         label: @tr("Refresh");
-                        activate => { root.refresh-cameras(); }
+                        activate => { if (root.picker-shown) { root.refresh-cameras(); } }
                     }
                 }
             }
         }
+        // Stationary full-stage shield absorbs all taps while the picker is dismissing.
+        if !root.picker-shown: TouchArea {}
     }
 }

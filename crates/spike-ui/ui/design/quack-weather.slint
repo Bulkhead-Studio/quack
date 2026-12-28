@@ -6,6 +6,7 @@
 // focus, Apple Weather-style hourly & 7-day temperature range cards, and 2x2 / 4-col metrics.
 
 import { Theme, Grid, Motion } from "tokens.slint";
+import { MotionMath } from "quack-transitions.slint";
 import { AppHeader } from "quack-libraries.slint";
 import { Icons } from "icons.slint";
 import { QuackBentoCard } from "quack-primitives.slint";
@@ -209,6 +210,61 @@ export component QuackWeatherApp inherits Rectangle {
     callback edit-location();
     in-out property <string> detail-kind;
     private property <string> selected-date;
+    private property <int> prev-date-index: -1;
+    private property <bool> day-slide-snapping: false;
+    private property <length> day-slide-x: 0px;
+    animate day-slide-x {
+        duration: (root.motion-off || root.day-slide-snapping) ? 0ms : Motion.day-switch-ms;
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    day-slide-kick := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.day-slide-snapping = false;
+            root.day-slide-x = 0px;
+        }
+    }
+    private property <bool> detail-push-snapping: false;
+    private property <length> detail-push-x: 0px;
+    animate detail-push-x {
+        duration: (root.motion-off || root.detail-push-snapping) ? 0ms : (root.detail ? Motion.page-push-ms : Motion.page-pop-ms);
+        easing: cubic-bezier(0.22, 1.0, 0.36, 1.0);
+    }
+    detail-push-kick := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.detail-push-snapping = false;
+            root.detail-push-x = 0px;
+        }
+    }
+    private property <string> prev-detail-kind: "";
+    private property <bool> detail-snapped: false;
+    private property <bool> loc-snapped: false;
+    changed portrait => {
+        day-slide-kick.running = false;
+        detail-push-kick.running = false;
+        root.detail-snapped = true;
+        root.loc-snapped = true;
+    }
+    changed motion-off => {
+        if (root.motion-off) {
+            day-slide-kick.running = false;
+            detail-push-kick.running = false;
+            root.detail-snapped = true;
+            root.loc-snapped = true;
+        }
+    }
+    private property <float> location-open-amt: root.detail-kind == "location" ? 1.0 : 0.0;
+    animate location-open-amt {
+        duration: root.motion-off ? 0ms : (root.detail-kind == "location" ? Motion.modal-enter-ms : Motion.modal-exit-ms);
+        easing: root.detail-kind == "location" ? cubic-bezier(0.22, 1.0, 0.36, 1.0) : cubic-bezier(0.40, 0.0, 0.80, 0.50);
+    }
+    private property <float> loc-eff: MotionMath.snap-t(root.detail-kind == "location", root.location-open-amt, root.motion-off || root.loc-snapped);
+    private property <bool> loc-mounted: MotionMath.mounted(root.detail-kind == "location", root.location-open-amt, root.motion-off || root.loc-snapped);
     private property <int> date-index: root.selected-date == "" ? -1
         : root.matches-date(0) ? 0 : root.matches-date(1) ? 1 : root.matches-date(2) ? 2
         : root.matches-date(3) ? 3 : root.matches-date(4) ? 4 : root.matches-date(5) ? 5
@@ -219,12 +275,33 @@ export component QuackWeatherApp inherits Rectangle {
     changed date-index => {
         if (root.detail-kind == "daily" && root.date-index < 0) {
             root.detail-kind = "";
+        } else if (!root.motion-off && root.detail-kind == "daily" && root.prev-date-index >= 0 && root.date-index >= 0 && root.date-index != root.prev-date-index) {
+            day-slide-kick.running = false;
+            root.detail-snapped = false;
+            root.day-slide-snapping = true;
+            root.day-slide-x = (root.date-index > root.prev-date-index ? 24px : -24px) * (root.rtl ? -1.0 : 1.0);
+            day-slide-kick.running = true;
         }
+        root.prev-date-index = root.date-index;
     }
     changed detail-kind => {
+        root.loc-snapped = false;
         if (root.detail-kind != "daily") {
             root.selected-date = "";
+            root.prev-date-index = -1;
         }
+        if (!root.motion-off && (root.detail-kind == "daily" || (root.prev-detail-kind == "daily" && root.detail-kind == ""))) {
+            detail-push-kick.running = false;
+            root.detail-snapped = false;
+            root.detail-push-snapping = true;
+            root.detail-push-x = (root.detail-kind == "daily" ? 64px : -48px) * (root.rtl ? -1.0 : 1.0);
+            detail-push-kick.running = true;
+        } else {
+            detail-push-kick.running = false;
+            root.detail-push-snapping = false;
+            root.detail-push-x = 0px;
+        }
+        root.prev-detail-kind = root.detail-kind;
     }
     public function open-detail(kind: string, index: int) {
         if root.ambient-moment { root.engaged(); }
@@ -309,7 +386,7 @@ export component QuackWeatherApp inherits Rectangle {
         }
     }
     body := VerticalLayout {
-        x: 24px; y: root.body-top; width: root.body-width; height: root.body-height; spacing: 12px;
+        x: 24px + ((root.motion-off || root.detail-snapped) ? 0px : (root.detail-push-x + root.day-slide-x)); y: root.body-top; width: root.body-width; height: root.body-height; spacing: 12px;
         hero := QuackBentoCard {
             role: "sky"; radius: 28px; still: root.motion-off; vertical-stretch: 2;
             min-height: root.detail ? 210px : 180px;
@@ -387,14 +464,20 @@ export component QuackWeatherApp inherits Rectangle {
         }
         if root.ambient-moment && root.ambient-hint != "": ForecastButton { height: 44px; label: root.ambient-hint; clicked => { root.engaged(); } }
     }
-    if root.detail-kind == "location": Rectangle {
-        background: #00000088;
-        TouchArea { clicked => { root.detail-kind = ""; } }
+    if root.loc-mounted: loc-modal := Rectangle {
+        property <float> amt: root.loc-eff;
+        background: #000000.with-alpha(0.53 * clamp(self.amt / 0.82, 0.0, 1.0));
+        TouchArea {
+            enabled: root.detail-kind == "location" && loc-modal.amt >= 0.85;
+            clicked => { if (root.detail-kind == "location") { root.detail-kind = ""; } }
+        }
         panel := Rectangle {
             width: min(520px, parent.width - 48px);
             height: 254px;
             x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
+            y: (parent.height - self.height) / 2 + round((1.0 - loc-modal.amt) * 14px / 1px) * 1px;
+            transform-scale: 0.965 + 0.035 * loc-modal.amt;
+            opacity: clamp(loc-modal.amt / 0.72, 0.0, 1.0);
             background: Theme.panel;
             border-radius: 20px;
             TouchArea {}
@@ -424,19 +507,20 @@ export component QuackWeatherApp inherits Rectangle {
                     spacing: 10px;
                     ForecastButton {
                         label: "Ask about a city";
-                        clicked => { root.detail-kind = ""; root.ask-location(); }
+                        clicked => { if (root.detail-kind == "location") { root.detail-kind = ""; root.ask-location(); } }
                     }
                     ForecastButton {
                         label: "Set home city";
-                        clicked => { root.detail-kind = ""; root.edit-location(); }
+                        clicked => { if (root.detail-kind == "location") { root.detail-kind = ""; root.edit-location(); } }
                     }
                     ForecastButton {
                         label: "Done";
-                        clicked => { root.detail-kind = ""; }
+                        clicked => { if (root.detail-kind == "location") { root.detail-kind = ""; } }
                     }
                 }
             }
         }
+        if root.detail-kind != "location": TouchArea {}
     }
 
 }
