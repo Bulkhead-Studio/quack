@@ -496,8 +496,7 @@ def check_game_choices(client, dispatch, check, grab, prior):
     if not 2 <= count <= 6:
         raise AssertionError(f"expected 2 to 6 displayed choices, got {count}")
     for position in range(count):
-        # A wrong answer changes the revision too. A fresh score, rather
-        # than a changed revision, proves that the selected answer counted.
+        # A wrong answer changes the revision too. Only a fresh score proves that the selected answer counted.
         ref = visible()[position]["ref"]
         client.call("qa.act", action="tap", dispatch=dispatch, ref=ref, settle_ms=190)
         previous = frame
@@ -505,9 +504,10 @@ def check_game_choices(client, dispatch, check, grab, prior):
                            and s["canvas_round_id"] > previous["canvas_round_id"])
         if frame["canvas_score"] > initial["canvas_score"]:
             break
-    check("10d-canvas-quiz-touch-and-sfx", frame["canvas_score"] == initial["canvas_score"] + 1
-          and frame["canvas_round_index"] == initial["canvas_round_index"] + 1 and samples > 0,
-          f"score={frame['canvas_score']} index={frame['canvas_round_index']} frames={samples}")
+    # The right answer is celebrated on its own question. The next one then arrives without a touch.
+    cheer, frame = frame, game_frame(client, lambda s: s["canvas_round_index"] > initial["canvas_round_index"])
+    gained = [[f[k] - initial[k] for k in ("canvas_score", "canvas_round_index")] for f in (cheer, frame)]
+    check("10d-canvas-quiz-touch-and-sfx", gained == [[1, 0], [1, 1]] and samples > 0, f"gained={gained} frames={samples}")
     stale = game_command(client, initial, "show_hint")
     hint = game_command(client, frame, "show_hint")
     advanced = game_frame(client, lambda s: s["canvas_round_id"] > frame["canvas_round_id"])
