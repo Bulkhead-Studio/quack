@@ -41,6 +41,7 @@ struct Input {
     response_output_at: Option<Instant>,
     fallback_at: Option<Instant>,
     delivered: bool,
+    delivered_from_early_fallback: bool,
     delivered_text: Option<String>,
     revisions: u8,
     completed: bool,
@@ -224,6 +225,7 @@ impl GrokInputAsrState {
         let text = active.early_final.take()?;
         active.provisional = false;
         active.delivered = true;
+        active.delivered_from_early_fallback = true;
         active.delivered_text = Some(text.clone());
         Some(text)
     }
@@ -231,6 +233,7 @@ impl GrokInputAsrState {
     pub(super) fn finish_transcription(&mut self, text: &str) {
         if let Some(active) = self.active.as_mut() {
             active.delivered = true;
+            active.delivered_from_early_fallback = false;
             active.delivered_text = Some(text.trim().to_owned());
             active.provisional = false;
             active.fallback_at = None;
@@ -413,17 +416,24 @@ impl GrokInputAsrState {
         if active.delivered {
             let trimmed = text.trim();
             let same_named_item = id.is_some() && active.id.as_deref() == id;
+            let supersedes_early_fallback = active.delivered_from_early_fallback
+                && active
+                    .delivered_text
+                    .as_deref()
+                    .is_some_and(|prev| is_early_fallback_revision(prev, trimmed));
+            let extends_delivered = active
+                .delivered_text
+                .as_deref()
+                .is_some_and(|prev| is_same_item_transcript_extension(prev, trimmed));
             let can_revise = same_named_item
                 && !active.completed
                 && !matches!(self.response, Response::Interrupted)
                 && active.revisions < MAX_DELIVERED_REVISIONS
                 && !trimmed.is_empty()
-                && active
-                    .delivered_text
-                    .as_deref()
-                    .is_some_and(|prev| is_same_item_transcript_extension(prev, trimmed));
+                && (extends_delivered || supersedes_early_fallback);
             if can_revise {
                 active.revisions = active.revisions.saturating_add(1);
+                active.delivered_from_early_fallback = false;
                 active.transcribed = true;
                 return Ok(true);
             }
@@ -451,7 +461,15 @@ fn normalized_asr_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
-        if ('\u{0591}'..='\u{05C7}').contains(&ch) {
+        // Strip Hebrew combining marks while keeping maqaf (U+05BE) and punctuation as separators.
+        if matches!(
+            ch,
+            '\u{0591}'..='\u{05BD}'
+                | '\u{05BF}'
+                | '\u{05C1}'..='\u{05C2}'
+                | '\u{05C4}'..='\u{05C5}'
+                | '\u{05C7}'
+        ) {
             continue;
         }
         if ch.is_alphanumeric() {
@@ -466,6 +484,51 @@ fn normalized_asr_words(text: &str) -> Vec<String> {
         words.push(cur);
     }
     words
+}
+
+fn word_revised_in_place(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let max_chars = a.chars().count().max(b.chars().count());
+    let min_chars = a.chars().count().min(b.chars().count());
+    if min_chars < 3 {
+        return false;
+    }
+    let shared = a
+        .chars()
+        .zip(b.chars())
+        .take_while(|(ca, cb)| ca == cb)
+        .count();
+    shared >= 2 && shared * 2 >= max_chars
+}
+
+/// True when `next` is a genuine post-EOS revision superseding a synthetic `take_early_final()`
+/// snapshot on the exact same `item_id`: rejects empty/punctuation-only strings, identical
+/// repeats, shortened replacements, and disjoint commands by requiring ordered positional
+/// lexical continuity (strict majority of `prev` words matching in place, >= 1 substantive word).
+fn is_early_fallback_revision(prev: &str, next: &str) -> bool {
+    let prev_words = normalized_asr_words(prev);
+    let next_words = normalized_asr_words(next);
+    if prev_words.is_empty()
+        || next_words.is_empty()
+        || next_words == prev_words
+        || next_words.len() < prev_words.len()
+    {
+        return false;
+    }
+    let mut positional_matches = 0usize;
+    let mut substantive_matches = 0usize;
+    for (p, n) in prev_words.iter().zip(next_words.iter()) {
+        if word_revised_in_place(p, n) {
+            positional_matches += 1;
+            if p.chars().count() >= 2 {
+                substantive_matches += 1;
+            }
+        }
+    }
+    positional_matches * 2 > prev_words.len()
+        && (substantive_matches >= 1 || prev_words.iter().all(|w| w.chars().count() < 2))
 }
 
 /// True only when `next` strictly extends `prev` (appending words and/or completing a
@@ -849,6 +912,106 @@ mod tests {
                 Some("item_1"),
                 "And what sound does a tractor make please?"
             ),
+            Err(RejectedFinal::Delivered)
+        );
+    }
+
+    #[test]
+    fn revised_post_eos_final_supersedes_early_fallback_once_while_duplicates_and_post_turn_repeats_stay_rejected() {
+        let base = Instant::now();
+
+        // 1. Silent post-EOS fallback stays bounded at EARLY_FINAL_FALLBACK_DELAY (1500 ms), and
+        //    a revised Hebrew post-EOS final arriving afterward (e.g. at +2.4 s) supersedes it once.
+        let mut slow = GrokInputAsrState::default();
+        assert!(slow.on_speech_started(Some("he_slow"), false, false));
+        assert!(slow.accept_transcription_completed_text(Some("he_slow"), "תשמיע צליל של אור").is_ok());
+        assert!(slow.partial(Some("he_slow"), "תשמיע צליל של אור", true));
+        assert!(slow.boundary_at(Some("he_slow"), None, false, base));
+        assert_eq!(slow.fallback_at(), Some(base + EARLY_FINAL_FALLBACK_DELAY));
+        assert_eq!(
+            slow.take_early_final().as_deref(),
+            Some("תשמיע צליל של אור")
+        );
+        assert_eq!(
+            slow.accept_transcription_completed_text(Some("he_slow"), "תשמיע צליל של אווז"),
+            Ok(true)
+        );
+        slow.finish_transcription("תשמיע צליל של אווז");
+
+        // 2. When response output releases the provisional snapshot early (`take_early_final`),
+        //    Grok's genuine revised non-prefix Hebrew post-EOS final for the same item_id is
+        //    accepted once instead of being dropped as RejectedFinal::Delivered.
+        let mut s = GrokInputAsrState::default();
+        assert!(s.on_speech_started(Some("he_rev"), false, false));
+        assert!(s.accept_transcription_completed_text(Some("he_rev"), "תשמיע צליל של אור").is_ok());
+        assert!(s.partial(Some("he_rev"), "תשמיע צליל של אור", true));
+        assert!(s.boundary_at(Some("he_rev"), None, false, base));
+        s.on_response_created();
+        assert_eq!(
+            s.take_early_final().as_deref(),
+            Some("תשמיע צליל של אור")
+        );
+        // Punctuation-only, shortened, or disjoint replacements BEFORE any correction must stay
+        // rejected and must NOT consume the one-shot early-fallback correction allowance.
+        for bad in ["...", "תשמיע צליל של אור.", "תשמיע", "שים טיימר לשתי דקות"] {
+            assert_eq!(
+                s.accept_transcription_completed_text(Some("he_rev"), bad),
+                Err(RejectedFinal::Delivered),
+                "invalid early-fallback replacement {bad:?} must be rejected"
+            );
+        }
+        // Genuine non-prefix Hebrew morphological revision on the same item_id supersedes once.
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("he_rev"), "תשמיע צליל של אווז"),
+            Ok(true)
+        );
+        s.finish_transcription("תשמיע צליל של אווז");
+        // Disjoint English commands immediately after early fallback ("Play a song" -> "Set a timer",
+        // "Stop" -> "Tell me a story", "Set a timer" -> "What time is it?") stay rejected before
+        // any successful correction.
+        for (early, bad_list) in [
+            ("Play a song", &["Set a timer", "...", "Play"][..]),
+            ("Stop", &["Tell me a story", "Start", "..."][..]),
+            ("Set a timer", &["What time is it?", "Play a song", "Set"][..]),
+        ] {
+            let mut disjoint = GrokInputAsrState::default();
+            assert!(disjoint.on_speech_started(Some("en_disjoint"), false, false));
+            assert!(disjoint.accept_transcription_completed_text(Some("en_disjoint"), early).is_ok());
+            assert!(disjoint.partial(Some("en_disjoint"), early, true));
+            assert!(disjoint.boundary_at(Some("en_disjoint"), None, false, base));
+            disjoint.on_response_created();
+            assert_eq!(disjoint.take_early_final().as_deref(), Some(early));
+            for &bad in bad_list {
+                assert_eq!(
+                    disjoint.accept_transcription_completed_text(Some("en_disjoint"), bad),
+                    Err(RejectedFinal::Delivered),
+                    "disjoint/empty/shortened fallback replacement {early:?} -> {bad:?} must stay rejected"
+                );
+            }
+        }
+        // A second disjoint replacement after the real final stays rejected.
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("he_rev"), "שים טיימר לשתי דקות"),
+            Err(RejectedFinal::Delivered)
+        );
+        // Another item_id still rejects as OtherItem.
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("he_other"), "מה השעה?"),
+            Err(RejectedFinal::OtherItem)
+        );
+
+        // 3. Working neighbor: once `response.done` completes the turn, even a revised text after
+        //    early fallback is rejected.
+        let mut done = GrokInputAsrState::default();
+        assert!(done.on_speech_started(Some("he_done"), false, false));
+        assert!(done.accept_transcription_completed_text(Some("he_done"), "תשמיע צליל של אור").is_ok());
+        assert!(done.partial(Some("he_done"), "תשמיע צליל של אור", true));
+        assert!(done.boundary_at(Some("he_done"), None, false, base));
+        done.on_response_created();
+        assert_eq!(done.take_early_final().as_deref(), Some("תשמיע צליל של אור"));
+        done.on_response_done(false, true);
+        assert_eq!(
+            done.accept_transcription_completed_text(Some("he_done"), "תשמיע צליל של אווז"),
             Err(RejectedFinal::Delivered)
         );
     }
