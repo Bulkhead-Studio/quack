@@ -111,7 +111,7 @@ CORE_LIB_AUDIO_FILTERS: tuple[str, ...] = (
 )
 ROOM_VOICE_PREFIXES = ("room_vad::", "quack_bridge::voice::capture_tests::kitchen_replay_",
                        "quack_bridge::voice::capture_tests::household_replay::",
-                       "quack_bridge::voice::capture_tests::playback_tail_barge_in_vad_",
+                       "quack_bridge::voice::capture_tests::playback_tail_barge_in_vad_", "core::evening_regressions::",
                        "quack_bridge::canvas_ui::",
                        "quack_bridge::recording::",
                        "youtube_lounge::tests::",
