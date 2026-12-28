@@ -64,6 +64,11 @@ case "${WHISPER_WAKE_PACK:-}" in
         ;;
     *) WHISPER_WAKE_PACK=$(realpath -es -- "$WHISPER_WAKE_PACK") ;;
 esac
+# The app ships with the model its release check measured, not with whatever an older pack holds.
+if [ -n "${WHISPER_WAKE_PACK:-}" ] && ! cmp -s "$ROOT/packaging/wake-pack/hey_quack.qwake" "$WHISPER_WAKE_PACK/presets/hey_quack.qwake"; then
+    echo "$WHISPER_WAKE_PACK does not carry this version's Hey Quack model. Delete it and rebuild it with packaging/wake-pack/build-whisper-wake-pack.sh" >&2
+    exit 1
+fi
 cd "$ROOT"
 COMMIT=$(git rev-parse --short HEAD)
 DIRTY=

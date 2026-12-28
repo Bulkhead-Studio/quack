@@ -6216,7 +6216,7 @@ esac""",
     def _wb_red(**metrics: Any) -> dict[str, Any]:  # Every other way to be refused: quack-wake-bench.py --self-test.
         return dict(status="fail", failed=1, metrics={**wb_red, **metrics}, gates=[
             {"id": f"whisper-wake-{name}", "status": "fail" if name == "faph" else "pass"}
-            for name in ("faph", "frr", "eval-duty", "eval-total-cpu", "50step-map-drift")])
+            for name in ("faph", "frr", "repo-model", "unseen-speakers", "eval-duty", "eval-total-cpu", "50step-map-drift")])
     with tempfile.TemporaryDirectory(prefix="quack-wb-selftest-") as wtd, patch.dict(os.environ, {"QUACK_EVAL_CACHE": f"{wtd}/custom"}):
         for label, changes, expected in (
             ("clean", {}, "pass"),

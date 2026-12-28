@@ -67,7 +67,14 @@ Upstream: https://github.com/openai/whisper
 Export: https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models
 Paper: Alec Radford et al., "Robust Speech Recognition via Large-Scale Weak Supervision" (ICML 2023)
 License: MIT (https://opensource.org/licenses/MIT)
+
+Model: presets/hey_quack.qwake (packaging/wake-pack/train_hey_quack.py)
+Trained on speech from Piper voices built on LibriTTS-R and VCTK (CC BY 4.0), two public-domain Russian
+voices and five macOS voices (Apple's licence: personal, non-commercial use), and on recordings from FLEURS
+and LibriSpeech (CC BY 4.0) and AudioSet (its labels are CC BY 4.0, the sound belongs to its YouTube authors).
+Every source with its licence: licenses/hey_quack.sources.json
 EOF
+install -m 0644 "$script_dir/hey_quack.sources.json" bundle/licenses/hey_quack.sources.json
 
 if [[ "$skip_compile" == 0 ]]; then
     if command -v uv >/dev/null 2>&1; then
@@ -94,7 +101,7 @@ printf '%s  tiny-encoder.int8.onnx  extracted\n' "$encoder_sha" >> bundle/SOURCE
 
 (
     cd bundle
-    files=(SOURCES tiny-encoder.int8.onnx licenses/ATTRIBUTION.txt)
+    files=(SOURCES tiny-encoder.int8.onnx licenses/ATTRIBUTION.txt licenses/hey_quack.sources.json)
     if [[ -f neg_bank.qnb1 ]]; then
         files+=(neg_bank.qnb1)
     fi

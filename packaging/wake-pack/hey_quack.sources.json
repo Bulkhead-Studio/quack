@@ -1,0 +1,211 @@
+{
+  "encoder": {
+    "url": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/main/tiny-encoder.int8.onnx",
+    "sha256": "d24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434",
+    "licence": "MIT"
+  },
+  "voices": {
+    "en_US-libritts_r-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx",
+      "sha256": "10bb85e071d616fcf4071f369f1799d0491492ab3c5d552ec19fb548fac13195",
+      "config_sha256": "b471dc60d2d8335e819c393d196d6fbf792817f40051257b269878505bc9afb3",
+      "licence": "CC BY 4.0",
+      "speakers": {
+        "train": [
+          0,
+          800
+        ],
+        "val": [
+          800,
+          904
+        ]
+      },
+      "weight": 0.7
+    },
+    "en_GB-vctk-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/vctk/medium/en_GB-vctk-medium.onnx",
+      "sha256": "fc3d92d266b1a6c03af2a38215e0eee430ca7fb360f641d7c3dcb17c7670c0f3",
+      "config_sha256": "8cc5a7678bf893c35cb6fde5d0812fb7e2b63e1eef54db250afd525277471f2d",
+      "licence": "CC BY 4.0",
+      "speakers": {
+        "train": [
+          0,
+          90
+        ],
+        "val": [
+          90,
+          109
+        ]
+      },
+      "weight": 0.18
+    },
+    "ru_RU-denis-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx",
+      "sha256": "879bc365cb14d1380e3f5ed6044162ccf54c99f6161871569b7f830aec3ce841",
+      "config_sha256": "5891b94580ae739a8cdc5d17591db6800333f85164d13599aca893883d99b9eb",
+      "licence": "CC0",
+      "speakers": {
+        "train": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.06
+    },
+    "ru_RU-dmitri-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx",
+      "sha256": "9ed9941bac7373f2ec1be36627e0e71a349a59ca5522d4363fd50701db05193a",
+      "config_sha256": "c3741c9c1558fc38e902fd80d39155c32a7d019d7d17e3a43eac66b7bd3fbe09",
+      "licence": "CC0",
+      "speakers": {
+        "train": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.06
+    },
+    "en_US-l2arctic-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/l2arctic/medium/en_US-l2arctic-medium.onnx",
+      "sha256": "b4151211fd27529fd433618f907c84a63cb22694dc3512b1b8f50a1205dc1bd3",
+      "config_sha256": "b2be56151b1a3c6252436a92479a579432d78f85561e04df7d9d91540f6dd2c6",
+      "licence": "CC BY-NC 4.0, testing only",
+      "speakers": {
+        "test": [
+          0,
+          24
+        ]
+      },
+      "weight": 0.8
+    },
+    "ru_RU-irina-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/irina/medium/ru_RU-irina-medium.onnx",
+      "sha256": "4b728cb782e535c3042df35a7f29c08a720e72ceb3ad681d5bc786db4011fadd",
+      "config_sha256": "f525573fbc96f2f8c07cb4a1299496bd1aee3b807c81a27f408a6a282310491f",
+      "licence": "unknown, testing only",
+      "speakers": {
+        "test": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.1
+    },
+    "ru_RU-ruslan-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium.onnx",
+      "sha256": "0e1ca670683224328d07a6b28d45295dd00de18f50d4b94b62882b8e39681ffa",
+      "config_sha256": "430d08ebafe33b6d187a7d7918517b9ab410534230d426db94452b32ebb13de1",
+      "licence": "CC BY-NC-SA 4.0, testing only",
+      "speakers": {
+        "test": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.1
+    }
+  },
+  "macos_voices": {
+    "names": [
+      "Daniel",
+      "Samantha",
+      "Karen",
+      "Moira",
+      "Tessa"
+    ],
+    "licence": "Apple's macOS licence: personal, non-commercial use"
+  },
+  "sound": {
+    "fleurs-en-val": {
+      "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/en_us/validation/0000.parquet",
+      "sha256": "7c3eeb11a9597bd52cdc1b0d637e85389fe094cfd8763913e7bf4fdf7a853959",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "fit"
+    },
+    "fleurs-he-val": {
+      "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/he_il/validation/0000.parquet",
+      "sha256": "fe75c1db78e12fb9a56ce015fed6099247cf10b359ca13232492f5a43a19c37b",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "fit"
+    },
+    "fleurs-ru-val": {
+      "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/ru_ru/validation/0000.parquet",
+      "sha256": "21ff4b967df7be93985f8b2e51bebfd633ccfc7844cbc2b2e204e33e04bc9150",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "fit"
+    },
+    "librispeech-test-other": {
+      "url": "https://huggingface.co/datasets/openslr/librispeech_asr/resolve/refs%2Fconvert%2Fparquet/other/test/0000.parquet",
+      "sha256": "38e0c86a8104585c577badd707ca4331e20fa2c645f46180af0b7bcdecff9249",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "fit"
+    },
+    "audioset-train-03": {
+      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/03.parquet",
+      "sha256": "2b7c49aa9096ab69c7dc547029b1e2461478363dac59d47867106c69ca4f7e2a",
+      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+      "speech": false,
+      "use": "fit"
+    },
+    "audioset-train-11": {
+      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/11.parquet",
+      "sha256": "39c74b7ac59c0513ae4e422cb8ed0c83ef2b9f34f6c5823576ee8c2437b1021d",
+      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+      "speech": false,
+      "use": "fit"
+    },
+    "fleurs-he-train": {
+      "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/he_il/train/0000.parquet",
+      "sha256": "a5f2ab52e27dac458cc1acd184ce3f3d915259bb0f7bce100866f509c427feb6",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "limit"
+    },
+    "fleurs-ru-train": {
+      "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/ru_ru/train/0000.parquet",
+      "sha256": "03f0fdb6a03afc9335571334d783a3e7f95412d7731bb0946b681e816a1e1069",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "limit"
+    },
+    "fleurs-en-train": {
+      "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/en_us/train/0000.parquet",
+      "sha256": "0472c0b6eb31427c50350e8d44d5151ec9febfe26ffceaa6806c894806e87c07",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "limit"
+    },
+    "audioset-train-00": {
+      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/00.parquet",
+      "sha256": "b433e7bcf3bbdfb0488791fceae1eb7100711d13093d22e2253f15d2dcabc084",
+      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+      "speech": false,
+      "use": "limit"
+    },
+    "audioset-train-01": {
+      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/01.parquet",
+      "sha256": "c38eba06b54801c655d61346193a5974722e7b92af3a9e668effc3a41e47a2a1",
+      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+      "speech": false,
+      "use": "limit"
+    },
+    "audioset-train-02": {
+      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/02.parquet",
+      "sha256": "dad9f493edde823055ba7c1ed417946949fe62f702317f94477ad1ca5d9749c2",
+      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+      "speech": false,
+      "use": "limit"
+    },
+    "audioset-train-04": {
+      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/04.parquet",
+      "sha256": "103ddeccc27027eea74e57308819039f6fd0870f9be068a522ef86d98e2168a2",
+      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+      "speech": false,
+      "use": "limit"
+    }
+  }
+}

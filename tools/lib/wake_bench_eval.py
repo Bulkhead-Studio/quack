@@ -55,7 +55,7 @@ TRAIN_CAL_PARQUETS = frozenset(
 )
 # Everything else in a wake pack counts: an encoder can keep its weights in a side file of any name.
 WAKE_NOTES = frozenset({"SHA256SUMS", "calibration-summary.json", "train_cal_pcm_hashes.json", ".DS_Store"})
-WAKE_CHECKS = frozenset(f"whisper-wake-{name}" for name in ("faph", "frr", "eval-duty", "eval-total-cpu", "50step-map-drift"))
+WAKE_CHECKS = frozenset(f"whisper-wake-{name}" for name in ("faph", "frr", "repo-model", "unseen-speakers", "eval-duty", "eval-total-cpu", "50step-map-drift"))
 HELDOUT_CORPUS_PREFIXES = (
     "fleurs_en_test",
     "fleurs_he_test",
@@ -109,6 +109,11 @@ def discover_bench_cache(explicit: Path | None = None, env: dict[str, str] | Non
 def sha256_file(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def recordings_sha256(files: list[Path]) -> str:
+    """Names one set of recordings, so that two results can be told to come from the same one."""
+    return hashlib.sha256("".join(f"{p.name}:{sha256_file(p)}\n" for p in files).encode()).hexdigest()
 
 
 def wake_pack_sha256(pack_dir: Path) -> str:
@@ -1107,6 +1112,7 @@ def run_r1_selftest_controls(
             "eval_total_cpu_pct": 2.0,
             "adapt_max_neg_margin": 0.6,
             "adapt_steps": 50,
+            "adapt_calls": 34,
             "false_alarms": 0,
             "neg_hours": 10.0,
             "unique_audio_hours": 10.0,
@@ -1114,6 +1120,8 @@ def run_r1_selftest_controls(
             "pos_missed": 0,
             "pos_total": 50,
             "adapt_max_drift_l2": 0.5,
+            "unseen_speakers": {"recordings": 60, "rooms": 12, "pos_total": 600, "pos_missed": 60, "frr": 0.10},
+            "repo_model": True,
             "wake_over_music_aec3": {"pos_total": 15, "pos_hits": 14, "pos_missed": 1, "frr": 0.0667},
         }
         short_gates, short_ok = evaluate_metrics_fn(
@@ -1127,7 +1135,7 @@ def run_r1_selftest_controls(
         )
         high_faph_g = next(g for g in high_faph_gates if g["id"] == "whisper-wake-faph")
         p9_short_rej = (not short_ok) and short_faph_g["status"] == "blocked" and (not high_faph_ok) and high_faph_g["status"] == "fail"
-        p9_zero_music_rej = not evaluate_metrics_fn(
+        p9_zero_music_rej = evaluate_metrics_fn(base_ok_m, repro_cmd=repro_cmd)[1] and not evaluate_metrics_fn(
             {**base_ok_m, "wake_over_music_aec3": {"pos_total": 30, "pos_hits": 0, "pos_missed": 30, "frr": 1.0}},
             repro_cmd=repro_cmd,
         )[1]

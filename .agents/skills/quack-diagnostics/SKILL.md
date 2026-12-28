@@ -35,7 +35,9 @@ quackctl tool device.diagnostics '{}' --principal maintainer
 
 On a remote device, run `/opt/quack/quackctl traces --state-dir /var/lib/quack --last 20 --json` or `quackctl health --since 24h --json` over SSH.
 
-**"Hey Quack" missed over music:** a call that never opened the voice gate logs nothing, so a quiet log is no pass. Check three numbers: `noise_floor_dbfs` in `wake_spatial` (above `-45 dBFS` over music, only a loud voice close to the display is heard), `aec_linear_erle_db` in `stats` while music plays (`-1` means the subtraction that the wake model listens to never converged), and `second_look=true` in `whisper_wake_detected` (the first look missed it). `whisper_own_playback` with `refused=true` means the display's own speaker said the phrase.
+**"Hey Quack" missed over music:** a call that never opened the voice gate logs nothing, so a quiet log is no pass. Check three numbers: `noise_floor_dbfs` in `wake_spatial` (above `-45 dBFS` over music, only a loud voice close to the display is heard), `aec_linear_erle_db` in `stats` while music plays (`-1` means the subtraction that the wake model listens to never converged), and `second_look=true` in `whisper_wake_detected` (the first look missed it). `whisper_own_playback` with `refused=true` means the display's own speaker said the phrase, `suppressed_look=true` that only AEC3's output held the call.
+
+**"Hey Quack" missed in a quiet room:** compare the scores in `whisper_wake_detected` and `whisper_wake_near_miss` with the limit. Many hits within 0.5 of it mean the model does not know these voices, whatever the wake bench says; more voices in `packaging/wake-pack/train_hey_quack.py` fix that, a lower limit does not. `whisper_wake_slot_loaded` tells what the display has learned: `adapt_fp` above 0 counts sounds someone reported with the false-alarm button, `relearned=true` that a new model took over the learned calls.
 
 ## 3. Unified `0 dB` Eval Pyramid
 

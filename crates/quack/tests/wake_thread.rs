@@ -630,14 +630,18 @@ fn over_music_the_wake_model_hears_the_unsuppressed_voice() {
 /// Runs the real wake model over a capture. `own` is what the display itself played meanwhile, and the
 /// capture with that suppressed.
 fn real_model_wakes(capture: &[i16], own: Option<(&[i16], &[i16])>) -> bool {
+    real_model_hears("okay_alfred", capture, own)
+}
+
+fn real_model_hears(phrase: &str, capture: &[i16], own: Option<(&[i16], &[i16])>) -> bool {
     let pack = wakeword::find_whisper_wake_pack(None, None).expect("the WhisperWake pack, which quack-cargo.sh mounts");
     let slot = wakeword::WakeSlotSpec {
         meta: WakeModelMeta {
-            id: "okay_alfred".into(),
-            phrase: "Okay Alfred".into(),
+            id: phrase.into(),
+            phrase: phrase.into(),
             engine: WakeEngineKind::WhisperWake,
             path: pack.encoder_path.clone(),
-            cluster_paths: vec![pack.presets_dir.join("okay_alfred.qwake")],
+            cluster_paths: vec![pack.presets_dir.join(format!("{phrase}.qwake"))],
             language_hint: None,
             user_recorded: false,
             voice_clusters: 0,
@@ -657,8 +661,8 @@ fn real_model_wakes(capture: &[i16], own: Option<(&[i16], &[i16])>) -> bool {
             own.map_or(frame, |(_, suppressed)| &suppressed[slice.clone()]),
         );
         woke |= manager.feed_with_taps(frame, frame).unwrap().is_some();
-        // The model answers from its own thread. Twice real time leaves it room.
-        std::thread::sleep(Duration::from_millis(10));
+        // The model answers from its own thread, so feed it no faster than real life would.
+        std::thread::sleep(Duration::from_millis(20));
     }
     woke
 }
@@ -693,6 +697,22 @@ fn a_near_miss_over_playback_is_settled_by_the_suppressed_signal() {
     let drowned: Vec<i16> = faint.iter().zip(hiss(frames, -22.5)).map(|(&voice, left)| voice.saturating_add(left)).collect();
     assert!(!real_model_wakes(&drowned, None), "drowned in leftovers, it is only a near miss");
     assert!(real_model_wakes(&drowned, Some((&hiss(frames, -20.0), &faint))), "a second signal settles it");
+}
+
+/// Close, clean calls that the first "Hey Quack" model missed: it knew five native English speakers.
+/// None of these speakers trained a model, and the names they say must not wake the display.
+#[test]
+fn people_with_an_accent_are_heard() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/wakeword/fixtures/hey_quack");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let clip = [hiss(60, -60.0), wakeword::wav::read_16k(&path, None).unwrap(), hiss(40, -60.0)].concat();
+        assert_eq!(real_model_hears("hey_quack", &clip, None), name.starts_with("call_"), "{name}");
+        seen += 1;
+    }
+    assert_eq!(seen, 5, "three calls and two lookalikes");
 }
 
 fn fixture_speech_at(dbfs: f32) -> Vec<i16> {

@@ -16,6 +16,7 @@ Bit-accurate counterpart to `crates/wakeword/src/whisper_wake.rs` and `crates/wa
     phonetic confusers, enforcing refractory-accurate `FAPH <= 0.5/h` (configurable) and reporting
     explicit `FAPH` + out-of-sample `FRR` metrics in stdout and JSON.
 
+"Hey Quack" itself is not compiled here: `train_hey_quack.py` made it, on far more voices, and it is copied in.
 Zero user recordings required. Strictly 0 dB silent (file/memory synthesis only).
 """
 from __future__ import annotations
@@ -808,19 +809,12 @@ def calibrate_threshold(
     }
 
 
+# "Hey Quack" has its own recipe on far more voices, `train_hey_quack.py`. Its result is part of the
+# repository and copied into every pack; the hashes name the recordings it learned from.
+HEY_QUACK = Path(__file__).resolve().with_name("hey_quack.qwake")
+HEY_QUACK_TRAINED_ON = HEY_QUACK.with_name("hey_quack.trained-on.sha256")
+
 PRESET_SPECS = [
-    {
-        "id": "hey_quack",
-        "phrase": "Hey Quack",
-        "lang": "",
-        "voices": ["Daniel", "Samantha", "Karen", "Moira", "Tessa"],
-        "hard_neg": [
-            "Hey", "Quack", "Hey Back", "Hey Pack", "Hey Zack", "Hey Rick", "Hey Duck",
-            "Hey Black", "Hey Track", "Hey Stack", "Hey Slack", "Hey Rack", "Hey Snack",
-            "Hey Crack", "Hey Quick", "Hey Clock", "Hey Block", "Hey Nick", "Hey Mark",
-            "Hey Clark", "Hey Jack", "Hey Mack", "Hey Greg", "Pay Back", "Take Back",
-        ],
-    },
     {
         "id": "okay_alfred",
         "phrase": "Okay Alfred",
@@ -954,6 +948,8 @@ def main() -> None:
         split = max(1, len(tr_clean) // 2)
         va_clean = tr_clean[split:]
         tr_clean = tr_clean[:split]
+    trained_on = HEY_QUACK_TRAINED_ON.read_bytes()
+    train_cal_hashes |= {trained_on[i : i + 32].hex() for i in range(0, len(trained_on), 32)}
     manifest_path = write_train_cal_pcm_manifest(
         args.out_dir, train_cal_hashes, excluded_holdout_files=excluded_holdout_files
     )
@@ -1037,6 +1033,14 @@ def main() -> None:
     presets_dir = args.out_dir / "presets"
     presets_dir.mkdir(parents=True, exist_ok=True)
     probe_reports: list[dict[str, object]] = []
+    raw = HEY_QUACK.read_bytes()
+    start = 44 + sum(struct.unpack_from("<3H", raw, 36))
+    limit, _, _, bias = struct.unpack_from("<4f", raw, 20)
+    closest = float(np.max(bank_arr @ np.frombuffer(raw, "<f4", EMBED_DIMS, start))) + bias - limit
+    if closest > -ADAPT_NEG_BANK_MIN_MARGIN:
+        raise SystemExit(f"stored everyday sound comes within {-closest:.2f} of the Hey Quack limit: displays would never learn; run train_hey_quack.py --bank {args.out_dir / 'neg_bank.qnb1'}")
+    (presets_dir / HEY_QUACK.name).write_bytes(raw)
+    log(f"Copied {HEY_QUACK.name} (closest stored everyday sound {closest:+.2f} from its limit)")
 
     for spec in PRESET_SPECS:
         pid = spec["id"]
@@ -1087,7 +1091,7 @@ def main() -> None:
             (other["phrase"], other["voices"][0])
             for other in PRESET_SPECS
             if other["id"] != pid
-        ]
+        ] + [("Hey Quack", "Daniel")]
         for hi, hn in enumerate(spec["hard_neg"]):
             for vi, v in enumerate(voices[: min(3, len(voices))]):
                 hc = synth_macos_tts(hn, v, pad_samp=1600)
