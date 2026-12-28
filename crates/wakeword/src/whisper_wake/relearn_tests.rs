@@ -32,6 +32,10 @@ fn model(weights: &[(usize, f32)]) -> WhisperPhraseProbe {
     }
 }
 
+fn old_model() -> WhisperPhraseProbe {
+    model(&[(0, 2.0), (1, 2.0)])
+}
+
 /// A display that learned `calls` and one false wake on the old model, then got the new model.
 fn updated_display(name: &str, calls: &[Vec<f32>], background: &[Vec<f32>]) -> (WakeSlotSpec, PathBuf, WhisperPhraseProbe) {
     let dir = std::env::temp_dir().join(format!("quack-ww-relearn-{name}-{}", std::process::id()));
@@ -40,7 +44,7 @@ fn updated_display(name: &str, calls: &[Vec<f32>], background: &[Vec<f32>]) -> (
     fs::create_dir_all(base.parent().unwrap()).unwrap();
     fs::create_dir_all(learned.parent().unwrap()).unwrap();
     fs::write(dir.join("neg_bank.qnb1"), NegativeEmbeddingBank::from_embeddings(background).unwrap().to_bytes()).unwrap();
-    let (old, new) = (model(&[(0, 2.0), (1, 2.0)]), model(&[(0, 2.1), (1, 1.9), (3, 0.2)]));
+    let (old, new) = (old_model(), model(&[(0, 2.1), (1, 1.9), (3, 0.2)]));
     let history = PersistedAdaptHistory {
         pos_embs: calls.to_vec(),
         fp_embs: vec![unit(&[(0, 0.35), (1, 0.10), (3, 0.93)])],
@@ -96,12 +100,55 @@ fn a_new_model_keeps_the_calls_a_display_has_learned() {
 fn a_refused_relearning_runs_the_plain_new_model_and_loses_no_call() {
     // Ordinary sound that already sits at the safety margin: the gates refuse any pull towards it.
     let call = unit(&[(0, 0.45), (1, 0.36), (2, 0.79)]);
-    let background = vec![unit(&[(0, 0.42), (1, 0.42), (2, 0.80)])];
-    let (spec, learned, new) = updated_display("refused", std::slice::from_ref(&call), &background);
+    let close = vec![unit(&[(0, 0.42), (1, 0.42), (2, 0.80)])];
+    for (name, background, has_bank) in [("refused", close, true), ("no-bank", quiet_background(), false)] {
+        let (spec, learned, new) = updated_display(name, std::slice::from_ref(&call), &background);
+        if !has_bank {
+            fs::remove_file(spec.meta.path.with_file_name("neg_bank.qnb1")).unwrap();
+        }
+        let slot = build_probe_slot_from_spec(&spec, false).unwrap();
+        assert_eq!(slot.active, new, "{name}");
+        assert!(!slot.has_persisted_adaptation, "{name}");
+        assert_eq!(slot.pos_embs, [call.clone()], "{name}: the next confirmed call learns together with this one");
+        assert_eq!(load_qwake_with_history(&learned).unwrap().1.pos_embs, [call.clone()], "{name}: a restart still finds it");
+    }
+}
 
-    let slot = build_probe_slot_from_spec(&spec, false).unwrap();
-    assert_eq!(slot.active, new);
-    assert!(!slot.has_persisted_adaptation);
-    assert_eq!(slot.pos_embs, [call.clone()], "the next confirmed call learns together with this one");
-    assert_eq!(load_qwake_with_history(&learned).unwrap().1.pos_embs, [call], "and a restart still finds it");
+#[test]
+fn a_model_replaced_while_running_keeps_the_calls_but_a_word_recorded_anew_starts_over() {
+    let call = unit(&[(0, 0.45), (1, 0.36), (2, 0.79)]);
+    for recorded_at_home in [false, true] {
+        let name = if recorded_at_home { "recorded" } else { "shipped" };
+        let (mut spec, learned, new) = updated_display(name, std::slice::from_ref(&call), &quiet_background());
+        spec.meta.user_recorded = recorded_at_home;
+        old_model().save_atomic(&spec.meta.cluster_paths[0]).unwrap();
+        let running = SharedWhisperWakeState::new(vec![build_probe_slot_from_spec(&spec, false).unwrap()], None);
+        assert_eq!(running.adaptation_stats().adapt_pos, 1);
+
+        new.save_atomic(&spec.meta.cluster_paths[0]).unwrap();
+        assert!(reload_slots_into_shared(&running, std::slice::from_ref(&spec)));
+        let slots = running.slots.read().unwrap();
+        assert_eq!(slots[0].base.weights, new.weights);
+        assert_eq!((slots[0].pos_embs.len(), learned.exists()), if recorded_at_home { (0, false) } else { (1, true) }, "{name}");
+        assert_eq!(slots[0].active == slots[0].base, recorded_at_home, "{name}");
+    }
+}
+
+#[test]
+fn a_word_switched_off_keeps_its_calls_until_it_is_deleted() {
+    let call = unit(&[(0, 0.45), (1, 0.36), (2, 0.79)]);
+    let (spec, learned, new) = updated_display("off", std::slice::from_ref(&call), &quiet_background());
+    let model_file = &spec.meta.cluster_paths[0];
+    old_model().save_atomic(model_file).unwrap();
+    let start = || SharedWhisperWakeState::new(vec![build_probe_slot_from_spec(&spec, false).unwrap()], None);
+
+    let running = start();
+    new.save_atomic(model_file).unwrap();
+    assert!(reload_slots_into_shared(&running, &[]));
+    assert!(learned.exists(), "a better model arrived while the word was switched off");
+
+    let running = start();
+    fs::remove_file(model_file).unwrap();
+    assert!(reload_slots_into_shared(&running, &[]));
+    assert!(!learned.exists());
 }

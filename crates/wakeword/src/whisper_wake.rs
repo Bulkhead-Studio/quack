@@ -2044,10 +2044,11 @@ fn build_probe_slot_from_spec(
         last_max_neg_margin: loaded.history.last_max_neg_margin,
         adapt_rev: 0,
     };
-    let relearned = !loaded.is_adapted && {
-        let bank = NegativeEmbeddingBank::load(&spec.meta.path.with_file_name("neg_bank.qnb1"));
-        relearn(&mut slot, bank.ok().as_ref())
-    };
+    // Without the stored everyday sound nothing would hold the calls back, so they wait for it.
+    let relearned = !loaded.is_adapted
+        && !slot.pos_embs.is_empty()
+        && NegativeEmbeddingBank::load(&spec.meta.path.with_file_name("neg_bank.qnb1"))
+            .is_ok_and(|bank| relearn(&mut slot, Some(&bank)));
     if log_slot {
         let safe_id = crate::redacted_wake_id(&slot.base.id);
         log::info!(
@@ -2084,8 +2085,7 @@ fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSp
     let mut guard = shared.slots.write().unwrap_or_else(|e| e.into_inner());
     shared.reload_epoch.fetch_add(1, Ordering::AcqRel);
     // Preserve any feedback or self-heal updates published for unchanged slots while reload was
-    // reading from disk, and clean up any stale adapted file only when its canonical base was
-    // deleted or replaced on disk (never when a wake word is merely toggled off / switched).
+    // reading from disk, and remove an adapted file only when its word was deleted or recorded anew.
     if shared.adapt_revision.load(Ordering::Acquire) != start_rev {
         for slot in &mut next {
             if let Some(cur) = guard.iter().find(|cur| {
@@ -2111,27 +2111,27 @@ fn reload_slots_into_shared(shared: &SharedWhisperWakeState, slots: &[WakeSlotSp
         let Some(ref p) = cur.persist_path else {
             continue;
         };
-        let replaced_by_new_base = next.iter().any(|s| {
+        let replaced = slots.iter().zip(&mut next).find(|(_, s)| {
             s.persist_path.as_deref() == Some(p.as_path())
                 && (s.base.weights != cur.base.weights || s.base.bias != cur.base.bias)
         });
-        let base_deleted_or_changed = !base_path_matches_base(cur.base_path.as_deref(), &cur.base);
-        if replaced_by_new_base || base_deleted_or_changed {
-            let _ = fs::remove_file(p);
-            if replaced_by_new_base {
-                for slot in &mut next {
-                    if slot.persist_path.as_deref() == Some(p.as_path())
-                        && (slot.base.weights != cur.base.weights
-                            || slot.base.bias != cur.base.bias)
-                    {
-                        slot.active = slot.base.clone();
-                        slot.pos_embs.clear();
-                        slot.fp_embs.clear();
-                        slot.has_persisted_adaptation = false;
-                        slot.last_max_neg_margin = None;
-                    }
-                }
+        match replaced {
+            // A shipped word got a better model, and its slot has already taken the calls over.
+            Some((spec, _)) if !spec.meta.user_recorded => {}
+            // A word was recorded anew at home, so it starts over.
+            Some((_, slot)) => {
+                let _ = fs::remove_file(p);
+                slot.active = slot.base.clone();
+                slot.pos_embs.clear();
+                slot.fp_embs.clear();
+                slot.has_persisted_adaptation = false;
+                slot.last_max_neg_margin = None;
             }
+            // Switched off. Only a deleted word takes what was learned with it.
+            None if cur.base_path.as_deref().is_some_and(|b| !b.exists()) => {
+                let _ = fs::remove_file(p);
+            }
+            None => {}
         }
     }
     *guard = next;
