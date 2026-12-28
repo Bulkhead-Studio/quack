@@ -1272,6 +1272,36 @@
           }
         }
       ]
+    },
+    {
+      "id": "wake-across-room-over-loud-music-ru",
+      "lang": "ru",
+      "category": "wake",
+      "stand_in_only": true,
+      "room": "normal",
+      "music_dbfs": -14.0,
+      "connect_ms": 250,
+      "steps": [
+        {
+          "id": "cat",
+          "voice": "ru_woman_b",
+          "seed": 372,
+          "wake": "Hey Quack",
+          "wake_gap_ms": 160,
+          "speech_dbfs": -32.0,
+          "text": "Как говорит кот?",
+          "after": "start",
+          "ms": 5000,
+          "patience_ms": 10000,
+          "intent_terms": [["кот", "кошка", "котик"]],
+          "expect": {"sound": "cat", "announced": true, "music_stopped": true},
+          "stand_in": {
+            "calls": [[{"name": "sounds", "arguments": {"action": "play", "subject": "cat", "lang": "ru"}}]],
+            "say": "Вот кот.",
+            "think_ms": 260
+          }
+        }
+      ]
     }
   ]
 }

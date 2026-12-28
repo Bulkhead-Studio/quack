@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "baseline_sha": "55ea2ae",
-  "updated_utc": "2026-12-27T14:25:00Z",
+  "updated_utc": "2026-12-28T05:07:53Z",
   "release_checks": [
     "docs-check", "invariants-check", "invariants-selftest", "spdx-check",
     "private-check", "brand-assets-check", "knowledge-stack",
@@ -12,11 +12,11 @@
     "stop-tflite-0db-recall", "voice-duplex-scorecard", "lab-standin", "voice-promotion", "monotonic-baseline-lock"
   ],
   "voice_reference": {
-    "git_sha": "8b6ceeff54af",
-    "proofs_at": "8b6ceeff54af",
-    "interruptions": { "p95_ms": [420, 480], "missed": [0, 2], "measured_missed": [17, 21] },
+    "git_sha": "82948bb36296",
+    "proofs_at": "82948bb36296",
+    "interruptions": { "p95_ms": [280, 280], "missed": [0, 0], "measured_missed": [14, 18] },
     "known_failures": {},
-    "lab_standin_known_failures": { "interrupt-en": "clunky", "wake-over-music-he": "clunky" },
+    "lab_standin_known_failures": { "wake-over-music-he": "clunky", "wake-across-room-over-loud-music-ru": "clunky" },
     "wake_pack_sha256": "baba9d815dcb50a77488b5173d5727b5a40ad95d8817ae9ea629b085737a82a2",
     "wake_unseen_corpora": {
       "audioset_balanced_test_0.parquet": "38baa63ea6ac649bb14d473bed61b891503d9a7b2a8c270ad42ced619d2ede24",
