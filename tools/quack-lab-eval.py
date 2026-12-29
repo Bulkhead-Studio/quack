@@ -1109,7 +1109,7 @@ def grade_scene(scene_spec: dict, record: dict, speaker_wav: Path | None,
                     issues.append("unannounced_sound")
                 elif asr_root:
                     lo_s, hi_s = announcement_spans[0][0], announcement_spans[-1][1]
-                    if speaker_wav and slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), hi_s + 40):
+                    if speaker_wav and slice_wav(speaker_wav, tmp_seg, max(0, lo_s - 40), min(sound_start_ms, hi_s + 80)):
                         asr_tokens = D["decode"](asr_root, tmp_seg, lang)
                         if not valid_announcement_tokens(expect["sound"], lang, asr_tokens):
                             issues.append("bad_announcement_audio")

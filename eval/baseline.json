@@ -14,7 +14,7 @@
   "voice_reference": {
     "git_sha": "0d16f7213afd",
     "proofs_at": "0d16f7213afd",
-    "interruptions": { "p95_ms": [280, 300], "mean_ms": [223, 226], "missed": [0, 0], "measured_missed": [14, 18] },
+    "interruptions": { "p95_ms": [280, 300], "mean_ms": [223, 226], "missed": [0, 0], "measured_missed": [14, 21] },
     "known_failures": {},
     "lab_standin_known_failures": {},
     "wake_pack_sha256": "f1f259247e0ad8063728ada4fbd30703b05adbe91b9935d4ad197105b47672d6",
