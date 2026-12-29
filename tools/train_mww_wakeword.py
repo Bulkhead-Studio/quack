@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Guy Dahan
 """
 Train, quantize, and export Project Quack microWakeWord v2 streaming INT8 stopword models
-(`stop.tflite`, `basta.tflite`, and `snooze.tflite`) compatible with `crates/wakeword/src/mww_shim.cc`.
+(`stop.tflite`, `snooze.tflite`, and custom stopwords) compatible with `crates/wakeword/src/mww_shim.cc`.
 
 Pipeline (3 decoupled stages so PyTorch GPU training and TF/TFLite INT8 export can each
 use their own Python environment cleanly):
@@ -2147,7 +2147,7 @@ def export_streaming_tflite(
         "type": "micro",
         "wake_word": wake_word_phrase,
         "author": "Project Quack",
-        "website": "https://github.com/Guydada/quack",
+        "website": "https://github.com/Bulkhead-Studio/quack",
         "model": tflite_out.name,
         "trained_languages": trained_languages,
         "version": 2,

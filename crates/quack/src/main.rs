@@ -476,7 +476,7 @@ fn go<S: Screen>(
         active_ids.join(", "),
         sensitivity.as_str()
     );
-    // Offline microWakeWord v2 stop-word manager (shared MwwFrontend for `stop` / `basta`),
+    // Offline microWakeWord v2 stop-word manager (shared MwwFrontend for `stop` + user drop-ins),
     // complemented by WhisperWake's trilingual `.qcmd` bank (`probes/reflex.qcmd`) when present.
     let stop_manager = quack::build_quack_stop_manager(cfg);
     let stop_word_enabled = stop_manager.is_some()

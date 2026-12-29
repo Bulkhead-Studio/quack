@@ -39,7 +39,7 @@ def run_git(repo_root: pathlib.Path, *args: str) -> str:
 def derive_repo_slug(repo_url: str) -> str:
     cleaned = repo_url.rstrip("/")
     m = re.search(r"[:/]([^/]+/[^/]+?)(?:\.git)?$", cleaned)
-    return m.group(1) if m else "Guydada/quack"
+    return m.group(1) if m else "Bulkhead-Studio/quack"
 
 
 def read_text_lf(path: pathlib.Path) -> str:
@@ -801,7 +801,7 @@ def generate_llms_txt(
             lines.append(f"- [{doc['title']}]({repo_url}/blob/{sha}/{doc['path']}): {desc}")
 
     if knowledge["skills"]:
-        lines.extend(["", "## Executable Skills (`npx skills add Guydada/quack`)", ""])
+        lines.extend(["", "## Executable Skills (`npx skills add Bulkhead-Studio/quack`)", ""])
         for sk in knowledge["skills"]:
             lines.append(
                 f"- [{sk['name']}]({repo_url}/blob/{sha}/{sk['path']}) (`{sk['audience']}`): {sk['description']}"
@@ -1092,7 +1092,7 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Compile Project Quack's live Git truth into deterministic knowledge projections.")
     parser.add_argument("--out", default=str(repo_root / "out" / "knowledge"), help="Output directory (default: <repo>/out/knowledge)")
-    parser.add_argument("--repo-url", default="https://github.com/Guydada/quack", help="Public repository URL")
+    parser.add_argument("--repo-url", default="https://github.com/Bulkhead-Studio/quack", help="Public repository URL")
     parser.add_argument("--json", action="store_true", help="Emit concise JSON summary")
     args = parser.parse_args(argv)
 

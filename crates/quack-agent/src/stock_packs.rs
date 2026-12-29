@@ -39,7 +39,7 @@ pub const STOCK_PACKS_VERSION: &str = "v3.0";
 
 /// Immutable GitHub Release download URL for the plain uncompressed stock packs `.tar`.
 pub const STOCK_PACKS_RELEASE_URL: &str =
-    "https://github.com/Guydada/quack/releases/download/sound-packs-v3.0/quack-sound-packs-v3.0.tar";
+    "https://github.com/Bulkhead-Studio/quack/releases/download/sound-packs-v3.0/quack-sound-packs-v3.0.tar";
 
 /// Exact lowercase SHA-256 hex digest of `quack-sound-packs-v3.0.tar` (287 packs, 170,229,760 bytes).
 pub const STOCK_PACKS_SHA256: &str =

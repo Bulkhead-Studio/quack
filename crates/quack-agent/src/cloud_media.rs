@@ -83,7 +83,7 @@ const DEFAULT_GEMINI_RETRY_DELAYS: [Duration; 3] = [
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const VISUAL_RECHECK_AFTER: Duration = Duration::from_secs(15 * 60);
 const VISUAL_DEPLETED: &str = SoundCreateFailure::VisualCreditsDepleted.code();
-const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/Guydada/quack)";
+const QUACK_MEDIA_USER_AGENT: &str = "ProjectQuack/1.0 (https://github.com/Bulkhead-Studio/quack)";
 
 const BAD_WIKIMEDIA_VISUAL_TERMS: &[&str] = &[
     "diagram", "illustration", "drawing", "sketch", "cartoon", "logo", "symbol",

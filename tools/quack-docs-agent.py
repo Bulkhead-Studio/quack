@@ -284,9 +284,9 @@ class KnowledgeIndex:
 
         self.data: dict[str, Any] = json.loads(knowledge_path.read_text(encoding="utf-8"))
         self.project: str = str(self.data.get("project", "Project Quack"))
-        self.repo: str = str(self.data.get("repo", "Guydada/quack"))
+        self.repo: str = str(self.data.get("repo", "Bulkhead-Studio/quack"))
         self.repo_url: str = str(
-            self.data.get("repo_url", "https://github.com/Guydada/quack")
+            self.data.get("repo_url", "https://github.com/Bulkhead-Studio/quack")
         ).rstrip("/")
         self.version: str = str(self.data.get("version", "0.0.0"))
         self.commit_sha: str = str(self.data.get("commit_sha", "unknown"))

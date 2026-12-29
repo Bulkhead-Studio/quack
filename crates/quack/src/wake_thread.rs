@@ -1154,7 +1154,7 @@ pub fn spawn(
 
 /// Pluggable multi-slot wake thread: runs up to 4 concurrent `WhisperWake` wake words
 /// via [`wakeword::WakeManager`], runs an offline `microWakeWord v2` stop-word
-/// [`wakeword::WakeManager`] (`stop` / `basta`) only while timer/alarm ringing or media plays,
+/// [`wakeword::WakeManager`] (`stop` + user `<state_dir>/stopwords/`) only while timer/alarm ringing or media plays,
 /// supports zero-restart atomic slot swaps, and routes `MicMode::Enroll` frames non-blockingly
 /// to the on-device enrollment worker.
 #[allow(clippy::too_many_arguments)]
@@ -1590,7 +1590,7 @@ fn spawn_manager_generic<F: Into<WakeCaptureFrame> + Send + 'static>(
                     log_spatial_speech_gate_transition(spatial_speech_active, mode, spatial_log_ctx);
                 }
 
-                // Local offline stop words (`microWakeWord v2`: `stop` / `basta`) while ringing or
+                // Local offline stop words (`microWakeWord v2`: `stop` + user drop-ins) while ringing or
                 // media plays, gated on WakeVadGate so unvoiced music/room transients never drop AirPlay.
                 let mut gone = false;
                 let mut stop_fired = false;

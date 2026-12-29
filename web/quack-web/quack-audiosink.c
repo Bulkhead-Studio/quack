@@ -156,4 +156,4 @@ static gboolean register_sink(GstPlugin *plugin)
 
 #define PACKAGE "quack"
 GST_PLUGIN_DEFINE(GST_VERSION_MAJOR, GST_VERSION_MINOR, quackaudio, "Quack mixer audio sink",
-                  register_sink, "1.0", "GPL", PACKAGE, "https://github.com/Guydada/quack")
+                  register_sink, "1.0", "GPL", PACKAGE, "https://github.com/Bulkhead-Studio/quack")

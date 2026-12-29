@@ -165,7 +165,7 @@ pub enum CoreEvent {
     WakeWord(wakeword::Detection),
     /// Multi-engine wake detection (`WhisperWake` / `ZIPA` / `microWakeWord` + optional language hint).
     QuackWakeDetected(wakeword::WakeDetection),
-    /// The stop word ("basta", "stop"), while the character thinks, speaks, rings, or media plays.
+    /// The offline stop word ("stop" or user drop-in), while the character thinks, speaks, rings, or media plays.
     StopWord(wakeword::Detection),
     /// Context-gated offline quick phrase ("Snooze") strictly while a timer or alarm rings.
     SnoozeWord(wakeword::Detection),

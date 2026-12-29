@@ -3,7 +3,7 @@
 
 //! Headless Keel smart-home provider (`HomeAdapter` + real-time `GET /v1/events` SSE stream).
 //!
-//! Implements the least-privilege `role = "display"` HTTP/SSE contract (`Bulkhead-Studio/keel#49`):
+//! Implements the least-privilege `role = "display"` HTTP/SSE contract:
 //! - ADR-056 pinned LAN TLS (`:7421`) via custom `rustls::client::danger::ServerCertVerifier`
 //!   comparing leaf DER SHA-256 in constant time (never `danger_accept_invalid_certs`), with
 //!   cleartext `http://` restricted strictly to loopback tests.

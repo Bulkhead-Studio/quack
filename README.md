@@ -22,7 +22,7 @@
 ## Quick Start
 
 ```sh
-git clone https://github.com/Guydada/quack.git
+git clone https://github.com/Bulkhead-Studio/quack.git
 cd quack
 
 # 1. Interactive desktop simulator
@@ -63,8 +63,10 @@ Code, Rust schemas, [`brand/tokens.json`](brand/tokens.json), [`os/boards/`](os/
 | Path | Role |
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | Minimal contributor/agent commands and non-automatable rules |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor setup, MIT/GPL license firewall, and PR checklist |
 | [`DECISIONS.md`](DECISIONS.md) | Append-only ledger of architectural decisions and rejected alternatives |
 | [`SECURITY.md`](SECURITY.md) | Security control pointers and vulnerability reporting policy |
+| [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Consolidated licenses, upstream attribution, models, and fonts |
 | [`packaging/INSTALL.md`](packaging/INSTALL.md) | Release bundle installation, pairing, and upgrade steps |
 | [Voice diagnostics](.agents/skills/quack-diagnostics/SKILL.md) | Reproduce a field issue with [turn counters](tools/quack-field-eval.py), [room audio](tools/quack-room-eval.py) and [spoken dialogues](tools/quack-dialogue-eval.py) in English, Hebrew and Russian |
 
@@ -81,7 +83,7 @@ Project Quack originally forked Andrea Mattera's [**`m0s4ik/home-companion`**](h
 
 - **Quack Core Agent & Native iOS App (`crates/quack-agent/`, `crates/quack-mobile-ffi/`, `ios/`):** [**MIT**](crates/quack-agent/LICENSE-MIT) (100% post-fork clean-boundary code, zero GPL dependencies, App Store compatible; enforced by [`tools/check-spdx.sh`](tools/check-spdx.sh) and [`tools/check-license-firewall.py`](tools/check-license-firewall.py)).
 - **Linux Touchscreen Appliance & inherited `home-companion` code (`crates/quack/`, `audio/`, `spike-ui/`, `wakeword/`, etc.):** [**GPL-3.0-or-later**](LICENSE) (honoring upstream `m0s4ik/home-companion` and Slint GPLv3 on embedded Linux; links MIT `quack-agent`).
-- **Wake / Stop / Quick-Phrase Models:** `wakewords/quickphrases/snooze.tflite` is CC0-1.0; `wakewords/en/stop.tflite` is Apache-2.0; see [`wakewords/stopwords/README.md`](wakewords/stopwords/README.md) for the upstream non-commercial Piper dataset note on `basta`/`stop_alfred`.
+- **Wake / Stop / Quick-Phrase Models:** `wakewords/quickphrases/snooze.tflite` is CC0-1.0; `wakewords/en/stop.tflite` is Apache-2.0; full component, model, and font attribution lives in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 - **Core OSS Components:** Slint (GPL-3.0), femtovg (MIT/Apache-2.0), libmpv (YouTube native playback), WPE WebKit, UxPlay (GPL-3.0), WhisperWake v2 (`whisper-tiny` INT8 ONNX, MIT) + TensorFlow Lite Micro (Apache-2.0, stopwords/quickphrases), WebRTC Audio Processing 2 (AEC3/AGC2), `btproxy`, MediaMTX, and modular `adk-rust` + `tokio-tungstenite`/`rustls` voice crates.
 
 <p align="center">

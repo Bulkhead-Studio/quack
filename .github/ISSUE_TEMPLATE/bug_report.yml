@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+name: Bug report
+description: Report a bug or unexpected behavior in Project Quack
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For suspected security vulnerabilities, please follow `SECURITY.md` instead of filing a public issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Appliance UI / Slint (`crates/quack`, `crates/spike-ui`)
+        - Core Agent / Voice / Tools (`crates/quack-agent`)
+        - Wake Word / Audio / Spatial (`crates/wakeword`, `crates/audio`)
+        - iOS Companion (`ios/QuackCompanion`)
+        - OS / Packaging / Board (`os/`, `packaging/`)
+        - Tooling / Evaluation (`tools/`)
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, config snippets (with secrets redacted), or test case.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Board/OS (e.g. ThinkSmart View Debian 13, macOS desktop simulator, iOS version) and commit SHA.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs / traces
+      description: Output from `quackctl traces --last 10 --json` or `quackctl health --since 24h --json`. Do not paste API keys, private IPs, or personal data.

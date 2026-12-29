@@ -1247,7 +1247,7 @@ def run_self_test() -> int:
         (p / "README.md").write_text(
             '![Demo banner](assets/demo-banner.svg)\n\n'
             '[![One](assets/badge-one.svg)](AGENTS.md)\n'
-            '[![Two](assets/badge-two.svg)](https://github.com/Bulkhead-Studio/agent-os)\n\n'
+            '[![Two](assets/badge-two.svg)](https://github.com/Bulkhead-Studio/quack)\n\n'
             '## Start here\n\nClean.\n',
             encoding="utf-8",
         )

@@ -209,7 +209,7 @@ pub const STOP_WORD_REFRACTORY: std::time::Duration = std::time::Duration::from_
 /// Maximum concurrent offline `microWakeWord v2` stop-word slots.
 pub const MAX_ACTIVE_STOP_WORDS: usize = 8;
 
-/// Builds the offline `microWakeWord v2` stop-word [`wakeword::WakeManager`] (`stop`, `basta`)
+/// Builds the offline `microWakeWord v2` stop-word [`wakeword::WakeManager`] (`stop` + user drop-ins)
 /// used for ringing timers, alarms, and local playback stops.
 pub fn build_quack_stop_manager(cfg: &config::Config) -> Option<wakeword::WakeManager> {
     let models = wake_models::discover_stop_models(

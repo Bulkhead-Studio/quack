@@ -398,7 +398,7 @@ pub struct CharacterCfg {
 pub struct WakeWordCfg {
     /// Empty selects an installed or enrolled wake word. A path selects a specific model.
     pub model: String,
-    /// Local offline `microWakeWord` stop words (`stop`, `basta`, and any `<state_dir>/stopwords/`
+    /// Local offline `microWakeWord` stop words (`stop` and any `<state_dir>/stopwords/`
     /// `.json` manifests), heard only while a timer/alarm rings or media plays: `""` = auto-discover;
     /// `"off"` = none; else manifest paths separated by commas.
     pub stop_model: String,

@@ -2,7 +2,7 @@
   "type": "micro",
   "wake_word": "Snooze",
   "author": "Project Quack",
-  "website": "https://github.com/Guydada/quack",
+  "website": "https://github.com/Bulkhead-Studio/quack",
   "model": "snooze.tflite",
   "trained_languages": [
     "en",

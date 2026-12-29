@@ -439,7 +439,7 @@ Built deterministic stock Sound Packs archive:
 Publish immutable release (when ready):
   gh release create sound-packs-${VERSION} \\
     "$OUT_TAR" "$OUT_SHA" \\
-    --repo Guydada/quack \\
+    --repo Bulkhead-Studio/quack \\
     --title "Project Quack Stock Sound Packs ${VERSION}" \\
     --notes "Immutable stock Sound Packs archive (${PACK_COUNT} packs, plain uncompressed tar, SHA-256: ${SHA256})."
 EOF

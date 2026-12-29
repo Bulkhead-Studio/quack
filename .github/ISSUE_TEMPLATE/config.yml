@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guy Dahan
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Reporting
+    url: https://github.com/Bulkhead-Studio/quack/security/advisories/new
+    about: Report security issues privately instead of opening a public issue (see SECURITY.md).
+  - name: Architectural Decisions Ledger
+    url: https://github.com/Bulkhead-Studio/quack/blob/main/DECISIONS.md
+    about: Review active architectural decisions and rejected alternatives before proposing large changes.

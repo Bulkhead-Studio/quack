@@ -8,8 +8,8 @@
 //!   discovered from user-enrolled `<state_dir>/wakewords/*.qwake` and shipped `WhisperWakePack`
 //!   presets. Never falls back to `microWakeWord` for primary wake detection.
 //! - **Offline stopwords & quick-phrases:** Strictly `microWakeWord v2` (`.json` + `.tflite`):
-//!   `wakewords/en/stop.{json,tflite}`, `wakewords/stopwords/basta.{json,tflite}`, and
-//!   `wakewords/quickphrases/snooze.{json,tflite}`.
+//!   `wakewords/en/stop.{json,tflite}` and `wakewords/quickphrases/snooze.{json,tflite}`,
+//!   plus optional user-supplied `<state_dir>/stopwords/*.{json,tflite}` drop-ins.
 //!
 //! Supports up to [`wakeword::MAX_ACTIVE_WAKE_WORDS`] (4) concurrent active wake words/languages,
 //! with declarative `[quack.wake]` / `[[quack.wake.models]]` overrides.
@@ -764,7 +764,7 @@ fn base_lang(tag: &str) -> Option<String> {
 }
 
 /// Discover active offline `microWakeWord v2` stop-word models (`stop.{json,tflite}` and
-/// optional language stopwords such as `basta.{json,tflite}`).
+/// optional user-installed language stopwords under `<state_dir>/stopwords/`).
 #[allow(clippy::too_many_arguments)]
 pub fn discover_stop_models(
     state_dir: &Path,
@@ -821,10 +821,9 @@ pub fn discover_stop_models(
         }
     }
 
-    // 3. Standalone source-tree fallback (`wakewords/en/stop.*`, `wakewords/stopwords/basta.*`).
+    // 3. Standalone source-tree fallback (`wakewords/en/stop.*`).
     let repo_wakewords = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wakewords");
     scan_mww_dir(&repo_wakewords.join("en"), true, &mut seen, &mut out);
-    scan_mww_dir(&repo_wakewords.join("stopwords"), true, &mut seen, &mut out);
     scan_mww_dir(&character_dir.join("stopword"), true, &mut seen, &mut out);
 
     if !characters_dir.as_os_str().is_empty() {

@@ -6,8 +6,7 @@
 //!
 //! Supports up to [`MAX_ACTIVE_WAKE_WORDS`] (4) simultaneous primary `WhisperWake` wake phrases
 //! (`tiny-encoder.int8.onnx` + `.qwake` probes) and offline `microWakeWord v2` (`.tflite` with a
-//! single shared `MwwFrontend`) strictly for offline stopwords and quick-phrases (`stop`, `basta`,
-//! `snooze`).
+//! single shared `MwwFrontend`) strictly for offline stopwords and quick-phrases (`stop`, `snooze`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1201,9 +1200,9 @@ mod tests {
     fn four_concurrent_slots_and_corrupt_slot_isolation() {
         let alfred = fixture_root().join("fixtures/okay_alfred/okay_alfred.json");
         let stop = fixture_root().join("../../wakewords/en/stop.json");
-        let basta = fixture_root().join("../../wakewords/stopwords/basta.json");
+        let snooze = fixture_root().join("../../wakewords/quickphrases/snooze.json");
         let wav_path = fixture_root().join("fixtures/alfred/amy_okay_alfred.wav");
-        if !alfred.is_file() || !stop.is_file() || !basta.is_file() || !wav_path.is_file() {
+        if !alfred.is_file() || !stop.is_file() || !snooze.is_file() || !wav_path.is_file() {
             return;
         }
         let bad = WakeSlotSpec {
@@ -1227,7 +1226,7 @@ mod tests {
             sensitivity: WakeSensitivityLevel::Normal,
         };
         let mut mgr = WakeManager::from_slots(
-            &[bad, make_spec(&alfred), make_spec(&stop), make_spec(&basta)],
+            &[bad, make_spec(&alfred), make_spec(&stop), make_spec(&snooze)],
             Duration::from_secs(2),
         )
         .unwrap();
@@ -1786,10 +1785,10 @@ mod tests {
     fn mww_media_playing_boosts_cutoff_preserves_sensitivity_and_restores_cleanly() {
         let root = fixture_root();
         let stop_path = root.join("../../wakewords/en/stop.json");
-        let basta_path = root.join("../../wakewords/stopwords/basta.json");
+        let snooze_path = root.join("../../wakewords/quickphrases/snooze.json");
         let nabu_path = root.join("fixtures/okay_nabu/okay_nabu.json");
         assert!(stop_path.is_file(), "missing {}", stop_path.display());
-        assert!(basta_path.is_file(), "missing {}", basta_path.display());
+        assert!(snooze_path.is_file(), "missing {}", snooze_path.display());
         assert!(nabu_path.is_file(), "missing {}", nabu_path.display());
 
         let make_spec = |p: &Path| WakeSlotSpec {
@@ -1803,7 +1802,7 @@ mod tests {
         };
         let mut group = MicroWakeWordGroup::new(&[
             make_spec(&stop_path),
-            make_spec(&basta_path),
+            make_spec(&snooze_path),
             make_spec(&nabu_path),
         ])
         .unwrap();
@@ -1818,7 +1817,7 @@ mod tests {
 
         // Baseline quiet cutoffs (Normal, media_playing = false).
         assert!((cutoff_of(&group, "stop") - 0.80).abs() < 1e-5);
-        assert!((cutoff_of(&group, "basta") - 0.90).abs() < 1e-5);
+        assert!((cutoff_of(&group, "snooze") - 0.90).abs() < 1e-5);
         assert!((cutoff_of(&group, "okay_nabu") - 0.97).abs() < 1e-5);
 
         // 1. set_media_playing(true) raises cutoff above base_cutoff (+0.04), clamped to <= 0.96
@@ -1829,8 +1828,8 @@ mod tests {
             "stop cutoff should rise to 0.84 under media playback"
         );
         assert!(
-            (cutoff_of(&group, "basta") - (0.90 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5,
-            "basta cutoff should rise gently to 0.94 under media playback"
+            (cutoff_of(&group, "snooze") - (0.90 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5,
+            "snooze cutoff should rise gently to 0.94 under media playback"
         );
         assert!(
             (cutoff_of(&group, "okay_nabu") - 0.97).abs() < 1e-5,
@@ -1840,23 +1839,23 @@ mod tests {
         // 2. Changing sensitivity while media_playing == true preserves the media boost.
         group.set_sensitivity(WakeSensitivityLevel::More);
         assert!((cutoff_of(&group, "stop") - (0.76 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5);
-        assert!((cutoff_of(&group, "basta") - (0.86 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5);
+        assert!((cutoff_of(&group, "snooze") - (0.86 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5);
         assert!((cutoff_of(&group, "okay_nabu") - MWW_MEDIA_CUTOFF_CAP).abs() < 1e-5);
 
         group.set_sensitivity(WakeSensitivityLevel::Less);
         assert!((cutoff_of(&group, "stop") - (0.82 + MWW_MEDIA_CUTOFF_BOOST)).abs() < 1e-5);
-        assert!((cutoff_of(&group, "basta") - MWW_MEDIA_CUTOFF_CAP).abs() < 1e-5);
+        assert!((cutoff_of(&group, "snooze") - MWW_MEDIA_CUTOFF_CAP).abs() < 1e-5);
         assert!((cutoff_of(&group, "okay_nabu") - 0.99).abs() < 1e-5);
 
         // 3. set_media_playing(false) restores the exact active sensitivity cutoff.
         group.set_media_playing(false);
         assert!((cutoff_of(&group, "stop") - 0.82).abs() < 1e-5);
-        assert!((cutoff_of(&group, "basta") - 0.92).abs() < 1e-5);
+        assert!((cutoff_of(&group, "snooze") - 0.92).abs() < 1e-5);
         assert!((cutoff_of(&group, "okay_nabu") - 0.99).abs() < 1e-5);
 
         group.set_sensitivity(WakeSensitivityLevel::Normal);
         assert!((cutoff_of(&group, "stop") - 0.80).abs() < 1e-5);
-        assert!((cutoff_of(&group, "basta") - 0.90).abs() < 1e-5);
+        assert!((cutoff_of(&group, "snooze") - 0.90).abs() < 1e-5);
         assert!((cutoff_of(&group, "okay_nabu") - 0.97).abs() < 1e-5);
 
         // 4. SlidingWindow threshold tracks recompute_cutoff(): a borderline 0.820 bleed window

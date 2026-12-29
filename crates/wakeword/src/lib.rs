@@ -7,7 +7,7 @@
 //! Combines multilingual `WhisperWake` (`tiny-encoder.int8.onnx` + `.qwake` probes with online
 //! household MAP adaptation and on-device guided enrollment) for primary wake words and streaming
 //! `microWakeWord v2` (TensorFlow Lite Micro with a shared `MwwFrontend`) strictly for offline
-//! stopwords and quick-phrases (`stop`, `basta`, `snooze`), behind pluggable traits
+//! stopwords and quick-phrases (`stop`, `snooze`), behind pluggable traits
 //! (`WakeEngine`, `WakeDetectorGroup`, `WakeManager`).
 
 mod cpu;

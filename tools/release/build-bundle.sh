@@ -173,9 +173,6 @@ mkdir -p "$STAGE/opt/stopwords"
 for file in stop.json stop.tflite LICENSE-stop; do
     install -m 0644 "wakewords/en/$file" "$STAGE/opt/stopwords/$file"
 done
-for file in basta.json basta.tflite README.md; do
-    install -m 0644 "wakewords/stopwords/$file" "$STAGE/opt/stopwords/$file"
-done
 mkdir -p "$STAGE/opt/quickphrases"
 for file in snooze.json snooze.tflite LICENSE-snooze; do
     install -m 0644 "wakewords/quickphrases/$file" "$STAGE/opt/quickphrases/$file"
@@ -233,9 +230,7 @@ cp tools/airplay/uxplay-1.73.7-home-companion.patch tools/airplay/uxplay-1.73.7-
     echo "# Third-party software in quack $VERSION"
     echo
     echo "quack itself is GPL-3.0-or-later (LICENSE)."
-    echo "Bundled stop-word and quick-phrase model licences live alongside their models"
-    echo "(opt/stopwords/README.md: \"basta\" was trained with"
-    echo "synthetic voices that include Piper voices under non-commercial licences)."
+    echo "Bundled stop-word and quick-phrase model licences live alongside their models."
     echo
     if [ -n "${WHISPER_WAKE_PACK:-}" ]; then
         echo "- opt/wakewords/whisper-wake: MIT-licensed OpenAI Whisper tiny encoder, exported by sherpa-onnx."
