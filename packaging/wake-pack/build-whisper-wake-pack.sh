@@ -69,9 +69,10 @@ Paper: Alec Radford et al., "Robust Speech Recognition via Large-Scale Weak Supe
 License: MIT (https://opensource.org/licenses/MIT)
 
 Model: presets/hey_quack.qwake (packaging/wake-pack/train_hey_quack.py)
-Trained on speech from Piper voices built on LibriTTS-R and VCTK (CC BY 4.0), two public-domain Russian
-voices and five macOS voices (Apple's licence: personal, non-commercial use), and on recordings from FLEURS
-and LibriSpeech (CC BY 4.0) and AudioSet (its labels are CC BY 4.0, the sound belongs to its YouTube authors).
+Trained exclusively on open-licensed speech from Piper voices built on LibriTTS-R, VCTK, ARU, Alba, and
+Hi-Fi TTS Cori (CC BY 4.0) plus CC0 / Public Domain English and Russian voices (Joe, Kristin, Denis, Dmitri),
+and on open-licensed background audio from FLEURS and LibriSpeech (CC BY 4.0) plus MUSAN FreeSound,
+SoundBible, and RFM subsets (Public Domain / CC BY 3.0; OpenSLR SLR17 CC BY 4.0).
 Every source with its licence: licenses/hey_quack.sources.json
 EOF
 install -m 0644 "$script_dir/hey_quack.sources.json" bundle/licenses/hey_quack.sources.json

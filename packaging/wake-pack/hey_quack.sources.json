@@ -20,7 +20,7 @@
           904
         ]
       },
-      "weight": 0.7
+      "weight": 0.62
     },
     "en_GB-vctk-medium": {
       "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/vctk/medium/en_GB-vctk-medium.onnx",
@@ -37,7 +37,76 @@
           109
         ]
       },
-      "weight": 0.18
+      "weight": 0.15
+    },
+    "en_GB-aru-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/aru/medium/en_GB-aru-medium.onnx",
+      "sha256": "cbdeeec713222dc17fb8f52212b62b30b8ddbaa521a6781022ed86a4a136e5bc",
+      "config_sha256": "3575c270d9bc0f8b3fe4e9a0190eef03492a4f35d4dffe5f1cbd0de258b6f3c8",
+      "licence": "CC BY 4.0",
+      "speakers": {
+        "train": [
+          0,
+          10
+        ],
+        "val": [
+          10,
+          12
+        ]
+      },
+      "weight": 0.05
+    },
+    "en_GB-alba-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx",
+      "sha256": "1f9da809b6da1ef4190bb5dd6cce4f4af803274539e9cf9e0693085150bac3d7",
+      "config_sha256": "ed4b1f015a8aae5eb26d4bdeed7b712c660f5698a0dd954aa6df9c8be60b900b",
+      "licence": "CC BY 4.0",
+      "speakers": {
+        "train": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.02
+    },
+    "en_GB-cori-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/cori/medium/en_GB-cori-medium.onnx",
+      "sha256": "2e0a55e140de672aa19b182602b407607bd2e6c35fc6020c0b1516053c02e995",
+      "config_sha256": "7204f5ead17759278419129290e51ebb414f09f7ac6cd0e567532592956bbbac",
+      "licence": "CC BY 4.0",
+      "speakers": {
+        "train": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.02
+    },
+    "en_US-joe-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/joe/medium/en_US-joe-medium.onnx",
+      "sha256": "abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2",
+      "config_sha256": "9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56",
+      "licence": "CC0",
+      "speakers": {
+        "train": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.02
+    },
+    "en_US-kristin-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/kristin/medium/en_US-kristin-medium.onnx",
+      "sha256": "5849957f929cbf720c258f8458692d6103fff2f0e3d3b19c8259474bb06a18d4",
+      "config_sha256": "5681426d4aead22195de70531eeeeddb46493cfaffc5764b2ea3db73428b651c",
+      "licence": "Public Domain (LibriVox)",
+      "speakers": {
+        "train": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.02
     },
     "ru_RU-denis-medium": {
       "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/denis/medium/ru_RU-denis-medium.onnx",
@@ -50,7 +119,7 @@
           1
         ]
       },
-      "weight": 0.06
+      "weight": 0.05
     },
     "ru_RU-dmitri-medium": {
       "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/dmitri/medium/ru_RU-dmitri-medium.onnx",
@@ -63,57 +132,8 @@
           1
         ]
       },
-      "weight": 0.06
-    },
-    "en_US-l2arctic-medium": {
-      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/l2arctic/medium/en_US-l2arctic-medium.onnx",
-      "sha256": "b4151211fd27529fd433618f907c84a63cb22694dc3512b1b8f50a1205dc1bd3",
-      "config_sha256": "b2be56151b1a3c6252436a92479a579432d78f85561e04df7d9d91540f6dd2c6",
-      "licence": "CC BY-NC 4.0, testing only",
-      "speakers": {
-        "test": [
-          0,
-          24
-        ]
-      },
-      "weight": 0.8
-    },
-    "ru_RU-irina-medium": {
-      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/irina/medium/ru_RU-irina-medium.onnx",
-      "sha256": "4b728cb782e535c3042df35a7f29c08a720e72ceb3ad681d5bc786db4011fadd",
-      "config_sha256": "f525573fbc96f2f8c07cb4a1299496bd1aee3b807c81a27f408a6a282310491f",
-      "licence": "unknown, testing only",
-      "speakers": {
-        "test": [
-          0,
-          1
-        ]
-      },
-      "weight": 0.1
-    },
-    "ru_RU-ruslan-medium": {
-      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium.onnx",
-      "sha256": "0e1ca670683224328d07a6b28d45295dd00de18f50d4b94b62882b8e39681ffa",
-      "config_sha256": "430d08ebafe33b6d187a7d7918517b9ab410534230d426db94452b32ebb13de1",
-      "licence": "CC BY-NC-SA 4.0, testing only",
-      "speakers": {
-        "test": [
-          0,
-          1
-        ]
-      },
-      "weight": 0.1
+      "weight": 0.05
     }
-  },
-  "macos_voices": {
-    "names": [
-      "Daniel",
-      "Samantha",
-      "Karen",
-      "Moira",
-      "Tessa"
-    ],
-    "licence": "Apple's macOS licence: personal, non-commercial use"
   },
   "sound": {
     "fleurs-en-val": {
@@ -144,19 +164,28 @@
       "speech": true,
       "use": "fit"
     },
-    "audioset-train-03": {
-      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/03.parquet",
-      "sha256": "2b7c49aa9096ab69c7dc547029b1e2461478363dac59d47867106c69ca4f7e2a",
-      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+    "musan-noise-00": {
+      "url": "https://huggingface.co/datasets/corypaik/musan/resolve/main/noise/train-00000-of-00002.parquet",
+      "sha256": "311b97d205ffda65a88ec8daacb7ddfe039512dff13e949f9f1b81793c65d560",
+      "licence": "Public Domain (MUSAN FreeSound subset; OpenSLR SLR17 CC BY 4.0)",
       "speech": false,
-      "use": "fit"
+      "use": "fit",
+      "allowed_sources": [
+        "free-sound",
+        "sound-bible"
+      ],
+      "max_chunks_per_clip": 6
     },
-    "audioset-train-11": {
-      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/11.parquet",
-      "sha256": "39c74b7ac59c0513ae4e422cb8ed0c83ef2b9f34f6c5823576ee8c2437b1021d",
-      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+    "musan-music-rfm-08": {
+      "url": "https://huggingface.co/datasets/corypaik/musan/resolve/main/music/train-00008-of-00010.parquet",
+      "sha256": "97290bc9a81f8586ac2335dc7e79b1199e9e41ca0232830e7ff0cbfc5e240cbd",
+      "licence": "CC BY 3.0 (MUSAN RFM subset; OpenSLR SLR17 CC BY 4.0)",
       "speech": false,
-      "use": "fit"
+      "use": "fit",
+      "allowed_sources": [
+        "rfm"
+      ],
+      "max_chunks_per_clip": 16
     },
     "fleurs-he-train": {
       "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/he_il/train/0000.parquet",
@@ -179,33 +208,69 @@
       "speech": true,
       "use": "limit"
     },
-    "audioset-train-00": {
-      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/00.parquet",
-      "sha256": "b433e7bcf3bbdfb0488791fceae1eb7100711d13093d22e2253f15d2dcabc084",
-      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+    "musan-noise-01": {
+      "url": "https://huggingface.co/datasets/corypaik/musan/resolve/main/noise/train-00001-of-00002.parquet",
+      "sha256": "8178d69f8b052c5986c0a7d30c0f718885132a1c7cdae97a7c8f1a3e2523972c",
+      "licence": "Public Domain & CC BY 3.0 (MUSAN FreeSound & SoundBible subsets; OpenSLR SLR17 CC BY 4.0)",
       "speech": false,
-      "use": "limit"
+      "use": "limit",
+      "allowed_sources": [
+        "free-sound",
+        "sound-bible"
+      ],
+      "max_chunks_per_clip": 6
     },
-    "audioset-train-01": {
-      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/01.parquet",
-      "sha256": "c38eba06b54801c655d61346193a5974722e7b92af3a9e668effc3a41e47a2a1",
-      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
+    "musan-music-rfm-09": {
+      "url": "https://huggingface.co/datasets/corypaik/musan/resolve/main/music/train-00009-of-00010.parquet",
+      "sha256": "fdd0e09aae303c627f2d24a5dee9318cfd4b0c959521385cbe87751aad68a4b7",
+      "licence": "CC BY 3.0 (MUSAN RFM subset; OpenSLR SLR17 CC BY 4.0)",
       "speech": false,
-      "use": "limit"
+      "use": "limit",
+      "allowed_sources": [
+        "rfm"
+      ],
+      "max_chunks_per_clip": 16
+    }
+  },
+  "optional_eval_voices": {
+    "en_US-l2arctic-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/l2arctic/medium/en_US-l2arctic-medium.onnx",
+      "sha256": "b4151211fd27529fd433618f907c84a63cb22694dc3512b1b8f50a1205dc1bd3",
+      "config_sha256": "b2be56151b1a3c6252436a92479a579432d78f85561e04df7d9d91540f6dd2c6",
+      "licence": "CC BY-NC 4.0 (optional external eval only; never used in training)",
+      "speakers": {
+        "test": [
+          0,
+          24
+        ]
+      },
+      "weight": 0.8
     },
-    "audioset-train-02": {
-      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/02.parquet",
-      "sha256": "dad9f493edde823055ba7c1ed417946949fe62f702317f94477ad1ca5d9749c2",
-      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
-      "speech": false,
-      "use": "limit"
+    "ru_RU-irina-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/irina/medium/ru_RU-irina-medium.onnx",
+      "sha256": "4b728cb782e535c3042df35a7f29c08a720e72ceb3ad681d5bc786db4011fadd",
+      "config_sha256": "f525573fbc96f2f8c07cb4a1299496bd1aee3b807c81a27f408a6a282310491f",
+      "licence": "unknown (optional external eval only; never used in training)",
+      "speakers": {
+        "test": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.1
     },
-    "audioset-train-04": {
-      "url": "https://huggingface.co/datasets/agkphysics/AudioSet/resolve/main/data/bal_train/04.parquet",
-      "sha256": "103ddeccc27027eea74e57308819039f6fd0870f9be068a522ef86d98e2168a2",
-      "licence": "CC BY 4.0 for the labels; the sound belongs to its YouTube authors",
-      "speech": false,
-      "use": "limit"
+    "ru_RU-ruslan-medium": {
+      "url": "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium.onnx",
+      "sha256": "0e1ca670683224328d07a6b28d45295dd00de18f50d4b94b62882b8e39681ffa",
+      "config_sha256": "430d08ebafe33b6d187a7d7918517b9ab410534230d426db94452b32ebb13de1",
+      "licence": "CC BY-NC-SA 4.0 (optional external eval only; never used in training)",
+      "speakers": {
+        "test": [
+          0,
+          1
+        ]
+      },
+      "weight": 0.1
     }
   }
 }
