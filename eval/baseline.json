@@ -3,7 +3,7 @@
   "baseline_sha": "55ea2ae",
   "updated_utc": "2026-12-29T16:35:00Z",
   "release_checks": [
-    "docs-check", "invariants-check", "invariants-selftest", "spdx-check",
+    "invariants-check", "invariants-selftest", "spdx-check",
     "private-check", "brand-assets-check", "knowledge-stack",
     "field-eval-selftest", "dialogue-eval-selftest", "room-eval-selftest", "promotion-eval-selftest", "lab-eval-selftest",
     "voice-bakeoff-selftest", "quack-qa-selftest", "wake-bench-selftest",

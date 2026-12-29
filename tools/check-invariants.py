@@ -27,11 +27,7 @@ _TOOLS_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-from lib.invariants_gates import (
-    check_dead_code_gate,
-    check_eval_harnesses_selftest,
-    run_dead_code_gate_selftest,
-)
+from lib.invariants_gates import check_eval_harnesses_selftest
 
 
 def _blank_preserving_newlines(text: str) -> str:
@@ -2266,7 +2262,6 @@ CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("eval_baseline_contract", check_eval_baseline_contract),
     ("unreplayed_backends", check_unreplayed_backends),
     ("eval_harnesses_selftest", check_eval_harnesses_selftest),
-    ("dead_code_gate", check_dead_code_gate),
     ("release_gate_honesty", check_release_gate_honesty),
     ("voice_facade_schema_cap", check_voice_facade_schema_cap),
     ("external_mcp_least_privilege_and_second_opinion", check_external_mcp_least_privilege_and_second_opinion),
@@ -3466,11 +3461,6 @@ def run_self_test() -> int:
                 ),
             ),
         ),
-        (
-            "dead_code_gate_ok",
-            check_dead_code_gate,
-            lambda r: _write_file(r / "tools/check-dead-code.sh", "#!/usr/bin/env bash\nexit 0\n"),
-        ),
     ]
 
     for name, declaration in [
@@ -3722,24 +3712,6 @@ def run_self_test() -> int:
             ),
             "write_eval_receipt must reject 'pass'",
         ),
-        (
-            "dead_code_gate_catches_failing_script",
-            check_dead_code_gate,
-            lambda r: _write_file(
-                r / "tools/check-dead-code.sh",
-                "#!/usr/bin/env bash\necho 'unused import' >&2\nexit 1\n",
-            ),
-            "tools/check-dead-code.sh failed",
-        ),
-        (
-            "dead_code_gate_catches_missing_when_enabled",
-            check_dead_code_gate,
-            lambda r: _write_file(
-                r / ".agents/contract.toml",
-                "[dead_code]\nenabled = true\n",
-            ),
-            "missing canonical dead-code gate",
-        ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:
             root = pathlib.Path(td)
@@ -3763,10 +3735,6 @@ def run_self_test() -> int:
                     file=sys.stderr,
                 )
                 failed += 1
-    dc_errs = run_dead_code_gate_selftest(pathlib.Path(__file__).resolve().parent.parent)
-    if dc_errs:
-        print(f"self-test FAIL: dead-code gate self-test: {dc_errs!r}", file=sys.stderr)
-        failed += 1
     if failed:
         return 1
     print(

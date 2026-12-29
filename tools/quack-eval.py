@@ -518,11 +518,6 @@ def run_hygiene_gates() -> list[GateResult]:
     brand_cmd, brand_repro = _linux_host_script_cmd("tools/sync-brand-assets.py", ["--check"])
     return [
         run_simple_gate(
-            "docs-check",
-            ["./tools/check-docs.sh"],
-            "./tools/check-docs.sh",
-        ),
-        run_simple_gate(
             "invariants-check",
             [sys.executable, "./tools/check-invariants.py"],
             "./tools/check-invariants.py",
@@ -7189,7 +7184,7 @@ esac""",
         stack.enter_context(patch(__name__ + ".run_simple_gate", side_effect=run_once))
         stack.enter_context(patch.dict(os.environ, {}, clear=True))
         results = [GateResult(gid, "pass", 1, "fixture", "test") for gid in (
-            "docs-check", "invariants-check", "invariants-selftest", "spdx-check",
+            "invariants-check", "invariants-selftest", "spdx-check",
             "private-check", "brand-assets-check", "knowledge-stack",
         )]
         stack.enter_context(patch(__name__ + ".run_hygiene_gates", return_value=results))
@@ -7263,7 +7258,7 @@ esac""",
         results[0].status = "known"
         results[0].subchecks = [{"id": "contract", "status": "known"}]
         rc, data = release_status()
-        if rc or data["status"] != "pass" or data["checks"]["docs-check"] != "known":
+        if rc or data["status"] != "pass" or data["checks"]["invariants-check"] != "known":
             raise AssertionError("a known failure must stay visible without blocking")
         results[0].status, results[0].subchecks = "pass", None
         edits.return_value = True

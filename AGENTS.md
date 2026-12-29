@@ -10,7 +10,7 @@ Code, Rust types, tests, `brand/tokens.json`, `os/boards/*`, and `tools/check-in
 
 ```sh
 ./tools/check-invariants.py && ./tools/check-invariants.py --self-test
-./tools/check-docs.sh && ./tools/check-spdx.sh && ./tools/check-private.sh && ./tools/check-dead-code.sh
+./tools/check-spdx.sh && ./tools/check-private.sh
 ./tools/build-builder-image.sh                               # one-time ARM64 Docker builder image
 ./tools/quack-cargo.sh cargo test --locked -p quack-agent
 ./tools/quack-cargo.sh cargo test --locked -p quack --lib --no-default-features --features fbdev,gpu,qa,webrtc-system
@@ -23,6 +23,7 @@ quackctl traces --last 10 --json && quackctl health --since 24h --json    # insp
 
 ## Rules Automated Checks Cannot Catch
 
+- Follow BPINP (Best Part Is No Part) — keep changes clean and minimal, and research SOTA / existing solutions outside the repo before reinventing the wheel.
 - Keep automated QA strictly `0 dB` silent (`--allow-speaker-audio` is human opt-in only, blocked `20:00–09:00`).
 - Before changing voice behavior, reproduce the failure and a working neighbor with [household validation](.agents/skills/quack-diagnostics/SKILL.md#household-validation). Require a passing release receipt before promotion.
 - Ship regression tests for behavior changes and inspect Landscape (`1280×800`) + Portrait (`800×1280`) visual output for UI edits.

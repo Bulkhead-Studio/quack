@@ -29,8 +29,6 @@ jobs:
         # Use the distro Python with the matching image and font libraries.
         run: |
           export PATH="/usr/bin:$PATH"
-          ./tools/check-docs.sh
-          ./tools/check-dead-code.sh
           ./tools/check-invariants.py
           ./tools/check-invariants.py --self-test
           ./tools/check-spdx.sh

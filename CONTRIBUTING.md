@@ -21,8 +21,6 @@ Every source, script, config, and YAML file must carry valid `SPDX-License-Ident
 Run the hygiene and unit suites locally before opening a pull request:
 
 ```sh
-./tools/check-docs.sh
-./tools/check-dead-code.sh
 ./tools/check-invariants.py && ./tools/check-invariants.py --self-test
 ./tools/check-spdx.sh
 ./tools/check-license-firewall.py --require-cargo-metadata
