@@ -32,7 +32,7 @@ Run the hygiene and unit suites locally before opening a pull request:
 
 # Rust unit suites (use ./tools/quack-cargo.sh for Linux ARM64 cross-builds)
 cargo test --locked -p quack-agent
-cargo test --locked -p quack --lib
+cargo test --locked -p quack --lib --features qa
 cargo test --locked -p audio -p wakeword -p character -p locale -p webview-proto
 ```
 

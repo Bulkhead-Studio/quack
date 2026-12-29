@@ -60,7 +60,9 @@ jobs:
         run: crates/wakeword/tools/fetch-tflm.sh
       - name: Test Quack agent
         run: cargo test --locked -p quack-agent
+      - name: Check Quack appliance default build
+        run: cargo check --locked -p quack
       - name: Test Quack appliance library
-        run: cargo test --locked -p quack --lib
+        run: cargo test --locked -p quack --lib --features qa
       - name: Test subsystem crates
         run: cargo test --locked -p audio -p wakeword -p character -p locale -p webview-proto
