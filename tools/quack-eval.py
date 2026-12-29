@@ -3423,7 +3423,7 @@ def run_lab_standin_gate(
         "--asr-dir",
         str(asr_dir),
         "--parallel",
-        "2",
+        str(min(12, max(2, (os.cpu_count() or 2) // 2))) if platform.system() == "Linux" else "2",
         "--json",
     ]
     env = {

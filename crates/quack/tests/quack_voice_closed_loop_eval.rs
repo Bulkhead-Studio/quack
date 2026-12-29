@@ -10284,9 +10284,8 @@ fn fast_pcm24k_zero_dropout_recovers_without_phase_error() {
         if a.snap()["state"] == "error" || a.core.state_snapshot().phase == quack::core::Phase::Error {
             saw_error_phase = true;
         }
-        a.core
-            .quack_voice_handle()
-            .is_some_and(|h| h.turn_id() != first_turn_id)
+        a.core.quack_voice_handle().is_some_and(|h| h.turn_id() != first_turn_id)
+            && a.snap()["state"] == "listening"
     });
     assert!(recovered, "Core did not recover onto fresh voice session after pcm24k_zero_dropout");
     assert!(!saw_error_phase, "pcm24k_zero_dropout must NEVER land in Phase::Error");
