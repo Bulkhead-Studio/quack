@@ -1078,7 +1078,7 @@ def run_r1_selftest_controls(
             and not measured_on_unseen_audio({"leakage_audit": bench_stats})
         )
 
-        # device deployment verification expects this same digest from the installer. Change both together.
+        # Device installers and fleet verification expect this exact digest contract. Change both together.
         for name, data in (("tiny-encoder.int8.onnx", "encoder"), ("neg_bank.qnb1", "bank"), ("presets/hey_quack.qwake", "preset"), *((n, "note") for n in WAKE_NOTES)):
             (tmp / "digest-pack" / name).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "digest-pack" / name).write_text(data)
