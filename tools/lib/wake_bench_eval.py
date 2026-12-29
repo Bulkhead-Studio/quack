@@ -1234,3 +1234,231 @@ def run_r1_selftest_controls(
         "repro_cmd": repro_cmd,
         "artifacts": [],
     }
+
+
+MAX_ADAPT_DRIFT = 3.0
+MAX_ADAPT_BIAS_RISE = 0.001
+MAX_ADAPT_NORM_RATIO = 1.001
+MAX_ADAPT_NEG_BANK_RISE = 0.08
+ADAPT_NEG_BANK_BARRIER_RISE = 0.05
+ADAPT_NEG_BANK_ROW_BARRIER_RISE = 0.0
+MAX_ADAPT_NEG_BANK_P90_RISE = 0.02
+ADAPT_POS_MARGIN = 0.70
+ADAPT_POS_BETA = 4.0
+
+
+def run_50step_map_drift_check_numpy(
+    probe: Any,
+    bank_matrix: Any,
+    pos_embs: list[Any],
+    hard_neg_embs: list[Any],
+    *,
+    steps: int = 50,
+    stream_neg_windows: list[tuple[int, Any]] | None = None,
+    neg_hours: float = 0.0,
+    count_triggers_fn: Any = None,
+) -> dict[str, Any]:
+    """Run 50 sequential online MAP adaptation steps plus a 24-call positive-only (`fp=[]`) drift check.
+
+    Exact mirror of `crates/wakeword/src/whisper_wake/adapt.rs::adapt_probe_online`.
+    """
+    import numpy as np
+
+    w_prior = np.asarray(probe.weights, dtype=np.float64)
+    w_prior_norm = float(np.linalg.norm(w_prior))
+    b_prior = float(probe.bias)
+    thr = float(probe.threshold)
+    bank = np.asarray(bank_matrix, dtype=np.float64)
+    base_bank_scores = (bank @ w_prior + b_prior) if len(bank) else np.zeros((0,), dtype=np.float64)
+    base_max = float(np.max(base_bank_scores)) if len(base_bank_scores) else float("-inf")
+    ceiling = min(thr - 0.55, base_max + MAX_ADAPT_NEG_BANK_RISE)
+    bank_cap = min(thr - 0.55, base_max + ADAPT_NEG_BANK_BARRIER_RISE)
+    headroom = min(1.0, max(0.20, (thr - 0.55 - base_max) / 0.35))
+    pos_pool = [np.asarray(e, dtype=np.float64) for e in pos_embs]
+    neg_pool = [np.asarray(e, dtype=np.float64) for e in hard_neg_embs]
+    min_bias = b_prior - 0.08
+    max_bias = b_prior
+
+    def _project(wc: Any, bc: float) -> tuple[Any, float]:
+        nrm = float(np.linalg.norm(wc))
+        if nrm > w_prior_norm and nrm > 1e-12:
+            wc = wc * (w_prior_norm / nrm)
+        return wc, min(max_bias, max(min_bias, bc))
+
+    def _solve_np(
+        pos_list: list[Any], fp_list: list[Any], pos_weight: float, hard_neg_weight: float, bank_weight: float
+    ) -> tuple[Any, float]:
+        xp = np.stack(pos_list, axis=0) if pos_list else np.zeros((0, probe.dims), dtype=np.float64)
+        xh = np.stack(fp_list, axis=0) if fp_list else np.zeros((0, probe.dims), dtype=np.float64)
+        w = w_prior.copy()
+        b = b_prior
+        lam = 12.0
+
+        def _obj_grad(wc: Any, bc: float) -> tuple[float, Any, float]:
+            diff_w = wc - w_prior
+            diff_b = bc - b_prior
+            obj = 0.5 * lam * (float(np.dot(diff_w, diff_w)) + 4.0 * diff_b * diff_b)
+            gw = lam * diff_w
+            gb = 4.0 * lam * diff_b
+            if len(xp):
+                u = ADAPT_POS_BETA * (ADAPT_POS_MARGIN - ((xp @ wc + bc) - thr))
+                uc = np.clip(u, -30.0, 30.0)
+                loss = np.where(
+                    u > 0.0, u + np.log1p(np.exp(-np.clip(u, 0.0, 30.0))), np.log1p(np.exp(uc))
+                ) / ADAPT_POS_BETA
+                sig = 1.0 / (1.0 + np.exp(-uc))
+                obj += pos_weight * float(np.sum(loss))
+                err = -pos_weight * sig
+                gb += float(np.sum(err))
+                gw += err @ xp
+            if len(xh):
+                u = ((xh @ wc + bc) - thr) + 1.0
+                uc = np.clip(u, -30.0, 30.0)
+                loss = np.where(u > 0.0, u + np.log1p(np.exp(-np.clip(u, 0.0, 30.0))), np.log1p(np.exp(uc)))
+                sig = 1.0 / (1.0 + np.exp(-uc))
+                obj += hard_neg_weight * float(np.sum(loss))
+                err = hard_neg_weight * sig
+                gb += float(np.sum(err))
+                gw += err @ xh
+            if len(bank):
+                scores = bank @ wc + bc
+                excess = scores - bank_cap
+                mask = excess > 0.0
+                if np.any(mask):
+                    ex = excess[mask]
+                    obj += 0.5 * bank_weight * float(np.dot(ex, ex))
+                    err = bank_weight * ex
+                    gb += float(np.sum(err))
+                    gw += err @ bank[mask]
+                row_excess = scores - (base_bank_scores + ADAPT_NEG_BANK_ROW_BARRIER_RISE)
+                rmask = row_excess > 0.0
+                if np.any(rmask):
+                    rex = row_excess[rmask]
+                    row_w = bank_weight * 0.5
+                    obj += 0.5 * row_w * float(np.dot(rex, rex))
+                    rerr = row_w * rex
+                    gb += float(np.sum(rerr))
+                    gw += rerr @ bank[rmask]
+            return obj, gw, gb
+
+        cur_obj, gw, gb = _obj_grad(w, b)
+        prev_w, prev_g, prev_b, prev_gb = w.copy(), gw.copy(), b, gb
+        step = 1.0 / (lam + 10.0)
+        for it in range(40):
+            gnorm2 = float(np.dot(gw, gw)) + gb * gb
+            if math.sqrt(gnorm2) < 1e-4:
+                break
+            if it > 0:
+                ds = w - prev_w
+                dy = gw - prev_g
+                sy = float(np.dot(ds, dy)) + (b - prev_b) * (gb - prev_gb)
+                ss = float(np.dot(ds, ds)) + (b - prev_b) ** 2
+                if sy > 1e-12 and ss > 1e-16:
+                    step = max(1e-5, min(10.0, ss / sy))
+            alpha = step
+            accepted = False
+            for _ in range(8):
+                cw, cb = _project(w - alpha * gw, b - alpha * gb)
+                g_dot_d = float(np.dot(w - cw, gw)) + (b - cb) * gb
+                cobj, cgw, cgb = _obj_grad(cw, cb)
+                if g_dot_d > 1e-12 and cobj <= cur_obj - 1e-4 * g_dot_d:
+                    prev_w, prev_g, prev_b, prev_gb = w, gw, b, gb
+                    w, gw, b, gb, cur_obj = cw, cgw, cb, cgb, cobj
+                    accepted = True
+                    break
+                alpha *= 0.4
+            if not accepted:
+                break
+        return w, b
+
+    def _keeps_guards(w: Any, b: float) -> bool:
+        wn = float(np.linalg.norm(w))
+        along = float(w @ w_prior) / w_prior_norm
+        recall_ok = along >= 0.90 * wn and b_prior - b <= 0.12 and w_prior_norm + b_prior - along - b <= 0.20
+        sens_ok = (b - b_prior) <= MAX_ADAPT_BIAS_RISE and (wn / w_prior_norm) <= MAX_ADAPT_NORM_RATIO
+        return recall_ok and sens_ok
+
+    def _run_adapt(p_list: list[Any], f_list: list[Any]) -> tuple[Any, float, float, float, float, bool]:
+        damped = headroom / (1.0 + 0.25 * max(0, len(p_list) - 3)) / (1.0 + 0.20 * len(f_list))
+        pos_weight = min(4.0, max(0.25, 4.0 * damped))
+        fp_scale = 1.0 / (1.0 + 0.40 * max(0, len(f_list) - 1))
+        hard_neg_weight = min(8.0, max(1.0, 8.0 * fp_scale))
+        bank_weight = 80.0
+        new_w, new_b = w_prior, b_prior
+        bank_max, p90_rise = float("-inf"), float("-inf")
+        for _ in range(3):
+            new_w, new_b = _solve_np(p_list, f_list, pos_weight, hard_neg_weight, bank_weight)
+            if len(bank):
+                scores = bank @ new_w + new_b
+                bank_max = float(np.max(scores))
+                shifts = np.sort(scores - base_bank_scores)
+                p90_rise = float(shifts[(len(shifts) * 9) // 10])
+            if (not len(bank)) or (bank_max <= ceiling and p90_rise <= MAX_ADAPT_NEG_BANK_P90_RISE):
+                break
+            pos_weight, bank_weight = max(0.05, pos_weight * 0.30), bank_weight * 2.0
+        drift = float(np.linalg.norm(new_w - w_prior))
+        bank_ok = (not len(bank)) or (bank_max <= ceiling and p90_rise <= MAX_ADAPT_NEG_BANK_P90_RISE)
+        accepted = math.isfinite(drift) and drift <= MAX_ADAPT_DRIFT and bank_ok and _keeps_guards(new_w, new_b)
+        return new_w, new_b, drift, bank_max, p90_rise, accepted
+
+    ring_pos: list[Any] = []
+    ring_fp: list[Any] = []
+    min_neg_margin = float("inf")
+    max_drift = 0.0
+    accepted_steps = 0
+    rejected_steps = 0
+    calls = [0, 0]
+
+    for step_idx in range(steps):
+        kept_pos, kept_fp = ring_pos, ring_fp
+        if neg_pool and step_idx % 3 == 2:
+            ring_fp = [*ring_fp, neg_pool[(step_idx // 3) % len(neg_pool)]][-24:]
+        elif pos_pool:
+            ring_pos = [*ring_pos, pos_pool[step_idx % len(pos_pool)]][-24:]
+
+        new_w, new_b, drift, bank_max, _p90_rise, accepted = _run_adapt(ring_pos, ring_fp)
+        margin = thr - bank_max
+        calls[accepted] += ring_pos is not kept_pos
+        if accepted:
+            accepted_steps += 1
+            max_drift = max(max_drift, drift)
+            min_neg_margin = min(min_neg_margin, margin)
+        else:
+            rejected_steps += 1
+            ring_pos, ring_fp = kept_pos, kept_fp
+            min_neg_margin = min(min_neg_margin, thr - base_max)
+
+    pos_only_list = [pos_pool[i % len(pos_pool)] for i in range(min(24, len(pos_pool)))] if pos_pool else []
+    pos_only_summary: dict[str, Any] | None = None
+    if pos_only_list:
+        pw_w, pw_b, pw_drift, pw_bmax, pw_p90, pw_acc = _run_adapt(pos_only_list, [])
+        if not pw_acc:
+            pw_w, pw_b, pw_drift, pw_bmax, pw_p90 = w_prior, b_prior, 0.0, base_max, 0.0
+        pw_fa = 0
+        pw_faph = 0.0
+        if stream_neg_windows and neg_hours > 0.0 and count_triggers_fn is not None:
+            scored_events = [(pos, float(np.dot(emb, pw_w) + pw_b)) for pos, emb in stream_neg_windows]
+            pw_fa = count_triggers_fn(scored_events, thr, WHISPER_REFRACTORY_SAMPLES)
+            pw_faph = pw_fa / neg_hours
+        pos_only_summary = {
+            "pos_count": len(pos_only_list),
+            "accepted": bool(pw_acc),
+            "bias_rise": round(float(pw_b - b_prior), 5),
+            "norm_ratio": round(float(np.linalg.norm(pw_w) / w_prior_norm), 5),
+            "neg_p90_rise": round(float(pw_p90), 4) if math.isfinite(pw_p90) else 0.0,
+            "neg_margin": round(float(thr - pw_bmax), 4) if math.isfinite(pw_bmax) else 0.0,
+            "drift_l2": round(float(pw_drift), 4),
+            "false_alarms": pw_fa,
+            "faph": round(float(pw_faph), 4),
+        }
+
+    return {
+        "steps": steps,
+        "accepted_steps": accepted_steps,
+        "rejected_steps": rejected_steps,
+        "calls_refused": calls[0],
+        "calls": sum(calls),
+        "adapt_max_drift_l2": round(max_drift, 4),
+        "adapt_max_neg_margin": round(min_neg_margin, 4) if math.isfinite(min_neg_margin) else 0.0,
+        "adapt_pos_only": pos_only_summary,
+    }

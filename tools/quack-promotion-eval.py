@@ -48,7 +48,7 @@ DROPPED = ("timeout", "connection_failed", "missing_turn")
 # A paired run executes quackctl: this crate and the lockfile, with simulated tool effects. It never
 # runs the appliance or these backends. check-invariants.py proves that no voice session names them.
 UNREPLAYED = ("character_pipeline", "cloud_media", "cameras_providers", "companion", "device_log", "eval",
-              "mcp_server", "memory_eval", "sound_source", "stock_packs")
+              "home_keel", "mcp_server", "memory_eval", "sound_source", "stock_packs")
 REPLAYED = re.compile(rf"crates/quack-agent/(?!src/(?:{'|'.join(UNREPLAYED)})(?:/|\.rs$))"
                       r"|Cargo\.(?:toml|lock)$|\.cargo/|rust-toolchain")
 LAB = ("crates/quack-agent/src/voice_replay.rs", "crates/quack-agent/src/voice_replay")

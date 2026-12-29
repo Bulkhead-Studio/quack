@@ -93,7 +93,10 @@ MAX_EVAL_TOTAL_CPU_PCT = 25.0
 MIN_ADAPT_MAX_NEG_MARGIN = 0.35
 MIN_ADAPT_CALLS, MAX_CALLS_REFUSED = 30, 0.1
 UNSEEN_ROOMS = 12
-MAX_ADAPT_DRIFT = 3.0
+MAX_ADAPT_DRIFT = WB["MAX_ADAPT_DRIFT"]
+MAX_ADAPT_BIAS_RISE = WB["MAX_ADAPT_BIAS_RISE"]
+MAX_ADAPT_NORM_RATIO = WB["MAX_ADAPT_NORM_RATIO"]
+MAX_ADAPT_NEG_BANK_P90_RISE = WB["MAX_ADAPT_NEG_BANK_P90_RISE"]
 BLACK_MAGIC_TARGET_FAPH = 0.10
 FRR_CURVE_FAPH_TARGETS = (0.05, 0.10, 0.25, 0.50, 1.00)
 QUICK_NEG_HOURS = 0.40
@@ -503,147 +506,20 @@ def run_50step_map_drift_check_numpy(
     hard_neg_embs: list[Any],
     *,
     steps: int = 50,
+    stream_neg_windows: list[tuple[int, Any]] | None = None,
+    neg_hours: float = 0.0,
 ) -> dict[str, Any]:
-    """Run 50 sequential online MAP adaptation steps with numpy vectorized BB gradient descent."""
-    import numpy as np
-
-    w_prior = np.asarray(probe.weights, dtype=np.float64)
-    b_prior = float(probe.bias)
-    thr = float(probe.threshold)
-    bank = np.asarray(bank_matrix, dtype=np.float64)
-    # The rule of `adapt_probe_online` in whisper_wake.rs: every lesson is damped, and everyday sound may
-    # rise by a hair, never towards the limit.
-    base_max = float(np.max(bank @ w_prior + b_prior)) if len(bank) else float("-inf")
-    ceiling, bank_cap = min(thr - 0.55, base_max + 0.15), min(thr - 0.55, base_max + 0.10)
-    headroom = min(1.0, max(0.20, (thr - 0.55 - base_max) / 0.35))
-    pos_pool = [np.asarray(e, dtype=np.float64) for e in pos_embs]
-    neg_pool = [np.asarray(e, dtype=np.float64) for e in hard_neg_embs]
-
-    def _solve_np(pos_list: list[Any], fp_list: list[Any], pos_weight: float, bank_weight: float) -> tuple[Any, float]:
-        xp = np.stack(pos_list, axis=0) if pos_list else np.zeros((0, probe.dims), dtype=np.float64)
-        xh = np.stack(fp_list, axis=0) if fp_list else np.zeros((0, probe.dims), dtype=np.float64)
-        w = w_prior.copy()
-        b = b_prior
-        lam = 12.0
-
-        def _obj_grad(wc: Any, bc: float) -> tuple[float, Any, float]:
-            diff_w = wc - w_prior
-            diff_b = bc - b_prior
-            obj = 0.5 * lam * (float(np.dot(diff_w, diff_w)) + 4.0 * diff_b * diff_b)
-            gw = lam * diff_w
-            gb = 4.0 * lam * diff_b
-            if len(xp):
-                u = 1.5 - ((xp @ wc + bc) - thr)
-                uc = np.clip(u, -30.0, 30.0)
-                loss = np.where(u > 0.0, u + np.log1p(np.exp(-np.clip(u, 0.0, 30.0))), np.log1p(np.exp(uc)))
-                sig = 1.0 / (1.0 + np.exp(-uc))
-                obj += pos_weight * float(np.sum(loss))
-                err = -pos_weight * sig
-                gb += float(np.sum(err))
-                gw += err @ xp
-            if len(xh):
-                u = ((xh @ wc + bc) - thr) + 1.0
-                uc = np.clip(u, -30.0, 30.0)
-                loss = np.where(u > 0.0, u + np.log1p(np.exp(-np.clip(u, 0.0, 30.0))), np.log1p(np.exp(uc)))
-                sig = 1.0 / (1.0 + np.exp(-uc))
-                obj += 8.0 * float(np.sum(loss))
-                err = 8.0 * sig
-                gb += float(np.sum(err))
-                gw += err @ xh
-            if len(bank):
-                excess = (bank @ wc + bc) - bank_cap
-                mask = excess > 0.0
-                if np.any(mask):
-                    ex = excess[mask]
-                    obj += 0.5 * bank_weight * float(np.dot(ex, ex))
-                    err = bank_weight * ex
-                    gb += float(np.sum(err))
-                    gw += err @ bank[mask]
-            return obj, gw, gb
-
-        cur_obj, gw, gb = _obj_grad(w, b)
-        prev_w, prev_g, prev_b, prev_gb = w.copy(), gw.copy(), b, gb
-        step = 1.0 / (lam + 10.0)
-        for it in range(40):
-            gnorm2 = float(np.dot(gw, gw)) + gb * gb
-            if math.sqrt(gnorm2) < 1e-4:
-                break
-            if it > 0:
-                ds = w - prev_w
-                dy = gw - prev_g
-                sy = float(np.dot(ds, dy)) + (b - prev_b) * (gb - prev_gb)
-                ss = float(np.dot(ds, ds)) + (b - prev_b) ** 2
-                if sy > 1e-12 and ss > 1e-16:
-                    step = max(1e-5, min(10.0, ss / sy))
-            alpha = step
-            accepted = False
-            for _ in range(8):
-                cw = w - alpha * gw
-                cb = b - alpha * gb
-                cobj, cgw, cgb = _obj_grad(cw, cb)
-                if cobj <= cur_obj - 1e-4 * alpha * gnorm2:
-                    prev_w, prev_g, prev_b, prev_gb = w, gw, b, gb
-                    w, gw, b, gb, cur_obj = cw, cgw, cb, cgb, cobj
-                    accepted = True
-                    break
-                alpha *= 0.4
-            if not accepted:
-                break
-        return w, b
-
-    norm = float(np.linalg.norm(w_prior))
-
-    def _keeps_recall(w: Any, b: float) -> bool:
-        """`check_adapted_probe_recall_guard` in whisper_wake.rs."""
-        along = float(w @ w_prior) / norm
-        return along >= 0.90 * float(np.linalg.norm(w)) and b_prior - b <= 0.12 and norm + b_prior - along - b <= 0.20
-
-    ring_pos: list[Any] = []
-    ring_fp: list[Any] = []
-    min_neg_margin = float("inf")
-    max_drift = 0.0
-    accepted_steps = 0
-    rejected_steps = 0
-    calls = [0, 0]  # Refused, accepted.
-
-    for step_idx in range(steps):
-        # One lesson at a time, and a refused one is forgotten, like in `apply_feedback_to_shared_at_epoch`.
-        kept_pos, kept_fp = ring_pos, ring_fp
-        if neg_pool and step_idx % 3 == 2:
-            ring_fp = [*ring_fp, neg_pool[(step_idx // 3) % len(neg_pool)]][-24:]
-        elif pos_pool:
-            ring_pos = [*ring_pos, pos_pool[step_idx % len(pos_pool)]][-24:]  # MAX_ADAPT_POSITIVES
-
-        damped = headroom / (1.0 + 0.25 * max(0, len(ring_pos) - 3)) / (1.0 + 0.20 * len(ring_fp))
-        pos_weight, bank_weight = min(4.0, max(0.25, 4.0 * damped)), 80.0
-        for _ in range(3):
-            new_w, new_b = _solve_np(ring_pos, ring_fp, pos_weight, bank_weight)
-            bank_max = float(np.max(bank @ new_w + new_b)) if len(bank) else float("-inf")
-            if bank_max <= ceiling:
-                break
-            pos_weight, bank_weight = max(0.05, pos_weight * 0.30), bank_weight * 2.0
-        drift = float(np.linalg.norm(new_w - w_prior))
-        margin = thr - bank_max
-        accepted = math.isfinite(drift) and drift <= MAX_ADAPT_DRIFT and bank_max <= ceiling and _keeps_recall(new_w, new_b)
-        calls[accepted] += ring_pos is not kept_pos
-        if accepted:
-            accepted_steps += 1
-            max_drift = max(max_drift, drift)
-            min_neg_margin = min(min_neg_margin, margin)
-        else:
-            rejected_steps += 1
-            ring_pos, ring_fp = kept_pos, kept_fp
-            min_neg_margin = min(min_neg_margin, thr - base_max)
-
-    return {
-        "steps": steps,
-        "accepted_steps": accepted_steps,
-        "rejected_steps": rejected_steps,
-        "calls_refused": calls[0],
-        "calls": sum(calls),
-        "adapt_max_drift_l2": round(max_drift, 4),
-        "adapt_max_neg_margin": round(min_neg_margin, 4) if math.isfinite(min_neg_margin) else 0.0,
-    }
+    """Run 50 sequential online MAP adaptation steps plus a 24-call positive-only (`fp=[]`) drift check."""
+    return WB["run_50step_map_drift_check_numpy"](
+        probe,
+        bank_matrix,
+        pos_embs,
+        hard_neg_embs,
+        steps=steps,
+        stream_neg_windows=stream_neg_windows,
+        neg_hours=neg_hours,
+        count_triggers_fn=count_cooldown_triggers,
+    )
 
 
 def evaluate_wake_bench_metrics(metrics: dict[str, Any], *, repro_cmd: str) -> tuple[list[dict[str, Any]], bool]:
@@ -692,6 +568,29 @@ def evaluate_wake_bench_metrics(metrics: dict[str, Any], *, repro_cmd: str) -> t
     total_cpu_ok = math.isfinite(total_cpu) and total_cpu <= MAX_EVAL_TOTAL_CPU_PCT
     margin_ok = math.isfinite(margin) and margin >= MIN_ADAPT_MAX_NEG_MARGIN and adapt_steps >= 50
     margin_ok = margin_ok and calls >= MIN_ADAPT_CALLS and calls_refused <= MAX_CALLS_REFUSED * calls
+    pos_only = metrics.get("adapt_pos_only")
+    pos_only_detail = ""
+    if isinstance(pos_only, dict):
+        po_bias = float(pos_only.get("bias_rise", 999.0))
+        po_norm = float(pos_only.get("norm_ratio", 999.0))
+        po_p90 = float(pos_only.get("neg_p90_rise", 999.0))
+        po_faph = float(pos_only.get("faph", 999.0))
+        po_faph_cap = MAX_FAPH if (math.isfinite(faph) and faph <= MAX_FAPH) else max(MAX_FAPH, faph)
+        pos_only_ok = (
+            math.isfinite(po_bias)
+            and po_bias <= MAX_ADAPT_BIAS_RISE
+            and math.isfinite(po_norm)
+            and po_norm <= MAX_ADAPT_NORM_RATIO
+            and math.isfinite(po_p90)
+            and po_p90 <= MAX_ADAPT_NEG_BANK_P90_RISE
+            and math.isfinite(po_faph)
+            and po_faph <= po_faph_cap + 1e-6
+        )
+        margin_ok = margin_ok and pos_only_ok
+        pos_only_detail = (
+            f", pos_only(db={po_bias:+.4f}, norm_r={po_norm:.4f}, p90_rise={po_p90:+.3f}, "
+            f"faph={po_faph:.3f}<={po_faph_cap:.2f})"
+        )
 
     gates = [
         {
@@ -731,7 +630,7 @@ def evaluate_wake_bench_metrics(metrics: dict[str, Any], *, repro_cmd: str) -> t
             "status": "pass" if margin_ok else "fail",
             "duration_ms": float(metrics.get("adapt_ms", 0.0)),
             "details": f"adapt_max_neg_margin={margin:.3f} (threshold >= {MIN_ADAPT_MAX_NEG_MARGIN:.2f}, steps={adapt_steps}, calls refused={calls_refused}/{calls}, "
-            f"false alarms refused={int(metrics.get('adapt_rejected_steps', 0)) - calls_refused}/{adapt_steps - calls}, max_drift_l2={metrics.get('adapt_max_drift_l2')})",
+            f"false alarms refused={int(metrics.get('adapt_rejected_steps', 0)) - calls_refused}/{adapt_steps - calls}, max_drift_l2={metrics.get('adapt_max_drift_l2')}{pos_only_detail})",
             "repro_cmd": repro_cmd,
             "artifacts": [],
         },
@@ -1288,6 +1187,7 @@ def run_real_audio_benchmark(
     vad_active_windows = 0
     total_stream_windows = 0
     hard_neg_embs: list[Any] = []
+    stream_neg_windows: list[tuple[int, Any]] = []
     neg_event_scores: list[tuple[int, float]] = []
     corpus_seconds: dict[str, float] = {}
     refractory_samples = int(round(COOLDOWN_SECS * SAMPLE_RATE))
@@ -1321,6 +1221,8 @@ def run_real_audio_benchmark(
                         last_trigger_sample = abs_sample
                     if best_sc >= thr - 1.2 and len(hard_neg_embs) < 32:
                         hard_neg_embs.append(feats[best_idx])
+                    if best_sc >= thr - 1.2 and len(stream_neg_windows) < 4000:
+                        stream_neg_windows.append((abs_sample, feats[best_idx]))
                     near_miss = pos if best_sc >= thr - 0.15 else near_miss
                 if pos - talk_since > 40_000 and pos - near_miss >= 24_000:
                     hop *= 2  # `ChatterEvalHopController` in whisper_dispatch.rs. Left out: a display looks once more
@@ -1454,6 +1356,8 @@ def run_real_audio_benchmark(
         pos_embs_for_adapt,
         hard_neg_embs,
         steps=adapt_steps,
+        stream_neg_windows=stream_neg_windows,
+        neg_hours=neg_hours_measured,
     )
     adapt_ms = (time.perf_counter() - t_adapt0) * 1000.0
 
@@ -1529,6 +1433,7 @@ def run_real_audio_benchmark(
         "adapt_calls_refused": adapt_res["calls_refused"],
         "adapt_max_drift_l2": adapt_res["adapt_max_drift_l2"],
         "adapt_max_neg_margin": adapt_res["adapt_max_neg_margin"],
+        "adapt_pos_only": adapt_res.get("adapt_pos_only"),
         "neg_eval_ms": round(neg_eval_ms, 2),
         "pos_eval_ms": round(pos_eval_ms, 2),
         "adapt_ms": round(adapt_ms, 2),
@@ -1692,6 +1597,7 @@ def run_self_test() -> dict[str, Any]:
             "unseen_speakers": {"recordings": 60, "rooms": UNSEEN_ROOMS, "pos_total": 600, "pos_missed": 60, "frr": 0.10},
             "repo_model": True,
             "adapt_max_drift_l2": 0.4,
+            "adapt_pos_only": {"bias_rise": 0.0, "norm_ratio": 1.0, "neg_p90_rise": 0.01, "faph": 0.25},
         }
         clean_gates, clean_pass = evaluate_wake_bench_metrics(clean_m, repro_cmd=repro)
         has_total_cpu_gate = any(g.get("id") == "whisper-wake-eval-total-cpu" for g in clean_gates)
@@ -1705,6 +1611,10 @@ def run_self_test() -> dict[str, Any]:
             {"adapt_steps": 10},
             {"adapt_calls": MIN_ADAPT_CALLS - 1},
             {"adapt_calls_refused": 4},
+            {"adapt_pos_only": {"bias_rise": 0.02, "norm_ratio": 1.0, "neg_p90_rise": 0.01, "faph": 0.25}},
+            {"adapt_pos_only": {"bias_rise": 0.0, "norm_ratio": 1.03, "neg_p90_rise": 0.01, "faph": 0.25}},
+            {"adapt_pos_only": {"bias_rise": 0.0, "norm_ratio": 1.0, "neg_p90_rise": 0.03, "faph": 0.25}},
+            {"adapt_pos_only": {"bias_rise": 0.0, "norm_ratio": 1.0, "neg_p90_rise": 0.01, "faph": 0.90}},
             {"unseen_speakers": {"recordings": 60, "rooms": UNSEEN_ROOMS, "pos_total": 600, "pos_missed": 186, "frr": MAX_UNSEEN_FRR + 0.01}},
             {"unseen_speakers": {"recordings": MIN_UNSEEN_RECORDINGS - 1, "rooms": UNSEEN_ROOMS, "pos_total": 490, "pos_missed": 0, "frr": 0.0}},
             {"unseen_speakers": {"recordings": 60, "rooms": UNSEEN_ROOMS - 1, "pos_total": 600, "pos_missed": 0, "frr": 0.0}},

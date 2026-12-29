@@ -72,27 +72,17 @@ const FALLBACK_ACTIVE_RMS: f32 = 0.008;
 const NEAR_MISS_LOG_MARGIN: f32 = 0.55;
 const NEAR_MISS_LOG_COOLDOWN: Duration = Duration::from_secs(2);
 
-/// Maximum number of confirmed household positive turns and false-wake negatives retained per slot.
-const MAX_ADAPT_POSITIVES: usize = 24;
-const MAX_ADAPT_FALSE_WAKES: usize = 24;
-/// Maximum L2 drift from the shipped base hyperplane allowed during online adaptation.
-const MAX_ADAPT_DRIFT: f32 = 3.0;
-/// Minimum cosine alignment with the shipped base hyperplane required for any adapted probe.
-/// Prevents misattributed false-wake feedback from rotating the detector away from the wake phrase.
-pub const ADAPT_MIN_BASE_COSINE: f32 = 0.90;
-/// Maximum allowed drop in logit score along the canonical base wake direction (`u_base`).
-/// Guarantees online adaptation can never deafen the appliance to real wake-word utterances.
-pub const ADAPT_MAX_BASE_SCORE_DROP: f32 = 0.20;
-/// Maximum allowed downward shift in scalar probe bias (`base.bias - cand.bias`).
-/// Depressing the global intercept uniformly penalizes every real wake utterance across the room;
-/// false-wake suppression must tilt the 3,840-dim hyperplane direction instead.
-pub const ADAPT_MAX_BIAS_DROP: f32 = 0.12;
-/// Strict minimum headroom below `base.threshold` required for every row in `neg_bank`.
-pub const ADAPT_NEG_BANK_MIN_MARGIN: f32 = 0.55;
-/// Maximum upward rise in `neg_bank` max score allowed relative to the unadapted base probe.
-pub const ADAPT_NEG_BANK_MAX_RISE: f32 = 0.15;
-/// Tighter barrier onset rise inside the convex optimizer so updates converge below the hard cap.
-const ADAPT_NEG_BANK_BARRIER_RISE: f32 = 0.10;
+mod adapt;
+pub use adapt::{
+    ADAPT_MAX_BASE_SCORE_DROP, ADAPT_MAX_BIAS_DROP, ADAPT_MAX_BIAS_RISE, ADAPT_MAX_NORM_RATIO,
+    ADAPT_MIN_BASE_COSINE, ADAPT_NEG_BANK_MAX_P90_RISE, ADAPT_NEG_BANK_MAX_RISE,
+    ADAPT_NEG_BANK_MIN_MARGIN, AdaptationOutcome, adapt_probe_online, solve_map_logreg,
+};
+use adapt::{
+    MAX_ADAPT_DRIFT, MAX_ADAPT_FALSE_WAKES, MAX_ADAPT_POSITIVES, check_adapted_probe_recall_guard,
+    check_adapted_probe_sensitivity_guard,
+};
+
 /// Maximum age of a pending wake embedding eligible to receive voice-turn feedback.
 const FEEDBACK_MAX_AGE: Duration = Duration::from_secs(90);
 /// After a model change, a learned call this far under the new limit is dropped, not forced in. It
@@ -848,419 +838,6 @@ fn save_adapted_probe_atomic(
     write_atomic_bytes(path, &bytes)
 }
 
-/// Pure-Rust margin-centered MAP logistic solver (Barzilai-Borwein gradient descent with Armijo
-/// backtracking). Zero BLAS dependencies; solves `512 x 3840` in `~25-50 ms` on Cortex-A53.
-///
-/// Minimizes the strictly convex objective anchored to `(w_prior, b_prior)`:
-/// - Prior: `0.5 * lam * (||w - w_prior||^2 + (b - b_prior)^2)`
-/// - Positives: `pos_weight * softplus(pos_margin - (x·w + b - threshold))`
-/// - False-wake hard negatives: `hard_neg_weight * softplus((x·w + b - threshold) + neg_margin)`
-/// - Background negative bank: quadratic barrier `0.5 * neg_bank_weight * max(0, x·w + b - (threshold - bank_margin))^2`
-///   so already-safe background rows exert zero downward bias drag while any encroaching negative
-///   hits a stiff wall.
-#[allow(clippy::too_many_arguments)]
-pub fn solve_map_logreg(
-    dims: usize,
-    w_prior: &[f32],
-    b_prior: f32,
-    threshold: f32,
-    pos_embs: &[Vec<f32>],
-    pos_weight: f64,
-    hard_neg_embs: &[Vec<f32>],
-    hard_neg_weight: f64,
-    neg_bank: Option<&NegativeEmbeddingBank>,
-    neg_bank_weight: f64,
-    lam: f64,
-    max_iters: usize,
-) -> Result<(Vec<f32>, f32), String> {
-    let bank_cap = (threshold as f64) - (ADAPT_NEG_BANK_MIN_MARGIN as f64);
-    solve_map_logreg_with_bank_cap(
-        dims,
-        w_prior,
-        b_prior,
-        threshold,
-        pos_embs,
-        pos_weight,
-        hard_neg_embs,
-        hard_neg_weight,
-        neg_bank,
-        neg_bank_weight,
-        bank_cap,
-        lam,
-        max_iters,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn solve_map_logreg_with_bank_cap(
-    dims: usize,
-    w_prior: &[f32],
-    b_prior: f32,
-    threshold: f32,
-    pos_embs: &[Vec<f32>],
-    pos_weight: f64,
-    hard_neg_embs: &[Vec<f32>],
-    hard_neg_weight: f64,
-    neg_bank: Option<&NegativeEmbeddingBank>,
-    neg_bank_weight: f64,
-    bank_cap: f64,
-    lam: f64,
-    max_iters: usize,
-) -> Result<(Vec<f32>, f32), String> {
-    if w_prior.len() != dims || dims == 0 {
-        return Err("invalid prior dimension".into());
-    }
-    if let Some(nb) = neg_bank
-        && nb.dims != dims
-    {
-        return Err(format!("neg_bank dims {} != probe dims {dims}", nb.dims));
-    }
-
-    const POS_MARGIN: f64 = 1.5;
-    const NEG_MARGIN: f64 = 1.0;
-    let thr = threshold as f64;
-
-    let mut w: Vec<f64> = w_prior.iter().map(|&x| x as f64).collect();
-    let mut b: f64 = b_prior as f64;
-    let mut grad_w = vec![0.0f64; dims];
-    let mut prev_w = vec![0.0f64; dims];
-    let mut prev_g = vec![0.0f64; dims];
-    let mut prev_b = b;
-    let mut prev_gb = 0.0f64;
-
-    let eval_obj_and_grad = |w_cur: &[f64], b_cur: f64, gw: &mut [f64]| -> (f64, f64) {
-        // Regularize bias 4x tighter than weights so false-wake suppression rotates the 3,840-dim
-        // hyperplane direction rather than dragging the global intercept down across all real wakes.
-        let lam_b = lam * 4.0;
-        let b_diff = b_cur - b_prior as f64;
-        let mut obj = 0.5 * lam_b * b_diff * b_diff;
-        let mut gb = lam_b * b_diff;
-        for d in 0..dims {
-            let diff = w_cur[d] - w_prior[d] as f64;
-            obj += 0.5 * lam * diff * diff;
-            gw[d] = lam * diff;
-        }
-        // Confirmed household positives: push score >= threshold + POS_MARGIN.
-        for x in pos_embs {
-            if x.len() != dims {
-                continue;
-            }
-            let mut z = b_cur;
-            for d in 0..dims {
-                z += (x[d] as f64) * w_cur[d];
-            }
-            let u = POS_MARGIN - (z - thr); // want u <= 0
-            let uc = u.clamp(-30.0, 30.0);
-            let loss = if u > 0.0 {
-                u + (-u).exp().ln_1p()
-            } else {
-                u.exp().ln_1p()
-            };
-            let sig = 1.0 / (1.0 + (-uc).exp());
-            obj += pos_weight * loss;
-            let err = -pos_weight * sig;
-            gb += err;
-            for d in 0..dims {
-                gw[d] += err * (x[d] as f64);
-            }
-        }
-        // Real false-wake hard negatives: push score <= threshold - NEG_MARGIN.
-        for x in hard_neg_embs {
-            if x.len() != dims {
-                continue;
-            }
-            let mut z = b_cur;
-            for d in 0..dims {
-                z += (x[d] as f64) * w_cur[d];
-            }
-            let u = (z - thr) + NEG_MARGIN; // want u <= 0
-            let uc = u.clamp(-30.0, 30.0);
-            let loss = if u > 0.0 {
-                u + (-u).exp().ln_1p()
-            } else {
-                u.exp().ln_1p()
-            };
-            let sig = 1.0 / (1.0 + (-uc).exp());
-            obj += hard_neg_weight * loss;
-            let err = hard_neg_weight * sig;
-            gb += err;
-            for d in 0..dims {
-                gw[d] += err * (x[d] as f64);
-            }
-        }
-        // Background negative bank: quadratic barrier ONLY when score > threshold - BANK_MARGIN.
-        if let Some(nb) = neg_bank {
-            for r in 0..nb.num_rows() {
-                let row = &nb.data[r * dims..(r + 1) * dims];
-                let sc = nb.scales[r] as f64;
-                let mut dot = 0.0f64;
-                for d in 0..dims {
-                    dot += (row[d] as f64) * w_cur[d];
-                }
-                let z = dot * sc + b_cur;
-                let excess = z - bank_cap;
-                if excess > 0.0 {
-                    obj += 0.5 * neg_bank_weight * excess * excess;
-                    let err = neg_bank_weight * excess;
-                    gb += err;
-                    let err_sc = err * sc;
-                    for d in 0..dims {
-                        gw[d] += err_sc * (row[d] as f64);
-                    }
-                }
-            }
-        }
-        (obj, gb)
-    };
-
-    let (mut cur_obj, mut gb) = eval_obj_and_grad(&w, b, &mut grad_w);
-    let mut step = 1.0 / (lam + 10.0);
-    let mut cand_w = vec![0.0f64; dims];
-    let mut cand_g = vec![0.0f64; dims];
-
-    for iter in 0..max_iters.max(1) {
-        let gnorm2: f64 = grad_w.iter().map(|&g| g * g).sum::<f64>() + gb * gb;
-        if gnorm2.sqrt() < 1e-4 {
-            break;
-        }
-        if iter > 0 {
-            let mut sy = (b - prev_b) * (gb - prev_gb);
-            let mut ss = (b - prev_b) * (b - prev_b);
-            for d in 0..dims {
-                let ds = w[d] - prev_w[d];
-                let dy = grad_w[d] - prev_g[d];
-                sy += ds * dy;
-                ss += ds * ds;
-            }
-            if sy > 1e-12 && ss > 1e-16 {
-                step = (ss / sy).clamp(1e-5, 10.0);
-            }
-        }
-
-        // Backtracking line search ensuring strict monotone descent.
-        let mut alpha = step;
-        let mut accepted = false;
-        for _ in 0..8 {
-            for d in 0..dims {
-                cand_w[d] = w[d] - alpha * grad_w[d];
-            }
-            let cand_b = b - alpha * gb;
-            let (cand_obj, cand_gb) = eval_obj_and_grad(&cand_w, cand_b, &mut cand_g);
-            if cand_obj <= cur_obj - 1e-4 * alpha * gnorm2 {
-                prev_w.copy_from_slice(&w);
-                prev_g.copy_from_slice(&grad_w);
-                prev_b = b;
-                prev_gb = gb;
-                w.copy_from_slice(&cand_w);
-                grad_w.copy_from_slice(&cand_g);
-                b = cand_b;
-                gb = cand_gb;
-                cur_obj = cand_obj;
-                accepted = true;
-                break;
-            }
-            alpha *= 0.4;
-        }
-        if !accepted {
-            break;
-        }
-    }
-
-    Ok((w.into_iter().map(|x| x as f32).collect(), b as f32))
-}
-
-/// Outcome of a safety-gated online household adaptation step.
-#[derive(Debug, Clone, PartialEq)]
-pub enum AdaptationOutcome {
-    Updated {
-        drift_l2: f32,
-        max_neg_score: f32,
-        threshold: f32,
-    },
-    RejectedSafetyGate(String),
-}
-
-fn check_adapted_probe_recall_guard(
-    base_probe: &WhisperPhraseProbe,
-    cand_w: &[f32],
-    cand_b: f32,
-) -> Result<(), String> {
-    let base_norm = base_probe
-        .weights
-        .iter()
-        .map(|&x| (x as f64).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    let cand_norm = cand_w
-        .iter()
-        .map(|&x| (x as f64).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    if !base_norm.is_finite() || !cand_norm.is_finite() || base_norm < 1e-6 || cand_norm < 1e-6 {
-        return Err("degenerate probe weight norm".into());
-    }
-    let dot: f64 = cand_w
-        .iter()
-        .zip(base_probe.weights.iter())
-        .map(|(&a, &b)| (a as f64) * (b as f64))
-        .sum();
-    let cosine = (dot / (base_norm * cand_norm)) as f32;
-    if !cosine.is_finite() || cosine < ADAPT_MIN_BASE_COSINE {
-        return Err(format!(
-            "base cosine {cosine:.3} fell below recall guard {ADAPT_MIN_BASE_COSINE:.2}"
-        ));
-    }
-    let bias_drop = base_probe.bias - cand_b;
-    if !bias_drop.is_finite() || bias_drop > ADAPT_MAX_BIAS_DROP {
-        return Err(format!(
-            "probe bias dropped by {bias_drop:.3} > recall guard {ADAPT_MAX_BIAS_DROP:.2}"
-        ));
-    }
-    let base_canon_score = base_norm + (base_probe.bias as f64);
-    let cand_canon_score = (dot / base_norm) + (cand_b as f64);
-    let canon_drop = (base_canon_score - cand_canon_score) as f32;
-    if !canon_drop.is_finite() || canon_drop > ADAPT_MAX_BASE_SCORE_DROP {
-        return Err(format!(
-            "canonical base score dropped by {canon_drop:.3} > recall guard {ADAPT_MAX_BASE_SCORE_DROP:.2}"
-        ));
-    }
-    Ok(())
-}
-
-/// Safety-gated MAP adaptation of `base_probe` using confirmed household positive turns and
-/// `not_addressed` false-wake embeddings against `neg_bank`.
-///
-/// Enforces strict non-drifting negative-bank bounds (`max_neg <= base.threshold - 0.55` AND
-/// `max_neg <= base_max_neg + 0.15`), dampens `pos_weight` as false-wake count grows or negative
-/// headroom tightens, and backs off automatically if an initial solve encroaches on the guard.
-pub fn adapt_probe_online(
-    base_probe: &WhisperPhraseProbe,
-    pos_embs: &[Vec<f32>],
-    fp_embs: &[Vec<f32>],
-    neg_bank: Option<&NegativeEmbeddingBank>,
-) -> Result<(WhisperPhraseProbe, AdaptationOutcome), String> {
-    if pos_embs.is_empty() && fp_embs.is_empty() {
-        return Ok((
-            base_probe.clone(),
-            AdaptationOutcome::RejectedSafetyGate("no adaptation samples".into()),
-        ));
-    }
-
-    let base_max_neg = neg_bank.map_or(f32::NEG_INFINITY, |nb| {
-        nb.max_score(&base_probe.weights, base_probe.bias)
-    });
-    let neg_margin_ceiling = base_probe.threshold - ADAPT_NEG_BANK_MIN_MARGIN;
-    let neg_drift_ceiling = if base_max_neg.is_finite() {
-        base_max_neg + ADAPT_NEG_BANK_MAX_RISE
-    } else {
-        f32::INFINITY
-    };
-    let hard_neg_ceiling = neg_margin_ceiling.min(neg_drift_ceiling);
-    let barrier_cap = if base_max_neg.is_finite() {
-        (neg_margin_ceiling as f64).min((base_max_neg + ADAPT_NEG_BANK_BARRIER_RISE) as f64)
-    } else {
-        neg_margin_ceiling as f64
-    };
-
-    // Dampen positive pull as confirmed history accumulates, when false wakes are present, or
-    // when the base probe's negative-bank headroom is already tight.
-    let count_scale = 1.0 / (1.0 + 0.25 * (pos_embs.len().saturating_sub(3) as f64));
-    let fp_damp = 1.0 / (1.0 + 0.20 * (fp_embs.len() as f64));
-    let headroom = if base_max_neg.is_finite() {
-        (neg_margin_ceiling - base_max_neg).max(0.0) as f64
-    } else {
-        1.0
-    };
-    let margin_damp = (headroom / 0.35).clamp(0.20, 1.0);
-    let mut pos_weight = (4.0 * count_scale * fp_damp * margin_damp).clamp(0.25, 4.0);
-    let hard_neg_weight = 8.0;
-    let mut neg_bank_weight = 80.0;
-
-    let mut new_w = Vec::new();
-    let mut new_b = base_probe.bias;
-    let mut max_neg = f32::NEG_INFINITY;
-    for attempt in 0..3 {
-        let (cand_w, cand_b) = solve_map_logreg_with_bank_cap(
-            base_probe.dims,
-            &base_probe.weights,
-            base_probe.bias,
-            base_probe.threshold,
-            pos_embs,
-            pos_weight,
-            fp_embs,
-            hard_neg_weight,
-            neg_bank,
-            neg_bank_weight,
-            barrier_cap,
-            12.0,
-            40,
-        )?;
-        let cand_max_neg = neg_bank.map_or(f32::NEG_INFINITY, |nb| nb.max_score(&cand_w, cand_b));
-        new_w = cand_w;
-        new_b = cand_b;
-        max_neg = cand_max_neg;
-        if neg_bank.is_none() || (max_neg.is_finite() && max_neg <= hard_neg_ceiling) {
-            break;
-        }
-        if attempt < 2 {
-            pos_weight = (pos_weight * 0.30).max(0.05);
-            neg_bank_weight *= 2.0;
-        }
-    }
-
-    // Safety Gate 1: L2 drift cap prevents runaway updates from noisy sessions.
-    let drift_l2 = new_w
-        .iter()
-        .zip(base_probe.weights.iter())
-        .map(|(&a, &b)| ((a - b) as f64).powi(2))
-        .sum::<f64>()
-        .sqrt() as f32;
-    if !drift_l2.is_finite() || drift_l2 > MAX_ADAPT_DRIFT {
-        return Ok((
-            base_probe.clone(),
-            AdaptationOutcome::RejectedSafetyGate(format!(
-                "drift {drift_l2:.3} exceeds cap {MAX_ADAPT_DRIFT:.1}"
-            )),
-        ));
-    }
-
-    // Safety Gate 2: Strict negative-bank margin AND drift invariance guard.
-    if neg_bank.is_some()
-        && (!max_neg.is_finite()
-            || max_neg > neg_margin_ceiling
-            || (base_max_neg.is_finite() && max_neg > neg_drift_ceiling))
-    {
-        return Ok((
-            base_probe.clone(),
-            AdaptationOutcome::RejectedSafetyGate(format!(
-                "neg_bank max {max_neg:.3} exceeds guard (cap {hard_neg_ceiling:.3}, base {base_max_neg:.3}, thr {:.3})",
-                base_probe.threshold
-            )),
-        ));
-    }
-
-    // Safety Gate 3: Positive-recall retention floor ensures misattributed false-wake feedback
-    // can never rotate or depress the hyperplane enough to deafen the unit to real wake speech.
-    if let Err(reason) = check_adapted_probe_recall_guard(base_probe, &new_w, new_b) {
-        return Ok((
-            base_probe.clone(),
-            AdaptationOutcome::RejectedSafetyGate(reason),
-        ));
-    }
-
-    let mut adapted = base_probe.clone();
-    adapted.weights = new_w;
-    adapted.bias = new_b;
-    Ok((
-        adapted,
-        AdaptationOutcome::Updated {
-            drift_l2,
-            max_neg_score: max_neg,
-            threshold: base_probe.threshold,
-        },
-    ))
-}
-
 /// The latest samples of one signal.
 struct PcmRing {
     buf: Vec<i16>,
@@ -1525,6 +1102,7 @@ struct WorkerResult {
     best_margin: f32,
     /// Heard only in AEC3's output, after a near miss in the usual signal.
     suppressed_look: bool,
+    media_playing: bool,
     at_samples: u64,
     worker_cpu_s: f64,
     pool_cpu_s: f64,
@@ -1752,6 +1330,20 @@ fn load_validated_adapted_probe(
         purge_degraded_persisted_probe(&base.id, path, base_path, &reason);
         return fallback();
     }
+    if let Err(reason) = check_adapted_probe_sensitivity_guard(base, &cand.weights, cand.bias) {
+        // Legacy positive-only adapted probe inflated global bias or weight norm; re-derive from
+        // the canonical base and stored household calls instead of dropping the family's voices.
+        log::warn!(
+            "whisper_wake_self_heal: relearning over-sensitive persisted probe for {} ({reason})",
+            crate::redacted_wake_id(&base.id)
+        );
+        let mut pos_embs = history.pos_embs;
+        pos_embs.retain(|e| base.score_embedding(e) >= base.threshold - RELEARN_MAX_MISS);
+        return LoadedAdaptedProbe {
+            history: PersistedAdaptHistory { pos_embs, ..Default::default() },
+            ..fallback()
+        };
+    }
     LoadedAdaptedProbe {
         probe: cand,
         is_adapted: true,
@@ -1789,10 +1381,16 @@ fn self_heal_slot_if_degraded(
     slot: &mut ProbeSlotState,
     neg_bank: Option<&NegativeEmbeddingBank>,
 ) -> bool {
-    let Err(reason) =
-        check_adapted_probe_recall_guard(&slot.base, &slot.active.weights, slot.active.bias)
-    else {
-        return false;
+    let reason = match check_adapted_probe_recall_guard(
+        &slot.base,
+        &slot.active.weights,
+        slot.active.bias,
+    )
+    .and_then(|()| {
+        check_adapted_probe_sensitivity_guard(&slot.base, &slot.active.weights, slot.active.bias)
+    }) {
+        Ok(()) => return false,
+        Err(reason) => reason,
     };
     let cleared_fp = std::mem::take(&mut slot.fp_embs).len();
     if !relearn(slot, neg_bank) {
@@ -1853,6 +1451,8 @@ fn apply_feedback_to_shared_at_epoch(
         let guard = shared.slots.read().unwrap_or_else(|e| e.into_inner());
         guard.iter().find(|s| s.base.id == phrase_id).is_some_and(|s| {
             check_adapted_probe_recall_guard(&s.base, &s.active.weights, s.active.bias).is_err()
+                || check_adapted_probe_sensitivity_guard(&s.base, &s.active.weights, s.active.bias)
+                    .is_err()
         })
     };
     if needs_self_heal {
@@ -2340,6 +1940,13 @@ impl WhisperWakeGroup {
                     let mut turn_verdict: Option<(u64, TurnProbeVerdict)> = None;
                     let mut best_margin = f32::NEG_INFINITY;
                     let mut suppressed_look = false;
+                    let job_media_playing = matches!(
+                        job.kind,
+                        WorkerJobKind::WakeAndCmd {
+                            media_playing: true,
+                            ..
+                        }
+                    );
 
                     let padded_turn;
                     let pcm_slice: &[i16] = match job.kind {
@@ -2464,6 +2071,7 @@ impl WhisperWakeGroup {
                             turn_verdict,
                             best_margin,
                             suppressed_look,
+                            media_playing: job_media_playing,
                             at_samples: job.at_samples,
                             worker_cpu_s,
                             pool_cpu_s,
@@ -2694,7 +2302,7 @@ impl WakeDetectorGroup for WhisperWakeGroup {
                 continue;
             }
             self.dispatch_gate
-                .on_eval_result(res.at_samples, res.best_margin);
+                .on_eval_result(res.at_samples, res.best_margin, res.media_playing);
             if let Some((cmd, epoch)) = res.cmd_detection
                 && epoch == self.cmd_epoch
                 && self.cmd_mask.contains_kind(cmd.kind)

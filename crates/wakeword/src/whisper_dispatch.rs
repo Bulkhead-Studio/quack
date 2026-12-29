@@ -42,16 +42,32 @@ const MEDIA_INTER_SYLLABLE_BRIDGE_SAMPLES: usize = 4_480;
 /// inter-syllable bridge after a tail evaluation fires at `120 ms`, letting a second syllable
 /// arriving within `280 ms` reach `MIN_SPEECH_BURST_SAMPLES` while blocking `< 150 ms` blips.
 const MEDIA_POST_TAIL_CARRY_SAMPLES: usize = MIN_TAIL_SPEECH_SAMPLES / 2;
-/// A score this close below the limit earns one more look, [`RECHECK_DELAY_SAMPLES`] later.
+/// A score this close below the limit earns one more look over playback, [`RECHECK_DELAY_SAMPLES`]
+/// later (and triggers the suppressed-signal second opinion in `whisper_wake.rs`).
 /// WHY: the model says yes from about 0.1 s to 0.7 s after "Quack" ends, while the gate follows the
 /// voice and stops asking when it stops. A call followed by silence was asked about once, too early.
 const NEAR_MISS_MARGIN: f32 = 1.0;
+/// Tighter post-speech second-look margin in a quiet room (no playback).
+/// WHY: live kitchen telemetry showed `NEAR_MISS_MARGIN = 1.0` firing `second_look` on distant
+/// quiet-room chatter misses; keeping `0.45` preserves genuine clipped calls after speech stops
+/// while keeping `1.0` over playback where AEC3 double-talk dips depress the first look.
+const QUIET_NEAR_MISS_MARGIN: f32 = 0.45;
 /// `200 ms` = `3,200` samples @ 16 kHz.
 const RECHECK_DELAY_SAMPLES: u64 = 3_200;
 
-/// Whether an evaluation came close enough to a wake phrase to be worth another look.
+/// Whether an evaluation over playback came close enough to check the suppressed AEC3 signal.
 pub(crate) fn is_near_miss(margin: f32) -> bool {
     (-NEAR_MISS_MARGIN..0.0).contains(&margin)
+}
+
+/// Whether an evaluation came close enough to schedule a second look (`RECHECK_DELAY_SAMPLES` later).
+fn is_recheck_near_miss(margin: f32, media_playing: bool) -> bool {
+    let band = if media_playing {
+        NEAR_MISS_MARGIN
+    } else {
+        QUIET_NEAR_MISS_MARGIN
+    };
+    (-band..0.0).contains(&margin)
 }
 
 /// Eval-hop backoff for sustained chatter in a room without playback: runs at `200 ms`
@@ -136,9 +152,9 @@ impl WhisperSpeechDispatchGate {
         self.hop_controller.reset();
     }
 
-    pub(crate) fn on_eval_result(&mut self, at_samples: u64, best_margin: f32) {
+    pub(crate) fn on_eval_result(&mut self, at_samples: u64, best_margin: f32, media_playing: bool) {
         self.hop_controller.on_eval_result(at_samples, best_margin);
-        if !self.was_recheck(at_samples) && is_near_miss(best_margin) {
+        if !self.was_recheck(at_samples) && is_recheck_near_miss(best_margin, media_playing) {
             self.recheck_at = Some(at_samples + RECHECK_DELAY_SAMPLES);
         }
     }
@@ -159,7 +175,11 @@ impl WhisperSpeechDispatchGate {
         let req = self.plan_speech_step(active, n_samples, at_end, media_playing);
         if req != DispatchRequest::None {
             self.recheck_at = None;
-        } else if self.recheck_at.is_some_and(|due| at_end >= due) {
+        } else if ((!active && !self.pending_tail_eval) || media_playing)
+            && self.recheck_at.is_some_and(|due| at_end >= due)
+        {
+            // INVARIANT: in a quiet room, `Recheck` only runs after speech (and its `Tail` look)
+            // has ended so it can never hijack `ChatterEvalHopController`'s 400 ms chatter backoff.
             return DispatchRequest::Recheck;
         }
         req
@@ -474,7 +494,7 @@ mod tests {
             });
             if asked {
                 asks.push(at);
-                gate.on_eval_result(at, margin(at));
+                gate.on_eval_result(at, margin(at), media);
             }
         }
         asks
@@ -499,7 +519,7 @@ mod tests {
     #[test]
     fn second_look_waits_for_a_busy_worker_and_yields_to_a_regular_one() {
         let mut gate = WhisperSpeechDispatchGate::default();
-        gate.on_eval_result(16_000, -0.2);
+        gate.on_eval_result(16_000, -0.2, true);
         assert_eq!(gate.plan_step(false, 320, 19_000, true), DispatchRequest::None);
         assert_eq!(gate.plan_step(false, 320, 19_200, true), DispatchRequest::Recheck);
         gate.complete_step(DispatchRequest::Recheck, false, 19_200, true);
@@ -512,7 +532,7 @@ mod tests {
             at += 320;
         }
         talking.complete_step(DispatchRequest::Periodic, true, at, false);
-        talking.on_eval_result(at, -0.2);
+        talking.on_eval_result(at, -0.2, false);
         let looks: Vec<_> = (1..=20)
             .map(|n| {
                 let req = talking.plan_step(true, 320, at + n * 320, false);
@@ -522,5 +542,74 @@ mod tests {
             .filter(|req| *req != DispatchRequest::None)
             .collect();
         assert_eq!(looks, [DispatchRequest::Periodic; 2]);
+    }
+
+    #[test]
+    fn quiet_sustained_chatter_backoff_is_not_broken_by_recheck() {
+        let mut gate = WhisperSpeechDispatchGate::default();
+        let frame = 320usize;
+        let mut at = 0u64;
+
+        // First 2.5 s of continuous quiet chatter runs at 200 ms hop.
+        for _ in 0..125 {
+            at += frame as u64;
+            let req = gate.plan_step(true, frame, at, false);
+            let dispatched = req != DispatchRequest::None;
+            gate.complete_step(req, dispatched, at, false);
+            if dispatched {
+                gate.on_eval_result(at, -0.35, false);
+            }
+        }
+
+        // Next 4.0 s of continuous chatter scoring -0.35 (well below -0.15 backoff-restore):
+        // must hold 400 ms hop (10 evals) and never fire Recheck to hijack backoff back to 200 ms.
+        let mut periodic = 0usize;
+        let mut rechecks = 0usize;
+        for _ in 0..200 {
+            at += frame as u64;
+            let req = gate.plan_step(true, frame, at, false);
+            let dispatched = req != DispatchRequest::None;
+            gate.complete_step(req, dispatched, at, false);
+            match req {
+                DispatchRequest::Periodic => {
+                    periodic += 1;
+                    gate.on_eval_result(at, -0.35, false);
+                }
+                DispatchRequest::Recheck => {
+                    rechecks += 1;
+                    gate.on_eval_result(at, -0.35, false);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(rechecks, 0, "quiet sustained chatter must never fire Recheck");
+        assert_eq!(
+            periodic, 10,
+            "4.0 s sustained quiet chatter scoring -0.35 must stay at 400 ms hop (10 evals), got {periodic}"
+        );
+    }
+
+    #[test]
+    fn quiet_post_speech_recheck_ignores_distant_misses_while_media_keeps_wide_margin() {
+        let quiet_clear = asks_after_speech(false, |_| -2.5);
+        let quiet_distant = asks_after_speech(false, |_| -0.70);
+        let quiet_close = asks_after_speech(false, |_| -0.30);
+        let media_clear = asks_after_speech(true, |_| -2.5);
+        let media_wide = asks_after_speech(true, |_| -0.70);
+
+        assert_eq!(
+            quiet_distant, quiet_clear,
+            "quiet-room post-speech -0.70 miss must not trigger an extra second look"
+        );
+        assert_eq!(
+            quiet_close.len(),
+            quiet_clear.len() + 1,
+            "quiet-room post-speech -0.30 near miss must still get one second look"
+        );
+        assert_eq!(
+            media_wide.len(),
+            media_clear.len() + 1,
+            "over-media -0.70 near miss must keep its wide second-look margin"
+        );
     }
 }
