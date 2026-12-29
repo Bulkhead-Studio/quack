@@ -1220,7 +1220,7 @@ def _run_quack_cargo(
                 "run",
                 "--rm",
                 "--platform",
-                "linux/arm64",
+                os.environ.get("QUACK_BUILDER_PLATFORM") or "linux/arm64",
             ]
             if tmp_env_path is not None:
                 cmd.extend(["--env-file", str(tmp_env_path)])
@@ -1254,7 +1254,7 @@ def _run_quack_cargo(
                         "-v",
                         f"{webrtc_cache}:/webrtc-cache:ro",
                         "-e",
-                        "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig",
+                        "PKG_CONFIG_PATH=/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig",
                         "-e",
                         "LD_LIBRARY_PATH=/webrtc-cache/prefix/lib",
                         "-e",
@@ -3423,7 +3423,7 @@ def run_lab_standin_gate(
         "--asr-dir",
         str(asr_dir),
         "--parallel",
-        str(min(12, max(2, (os.cpu_count() or 2) // 2))) if platform.system() == "Linux" else "2",
+        os.environ.get("QUACK_LAB_PARALLEL") or ("4" if platform.system() == "Linux" else "2"),
         "--json",
     ]
     env = {

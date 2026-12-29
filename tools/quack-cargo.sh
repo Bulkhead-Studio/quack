@@ -36,6 +36,7 @@ Environment:
   QUACK_CONTAINER_RUNTIME Override runtime: docker, podman or container (auto-detected)
   QUACK_CONTAINER_MEM     Override Apple container RAM (default: 8G full/quack-ui, 6G non-UI leaf crate, 4G export/prune)
   QUACK_BUILDER_IMAGE     Builder image (default: quack-gate2-builder:trixie)
+  QUACK_BUILDER_PLATFORM  Docker/Podman platform (default: linux/arm64; build-device always forces linux/arm64)
   QUACK_CARGO_CACHE       Docker/Podman Cargo cache dir (default: ~/.cache/quack-cargo)
   QUACK_TARGET_CACHE      Docker/Podman Cargo target dir (default: ~/.cache/quack-target)
   QUACK_SCCACHE_CACHE     Docker/Podman sccache dir (default: ~/.cache/quack-sccache)
@@ -274,6 +275,7 @@ fi
 
 CONTAINER_RT=$(quack_detect_container_runtime)
 BUILDER_IMAGE=${QUACK_BUILDER_IMAGE:-quack-gate2-builder:trixie}
+BUILDER_PLATFORM=${QUACK_BUILDER_PLATFORM:-linux/arm64}
 CARGO_CACHE=${QUACK_CARGO_CACHE:-"$HOME/.cache/quack-cargo"}
 TARGET_CACHE=${QUACK_TARGET_CACHE:-"$HOME/.cache/quack-target"}
 SCCACHE_CACHE=${QUACK_SCCACHE_CACHE:-"$HOME/.cache/quack-sccache"}
@@ -282,7 +284,14 @@ BIN_CACHE=${QUACK_BIN_CACHE:-"$HOME/.cache/quack-bin"}
 WAKE_BENCH_CACHE=${QUACK_WAKE_BENCH_DIR:-"$HOME/.cache/quack-wake-bench"}
 WAKE_PACK_DIR=${QUACK_WAKE_PACK_DIR:-"$HOME/.cache/quack-wake-pack"}
 ORT_LIB_DIR=${QUACK_ORT_LIB_DIR:-"$WAKE_BENCH_CACHE/ort-1.28.2/onnxruntime-linux-aarch64-glibc2_17-Release-1.28.2/lib"}
-if [[ -z "${QUACK_ORT_LIB_DIR:-}" && ! -f "$ORT_LIB_DIR/libonnxruntime.so" && -f "$HOME/.cache/quack-speaker/lib/libonnxruntime.so" ]]; then
+if [[ -z "${QUACK_ORT_LIB_DIR:-}" && "$BUILDER_PLATFORM" == "linux/amd64" ]]; then
+    for _ort_cand in "$HOME/.cache/quack-ort"/onnxruntime-linux-x64-*/lib; do
+        if [[ -f "$_ort_cand/libonnxruntime.so" ]]; then
+            ORT_LIB_DIR="$_ort_cand"
+            break
+        fi
+    done
+elif [[ -z "${QUACK_ORT_LIB_DIR:-}" && ! -f "$ORT_LIB_DIR/libonnxruntime.so" && -f "$HOME/.cache/quack-speaker/lib/libonnxruntime.so" ]]; then
     ORT_LIB_DIR="$HOME/.cache/quack-speaker/lib"
 fi
 if [[ "$CONTAINER_RT" == "container" ]]; then
@@ -352,7 +361,7 @@ if [[ -f "$ORT_LIB_DIR/libonnxruntime.so" ]]; then
 fi
 
 BOARD_RUSTFLAGS=${QUACK_BOARD_RUSTFLAGS:-}
-if [[ -z "$BOARD_RUSTFLAGS" && -f "$REPO_ROOT/os/boards/thinksmart-view/board.env" ]]; then
+if [[ -z "$BOARD_RUSTFLAGS" && "$BUILDER_PLATFORM" == "linux/arm64" && -f "$REPO_ROOT/os/boards/thinksmart-view/board.env" ]]; then
     BOARD_RUSTFLAGS=$(
         set -a
         # shellcheck disable=SC1091
@@ -405,7 +414,7 @@ run_in_builder() {
         extra_env=(-e "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}")
     else
         rt_args=(
-            run --rm -i --platform linux/arm64
+            run --rm -i --platform "$BUILDER_PLATFORM"
             -v "$WORK_MOUNT"
             -v "$CARGO_CACHE:/cargo"
             -v "$TARGET_CACHE:/target"
@@ -487,7 +496,7 @@ if [[ "\${QUACK_NO_SCCACHE:-0}" != 1 ]] && command -v sccache >/dev/null; then
     export RUSTC_WRAPPER=sccache
 fi
 if [[ -f "/webrtc-cache/prefix/lib/libwebrtc-audio-processing-2.so.1" ]]; then
-    export PKG_CONFIG_PATH="/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig"
+    export PKG_CONFIG_PATH="/webrtc-cache/prefix/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig"
     export LD_LIBRARY_PATH="/webrtc-cache/prefix/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
     export CXXFLAGS="-I/webrtc-cache/prefix/include\${CXXFLAGS:+ \$CXXFLAGS}"
     export BINDGEN_EXTRA_CLANG_ARGS="-I/webrtc-cache/prefix/include\${BINDGEN_EXTRA_CLANG_ARGS:+ \$BINDGEN_EXTRA_CLANG_ARGS}"
@@ -606,6 +615,10 @@ shift
 
 case "$cmd" in
     build-device)
+        if [[ "$BUILDER_PLATFORM" != "linux/arm64" ]]; then
+            printf 'build-device requires QUACK_BUILDER_PLATFORM=linux/arm64 (got %s)\n' "$BUILDER_PLATFORM" >&2
+            exit 2
+        fi
         profile=release
         qa_feat=
         with_os=false

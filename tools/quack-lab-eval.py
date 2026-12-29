@@ -1375,6 +1375,9 @@ def run_lab(spec_path: Path, fixtures_dir: Path, out_dir: Path, *, provider: str
 
     log_lvl = os.environ.get("QUACK_LAB_LOG", "info")
     inner = (
+        'trap \'if [[ "${QUACK_CONTAINER_RT:-}" != podman && -r /proc/self/uid_map ]]; then '
+        'read -r _ui _uo _ < /proc/self/uid_map || true; '
+        '[[ "${_ui:-}" == 0 && "${_uo:-}" == 0 && -n "${OWNER:-}" ]] && chown -R "$OWNER" /lab-out 2>/dev/null || true; fi\' EXIT\n'
         f"export QUACK_0DB_QA=1 QUACK_LAB_PLAN=/lab-plan QUACK_LAB_OUT=/lab-out "
         f"QUACK_LAB_PACKS=/lab-packs {board_env}{auth_env}QUACK_LAB_LOG={shlex.quote(log_lvl)}\n"
         'BIN=$(cargo test --locked -p quack --test quack_voice_closed_loop_eval '
