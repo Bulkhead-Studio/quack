@@ -33,6 +33,20 @@ REQUIRED_MIT_LICENSE_FILES = (
     "crates/quack-agent/LICENSE-MIT",
     "ios/QuackCompanion/LICENSE-MIT",
 )
+FORBIDDEN_MODEL_PATHS = (
+    "wakewords/stopwords/basta.tflite",
+    "wakewords/stopwords/basta.json",
+    "wakewords/stopwords/stop_alfred.tflite",
+    "wakewords/stopwords/stop_alfred.json",
+)
+OPEN_TRAINING_LICENCE_RE = re.compile(
+    r"\b(?:CC0(?:\s+1\.0)?|CC\s+BY\s+(?:3\.0|4\.0)|Public\s+Domain|MIT|Apache-2\.0)\b",
+    re.IGNORECASE,
+)
+FORBIDDEN_TRAINING_LICENCE_RE = re.compile(
+    r"(?:non-?commercial|\bBY-NC(?:-[A-Z]+)?\b|\bNC-SA\b|\bNC-ND\b|\bApple\b|\bmacOS\b|\bAudioSet\b|\bYouTube\b|\bunknown\b|research-?only|\bproprietary\b)",
+    re.IGNORECASE,
+)
 FORBIDDEN_SPDX_TOKENS = ("GPL", "AGPL", "SLINT")
 PERMISSIVE_OR_WEAK_TOKENS = (
     "MIT",
@@ -250,6 +264,85 @@ def check_metadata_packages(
     return errors
 
 
+def _is_open_training_licence(licence: object) -> tuple[bool, str]:
+    """Verify a wake-model training source carries an explicit commercial-safe open license."""
+    if not isinstance(licence, str) or not licence.strip():
+        return False, "missing licence string"
+    bad = FORBIDDEN_TRAINING_LICENCE_RE.search(licence)
+    if bad:
+        return False, f"forbidden non-commercial/unverified token {bad.group(0)!r} in {licence!r}"
+    if not OPEN_TRAINING_LICENCE_RE.search(licence):
+        return False, f"licence {licence!r} is not an allowlisted commercial-safe open license (CC0 / CC BY 3.0 / CC BY 4.0 / Public Domain / MIT / Apache-2.0)"
+    return True, "ok"
+
+
+def check_open_model_assets(root: Path) -> list[str]:
+    """Guard against re-introducing non-commercial stopword binaries or wake training corpora."""
+    errors: list[str] = []
+    for rel in FORBIDDEN_MODEL_PATHS:
+        if (root / rel).exists():
+            errors.append(
+                f"{rel}: retired non-commercial stopword asset must not be re-introduced "
+                "(keep Apache-2.0 wakewords/en/stop.tflite and CC0 wakewords/quickphrases/snooze.tflite)"
+            )
+
+    sources_path = root / "packaging/wake-pack/hey_quack.sources.json"
+    if not sources_path.is_file():
+        return errors
+
+    try:
+        data = json.loads(sources_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"packaging/wake-pack/hey_quack.sources.json: failed to parse JSON: {exc}")
+        return errors
+
+    if not isinstance(data, dict):
+        errors.append("packaging/wake-pack/hey_quack.sources.json: root must be a JSON object")
+        return errors
+
+    def _audit_entry(section: str, name: str, entry: object) -> None:
+        if not isinstance(entry, dict):
+            errors.append(f"hey_quack.sources.json:{section}.{name}: expected object")
+            return
+        lic = entry.get("licence", entry.get("license"))
+        ok, reason = _is_open_training_licence(lic)
+        if not ok:
+            errors.append(
+                f"hey_quack.sources.json:{section}.{name}: {reason} -> move non-commercial voices to optional_eval_voices (test split only) or replace with CC0/CC-BY"
+            )
+        url = str(entry.get("url", ""))
+        if "audioset" in name.lower() or "audioset" in url.lower():
+            errors.append(
+                f"hey_quack.sources.json:{section}.{name}: AudioSet YouTube clips are banned from training sources"
+            )
+        if section == "sound" and ("musan" in name.lower() or "musan" in url.lower()):
+            allowed = entry.get("allowed_sources")
+            if not isinstance(allowed, list) or not allowed:
+                errors.append(
+                    f"hey_quack.sources.json:{section}.{name}: MUSAN shard must specify explicit open `allowed_sources` (e.g. free-sound, sound-bible, rfm)"
+                )
+
+    if "encoder" in data:
+        _audit_entry("encoder", "encoder", data["encoder"])
+    for section in ("voices", "sound"):
+        tbl = data.get(section)
+        if not isinstance(tbl, dict):
+            errors.append(f"hey_quack.sources.json:{section}: expected object")
+            continue
+        for name, entry in tbl.items():
+            _audit_entry(section, name, entry)
+
+    opt_eval = data.get("optional_eval_voices", {})
+    if isinstance(opt_eval, dict):
+        for name, entry in opt_eval.items():
+            speakers = entry.get("speakers") if isinstance(entry, dict) else None
+            if isinstance(speakers, dict) and any(k in speakers for k in ("train", "val")):
+                errors.append(
+                    f"hey_quack.sources.json:optional_eval_voices.{name}: optional eval voices must only declare `test` speakers, never `train`/`val`"
+                )
+    return errors
+
+
 def audit_repo(root: Path, *, require_cargo_metadata: bool = False) -> tuple[dict[str, Any], int]:
     errors: list[str] = []
     manifests = _load_workspace_manifests(root)
@@ -319,7 +412,10 @@ def audit_repo(root: Path, *, require_cargo_metadata: bool = False) -> tuple[dic
                         parts = d.split()
                         stack.append((parts[0], parts[1] if len(parts) > 1 else None))
 
-    # 4. Run full `cargo metadata` transitive SPDX check when cargo is available.
+    # 4. Enforce commercial-safe open licensing on bundled wake/stopword assets and training corpora.
+    errors.extend(check_open_model_assets(root))
+
+    # 5. Run full `cargo metadata` transitive SPDX check when cargo is available.
     metadata_checked = False
     cargo_bin = _find_cargo()
     if cargo_bin and (root / "Cargo.toml").is_file():
@@ -432,11 +528,40 @@ def run_self_test() -> int:
         if rc == 0 or len(rep["errors"]) < 3:
             failures.append(f"temp repo negative control missed violations: {rep}")
 
+    # Negative control 4: Non-commercial stopword + Apple/NC/AudioSet wake training sources fail closed.
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        (p / "wakewords/stopwords").mkdir(parents=True)
+        (p / "wakewords/stopwords/basta.tflite").write_bytes(b"fake")
+        (p / "packaging/wake-pack").mkdir(parents=True)
+        (p / "packaging/wake-pack/hey_quack.sources.json").write_text(
+            json.dumps(
+                {
+                    "encoder": {"licence": "MIT"},
+                    "voices": {
+                        "apple-samantha": {"licence": "Apple macOS personal, non-commercial use"},
+                        "l2arctic": {"licence": "CC BY-NC 4.0"},
+                    },
+                    "sound": {
+                        "audioset-train-0": {"url": "https://example.invalid/audioset", "licence": "CC BY 4.0"},
+                        "musan-unfiltered": {"url": "https://example.invalid/musan", "licence": "CC BY 3.0"},
+                    },
+                    "optional_eval_voices": {
+                        "nc-eval": {"licence": "CC BY-NC 4.0", "speakers": {"train": [0, 1]}},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        model_errs = check_open_model_assets(p)
+        if len(model_errs) < 6:
+            failures.append(f"open model negative control expected >=6 errors, got {len(model_errs)}: {model_errs}")
+
     if failures:
         for f in failures:
             print(f"FAIL: {f}", file=sys.stderr)
         return 1
-    print(f"check-license-firewall: self-test ok ({len(spdx_cases)} SPDX cases + 3 negative controls + clean graph)")
+    print(f"check-license-firewall: self-test ok ({len(spdx_cases)} SPDX cases + 4 negative controls + clean graph)")
     return 0
 
 
