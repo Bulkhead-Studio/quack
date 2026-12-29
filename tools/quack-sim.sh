@@ -154,6 +154,11 @@ resolved_host_binary() {
 }
 
 build_sim() {
+    if ! quack_container_image_exists "$CONTAINER_RT" "$BUILDER_IMAGE"; then
+        printf 'Missing builder image %s in %s.\nBuild it once with: ./tools/build-builder-image.sh\n' \
+            "$BUILDER_IMAGE" "$CONTAINER_RT" >&2
+        exit 1
+    fi
     resolve_tflm_mount
     local board_rustflags=${QUACK_BOARD_RUSTFLAGS:-}
     if [[ -z "$board_rustflags" && -f os/boards/thinksmart-view/board.env ]]; then

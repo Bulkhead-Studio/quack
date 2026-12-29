@@ -11,6 +11,7 @@ Code, Rust types, tests, `brand/tokens.json`, `os/boards/*`, and `tools/check-in
 ```sh
 ./tools/check-invariants.py && ./tools/check-invariants.py --self-test
 ./tools/check-docs.sh && ./tools/check-spdx.sh && ./tools/check-private.sh && ./tools/check-dead-code.sh
+./tools/build-builder-image.sh                               # one-time ARM64 Docker builder image
 ./tools/quack-cargo.sh cargo test --locked -p quack-agent
 ./tools/quack-cargo.sh cargo test --locked -p quack --lib --no-default-features --features fbdev,gpu,qa,webrtc-system
 python3 tools/quack-eval.py --scope <os|voice|spatial|media|ui|all> --json

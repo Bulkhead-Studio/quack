@@ -28,10 +28,11 @@ cd quack
 # 1. Interactive desktop simulator
 cargo run -p quack -- --simulator
 
-# 2. Headless 0 dB screenshot check
-cargo run -p quack -- --renderer headless --state home --exit-after 3 --screenshot /tmp/quack-home.png
+# 2. Headless screenshot check (desktop simulator config, no window)
+cargo run -p quack -- --simulator --renderer headless --state home --exit-after 3 --screenshot /tmp/quack-home.png
 
 # 3. Full 0 dB Docker simulator visual E2E suite (landscape + portrait)
+./tools/build-builder-image.sh   # one-time build of quack-gate2-builder:trixie (linux/arm64)
 ./tools/quack-sim.sh e2e
 ```
 

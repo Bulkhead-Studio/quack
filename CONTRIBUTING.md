@@ -27,16 +27,28 @@ Run the hygiene and unit suites locally before opening a pull request:
 ./tools/check-spdx.sh
 ./tools/check-license-firewall.py --require-cargo-metadata
 ./tools/check-private.sh
-./tools/sync-brand-assets.py --check
+uv run --script tools/sync-brand-assets.py --check
 ./tools/test-knowledge-stack.py
 
-# Rust unit suites (use ./tools/quack-cargo.sh for Linux ARM64 cross-builds)
+# Native host Rust unit suites (fast inner loop on Linux/macOS):
 # Fetch TFLite Micro once (`crates/wakeword/tools/fetch-tflm.sh`) and point
 # `QUACK_ORT_LIB` at ONNX Runtime (`libonnxruntime.so`/`.dylib`) for Silero VAD tests.
 cargo test --locked -p quack-agent
 cargo test --locked -p quack --lib --features qa
 cargo test --locked -p audio -p wakeword -p character -p locale -p webview-proto
+
+# Containerized Debian 13 ARM64 device builds, 0 dB simulator E2E & release verification:
+# Auto-detects Docker first (override with `QUACK_CONTAINER_RUNTIME=docker|podman|container`).
+# On x86_64 Linux hosts, `linux/arm64` runs via `qemu-user-static-binfmt` (`qemu-aarch64`).
+./tools/build-builder-image.sh                                # builds `quack-gate2-builder:trixie` once
+./tools/quack-cargo.sh build-device --release                 # ARM64 ThinkSmart binaries + WebRTC AEC3
+./tools/quack-sim.sh e2e                                      # 0 dB headless visual E2E (landscape + portrait)
+./tools/verify-release.sh                                     # containerized release test matrix
 ```
+
+Notes for Linux workstations:
+- `tools/quack-cargo.sh`, `tools/quack-sim.sh`, `tools/verify-release.sh`, and `tools/quack-eval.py` share persistent caches under `~/.cache/quack-{cargo,target,sccache,webrtc-aarch64,wake-pack}`.
+- Native iOS companion builds (`ios/QuackCompanion`) still require macOS + Xcode.
 
 For UI changes, render and inspect both Landscape (`1280x800`) and Portrait (`800x1280`) output (for example via `./tools/quack-sim.sh e2e` or headless `--renderer headless --screenshot`). Keep all automated tests strictly `0 dB` silent.
 

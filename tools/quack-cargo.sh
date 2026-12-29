@@ -381,6 +381,11 @@ trap 'exit 143' TERM
 run_in_builder() {
     local script=$1
     shift
+    if ! quack_container_image_exists "$CONTAINER_RT" "$BUILDER_IMAGE"; then
+        printf 'Missing builder image %s in %s.\nBuild it once with: ./tools/build-builder-image.sh\n' \
+            "$BUILDER_IMAGE" "$CONTAINER_RT" >&2
+        return 1
+    fi
     local rt_args=()
     local extra_env=()
     if [[ "$CONTAINER_RT" == "container" ]]; then
