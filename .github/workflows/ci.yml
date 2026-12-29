@@ -40,7 +40,7 @@ jobs:
           ./tools/sync-brand-assets.py --check
           ./tools/test-knowledge-stack.py
 
-  test-rust:
+  test-agent:
     runs-on: ubuntu-24.04
     env:
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -50,6 +50,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Enforce MIT license firewall with transitive cargo metadata
         run: ./tools/check-license-firewall.py --require-cargo-metadata
+      - name: Test Quack agent
+        run: cargo test --locked -p quack-agent
+
+  test-appliance:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -58,8 +69,19 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-0 libfontconfig-dev libfreetype-dev
       - name: Fetch pinned TensorFlow Lite Micro sources
         run: crates/wakeword/tools/fetch-tflm.sh
-      - name: Test Quack agent
-        run: cargo test --locked -p quack-agent
+      - name: Fetch pinned ONNX Runtime for Silero VAD tests
+        run: |
+          ort_ver=1.23.2
+          ort_tgz="onnxruntime-linux-x64-${ort_ver}.tgz"
+          ort_sha="1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b"
+          ort_dir="${RUNNER_TEMP}/onnxruntime"
+          mkdir -p "${ort_dir}"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --max-time 180 \
+            -o "${ort_dir}/${ort_tgz}" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ort_ver}/${ort_tgz}"
+          printf '%s  %s\n' "${ort_sha}" "${ort_dir}/${ort_tgz}" | sha256sum -c -
+          tar -xzf "${ort_dir}/${ort_tgz}" -C "${ort_dir}"
+          echo "QUACK_ORT_LIB=${ort_dir}/onnxruntime-linux-x64-${ort_ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
       - name: Check Quack appliance default build
         run: cargo check --locked -p quack
       - name: Test Quack appliance library

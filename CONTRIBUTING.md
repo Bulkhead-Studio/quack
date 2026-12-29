@@ -31,6 +31,8 @@ Run the hygiene and unit suites locally before opening a pull request:
 ./tools/test-knowledge-stack.py
 
 # Rust unit suites (use ./tools/quack-cargo.sh for Linux ARM64 cross-builds)
+# Fetch TFLite Micro once (`crates/wakeword/tools/fetch-tflm.sh`) and point
+# `QUACK_ORT_LIB` at ONNX Runtime (`libonnxruntime.so`/`.dylib`) for Silero VAD tests.
 cargo test --locked -p quack-agent
 cargo test --locked -p quack --lib --features qa
 cargo test --locked -p audio -p wakeword -p character -p locale -p webview-proto
