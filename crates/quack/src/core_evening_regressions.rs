@@ -444,6 +444,12 @@ fn evening_1_music_silent_ack_blocks_music_bleed_but_lets_real_voice_through() {
 
         core.handle(CoreEvent::QuackWakeDetected(whisper_wake_detection()));
         assert_eq!(core.phase, Phase::Listening);
+        // Drain the default soft wake chime on AudioRail::Cue as hardware playback does while
+        // the user speaks, so only AudioRail::Media is audible when music starts below.
+        for _ in 0..60 {
+            core.d.player.render_frames(480, 1);
+        }
+        assert!(core.d.player.non_media_output_rms_dbfs() <= -55.0);
 
         session.push(VoiceEvent::InputTranscriptComplete(Some(
             "Play morning jazz.".into(),
@@ -534,6 +540,12 @@ fn evening_1_music_silent_ack_blocks_music_bleed_but_lets_real_voice_through() {
 
         core.handle(CoreEvent::QuackWakeDetected(whisper_wake_detection()));
         assert_eq!(core.phase, Phase::Listening);
+        // Drain the default soft wake chime on AudioRail::Cue as hardware playback does while
+        // the user speaks, so only AudioRail::Media is audible when music starts below.
+        for _ in 0..60 {
+            core.d.player.render_frames(480, 1);
+        }
+        assert!(core.d.player.non_media_output_rms_dbfs() <= -55.0);
 
         session.push(VoiceEvent::InputTranscriptComplete(Some(
             "Play morning jazz.".into(),
