@@ -155,6 +155,7 @@ public enum DemoFlockData {
             orientationMode: "auto",
             locale: LocaleSettings(uiLanguage: "en", spokenLanguages: ["en", "he", "ru"], followSpokenLanguage: true),
             wakeSensitivity: "normal",
+            wakeChime: true,
             activeWakeWords: ["hey_quack"],
             screensaverEnabled: true,
             screensaverIdleSeconds: 60,
@@ -574,6 +575,7 @@ public actor DemoQuackAPIClient: QuackAPIClientProtocol {
                 )
             }
             if case .string(let v) = args["wake_sensitivity"] { state.settings.settings.wakeSensitivity = v }
+            if case .bool(let v) = args["wake_chime"] { state.settings.settings.wakeChime = v }
             if case .string(let lang) = args["add_spoken_language"] {
                 if !state.settings.settings.locale.spokenLanguages.contains(lang) {
                     state.settings.settings.locale.spokenLanguages.append(lang)

@@ -350,6 +350,10 @@ impl QuackApplianceController {
             }
         }
         let runtime = QuackRuntime::new(rt_cfg)?;
+        runtime
+            .ctx
+            .settings
+            .seed_wake_chime_default(cfg.quack.wake.wake_chime);
         let initial_packs_fp = media::packs_dir_fingerprint(&packs_dir);
         discover_local_sound_packs(&packs_dir, &runtime);
         #[cfg(feature = "qa")]

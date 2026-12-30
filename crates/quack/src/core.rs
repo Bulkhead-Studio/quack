@@ -774,8 +774,9 @@ pub struct CoreConfig {
     pub stop_word_enabled: bool,
     /// True when an optional offline "Snooze" quick-phrase model is loaded for `Phase::Ringing`.
     pub snooze_word_enabled: bool,
-    /// Play an audible wake chime on hands-free `VoiceTrigger::Wake` (`false` by default for
-    /// Nest-Hub-style silent visual top-bar wake; explicit `VoiceTrigger::Talk` tap still chimes).
+    /// Allow the soft audible wake chime on hands-free `VoiceTrigger::Wake` (`true` by default;
+    /// combines with the live runtime `wake_chime` setting, and explicit `VoiceTrigger::Talk` tap
+    /// still chimes outside DND/Sleep).
     pub wake_chime: bool,
     /// Relative Voice rail ceiling during Night/Sleep focus (`5..=100`).
     pub night_voice_cap_pct: u8,
@@ -794,7 +795,7 @@ impl Default for CoreConfig {
             aec_enabled: false,
             stop_word_enabled: false,
             snooze_word_enabled: false,
-            wake_chime: false,
+            wake_chime: true,
             night_voice_cap_pct: 35,
         }
     }
@@ -1284,7 +1285,6 @@ impl Core {
         core_tx: ChanSender<CoreEvent>,
     ) -> Core {
         let cues = cfg.sounds_dir.as_deref().map_or_else(Cues::new, Cues::load);
-        cfg.wake_chime |= quack.wake_chime();
         let initial_settings = quack.runtime().ctx.settings.get();
         if initial_settings.muted {
             d.player.set_speaker_muted(true);
@@ -2603,16 +2603,45 @@ impl Core {
         0
     }
 
-    fn should_play_wake_chime(&self, trigger: VoiceTrigger) -> bool {
-        if self.dnd() || self.night() {
-            return false;
+    fn wake_chime_decision(&self, trigger: VoiceTrigger) -> (bool, &'static str) {
+        if self.dnd() {
+            return (false, "dnd");
+        }
+        if self.night() {
+            return (false, "sleep");
         }
         match trigger {
-            VoiceTrigger::Talk => true,
-            VoiceTrigger::Wake => self.cfg.wake_chime,
+            VoiceTrigger::Talk => (true, "talk"),
+            VoiceTrigger::Wake => {
+                if self.cfg.wake_chime && self.quack.wake_chime() {
+                    (true, "enabled")
+                } else {
+                    (false, "disabled")
+                }
+            }
             #[cfg(feature = "qa")]
-            VoiceTrigger::ScriptedQa => false,
+            VoiceTrigger::ScriptedQa => (false, "scripted_qa"),
         }
+    }
+
+    fn maybe_play_wake_chime(&mut self, trigger: VoiceTrigger, context: &'static str) -> bool {
+        let (play, reason) = self.wake_chime_decision(trigger);
+        if play {
+            self.cue("wake");
+        }
+        log::info!(
+            event = "wake_chime",
+            played = play,
+            trigger = trigger.name(),
+            context = context,
+            reason = reason;
+            "wake chime {} (trigger={}, context={}, reason={})",
+            if play { "played" } else { "suppressed" },
+            trigger.name(),
+            context,
+            reason
+        );
+        play
     }
 
     #[cfg(feature = "qa")]
@@ -2820,9 +2849,7 @@ impl Core {
         if let Some(prev) = self.quack_voice.take() {
             prev.cancel(&self.quack);
         }
-        if self.should_play_wake_chime(trigger) {
-            self.cue("wake");
-        }
+        let wake_chime_played = self.maybe_play_wake_chime(trigger, "start");
         match self.quack.start_live_voice_turn_with_wake(
             self.d.player.clone(),
             self.core_tx.clone(),
@@ -2846,13 +2873,18 @@ impl Core {
                 self.set_mic_stream();
                 self.wave.clear();
                 self.set_phase(Phase::Listening);
+                if wake_chime_played && trigger == VoiceTrigger::Wake {
+                    self.listening_gate.arm_wake_chime_warmup();
+                }
                 log::info!(
                     event = "quack_voice_start",
                     trigger = trigger.name(),
+                    wake_chime_played = wake_chime_played,
                     wake_lang = wake_language_hint.as_deref().unwrap_or("");
-                    "Project Quack direct voice turn started ({}, wake_lang={:?})",
+                    "Project Quack direct voice turn started ({}, wake_lang={:?}, wake_chime={})",
                     trigger.name(),
-                    wake_language_hint
+                    wake_language_hint,
+                    wake_chime_played
                 );
             }
             Err(e) => {
@@ -3247,8 +3279,8 @@ impl Core {
                     self.clear_followup_preroll();
                     self.set_mic_stream();
                     self.sync_mic_guards();
-                    if self.should_play_wake_chime(VoiceTrigger::Wake) {
-                        self.cue("wake");
+                    if self.maybe_play_wake_chime(VoiceTrigger::Wake, "rewake") {
+                        self.listening_gate.arm_wake_chime_warmup();
                     }
                 } else {
                     wake_rejection_ev = self.start_conversation_returning_rejection(
@@ -3276,8 +3308,8 @@ impl Core {
                 self.set_mic_stream();
                 self.sync_mic_guards();
                 self.set_phase(Phase::Listening);
-                if self.should_play_wake_chime(VoiceTrigger::Wake) {
-                    self.cue("wake");
+                if self.maybe_play_wake_chime(VoiceTrigger::Wake, "media_barge_in") {
+                    self.listening_gate.arm_wake_chime_warmup();
                 }
             }
             Phase::Thinking if self.quack_voice.is_some() => {
@@ -3332,8 +3364,8 @@ impl Core {
                     self.set_mic_stream();
                     self.sync_mic_guards();
                     self.set_phase(Phase::Listening);
-                    if self.should_play_wake_chime(VoiceTrigger::Wake) {
-                        self.cue("wake");
+                    if self.maybe_play_wake_chime(VoiceTrigger::Wake, "speaking_barge_in") {
+                        self.listening_gate.arm_wake_chime_warmup();
                     }
                 } else {
                     wake_rejection_ev = self.start_conversation_returning_rejection(
@@ -7033,13 +7065,13 @@ mod tests {
 
     #[cfg(feature = "qa")]
     #[test]
-    fn silent_wake_default_omits_chime_while_talk_and_opt_in_wake_chime_play() {
+    fn wake_chime_defaults_on_is_runtime_toggleable_and_respects_focus_modes() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
         assert!(
-            !config.quack.wake.wake_chime,
-            "wake_chime must default to false (Nest-Hub-style silent visual wake)"
+            config.quack.wake.wake_chime,
+            "wake_chime must default to true (soft audible wake chime on by default)"
         );
         let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
         runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
@@ -7069,8 +7101,6 @@ mod tests {
             core_tx,
         );
 
-        let voice = Arc::new(crate::quack_qa::ScriptedVoice::default());
-        quack.inject_qa_voice(voice);
         let wake = wakeword::WakeDetection {
             id: "hey_quack".into(),
             phrase: "Hey Quack".into(),
@@ -7081,39 +7111,91 @@ mod tests {
             at: Duration::from_secs(1),
             at_samples: 16_000,
         };
+
+        // 1. Default ON: hands-free VoiceTrigger::Wake plays the soft "wake" chime (and re-wake).
+        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        assert_eq!(core.phase, Phase::Listening);
+        assert_eq!(core.summary.cues, vec!["wake"]);
+        core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        assert_eq!(core.summary.cues, vec!["wake", "wake"]);
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert_eq!(core.phase, Phase::Home);
+
+        // 2. Runtime toggle OFF takes effect immediately without restart; Talk tap still chimes.
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                wake_chime: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        core.summary.cues.clear();
+        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
         core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
         assert_eq!(core.phase, Phase::Listening);
         assert!(
             core.summary.cues.is_empty(),
-            "default VoiceTrigger::Wake must play zero wake cues, got {:?}",
+            "runtime wake_chime=false must suppress VoiceTrigger::Wake cue, got {:?}",
             core.summary.cues
         );
-        // Re-wake while already Listening also stays silent when wake_chime == false.
         core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
         assert!(core.summary.cues.is_empty());
-
         core.handle(CoreEvent::Ui(UiEvent::Stop));
-        assert_eq!(core.phase, Phase::Home);
 
-        // Explicit touchscreen Talk tap STILL plays the wake cue.
-        let voice2 = Arc::new(crate::quack_qa::ScriptedVoice::default());
-        quack.inject_qa_voice(voice2);
+        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
         core.handle(CoreEvent::Ui(UiEvent::Talk));
         assert_eq!(core.phase, Phase::Listening);
         assert_eq!(core.summary.cues, vec!["wake"]);
         core.handle(CoreEvent::Ui(UiEvent::Stop));
 
-        // Opt-in `wake_chime = true` plays the wake cue on VoiceTrigger::Wake.
-        let mut chime_cfg = crate::config::Config::default();
-        chime_cfg.paths.state_dir = dir.path().join("chime").display().to_string();
-        chime_cfg.quack.wake.wake_chime = true;
+        // 3. Runtime toggle back ON restores hands-free chime immediately; DND & Sleep suppress it.
+        quack
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                wake_chime: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        core.summary.cues.clear();
+        quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        assert_eq!(core.summary.cues, vec!["wake"]);
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+
+        for quiet_focus in [
+            quack_agent::state::FocusMode::DoNotDisturb,
+            quack_agent::state::FocusMode::Sleep,
+        ] {
+            core.handle(CoreEvent::QuackFocus(quiet_focus));
+            core.summary.cues.clear();
+            quack.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+            core.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+            assert!(
+                core.summary.cues.is_empty(),
+                "focus mode {quiet_focus:?} must suppress wake chime"
+            );
+            core.handle(CoreEvent::Ui(UiEvent::Stop));
+        }
+        core.handle(CoreEvent::QuackFocus(quack_agent::state::FocusMode::Off));
+
+        // 4. Static config `wake_chime = false` starts silent until explicitly toggled ON via settings.
+        let mut silent_cfg = crate::config::Config::default();
+        silent_cfg.paths.state_dir = dir.path().join("silent").display().to_string();
+        silent_cfg.quack.wake.wake_chime = false;
         let mut rt2 = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime2"));
         rt2.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack2 = crate::quack_bridge::QuackApplianceController::from_config_with_override(
-            &chime_cfg,
+            &silent_cfg,
             Some(rt2),
         )
         .unwrap();
+        assert!(!quack2.wake_chime());
+        assert!(!quack2.runtime().ctx.settings.get().wake_chime);
         let (core_tx2, _core_rx2) = std::sync::mpsc::channel();
         let (ui2, _commands2) = std::sync::mpsc::channel();
         let mut core2 = Core::new(
@@ -7134,6 +7216,20 @@ mod tests {
             Arc::clone(&quack2),
             core_tx2,
         );
+        quack2.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
+        core2.handle(CoreEvent::QuackWakeDetected(wake.clone()));
+        assert!(core2.summary.cues.is_empty());
+        core2.handle(CoreEvent::Ui(UiEvent::Stop));
+
+        quack2
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                wake_chime: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
         quack2.inject_qa_voice(Arc::new(crate::quack_qa::ScriptedVoice::default()));
         core2.handle(CoreEvent::QuackWakeDetected(wake));
         assert_eq!(core2.summary.cues, vec!["wake"]);

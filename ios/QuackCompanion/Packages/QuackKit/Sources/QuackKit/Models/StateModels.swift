@@ -333,6 +333,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
     public var orientationMode: String
     public var locale: LocaleSettings
     public var wakeSensitivity: String
+    public var wakeChime: Bool
     public var activeWakeWords: [String]
     public var screensaverEnabled: Bool
     public var screensaverIdleSeconds: Int
@@ -364,6 +365,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         case activeApp = "active_app"
         case orientationMode = "orientation_mode"
         case wakeSensitivity = "wake_sensitivity"
+        case wakeChime = "wake_chime"
         case activeWakeWords = "active_wake_words"
         case screensaverEnabled = "screensaver_enabled"
         case screensaverIdleSeconds = "screensaver_idle_seconds"
@@ -401,6 +403,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         orientationMode: String = "auto",
         locale: LocaleSettings = LocaleSettings(),
         wakeSensitivity: String = "normal",
+        wakeChime: Bool = true,
         activeWakeWords: [String] = ["hey_quack"],
         screensaverEnabled: Bool = true,
         screensaverIdleSeconds: Int = 60,
@@ -436,6 +439,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         self.orientationMode = orientationMode
         self.locale = locale
         self.wakeSensitivity = wakeSensitivity
+        self.wakeChime = wakeChime
         self.activeWakeWords = activeWakeWords
         self.screensaverEnabled = screensaverEnabled
         self.screensaverIdleSeconds = screensaverIdleSeconds
@@ -474,6 +478,7 @@ public struct DeviceSettingsSnapshot: Codable, Hashable, Sendable {
         orientationMode = try c.decodeIfPresent(String.self, forKey: .orientationMode) ?? "auto"
         locale = try c.decodeIfPresent(LocaleSettings.self, forKey: .locale) ?? LocaleSettings()
         wakeSensitivity = try c.decodeIfPresent(String.self, forKey: .wakeSensitivity) ?? "normal"
+        wakeChime = try c.decodeIfPresent(Bool.self, forKey: .wakeChime) ?? true
         activeWakeWords = try c.decodeIfPresent([String].self, forKey: .activeWakeWords) ?? []
         screensaverEnabled = try c.decodeIfPresent(Bool.self, forKey: .screensaverEnabled) ?? false
         screensaverIdleSeconds = try c.decodeIfPresent(Int.self, forKey: .screensaverIdleSeconds) ?? 60

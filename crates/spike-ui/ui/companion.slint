@@ -576,11 +576,13 @@ export component CompanionWindow inherits Window {
     in property <int> wake-words-active-count: 1;
     in property <int> wake-words-max-active: 4;
     in property <string> wake-words-sensitivity: "normal";
+    in property <bool> wake-words-chime: true;
     in property <string> wake-words-toast: "";
     callback wake-word-toggled(string, bool);
     callback wake-word-add-voice-clicked(string);
     callback wake-word-deleted(string);
     callback wake-sensitivity-selected(string);
+    callback wake-chime-toggled(bool);
     callback wake-record-new-clicked();
     in property <bool> wake-enroll-open: false;
     in property <int> wake-enroll-step: 1;
@@ -3755,6 +3757,8 @@ export component CompanionWindow inherits Window {
             active-count: root.wake-words-active-count;
             max-active: root.wake-words-max-active;
             sensitivity: root.wake-words-sensitivity;
+            wake-chime: root.wake-words-chime;
+            ui-lang: root.ui-lang;
             toast: root.wake-words-toast;
             still: root.quiet-motion;
             talk-label: root.t.talk;

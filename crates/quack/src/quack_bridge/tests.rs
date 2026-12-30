@@ -11305,4 +11305,49 @@ mod wave2_bridge_tests {
         assert!(np.playing && !np.paused);
         assert_eq!(np.title, "YT Music Track");
     }
+
+    #[test]
+    fn wake_chime_touch_toggle_updates_settings_and_projects_back_to_screen() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        let screen = &prepared.screen;
+        let mut driver =
+            QuackUiDriver::new(controller.clone(), audio::Player::headless(48_000), core_tx);
+        driver.wire_callbacks(screen);
+
+        // Default ON projects wake_chime=true onto the Wake Words page.
+        driver.sync_now(screen);
+        assert!(controller.wake_chime());
+        assert!(screen.get_wake_words_chime());
+
+        // Toggling OFF via device touchscreen callback persists and projects wake_chime=false.
+        screen.invoke_wake_chime_toggled(false);
+        controller.flush_touch_queue();
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(!controller.wake_chime());
+        assert!(!controller.runtime.ctx.settings.get().wake_chime);
+        assert!(controller.runtime.ctx.settings.get().wake_chime_explicit);
+        assert!(!screen.get_wake_words_chime());
+
+        // Toggling ON via Companion/settings.patch projects wake_chime=true immediately.
+        let patched = controller.invoke_sync(
+            CallerPrincipal::TouchUi,
+            "settings.patch",
+            json!({ "wake_chime": true }),
+        );
+        assert!(patched.ok, "{:?}", patched.output);
+        driver.poll(screen, crate::core::Phase::Home);
+        assert!(controller.wake_chime());
+        assert!(screen.get_wake_words_chime());
+    }
 }

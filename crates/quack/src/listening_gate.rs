@@ -35,6 +35,14 @@ pub(crate) const WAKE_PREROLL_MIN_SPEECH_DBFS: f32 = -45.0;
 /// pre-speech onset unlocking, matching `WakeVadGate` so `earshot` GRU cold-start never leaks
 /// noise while real speech at `t=0` is preserved in the `320 ms` ring and flushed intact.
 pub(crate) const PRE_SPEECH_WARMUP_FRAMES: usize = 3;
+/// Extended pre-speech warmup (`9 × 20 ms = 180 ms`) when a hands-free wake chime plays: covers
+/// speaker-to-mic delay (`~40 ms`) plus the cold-AEC3 chime attack clamp (`~140 ms`) while
+/// preserving all frames in the rolling pre-roll ring so continuous speech flushes from `t=0`
+/// intact while trailing `"Quack"` syllables + chime clamp cannot flush `"Hey Quack"` prematurely
+/// ahead of a short post-wake breath pause.
+pub(crate) const WAKE_CHIME_WARMUP_FRAMES: usize = 9;
+/// Pre-roll ceiling when wake chime warmup is armed (`28` wake pre-roll + `9` warmup + `1` slack).
+pub(crate) const WAKE_CHIME_PREROLL_MAX_FRAMES: usize = 38;
 /// Sustained neural-VAD speech duration (ms) required before [`ListeningAudioGate`] arms
 /// trailing post-speech noise-floor zeroing for the current `Listening` sub-turn.
 pub(crate) const POST_SPEECH_CONFIRM_MS: u32 = 120;
@@ -95,6 +103,7 @@ pub(crate) enum ListeningGateOutput {
 pub(crate) enum ListeningGateState {
     PreSpeechBuffering {
         warmup_remaining: usize,
+        chime_warmup_armed: bool,
         preroll: VecDeque<CaptureFrame>,
         preroll_cap: usize,
         has_wake_preroll: bool,
@@ -152,6 +161,7 @@ impl ListeningAudioGate {
         Self {
             state: ListeningGateState::PreSpeechBuffering {
                 warmup_remaining: PRE_SPEECH_WARMUP_FRAMES,
+                chime_warmup_armed: false,
                 preroll: VecDeque::with_capacity(PRE_SPEECH_PREROLL_FRAMES),
                 preroll_cap: PRE_SPEECH_PREROLL_FRAMES,
                 has_wake_preroll: false,
@@ -167,10 +177,26 @@ impl ListeningAudioGate {
         *self = Self::new();
     }
 
+    /// Extend `PreSpeechBuffering` warmup across a hands-free wake chime's speaker-to-mic delay
+    /// and cold-AEC3 transient clamp while keeping every captured frame in the pre-roll ring.
+    pub(crate) fn arm_wake_chime_warmup(&mut self) {
+        if let ListeningGateState::PreSpeechBuffering {
+            warmup_remaining,
+            chime_warmup_armed,
+            preroll_cap,
+            ..
+        } = &mut self.state
+        {
+            *warmup_remaining = (*warmup_remaining).max(WAKE_CHIME_WARMUP_FRAMES);
+            *chime_warmup_armed = true;
+            *preroll_cap = (*preroll_cap).max(WAKE_CHIME_PREROLL_MAX_FRAMES);
+        }
+    }
+
     /// Hold trailing wake audio inside `PreSpeechBuffering` without emitting raw `"Quack"` PCM
-    /// before post-wake speech opens the gate. Raises the ring ceiling to
+    /// before post-wake speech opens the gate. Raises the ring ceiling to at least
     /// `WAKE_PREROLL_MAX_FRAMES` (`32` frames = `640 ms`) so WhisperWake's `28`-frame (`560 ms`)
-    /// pre-roll plus `3`-frame warmup survives intact.
+    /// pre-roll plus warmup survives intact.
     pub(crate) fn push_wake_preroll(&mut self, frame: &CaptureFrame) {
         if let ListeningGateState::PreSpeechBuffering {
             preroll,
@@ -179,7 +205,7 @@ impl ListeningAudioGate {
             ..
         } = &mut self.state
         {
-            *preroll_cap = WAKE_PREROLL_MAX_FRAMES;
+            *preroll_cap = (*preroll_cap).max(WAKE_PREROLL_MAX_FRAMES);
             *has_wake_preroll = true;
             Self::push_ring(preroll, frame, *preroll_cap);
         }
@@ -514,6 +540,7 @@ impl ListeningAudioGate {
         match &mut self.state {
             ListeningGateState::PreSpeechBuffering {
                 warmup_remaining,
+                chime_warmup_armed,
                 preroll,
                 preroll_cap,
                 has_wake_preroll,
@@ -540,7 +567,13 @@ impl ListeningAudioGate {
                     };
                     return Self::flush_or_raw(flushed);
                 }
-                let onset_detected = update.voice_active || update.sustained_speech_ms > 0;
+                // After a hands-free wake chime warmup, ignore stale 250 ms VAD hangover carried
+                // over from `"Quack"`'s trailing syllable before the chime clamped cold AEC3.
+                let onset_detected = if *chime_warmup_armed {
+                    chunk_voiced || update.sustained_speech_ms > 0
+                } else {
+                    update.voice_active || update.sustained_speech_ms > 0
+                };
                 if onset_detected {
                     let wake = *has_wake_preroll;
                     let flushed = Self::finalize_pre_speech_flush(
@@ -584,6 +617,7 @@ impl ListeningAudioGate {
                 let preroll = std::mem::take(rearm_preroll);
                 self.state = ListeningGateState::PreSpeechBuffering {
                     warmup_remaining: 0,
+                    chime_warmup_armed: false,
                     preroll,
                     preroll_cap: PRE_SPEECH_PREROLL_FRAMES,
                     has_wake_preroll: false,
@@ -869,6 +903,72 @@ mod tests {
                 ListeningGateOutput::HoldSilence
             ));
             assert!(gate.is_pause_held());
+        }
+    }
+
+    #[test]
+    fn wake_chime_warmup_blocks_stale_hangover_on_pause_and_preserves_continuous_speech() {
+        // Case A: Post-wake pause with stale 250 ms VAD hangover from trailing "Quack" syllable.
+        let mut gate = ListeningAudioGate::new();
+        gate.arm_wake_chime_warmup();
+        for idx in 0..20u64 {
+            gate.push_wake_preroll(&mk_frame(idx, 3500));
+        }
+        let mut hangover_upd = quiet_upd();
+        hangover_upd.voice_active = true;
+        // During 9 warmup frames (180 ms): frame 0 has trailing "Quack", frames 1..8 are AEC3-clamped.
+        assert!(matches!(
+            gate.process_with_noise_floor(&mk_frame(20, 3500), speech_upd(20), true, -52.0),
+            ListeningGateOutput::Zeroed(_)
+        ));
+        for idx in 21..(20 + WAKE_CHIME_WARMUP_FRAMES as u64) {
+            assert!(matches!(
+                gate.process_with_noise_floor(&mk_frame(idx, 20), hangover_upd, false, -52.0),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        // Frame 9 (after warmup): stale hangover (voice_active=true, chunk_voiced=false, sustained=0)
+        // must NOT unlock PreSpeechBuffering prematurely.
+        assert!(matches!(
+            gate.process_with_noise_floor(&mk_frame(29, 20), hangover_upd, false, -52.0),
+            ListeningGateOutput::Zeroed(_)
+        ));
+        assert!(!gate.is_speech_seen());
+        // Once actual post-wake speech begins, gate unlocks and trim_wake_preroll strips "Hey Quack".
+        match gate.process_with_noise_floor(&mk_frame(30, 3800), speech_upd(20), true, -52.0) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                assert_eq!(
+                    flushed.len(),
+                    WAKE_PREROLL_LEAD_IN_FRAMES,
+                    "stale wake phrase before silence valley must be trimmed to 160 ms lead-in"
+                );
+                assert_eq!(flushed.first().unwrap().index, 22);
+            }
+            other => panic!("expected trimmed FlushWithPreRoll, got {other:?}"),
+        }
+
+        // Case B: Continuous zero-pause speech across the 180 ms warmup flushes intact from t=0.
+        let mut cont = ListeningAudioGate::new();
+        cont.arm_wake_chime_warmup();
+        for idx in 0..28u64 {
+            cont.push_wake_preroll(&mk_frame(idx, 3500));
+        }
+        for idx in 28..(28 + WAKE_CHIME_WARMUP_FRAMES as u64) {
+            assert!(matches!(
+                cont.process_with_noise_floor(&mk_frame(idx, 3500), speech_upd(200), true, -52.0),
+                ListeningGateOutput::Zeroed(_)
+            ));
+        }
+        match cont.process_with_noise_floor(&mk_frame(37, 3500), speech_upd(220), true, -52.0) {
+            ListeningGateOutput::FlushWithPreRoll(flushed) => {
+                assert_eq!(
+                    flushed.len(),
+                    28 + WAKE_CHIME_WARMUP_FRAMES,
+                    "all 28 wake_preroll + 9 warmup frames must survive intact for continuous speech"
+                );
+                assert_eq!(flushed.first().unwrap().index, 0);
+            }
+            other => panic!("expected full FlushWithPreRoll, got {other:?}"),
         }
     }
 }

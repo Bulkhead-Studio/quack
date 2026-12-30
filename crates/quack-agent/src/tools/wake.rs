@@ -52,6 +52,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "active": active_ids,
                         "custom_phrases": s.custom_wake_phrases,
                         "sensitivity": s.wake_sensitivity,
+                        "wake_chime": s.wake_chime,
                         "models": models,
                     }))
                 }

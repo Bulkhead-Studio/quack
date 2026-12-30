@@ -274,6 +274,19 @@ struct RoomVoiceSettingsView: View {
                                 }
                             }
 
+                            Divider().overlay(palette.ruleTop.color)
+
+                            Toggle(isOn: binding(\.wakeChime, key: "wake_chime")) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Wake sound")
+                                        .font(QuackFont.body())
+                                    Text("Soft chime when Quack wakes up")
+                                        .font(QuackFont.caption())
+                                        .foregroundStyle(palette.idleInk.color)
+                                }
+                            }
+                            .tint(palette.butter.color)
+
                             if let models = state?.wake.models, !models.isEmpty {
                                 let activeCount = models.filter(\.active).count
                                 Divider().overlay(palette.ruleTop.color)

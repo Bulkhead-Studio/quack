@@ -11794,27 +11794,55 @@ mod quiet_duplex_and_pragmatics_eval {
         let mut app = Appliance::new(false);
         app.player.set_silent_tap(true, 48_000 * 8);
         app.player.clear_tap();
+
+        // 0. Default `wake_chime = true` plays the soft wake chime in 0 dB AudioTap.
+        let chime_voice = Arc::new(EvalVoiceSession::new());
+        app.controller.inject_qa_voice(chime_voice);
+        let detection = wakeword::WakeDetection {
+            id: "hey_quack".into(),
+            phrase: "Hey Quack".into(),
+            engine: wakeword::WakeEngineKind::WhisperWake,
+            score: 0.95,
+            threshold: 0.5,
+            language_hint: None,
+            at: Duration::from_secs(1),
+            at_samples: 16_000,
+        };
+        app.core_tx
+            .send(CoreEvent::QuackWakeDetected(detection.clone()))
+            .unwrap();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+        app.settle(Duration::from_millis(650));
+        assert!(
+            app.player.tap_samples(48_000 * 2).iter().any(|&s| s != 0),
+            "default hands-free wake_chime=true must play soft wake chime PCM"
+        );
+        app.core_tx.send(CoreEvent::Ui(UiEvent::Stop)).unwrap();
+        assert!(app.wait(WAIT, |a| a.snap()["state"] == "home"));
+        app.settle(Duration::from_millis(60));
+
+        // 1. Toggle `wake_chime = false`: hands-free `VoiceTrigger::Wake` plays 0 wake chime audio
+        //    and retracts quietly at 4.5 s while preserving ResumeToken.
+        app.controller
+            .runtime()
+            .ctx
+            .settings
+            .patch(quack_agent::state::SettingsPatch {
+                wake_chime: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
         app.controller
             .runtime()
             .ctx
             .sessions
             .set_resume_token("tok-preserve-dead-air");
-
-        // 1. Hands-free `VoiceTrigger::Wake` plays 0 wake chime audio and retracts quietly at 4.5 s.
+        app.player.clear_tap();
         let wake_voice = Arc::new(EvalVoiceSession::new());
         app.controller.inject_qa_voice(wake_voice.clone());
         let wake_at = Instant::now();
         app.core_tx
-            .send(CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
-                id: "hey_quack".into(),
-                phrase: "Hey Quack".into(),
-                engine: wakeword::WakeEngineKind::WhisperWake,
-                score: 0.95,
-                threshold: 0.5,
-                language_hint: None,
-                at: Duration::from_secs(1),
-                at_samples: 16_000,
-            }))
+            .send(CoreEvent::QuackWakeDetected(detection))
             .unwrap();
         assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
         app.settle(Duration::from_millis(350));

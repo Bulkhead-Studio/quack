@@ -91,6 +91,24 @@ def mix(events, length=None):
     return buf
 
 
+def velvet_note(freq, dur, vel=1.0, decay=6.2):
+    """A soft, smooth celesta-marimba chime note with cosine attack/release (zero step cutoff)."""
+    n = int(RATE * dur)
+    attack, release = 0.008, 0.080
+    partials = [(1.0, 1.0, decay), (2.0, 0.16, decay * 1.9), (3.0, 0.035, decay * 3.0)]
+    out = []
+    for i in range(n):
+        t = i / RATE
+        env_a = math.sin(0.5 * math.pi * t / attack) ** 2 if t < attack else 1.0
+        rem = dur - t
+        env_r = math.sin(0.5 * math.pi * max(0.0, rem) / release) ** 2 if rem < release else 1.0
+        s = 0.0
+        for ratio, amp, d in partials:
+            s += amp * math.exp(-d * t) * math.sin(2 * math.pi * freq * ratio * t)
+        out.append(vel * env_a * env_r * s)
+    return out
+
+
 def soften(buf):
     """One-pole low-pass (~5 kHz) and a short, quiet room tail (two feedback delays)."""
     a = math.exp(-2 * math.pi * 5000 / RATE)
@@ -107,7 +125,22 @@ def soften(buf):
     return out
 
 
-GAIN = {"tap": 0.8, "home": 0.7, "reminder": 1.25, "tick": 0.45}  # relative to PEAK
+def soften_short(buf):
+    """Gentle 4.5 kHz low-pass and a brief airy room tail (~140 ms) for the wake chime."""
+    a = math.exp(-2 * math.pi * 4500 / RATE)
+    y, out = 0.0, []
+    for v in buf:
+        y = (1 - a) * v + a * y
+        out.append(y)
+    out += [0.0] * int(RATE * 0.14)
+    for d_ms, g in ((24, 0.14), (39, 0.09)):
+        d = int(RATE * d_ms / 1000)
+        for i in range(d, len(out)):
+            out[i] += g * out[i - d]
+    return out
+
+
+GAIN = {"wake": 0.78, "tap": 0.8, "home": 0.7, "reminder": 1.25, "tick": 0.45}  # relative to PEAK
 
 
 def finish(buf, name=""):
@@ -138,8 +171,9 @@ C5, D5, E5, F5, G5, A5, B5 = 523.25, 587.33, 659.25, 698.46, 783.99, 880.0, 987.
 C6, E6, G6 = 1046.5, 1318.5, 1568.0
 
 SOUNDS = {
-    # "I'm listening": two rising soft notes.
-    "wake": lambda: mix([(0.0, note(E5, 0.35)), (0.09, note(A5, 0.5))]),
+    # "I'm listening": two soft rising velvet chime notes (E5 -> A5, ~495 ms, -11.3 dBFS peak).
+    "wake": lambda: mix([(0.0, velvet_note(E5, 0.24, vel=0.82, decay=7.5)),
+                         (0.085, velvet_note(A5, 0.36, vel=1.0, decay=6.0))]),
     # Something went wrong / Home Assistant does not answer: two falling notes, a minor third.
     "error": lambda: mix([(0.0, note(A4, 0.4, vel=0.9)), (0.14, note(F4, 0.6, vel=0.9))]),
     # Not understood and nobody else to ask (no reflex, no Home Assistant): two low muted taps.
@@ -182,16 +216,26 @@ SOUNDS = {
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2:
         print(__doc__.strip().splitlines()[0], file=sys.stderr)
-        print("usage: make-sounds.py DIR", file=sys.stderr)
+        print("usage: make-sounds.py DIR [NAME ...]", file=sys.stderr)
         sys.exit(2)
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    for name, make in SOUNDS.items():
-        raw = make()
-        # The bubbles and the tick stay dry (no room, no low-pass).
-        buf = finish(raw if name in ("tap", "home", "tick") else soften(raw), name)
+    selected = sys.argv[2:] or list(SOUNDS)
+    for name in selected:
+        if name not in SOUNDS:
+            print(f"unknown sound: {name}", file=sys.stderr)
+            sys.exit(2)
+        raw = SOUNDS[name]()
+        # The bubbles and the tick stay dry; wake uses a shorter airy room tail.
+        if name in ("tap", "home", "tick"):
+            shaped = raw
+        elif name == "wake":
+            shaped = soften_short(raw)
+        else:
+            shaped = soften(raw)
+        buf = finish(shaped, name)
         write(out / f"{name}.wav", buf)
         print(f"{name}.wav  {len(buf) / RATE:.2f} s")
 

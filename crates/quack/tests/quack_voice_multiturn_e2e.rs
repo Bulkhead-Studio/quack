@@ -938,37 +938,66 @@ fn active_sound_blocks_mic_pcm_uplink_despite_speaking_and_resume_events() {
 }
 
 #[test]
-fn silent_wake_default_emits_zero_audio_while_talk_tap_still_chimes() {
+fn wake_chime_defaults_on_and_runtime_disable_keeps_talk_tap_chime() {
     let mut app = Appliance::new(false);
     app.player.set_silent_tap(true, 48_000 * 4);
     app.player.clear_tap();
 
-    // 1. Hands-free wake word (`wake_chime = false` default) -> Listening with 0 wake chime PCM.
+    let wake = wakeword::WakeDetection {
+        id: "hey_quack".into(),
+        phrase: "Hey Quack".into(),
+        engine: wakeword::WakeEngineKind::MicroWakeWord,
+        score: 0.96,
+        threshold: 0.5,
+        language_hint: Some("en".into()),
+        at: Duration::from_secs(1),
+        at_samples: 16_000,
+    };
+
+    // 1. Default hands-free wake word (`wake_chime = true` default) -> Listening with soft chime PCM.
     let wake_voice = std::sync::Arc::new(quack::quack_qa::ScriptedVoice::default());
     app.controller.inject_qa_voice(wake_voice);
     app.core_tx
-        .send(quack::core::CoreEvent::QuackWakeDetected(
-            wakeword::WakeDetection {
-                id: "hey_quack".into(),
-                phrase: "Hey Quack".into(),
-                engine: wakeword::WakeEngineKind::MicroWakeWord,
-                score: 0.96,
-                threshold: 0.5,
-                language_hint: Some("en".into()),
-                at: Duration::from_secs(1),
-                at_samples: 16_000,
-            },
-        ))
+        .send(quack::core::CoreEvent::QuackWakeDetected(wake.clone()))
+        .unwrap();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
+    app.settle(Duration::from_millis(650));
+    let default_wake_pcm = app.player.tap_samples(48_000 * 2);
+    assert!(
+        default_wake_pcm.iter().any(|&s| s != 0),
+        "default hands-free wake must play the soft wake chime in 0 dB AudioTap"
+    );
+    app.core_tx
+        .send(quack::core::CoreEvent::Ui(quack::core::UiEvent::Stop))
+        .unwrap();
+    assert!(app.wait(WAIT, |a| a.snap()["state"] == "home"));
+    app.settle(Duration::from_millis(60));
+
+    // 2. Runtime toggle `wake_chime = false` -> hands-free wake emits 0 wake chime PCM.
+    app.controller
+        .runtime()
+        .ctx
+        .settings
+        .patch(quack_agent::state::SettingsPatch {
+            wake_chime: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    app.player.clear_tap();
+    let silent_wake_voice = std::sync::Arc::new(quack::quack_qa::ScriptedVoice::default());
+    app.controller.inject_qa_voice(silent_wake_voice);
+    app.core_tx
+        .send(quack::core::CoreEvent::QuackWakeDetected(wake))
         .unwrap();
     assert!(app.wait(WAIT, |a| a.snap()["state"] == "listening"));
     app.settle(Duration::from_millis(300));
     let wake_pcm = app.player.tap_samples(48_000 * 2);
     assert!(
         wake_pcm.iter().all(|&s| s == 0),
-        "default hands-free wake must be 100% silent (Nest-Hub-style visual wake)"
+        "wake_chime=false hands-free wake must be 100% silent"
     );
 
-    // Stop and verify explicit Talk tap still plays the wake cue.
+    // 3. Stop and verify explicit Talk tap still plays the wake cue.
     app.core_tx
         .send(quack::core::CoreEvent::Ui(quack::core::UiEvent::Stop))
         .unwrap();

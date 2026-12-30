@@ -379,6 +379,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                             .get("wake_sensitivity")
                             .and_then(Value::as_str)
                             .map(String::from),
+                        wake_chime: args.get("wake_chime").and_then(Value::as_bool),
                         screensaver_enabled: args
                             .get("screensaver_enabled")
                             .and_then(Value::as_bool),
@@ -586,6 +587,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                     "active_wake_words": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 simultaneously active wake word IDs." },
                     "custom_wake_phrases": { "type": "array", "items": { "type": "string" }, "description": "Up to 4 zero-training text wake phrases in any language (EN/HE/RU/etc.)." },
                     "wake_sensitivity": { "type": "string", "enum": ["less", "normal", "more"], "description": "Household wake sensitivity." },
+                    "wake_chime": { "type": "boolean", "description": "Play a soft chime when hands-free wake word triggers (suppressed in Do Not Disturb and Sleep)." },
                     "screensaver_enabled": { "type": "boolean", "description": "Enable ambient photo screensaver after idle timeout." },
                     "screensaver_idle_seconds": { "type": "integer", "description": "Idle seconds before screensaver starts (0..3600)." },
                     "screensaver_slide_seconds": { "type": "integer", "description": "Seconds per photo slide (5..300)." },

@@ -2258,9 +2258,15 @@ pub(super) fn voice_provider_id_for_env(api_key_env: &str) -> Option<&'static st
 }
 
 impl QuackApplianceController {
-    /// Whether hands-free wake-word detections should play the audible `wake` cue (`false` default).
+    /// Whether hands-free wake-word detections should play the soft audible `wake` chime
+    /// (`true` by default; live-toggleable via `settings.patch { "wake_chime": bool }`).
     pub fn wake_chime(&self) -> bool {
-        self.wake_cfg.wake_chime
+        let s = self.runtime.ctx.settings.get();
+        if s.wake_chime_explicit {
+            s.wake_chime
+        } else {
+            self.wake_cfg.wake_chime
+        }
     }
 
     /// Substitutes the transport for the next real Core-triggered voice turn.

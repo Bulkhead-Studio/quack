@@ -772,6 +772,14 @@ pub struct DeviceSettings {
     /// Household wake sensitivity (`"less" | "normal" | "more"`).
     #[serde(default = "default_wake_sensitivity")]
     pub wake_sensitivity: String,
+    /// Play a soft audible chime on hands-free wake-word detection (on by default;
+    /// suppressed automatically in Do Not Disturb and Sleep Focus).
+    #[serde(default = "default_true")]
+    pub wake_chime: bool,
+    /// True once `wake_chime` was explicitly toggled via `settings.patch`, so
+    /// `[quack.wake].wake_chime` in `quack.toml` acts as the install default until overridden.
+    #[serde(default)]
+    pub wake_chime_explicit: bool,
     #[serde(default)]
     pub screensaver_enabled: bool,
     #[serde(default = "default_screensaver_idle_seconds")]
@@ -951,6 +959,8 @@ impl Default for DeviceSettings {
             active_wake_words: Vec::new(),
             custom_wake_phrases: Vec::new(),
             wake_sensitivity: default_wake_sensitivity(),
+            wake_chime: true,
+            wake_chime_explicit: false,
             screensaver_enabled: false,
             screensaver_idle_seconds: default_screensaver_idle_seconds(),
             screensaver_slide_seconds: default_screensaver_slide_seconds(),
@@ -1026,6 +1036,8 @@ pub struct SettingsPatch {
     pub custom_wake_phrases: Option<Vec<String>>,
     /// Set wake sensitivity (`"less" | "normal" | "more"`).
     pub wake_sensitivity: Option<String>,
+    /// Toggle the soft audible wake chime on hands-free wake-word detection.
+    pub wake_chime: Option<bool>,
     pub screensaver_enabled: Option<bool>,
     pub screensaver_idle_seconds: Option<u32>,
     pub screensaver_slide_seconds: Option<u32>,
@@ -1841,6 +1853,10 @@ impl SettingsStore {
                     .ok_or_else(|| format!("invalid wake_sensitivity '{sens}' (expected less, normal, or more)"))?;
                 cur.wake_sensitivity = norm.to_string();
             }
+            if let Some(v) = patch.wake_chime {
+                cur.wake_chime = v;
+                cur.wake_chime_explicit = true;
+            }
             if let Some(v) = patch.screensaver_enabled {
                 cur.screensaver_enabled = v;
             }
@@ -2013,6 +2029,15 @@ impl SettingsStore {
         }
         guard.current.active_app = trimmed.to_string();
         true
+    }
+
+    /// Seed `wake_chime` from static config (`quack.toml`) in memory when the user has not yet
+    /// explicitly toggled it via `settings.patch` (zero flash write, zero revision bump).
+    pub fn seed_wake_chime_default(&self, enabled: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        if !guard.current.wake_chime_explicit {
+            guard.current.wake_chime = enabled;
+        }
     }
 
     /// Execute `f` against the live `DeviceSettings` while holding `self.inner` so no concurrent
@@ -6740,5 +6765,55 @@ path = "take-2.wav"
             .play_pack_entry_with_options(101, single_entry, "en", "clock", true)
             .unwrap();
         assert_eq!((p_single_2.image_index, p_single_2.take_index), (0, 0));
+    }
+
+    #[test]
+    fn wake_chime_defaults_on_persists_undoes_and_respects_seed_until_explicit() {
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        assert!(store.get().wake_chime);
+        assert!(!store.get().wake_chime_explicit);
+
+        // Un-overridden setting honors static config seed without bumping revision.
+        let rev_before = store.get().revision;
+        store.seed_wake_chime_default(false);
+        assert!(!store.get().wake_chime);
+        assert_eq!(store.get().revision, rev_before);
+
+        // Explicit patch persists, marks explicit, and ignores later seed defaults.
+        let patched = store
+            .patch(SettingsPatch {
+                wake_chime: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(patched.wake_chime);
+        assert!(patched.wake_chime_explicit);
+        store.seed_wake_chime_default(false);
+        assert!(store.get().wake_chime);
+
+        // Reloading from disk preserves explicit toggle.
+        let reloaded = SettingsStore::open(dir.path()).unwrap();
+        assert!(reloaded.get().wake_chime);
+        assert!(reloaded.get().wake_chime_explicit);
+
+        // Toggling OFF then undoing restores ON.
+        reloaded
+            .patch(SettingsPatch {
+                wake_chime: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!reloaded.get().wake_chime);
+        let undone = reloaded.undo().unwrap();
+        assert!(undone.wake_chime);
+
+        // Legacy settings.json without wake_chime deserializes to wake_chime = true.
+        let mut legacy = serde_json::to_value(DeviceSettings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("wake_chime");
+        legacy.as_object_mut().unwrap().remove("wake_chime_explicit");
+        let parsed: DeviceSettings = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.wake_chime);
+        assert!(!parsed.wake_chime_explicit);
     }
 }

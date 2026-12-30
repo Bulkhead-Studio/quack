@@ -229,9 +229,9 @@ pub struct QuackWakeCfg {
     pub active: Vec<String>,
     /// Default wake sensitivity: `"less"` | `"normal"` | `"more"`.
     pub sensitivity: String,
-    /// Play an audible wake chime on hands-free wake-word detection (`false` by default for
-    /// Nest-Hub-style silent visual top-bar wake with zero cold-AEC3 overlap on continuous speech).
-    #[serde(default)]
+    /// Play a soft audible chime on hands-free wake-word detection (`true` by default;
+    /// suppressed automatically in Do Not Disturb and Sleep Focus, and toggleable at runtime
+    /// in device and iOS companion settings).
     pub wake_chime: bool,
     /// Optional per-model declarative sources/overrides (`[[quack.wake.models]]`).
     pub models: Vec<QuackWakeModelCfg>,
@@ -243,7 +243,7 @@ impl Default for QuackWakeCfg {
             max_active: wakeword::MAX_ACTIVE_WAKE_WORDS,
             active: Vec::new(),
             sensitivity: "normal".into(),
-            wake_chime: false,
+            wake_chime: true,
             models: Vec::new(),
         }
     }
@@ -2008,5 +2008,33 @@ enabled = false
             "relative provider token_file must resolve against config dir: {}",
             eff[1].token_file
         );
+    }
+
+    #[test]
+    fn wake_chime_defaults_true_even_when_wake_section_omits_it() {
+        let d = tempfile::tempdir().unwrap();
+        let state_dir = d.path().join("state");
+        let p_default = write(
+            d.path(),
+            &format!(
+                "version = 1\n[paths]\nstate_dir = \"{}\"\n[quack.wake]\nsensitivity = \"more\"\n",
+                state_dir.display()
+            ),
+        );
+        let (cfg_default, _) = load(Some(&p_default), false).unwrap();
+        assert!(
+            cfg_default.quack.wake.wake_chime,
+            "omitted [quack.wake].wake_chime must default to true"
+        );
+
+        let p_off = write(
+            d.path(),
+            &format!(
+                "version = 1\n[paths]\nstate_dir = \"{}\"\n[quack.wake]\nwake_chime = false\n",
+                state_dir.display()
+            ),
+        );
+        let (cfg_off, _) = load(Some(&p_off), false).unwrap();
+        assert!(!cfg_off.quack.wake.wake_chime);
     }
 }

@@ -1463,6 +1463,7 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
         active_count: 3,
         max_active: 4,
         sensitivity: "normal".into(),
+        wake_chime: true,
         toast: String::new(),
     });
     w.set_wake_enroll(&WakeEnrollView::default());
@@ -1483,6 +1484,7 @@ fn render_wake_words(w: &impl Screen, out_dir: &Path, portrait: bool) {
         active_count: 0,
         max_active: 4,
         sensitivity: "normal".into(),
+        wake_chime: true,
         toast: String::new(),
     });
     w.set_wake_enroll(&WakeEnrollView::default());

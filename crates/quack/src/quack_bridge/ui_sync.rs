@@ -107,6 +107,7 @@ impl QuackApplianceController {
             active_count: active_wakes.len() as i32,
             max_active: max_wake as i32,
             sensitivity: self.wake_sensitivity_level().as_str().to_string(),
+            wake_chime: self.wake_chime(),
             toast: self.active_wake_toast(),
         });
 

@@ -644,6 +644,7 @@ final class FlockCoordinator {
         if case .bool(let v) = args["presence_wave_gestures"] { current.settings.settings.presenceWaveGestures = v }
         if case .bool(let v) = args["morning_weather_enabled"] { current.settings.settings.morningWeatherEnabled = v }
         if case .string(let v) = args["wake_sensitivity"] { current.settings.settings.wakeSensitivity = v }
+        if case .bool(let v) = args["wake_chime"] { current.settings.settings.wakeChime = v }
         if case .string(let lang) = args["add_spoken_language"],
            !current.settings.settings.locale.spokenLanguages.contains(lang) {
             current.settings.settings.locale.spokenLanguages.append(lang)

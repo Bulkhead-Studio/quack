@@ -236,6 +236,7 @@ impl QuackUiDriver {
                 "presence_ultrasonic_pet_pause": s.presence_ultrasonic_pet_pause,
                 "presence_empty_sleep_secs": s.presence_empty_sleep_secs,
                 "morning_weather_enabled": s.morning_weather_enabled,
+                "wake_chime": s.wake_chime,
             }),
         );
         self.invoke_qa_restore(

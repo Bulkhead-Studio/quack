@@ -239,10 +239,29 @@ struct APIClientTests {
         let state = try await client.fetchState(baseURL: baseURL, bearerToken: testTok)
         #expect(state.unit.name == "Kitchen")
         #expect(state.settings.settings.revision == 14)
+        #expect(state.settings.settings.wakeChime == true)
         #expect(state.settings.settings.resolvedPalette == .citrus)
         #expect(state.screensaver.albums.count == 1)
         #expect(state.screensaver.albums[0].companionSlug == "fam")
         #expect(state.isOwner == true)
+    }
+
+    @Test("DeviceSettingsSnapshot decodes wake_chime and defaults to true when omitted")
+    func deviceSettingsWakeChimeDecoding() throws {
+        let omitted = try JSONDecoder().decode(DeviceSettingsSnapshot.self, from: Data("{}".utf8))
+        #expect(omitted.wakeChime == true)
+
+        let off = try JSONDecoder().decode(
+            DeviceSettingsSnapshot.self,
+            from: Data(#"{"wake_chime": false}"#.utf8)
+        )
+        #expect(off.wakeChime == false)
+
+        let on = try JSONDecoder().decode(
+            DeviceSettingsSnapshot.self,
+            from: Data(#"{"wake_chime": true}"#.utf8)
+        )
+        #expect(on.wakeChime == true)
     }
 
     @Test("Music rows offer account linking only when the provider supports it")
