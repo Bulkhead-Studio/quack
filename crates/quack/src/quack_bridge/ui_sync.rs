@@ -38,6 +38,7 @@ impl QuackApplianceController {
         let focus = settings.focus_mode;
 
         screen.set_ha_configured(ha_configured);
+        screen.set_cameras_available(ctx.cameras.lock().unwrap().has_cameras());
         screen.set_clock_face(ui_clock_face);
         screen.set_accent_preset(settings.accent.as_str());
         screen.set_palette(settings.accent.palette_id());

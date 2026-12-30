@@ -602,6 +602,7 @@ struct WallRequest {
 }
 
 const THUMBNAIL_REFRESH: Duration = Duration::from_secs(30);
+const THUMBNAIL_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 
 pub struct CameraWallFeed {
     request: tokio::sync::watch::Sender<Option<WallRequest>>,
@@ -636,6 +637,8 @@ impl CameraWallFeed {
             let mut current: Option<WallRequest> = None;
             let mut frames = BTreeMap::new();
             let thumbs: Arc<Mutex<BTreeMap<String, (Instant, SharedPixelBuffer<Rgba8Pixel>)>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
+            let thumb_attempts: Arc<Mutex<BTreeMap<String, Instant>>> =
                 Arc::new(Mutex::new(BTreeMap::new()));
             let thumb_inflight: Arc<Mutex<std::collections::BTreeSet<String>>> =
                 Arc::new(Mutex::new(std::collections::BTreeSet::new()));
@@ -693,7 +696,8 @@ impl CameraWallFeed {
                         }
                     }).collect();
 
-                    // Spawn off-UI-thread thumbnail fetches for picker choices (at most 1 per camera per 30 s).
+                    // Spawn off-UI-thread thumbnail fetches for picker choices (at most 1 per camera per 30 s,
+                    // with a 15 s retry cooldown on failure so offline endpoints never spin the worker).
                     for cam in state.cameras() {
                         if cam.source == CameraSourceKind::LocalDevice && !request.local_allowed {
                             continue;
@@ -706,7 +710,19 @@ impl CameraWallFeed {
                         if fresh {
                             continue;
                         }
+                        let cooling_down = thumb_attempts
+                            .lock()
+                            .unwrap()
+                            .get(&cam.id)
+                            .is_some_and(|ts| ts.elapsed() < THUMBNAIL_RETRY_BACKOFF);
+                        if cooling_down {
+                            continue;
+                        }
                         if thumb_inflight.lock().unwrap().insert(cam.id.clone()) {
+                            thumb_attempts
+                                .lock()
+                                .unwrap()
+                                .insert(cam.id.clone(), Instant::now());
                             let cam_clone = cam.clone();
                             let agg = thumb_agg.clone();
                             let thumbs_ref = Arc::clone(&thumbs);
@@ -1313,10 +1329,18 @@ fn run_tile(
         let resolved_transport = if backend == VideoBackend::Snapshot {
             None
         } else if let Some(agg) = aggregator {
-            runtime
-                .block_on(agg.resolve_stream_for(&config.descriptor, config.layout))
-                .ok()
-                .flatten()
+            match runtime.block_on(agg.resolve_stream_for(&config.descriptor, config.layout)) {
+                Ok(transport) => transport,
+                Err(err) => {
+                    log::warn!(
+                        event = "camera_stream_resolve_failed",
+                        camera_id = config.descriptor.id.as_str(),
+                        error = err.to_string().as_str();
+                        "camera stream resolution failed"
+                    );
+                    None
+                }
+            }
         } else {
             config
                 .descriptor
@@ -1351,7 +1375,15 @@ fn run_tile(
             }
         }
 
-        let at = Instant::now() + backoff.next_delay();
+        let delay = backoff.next_delay();
+        let at = Instant::now() + delay;
+        log::info!(
+            event = "camera_tile_offline",
+            camera_id = config.descriptor.id.as_str(),
+            live_ms = live_for.as_millis() as u64,
+            retry_secs = delay.as_secs();
+            "camera tile offline; scheduling retry"
+        );
         {
             let mut view = shared.view.lock().unwrap();
             view.status = CameraStatus::Offline;
@@ -1434,8 +1466,18 @@ fn receive_video(
         None
     };
     let path = dir.as_ref().map(SocketDir::socket).unwrap_or_default();
-    let Ok((mut process, pcm)) = spawn_receiver(config, transport, effective_backend, &path) else {
-        return Duration::ZERO;
+    let (mut process, pcm) = match spawn_receiver(config, transport, effective_backend, &path) {
+        Ok(spawned) => spawned,
+        Err(err) => {
+            log::warn!(
+                event = "camera_receiver_spawn_failed",
+                camera_id = config.descriptor.id.as_str(),
+                transport = transport.kind_str(),
+                error_kind = format!("{:?}", err.kind()).as_str();
+                "camera receiver failed to spawn"
+            );
+            return Duration::ZERO;
+        }
     };
 
     let stdout = process.0.stdout.take();
@@ -1468,7 +1510,16 @@ fn receive_video(
             && matches!(process.0.try_wait(), Ok(None))
         {
             last_live = shared.view.lock().unwrap().last_live.or(last_live);
-            first_live = first_live.or(last_live);
+            if first_live.is_none() && last_live.is_some() {
+                first_live = last_live;
+                log::info!(
+                    event = "camera_tile_live",
+                    camera_id = config.descriptor.id.as_str(),
+                    transport = transport.kind_str(),
+                    first_frame_ms = start.elapsed().as_millis() as u64;
+                    "camera tile receiving live video"
+                );
+            }
             if last_live.unwrap_or(start).elapsed() >= FRAME_TIMEOUT {
                 break;
             }

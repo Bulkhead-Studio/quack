@@ -1383,7 +1383,7 @@ tokio::task_local! {
 
 pub(crate) fn definition() -> ToolDefinition {
     ToolDefinition::new("memory")
-        .with_description("Call if asked: plays/variety=room; personal=approval; writes: summary_he+evidence")
+        .with_description("If asked: plays/variety=room; personal=approval; write=summary_he+evidence")
         .with_parameters(json!({"type":"object","required":["action"],"properties":{
             "action":{"type":"string","enum":["plays","remove_play","variety","recent","search","favorites","save","correct","forget"]},
             "shared":{"type":"boolean"},"terms":{"type":"array","items":{"type":"string"}},

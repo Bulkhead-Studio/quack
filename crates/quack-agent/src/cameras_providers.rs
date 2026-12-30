@@ -36,6 +36,7 @@ pub const DEFAULT_CAMERA_REFRESH_SECONDS: u64 = 120;
 pub const MAX_DISCOVERY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(4);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(8);
 const STALE_CACHE_FAILURE_LIMIT: u32 = 3;
 const HA_AREA_ERROR_BACKOFF: Duration = Duration::from_secs(60);
 const HA_HLS_TTL: Duration = Duration::from_secs(240);
@@ -242,6 +243,8 @@ pub enum CameraSourceConfig {
         cameras: Vec<CameraDescriptor>,
         #[serde(default)]
         snapshot_auth_header_env: Option<String>,
+        #[serde(default)]
+        tls_pin_sha256: Option<String>,
     },
     /// Native Home Assistant `camera.*` auto-discovery reusing Quack's existing HA OAuth.
     HomeAssistant {
@@ -280,6 +283,8 @@ pub enum CameraSourceConfig {
         rtsp_port: u16,
         #[serde(default)]
         auth_header_env: Option<String>,
+        #[serde(default)]
+        tls_pin_sha256: Option<String>,
     },
     /// Open vendor-neutral Quack Camera Plugin v1 HTTP+JSON bridge (Scrypted, Frigate, Protect…).
     HttpPlugin {
@@ -295,6 +300,8 @@ pub enum CameraSourceConfig {
         auth_header_env: Option<String>,
         #[serde(default)]
         auth_scheme: Option<String>,
+        #[serde(default)]
+        tls_pin_sha256: Option<String>,
     },
 }
 
@@ -477,6 +484,7 @@ impl CamerasConfig {
                 label: Some("Direct".into()),
                 cameras,
                 snapshot_auth_header_env: None,
+                tls_pin_sha256: None,
             });
         }
         cfg
@@ -530,6 +538,7 @@ impl CamerasConfig {
                 base_url: go2rtc.base_url.clone(),
                 rtsp_port: go2rtc.rtsp_port,
                 auth_header_env: None,
+                tls_pin_sha256: None,
             });
         }
         if ha_attached
@@ -649,8 +658,16 @@ async fn get_bytes_limited(
     req: reqwest::RequestBuilder,
     limit: usize,
 ) -> Result<Vec<u8>, CameraError> {
+    get_bytes_limited_timeout(req, limit, PROVIDER_TIMEOUT).await
+}
+
+async fn get_bytes_limited_timeout(
+    req: reqwest::RequestBuilder,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, CameraError> {
     let mut response = req
-        .timeout(PROVIDER_TIMEOUT)
+        .timeout(timeout)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -672,6 +689,19 @@ fn new_http_client() -> Client {
         .timeout(PROVIDER_TIMEOUT)
         .build()
         .unwrap_or_else(|_| Client::new())
+}
+
+fn build_http_client(tls_pin_sha256: Option<&str>) -> Result<Client, CameraError> {
+    ensure_rustls_crypto_provider();
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(SNAPSHOT_TIMEOUT);
+    if let Some(pin) = tls_pin_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let tls_cfg =
+            crate::home_keel::build_pinned_tls_config(pin).map_err(|_| CameraError::InvalidUrl)?;
+        builder = builder.tls_backend_preconfigured(tls_cfg);
+    }
+    builder.build().map_err(|_| CameraError::InvalidUrl)
 }
 
 fn url_is_loopback(url: &Url) -> bool {
@@ -797,7 +827,7 @@ pub struct ManualRtspProvider {
     priority: u16,
     cameras: Vec<CameraDescriptor>,
     snapshot_auth_header_env: Option<String>,
-    client: Client,
+    client: Option<Client>,
 }
 
 impl ManualRtspProvider {
@@ -814,8 +844,18 @@ impl ManualRtspProvider {
             priority,
             cameras,
             snapshot_auth_header_env,
-            client: new_http_client(),
+            client: Some(new_http_client()),
         }
+    }
+
+    pub fn with_tls_pin(mut self, tls_pin_sha256: Option<String>) -> Self {
+        if tls_pin_sha256
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            self.client = build_http_client(tls_pin_sha256.as_deref()).ok();
+        }
+        self
     }
 }
 
@@ -907,13 +947,14 @@ impl CameraProvider for ManualRtspProvider {
             .filter(|u| !u.trim().is_empty())
             .ok_or(CameraError::Discovery)?;
         let url = parse_http_url(template)?;
-        let mut req = self.client.get(url);
+        let client = self.client.as_ref().ok_or(CameraError::InvalidUrl)?;
+        let mut req = client.get(url);
         if let Some((hdr, val)) =
             build_auth_header(self.snapshot_auth_header_env.as_deref(), None)?
         {
             req = req.header(hdr, val);
         }
-        get_bytes_limited(req, MAX_SNAPSHOT_BYTES).await
+        get_bytes_limited_timeout(req, MAX_SNAPSHOT_BYTES, SNAPSHOT_TIMEOUT).await
     }
 }
 
@@ -928,7 +969,7 @@ pub struct Go2RtcProvider {
     base_url: String,
     rtsp_port: u16,
     auth_header_env: Option<String>,
-    client: Client,
+    client: Option<Client>,
     cached: RwLock<HashMap<String, ProviderCamera>>,
 }
 
@@ -948,9 +989,19 @@ impl Go2RtcProvider {
             base_url: base_url.into(),
             rtsp_port,
             auth_header_env,
-            client: new_http_client(),
+            client: Some(new_http_client()),
             cached: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn with_tls_pin(mut self, tls_pin_sha256: Option<String>) -> Self {
+        if tls_pin_sha256
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            self.client = build_http_client(tls_pin_sha256.as_deref()).ok();
+        }
+        self
     }
 }
 
@@ -977,7 +1028,8 @@ impl CameraProvider for Go2RtcProvider {
         let endpoint = base
             .join("/api/streams")
             .map_err(|_| CameraError::InvalidUrl)?;
-        let mut req = self.client.get(endpoint);
+        let client = self.client.as_ref().ok_or(CameraError::InvalidUrl)?;
+        let mut req = client.get(endpoint);
         if let Some((hdr, val)) = build_auth_header(self.auth_header_env.as_deref(), None)? {
             req = req.header(hdr, val);
         }
@@ -1054,11 +1106,12 @@ impl CameraProvider for Go2RtcProvider {
             .join("/api/frame.jpeg")
             .map_err(|_| CameraError::InvalidUrl)?;
         endpoint.query_pairs_mut().append_pair("src", external_id);
-        let mut req = self.client.get(endpoint);
+        let client = self.client.as_ref().ok_or(CameraError::InvalidUrl)?;
+        let mut req = client.get(endpoint);
         if let Some((hdr, val)) = build_auth_header(self.auth_header_env.as_deref(), None)? {
             req = req.header(hdr, val);
         }
-        get_bytes_limited(req, MAX_SNAPSHOT_BYTES).await
+        get_bytes_limited_timeout(req, MAX_SNAPSHOT_BYTES, SNAPSHOT_TIMEOUT).await
     }
 }
 
@@ -1570,7 +1623,7 @@ pub struct HttpPluginProvider {
     base_url: String,
     auth_header_env: Option<String>,
     auth_scheme: Option<String>,
-    client: Client,
+    client: Option<Client>,
     cached: RwLock<HashMap<String, ProviderCamera>>,
 }
 
@@ -1592,9 +1645,19 @@ impl HttpPluginProvider {
             base_url: base_url.into(),
             auth_header_env,
             auth_scheme,
-            client: new_http_client(),
+            client: Some(new_http_client()),
             cached: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn with_tls_pin(mut self, tls_pin_sha256: Option<String>) -> Self {
+        if tls_pin_sha256
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            self.client = build_http_client(tls_pin_sha256.as_deref()).ok();
+        }
+        self
     }
 
     fn endpoint(&self, suffix: &str) -> Result<Url, CameraError> {
@@ -1636,7 +1699,8 @@ impl CameraProvider for HttpPluginProvider {
 
     async fn discover(&self) -> Result<Vec<ProviderCamera>, CameraError> {
         let url = self.endpoint("v1/cameras")?;
-        let req = self.apply_auth(self.client.get(url))?;
+        let client = self.client.as_ref().ok_or(CameraError::InvalidUrl)?;
+        let req = self.apply_auth(client.get(url))?;
         let body = get_bytes_limited(req, MAX_DISCOVERY_BYTES).await?;
         let parsed: PluginCamerasResponse =
             serde_json::from_slice(&body).map_err(|_| CameraError::Discovery)?;
@@ -1733,8 +1797,9 @@ impl CameraProvider for HttpPluginProvider {
             return Err(CameraError::InvalidId);
         }
         let url = self.endpoint(&format!("v1/cameras/{external_id}/stream"))?;
+        let client = self.client.as_ref().ok_or(CameraError::InvalidUrl)?;
         let req = self.apply_auth(
-            self.client
+            client
                 .post(url)
                 .json(&json!({ "quality": quality })),
         )?;
@@ -1784,20 +1849,22 @@ impl CameraProvider for HttpPluginProvider {
             if !is_safe_plugin_http_target(&url, url_is_loopback(&base)) {
                 return Err(CameraError::InvalidUrl);
             }
-            let builder = self.client.get(url.clone());
+            let client = self.client.as_ref().ok_or(CameraError::InvalidUrl)?;
+            let builder = client.get(url.clone());
             let req = if same_http_origin(&url, &base) {
                 self.apply_auth(builder)?
             } else {
                 builder
             };
-            return get_bytes_limited(req, MAX_SNAPSHOT_BYTES).await;
+            return get_bytes_limited_timeout(req, MAX_SNAPSHOT_BYTES, SNAPSHOT_TIMEOUT).await;
         }
         if external_id.is_empty() || external_id.contains('/') || external_id.contains("..") {
             return Err(CameraError::InvalidId);
         }
         let url = self.endpoint(&format!("v1/cameras/{external_id}/snapshot"))?;
-        let req = self.apply_auth(self.client.get(url))?;
-        get_bytes_limited(req, MAX_SNAPSHOT_BYTES).await
+        let client = self.client.as_ref().ok_or(CameraError::InvalidUrl)?;
+        let req = self.apply_auth(client.get(url))?;
+        get_bytes_limited_timeout(req, MAX_SNAPSHOT_BYTES, SNAPSHOT_TIMEOUT).await
     }
 }
 
@@ -2262,15 +2329,19 @@ impl CameraAggregator {
                     label,
                     cameras,
                     snapshot_auth_header_env,
+                    tls_pin_sha256,
                     ..
                 } => {
-                    providers.push(Arc::new(ManualRtspProvider::new(
-                        id,
-                        label,
-                        priority,
-                        cameras,
-                        snapshot_auth_header_env,
-                    )));
+                    providers.push(Arc::new(
+                        ManualRtspProvider::new(
+                            id,
+                            label,
+                            priority,
+                            cameras,
+                            snapshot_auth_header_env,
+                        )
+                        .with_tls_pin(tls_pin_sha256),
+                    ));
                 }
                 CameraSourceConfig::Go2Rtc {
                     id,
@@ -2279,16 +2350,20 @@ impl CameraAggregator {
                     base_url,
                     rtsp_port,
                     auth_header_env,
+                    tls_pin_sha256,
                     ..
                 } => {
-                    providers.push(Arc::new(Go2RtcProvider::new(
-                        id,
-                        label,
-                        priority,
-                        base_url,
-                        rtsp_port,
-                        auth_header_env,
-                    )));
+                    providers.push(Arc::new(
+                        Go2RtcProvider::new(
+                            id,
+                            label,
+                            priority,
+                            base_url,
+                            rtsp_port,
+                            auth_header_env,
+                        )
+                        .with_tls_pin(tls_pin_sha256),
+                    ));
                 }
                 CameraSourceConfig::HomeAssistant {
                     id,
@@ -2322,16 +2397,20 @@ impl CameraAggregator {
                     base_url,
                     auth_header_env,
                     auth_scheme,
+                    tls_pin_sha256,
                     ..
                 } => {
-                    providers.push(Arc::new(HttpPluginProvider::new(
-                        id,
-                        label,
-                        priority,
-                        base_url,
-                        auth_header_env,
-                        auth_scheme,
-                    )));
+                    providers.push(Arc::new(
+                        HttpPluginProvider::new(
+                            id,
+                            label,
+                            priority,
+                            base_url,
+                            auth_header_env,
+                            auth_scheme,
+                        )
+                        .with_tls_pin(tls_pin_sha256),
+                    ));
                 }
             }
         }
@@ -2517,7 +2596,7 @@ impl CameraAggregator {
                 candidates.push((fb.provider_id.as_str(), fb.external_id.as_str()));
             }
         }
-        for (pid, ext) in candidates {
+        for &(pid, ext) in &candidates {
             if let Some(provider) = self.provider(pid)
                 && let Ok(bytes) = provider.fetch_snapshot(ext).await
                 && !bytes.is_empty()
@@ -2525,7 +2604,9 @@ impl CameraAggregator {
                 return Ok(bytes);
             }
         }
-        if let Some(url) = cam.snapshot_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        if candidates.is_empty()
+            && let Some(url) = cam.snapshot_url.as_deref().filter(|u| !u.trim().is_empty())
+        {
             return fetch_snapshot(url).await;
         }
         Err(CameraError::Discovery)
@@ -3309,5 +3390,108 @@ mod tests {
 
         snap_srv.await.unwrap();
         plugin_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_rtsp_provider_expands_env_stream_secrets_sends_snapshot_bearer_and_fails_closed_on_bad_tls_pin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_bearer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_bearer_srv = Arc::clone(&saw_bearer);
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: bearer snap-secret-token-test"))
+            {
+                saw_bearer_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let body = b"\xff\xd8\xffTESTJPEG";
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+        });
+
+        let stream_env = "QUACK_TEST_CAM_STREAM_PATH_991";
+        let snap_env = "QUACK_TEST_CAM_SNAP_TOKEN_991";
+        unsafe {
+            std::env::set_var(stream_env, "0123456789abcdef");
+            std::env::set_var(snap_env, "snap-secret-token-test");
+        }
+
+        let toml_cfg = format!(
+            r#"
+            [cameras]
+            constant_monitor = true
+
+            [[cameras.sources]]
+            id = "lan_nvr"
+            type = "rtsp"
+            label = "NVR"
+            priority = 100
+            snapshot_auth_header_env = "{snap_env}"
+            tls_pin_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+            [[cameras.sources.cameras]]
+            id = "nursery"
+            name = "Nursery"
+            room = "Nursery"
+            aliases = ["baby", "crib"]
+            main_url = "rtsp://192.0.2.10:8554/${{{stream_env}}}?prebuffer=0"
+            snapshot_url = "http://{addr}/endpoint/snapshot/86/frame.jpg"
+            has_audio = true
+            always_on = true
+        "#
+        );
+        #[derive(Deserialize)]
+        struct Wrapper {
+            cameras: CamerasConfig,
+        }
+        let parsed: Wrapper = toml::from_str(&toml_cfg).unwrap();
+        let agg = CameraAggregator::from_config(&parsed.cameras, None, None);
+        let (cams, health) = agg.refresh_all().await;
+        assert_eq!(cams.len(), 1);
+        assert_eq!(cams[0].id, "nursery");
+        assert!(health[0].healthy);
+
+        // Stream resolves with env placeholder expanded and query preserved.
+        let transport = agg
+            .resolve_stream_for(&cams[0], CameraLayout::OneUp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transport.kind_str(), "rtsp");
+        assert!(!format!("{transport:?}").contains("0123456789abcdef"));
+
+        // Snapshot sends Authorization: Bearer <token>.
+        let snap = agg.fetch_snapshot_for(&cams[0]).await.unwrap();
+        assert!(snap.starts_with(b"\xff\xd8\xff"));
+        assert!(saw_bearer.load(std::sync::atomic::Ordering::SeqCst));
+        server.await.unwrap();
+
+        // Malformed tls_pin_sha256 must fail closed (never silently fall back to unpinned client).
+        let bad_provider = ManualRtspProvider::new(
+            "bad-pin",
+            None,
+            100,
+            vec![cams[0].clone()],
+            Some(snap_env.into()),
+        )
+        .with_tls_pin(Some("not-a-valid-pin".into()));
+        assert_eq!(
+            bad_provider.fetch_snapshot("nursery").await,
+            Err(CameraError::InvalidUrl)
+        );
+
+        unsafe {
+            std::env::remove_var(stream_env);
+            std::env::remove_var(snap_env);
+        }
     }
 }

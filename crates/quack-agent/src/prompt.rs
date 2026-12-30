@@ -1235,7 +1235,7 @@ impl PromptAssembler {
         if let Some(ref cams) = snapshot.active_cameras
             && !cams.trim().is_empty()
         {
-            out.push_str(&format!("- active_cameras: {}\n", sanitize_text(cams, 160)));
+            out.push_str(&format!("- active_cameras: {}\n", sanitize_text(cams, 240)));
         }
         if let Some(ref wx) = snapshot.weather_summary
             && !wx.trim().is_empty()

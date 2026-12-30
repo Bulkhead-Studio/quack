@@ -294,3 +294,85 @@ fn games_launcher_tile_opens_play_library_in_landscape_and_portrait() {
         }
     }
 }
+
+#[test]
+fn cameras_launcher_tile_visibility_and_open_in_landscape_and_portrait() {
+    let _guard = SLINT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    init_no_event_loop();
+    for (width, height) in [(1280, 800), (800, 1280)] {
+        // Hidden when no cameras are configured.
+        let hidden = screen_with_back_route();
+        hidden.window().set_size(PhysicalSize::new(width, height));
+        hidden.set_page("home".into());
+        hidden.set_apps_layout("grid".into());
+        hidden.set_ha_configured(true);
+        hidden.set_cameras_available(false);
+        hidden.show().unwrap();
+        for _ in 0..25 {
+            tick(16);
+            let _ = hidden.get_orient_settle_progress();
+        }
+        tap_element(
+            &hidden,
+            ElementHandle::find_by_accessible_label(&hidden, "Apps")
+                .next()
+                .expect("Apps dock button"),
+        );
+        assert_eq!(hidden.get_page(), "apps");
+        settle(&hidden, "QuackAppsLauncher");
+        assert!(
+            ElementHandle::find_by_accessible_label(&hidden, "Cameras")
+                .next()
+                .is_none(),
+            "Cameras tile must stay hidden when cameras_available=false ({width}x{height})"
+        );
+
+        // Visible and launchable when cameras are configured.
+        let screen = screen_with_back_route();
+        let opened = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let opened_cb = Rc::clone(&opened);
+        let weak = screen.as_weak();
+        screen.on_app_opened(move |app| {
+            opened_cb.borrow_mut().push(app.to_string());
+            if app == "cameras"
+                && let Some(w) = weak.upgrade()
+            {
+                w.set_page("cameras".into());
+            }
+        });
+        screen.window().set_size(PhysicalSize::new(width, height));
+        screen.set_page("home".into());
+        screen.set_apps_layout("grid".into());
+        screen.set_ha_configured(true);
+        screen.set_cameras_available(true);
+        screen.show().unwrap();
+        for _ in 0..25 {
+            tick(16);
+            let _ = screen.get_orient_settle_progress();
+        }
+        tap_element(
+            &screen,
+            ElementHandle::find_by_accessible_label(&screen, "Apps")
+                .next()
+                .expect("Apps dock button"),
+        );
+        assert_eq!(screen.get_page(), "apps");
+        settle(&screen, "QuackAppsLauncher");
+        tap_element(
+            &screen,
+            ElementHandle::find_by_accessible_label(&screen, "Cameras")
+                .next()
+                .unwrap_or_else(|| panic!("missing launcher tile Cameras ({width}x{height})")),
+        );
+        assert_eq!(
+            opened.borrow().as_slice(),
+            &["cameras"],
+            "tapping Cameras tile must emit app_opened(\"cameras\") ({width}x{height})"
+        );
+        assert_eq!(screen.get_page(), "cameras");
+        settle(&screen, "QuackCamerasApp");
+        let mounted = items(&screen, "QuackCamerasApp");
+        assert_eq!(mounted.len(), 1, "QuackCamerasApp must mount cleanly ({width}x{height})");
+        assert!(mounted[0].is_visible(), "QuackCamerasApp must be visible ({width}x{height})");
+    }
+}

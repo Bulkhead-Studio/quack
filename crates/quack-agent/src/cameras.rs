@@ -25,12 +25,15 @@ pub use crate::cameras_providers::{
 };
 
 pub const MAX_CAMERA_SLOTS: usize = 4;
-pub const TOOL_NAMES: [&str; 9] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "cameras.list",
     "cameras.open",
     "cameras.show",
     "cameras.set_layout",
+    "cameras.select_slot",
     "cameras.set_audio",
+    "cameras.back",
+    "cameras.set_constant_monitor",
     "cameras.close",
     "cameras.save_preset",
     "cameras.delete_preset",
@@ -626,24 +629,67 @@ impl CamerasState {
         if query.is_empty() {
             return Err(CameraError::NotFound);
         }
-        let mut best = (0, None, false);
-        for camera in self.cameras() {
-            let score = [&camera.id, &camera.name]
-                .into_iter()
-                .chain(&camera.aliases)
-                .map(|label| match_score(&query, &normalize(label)))
-                .max()
-                .unwrap_or(0);
-            if score > best.0 {
-                best = (score, Some(camera), false);
-            } else if score > 0 && score == best.0 {
-                best.2 = true;
+        let match_query = |q: &str| {
+            let mut best = (0, None, false);
+            for camera in self.cameras() {
+                let score = [&camera.id, &camera.name]
+                    .into_iter()
+                    .chain(camera.room.iter())
+                    .chain(&camera.aliases)
+                    .map(|label| match_score(q, &normalize(label)))
+                    .max()
+                    .unwrap_or(0);
+                if score > best.0 {
+                    best = (score, Some(camera), false);
+                } else if score > 0 && score == best.0 {
+                    best.2 = true;
+                }
+            }
+            best
+        };
+        let best = match_query(&query);
+        if best.0 > 0 {
+            return if best.2 {
+                Err(CameraError::Ambiguous)
+            } else {
+                best.1.ok_or(CameraError::NotFound)
+            };
+        }
+        let stripped: String = query
+            .split_whitespace()
+            .filter(|w| {
+                !matches!(
+                    *w,
+                    "camera"
+                        | "cameras"
+                        | "cam"
+                        | "cams"
+                        | "the"
+                        | "my"
+                        | "view"
+                        | "feed"
+                        | "stream"
+                        | "מצלמה"
+                        | "מצלמת"
+                        | "המצלמה"
+                        | "של"
+                        | "את"
+                        | "камера"
+                        | "камеру"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !stripped.is_empty() && stripped != query {
+            let fallback = match_query(&stripped);
+            if fallback.2 {
+                return Err(CameraError::Ambiguous);
+            }
+            if let Some(cam) = fallback.1 {
+                return Ok(cam);
             }
         }
-        if best.2 {
-            return Err(CameraError::Ambiguous);
-        }
-        best.1.ok_or(CameraError::NotFound)
+        Err(CameraError::NotFound)
     }
 
     pub fn open(
@@ -654,6 +700,14 @@ impl CamerasState {
     ) -> Result<(), CameraError> {
         if !self.has_cameras() {
             return Err(CameraError::NoCameras);
+        }
+        if let Some([single]) = cameras
+            && layout.is_none()
+            && audio.is_none()
+            && self.resolve(single).is_err()
+            && self.resolve_preset(single).is_ok()
+        {
+            return self.open_preset(single);
         }
         let mut selection = self.selection.clone();
         if let Some(cameras) = cameras {
@@ -728,7 +782,7 @@ impl CamerasState {
 
     pub fn set_layout(&mut self, layout: CameraLayout) -> Result<(), CameraError> {
         if !self.open {
-            return Err(CameraError::NotVisible);
+            return self.open(None, Some(layout), None);
         }
         let mut selection = self
             .previous_grid
@@ -766,14 +820,55 @@ impl CamerasState {
         name: Option<&str>,
         mode: CameraAudioMode,
     ) -> Result<(), CameraError> {
-        if mode == CameraAudioMode::MuteAll {
+        if mode == CameraAudioMode::MuteAll || (mode == CameraAudioMode::Mute && name.is_none()) {
             self.unmuted.clear();
             return Ok(());
         }
-        let camera = self.resolve(name.ok_or(CameraError::NotFound)?)?;
         if !self.open {
             return Err(CameraError::NotVisible);
         }
+        let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+            let active_ids: Vec<String> = self
+                .active_slots()
+                .map(|cam| cam.id.clone())
+                .collect();
+            if active_ids.is_empty() {
+                return Err(CameraError::NotVisible);
+            }
+            if active_ids.len() == 1 {
+                let id = active_ids[0].clone();
+                let cam = self.camera(&id).ok_or(CameraError::NotFound)?;
+                self.check_audio(cam, &self.selection)?;
+                match mode {
+                    CameraAudioMode::Solo => self.unmuted = BTreeSet::from([id]),
+                    CameraAudioMode::Unmute => {
+                        self.unmuted.insert(id);
+                    }
+                    CameraAudioMode::Mute => {
+                        self.unmuted.remove(&id);
+                    }
+                    CameraAudioMode::MuteAll => unreachable!(),
+                }
+                return Ok(());
+            }
+            return match mode {
+                CameraAudioMode::Unmute => {
+                    let audible: BTreeSet<String> = self
+                        .active_slots()
+                        .filter(|cam| cam.has_audio)
+                        .map(|cam| cam.id.clone())
+                        .collect();
+                    if audible.is_empty() {
+                        return Err(CameraError::NoAudio);
+                    }
+                    self.unmuted.extend(audible);
+                    Ok(())
+                }
+                CameraAudioMode::Solo => Err(CameraError::Ambiguous),
+                CameraAudioMode::Mute | CameraAudioMode::MuteAll => unreachable!(),
+            };
+        };
+        let camera = self.resolve(name)?;
         self.check_audio(camera, &self.selection)?;
         let id = camera.id.clone();
         match mode {
@@ -852,6 +947,56 @@ impl CamerasState {
             return Err(CameraError::NoAudio);
         }
         Ok(())
+    }
+
+    /// Compact zero-URL, zero-credential summary for `# Live Device State` in the voice prompt.
+    pub fn prompt_summary_line(&self) -> Option<String> {
+        if !self.has_cameras() {
+            return None;
+        }
+        let configured: Vec<String> = self
+            .cameras()
+            .take(8)
+            .map(|c| match c.room.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                Some(room) if !room.eq_ignore_ascii_case(&c.name) => {
+                    format!("{} ({room})", c.name)
+                }
+                _ => c.name.clone(),
+            })
+            .collect();
+        let presets: Vec<&str> = self.presets.iter().take(4).map(|p| p.name.as_str()).collect();
+        let preset_part = if presets.is_empty() {
+            String::new()
+        } else {
+            format!("; presets=[{}]", presets.join(", "))
+        };
+        if !self.open {
+            return Some(format!(
+                "configured=[{}]{preset_part}",
+                configured.join(", ")
+            ));
+        }
+        let slots: Vec<String> = self
+            .active_slots()
+            .enumerate()
+            .map(|(idx, cam)| {
+                let audio = if !cam.has_audio {
+                    "no_audio"
+                } else if self.is_unmuted(&cam.id) {
+                    "unmuted"
+                } else {
+                    "muted"
+                };
+                format!("{}:{}({audio})", idx + 1, cam.name)
+            })
+            .collect();
+        let monitor = if self.constant_monitor { "on" } else { "off" };
+        Some(format!(
+            "open layout={} slots=[{}] stay_on={monitor}; configured=[{}]{preset_part}",
+            self.layout().slots(),
+            slots.join(", "),
+            configured.join(", ")
+        ))
     }
 
     /// Public status for voice and MCP. Stream URLs and aliases stay in the local registry.
@@ -1154,7 +1299,20 @@ struct OpenArgs {
     cameras: Option<Vec<String>>,
     layout: Option<CameraLayout>,
     audio: Option<Vec<String>>,
+    #[serde(default)]
+    audio_all: Option<bool>,
     preset: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SelectSlotArgs {
+    slot: usize,
+    camera: String,
+}
+
+#[derive(Deserialize)]
+struct ConstantMonitorArgs {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -1197,20 +1355,42 @@ pub fn handle_tool(state: &mut CamerasState, name: &str, args: Value) -> Result<
         "cameras.list" | "cameras.refresh" => Ok(()),
         "cameras.open" => {
             let args: OpenArgs = decode(args)?;
-            if let Some(preset) = args.preset.as_deref() {
+            let opened = if let Some(preset) = args.preset.as_deref() {
                 state.open_preset(preset)
             } else {
                 state.open(args.cameras.as_deref(), args.layout, args.audio.as_deref())
-            }
+            };
+            opened.and_then(|()| match args.audio_all {
+                Some(true) => state.set_audio(None, CameraAudioMode::Unmute),
+                Some(false) => state.set_audio(None, CameraAudioMode::MuteAll),
+                None => Ok(()),
+            })
         }
         "cameras.show" => {
             let args: ShowArgs = decode(args)?;
             state.show(&args.camera, args.audio)
         }
         "cameras.set_layout" => state.set_layout(decode::<LayoutArgs>(args)?.layout),
+        "cameras.select_slot" => {
+            let args: SelectSlotArgs = decode(args)?;
+            if args.slot == 0 || args.slot > MAX_CAMERA_SLOTS {
+                Err(CameraError::InvalidSlot)
+            } else {
+                state.select_slot(args.slot - 1, &args.camera)
+            }
+        }
         "cameras.set_audio" => {
             let args: AudioArgs = decode(args)?;
             state.set_audio(args.camera.as_deref(), args.mode)
+        }
+        "cameras.back" => {
+            state.back();
+            Ok(())
+        }
+        "cameras.set_constant_monitor" => {
+            let args: ConstantMonitorArgs = decode(args)?;
+            state.set_constant_monitor(args.enabled);
+            Ok(())
         }
         "cameras.close" => {
             state.close();
@@ -1283,7 +1463,10 @@ impl Tool for CameraTool {
             }
             "cameras.show" => "Focus a named camera in one tile, with optional audio.",
             "cameras.set_layout" => "Change the camera wall to 1, 2, 3 or 4 tiles.",
+            "cameras.select_slot" => "Assign a named camera to tile slot 1–4 on the open wall.",
             "cameras.set_audio" => "Solo, unmute or mute a camera, or mute all camera audio.",
+            "cameras.back" => "Return from focused single camera to the previous multi-tile grid, or close the wall.",
+            "cameras.set_constant_monitor" => "Keep the screen awake on the camera wall (true) or allow auto-dim (false).",
             "cameras.close" => "Close the camera wall and stop its streams.",
             "cameras.save_preset" => {
                 "Save a named favorite camera wall preset (or pin the currently open wall)."
@@ -1310,11 +1493,19 @@ impl Tool for CameraTool {
                 json!(["camera"]),
             ),
             "cameras.set_layout" => (json!({"layout":layout}), json!(["layout"])),
+            "cameras.select_slot" => (
+                json!({"slot":{"type":"integer","description":"1-based tile slot: 1, 2, 3, or 4."},"camera":camera}),
+                json!(["slot", "camera"]),
+            ),
             "cameras.set_audio" => (
                 json!({
                     "camera":camera,"mode":{"type":"string","enum":["solo","unmute","mute","mute_all"]}
                 }),
                 json!(["mode"]),
+            ),
+            "cameras.set_constant_monitor" => (
+                json!({"enabled":{"type":"boolean"}}),
+                json!(["enabled"]),
             ),
             "cameras.save_preset" => (
                 json!({"name":camera,"cameras":cameras,"layout":layout,"audio":cameras}),
@@ -1551,5 +1742,125 @@ mod tests {
         )
         .unwrap();
         assert!(after_del["presets"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn voice_controls_cover_multi_cam_audio_slot_layout_monitor_back_and_prompt_summary() {
+        let mut state = CamerasState::new(vec![
+            serde_json::from_value(json!({
+                "id": "baby",
+                "name": "Baby Camera",
+                "room": "Nursery",
+                "aliases": ["baby", "תינוק"],
+                "main_url": "rtsp://camera.example/baby",
+                "has_audio": true,
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "backyard",
+                "name": "Backyard",
+                "room": "Garden",
+                "aliases": ["tapo", "חצר"],
+                "main_url": "rtsp://camera.example/backyard",
+                "has_audio": true,
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "gym",
+                "name": "Gym Camera",
+                "room": "Gym",
+                "aliases": ["חדר כושר"],
+                "main_url": "rtsp://camera.example/gym",
+                "has_audio": true,
+            }))
+            .unwrap(),
+        ])
+        .unwrap();
+
+        // Closed summary still lists configured cameras (and never leaks URLs).
+        let closed_summary = state.prompt_summary_line().unwrap();
+        assert!(closed_summary.contains("Baby Camera (Nursery)"));
+        assert!(closed_summary.contains("Backyard (Garden)"));
+        assert!(!closed_summary.contains("rtsp"));
+
+        // Room name + filler stripping resolve naturally.
+        handle_tool(
+            &mut state,
+            "cameras.show",
+            json!({"camera": "the nursery cam", "audio": true}),
+        )
+        .unwrap();
+        assert!(state.is_open());
+        assert!(state.is_unmuted("baby"));
+
+        // Implicit mute/unmute/solo target the sole active tile when camera is omitted.
+        handle_tool(&mut state, "cameras.set_audio", json!({"mode": "mute"})).unwrap();
+        assert!(!state.is_unmuted("baby"));
+        handle_tool(&mut state, "cameras.set_audio", json!({"mode": "unmute"})).unwrap();
+        assert!(state.is_unmuted("baby"));
+
+        // Open multi-camera muted, switch tile 2, toggle constant monitor, focus & go back.
+        handle_tool(
+            &mut state,
+            "cameras.open",
+            json!({"cameras": ["baby", "backyard"], "audio_all": false}),
+        )
+        .unwrap();
+        assert_eq!(state.layout(), CameraLayout::TwoUp);
+        assert!(!state.is_unmuted("baby"));
+        assert!(!state.is_unmuted("backyard"));
+
+        handle_tool(
+            &mut state,
+            "cameras.select_slot",
+            json!({"slot": 2, "camera": "gym"}),
+        )
+        .unwrap();
+        let slots: Vec<_> = state.active_slots().map(|c| c.id.as_str()).collect();
+        assert_eq!(slots, vec!["baby", "gym"]);
+
+        // Unmute with no camera in multi-up unmutes all visible audible tiles; solo requires disambiguation.
+        handle_tool(&mut state, "cameras.set_audio", json!({"mode": "unmute"})).unwrap();
+        assert!(state.is_unmuted("baby") && state.is_unmuted("gym"));
+        assert!(handle_tool(&mut state, "cameras.set_audio", json!({"mode": "solo"})).is_err());
+        handle_tool(
+            &mut state,
+            "cameras.set_audio",
+            json!({"camera": "gym", "mode": "solo"}),
+        )
+        .unwrap();
+        assert!(!state.is_unmuted("baby") && state.is_unmuted("gym"));
+
+        // Toggle constant monitor & verify open prompt summary reflects exact state.
+        handle_tool(
+            &mut state,
+            "cameras.set_constant_monitor",
+            json!({"enabled": false}),
+        )
+        .unwrap();
+        assert!(!state.constant_monitor());
+        let open_summary = state.prompt_summary_line().unwrap();
+        assert!(open_summary.contains("open layout=2"));
+        assert!(open_summary.contains("1:Baby Camera(muted)"));
+        assert!(open_summary.contains("2:Gym Camera(unmuted)"));
+        assert!(open_summary.contains("stay_on=off"));
+
+        // Focus one camera and return to the 2-up grid via cameras.back.
+        handle_tool(
+            &mut state,
+            "cameras.show",
+            json!({"camera": "המצלמה של החצר", "audio": false}),
+        )
+        .unwrap();
+        assert_eq!(state.layout(), CameraLayout::OneUp);
+        handle_tool(&mut state, "cameras.back", json!({})).unwrap();
+        assert_eq!(state.layout(), CameraLayout::TwoUp);
+
+        // Close and reopen directly via set_layout.
+        handle_tool(&mut state, "cameras.close", json!({})).unwrap();
+        assert!(!state.is_open());
+        handle_tool(&mut state, "cameras.set_layout", json!({"layout": 3})).unwrap();
+        assert!(state.is_open());
+        assert_eq!(state.layout(), CameraLayout::ThreeUp);
     }
 }

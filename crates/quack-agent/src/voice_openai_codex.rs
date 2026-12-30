@@ -768,7 +768,7 @@ pub(crate) fn enrich_realtime_tool_description(name: &str, raw: Option<&str>) ->
         "music" => "Play, pause, resume, skip, seek, restart (seek position 0), stop, transfer, or discover music.".to_string(),
         "youtube" => "Play, search, pause, resume, seek, close, toggle audio-only/captions, or control YouTube videos.".to_string(),
         "device_control" => "Adjust speaker volume, screen brightness, Focus/sleep mode, spoken languages, status, undo, or request restart.".to_string(),
-        "cameras" => "Show, open, mute, unmute, or close home security camera live tiles.".to_string(),
+        "cameras" => "Show, open (single/multi-camera/preset), switch layout or tile slot, mute, unmute, solo audio, toggle constant view/auto-dim, list, go back, refresh, or close home security camera live tiles.".to_string(),
         "photos" => "Show, hide, navigate, or change mode of personal household photo albums (never generic images).".to_string(),
         "app_open" => "Open a specific Quack UI app screen when explicitly requested (never as a fallback for music or home_control).".to_string(),
         "web_search" => "Search the live web for current facts, news, scores, or world knowledge.".to_string(),

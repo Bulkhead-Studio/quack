@@ -223,6 +223,15 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         .clamp(1, 64) as usize;
                     let diag = c.traces.snapshot(limit);
                     let (requested, radio) = c.music.queue_counts();
+                    let cameras_diag = {
+                        let cams = c.cameras.lock().unwrap();
+                        json!({
+                            "count": cams.cameras().count(),
+                            "open": cams.is_open(),
+                            "layout": cams.layout(),
+                            "sources": cams.sources_health(),
+                        })
+                    };
                     Ok(json!({
                         "diagnostics": diag,
                         "music_queue": {"requested": requested, "radio": radio},
@@ -231,6 +240,7 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                         "session": c.sessions.status(),
                         "api_usage": c.api_usage.summary(),
                         "youtube_lounge": c.youtube.lounge_public_status(),
+                        "cameras": cameras_diag,
                     }))
                 }
             },

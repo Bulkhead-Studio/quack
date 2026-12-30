@@ -96,7 +96,7 @@ impl ServerCertVerifier for PinnedLeafCertVerifier {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General(
-                "Keel LAN TLS certificate SHA-256 pin mismatch".into(),
+                "LAN TLS certificate SHA-256 pin mismatch".into(),
             ))
         }
     }
@@ -122,6 +122,18 @@ impl ServerCertVerifier for PinnedLeafCertVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algs.supported_schemes()
     }
+}
+
+/// Build a `rustls::ClientConfig` enforcing exact leaf-certificate SHA-256 pinning (ADR-056).
+pub(crate) fn build_pinned_tls_config(pin_sha256: &str) -> Result<ClientConfig, String> {
+    let verifier = Arc::new(PinnedLeafCertVerifier::new(pin_sha256)?);
+    let crypto = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(ClientConfig::builder_with_provider(crypto)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("init pinned rustls protocol versions: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
 }
 
 fn keel_ssrf_policy(allow_loopback: bool) -> SsrfPolicy {
@@ -251,14 +263,7 @@ pub fn build_keel_checked_client(
                 "Keel https:// requires tls_pin_sha256 (ADR-056 leaf SHA-256 certificate pin)"
                     .to_string()
             })?;
-        let verifier = Arc::new(PinnedLeafCertVerifier::new(pin)?);
-        let crypto = Arc::new(rustls::crypto::ring::default_provider());
-        let tls_cfg = ClientConfig::builder_with_provider(crypto)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("init pinned rustls protocol versions: {e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+        let tls_cfg = build_pinned_tls_config(pin)?;
         builder = builder.tls_backend_preconfigured(tls_cfg);
     } else if let Some(pin) = tls_pin_sha256.map(str::trim).filter(|s| !s.is_empty()) {
         // Still validate pin syntax if supplied alongside loopback HTTP.

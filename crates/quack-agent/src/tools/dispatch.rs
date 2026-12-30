@@ -622,12 +622,42 @@ impl QuackRuntime {
                         .record_screen_moment("clock", "Closed YouTube");
                 }
             }
-            "cameras.open" => {
-                let cams = self.ctx.cameras.lock().unwrap();
-                if cams.is_open() {
+            "cameras.open"
+            | "cameras.show"
+            | "cameras.set_layout"
+            | "cameras.select_slot"
+            | "cameras.set_audio"
+            | "cameras.back"
+            | "cameras.set_constant_monitor" => {
+                let summary = {
+                    let cams = self.ctx.cameras.lock().unwrap();
+                    if cams.is_open() {
+                        let slots: Vec<String> = cams
+                            .active_slots()
+                            .map(|c| {
+                                if cams.is_unmuted(&c.id) {
+                                    format!("{} (unmuted)", c.name)
+                                } else {
+                                    c.name.clone()
+                                }
+                            })
+                            .collect();
+                        Some(format!("Camera Wall: {}", slots.join(", ")))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(label) = summary {
+                    // Dismiss any foreground overlays (Photo Frame, Sounds, Canvas) so voice-opened
+                    // cameras appear immediately on screen.
+                    let _ = self.ctx.canvas.close();
+                    let _ = self.ctx.sounds.close();
+                    let _ = self.ctx.screensaver.stop();
+                    self.ctx.events.record_screen_moment("cameras", label);
+                } else {
                     self.ctx
                         .events
-                        .record_screen_moment("cameras", "Opened Camera Wall");
+                        .record_screen_moment("clock", "Closed Camera Wall");
                 }
             }
             "cameras.close" => {

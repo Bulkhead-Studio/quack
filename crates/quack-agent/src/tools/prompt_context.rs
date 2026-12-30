@@ -485,7 +485,7 @@ impl QuackRuntime {
             active_music: screen.music,
             active_youtube: screen.youtube,
             active_youtube_chapters,
-            active_cameras: (screen.foreground == "cameras").then(|| "Camera Wall open".into()),
+            active_cameras: self.ctx.cameras.lock().unwrap().prompt_summary_line(),
             weather_summary: screen.weather,
             active_ambient: screen.ambient,
             recent_timeline,

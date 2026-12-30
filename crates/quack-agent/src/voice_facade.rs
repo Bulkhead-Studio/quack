@@ -98,7 +98,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("sounds")
-            .with_description("Sounds.")
+            .with_description("Sounds")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -117,7 +117,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.music_configured() {
         defs.push(
             ToolDefinition::new("music")
-                .with_description("Music; restart=seek(0), not prev.")
+                .with_description("Music; restart=seek(0)")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -138,7 +138,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.youtube_configured() {
         defs.push(
             ToolDefinition::new("youtube")
-                .with_description("YT.")
+                .with_description("YT")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -155,13 +155,15 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("cameras")
-            .with_description("Cams.")
+            .with_description("Cams")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["show", "open", "mute", "unmute", "close"] },
+                    "action": { "type": "string", "enum": ["show", "open", "slot", "mute", "unmute", "solo", "stay_on", "auto_dim", "list", "back", "refresh", "close"] },
                     "camera": { "type": "string" },
-                    "layout": { "type": "integer", "description": "1-4" }
+                    "layout": { "type": "integer" },
+                    "slot": { "type": "integer" },
+                    "audio": { "type": "boolean" }
                 },
                 "required": ["action"]
             })),
@@ -169,7 +171,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("photos")
-            .with_description("Personal photo library; no generic.")
+            .with_description("Personal photo library; no generic")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -184,7 +186,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.home_configured() {
         defs.push(
             ToolDefinition::new("home_control")
-                .with_description("Home.")
+                .with_description("Home")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -204,7 +206,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("timer")
-            .with_description("Timers.")
+            .with_description("Timer")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -224,7 +226,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("device_control")
-            .with_description("Device; restart=touch.")
+            .with_description("Device; restart=ui")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -234,7 +236,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                         "type": "string",
                         "enum": ["off", "do_not_disturb", "sleep", "percent", "min", "max", "up", "down", "mute", "unmute", "status"]
                     },
-                    "value": { "type": "string", "description": "ISO-639-1" },
+                    "value": { "type": "string", "description": "ISO" },
                     "count": { "type": "integer" }
                 },
                 "required": ["action"]
@@ -243,7 +245,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("app_open")
-            .with_description("UI screen if asked; never music/home_control fallback")
+            .with_description("Screen if asked; never music/home_control fallback")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -258,7 +260,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("weather")
-            .with_description("Weather.")
+            .with_description("Wx")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -271,7 +273,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
     if runtime.web_search_configured() {
         defs.push(
             ToolDefinition::new("web_search")
-                .with_description("Web.")
+                .with_description("Web")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -285,25 +287,25 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("media_stop")
-            .with_description("Stop.")
+            .with_description("Stop")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("clock_now")
-            .with_description("Time.")
+            .with_description("Time")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("calendar_next")
-            .with_description("Calendar.")
+            .with_description("Cal")
             .with_parameters(json!({ "type": "object", "properties": {} })),
     );
 
     defs.push(
         ToolDefinition::new("jobs")
-            .with_description("Jobs.")
+            .with_description("Jobs")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -316,7 +318,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("canvas_show")
-            .with_description("Canvas.")
+            .with_description("Canvas")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -334,7 +336,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("screen_act")
-            .with_description("Act on [e1..e16] or close.")
+            .with_description("Act [e1..e16]")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -349,7 +351,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("family")
-            .with_description("Family.")
+            .with_description("Family")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -371,7 +373,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
 
     defs.push(
         ToolDefinition::new("conversation_end")
-            .with_description("End: done/not_addressed (alone on noise).")
+            .with_description("End (alone on noise)")
             .with_parameters(json!({
                 "type": "object",
                 "properties": {
@@ -693,30 +695,120 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             let obj = as_object_clean(args)?;
             let action = require_action(&obj, "cameras")?;
             let camera = non_empty_str(&obj, "camera");
+            let mut cameras_arr: Option<Vec<String>> = obj
+                .get("cameras")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            if cameras_arr.is_none()
+                && let Some(cam_str) = camera
+            {
+                let parts: Vec<String> = cam_str
+                    .split([',', '+'])
+                    .flat_map(|seg| seg.split(" and "))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if parts.len() > 1 {
+                    cameras_arr = Some(parts);
+                }
+            }
             let layout = obj.get("layout").and_then(parse_i64_value);
+            let slot = obj.get("slot").and_then(parse_i64_value);
+            let audio_bool = obj.get("audio").and_then(Value::as_bool);
+            let audio_list: Option<Vec<String>> = obj
+                .get("audio")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect::<Vec<_>>()
+                });
+            let preset = non_empty_str(&obj, "preset");
             match action.as_str() {
                 "show" => {
-                    if let Some(cam) = camera {
-                        Ok(("cameras.show".into(), json!({ "camera": cam })))
-                    } else {
+                    if let Some(cams) = cameras_arr.as_ref().filter(|v| v.len() > 1) {
                         let mut out = Map::new();
+                        out.insert("cameras".into(), json!(cams));
                         if let Some(l) = layout {
                             out.insert("layout".into(), json!(l));
+                        }
+                        if let Some(list) = audio_list {
+                            out.insert("audio".into(), json!(list));
+                        } else if let Some(a) = audio_bool {
+                            out.insert("audio_all".into(), json!(a));
+                        }
+                        Ok(("cameras.open".into(), Value::Object(out)))
+                    } else if let Some(cam) = camera.or_else(|| {
+                        cameras_arr
+                            .as_ref()
+                            .and_then(|v| v.first().map(String::as_str))
+                    }) {
+                        let mut out = Map::new();
+                        out.insert("camera".into(), json!(cam));
+                        if let Some(a) = audio_bool {
+                            out.insert("audio".into(), json!(a));
+                        }
+                        Ok(("cameras.show".into(), Value::Object(out)))
+                    } else {
+                        let mut out = Map::new();
+                        if let Some(p) = preset {
+                            out.insert("preset".into(), json!(p));
+                        }
+                        if let Some(l) = layout {
+                            out.insert("layout".into(), json!(l));
+                        }
+                        if let Some(list) = audio_list {
+                            out.insert("audio".into(), json!(list));
+                        } else if let Some(a) = audio_bool {
+                            out.insert("audio_all".into(), json!(a));
                         }
                         Ok(("cameras.open".into(), Value::Object(out)))
                     }
                 }
                 "open" => {
                     let mut out = Map::new();
+                    if let Some(p) = preset {
+                        out.insert("preset".into(), json!(p));
+                    }
                     if let Some(l) = layout {
                         out.insert("layout".into(), json!(l));
                     }
-                    if let Some(cam) = camera {
+                    if let Some(cams) = cameras_arr {
+                        out.insert("cameras".into(), json!(cams));
+                    } else if let Some(cam) = camera {
                         out.insert("cameras".into(), json!([cam]));
+                    }
+                    if let Some(list) = audio_list {
+                        out.insert("audio".into(), json!(list));
+                    } else if let Some(a) = audio_bool {
+                        out.insert("audio_all".into(), json!(a));
                     }
                     Ok(("cameras.open".into(), Value::Object(out)))
                 }
-                "mute" => {
+                "layout" | "set_layout" => {
+                    let l = layout
+                        .ok_or_else(|| "cameras layout requires layout (1-4)".to_string())?;
+                    Ok(("cameras.set_layout".into(), json!({ "layout": l })))
+                }
+                "slot" | "select_slot" => {
+                    let s = slot
+                        .ok_or_else(|| "cameras slot requires slot (1-4)".to_string())?;
+                    let cam = camera
+                        .ok_or_else(|| "cameras slot requires camera".to_string())?;
+                    Ok(("cameras.select_slot".into(), json!({ "slot": s, "camera": cam })))
+                }
+                "mute" | "mute_all" => {
                     if let Some(cam) = camera {
                         Ok((
                             "cameras.set_audio".into(),
@@ -726,7 +818,7 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                         Ok(("cameras.set_audio".into(), json!({ "mode": "mute_all" })))
                     }
                 }
-                "unmute" => {
+                "unmute" | "unmute_all" => {
                     let mut out = Map::new();
                     if let Some(cam) = camera {
                         out.insert("camera".into(), json!(cam));
@@ -734,6 +826,36 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
                     out.insert("mode".into(), json!("unmute"));
                     Ok(("cameras.set_audio".into(), Value::Object(out)))
                 }
+                "solo" => {
+                    let mut out = Map::new();
+                    if let Some(cam) = camera {
+                        out.insert("camera".into(), json!(cam));
+                    }
+                    out.insert("mode".into(), json!("solo"));
+                    Ok(("cameras.set_audio".into(), Value::Object(out)))
+                }
+                "stay_on" | "constant_on" => Ok((
+                    "cameras.set_constant_monitor".into(),
+                    json!({ "enabled": true }),
+                )),
+                "auto_dim" | "constant_off" => Ok((
+                    "cameras.set_constant_monitor".into(),
+                    json!({ "enabled": false }),
+                )),
+                "monitor" | "constant_monitor" => {
+                    let enabled = obj
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .or(audio_bool)
+                        .unwrap_or(true);
+                    Ok((
+                        "cameras.set_constant_monitor".into(),
+                        json!({ "enabled": enabled }),
+                    ))
+                }
+                "list" => Ok(("cameras.list".into(), json!({}))),
+                "back" => Ok(("cameras.back".into(), json!({}))),
+                "refresh" => Ok(("cameras.refresh".into(), json!({}))),
                 "close" => Ok(("cameras.close".into(), json!({}))),
                 other => Err(format!("unsupported cameras action '{other}'")),
             }
@@ -1590,11 +1712,20 @@ mod tests {
             ("youtube", json!({ "action": "pause" }), "youtube.control"),
             ("youtube", json!({ "action": "resume" }), "youtube.control"),
             ("youtube", json!({ "action": "close" }), "youtube.control"),
+            ("cameras", json!({ "action": "list" }), "cameras.list"),
             ("cameras", json!({ "action": "open", "layout": 2 }), "cameras.open"),
-            ("cameras", json!({ "action": "show", "camera": "porch" }), "cameras.show"),
+            ("cameras", json!({ "action": "layout", "layout": 1 }), "cameras.set_layout"),
+            ("cameras", json!({ "action": "show", "camera": "porch", "audio": true }), "cameras.show"),
+            ("cameras", json!({ "action": "slot", "slot": 1, "camera": "porch" }), "cameras.select_slot"),
+            ("cameras", json!({ "action": "unmute" }), "cameras.set_audio"),
+            ("cameras", json!({ "action": "solo", "camera": "porch" }), "cameras.set_audio"),
             ("cameras", json!({ "action": "unmute", "camera": "porch" }), "cameras.set_audio"),
             ("cameras", json!({ "action": "mute", "camera": "porch" }), "cameras.set_audio"),
             ("cameras", json!({ "action": "mute" }), "cameras.set_audio"),
+            ("cameras", json!({ "action": "auto_dim" }), "cameras.set_constant_monitor"),
+            ("cameras", json!({ "action": "stay_on" }), "cameras.set_constant_monitor"),
+            ("cameras", json!({ "action": "refresh" }), "cameras.refresh"),
+            ("cameras", json!({ "action": "back" }), "cameras.back"),
             ("cameras", json!({ "action": "close" }), "cameras.close"),
             ("photos", json!({ "action": "show", "album": "land", "mode": "memories" }), "photos"),
             ("photos", json!({ "action": "next" }), "photos"),
