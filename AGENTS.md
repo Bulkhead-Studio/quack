@@ -29,3 +29,4 @@ quackctl traces --last 10 --json && quackctl health --since 24h --json    # insp
 - Ship regression tests for behavior changes and inspect Landscape (`1280×800`) + Portrait (`800×1280`) visual output for UI edits.
 - Treat observability as part of done: ship zero-PII `log::kv` events (`event="..."`), `TurnTrace`/`device.diagnostics` telemetry, and `tools/quack-eval.py` scorecards with behavior changes, and load [`.agents/skills/quack-diagnostics/SKILL.md`](.agents/skills/quack-diagnostics/SKILL.md) whenever diagnosing voice, wake, audio, or Sound Pack issues.
 - Keep commits English-only with zero private data (`ha.example`, `192.0.2.x` only); never merge/rebase upstream `m0s4ik/home-companion`.
+- **Git:** Work directly on `main` with linear commits (no feature branches, worktrees, or PRs); run the fast gate before pushing.
