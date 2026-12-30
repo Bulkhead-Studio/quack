@@ -843,6 +843,9 @@ pub(crate) const SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES: usize = 8;
 /// Primary inactivity period before returning a non-home page with NO active media playing
 /// (e.g. paused YouTube, YouTube browse, Sounds, Weather, Settings) back to `home`.
 pub const DEFAULT_IDLE_RETURN_TO_HOME_SECS: u64 = 45;
+/// Inactivity period before returning the live Cameras wall back to `home` (and stopping its
+/// RTSP streams) so monitoring stays up uninterrupted without streaming indefinitely overnight.
+pub const DEFAULT_CAMERAS_IDLE_RETURN_TO_HOME_SECS: u64 = 90 * 60;
 /// Secondary inactivity period on `home` (with NO active media playing) before transitioning
 /// `home` -> `full_screen_clock` (waking back on presence, touch, or voice).
 pub const DEFAULT_HOME_TO_FULL_SCREEN_CLOCK_SECS: u64 = 90;
@@ -906,6 +909,7 @@ pub enum IdleWakeSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdlePolicy {
     pub return_to_home: Duration,
+    pub cameras_return_to_home: Duration,
     pub home_to_full_screen_clock: Duration,
 }
 
@@ -913,6 +917,7 @@ impl Default for IdlePolicy {
     fn default() -> Self {
         Self {
             return_to_home: Duration::from_secs(DEFAULT_IDLE_RETURN_TO_HOME_SECS),
+            cameras_return_to_home: Duration::from_secs(DEFAULT_CAMERAS_IDLE_RETURN_TO_HOME_SECS),
             home_to_full_screen_clock: Duration::from_secs(DEFAULT_HOME_TO_FULL_SCREEN_CLOCK_SECS),
         }
     }
@@ -954,6 +959,10 @@ pub(crate) fn is_home_app(app: &str) -> bool {
         app.trim().to_ascii_lowercase().as_str(),
         "" | "clock" | "home_clock"
     )
+}
+
+pub(crate) fn is_cameras_app(app: &str) -> bool {
+    matches!(app.trim().to_ascii_lowercase().as_str(), "cameras" | "camera")
 }
 
 /// Deterministic unified idle return-to-home / return-to-media / full-screen-clock state machine.
@@ -1023,6 +1032,28 @@ impl IdleReturnStateMachine {
             if self.state == IdleScreenState::FullScreenClock {
                 self.state = IdleScreenState::Home;
                 return IdleTransition::WakeFromFullScreenClock;
+            }
+            return IdleTransition::None;
+        }
+
+        // Live Cameras monitoring stays up for `cameras_return_to_home` (default 90 minutes)
+        // instead of the 45 s generic idle timeout, and background music never yanks the screen
+        // away from an active camera view.
+        if is_cameras_app(&obs.active_app) {
+            self.was_transient_active = false;
+            if self.last_observed_app != obs.active_app {
+                self.last_observed_app = obs.active_app.clone();
+                self.idle_since = Some(now);
+            }
+            self.state = IdleScreenState::ActiveApp;
+            self.home_since = None;
+            let since = *self.idle_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.policy.cameras_return_to_home {
+                self.state = IdleScreenState::Home;
+                self.idle_since = None;
+                self.home_since = Some(now);
+                self.last_observed_app = "clock".into();
+                return IdleTransition::ReturnToHome;
             }
             return IdleTransition::None;
         }
@@ -2510,13 +2541,19 @@ impl Core {
     /// machine at timestamp `now` and apply any resulting `active_app` / hook transitions.
     pub fn step_idle_state_at(&mut self, now: Instant) -> IdleTransition {
         let settings = self.quack.runtime().ctx.settings.get();
-        let photo_screensaver_active = settings.active_app == "photos";
+        let cameras_open = self.quack.runtime().ctx.cameras.lock().unwrap().is_open();
+        let active_app = if cameras_open {
+            "cameras".to_string()
+        } else {
+            settings.active_app
+        };
+        let photo_screensaver_active = !cameras_open && active_app == "photos";
         let overlay_active = self.phase == Phase::Error
             || self.airplay_mirror_session.is_some()
             || self.quack.runtime().ctx.canvas.is_active()
-            || (settings.active_app == "sounds" && self.quack.runtime().ctx.sounds.active().is_some());
+            || (active_app == "sounds" && self.quack.runtime().ctx.sounds.active().is_some());
         let obs = IdleObservation {
-            active_app: settings.active_app,
+            active_app,
             voice_active: self.phase.in_conversation()
                 || self.quack_voice.is_some()
                 || self.phase == Phase::Ringing,
@@ -2533,11 +2570,20 @@ impl Core {
         match tr {
             IdleTransition::None => return,
             IdleTransition::ReturnToHome => {
+                let was_cameras = {
+                    let mut cams = self.quack.runtime().ctx.cameras.lock().unwrap();
+                    let open = cams.is_open();
+                    if open {
+                        cams.close();
+                    }
+                    open
+                };
                 let _ = self.quack.runtime().ctx.settings.set_active_app("clock");
                 self.ui(UiCommand::ClockStandby(false));
                 self.quack.mark_ui_dirty();
                 log::info!(
-                    event = "core_idle_return_home";
+                    event = "core_idle_return_home",
+                    was_cameras = was_cameras;
                     "Idle with no active media playing: returning screen to home"
                 );
             }
@@ -10356,6 +10402,7 @@ mod tests {
         let policy = IdlePolicy {
             return_to_home: Duration::from_secs(45),
             home_to_full_screen_clock: Duration::from_secs(90),
+            ..IdlePolicy::default()
         };
         let t0 = Instant::now();
 
@@ -10681,6 +10728,7 @@ mod tests {
         core.set_idle_policy(IdlePolicy {
             return_to_home: Duration::from_secs(10),
             home_to_full_screen_clock: Duration::from_secs(20),
+            ..IdlePolicy::default()
         });
         let seen = Arc::new(Mutex::new(Vec::<(IdleScreenState, IdleTransition)>::new()));
         let seen_cb = Arc::clone(&seen);
@@ -10778,6 +10826,7 @@ mod tests {
         core.set_idle_policy(IdlePolicy {
             return_to_home: Duration::from_secs(10),
             home_to_full_screen_clock: Duration::from_secs(20),
+            ..IdlePolicy::default()
         });
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -10854,6 +10903,7 @@ mod tests {
         core.set_idle_policy(IdlePolicy {
             return_to_home: Duration::from_secs(10),
             home_to_full_screen_clock: Duration::from_secs(20),
+            ..IdlePolicy::default()
         });
         let _ = quack.runtime().ctx.settings.set_active_app("clock");
 
@@ -10873,6 +10923,102 @@ mod tests {
         assert_eq!(
             core.step_idle_state_at(t0 + Duration::from_secs(180)),
             IdleTransition::None
+        );
+        assert_eq!(quack.runtime().ctx.settings.get().active_app, "clock");
+    }
+
+    #[test]
+    fn cameras_idle_timeout_holds_for_90_minutes_then_closes_and_returns_home() {
+        assert_eq!(
+            IdlePolicy::default().cameras_return_to_home,
+            Duration::from_secs(90 * 60)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        runtime.cameras = vec![quack_agent::cameras::CameraDescriptor {
+            id: "nursery".into(),
+            name: "Nursery".into(),
+            aliases: vec![],
+            main_url: "rtsp://camera.example/nursery".into(),
+            sub_url: None,
+            snapshot_url: None,
+            rtsp_transport: quack_agent::cameras::RtspTransport::Tcp,
+            has_audio: true,
+            always_on: true,
+            source: quack_agent::cameras::CameraSourceKind::Manual,
+            room: Some("Nursery".into()),
+            provider_id: None,
+            external_id: None,
+            source_badge: None,
+            fallback_sources: vec![],
+        }];
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui, _commands_rx) = std::sync::mpsc::channel();
+        let mut core = Core::new(
+            CoreConfig::default(),
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // Open Cameras wall (even while background AirPlay music is playing).
+        quack
+            .runtime()
+            .ctx
+            .cameras
+            .lock()
+            .unwrap()
+            .open(None, None, None)
+            .unwrap();
+        let _ = quack.runtime().ctx.settings.set_active_app("cameras");
+        let mut np = crate::airplay::NowPlaying::default();
+        np.set_playing(true);
+        core.handle(CoreEvent::Music(crate::airplay::MusicEvent::Now(np)));
+        assert_eq!(core.active_media_view(), Some(ActiveMediaView::AirPlay));
+
+        let t0 = Instant::now();
+        // Must stay on Cameras past 45 s, 60 s, 5 min, 60 min, and 89 m 59 s.
+        for secs in [0, 45, 60, 300, 3600, 90 * 60 - 1] {
+            assert_eq!(
+                core.step_idle_state_at(t0 + Duration::from_secs(secs)),
+                IdleTransition::None,
+                "Cameras must stay open at +{secs}s"
+            );
+            assert!(
+                quack.runtime().ctx.cameras.lock().unwrap().is_open(),
+                "CamerasState must remain open at +{secs}s"
+            );
+            assert_eq!(quack.runtime().ctx.settings.get().active_app, "cameras");
+        }
+
+        // At 90 minutes unattended, returns cleanly to Home and closes Cameras streams.
+        assert_eq!(
+            core.step_idle_state_at(t0 + Duration::from_secs(90 * 60)),
+            IdleTransition::ReturnToHome
+        );
+        assert!(
+            !quack.runtime().ctx.cameras.lock().unwrap().is_open(),
+            "90-minute timeout must close CamerasState and stop streams"
         );
         assert_eq!(quack.runtime().ctx.settings.get().active_app, "clock");
     }

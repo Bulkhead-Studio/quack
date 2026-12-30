@@ -1638,6 +1638,7 @@ async fn media_playback_e2e_real_libmpv_audio_worker_seek_eof_autoplay_and_idle_
     let mut idle_sm = IdleReturnStateMachine::new(IdlePolicy {
         return_to_home: Duration::from_secs(45),
         home_to_full_screen_clock: Duration::from_secs(90),
+        ..IdlePolicy::default()
     });
     let t0 = Instant::now();
     assert_eq!(

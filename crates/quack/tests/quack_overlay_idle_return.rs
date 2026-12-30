@@ -203,6 +203,7 @@ fn stationary_clock_touch_wakes_core_and_clears_standby() {
     core.set_idle_policy(IdlePolicy {
         return_to_home: Duration::from_secs(10),
         home_to_full_screen_clock: Duration::from_secs(20),
+        ..IdlePolicy::default()
     });
     f.controller.runtime().ctx.settings.set_active_app("clock").unwrap();
     let start = Instant::now();

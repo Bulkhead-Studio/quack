@@ -40,6 +40,10 @@ impl QuackUiDriver {
                     .iter()
                     .any(|e| e.role == presence::MemberRole::Pet && e.home)
         });
+        let cameras_stay_on = {
+            let cams = self.controller.runtime.ctx.cameras.lock().unwrap();
+            cams.is_open() && cams.constant_monitor()
+        };
         PresenceContext {
             now: Instant::now(),
             sleep_focus: settings.focus_mode.is_sleep(),
@@ -47,6 +51,7 @@ impl QuackUiDriver {
             ringing: self.is_presence_ringing(phase),
             canvas_stay_on: self.controller.runtime.ctx.canvas.keeps_display_awake(),
             media_playing: self.quack_music_active
+                || cameras_stay_on
                 || self.controller.runtime.ctx.youtube.playback_state().status == YouTubeStatus::Playing,
             mic_muted: settings.muted || self.controller.is_mic_muted(),
             qa_silent,
