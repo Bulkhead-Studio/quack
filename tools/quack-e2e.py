@@ -3502,22 +3502,22 @@ def run_workflows(
                         hls_dir = Path(hls_tmp)
                         raw_path = hls_dir / "mirror.h264"
                         fps = 24
-                        segment_count = 5
-                        source = [
-                            "videotestsrc", f"num-buffers={fps * segment_count}", "pattern=smpte", "horizontal-speed=12",
-                            "!", f"video/x-raw,format=I420,width=1280,height=720,framerate={fps}/1",
-                        ]
+                        h264_segment_count = 12
+                        vp9_segment_count = 5
                         h264_hls = _build_h264_hls_fixture(
                             hls_dir,
                             width=1280,
                             height=720,
                             fps=fps,
-                            segment_count=segment_count,
+                            segment_count=h264_segment_count,
                             playlist_name="h264.m3u8",
                             seg_prefix="h264",
                             raw_path=raw_path,
                         )
-                        vp9_source = [part.replace("1280", "640").replace("720", "360") for part in source]
+                        vp9_source = [
+                            "videotestsrc", f"num-buffers={fps * vp9_segment_count}", "pattern=smpte", "horizontal-speed=12",
+                            "!", f"video/x-raw,format=I420,width=640,height=360,framerate={fps}/1",
+                        ]
                         vp9_hls = _make_vp9_hls(hls_dir, vp9_source)
                         decoder = next(
                             name for name in ("avdec_h264", "openh264dec")
@@ -3582,18 +3582,34 @@ def run_workflows(
                                         capture_video()
 
                                     if variant == "h264-hls":
-                                        def find_mirror_el(label, role="Button"):
-                                            els = client.call("qa.ui_tree")["elements"]
+                                        def find_mirror_el(label, role="Button", els=None):
+                                            if els is None:
+                                                els = client.call("qa.ui_tree")["elements"]
                                             return next(
                                                 (e for e in els if e.get("role") == role and e.get("label") == label),
                                                 None,
                                             )
 
-                                        def ensure_mirror_chrome(size):
-                                            src = find_mirror_el("QA iPhone", "Text")
-                                            if src is None or src["bounds"][1] >= size[1]:
+                                        def ensure_mirror_chrome(size, require_seek=False):
+                                            for _ in range(3):
+                                                els = client.call("qa.ui_tree")["elements"]
+                                                close_btn = find_mirror_el("Close AirPlay video", "Button", els)
+                                                probe = (
+                                                    find_mirror_el("Pause video", "Button", els)
+                                                    if require_seek
+                                                    else find_mirror_el("QA iPhone", "Text", els)
+                                                )
+                                                if (
+                                                    close_btn is not None
+                                                    and close_btn.get("opacity", 1.0) >= 0.9
+                                                    and probe is not None
+                                                    and 0.0 <= probe["bounds"][1]
+                                                    and probe["bounds"][1] + probe["bounds"][3] <= size[1]
+                                                ):
+                                                    return els
                                                 client.call("qa.act", action="tap", dispatch=dispatch,
-                                                            x=size[0] // 2, y=size[1] // 2, settle_ms=260)
+                                                            x=size[0] // 2, y=size[1] // 2, settle_ms=280)
+                                            return client.call("qa.ui_tree")["elements"]
 
                                         try:
                                             for m_orient, m_portrait, m_size in (
@@ -3607,20 +3623,17 @@ def run_workflows(
                                                 # Seekable HLS transport shows Play/Pause, Back/Forward 10s, and Video position.
                                                 client.call("qa.mirror", action="video-state", state="1002 34 180 0 180 1")
                                                 deadline_ctl = time.monotonic() + 2.5
-                                                pause_btn = None
                                                 while time.monotonic() < deadline_ctl:
-                                                    pause_btn = find_mirror_el("Pause video", "Button")
-                                                    if pause_btn is not None:
+                                                    if find_mirror_el("Pause video", "Button") is not None:
                                                         break
                                                     time.sleep(0.08)
-                                                if pause_btn is None or pause_btn["bounds"][1] >= m_size[1]:
-                                                    client.call("qa.act", action="tap", dispatch=dispatch,
-                                                                x=m_size[0] // 2, y=m_size[1] // 2, settle_ms=260)
-                                                    pause_btn = find_mirror_el("Pause video", "Button")
-                                                back_btn = find_mirror_el("Back 10 seconds", "Button")
-                                                fwd_btn = find_mirror_el("Forward 10 seconds", "Button")
-                                                seek_slider = find_mirror_el("Video position", "Slider")
-                                                seek_els = (pause_btn, back_btn, fwd_btn, seek_slider)
+                                                seek_tree = ensure_mirror_chrome(m_size, require_seek=True)
+                                                seek_els = (
+                                                    find_mirror_el("Pause video", "Button", seek_tree),
+                                                    find_mirror_el("Back 10 seconds", "Button", seek_tree),
+                                                    find_mirror_el("Forward 10 seconds", "Button", seek_tree),
+                                                    find_mirror_el("Video position", "Slider", seek_tree),
+                                                )
                                                 seek_ok = all(
                                                     el is not None
                                                     and 0.0 <= el["bounds"][1]
@@ -3636,14 +3649,14 @@ def run_workflows(
                                                     if find_mirror_el("Pause video", "Button") is None:
                                                         break
                                                     time.sleep(0.08)
-                                                ensure_mirror_chrome(m_size)
+                                                raw_tree = ensure_mirror_chrome(m_size, require_seek=False)
                                                 raw_ok = (
-                                                    find_mirror_el("Close AirPlay video", "Button") is not None
-                                                    and find_mirror_el("Pause video", "Button") is None
-                                                    and find_mirror_el("Play video", "Button") is None
-                                                    and find_mirror_el("Back 10 seconds", "Button") is None
-                                                    and find_mirror_el("Forward 10 seconds", "Button") is None
-                                                    and find_mirror_el("Video position", "Slider") is None
+                                                    find_mirror_el("Close AirPlay video", "Button", raw_tree) is not None
+                                                    and find_mirror_el("Pause video", "Button", raw_tree) is None
+                                                    and find_mirror_el("Play video", "Button", raw_tree) is None
+                                                    and find_mirror_el("Back 10 seconds", "Button", raw_tree) is None
+                                                    and find_mirror_el("Forward 10 seconds", "Button", raw_tree) is None
+                                                    and find_mirror_el("Video position", "Slider", raw_tree) is None
                                                 )
                                                 check(
                                                     f"06-airplay-mirror-controls-{m_orient}",
