@@ -716,6 +716,8 @@ pub trait Screen: Sized + 'static + webview::CasaScreen {
     fn on_talk_clicked(&self, f: impl Fn() + 'static);
     fn on_character_touched(&self, f: impl Fn() + 'static);
     fn on_stop_clicked(&self, f: impl Fn(&Self) + 'static);
+    fn set_false_wake_shown(&self, shown: bool);
+    fn get_false_wake_shown(&self) -> bool;
     fn on_false_wake_clicked(&self, f: impl Fn() + 'static);
     fn on_message_ok(&self, f: impl Fn(usize) + 'static);
     fn on_home_assistant_clicked(&self, f: impl Fn() + 'static);
@@ -2452,6 +2454,12 @@ macro_rules! impl_screen {
                         f(&screen);
                     }
                 })
+            }
+            fn set_false_wake_shown(&self, shown: bool) {
+                $m::CompanionWindow::set_false_wake_shown(self, shown)
+            }
+            fn get_false_wake_shown(&self) -> bool {
+                $m::CompanionWindow::get_false_wake_shown(self)
             }
             fn on_false_wake_clicked(&self, f: impl Fn() + 'static) {
                 $m::CompanionWindow::on_false_wake_clicked(self, f)

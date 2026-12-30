@@ -128,6 +128,7 @@ pub struct WakeVadGate {
     media_voiced_ms: u32,
     media_onset_streak_frames: u32,
     media_refresh_budget_ms: u32,
+    last_speech_prob: f32,
 }
 
 impl WakeVadGate {
@@ -147,6 +148,7 @@ impl WakeVadGate {
             media_voiced_ms: 0,
             media_onset_streak_frames: 0,
             media_refresh_budget_ms: 0,
+            last_speech_prob: 0.0,
         }
     }
 
@@ -162,6 +164,11 @@ impl WakeVadGate {
         self.media_voiced_ms = 0;
         self.media_onset_streak_frames = 0;
         self.media_refresh_budget_ms = 0;
+        self.last_speech_prob = 0.0;
+    }
+
+    pub fn last_speech_prob(&self) -> f32 {
+        self.last_speech_prob
     }
 
     pub fn is_warmed_up(&self) -> bool {
@@ -216,6 +223,7 @@ impl WakeVadGate {
         } else {
             self.vad.feed(samples)
         };
+        self.last_speech_prob = update.peak_prob;
         if self.warmup_frames_left > 0 {
             self.warmup_frames_left -= 1;
             self.speech_streak_frames = 0;
@@ -1298,6 +1306,7 @@ fn spawn_manager_generic<F: Into<WakeCaptureFrame> + Send + 'static>(
             let mut barge_in = MediaBargeInGuard::new();
             let mut wake_vad = WakeVadGate::new();
             let mut idle_ambient_floor_dbfs: Option<f32> = None;
+            let mut idle_post_agc_floor_dbfs: Option<f32> = None;
             let mut utterance_rms = UtterancePeakRms::new();
             let mut pre_agc_utterance_rms = UtterancePeakRms::new();
             let mut stream_audio_ms: Option<u64> = None;
@@ -1536,8 +1545,27 @@ fn spawn_manager_generic<F: Into<WakeCaptureFrame> + Send + 'static>(
                     {
                         let floor = wake_vad.noise_floor_dbfs();
                         idle_ambient_floor_dbfs = Some(floor);
+                        // Mirror NeuralVad's speech-probability guard (< 0.25) so quiet distant
+                        // speech or TV below the wake gate never pulls the post-AGC2 floor upward.
+                        if !open
+                            && wake_vad.last_speech_prob() < 0.25
+                            && frame.level.rms_dbfs.is_finite()
+                        {
+                            let sample_db = frame.level.rms_dbfs.clamp(-65.0, -30.0);
+                            let next_post = match idle_post_agc_floor_dbfs {
+                                Some(cur) => {
+                                    let alpha = if sample_db > cur { 0.05 } else { 0.15 };
+                                    (cur + alpha * (sample_db - cur)).clamp(-65.0, -30.0)
+                                }
+                                None => sample_db,
+                            };
+                            idle_post_agc_floor_dbfs = Some(next_post);
+                        }
                         if frame.index % 10 == 0 {
                             mic.set_ambient_noise_floor_dbfs(floor);
+                            if let Some(post_floor) = idle_post_agc_floor_dbfs {
+                                mic.set_post_agc_ambient_noise_floor_dbfs(post_floor);
+                            }
                         }
                     }
                     open
@@ -1919,6 +1947,10 @@ fn spawn_manager_generic<F: Into<WakeCaptureFrame> + Send + 'static>(
                                     pre_agc_utterance_rms.clear();
                                     stream_audio_ms = Some(0);
                                     stream_silence_ms = 0;
+                                    if pre_agc_utterance_rms_dbfs.is_finite() {
+                                        spatial_log_ctx.pre_agc_rms_dbfs =
+                                            pre_agc_utterance_rms_dbfs as f64;
+                                    }
                                     log_wake_spatial(&det, "wake", spatial_log_ctx);
                                     if core.send(CoreEvent::QuackWakeDetected(det)).is_err() {
                                         break;
@@ -3196,21 +3228,23 @@ mod tests {
             .zip(hood_r.iter())
             .map(|(&a, &b)| ((a + b) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
             .collect();
+        let mut cfg_cdr = audio::SpatialConfig::default();
+        cfg_cdr.cdr_enabled = true;
         let (det_hood, prob_hood) = eval_wake(
-            "range hood -55° MVDR+CDR (g_min=0.32)",
+            "range hood -55° MVDR+CDR opt-in (g_min=0.32)",
+            &hood_l_i16,
+            &hood_r_i16,
+            cfg_cdr,
+        );
+        let _ = eval_wake(
+            "range hood -55° default MVDR-only",
             &hood_l_i16,
             &hood_r_i16,
             audio::SpatialConfig::default(),
         );
-        let _ = eval_wake(
-            "range hood -55° MVDR-only",
-            &hood_l_i16,
-            &hood_r_i16,
-            audio::SpatialConfig::mvdr_only(),
-        );
-        let mut cfg_035 = audio::SpatialConfig::default();
+        let mut cfg_035 = cfg_cdr;
         cfg_035.cdr_g_min = 0.35;
-        let _ = eval_wake("range hood -55° MVDR+CDR (g_min=0.35)", &hood_l_i16, &hood_r_i16, cfg_035);
+        let _ = eval_wake("range hood -55° MVDR+CDR opt-in (g_min=0.35)", &hood_l_i16, &hood_r_i16, cfg_035);
         let (det_das, prob_das) = eval_wake(
             "range hood -55° DAS baseline",
             &hood_l_i16,
@@ -3219,7 +3253,7 @@ mod tests {
         );
         assert!(
             det_hood && prob_hood >= prob_das,
-            "MVDR+CDR must recover real wake detection under directional range hood and beat DAS \
+            "opt-in MVDR+CDR must recover real wake detection under directional range hood and beat DAS \
              (mvdr_cdr={prob_hood:.3} det={det_hood}, das={prob_das:.3} det={det_das})"
         );
 
@@ -3237,14 +3271,14 @@ mod tests {
             .map(|(&a, &b)| ((a + b) * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
             .collect();
         let (det_co, prob_co) = eval_wake(
-            "co-located hood -55° MVDR+CDR",
+            "co-located hood -55° default MVDR",
             &co_l_i16,
             &co_r_i16,
             audio::SpatialConfig::default(),
         );
         assert!(
             det_co,
-            "MVDR+CDR must preserve wake detection when talker stands co-located beside the -55° hood (max_prob={prob_co:.3})"
+            "default MVDR must preserve wake detection when talker stands co-located beside the -55° hood (max_prob={prob_co:.3})"
         );
     }
 
@@ -4757,6 +4791,98 @@ mod tests {
         assert!(
             reported <= pre_agc_peak + 1.0 && post_agc_peak - reported >= 10.0,
             "election RMS must reflect pre-AGC level (~{pre_agc_peak:.1} dBFS), not post-AGC boost ({post_agc_peak:.1} dBFS); got {reported:.1}"
+        );
+    }
+
+    #[test]
+    fn post_agc_floor_tracker_tracks_idle_noise_and_ignores_subthreshold_speech() {
+        let mut lcg: u64 = 0x2026_1230_9999_0001;
+        let mut next_noise = |amp: f32| -> Vec<i16> {
+            (0..audio::FRAME_SAMPLES)
+                .map(|_| {
+                    lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = (((lcg >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+                    (u * amp).round() as i16
+                })
+                .collect()
+        };
+        let speech = load_speech_fixture();
+        // Feed 1.2 s (60 frames) of idle room noise: pre-AGC ~ -56 dBFS, post-AGC ~ -42 dBFS.
+        // Then feed 0.6 s of quiet sub-threshold speech (pre-AGC ~ -52 dBFS, post-AGC ~ -32 dBFS)
+        // that produces speech_prob >= 0.25 on pre-AGC without opening WakeVadGate: post-AGC floor
+        // must remain anchored near -42 dBFS rather than drifting upward into -32 dBFS speech.
+        let (tx, rx) = mpsc::sync_channel::<WakeCaptureFrame>(160);
+        for idx in 0..60u64 {
+            let pre = next_noise(85.0); // ~ -56 dBFS
+            let post = next_noise(430.0); // ~ -42 dBFS
+            let frame = CaptureFrame {
+                level: audio::Level::of(&post),
+                samples: post.into(),
+                index: idx,
+            };
+            tx.send(WakeCaptureFrame {
+                pre_agc_level: audio::Level::of(&pre),
+                pre_agc_samples: pre.into(),
+                coherence: 0.4,
+                ..frame.into()
+            })
+            .unwrap();
+        }
+        let quiet_speech_chunks: Vec<Vec<i16>> = speech
+            .chunks_exact(audio::FRAME_SAMPLES)
+            .filter(|c| audio::Level::of(c).rms_dbfs > -30.0)
+            .take(30)
+            .map(|c| c.iter().map(|&s| (s as f32 * 0.04).round() as i16).collect())
+            .collect();
+        assert!(
+            quiet_speech_chunks.len() >= 15,
+            "speech fixture must provide >= 15 active speech frames"
+        );
+        for (i, pre_s) in quiet_speech_chunks.iter().enumerate() {
+            let post_s: Vec<i16> = pre_s.iter().map(|&s| s.saturating_mul(10)).collect();
+            let frame = CaptureFrame {
+                level: audio::Level::of(&post_s),
+                samples: post_s.into(),
+                index: 60 + i as u64,
+            };
+            tx.send(WakeCaptureFrame {
+                pre_agc_level: audio::Level::of(pre_s),
+                pre_agc_samples: pre_s.clone().into(),
+                coherence: 0.6,
+                ..frame.into()
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        let mic = Arc::new(MicControl::default());
+        mic.set(MicMode::Wake);
+        let (core_tx, _core_rx) = mpsc::channel();
+        let telemetry = Arc::new(crate::wake_telemetry::WakeTelemetry::new());
+        spawn_manager_wake_with_telemetry(
+            rx,
+            None,
+            None,
+            None,
+            Duration::from_secs(2),
+            Arc::clone(&mic),
+            core_tx,
+            None,
+            Arc::new(Mutex::new(None)),
+            telemetry,
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        let pre_floor = mic
+            .ambient_noise_floor_dbfs()
+            .expect("wake thread must publish pre-AGC ambient noise floor");
+        let post_floor = mic
+            .post_agc_ambient_noise_floor_dbfs()
+            .expect("wake thread must publish post-AGC ambient noise floor");
+        assert!(
+            post_floor > pre_floor + 8.0 && (-46.0..=-38.0).contains(&post_floor),
+            "post-AGC floor must track ~-42 dBFS idle room (not pre-AGC {pre_floor:.1} or -32 dBFS quiet speech), got {post_floor:.1} dBFS"
         );
     }
 }

@@ -1511,6 +1511,7 @@ impl<S: Screen> Ui<S> {
         }
         match cmd {
             UiCommand::View(p) => self.show(p),
+            UiCommand::FalseWakeShown(shown) => self.screen.set_false_wake_shown(shown),
             UiCommand::QuackRestartRequested => self.screen.request_quack_restart(),
             UiCommand::Dialogue { session_id, update } => {
                 let started = update == DialogueUpdate::Start;

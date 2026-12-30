@@ -2233,8 +2233,73 @@ def check_build_vm_thrash_guards(root: pathlib.Path) -> list[str]:
     return errs
 
 
+LEGACY_SLINT_DEBUG_OR_UNWIRED_IN_PROPS: frozenset[str] = frozenset({
+    "announcing",
+    "character-scale",
+    "standby-debug-t",
+})
+
+
+def _strip_slint_setter_wrappers(src: str) -> str:
+    """Remove `fn set_<prop>(...)` declarations and matching `CompanionWindow::set_<prop>`
+    self-forwarding calls inside `fn set_<prop>(...) { ... }` so a dead Slint property with
+    only a trait/macro stub in `ui/mod.rs` cannot satisfy the production call-site check,
+    while composite setters like `fn set_night(...) { ... CompanionWindow::set_night_line(...) }`
+    still count as real callers for their companion properties."""
+    def _mask_self_forward(m: re.Match[str]) -> str:
+        name = m.group(1)
+        return re.sub(rf"\bCompanionWindow::{re.escape(name)}\b", "CompanionWindow::__wrapper__", m.group(0))
+
+    out = re.sub(
+        r"\bfn\s+(set_[a-z0-9_]+)\s*\([^)]*\)\s*\{[^{}]*\}",
+        _mask_self_forward,
+        src,
+        flags=re.S,
+    )
+    out = re.sub(r"\bfn\s+set_[a-z0-9_]+\s*\(", "fn (", out)
+    return out
+
+
+def check_slint_in_properties_have_production_setters(root: pathlib.Path) -> list[str]:
+    """Every `in property` on `CompanionWindow` must have a real production Rust caller (`set_<name>`)."""
+    errs: list[str] = []
+    slint_path = root / "crates/spike-ui/ui/companion.slint"
+    if not slint_path.is_file():
+        return errs
+    slint_txt = slint_path.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"export\s+component\s+CompanionWindow\b.*", slint_txt, re.S)
+    if not m:
+        return errs
+    in_props = re.findall(r"^    in property\s+<[^>]+>\s+([a-z0-9-]+)\b", m.group(0), re.M)
+    if not in_props:
+        return errs
+    src_root = root / "crates/quack/src"
+    if not src_root.is_dir():
+        return errs
+    prod_chunks: list[str] = []
+    for rs in sorted(src_root.rglob("*.rs")):
+        rel_parts = rs.relative_to(src_root).parts
+        if "tests" in rel_parts or rs.name == "tests.rs" or rs.name.endswith("_tests.rs"):
+            continue
+        raw = rs.read_text(encoding="utf-8", errors="replace")
+        cleaned = _strip_rust_comments(_strip_rust_tests(raw))
+        prod_chunks.append(_strip_slint_setter_wrappers(cleaned))
+    all_prod = "\n".join(prod_chunks)
+    for prop in in_props:
+        if prop in LEGACY_SLINT_DEBUG_OR_UNWIRED_IN_PROPS:
+            continue
+        setter = f"set_{prop.replace('-', '_')}"
+        if not re.search(rf"\b{re.escape(setter)}\b", all_prod):
+            errs.append(
+                f"crates/spike-ui/ui/companion.slint: `in property` `{prop}` has no production setter "
+                f"`{setter}` in crates/quack/src (wire it from Core/Ui or remove the dead property)"
+            )
+    return errs
+
+
 CHECKS: list[tuple[str, Callable[[pathlib.Path], list[str]]]] = [
     ("slint_words_nonempty_defaults", check_slint_words_nonempty_defaults),
+    ("slint_in_properties_have_production_setters", check_slint_in_properties_have_production_setters),
     ("no_swallowed_invoke_sync", check_no_swallowed_invoke_sync),
     ("no_danger_accept_invalid_certs", check_no_danger_accept_invalid_certs),
     ("guarded_image_decode", check_guarded_image_decode),
@@ -3348,6 +3413,20 @@ def run_self_test() -> int:
             ),
         ),
         (
+            "slint_in_property_wired_in_production_ok",
+            check_slint_in_properties_have_production_setters,
+            lambda r: (
+                _write_file(
+                    r / "crates/spike-ui/ui/companion.slint",
+                    "export component CompanionWindow {\n    in property <bool> false-wake-shown: false;\n}\n",
+                ),
+                _write_file(
+                    r / "crates/quack/src/ui/mod.rs",
+                    "fn wire(w: &W) { w.set_false_wake_shown(true); }\n",
+                ),
+            ),
+        ),
+        (
             "video_player_monotonic_cond_wait_ok",
             check_video_player_no_realtime_cond_wait,
             lambda r: _write_file(
@@ -3711,6 +3790,39 @@ def run_self_test() -> int:
                 'def write_eval_receipt():\n    return "pass"\n',
             ),
             "write_eval_receipt must reject 'pass'",
+        ),
+        (
+            "slint_dead_in_property_set_only_in_tests",
+            check_slint_in_properties_have_production_setters,
+            lambda r: (
+                _write_file(
+                    r / "crates/spike-ui/ui/companion.slint",
+                    "export component CompanionWindow {\n    in property <bool> ghost-flag: false;\n}\n",
+                ),
+                _write_file(
+                    r / "crates/quack/src/ui/mod.rs",
+                    "fn real() {}\n#[cfg(test)]\nmod tests { fn t(w: &W) { w.set_ghost_flag(true); } }\n",
+                ),
+            ),
+            "has no production setter `set_ghost_flag`",
+        ),
+        (
+            "slint_dead_in_property_trait_and_wrapper_only",
+            check_slint_in_properties_have_production_setters,
+            lambda r: (
+                _write_file(
+                    r / "crates/spike-ui/ui/companion.slint",
+                    "export component CompanionWindow {\n    in property <bool> ghost-flag: false;\n}\n",
+                ),
+                _write_file(
+                    r / "crates/quack/src/ui/mod.rs",
+                    "pub trait Screen { fn set_ghost_flag(&self, v: bool); }\n"
+                    "macro_rules! impl_screen { ($m:ident) => { impl Screen for $m::CompanionWindow {\n"
+                    "    fn set_ghost_flag(&self, v: bool) { $m::CompanionWindow::set_ghost_flag(self, v) }\n"
+                    "} } }\n",
+                ),
+            ),
+            "has no production setter `set_ghost_flag`",
         ),
     ]:
         with tempfile.TemporaryDirectory(prefix=f"inv-neg-{name}-") as td:

@@ -2918,12 +2918,18 @@ impl VoiceSession for GrokRealtimeVoiceSession {
                                 continue;
                             }
                             Ok(true) => {
-                                batch.on_new_turn_boundary();
                                 if let Some(ref text) = transcript_text {
                                     asr.finish_transcription(text);
                                 }
-                                raw_events =
-                                    vec![VoiceEvent::InputTranscriptComplete(transcript_text)];
+                                // Same-`item_id` in-place ASR revision: emit `InputTranscriptRevised`
+                                // so downstream updates caption/heard/trace without treating this as
+                                // a second utterance (never cancels personal voice memory capture or
+                                // aborts active playback).
+                                raw_events = transcript_text
+                                    .filter(|t| !t.trim().is_empty())
+                                    .map(VoiceEvent::InputTranscriptRevised)
+                                    .into_iter()
+                                    .collect();
                             }
                             Ok(false) => {
                                 batch.on_new_turn_boundary();
@@ -7404,7 +7410,8 @@ mod tests {
         let mut saw_finals = Vec::new();
         loop {
             match next_ev(&session).await {
-                VoiceEvent::InputTranscriptComplete(Some(t)) => saw_finals.push(t),
+                VoiceEvent::InputTranscriptComplete(Some(t))
+                | VoiceEvent::InputTranscriptRevised(t) => saw_finals.push(t),
                 VoiceEvent::ToolCall { call_id, name, .. } => {
                     assert_eq!(call_id, "fc_search_1");
                     assert_eq!(name, "sounds");

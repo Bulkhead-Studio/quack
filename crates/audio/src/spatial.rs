@@ -220,7 +220,10 @@ impl Default for SpatialConfig {
         Self {
             mic_spacing_m: DEFAULT_MIC_SPACING_M,
             mvdr_enabled: true,
-            cdr_enabled: true,
+            // Disabled by default: Schwarz-Kellermann CDR attenuated coherent speech -5.7..-6.9 dB
+            // pre-AGC2 (driving AGC2 onset clipping on live displays), raised 3 m/hood WER by
+            // +4.0 pts, and increased ambient wake-gate open duty by 2x-15x. Keep opt-in for A/B.
+            cdr_enabled: false,
             cdr_g_min: 0.32,
             cdr_mu: 0.85,
             wng_min_db: -3.0,

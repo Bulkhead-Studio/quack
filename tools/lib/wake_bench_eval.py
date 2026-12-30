@@ -61,6 +61,7 @@ HELDOUT_CORPUS_PREFIXES = (
     "fleurs_he_test",
     "fleurs_ru_test",
     "librispeech_test_clean",
+    "ami_sdm_test",
     "audioset",
     "esc50",
     "musan",
@@ -1105,6 +1106,10 @@ def run_r1_selftest_controls(
         # real FAPH violation reports 'fail', zero-music-recall fails closed, 0/10h 95% CI upper != <=0.10.
         base_ok_m = {
             "faph": 0.0,
+            "faph_unique": 0.0,
+            "corpora_loaded": ["fleurs_en_test.parquet", "ami_sdm_test_0.parquet"],
+            "leakage_audit": {"trained_on_manifest_complete": True},
+            "short_burst": {"clips": 200, "false_alarms": 0, "faph": 0.0, "nm55_per_1k": 1.0, "p90_shift_vs_continuous": 0.20},
             "frr": 0.0,
             "eval_duty_pct": 1.0,
             "eval_total_cpu_pct": 2.0,
@@ -1120,7 +1125,7 @@ def run_r1_selftest_controls(
             "adapt_max_drift_l2": 0.5,
             "unseen_speakers": {"recordings": 60, "rooms": 12, "pos_total": 600, "pos_missed": 60, "frr": 0.10},
             "repo_model": True,
-            "wake_over_music_aec3": {"pos_total": 15, "pos_hits": 14, "pos_missed": 1, "frr": 0.0667},
+            "wake_over_music_aec3": {"pos_total": 15, "pos_hits": 14, "pos_missed": 1, "frr": 0.0667, "aec3_measured": True, "aec3_backend": "webrtc-aec3"},
         }
         short_gates, short_ok = evaluate_metrics_fn(
             {**base_ok_m, "neg_hours": 0.0139, "unique_audio_hours": 0.0139, "requested_neg_hours": 10.0},

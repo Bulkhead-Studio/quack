@@ -365,6 +365,9 @@ pub enum DialogueUpdate {
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     View(Phase),
+    /// Show or hide the touch "False wake" feedback key (strictly for unconfirmed WhisperWake
+    /// turns in `Listening`/`Thinking` before a first confirmed turn or follow-up).
+    FalseWakeShown(bool),
     Dialogue {
         session_id: u64,
         update: DialogueUpdate,
@@ -483,8 +486,12 @@ pub struct MicControl {
         std::sync::Mutex<Option<(Vec<wakeword::WakeSlotSpec>, wakeword::WakeSensitivityLevel)>>,
     /// Optional `"Snooze"` quick-phrase manager handed off to the wake thread.
     snooze_manager: std::sync::Mutex<Option<wakeword::WakeManager>>,
-    /// Latest ambient noise floor (dBFS bits; 0 = unset) measured by the wake-thread neural VAD.
+    /// Latest ambient noise floor (dBFS bits; 0 = unset) measured by the wake-thread neural VAD
+    /// on pre-AGC2 `wake_samples` (used for wake arbitration & pre-AGC barge-in guards).
     ambient_noise_floor_bits: AtomicU32,
+    /// Latest post-AGC2 ambient noise floor (dBFS bits; 0 = unset) measured on quiet `frame.samples`
+    /// so post-AGC2 `RoomVad` and `ListeningAudioGate::trim_wake_preroll` operate in the same domain.
+    post_agc_ambient_noise_floor_bits: AtomicU32,
     /// Measured pre-AGC peak utterance loudness (dBFS bits; 0 = unset) for the most recent wake.
     last_wake_utterance_rms_bits: AtomicU32,
     /// Pending post-turn wake feedback (confirmed turns / `not_addressed` false wakes) for
@@ -724,6 +731,18 @@ impl MicControl {
 
     pub fn ambient_noise_floor_dbfs(&self) -> Option<f32> {
         let bits = self.ambient_noise_floor_bits.load(Ordering::Acquire);
+        (bits != 0).then(|| f32::from_bits(bits))
+    }
+
+    pub fn set_post_agc_ambient_noise_floor_dbfs(&self, floor_dbfs: f32) {
+        if floor_dbfs.is_finite() {
+            self.post_agc_ambient_noise_floor_bits
+                .store(floor_dbfs.to_bits(), Ordering::Release);
+        }
+    }
+
+    pub fn post_agc_ambient_noise_floor_dbfs(&self) -> Option<f32> {
+        let bits = self.post_agc_ambient_noise_floor_bits.load(Ordering::Acquire);
         (bits != 0).then(|| f32::from_bits(bits))
     }
 
@@ -1202,6 +1221,8 @@ pub struct Core {
     idle_state_hook: Option<Arc<dyn Fn(&CoreState, &IdleTransition) + Send + Sync>>,
     /// Phrase ID of the active `WhisperWake`-triggered voice turn awaiting confirmation feedback.
     active_wake_phrase_id: Option<String>,
+    /// Last `UiCommand::FalseWakeShown` state published to the UI (deduplicated).
+    false_wake_shown: bool,
     /// Timestamp when the active wake-triggered session started (for `< 4 s` immediate Stop rejection).
     active_wake_started_at: Option<Instant>,
     /// Most recent wake-word detection metadata stamped onto session `TurnTrace`s.
@@ -1403,6 +1424,7 @@ impl Core {
             idle_sm: IdleReturnStateMachine::default(),
             idle_state_hook: None,
             active_wake_phrase_id: None,
+            false_wake_shown: false,
             active_wake_started_at: None,
             last_wake_detection: None,
             last_wake_mode: None,
@@ -2088,6 +2110,25 @@ impl Core {
         }
         self.sync_mic_guards();
         self.ui(UiCommand::View(p));
+        self.sync_false_wake_shown();
+    }
+
+    fn should_show_false_wake(&self) -> bool {
+        matches!(self.phase, Phase::Listening | Phase::Thinking)
+            && self.active_wake_phrase_id.is_some()
+            && !self.duplex.is_followup()
+            && self
+                .quack_voice
+                .as_ref()
+                .is_some_and(|h| h.completed_confirmed_turns() == 0)
+    }
+
+    fn sync_false_wake_shown(&mut self) {
+        let shown = self.should_show_false_wake();
+        if shown != self.false_wake_shown {
+            self.false_wake_shown = shown;
+            self.ui(UiCommand::FalseWakeShown(shown));
+        }
     }
 
     fn clear_followup_preroll(&mut self) {
@@ -2099,7 +2140,14 @@ impl Core {
 
     fn reset_vad_for_listening(&mut self) {
         self.vad.reset();
-        if let Some(floor_dbfs) = self.d.mic.ambient_noise_floor_dbfs() {
+        // Prefer the post-AGC2 ambient floor so post-AGC2 `RoomVad` and
+        // `ListeningAudioGate::trim_wake_preroll` compare in the same amplitude domain.
+        let floor = self
+            .d
+            .mic
+            .post_agc_ambient_noise_floor_dbfs()
+            .or_else(|| self.d.mic.ambient_noise_floor_dbfs());
+        if let Some(floor_dbfs) = floor {
             self.vad.seed_noise_floor_dbfs(floor_dbfs);
         }
     }
@@ -2271,8 +2319,10 @@ impl Core {
         }
 
         let Some(phrase_id) = self.active_wake_phrase_id.take() else {
+            self.sync_false_wake_shown();
             return;
         };
+        self.sync_false_wake_shown();
         let snap = crate::wake_thread::wake_telemetry_snapshot();
         let record_feedback = |this: &Self,
                                pid: &str,
@@ -2286,17 +2336,18 @@ impl Core {
             ev.adapt_max_neg_margin = snap.adapt_max_neg_margin;
             this.quack.push_wake_telemetry_async(ev);
         };
-        if completed_turns > 0 {
-            // Once a multi-turn session completes at least one confirmed addressed turn, ALWAYS
-            // emit `Confirmed` and never emit `RejectedFalseWake` even if a later follow-up ends
-            // as `not_addressed`, idle, or an explicit FalseWake tap.
-            record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::Confirmed);
-            self.d
-                .mic
-                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id });
-            return;
-        }
         if explicit_false_wake {
+            if completed_turns > 0 {
+                // Never positively reinforce an explicit "False wake" tap even if a confirmed turn
+                // raced ahead of the UI hiding the button.
+                log::info!(
+                    target: "quack::wake",
+                    event = "wake_false_wake_tap_ignored_after_confirmed",
+                    completed_turns = completed_turns as u64;
+                    "ignored stale FalseWake tap after confirmed turn"
+                );
+                return;
+            }
             if let Some(h) = handle {
                 h.mark_wake_rejected_fp();
             }
@@ -2304,6 +2355,15 @@ impl Core {
             self.d
                 .mic
                 .push_wake_feedback(wakeword::WakeFeedback::RejectedFalseWake { phrase_id });
+            return;
+        }
+        if completed_turns > 0 {
+            // Once a multi-turn session completes at least one confirmed addressed turn, emit
+            // `Confirmed` on normal end/stop/idle (never `RejectedFalseWake`).
+            record_feedback(self, &phrase_id, quack_agent::trace::WakeFeedbackKind::Confirmed);
+            self.d
+                .mic
+                .push_wake_feedback(wakeword::WakeFeedback::Confirmed { phrase_id });
             return;
         }
         // INVARIANT: only the false-alarm button teaches a display that a call was wrong. Silence, a
@@ -2356,6 +2416,7 @@ impl Core {
             self.discard_dev_wake_capture();
             self.active_wake_phrase_id = None;
             self.active_wake_started_at = None;
+            self.sync_false_wake_shown();
         }
     }
 
@@ -2649,6 +2710,20 @@ impl Core {
         0
     }
 
+    fn is_aec_converged(&self) -> bool {
+        if !self.cfg.aec_enabled {
+            return true;
+        }
+        let Some(audio) = self.d.audio.as_ref() else {
+            return true;
+        };
+        audio
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(audio::Audio::is_aec_converged))
+            .unwrap_or(true)
+    }
+
     fn wake_chime_decision(&self, trigger: VoiceTrigger) -> (bool, &'static str) {
         if self.dnd() {
             return (false, "dnd");
@@ -2659,10 +2734,14 @@ impl Core {
         match trigger {
             VoiceTrigger::Talk => (true, "talk"),
             VoiceTrigger::Wake => {
-                if self.cfg.wake_chime && self.quack.wake_chime() {
-                    (true, "enabled")
-                } else {
+                if !self.cfg.wake_chime || !self.quack.wake_chime() {
                     (false, "disabled")
+                } else if !self.is_aec_converged() {
+                    // Hold hands-free wake chime until WebRTC AEC3 converges (~1.35 s playback)
+                    // so cold-AEC3 echo clamping (-14..-30 dB) never erases early post-wake speech.
+                    (false, "aec_cold")
+                } else {
+                    (true, "enabled")
                 }
             }
             #[cfg(feature = "qa")]
@@ -3325,6 +3404,7 @@ impl Core {
                     self.clear_followup_preroll();
                     self.set_mic_stream();
                     self.sync_mic_guards();
+                    self.sync_false_wake_shown();
                     if self.maybe_play_wake_chime(VoiceTrigger::Wake, "rewake") {
                         self.listening_gate.arm_wake_chime_warmup();
                     }
@@ -3482,8 +3562,13 @@ impl Core {
                 .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
         if in_speaking && voice_audible && self.duplex.on_speaking_render_started(now) {
             // AEC can suppress room noise during the quiet gap between the request and
-            // the first rendered reply. Freeze the measured room floor for double-talk.
-            if let Some(ambient) = self.d.mic.ambient_noise_floor_dbfs() {
+            // the first rendered reply. Freeze the measured post-AGC2 room floor for double-talk.
+            if let Some(ambient) = self
+                .d
+                .mic
+                .post_agc_ambient_noise_floor_dbfs()
+                .or_else(|| self.d.mic.ambient_noise_floor_dbfs())
+            {
                 self.vad.seed_noise_floor_dbfs(ambient.max(self.vad.noise_floor_dbfs()));
             }
             self.vad.reset();
@@ -3730,7 +3815,10 @@ impl Core {
                     &mut self.vad,
                     &f,
                     media_active,
-                    self.d.mic.ambient_noise_floor_dbfs(),
+                    self.d
+                        .mic
+                        .post_agc_ambient_noise_floor_dbfs()
+                        .or_else(|| self.d.mic.ambient_noise_floor_dbfs()),
                 ) {
                     let claimed = if handle
                         .try_claim_silent_ack_local_barge_in(&self.quack, &replay_frames)
@@ -5072,6 +5160,7 @@ impl Core {
             }
             _ => {}
         }
+        self.sync_false_wake_shown();
         let (cur_mask, cur_media_snr, _) = self.d.mic.reflex_context();
         let (_, want_mask, want_media_snr) = self.reflex_context(self.phase);
         if self.d.mic.stop_listening() != self.stop_wanted(self.phase)
@@ -7331,12 +7420,21 @@ mod tests {
         }));
         assert_eq!(core.phase, Phase::Listening);
         assert!(core.duplex.has_no_speech_deadline());
+        assert_eq!(
+            core.summary.cues,
+            vec!["wake"],
+            "default wake_chime=true plays one wake cue on wake"
+        );
         // Simulate 4.5 s elapsed with zero speech frames.
         core.duplex
             .set_no_speech_deadline_for_test(Some(Instant::now() - Duration::from_millis(1)));
         core.tick();
         assert_eq!(core.phase, Phase::Home);
-        assert!(core.summary.cues.is_empty());
+        assert_eq!(
+            core.summary.cues,
+            vec!["wake"],
+            "dead-air wake retract must close quietly without adding another cue"
+        );
         assert_eq!(
             quack.runtime().ctx.sessions.resume_token().as_deref(),
             Some("keep-on-dead-air"),
@@ -8174,9 +8272,17 @@ mod tests {
 
     #[cfg(feature = "qa")]
     fn spawn_pcm_tap_core() -> (tempfile::TempDir, Core, Arc<PcmTapVoice>) {
+        spawn_pcm_tap_core_with_chime(true)
+    }
+
+    #[cfg(feature = "qa")]
+    fn spawn_pcm_tap_core_with_chime(
+        wake_chime: bool,
+    ) -> (tempfile::TempDir, Core, Arc<PcmTapVoice>) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.paths.state_dir = dir.path().display().to_string();
+        config.quack.wake.wake_chime = wake_chime;
         let mut runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
         runtime.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
         let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
@@ -8189,6 +8295,7 @@ mod tests {
         let mut core = Core::new(
             CoreConfig {
                 aec_enabled: true,
+                wake_chime,
                 ..Default::default()
             },
             Deps {
@@ -8425,9 +8532,11 @@ mod tests {
                 wake_preroll: false,
             });
         }
-        // Wait for 5 quiet Zeroed frames + flushed 9 pre-roll frames (4 wake_preroll + 5 noise) +
-        // 10 live speech frames -> total 5 + 4 + 5 + 10 = 24 frames!
-        let expected_after_cmd = (5 + 4 + 5 + cmd_chunks.len()) * 640;
+        // With default wake_chime=true, arm_wake_chime_warmup() extends warmup to 9 frames (180 ms):
+        // 5 noise + first 4 speech frames emit Zeroed (9 frames) while preserving all audio in the
+        // pre-roll ring, then frame 13 flushes 13 pre-roll frames (4 wake_preroll + 5 noise + 4 speech)
+        // followed by 6 live speech frames -> total 9 + 13 + 6 = 28 frames, zero lost audio!
+        let expected_after_cmd = (9 + 4 + 5 + cmd_chunks.len()) * 640;
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline && voice.pcm_bytes().len() < expected_after_cmd {
             std::thread::sleep(Duration::from_millis(10));
@@ -8440,13 +8549,73 @@ mod tests {
             expected_after_cmd
         );
         assert!(
-            after_cmd[5 * 640..9 * 640].iter().any(|&b| b != 0),
+            after_cmd[..9 * 640].iter().all(|&b| b == 0),
+            "9 chime warmup frames (180 ms) must emit digital zeros before flush"
+        );
+        assert!(
+            after_cmd[9 * 640..13 * 640].iter().any(|&b| b != 0),
             "flushed wake pre-roll frames must arrive intact once real speech opens gate"
         );
         assert!(
-            after_cmd[9 * 640..14 * 640].iter().any(|&b| b != 0),
+            after_cmd[13 * 640..18 * 640].iter().any(|&b| b != 0),
             "flushed pre-speech pre-roll frames must contain raw non-zero PCM"
         );
+        assert!(
+            after_cmd[18 * 640..28 * 640].iter().any(|&b| b != 0),
+            "all 10 command speech frames (4 buffered during warmup + 6 live) must arrive intact"
+        );
+
+        // 3b. With wake_chime=false, the 3-frame (60 ms) baseline warmup flushes at frame 5
+        //     (5 quiet Zeroed + 4 wake_preroll + 5 noise + 10 live speech = 24 frames).
+        {
+            let (_dir_no_chime, mut core_nc, voice_nc) = spawn_pcm_tap_core_with_chime(false);
+            for idx in 0..4u64 {
+                core_nc.handle(CoreEvent::MicFrame {
+                    frame: CaptureFrame {
+                        level: audio::Level::of(&preroll_tone),
+                        samples: preroll_tone.clone().into(),
+                        index: idx,
+                    },
+                    wake_preroll: true,
+                });
+            }
+            for idx in 4..9u64 {
+                core_nc.handle(CoreEvent::MicFrame {
+                    frame: CaptureFrame {
+                        level: audio::Level::of(&noise_chunk),
+                        samples: noise_chunk.clone().into(),
+                        index: idx,
+                    },
+                    wake_preroll: false,
+                });
+            }
+            for (i, chunk) in cmd_chunks.iter().enumerate() {
+                core_nc.handle(CoreEvent::MicFrame {
+                    frame: CaptureFrame {
+                        level: audio::Level::of(chunk),
+                        samples: chunk.to_vec().into(),
+                        index: 9 + i as u64,
+                    },
+                    wake_preroll: false,
+                });
+            }
+            let expected_nc = (5 + 4 + 5 + cmd_chunks.len()) * 640;
+            let dl_nc = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl_nc && voice_nc.pcm_bytes().len() < expected_nc {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let after_nc = voice_nc.pcm_bytes();
+            assert!(after_nc.len() >= expected_nc);
+            assert!(
+                after_nc[5 * 640..9 * 640].iter().any(|&b| b != 0),
+                "wake_chime=false must flush wake pre-roll intact right after 5 pre-speech noise frames"
+            );
+            assert!(
+                after_nc[9 * 640..14 * 640].iter().any(|&b| b != 0),
+                "wake_chime=false must flush pre-speech noise frames intact"
+            );
+            core_nc.handle(CoreEvent::Ui(UiEvent::Stop));
+        }
 
         // 4. `QuackVoiceUserActivity` also unlocks pre-speech gate and flushes buffered frames.
         core.listening_gate.reset();
@@ -9018,7 +9187,7 @@ mod tests {
     #[test]
     fn thinking_streams_speech_over_background_media_while_holding_voice_or_earcon_render() {
         for aec_enabled in [false, true] {
-            let (_dir, mut core, voice) = spawn_pcm_tap_core();
+            let (_dir, mut core, voice) = spawn_pcm_tap_core_with_chime(false);
             core.cfg.aec_enabled = aec_enabled;
             core.handle(CoreEvent::QuackVoiceThinking);
             assert_eq!(core.phase, Phase::Thinking);
@@ -11519,6 +11688,254 @@ mod tests {
             }],
             "zero-turn explicit FalseWake must emit RejectedFalseWake"
         );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn false_wake_button_shown_only_for_unconfirmed_whisper_wake_and_emits_rejected_fp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui: ui_tx,
+                mic: Arc::clone(&mic),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+        let take_fw_cmds = |rx: &std::sync::mpsc::Receiver<UiCommand>| -> Vec<bool> {
+            rx.try_iter()
+                .filter_map(|cmd| match cmd {
+                    UiCommand::FalseWakeShown(v) => Some(v),
+                    _ => None,
+                })
+                .collect()
+        };
+        let whisper_wake = || {
+            CoreEvent::QuackWakeDetected(wakeword::WakeDetection {
+                id: "hey_quack".into(),
+                phrase: "Hey Quack".into(),
+                score: 0.61,
+                threshold: 0.543,
+                language_hint: None,
+                engine: wakeword::WakeEngineKind::WhisperWake,
+                at_samples: 0,
+                at: Duration::ZERO,
+            })
+        };
+
+        // 1. WhisperWake shows False wake in Listening and keeps it in Thinking; tapping
+        //    UiEvent::FalseWake hides it and emits RejectedFalseWake.
+        let v1 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        v1.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(v1);
+        core.handle(whisper_wake());
+        assert_eq!(take_fw_cmds(&ui_rx), vec![true], "WhisperWake must show False wake");
+        core.handle(CoreEvent::QuackVoiceThinking);
+        assert!(take_fw_cmds(&ui_rx).is_empty(), "Thinking before turn completion keeps False wake visible");
+        core.handle(CoreEvent::Ui(UiEvent::FalseWake));
+        assert_eq!(take_fw_cmds(&ui_rx), vec![false], "FalseWake tap must hide False wake");
+        assert_eq!(
+            mic.take_wake_feedback(),
+            vec![wakeword::WakeFeedback::RejectedFalseWake {
+                phrase_id: "hey_quack".into()
+            }]
+        );
+
+        // 2. Explicit Talk tap NEVER shows False wake.
+        while core_rx.try_recv().is_ok() {}
+        let v2 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        v2.push(quack_agent::voice::VoiceEvent::SessionReady);
+        quack.inject_qa_voice(v2);
+        core.handle(CoreEvent::Ui(UiEvent::Talk));
+        assert!(take_fw_cmds(&ui_rx).is_empty(), "Talk must never show False wake");
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        assert!(take_fw_cmds(&ui_rx).is_empty());
+
+        // 3. Confirmed turn (Speaking -> follow-up Listening) hides False wake permanently for session.
+        while core_rx.try_recv().is_ok() {}
+        let v3 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        v3.push(quack_agent::voice::VoiceEvent::SessionReady);
+        v3.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+            "what time is it".into(),
+        )));
+        v3.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+            "It is noon.".into(),
+        ));
+        v3.push(quack_agent::voice::VoiceEvent::TurnComplete);
+        quack.inject_qa_voice(v3);
+        core.handle(whisper_wake());
+        assert_eq!(take_fw_cmds(&ui_rx), vec![true]);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl
+            && !core
+                .quack_voice
+                .as_ref()
+                .is_some_and(|h| h.completed_confirmed_turns() > 0)
+        {
+            while let Ok(ev) = core_rx.try_recv() {
+                core.handle(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        core.handle(CoreEvent::QuackVoiceSpeaking);
+        assert_eq!(take_fw_cmds(&ui_rx), vec![false], "Speaking hides False wake");
+        core.handle(CoreEvent::QuackVoiceResumeListening);
+        assert!(core.duplex.is_followup());
+        assert!(take_fw_cmds(&ui_rx).is_empty(), "follow-up Listening must keep False wake hidden");
+        core.handle(CoreEvent::Ui(UiEvent::Stop));
+        let _ = mic.take_wake_feedback();
+
+        // 4. Dead-air retract hides False wake without emitting RejectedFalseWake.
+        while core_rx.try_recv().is_ok() {}
+        let v4 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        quack.inject_qa_voice(v4);
+        core.handle(whisper_wake());
+        assert_eq!(take_fw_cmds(&ui_rx), vec![true]);
+        core.duplex
+            .set_no_speech_deadline_for_test(Some(Instant::now() - Duration::from_millis(1)));
+        core.tick();
+        assert_eq!(core.phase, Phase::Home);
+        assert_eq!(take_fw_cmds(&ui_rx), vec![false], "dead-air retract must hide False wake");
+        assert!(mic.take_wake_feedback().is_empty());
+
+        // 5. Once a turn confirms while still in Thinking/Listening, `tick()` must immediately
+        //    hide False wake AND a raced/stale UiEvent::FalseWake tap must NEVER emit `Confirmed`.
+        while core_rx.try_recv().is_ok() {}
+        let v5 = Arc::new(crate::quack_qa::ScriptedVoice::default());
+        v5.push(quack_agent::voice::VoiceEvent::SessionReady);
+        v5.push(quack_agent::voice::VoiceEvent::InputTranscriptComplete(Some(
+            "what time is it".into(),
+        )));
+        v5.push(quack_agent::voice::VoiceEvent::OutputTranscript(
+            "It is noon.".into(),
+        ));
+        v5.push(quack_agent::voice::VoiceEvent::TurnComplete);
+        quack.inject_qa_voice(v5);
+        core.handle(whisper_wake());
+        assert_eq!(take_fw_cmds(&ui_rx), vec![true]);
+        let dl5 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl5
+            && !core
+                .quack_voice
+                .as_ref()
+                .is_some_and(|h| h.completed_confirmed_turns() > 0)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(core.quack_voice.as_ref().unwrap().completed_confirmed_turns() > 0);
+        // Without any phase change, `tick()` alone must clear the stale False wake button.
+        core.tick();
+        assert_eq!(
+            take_fw_cmds(&ui_rx),
+            vec![false],
+            "tick() must hide False wake as soon as completed_confirmed_turns > 0"
+        );
+        // Even if a stale tap arrives after confirmation, it must NEVER teach Confirmed.
+        core.handle(CoreEvent::Ui(UiEvent::FalseWake));
+        assert!(
+            mic.take_wake_feedback().is_empty(),
+            "stale FalseWake tap after confirmed turn must emit neither Confirmed nor RejectedFalseWake"
+        );
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn wake_chime_held_while_aec3_is_cold_and_reset_vad_prefers_post_agc_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        let runtime = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(runtime),
+        )
+        .unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicControl::default());
+
+        // Start a silent 0 dB file-backend Audio instance with AEC enabled (cold at startup).
+        let audio_inst = audio::Audio::start(
+            &audio::AudioConfig {
+                backend: audio::Backend::File {
+                    capture: None,
+                    playback: None,
+                    realtime: false,
+                },
+                aec: true,
+                agc: false,
+                ..Default::default()
+            },
+            Box::new(|_| {}),
+        )
+        .expect("start silent Audio");
+        assert!(!audio_inst.is_aec_converged(), "fresh Audio AEC3 starts cold");
+        let audio_arc = Arc::new(Mutex::new(Some(audio_inst)));
+
+        let mut core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                wake_chime: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui: ui_tx,
+                mic: Arc::clone(&mic),
+                audio: Some(Arc::clone(&audio_arc)),
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            Arc::clone(&quack),
+            core_tx,
+        );
+
+        // Cold AEC3 must suppress hands-free Wake chime with reason="aec_cold", while Talk chimes.
+        assert_eq!(core.wake_chime_decision(VoiceTrigger::Wake), (false, "aec_cold"));
+        assert_eq!(core.wake_chime_decision(VoiceTrigger::Talk), (true, "talk"));
+
+        // Post-AGC2 noise floor takes precedence over pre-AGC2 floor in reset_vad_for_listening().
+        mic.set_ambient_noise_floor_dbfs(-60.0);
+        mic.set_post_agc_ambient_noise_floor_dbfs(-41.0);
+        core.reset_vad_for_listening();
+        assert!(
+            (core.vad.noise_floor_dbfs() - (-41.0)).abs() < 0.5,
+            "reset_vad_for_listening must seed post-AGC2 floor (-41 dBFS), got {:.1}",
+            core.vad.noise_floor_dbfs()
+        );
+
+        if let Some(a) = audio_arc.lock().unwrap().take() {
+            a.stop();
+        }
     }
 
     #[cfg(feature = "qa")]

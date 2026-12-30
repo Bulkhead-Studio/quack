@@ -488,21 +488,63 @@ fn run_gate3_reverb_cdr(kitchen: &VirtualSpatialKitchen) -> GateEntry {
 
     let (_, das_corr, _, das_seg, _) = eval_cfg(SpatialConfig::das_only());
     let (_, prod_corr, prod_ret, prod_seg, prod_cdr_gain) = eval_cfg(SpatialConfig::default());
-    let snr_gain = prod_seg - das_seg;
-    let passed = snr_gain >= 3.0 && prod_corr >= 0.72 && (0.30..=0.98).contains(&prod_cdr_gain);
+    let (_, cdr_corr, _, cdr_seg, opt_cdr_gain) = eval_cfg(SpatialConfig {
+        cdr_enabled: true,
+        ..SpatialConfig::default()
+    });
+    let cdr_snr_gain = cdr_seg - das_seg;
+    // Also verify default MVDR (CDR off) does not inflate diffuse ambient noise into WakeVadGate
+    // false opens at -46 dBFS (previously 9.0% with CDR on vs ~0.6% with CDR off).
+    let (amb_l_f, amb_r_f) =
+        kitchen.synth_diffuse_noise(CAPTURE_RATE as usize * 3, 0x3099, db_to_linear(-46.0));
+    let amb_l = i16_slice_from_f32(&amb_l_f);
+    let amb_r = i16_slice_from_f32(&amb_r_f);
+    let mut amb_proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+    let mut amb_vad = audio::NeuralVad::new(audio::VadConfig::for_wake_gate());
+    let mut amb_out = [0i16; FRAME_SAMPLES];
+    let mut amb_voiced = 0usize;
+    let mut amb_total = 0usize;
+    for (idx, start) in (0..amb_l.len()).step_by(FRAME_SAMPLES).enumerate() {
+        amb_proc.process_stereo_16k_into(
+            &amb_l[start..start + FRAME_SAMPLES],
+            &amb_r[start..start + FRAME_SAMPLES],
+            false,
+            false,
+            &mut amb_out,
+        );
+        let upd = amb_vad.feed(&amb_out);
+        if idx >= 10 {
+            amb_total += 1;
+            if upd.voice_active {
+                amb_voiced += 1;
+            }
+        }
+    }
+    let amb_open_pct = (amb_voiced as f64 / amb_total.max(1) as f64) * 100.0;
+    let passed = prod_corr >= 0.725
+        && prod_corr >= cdr_corr
+        && prod_ret >= 0.90
+        && (prod_cdr_gain - 1.0).abs() < 1e-3
+        && cdr_snr_gain >= 3.0
+        && cdr_corr >= 0.72
+        && (0.30..=0.98).contains(&opt_cdr_gain)
+        && amb_open_pct <= 5.0;
 
     GateEntry {
         id: "gate3_reverberant_tiled_kitchen_cdr".to_string(),
         passed,
         details: format!(
-            "cdr_snr_gain=+{snr_gain:.2} dB (>=+3.0), corr={prod_corr:.3} (>=0.72, das={das_corr:.3}), cdr_avg_gain={prod_cdr_gain:.3}"
+            "default_mvdr(corr={prod_corr:.3}>=0.725>=cdr:{cdr_corr:.3}, ret={prod_ret:.3}>=0.90, cdr_gain={prod_cdr_gain:.3}, amb46_open={amb_open_pct:.1}%<=5.0%), opt_in_cdr(gain=+{cdr_snr_gain:.2} dB>=+3.0, das={das_corr:.3})"
         ),
         metrics: serde_json::json!({
             "das_control_seg_snr_db": r3(das_seg as f64),
-            "cdr_snr_gain_over_das_db": r3(snr_gain as f64),
+            "default_mvdr_seg_snr_db": r3(prod_seg as f64),
+            "cdr_snr_gain_over_das_db": r3(cdr_snr_gain as f64),
             "reverb_corr": r3(prod_corr as f64),
             "reverb_ret": r3(prod_ret as f64),
             "cdr_avg_gain": r3(prod_cdr_gain as f64),
+            "opt_in_cdr_avg_gain": r3(opt_cdr_gain as f64),
+            "ambient_neg46_wake_vad_open_pct": r3(amb_open_pct),
         }),
     }
 }

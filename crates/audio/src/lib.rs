@@ -418,11 +418,15 @@ impl Audio {
         };
         let spatial_frontend =
             if actual_capture_channels == 2 && cfg.capture_channel == ChannelPick::Beamform {
-                "stft_mvdr_cdr_256"
+                if spatial::SpatialConfig::default().cdr_enabled {
+                    "stft_mvdr_cdr_256"
+                } else {
+                    "stft_mvdr_256"
+                }
             } else {
                 "passthrough"
             };
-        let spatial_latency_ms = if spatial_frontend == "stft_mvdr_cdr_256" {
+        let spatial_latency_ms = if spatial_frontend != "passthrough" {
             16.0
         } else {
             0.0
@@ -598,6 +602,11 @@ impl Audio {
     /// can consume each published capture sample at most once.
     pub fn latest_aec_erle_db_with_seq(&self) -> (u64, Option<f32>) {
         self.capture.latest_aec_erle_db_with_seq()
+    }
+
+    /// True once WebRTC AEC3 has permanently converged on broadband playback (`>= 1.35 s`).
+    pub fn is_aec_converged(&self) -> bool {
+        self.capture.is_aec_converged()
     }
 
     /// Resets the bounded per-turn spatial rollup window at voice turn onset.

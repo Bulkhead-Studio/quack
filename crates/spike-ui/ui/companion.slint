@@ -1069,8 +1069,6 @@ export component CompanionWindow inherits Window {
     in property <bool> music-playing: false;
     // The music page's spectrum: band levels and their falling peaks, 0..1, low bands first.
     in property <[float]> music-bands: [];
-    // The spectrum on the music page (off: the picture larger instead).
-    in property <bool> music-spectrum-shown: false;
     // Layouts of the music page: 0 the picture and the title centred under it, 1 the picture
     // large, 2 (the one in use; it had a blurred copy of the picture behind, dropped 13/11:
     // muddy and cut against the stage), 3 the title in the bar.
@@ -7308,7 +7306,9 @@ export component CompanionWindow inherits Window {
             activated => { root.voice-tool-undo(); }
         }
         if root.show-false-wake: ShellKey {
-            x: 16px; y: (parent.height - self.height) / 2; label: root.t.false-wake;
+            x: 16px; y: (parent.height - self.height) / 2;
+            label: root.t.false-wake != "" ? root.t.false-wake : root.localized("False wake", "Ложное срабатывание", "זיהוי שווא");
+            name: self.label;
             activated => { root.false-wake-clicked(); }
         }
     }

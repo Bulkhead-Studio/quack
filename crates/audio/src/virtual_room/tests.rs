@@ -509,7 +509,7 @@ fn kitchen_gate_3_reverberant_tiled_kitchen_cdr_beats_das_and_preserves_speech()
          corr_snr={das_snr:.2} dB, corr={das_corr:.3}, ret={das_ret:.3}, speech/idle_snr={das_seg:.2} dB"
     );
 
-    // Empirical A/B sweep over ASR-safe CDR parameters.
+    // Empirical A/B sweep over ASR-safe opt-in CDR parameters.
     for &(g_min, mu) in &[
         (0.25f32, 0.85f32),
         (0.28, 0.85),
@@ -519,6 +519,7 @@ fn kitchen_gate_3_reverberant_tiled_kitchen_cdr_beats_das_and_preserves_speech()
         (0.32, 1.10),
     ] {
         let mut cfg = SpatialConfig::default();
+        cfg.cdr_enabled = true;
         cfg.cdr_g_min = g_min;
         cfg.cdr_mu = mu;
         let (s, c, r, seg) = eval_cfg(cfg);
@@ -530,20 +531,33 @@ fn kitchen_gate_3_reverberant_tiled_kitchen_cdr_beats_das_and_preserves_speech()
         );
     }
 
+    let (cdr_snr, cdr_corr, cdr_ret, cdr_seg) = eval_cfg(SpatialConfig {
+        cdr_enabled: true,
+        ..SpatialConfig::default()
+    });
+    let cdr_snr_gain = cdr_seg - das_seg;
+    assert!(
+        cdr_snr_gain >= 3.0,
+        "expected opt-in Schwarz-Kellermann CDR >= +3.0 dB diffuse SNR/DRR gain over DAS, got +{cdr_snr_gain:.2} dB"
+    );
+    assert!(
+        cdr_corr >= 0.72,
+        "expected opt-in CDR reverberant speech correlation >= 0.72, got {cdr_corr:.3} (ret={cdr_ret:.3}, snr={cdr_snr:.2})"
+    );
+
     let (prod_snr, prod_corr, prod_ret, prod_seg) = eval_cfg(SpatialConfig::default());
-    let snr_gain = prod_seg - das_seg;
     eprintln!(
-        "Kitchen Gate 3 [Production default]: speech/idle_snr gain=+{snr_gain:.2} dB, \
+        "Kitchen Gate 3 [Production default MVDR]: speech/idle_snr={prod_seg:.2} dB, \
          corr_snr={prod_snr:.2} dB (+{:.2}), corr={prod_corr:.3}, ret={prod_ret:.3}",
         prod_snr - das_snr
     );
     assert!(
-        snr_gain >= 3.0,
-        "expected Schwarz-Kellermann CDR >= +3.0 dB diffuse SNR/DRR gain over DAS, got +{snr_gain:.2} dB"
+        prod_corr >= 0.725 && prod_corr >= cdr_corr,
+        "production default MVDR must preserve reverberant speech correlation >= 0.725 and >= CDR (got {prod_corr:.3}, cdr={cdr_corr:.3}, ret={prod_ret:.3})"
     );
     assert!(
-        prod_corr >= 0.72,
-        "expected reverberant tiled-kitchen speech correlation >= 0.72, got {prod_corr:.3} (ret={prod_ret:.3})"
+        prod_ret >= 0.90,
+        "production default MVDR must preserve direct speech retention >= 0.90, got {prod_ret:.3}"
     );
 }
 

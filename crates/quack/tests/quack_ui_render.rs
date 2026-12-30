@@ -5548,7 +5548,53 @@ fn home_inplace_voice_exposes_false_wake_and_live_undo_and_gates_media_controls(
         }
         assert_eq!(false_wakes.get(), fw_before + 3);
         w.set_ui_lang("en".into());
+        w.set_t(english_words.clone());
+
+        // 1b. False wake also renders cleanly on the docked top voice bar (e.g. over Settings)
+        // in both landscape and portrait, including the long Russian label without overlapping Stop.
+        Screen::set_page(w, "settings");
+        Screen::set_state(w, "listening");
+        w.set_voice_tool_text("".into());
+        w.set_false_wake_shown(true);
+        let bar_en_img = capture("bar-voice-false-wake-en");
+        assert!(
+            (w.get_qa_voice_bar_height() - 112.0).abs() <= 0.5,
+            "docked voice bar must be 112px tall ({label})"
+        );
+        assert_rgb(&bar_en_img, 4, 4, [99, 215, 239]);
+        assert!(has_button("False wake"), "False wake missing on docked voice bar ({label})");
+        assert!(has_button("Stop"), "Stop missing alongside False wake on docked voice bar ({label})");
+        tap_button("False wake");
+        assert_eq!(false_wakes.get(), fw_before + 4);
+
+        let mut empty_fw_words = english_words.clone();
+        empty_fw_words.false_wake = "".into();
+        w.set_t(empty_fw_words);
+        w.set_ui_lang("ru".into());
+        let _bar_ru_img = capture("bar-voice-false-wake-ru");
+        let (bar_tree, _) = w.qa_ui_tree();
+        let bar_els = bar_tree["elements"].as_array().unwrap();
+        let fw_el = bar_els
+            .iter()
+            .find(|el| el["label"] == "Ложное срабатывание" && el["role"] == "Button")
+            .expect("docked voice bar must fall back to localized Russian False wake label");
+        let stop_el = bar_els
+            .iter()
+            .find(|el| el["label"] == "Stop" && el["role"] == "Button")
+            .expect("Stop button missing on docked voice bar (ru)");
+        let fw_b = fw_el["bounds"].as_array().unwrap();
+        let stop_b = stop_el["bounds"].as_array().unwrap();
+        let fw_right = fw_b[0].as_f64().unwrap() + fw_b[2].as_f64().unwrap();
+        let stop_left = stop_b[0].as_f64().unwrap();
+        assert!(
+            fw_right + 12.0 <= stop_left,
+            "Russian False wake key (right={fw_right:.1}) overlaps Stop (left={stop_left:.1}) on {label}"
+        );
+        tap_button("Ложное срабатывание");
+        assert_eq!(false_wakes.get(), fw_before + 5);
+        w.set_ui_lang("en".into());
         w.set_t(english_words);
+        Screen::set_page(w, "home");
 
         // 2. Active-turn Undo + action pill reachable on Full Voice Display during speaking phase.
         w.set_false_wake_shown(false);

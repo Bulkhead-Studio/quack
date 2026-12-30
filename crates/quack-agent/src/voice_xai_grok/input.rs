@@ -41,7 +41,6 @@ struct Input {
     response_output_at: Option<Instant>,
     fallback_at: Option<Instant>,
     delivered: bool,
-    delivered_from_early_fallback: bool,
     delivered_text: Option<String>,
     revisions: u8,
     completed: bool,
@@ -225,7 +224,6 @@ impl GrokInputAsrState {
         let text = active.early_final.take()?;
         active.provisional = false;
         active.delivered = true;
-        active.delivered_from_early_fallback = true;
         active.delivered_text = Some(text.clone());
         Some(text)
     }
@@ -233,7 +231,6 @@ impl GrokInputAsrState {
     pub(super) fn finish_transcription(&mut self, text: &str) {
         if let Some(active) = self.active.as_mut() {
             active.delivered = true;
-            active.delivered_from_early_fallback = false;
             active.delivered_text = Some(text.trim().to_owned());
             active.provisional = false;
             active.fallback_at = None;
@@ -416,11 +413,14 @@ impl GrokInputAsrState {
         if active.delivered {
             let trimmed = text.trim();
             let same_named_item = id.is_some() && active.id.as_deref() == id;
-            let supersedes_early_fallback = active.delivered_from_early_fallback
-                && active
-                    .delivered_text
-                    .as_deref()
-                    .is_some_and(|prev| is_early_fallback_revision(prev, trimmed));
+            // Accept both strict progressive extensions AND in-place morphological/ASR revisions
+            // on the exact same active `item_id` (bounded by `MAX_DELIVERED_REVISIONS`, requiring
+            // positional lexical continuity > 50% + >= 1 substantive matching word, rejecting
+            // identical repeats, shrinkages, and disjoint commands).
+            let revises_in_place = active
+                .delivered_text
+                .as_deref()
+                .is_some_and(|prev| is_early_fallback_revision(prev, trimmed));
             let extends_delivered = active
                 .delivered_text
                 .as_deref()
@@ -430,10 +430,9 @@ impl GrokInputAsrState {
                 && !matches!(self.response, Response::Interrupted)
                 && active.revisions < MAX_DELIVERED_REVISIONS
                 && !trimmed.is_empty()
-                && (extends_delivered || supersedes_early_fallback);
+                && (extends_delivered || revises_in_place);
             if can_revise {
                 active.revisions = active.revisions.saturating_add(1);
-                active.delivered_from_early_fallback = false;
                 active.transcribed = true;
                 return Ok(true);
             }
@@ -1012,6 +1011,52 @@ mod tests {
         done.on_response_done(false, true);
         assert_eq!(
             done.accept_transcription_completed_text(Some("he_done"), "תשמיע צליל של אווז"),
+            Err(RejectedFinal::Delivered)
+        );
+    }
+
+    #[test]
+    fn same_item_in_place_asr_revision_after_real_completed_is_accepted_while_disjoint_stays_rejected() {
+        let mut s = GrokInputAsrState::default();
+        assert!(s.on_speech_started(Some("item_rev"), false, false));
+        assert!(s.on_speech_stopped(Some("item_rev")));
+        // First real provider `completed` event (NOT early fallback).
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("item_rev"), "תשמיע צליל של אור"),
+            Ok(false)
+        );
+        s.finish_transcription("תשמיע צליל של אור");
+
+        // Identical duplicate, punctuation-only repeat, shrinkage, and disjoint command stay rejected.
+        for bad in [
+            "תשמיע צליל של אור",
+            "תשמיע צליל של אור.",
+            "תשמיע צליל",
+            "שים טיימר לשתי דקות",
+        ] {
+            assert_eq!(
+                s.accept_transcription_completed_text(Some("item_rev"), bad),
+                Err(RejectedFinal::Delivered),
+                "bad revision {bad:?} must stay rejected"
+            );
+        }
+
+        // Genuine same-item in-place Hebrew revision after real completed is accepted!
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("item_rev"), "תשמיע צליל של אווז"),
+            Ok(true)
+        );
+        s.finish_transcription("תשמיע צליל של אווז");
+
+        // Disjoint command after revision and post-response.done revision still reject cleanly.
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("item_rev"), "תכבה את האור במטבח"),
+            Err(RejectedFinal::Delivered)
+        );
+        s.on_response_created();
+        s.on_response_done(false, true);
+        assert_eq!(
+            s.accept_transcription_completed_text(Some("item_rev"), "תשמיע צליל של אווזים"),
             Err(RejectedFinal::Delivered)
         );
     }

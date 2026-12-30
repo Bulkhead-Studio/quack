@@ -364,8 +364,11 @@ mod imp {
                 }),
                 gain_controller: Some(GainController::GainController2(GainController2 {
                     adaptive_digital: Some(AdaptiveDigital {
+                        // Lower max_gain_db (14 -> 10 dB) caps quiet-room post-AGC2 noise floor
+                        // lift (~-46 vs ~-42 dBFS) while preserving >= +4 dB quiet / >= +2 dB
+                        // noisy far-field speech lift (with CDR off eliminating pre-AGC2 speech drop).
                         headroom_db: 6.0,
-                        max_gain_db: 14.0,
+                        max_gain_db: 10.0,
                         initial_gain_db: 2.0,
                         max_gain_change_db_per_second: 9.0,
                         max_output_noise_level_dbfs: -38.0,
@@ -915,7 +918,9 @@ mod imp {
             self.p.get_stats()
         }
 
-        #[cfg(test)]
+        /// True once AEC3 has observed enough broadband playback to lock its delay/filter
+        /// permanently (`>= 1.35 s` non-tonal playback). Used to hold the hands-free wake chime
+        /// while AEC3 is still cold so early speech is never clamped by cold-echo suppression.
         pub fn is_converged(&self) -> bool {
             self.converged
         }
@@ -1093,6 +1098,10 @@ mod imp {
         }
 
         pub fn erle_db(&self) -> Option<f32> {
+            match self.0 {}
+        }
+
+        pub fn is_converged(&self) -> bool {
             match self.0 {}
         }
 
@@ -1952,6 +1961,121 @@ mod tests {
         }
         assert_eq!(turn2_leaks, 0, "Turn 2 leaked {turn2_leaks} frames > -35 dBFS after warm chime");
         assert_eq!(turn2_hits, 0, "Turn 2 echo triggered {turn2_hits} false local barge-ins");
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn agc2_preconditioned_quiet_talker_caps_idle_floor_lift_without_pumping() {
+        use crate::virtual_room::synth_speech_band_16k;
+
+        // Precondition AGC2 with 12 s of quiet (-42 dBFS) talker so adaptive digital gain
+        // actually ramps up to its full ceiling (`max_gain_db: 10.0`), then measure the idle
+        // room floor on -56 dBFS noise. At `max_gain_db = 14.0`, the ramped gain lifts idle
+        // noise above -43 dBFS; at `10.0 dB`, idle stays <= -44 dBFS while far-field speech
+        // still receives +10 dB lift.
+        let mut agc = Agc::new(CAPTURE_RATE).unwrap();
+        let quiet_talker = synth_speech_band_16k(CAPTURE_RATE as usize * 12, 0x2026_1230, 0.018);
+        for chunk in quiet_talker.chunks_exact(320) {
+            let mut frame = chunk.to_vec();
+            agc.process(&mut frame).unwrap();
+        }
+        let mut lcg: u64 = 0x2026_1230_cafe_0001;
+        let mut idle_rms_sum = 0.0f64;
+        let mut idle_frames = 0usize;
+        for i in 0..50 {
+            let mut frame: Vec<i16> = (0..320)
+                .map(|_| {
+                    lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = (((lcg >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+                    (u * 90.0).round() as i16 // ~ -56 dBFS
+                })
+                .collect();
+            agc.process(&mut frame).unwrap();
+            if i >= 5 && i < 30 {
+                idle_rms_sum += crate::Level::of(&frame).rms_dbfs as f64;
+                idle_frames += 1;
+            }
+        }
+        let idle_mean = (idle_rms_sum / idle_frames as f64) as f32;
+        assert!(
+            idle_mean <= -44.0,
+            "preconditioned AGC2 (`max_gain_db=10.0`) must keep -56 dBFS idle floor <= -44 dBFS (14 dB ceiling pumps to ~-42 dBFS), got {idle_mean:.1} dBFS"
+        );
+    }
+
+    #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]
+    #[test]
+    fn warm_wake_chime_preserves_near_end_speech_within_6db() {
+        use crate::virtual_room::{
+            Downmixer48To16, VirtualAcousticRoom, VirtualRoomProfile, synth_speech_band_16k,
+        };
+
+        let real_wake = {
+            let clip = crate::Clip::from_wav(std::path::Path::new(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../quack/assets/system-cues/wake.wav")
+            )).unwrap();
+            let mut dm = Downmixer48To16::new();
+            let mut out = Vec::new();
+            dm.push_interleaved(&clip.samples, 1, &mut out);
+            out
+        };
+        let warmup_far = synth_speech_band_16k(CAPTURE_RATE as usize * 3, 0xCAFE_5555, 0.55);
+        let near_speech = synth_speech_band_16k(real_wake.len() + 320, 0xB00B_1234, 0.14);
+        let mut room = VirtualAcousticRoom::new(VirtualRoomProfile::thinksmart_75pct());
+        let mut aec = Aec3::new(CAPTURE_RATE).unwrap();
+
+        // Warm AEC3 up first with broadband playback.
+        for chunk in warmup_far.chunks_exact(320) {
+            let mut mic = room.process_frame(chunk, &[]);
+            aec.process_frame(chunk, &mut mic, Some(40)).unwrap();
+        }
+        assert!(aec.is_converged(), "AEC3 must be converged before testing warm chime");
+
+        // Now speak concurrently with wake.wav on warm AEC3: output must preserve near speech
+        // within [-6.0, +3.5] dB (two-sided, rejecting uncancelled chime echo) AND maintain high
+        // waveform correlation (r >= 0.70, rejecting frame-muting or echo-dominated output).
+        let mut near_all = Vec::with_capacity(real_wake.len());
+        let mut out_all = Vec::with_capacity(real_wake.len());
+        for (i, chunk) in real_wake.chunks(320).enumerate() {
+            let mut far = chunk.to_vec();
+            far.resize(320, 0);
+            let near = &near_speech[i * 320..(i + 1) * 320];
+            let mut mic = room.process_frame(&far, near);
+            aec.process_frame(&far, &mut mic, Some(40)).unwrap();
+            near_all.extend(near.iter().map(|&s| s as f64));
+            out_all.extend(mic.iter().map(|&s| s as f64));
+        }
+        let in_sq: f64 = near_all.iter().map(|&x| x * x).sum();
+        let out_sq: f64 = out_all.iter().map(|&x| x * x).sum();
+        let gain_db = 10.0 * (out_sq.max(1.0) / in_sq.max(1.0)).log10();
+        assert!(
+            (-6.0..=3.5).contains(&gain_db),
+            "warm wake chime output gain must stay in [-6.0, +3.5] dB relative to near speech (got {gain_db:+.2} dB)"
+        );
+        // Normalized cross-correlation across small AEC3 framing lag (0..=160 samples).
+        let mut best_corr = 0.0f64;
+        for lag in 0..=160usize {
+            let n = near_all.len().saturating_sub(lag);
+            if n < 320 {
+                continue;
+            }
+            let (mut num, mut a2, mut b2) = (0.0f64, 0.0f64, 0.0f64);
+            for k in 0..n {
+                let a = near_all[k];
+                let b = out_all[k + lag];
+                num += a * b;
+                a2 += a * a;
+                b2 += b * b;
+            }
+            let r = num / (a2.sqrt() * b2.sqrt()).max(1e-9);
+            if r > best_corr {
+                best_corr = r;
+            }
+        }
+        assert!(
+            best_corr >= 0.70,
+            "warm wake chime AEC3 output must correlate strongly with near speech (r={best_corr:.3} < 0.70)"
+        );
     }
 
     #[cfg(any(feature = "webrtc", feature = "webrtc-system"))]

@@ -300,6 +300,11 @@ pub enum VoiceEvent {
     /// Never seals a memory capture or authorizes a tool or spoken response.
     InputTranscriptSnapshot(String),
     InputTranscriptComplete(Option<String>),
+    /// In-place final ASR revision for the already-delivered active `item_id` (same utterance,
+    /// e.g. progressive extension or morphological correction). Updates the heard transcript,
+    /// live caption, and trace without acting as a new utterance (never cancels sealed personal
+    /// voice memory capture or aborts active playback).
+    InputTranscriptRevised(String),
     /// The transport accepted a current explicit or streamed backend request before
     /// a final transcript. An empty handoff or bare VAD boundary cannot emit this.
     InputDelegated,

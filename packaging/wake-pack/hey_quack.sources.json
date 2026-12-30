@@ -192,21 +192,40 @@
       "sha256": "a5f2ab52e27dac458cc1acd184ce3f3d915259bb0f7bce100866f509c427feb6",
       "licence": "CC BY 4.0",
       "speech": true,
-      "use": "limit"
+      "use": "limit",
+      "extra_fit": true
     },
     "fleurs-ru-train": {
       "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/ru_ru/train/0000.parquet",
       "sha256": "03f0fdb6a03afc9335571334d783a3e7f95412d7731bb0946b681e816a1e1069",
       "licence": "CC BY 4.0",
       "speech": true,
-      "use": "limit"
+      "use": "limit",
+      "extra_fit": true
     },
     "fleurs-en-train": {
       "url": "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/en_us/train/0000.parquet",
       "sha256": "0472c0b6eb31427c50350e8d44d5151ec9febfe26ffceaa6806c894806e87c07",
       "licence": "CC BY 4.0",
       "speech": true,
-      "use": "limit"
+      "use": "limit",
+      "extra_fit": true
+    },
+    "ami-sdm-train-00": {
+      "url": "https://huggingface.co/datasets/edinburghcstr/ami/resolve/refs%2Fconvert%2Fparquet/sdm/train/0000.parquet",
+      "sha256": "049d32bfb1b948485eb5f522b8ab7a9dd8709bbc5b9e1740a23738b6d84539a5",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "fit",
+      "stride": true
+    },
+    "ami-sdm-val-00": {
+      "url": "https://huggingface.co/datasets/edinburghcstr/ami/resolve/refs%2Fconvert%2Fparquet/sdm/validation/0000.parquet",
+      "sha256": "7392196d144727729c57230a33ba817679c157b537297829200be6c51508b891",
+      "licence": "CC BY 4.0",
+      "speech": true,
+      "use": "limit",
+      "stride": true
     },
     "musan-noise-01": {
       "url": "https://huggingface.co/datasets/corypaik/musan/resolve/main/noise/train-00001-of-00002.parquet",

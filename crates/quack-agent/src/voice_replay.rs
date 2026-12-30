@@ -744,6 +744,12 @@ impl SpikeCapture {
                             return Ok(());
                         }
                     }
+                    VoiceEvent::InputTranscriptRevised(t) => {
+                        if !t.trim().is_empty() {
+                            self.input_transcript = t;
+                            self.last_input_text_ms = Some(ms);
+                        }
+                    }
                     VoiceEvent::InputDelegated => {
                         self.native_ms.get_or_insert(ms);
                         if !self.choice_only {

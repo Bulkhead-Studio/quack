@@ -411,6 +411,8 @@ pub(crate) struct CaptureShared {
     /// (`NaN` bits when AEC3 is idle or unconverged). Packing sequence + value into one `AtomicU64`
     /// guarantees readers never observe a torn `(old_seq, new_val)` pair across turn boundaries.
     latest_aec_erle_packed: AtomicU64,
+    /// True once WebRTC AEC3 has permanently converged on broadband playback (`>= 1.35 s`).
+    aec_converged: AtomicBool,
     pub(crate) echo: Arc<EchoMeter>,
     /// File backend in non-real-time mode: wait (up to 1 s) for room instead of dropping.
     patient: bool,
@@ -429,6 +431,7 @@ impl CaptureShared {
             wake_speech_active: Arc::new(AtomicBool::new(false)),
             spatial_state: Mutex::new(SpatialCaptureState::default()),
             latest_aec_erle_packed: AtomicU64::new(u64::from(f32::NAN.to_bits())),
+            aec_converged: AtomicBool::new(false),
             echo,
             patient,
         }
@@ -456,6 +459,14 @@ impl CaptureShared {
         let seq = u64::from((packed >> 32) as u32);
         let v = f32::from_bits(packed as u32);
         (seq, v.is_finite().then_some(v))
+    }
+
+    fn set_aec_converged(&self, converged: bool) {
+        self.aec_converged.store(converged, Ordering::Release);
+    }
+
+    pub fn is_aec_converged(&self) -> bool {
+        self.aec_converged.load(Ordering::Acquire)
     }
 
     pub fn record_spatial(&self, telem: SpatialTelemetry) {
@@ -1041,20 +1052,21 @@ fn capture_loop(
 
                 // 2. Per-mic 16 kHz playback-gated AEC3 sharing one AecRefBus (0% CPU when idle).
                 let mut over_playback = None;
-                let (aec_active, aec_erle_db) = if let Some((aec_l, aec_r_opt, bus)) = cfg.aec.as_mut() {
+                let (aec_active, aec_erle_db, aec_conv) = if let Some((aec_l, aec_r_opt, bus)) = cfg.aec.as_mut() {
                     if let Some(aec_r) = aec_r_opt.as_mut() {
                         let active = Aec3::process_stereo_if_active(aec_l, aec_r, &mut frame_l, &mut frame_r, bus)?;
                         over_playback = Aec3::stereo_over_playback(aec_l, aec_r, bf.health(), &mut linear_right);
                         let erle = active.then(|| Aec3::combine_erle_db(aec_l.erle_db(), aec_r.erle_db())).flatten();
                         stats.record_aec_shadow(crate::stats::AecShadowStats::combine(aec_l.shadow_stats(), aec_r.shadow_stats()));
-                        (active, erle)
+                        (active, erle, aec_l.is_converged() && aec_r.is_converged())
                     } else {
                         let active = aec_l.process_if_active(&mut frame_l, bus)?;
                         over_playback = aec_l.over_playback();
                         stats.record_aec_shadow(aec_l.shadow_stats());
-                        (active, if active { aec_l.erle_db() } else { None })
+                        (active, if active { aec_l.erle_db() } else { None }, aec_l.is_converged())
                     }
-                } else { (false, None) };
+                } else { (false, None, false) };
+                shared.set_aec_converged(aec_conv);
                 shared.observe_echo(aec_active, aec_erle_db);
 
                 // 3. Unified 16 kHz STFT spatial front-end (GCC-PHAT + VAD-frozen MVDR + CDR).
@@ -1115,12 +1127,13 @@ fn capture_loop(
                     i.replace(&mut samples);
                 }
                 let mut over_playback = None;
-                let (aec_active, aec_erle_db) = if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
+                let (aec_active, aec_erle_db, aec_conv) = if let Some((aec_l, _, bus)) = cfg.aec.as_mut() {
                     let active = aec_l.process_if_active(&mut samples, bus)?;
                     over_playback = aec_l.over_playback();
                     stats.record_aec_shadow(aec_l.shadow_stats());
-                    (active, if active { aec_l.erle_db() } else { None })
-                } else { (false, None) };
+                    (active, if active { aec_l.erle_db() } else { None }, aec_l.is_converged())
+                } else { (false, None, false) };
+                shared.set_aec_converged(aec_conv);
                 shared.observe_echo(aec_active, aec_erle_db);
                 if let Some(dc) = mono_dc.as_mut() {
                     for s in &mut samples {

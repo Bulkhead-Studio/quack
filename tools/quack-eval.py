@@ -160,6 +160,16 @@ FAMILY_CASES = {
         _CAPTURE + "queued_stale_tool_call_across_local_barge_in_is_fenced_and_server_interrupted_does_not_double_rotate",
         "voice::room::tests::coo_segmentation_does_not_grant_a_followup_but_real_words_do",
         "duplex::tests::wake_no_speech_retract_expires_at_4_5s_and_two_stage_initial_deadline",
+        "core::tests::wake_no_speech_retract_closes_quietly_at_5_5s_and_cancels_on_speech",
+        "core::tests::listening_audio_gate_preserves_wake_preroll_and_quick_one_syllable_command",
+        "core::tests::false_wake_button_shown_only_for_unconfirmed_whisper_wake_and_emits_rejected_fp",
+        "core::tests::wake_chime_held_while_aec3_is_cold_and_reset_vad_prefers_post_agc_floor",
+        "listening_gate::tests::wake_chime_warmup_blocks_stale_hangover_on_pause_and_preserves_continuous_speech",
+        "listening_gate::tests::wake_chime_warmup_preserves_short_command_ending_inside_180ms_and_rejects_chime_residue",
+        "listening_gate::tests::trim_wake_preroll_strips_wake_over_post_agc_room_floor_and_keeps_soft_3m_openings",
+        "wake_thread::tests::post_agc_floor_tracker_tracks_idle_noise_and_ignores_subthreshold_speech",
+        _CAPTURE + "input_transcript_revised_updates_caption_without_aborting_memory_playback",
+        "voice_xai_grok::input::tests::same_item_in_place_asr_revision_after_real_completed_is_accepted_while_disjoint_stays_rejected",
     ),
     "sounds": (
         _HOUSEHOLD + "spoken_sound_followups_preserve_same_take_and_switch_different_take_in_en_he_ru",
@@ -264,7 +274,7 @@ FAMILY_CASES = {
 }
 VOICE_REGRESSIONS = {
     suite: tuple(name for cases in FAMILY_CASES.values() for name in cases
-                 if name.startswith((_CAPTURE, "core::tests::", "quack_bridge::", "wake_thread::")) == room)
+                 if name.startswith((_CAPTURE, "core::tests::", "listening_gate::", "quack_bridge::", "wake_thread::")) == room)
     for suite, room in (("quack-agent-core-lib", False), ("room-voice-replays", True))
 }
 CORE_LIB_AGENT_MODULES += tuple(name for name in VOICE_REGRESSIONS["quack-agent-core-lib"]

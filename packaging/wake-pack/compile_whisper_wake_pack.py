@@ -59,6 +59,7 @@ HELDOUT_CORPUS_PREFIXES = (
     "fleurs_he_test",
     "fleurs_ru_test",
     "librispeech_test_clean",
+    "ami_sdm_test",
     "audioset",
     "esc50",
     "musan",

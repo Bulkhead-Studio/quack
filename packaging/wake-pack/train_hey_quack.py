@@ -52,7 +52,7 @@ BEFORE = ["Okay.", "Um,", "No.", "Wait,", "Come on.", "One second.", "Look.", "S
 WORDS = ["Hey Jack", "Hey Zack", "Hey Mac", "Hey Rick", "Hey Nick", "Hey Mark", "Hey back", "Hey pack", "Hey what", "Hey black", "Hey crack", "Hey duck", "Hey quick", "Hey quit", "Hey Quinn", "Hey Craig", "Hey Greg", "Hey clock", "Hey there", "Hey you", "Hey that", "Hey Dad", "Hey Mom", "Hey kid", "Hey cat", "Hey Kate", "Hey Google", "Hey Siri", "Hey", "Quack", "Quack quack", "Quack, quack, quack", "Say quack", "A quack", "The quack", "Day back", "Way back", "Pay back", "Stay back", "Play back", "Play that", "Okay", "Okay back", "Great", "Break", "Snack", "Hey, wait", "Hey, quiet", "Hey, come here", "Hey, crackers", "They pack", "Make a pack", "They went back"]
 LINES = ["Hey, can you pass me the salt?", "Hey, what are you doing?", "Hey, come back here right now.", "Hey, quit it, that hurts.", "Hey, that's mine, give it back.", "They went back to the car.", "I need to pack a snack for school.", "The clock on the wall is black.", "It's a quarter past eight.", "Mother duck said quack, quack, quack, quack.", "But only four little ducks came back.", "Five little ducks went out one day, over the hill and far away.", "With a quack quack here and a quack quack there, here a quack, there a quack, everywhere a quack quack.", "Old MacDonald had a farm, and on that farm he had a duck.", "The duck says quack and the cow says moo.", "What does the duck say? The duck says quack.", "Hey, the crackers are on the table.", "Today we can walk back.", "I'd say quite a lot.", "Hey, kwick, close the door!", "You have to crack the egg first.", "Hey guys, dinner is ready.", "Wait, go back, I missed it.", "Did you pay back the money?", "Is it okay if I take that?", "Hey buddy, brush your teeth.", "Hey, look at that aquarium.", "The baby quacked like a duck.", "He is a quack doctor.", "Hey, where's my backpack?", "Day after day they came back.", "It may crack if you drop it."]
 RUSSIAN_CALLS = ["Хей, Квак", "Хей квак", "Хэй, Квак", "Эй, Квак", "Хей Квэк", "Хей Куак"]
-RUSSIAN_CLOSE = ["Квак", "Ква-ква", "Эй", "Хей", "Эй, как", "Эй, так", "Эй, брат", "Хей, вот так", "Привет", "Привет, как дела", "Эй, кто там", "Эй, квас", "Да как так", "Ей как раз", "Ну и как", "Лягушка говорит ква-ква", "Утка говорит кря-кря", "Эй, куда ты", "Скажи ему так", "Дай как есть", "Они пошли назад", "Мне так не надо"]
+RUSSIAN_CLOSE = ["Квак", "Ква-ква", "Эй", "Хей", "Эй, как", "Эй, так", "Эй, брат", "Хей, вот так", "Привет", "Привет, как дела", "Эй, кто там", "Эй, квас", "Да как так", "Ей как раз", "Ну и как", "Лягушка говорит ква-ква", "Утка говорит кря-кря", "Эй, куда ты", "Скажи ему так", "Дай как есть", "Они пошли назад", "Мне так не надо", "Хей, рак", "Хей, ках", "Хей, ма", "Эй, кват", "Эй, хак", "Хей, хаке", "Хей, тэкэф", "Хей, катан", "Хей, бэк", "Хей, лак", "Эй, таак", "Хей, кэт", "Хей, кэк", "Кват", "Хак", "Ках"]
 
 
 def native_or_accented(r: random.Random) -> str:
@@ -122,7 +122,11 @@ def speech(work: Path, split: str, kind: str, part: int) -> None:
             core = sounds(r.choice(LINES) if english and r.random() < 0.38 else r.choice(close))
         while core and core[-1] in ".!?, ":
             core.pop()
-        known = lambda seq: [p for p in seq if p in cfg.phoneme_id_map]  # noqa: E731
+        def known(seq: list[str]) -> list[str]:
+            missing = [p for p in seq if p not in cfg.phoneme_id_map]
+            if missing:
+                raise ValueError(f"{name}: unsupported phoneme(s) {missing!r} in {seq!r}")
+            return seq
         before, core, after = known(before), known(core), known(after)
         audio, spans = voice.phoneme_ids_to_audio(voice.phonemes_to_ids(before + core + after), style, include_alignments=True)
         ends = np.concatenate([[0.0], np.cumsum(np.asarray(spans, float))]) / cfg.sample_rate / pitch
@@ -165,15 +169,30 @@ def sound(work: Path, name: str) -> None:
     cfg = SOURCES["sound"][name]
     use, allowed = cfg["use"], set(cfg.get("allowed_sources") or ())
     max_chunks = int(cfg.get("max_chunks_per_clip", 1))
+    stride_rows = bool(cfg.get("stride", False))
+    extra_fit = bool(cfg.get("extra_fit", False))
     cap = 800 if use == "limit" else 1100
+    extra_cap = 1200 if extra_fit else 0
+    total_cap = cap + extra_cap
     audio, notes, hashes = [], [], set()
     pf = pq.ParquetFile(work / f"{name}.parquet")
+    total_rows = int(pf.metadata.num_rows)
+    # Coarse row stride when a shard has >2x cap rows; single-shard AMI (`3975` rows vs `cap=1100`)
+    # evaluates `row_stride = 1` today — switch to per-meeting quotas on the next full retrain.
+    row_stride = max(1, total_rows // (cap * 2)) if stride_rows else 1
     cols = ["audio", "source"] if (allowed and "source" in pf.schema_arrow.names) else ["audio"]
     clip_idx = 0
+    row_idx = 0
+    limit_count = 0
+    extra_count = 0
     for batch in pf.iter_batches(batch_size=32, columns=cols):
         rows = batch.column("audio").to_pylist()
         srcs = batch.column("source").to_pylist() if "source" in cols else [None] * len(rows)
         for row, src in zip(rows, srcs):
+            cur_row = row_idx
+            row_idx += 1
+            if stride_rows and (cur_row % row_stride) != 0:
+                continue
             if allowed and src not in allowed:
                 continue
             raw_b = row["bytes"] if isinstance(row, dict) else row
@@ -192,7 +211,17 @@ def sound(work: Path, name: str) -> None:
                 continue
             for h in bench.clip_pcm_hashes(full):
                 hashes.add(bytes.fromhex(h))
-            split = use if use == "limit" else "val" if clip_idx % 10 >= 7 else "train"
+            if use == "limit":
+                if limit_count < cap:
+                    split = "limit"
+                    limit_count += 1
+                elif extra_fit and extra_count < extra_cap:
+                    split = "val" if extra_count % 10 >= 7 else "train"
+                    extra_count += 1
+                else:
+                    break
+            else:
+                split = "val" if clip_idx % 10 >= 7 else "train"
             clip_idx += 1
             step = 10 * SR if max_chunks > 1 else 12 * SR
             for seg_i in range(max_chunks):
@@ -204,11 +233,11 @@ def sound(work: Path, name: str) -> None:
                 hashes.add(bytes.fromhex(bench.pcm_content_sha256(seg)))
                 notes.append({"n": len(seg), "split": split})
                 audio.append((seg / max(1e-3, np.abs(seg).max()) * 0.9 * 32767).astype(np.int16))
-                if len(notes) >= cap:
+                if len(notes) >= total_cap:
                     break
-            if len(notes) >= cap:
+            if len(notes) >= total_cap:
                 break
-        if len(notes) >= cap:
+        if len(notes) >= total_cap:
             break
     np.save(work / f"sound_{name}.npy", np.concatenate(audio))
     (work / f"sound_{name}.sha256").write_bytes(b"".join(sorted(hashes)))
@@ -301,8 +330,12 @@ class Kitchen:
     def __init__(self, work: Path, split: str):
         self.rooms = np.load(work / f"rooms_{split}.npy")
         pools: dict[bool, list[np.ndarray]] = {True: [], False: []}
+        self.music: list[np.ndarray] = []
         for name, spec in SOURCES["sound"].items():
-            pools[spec["speech"]] += recordings(work, name, split)
+            recs = recordings(work, name, split)
+            pools[spec["speech"]] += recs
+            if "music" in name:
+                self.music += recs
         self.people, self.household = pools[True], pools[False]
 
     def cut(self, pool: list[np.ndarray], r: np.random.Generator, n: int) -> np.ndarray:
@@ -325,10 +358,13 @@ class Kitchen:
             y = y + r.uniform(-0.65, 0.9) * lfilter(b, a, y)
         return y.astype(np.float32)
 
-    def noise(self, n: int, r: np.random.Generator, level: float, clatter: bool = False) -> np.ndarray:
+    def noise(self, n: int, r: np.random.Generator, level: float, clatter: bool = False, music_bed: bool = False) -> np.ndarray:
         """The microphones' own hiss and, most of the time, something else in the room."""
         out, u = r.standard_normal(n).astype(np.float32) * 10 ** (r.uniform(-66, -56) / 20), r.random()
-        if clatter:  # A hood and running water with clinking dishes, or a plain rush.
+        if music_bed and self.music:  # Playing music / AEC3 residual bed around a real call (+0..+12 dB SNR).
+            bed = self.reverb(np.resize(self.cut(self.music, r, n), n), r)
+            out += bed / (loudness(bed) + 1e-6) * 10 ** ((level - r.uniform(0, 12)) / 20)
+        elif clatter:  # A hood and running water with clinking dishes, or a plain rush.
             steady = pack().make_kitchen_noise(n, r) if u < 0.5 else pack().make_pink(n, r)
             out += steady * 10 ** ((level - r.uniform(2, 16)) / 20)
         elif u < 0.55:
@@ -340,7 +376,7 @@ class Kitchen:
             out += (rumble / (rumble.std() + 1e-9) * 10 ** ((level - r.uniform(8, 26)) / 20)).astype(np.float32)
         return out
 
-    def place(self, x: np.ndarray, r: np.random.Generator, start: float, tail_free: bool, clatter: bool = False) -> tuple[np.ndarray, float]:
+    def place(self, x: np.ndarray, r: np.random.Generator, start: float, tail_free: bool, clatter: bool = False, music_bed: bool = False) -> tuple[np.ndarray, float]:
         lead = int(r.uniform(1.15, 1.5) * SR)
         y, other, u, own = np.zeros(lead + len(x) + int(0.75 * SR), np.float32), None, r.random(), loudness(x)
         y[lead : lead + len(x)] = x
@@ -357,7 +393,7 @@ class Kitchen:
         y = self.reverb(y, r) if r.random() < 0.9 else y
         y = y if other is None else y + self.reverb(other, r)
         y, level = self.colour(y, r), float(r.uniform(-47, -17))
-        y = y / (loudness(y) + 1e-9) * 10 ** (level / 20) + self.noise(len(y), r, level, clatter)
+        y = y / (loudness(y) + 1e-9) * 10 ** (level / 20) + self.noise(len(y), r, level, clatter, music_bed)
         return as_captured(y), lead / SR
 
 
@@ -401,10 +437,13 @@ def windows(work: Path, split: str, what: str, part: int) -> None:
             r = np.random.default_rng([*seed, number])
             audio, note = calls[k] if kind == 0 else close[k]
             tail_free = kind == 1 or note["n"] / SR - note["end"] < 0.25
-            # Mix kitchen clatter/pink noise into a small fraction (~10%) of training calls so the
-            # probe survives dish/hood noise without sacrificing quiet far-field recall.
-            clatter = split == "train" and kind == 0 and r.random() < 0.10
-            y, lead = kitchen.place(np.asarray(audio, np.float32) / 32768, r, note["start"] if kind == 0 else 0.0, tail_free, clatter)
+            # Expose training calls to playing-music (~18%) and broadband kitchen/pink noise (~6%)
+            # so calls survive range hoods, running water, and music/AEC3 residuals without
+            # sacrificing quiet-room or short-burst false-alarm rejection.
+            bed_u = r.random()
+            music_bed = split == "train" and kind == 0 and bed_u < 0.18
+            clatter = split == "train" and kind == 0 and 0.18 <= bed_u < 0.24
+            y, lead = kitchen.place(np.asarray(audio, np.float32) / 32768, r, note["start"] if kind == 0 else 0.0, tail_free, clatter, music_bed)
             if kind == 1:
                 for end in range(int((lead + 0.35) * SR) + int(r.integers(1600)), len(y), int(0.3 * SR)):
                     look(y, end, 1, number, end / SR, 0, 0, 0)
@@ -416,29 +455,68 @@ def windows(work: Path, split: str, what: str, part: int) -> None:
                     look(y, int((stop + after) * SR), 0, number, after, *labels, note["child"])
     else:
         kind, first = 2 if SOURCES["sound"][what]["speech"] else 3, 500_000 * (1 + list(SOURCES["sound"]).index(what))
+        is_ami = 1.0 if what.startswith("ami-") else 0.0
         # In the fit people talk once close and dry, once across a room with something else going on. For the limit
-        # every other one does. Household sound comes as it is.
-        both = kind == 2 and split == "train"
-        takes = [(k, x, q) for k, x in enumerate(recordings(work, what, split)) for q in ((0, 1) if both else (k % 2 if split == "limit" and kind == 2 else 0,))]
+        # every other one does. Household sound comes as it is. Already far-field AMI sdm skips synthetic double-reverb.
+        both = kind == 2 and split == "train" and not is_ami
+        takes = [(k, x, q) for k, x in enumerate(recordings(work, what, split)) for q in ((0, 1) if both else (k % 2 if split == "limit" and kind == 2 and not is_ami else 0,))]
+        fade = np.linspace(0.0, np.pi, 240, dtype=np.float32)
+        fade_in, fade_out = 0.5 * (1.0 - np.cos(fade)), 0.5 * (1.0 + np.cos(fade))
         for k, x, across in takes[part::SOUND_PARTS]:
             r = np.random.default_rng([*seed, k, across])
-            x, level = np.asarray(x, np.float32) / 32768, float(r.uniform(-44, -16))
-            x = kitchen.colour(kitchen.reverb(x, r) if across or (kind == 3 and r.random() < 0.35) else x, r)
-            x = x / (loudness(x) + 1e-9) * 10 ** (level / 20)
-            y = as_captured(x + (kitchen.noise(len(x), r, level) if across else r.standard_normal(len(x)) * 9e-4))
+            x_raw = np.asarray(x, np.float32) / 32768
+            level = float(r.uniform(-44, -16))
+            x_proc = kitchen.colour(kitchen.reverb(x_raw, r) if across or (kind == 3 and r.random() < 0.35) else x_raw, r)
+            x_proc = x_proc / (loudness(x_proc) + 1e-9) * 10 ** (level / 20)
+            y = as_captured(x_proc + (kitchen.noise(len(x_proc), r, level) if across else r.standard_normal(len(x_proc)) * 9e-4))
             for end in display_rhythm(len(y)) if split == "limit" else range(LOOK + int(r.integers(3200)), len(y) + 1, int(0.4 * SR)):
                 look(y, end, kind, first + 2 * k + across, end / SR, 0, 0, 0)
+            # Synthesize isolated silence-bracketed short speech bursts (0.35-0.90 s in quiet room)
+            # matching the temporal envelope of standalone calls so the probe cannot learn a
+            # silence->burst shortcut, while keeping musan-music purely continuous.
+            n_bursts = (2 if split == "train" else 1) if kind == 2 else 0
+            for bi in range(n_bursts):
+                dur = int(r.uniform(0.35, 0.90) * SR)
+                if len(x_raw) < dur + 480:
+                    continue
+                st = int(r.integers(0, len(x_raw) - dur))
+                snip = x_raw[st : st + dur].copy()
+                snip[:240] *= fade_in
+                snip[-240:] *= fade_out
+                b_lvl = float(r.uniform(-44, -18))
+                if not is_ami and (across or r.random() < 0.5):
+                    snip = kitchen.reverb(snip, r)
+                snip = kitchen.colour(snip, r)
+                snip = snip / (loudness(snip) + 1e-9) * 10 ** (b_lvl / 20)
+                lead = int(r.uniform(1.15, 1.45) * SR)
+                trail = int(0.55 * SR)
+                yb = r.standard_normal(lead + dur + trail).astype(np.float32) * 10 ** (float(r.uniform(-64, -50)) / 20)
+                yb[lead : lead + dur] += snip
+                yb = as_captured(yb)
+                after_s = float(r.uniform(0.02, 0.35))
+                b_end = min(len(yb), lead + dur + int(after_s * SR))
+                look(yb, b_end, kind, first + 250_000 + 4 * k + 2 * across + bi, b_end / SR, 0, 0, 1)
     file.close()
     np.save(out.with_suffix(".npy"), np.array(notes, np.float32).reshape(-1, 6))  # Last: marks the part as complete.
 
 
 # --- Fit -----------------------------------------------------------------------------------------
-CALL, LOOKALIKE, EVERYDAY, BANK = 0, 1, 2, 4
-WEIGHT = {CALL: 1.0, LOOKALIKE: 0.35, EVERYDAY: 1.0, BANK: 0.08}
-EXTRA = {LOOKALIKE: 0.18, EVERYDAY: 0.30, BANK: 0.12}  # Shared by the few of each kind it still gets most wrong.
-RIDGE = 0.008
-FALSE_WAKES_PER_HOUR = 0.50  # Calibrated on the 6.5 h active EN/HE/RU speech subset of `limit`; non-speech MUSAN noise/music checked separately.
+CALL, LOOKALIKE, EVERYDAY, BURST, BANK = 0, 1, 2, 3, 4
+WEIGHT = {CALL: 1.35, LOOKALIKE: 0.35, EVERYDAY: 0.55, BURST: 0.45, BANK: 0.08}
+EXTRA = {LOOKALIKE: 0.18, EVERYDAY: 0.165, BURST: 0.135, BANK: 0.16}  # Shared by the few of each kind it still gets most wrong.
+CALL_HARD_EXTRA = 0.12  # Mild hard-positive emphasis on borderline calls (noisy/music/far-field, skipping bottom 1% outliers).
+CALL_HARD_PCT = 0.05
+RIDGE = 0.015
+AMI_WEIGHT_BOOST = 3.0
+FALSE_WAKES_PER_HOUR = 0.50  # Calibrated on the active EN/HE/RU + AMI sdm speech subset of `limit`; non-speech MUSAN noise/music checked separately.
+BURST_FALSE_WAKES_PER_HOUR = 1.00  # Isolated short-burst ceiling matching `quack-wake-bench.py` (`short_burst.faph <= 1.0/h`).
 SPREAD = 1.73  # How far 90% of everyday sound stayed under the first model's limit.
+
+
+def ami_clip_mask(clips: np.ndarray) -> np.ndarray:
+    """Identify AMI sdm clips from their deterministic `500_000 * (1 + corpus_idx)` clip-ID block."""
+    ami_blocks = [1 + idx for idx, name in enumerate(SOURCES["sound"]) if name.startswith("ami-")]
+    return np.isin(clips.astype(np.int64) // 500_000, ami_blocks)
 
 
 class Windows:
@@ -530,24 +608,44 @@ def read_bank(path: Path) -> np.ndarray:
 def fit(work: Path, bank: np.ndarray) -> np.ndarray:
     data, r = Windows(work, "train"), np.random.default_rng(3)
     kind, labels, clip = data.all[:, 0], data.all[:, 3:5], data.all[:, 1]
+    is_burst = data.all[:, 5] > 0.5
+    is_ami = ami_clip_mask(clip)
     calls, close = np.nonzero((kind == 0)[:, None] & (labels == 1)), np.nonzero((kind == 1)[:, None] & (labels == 0))
-    everyday = np.stack(np.nonzero((kind >= 2)[:, None] & (labels == 0)), 1)
+    everyday = np.stack(np.nonzero(((kind >= 2) & (~is_burst))[:, None] & (labels == 0)), 1)
+    bursts = np.stack(np.nonzero(((kind == 2) & is_burst)[:, None] & (labels == 0)), 1)
     model = np.zeros(DIMS + 1)
-    for lap in range(3):  # Each lap studies the everyday sound the last model found hardest, and a sample of the rest.
+    for lap in range(3):  # Each lap studies the hardest continuous sound AND isolated short bursts, plus a sample of the rest.
         if lap == 0:
-            hard, easy = everyday[:0], everyday[r.permutation(len(everyday))[:40_000]]
+            hard_c, easy_c = everyday[:0], everyday[r.permutation(len(everyday))[:32_000]]
+            hard_b, easy_b = bursts[:0], bursts[r.permutation(len(bursts))[:16_000]]
         else:
-            s = data.score(model[:-1].astype(np.float32), model[-1])[everyday[:, 0], everyday[:, 1]]
-            order, most = np.argsort(-s), min(25_000, len(s) // 2)
-            hard, rest = everyday[order[:most]], everyday[order[most:]]
-            easy = rest[r.permutation(len(rest))[:20_000]]
-        look = np.concatenate([calls[0], close[0], hard[:, 0], easy[:, 0]])
-        window = np.concatenate([calls[1], close[1], hard[:, 1], easy[:, 1]])
-        what = np.repeat([CALL, LOOKALIKE, EVERYDAY], [len(calls[0]), len(close[0]), len(hard) + len(easy)])
+            all_scores = data.score(model[:-1].astype(np.float32), model[-1])
+            sc = all_scores[everyday[:, 0], everyday[:, 1]]
+            oc, mc = np.argsort(-sc), min(20_000, len(sc) // 2)
+            hard_c, rest_c = everyday[oc[:mc]], everyday[oc[mc:]]
+            easy_c = rest_c[r.permutation(len(rest_c))[:16_000]]
+
+            sb = all_scores[bursts[:, 0], bursts[:, 1]]
+            ob, mb = np.argsort(-sb), min(12_000, len(sb) // 2)
+            hard_b, rest_b = bursts[ob[:mb]], bursts[ob[mb:]]
+            easy_b = rest_b[r.permutation(len(rest_b))[:10_000]]
+        look = np.concatenate([calls[0], close[0], hard_c[:, 0], easy_c[:, 0], hard_b[:, 0], easy_b[:, 0]])
+        window = np.concatenate([calls[1], close[1], hard_c[:, 1], easy_c[:, 1], hard_b[:, 1], easy_b[:, 1]])
+        what = np.repeat(
+            [CALL, LOOKALIKE, EVERYDAY, BURST],
+            [len(calls[0]), len(close[0]), len(hard_c) + len(easy_c), len(hard_b) + len(easy_b)],
+        )
         weight = np.ones(len(look), np.float32)
         _, same, count = np.unique(clip[calls[0]], return_inverse=True, return_counts=True)
         weight[what == CALL] = 1 / count[same]  # Every call counts once, however many windows hold it.
-        weight[len(look) - len(easy) :] = (len(everyday) - len(hard)) / len(easy)
+        c_easy_start = len(calls[0]) + len(close[0]) + len(hard_c)
+        c_end = c_easy_start + len(easy_c)
+        b_easy_start = c_end + len(hard_b)
+        weight[c_easy_start:c_end] = (len(everyday) - len(hard_c)) / len(easy_c)
+        weight[b_easy_start:] = (len(bursts) - len(hard_b)) / len(easy_b)
+        ami_sel = is_ami[look]
+        weight[(what == EVERYDAY) & ami_sel] *= AMI_WEIGHT_BOOST
+        weight[(what == BURST) & ami_sel] *= AMI_WEIGHT_BOOST
         order = np.argsort(look, kind="stable")  # As they lie on disk.
         look, window = look[order], window[order]
         what, weight = np.append(what[order], np.full(len(bank), BANK)), np.append(weight[order], np.ones(len(bank), np.float32))
@@ -566,8 +664,18 @@ def fit(work: Path, bank: np.ndarray) -> np.ndarray:
                 j = np.flatnonzero(what == k)
                 j = j[np.argsort(-z[j])[: 6 if k == BANK else max(64, len(j) * 12 // 1000)]]
                 more[j] += share / len(j)
+            jc = np.flatnonzero(what == CALL)
+            ord_c = np.argsort(z[jc])
+            lo = max(1, int(len(jc) * 0.01))
+            hi = max(lo + 64, int(len(jc) * (0.01 + CALL_HARD_PCT)))
+            hard_pos = jc[ord_c[lo:hi]]
+            more[hard_pos] += CALL_HARD_EXTRA / len(hard_pos)
             model, z, _ = solve(work / "fit.f16", y, more, model, curve)
-        print(f"lap {lap + 1}: {len(calls[0])} call windows, {len(close[0])} lookalikes, {len(hard)}+{len(easy)} of {len(everyday)} everyday", flush=True)
+        print(
+            f"lap {lap + 1}: {len(calls[0])} call windows, {len(close[0])} lookalikes, "
+            f"{len(hard_c)}+{len(easy_c)} of {len(everyday)} continuous, {len(hard_b)}+{len(easy_b)} of {len(bursts)} bursts",
+            flush=True,
+        )
     (work / "fit.f16").unlink()
     return model
 
@@ -584,10 +692,10 @@ def events(score: np.ndarray, notes: np.ndarray) -> np.ndarray:
     return np.sort(np.array(list(best.values())))[::-1]
 
 
-def limit_for(score: np.ndarray, notes: np.ndarray, hours: float, per_hour: float) -> float:
-    """A handful of false wakes is a poor ruler, so the limit follows the slope of the 100 closest calls instead."""
-    top = events(score, notes)[:100]
-    return float(top[-1] + (top - top[-1]).mean() * np.log(100 / (hours * per_hour)))
+def limit_for(score: np.ndarray, notes: np.ndarray, hours: float, per_hour: float, top_k: int = 40) -> float:
+    """A handful of false wakes is a poor ruler, so the limit follows the exponential tail of the closest calls."""
+    top = events(score, notes)[:top_k]
+    return float(top[-1] + (top - top[-1]).mean() * np.log(len(top) / (hours * per_hour)))
 
 
 def report(name: str, data: Windows, w: np.ndarray, b: float, limit: float) -> None:
@@ -686,15 +794,23 @@ def main() -> None:
             return export_test_voices(work, args.test_voices)
         each(sound, *((name,) for name in SOURCES["sound"]))
         each(windows, *((s, "speech", p) for s in splits for p in range(PARTS)))
-        uses = {n: ("train", "val") if c["use"] == "fit" else ("limit",) for n, c in SOURCES["sound"].items()}
+        uses = {
+            n: (("train", "val", "limit") if c.get("extra_fit") else (("train", "val") if c["use"] == "fit" else ("limit",)))
+            for n, c in SOURCES["sound"].items()
+        }
         each(windows, *((s, n, p) for n in uses for s in uses[n] for p in range(SOUND_PARTS)))
     bank = read_bank(args.bank)
     model = fit(work, bank)
     w, b, val, everyday = model[:-1].astype(np.float32), float(model[-1]), Windows(work, "val"), Windows(work, "limit")
     s = everyday.score(w, b).max(1)
-    # Calibrate limit & spread on active multilingual speech (`kind == 2`); quiet ambient/instrumental
-    # audio (`kind == 3`) sits ~0.9 logits lower and would otherwise drag down p90 and dilute hours.
-    speech_mask = everyday.all[:, 0] == 2
+    # Calibrate limit on BOTH continuous active multilingual/far-field speech AND isolated short
+    # speech bursts (`note[:, 5] == 1`), while anchoring SPREAD p90 strictly on the baseline FLEURS
+    # continuous speech subset (`~is_ami & ~is_burst`) so runtime margin constants stay invariant.
+    is_ami = ami_clip_mask(everyday.all[:, 1])
+    is_burst = everyday.all[:, 5] > 0.5
+    speech_cont_mask = (everyday.all[:, 0] == 2) & (~is_burst)
+    base_speech_mask = speech_cont_mask & (~is_ami)
+    burst_mask = (everyday.all[:, 0] == 2) & is_burst
     speech_hours = sum(
         n["n"]
         for name, cfg in SOURCES["sound"].items()
@@ -702,11 +818,20 @@ def main() -> None:
         for n in json.loads((work / f"sound_{name}.json").read_text())
         if n["split"] == "limit"
     ) / SR / 3600
-    limit = limit_for(s[speech_mask], everyday.all[speech_mask], speech_hours, FALSE_WAKES_PER_HOUR)
-    scale = SPREAD / (limit - float(np.percentile(s[speech_mask], 90)))
+    # Each short-burst clip spans ~2.35 s of silence-bracketed conversational turn time.
+    burst_hours = max(float(np.sum(burst_mask)) * 2.35 / 3600.0, 0.25)
+    limit_cont = limit_for(s[speech_cont_mask], everyday.all[speech_cont_mask], speech_hours, FALSE_WAKES_PER_HOUR)
+    limit_burst = limit_for(s[burst_mask], everyday.all[burst_mask], burst_hours, BURST_FALSE_WAKES_PER_HOUR) if burst_mask.any() else limit_cont
+    limit = max(limit_cont, limit_burst)
+    scale = SPREAD / (limit - float(np.percentile(s[base_speech_mask], 90)))
     closest = float(((bank @ w + b).max() - limit) * scale)
-    nonspeech_fa = int(np.sum(events(s[~speech_mask], everyday.all[~speech_mask]) >= limit))
-    print(f"limit set on {speech_hours:.1f} h of unseen speech: {np.sum(events(s[speech_mask], everyday.all[speech_mask]) >= limit)} speech FAs, {nonspeech_fa} non-speech FAs")
+    nonspeech_cont_mask = (everyday.all[:, 0] != 2) & (~is_burst)
+    nonspeech_fa = int(np.sum(events(s[nonspeech_cont_mask], everyday.all[nonspeech_cont_mask]) >= limit)) if nonspeech_cont_mask.any() else 0
+    burst_fa = int(np.sum(events(s[burst_mask], everyday.all[burst_mask]) >= limit)) if burst_mask.any() else 0
+    print(
+        f"limit set on {speech_hours:.1f} h speech (lim={limit_cont:.3f}) + {burst_hours:.2f} h short bursts (lim={limit_burst:.3f}) -> lim={limit:.3f}: "
+        f"{np.sum(events(s[speech_cont_mask], everyday.all[speech_cont_mask]) >= limit)} speech FAs, {burst_fa} burst FAs, {nonspeech_fa} non-speech FAs"
+    )
     report("validation", val, w, b, limit)
     print(f"stored everyday sound comes within {closest:+.2f} of the limit (must stay under -0.55)")
     if closest > -0.55:

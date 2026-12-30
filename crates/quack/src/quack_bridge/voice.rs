@@ -6279,6 +6279,25 @@ impl QuackApplianceController {
                                 }
                             }
                         }
+                        Ok(Some(VoiceEvent::InputTranscriptRevised(transcript))) => {
+                            // Same-`item_id` in-place ASR revision (extension or morphological
+                            // correction of the already-delivered utterance): update ONLY the
+                            // heard transcript, live caption, and trace without cancelling
+                            // personal voice memory capture or aborting active playback.
+                            if !self_echo_suppressed_in_turn && !transcript.trim().is_empty() {
+                                heard.clear();
+                                append_live_caption(&mut heard, &transcript);
+                                let spoken_langs = runtime.ctx.locale().spoken_languages;
+                                let safe_heard =
+                                    quack_agent::sanitize_input_transcript(&heard, &spoken_langs)
+                                        .unwrap_or_default();
+                                if !safe_heard.trim().is_empty() {
+                                    saw_user_input_transcript = true;
+                                    saw_input_transcript_bg.store(true, Ordering::Release);
+                                    dialogue(DialogueUpdate::Heard(safe_heard));
+                                }
+                            }
+                        }
                         Ok(Some(VoiceEvent::InputTranscriptComplete(transcript))) => {
                             if session.requires_transcribed_input()
                                 && (sound_handoff || (admission.allows_reply() && finalized_input
@@ -9029,6 +9048,11 @@ impl QuackApplianceController {
                         if let Some(transcript) = transcript {
                             input_transcript = transcript;
 
+                        }
+                    }
+                    VoiceEvent::InputTranscriptRevised(transcript) => {
+                        if !transcript.trim().is_empty() {
+                            input_transcript = transcript;
                         }
                     }
                     VoiceEvent::OutputTranscript(s) => {
@@ -18929,6 +18953,73 @@ mod capture_tests {
             "unannounced sound after pre-tool filler must withdraw with sound_unannounced"
         );
         handle2.cancel(&controller);
+    }
+
+    #[cfg(feature = "qa")]
+    #[test]
+    fn input_transcript_revised_updates_caption_without_aborting_memory_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+        let rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        let controller =
+            crate::quack_bridge::QuackApplianceController::from_config_with_override(
+                &cfg,
+                Some(rt_cfg),
+            )
+            .unwrap();
+        let player = audio::Player::headless(48_000);
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session = Arc::new(ScriptedResultVoiceSession::new());
+        session.push_ok(VoiceEvent::SessionReady);
+        session.push_ok(VoiceEvent::InputTranscriptComplete(Some("Play the dock".into())));
+        // Same-item in-place revision arrives AFTER the first final and DURING assistant output.
+        session.push_ok(VoiceEvent::OutputTranscript("Here is the duck!".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![40u8; 4_800]));
+        session.push_ok(VoiceEvent::InputTranscriptRevised("Play the duck".into()));
+        session.push_ok(VoiceEvent::AudioPcm24k(vec![40u8; 4_800]));
+        session.push_ok(VoiceEvent::TurnComplete);
+        controller.inject_qa_voice(session);
+        let handle = controller
+            .start_live_voice_turn(player.clone(), core_tx, ui_tx, None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut heard_updates = Vec::new();
+        while Instant::now() < deadline {
+            let _ = player.render_frames(480, 1);
+            while let Ok(cmd) = ui_rx.try_recv() {
+                if let crate::core::UiCommand::Dialogue {
+                    update: crate::core::DialogueUpdate::Heard(text),
+                    ..
+                } = cmd
+                {
+                    heard_updates.push(text);
+                }
+            }
+            if !controller.runtime().ctx.traces.recent(4).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            heard_updates.iter().any(|t| t == "Play the duck"),
+            "InputTranscriptRevised must update live caption to revised text, got {heard_updates:?}"
+        );
+        let trace = controller
+            .runtime()
+            .ctx
+            .traces
+            .recent(4)
+            .into_iter()
+            .next()
+            .expect("expected completed TurnTrace");
+        assert!(
+            trace.first_audio_ms.is_some(),
+            "InputTranscriptRevised must not abort active assistant playback"
+        );
+        handle.cancel(&controller);
     }
 
     #[cfg(feature = "qa")]

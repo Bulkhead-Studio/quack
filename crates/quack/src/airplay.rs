@@ -40,8 +40,8 @@ pub const AIRPLAY_PCM: StreamFormat = StreamFormat {
     channels: 2,
 };
 const PCM: StreamFormat = AIRPLAY_PCM;
-/// The music page's spectrum (crate::spectrum), measured from the audio: off, the page shows a
-/// larger picture instead (its `music-spectrum-shown`). Both switch on together.
+/// The music page's spectrum (crate::spectrum), measured from the audio: disabled so the page
+/// shows a larger cover image instead.
 const SPECTRUM: bool = false;
 /// No audio for this long: the stream is finished (a pause or the end of the session).
 const IDLE_CLOSE: Duration = Duration::from_millis(1500);

@@ -537,7 +537,11 @@ mod tests {
 
         let kitchen = VirtualSpatialKitchen::thinksmart_kitchen();
         let sr = SPATIAL_SAMPLE_RATE as usize;
-        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig::default());
+        // Exercise explicit opt-in CDR playback bypass alongside default MVDR un-parking.
+        let mut proc = DualMicSpatialProcessor::with_config(SpatialConfig {
+            cdr_enabled: true,
+            ..SpatialConfig::default()
+        });
 
         // 1. 1.0 s quiet room floor (-60 dBFS), then 5.0 s sudden -32 dBFS range hood at -55°.
         let mut rng = Lcg(0x57E9_0001);
