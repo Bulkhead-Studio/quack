@@ -2281,8 +2281,12 @@ export component CompanionWindow inherits Window {
             return;
         }
         if (direction == -1 && root.norm-page == "youtube" && root.youtube-playing && !root.youtube-kids-blocked) {
-            Feedback.back();
-            root.youtube-back-to-browse();
+            if (root.youtube-audio-only) {
+                root.move-shell-history(0, true);
+            } else {
+                Feedback.back();
+                root.youtube-back-to-browse();
+            }
             return;
         }
         if (direction == -1 && root.norm-page == "cameras") {
@@ -3766,6 +3770,7 @@ export component CompanionWindow inherits Window {
             add-voice-clicked(id) => { root.wake-word-add-voice-clicked(id); }
             delete-clicked(id) => { root.wake-word-deleted(id); }
             sensitivity-changed(level) => { root.wake-sensitivity-selected(level); }
+            wake-chime-toggled(on) => { root.wake-chime-toggled(on); }
             record-new-clicked => { root.wake-record-new-clicked(); }
             back => { root.move-shell(-1); }
             talk-clicked => { root.talk-clicked(); }
@@ -7018,7 +7023,7 @@ export component CompanionWindow inherits Window {
                 self.last-cross = 0px;
                 self.preview-clock = direction == -1 && root.norm-page != "home"
                     && !root.has-back-overlay && root.sounds-title == ""
-                    && !(root.norm-page == "youtube" && root.youtube-playing)
+                    && !(root.norm-page == "youtube" && root.youtube-playing && !root.youtube-audio-only)
                     && !(root.norm-page == "chat" && root.chat-open-session-id != "")
                     && root.shell-history(root.page, -1, false) == "home";
             } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {

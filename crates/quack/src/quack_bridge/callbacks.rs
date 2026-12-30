@@ -603,11 +603,7 @@ impl QuackApplianceController {
         {
             let c = Arc::clone(&controller);
             screen.on_youtube_toggle_audio_only(move || {
-                let entering_audio_only = !c.runtime.ctx.youtube.playback_state().audio_only;
                 c.invoke_touch("youtube.control", json!({ "action": "audio_only" }));
-                if entering_audio_only {
-                    c.invoke_touch("app.open", json!({ "app": "clock" }));
-                }
             });
         }
         {

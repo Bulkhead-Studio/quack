@@ -14,10 +14,11 @@ impl QuackApplianceController {
         use crate::core::ActiveMediaView;
 
         let ctx = &self.runtime.ctx;
-        let youtube = ctx.youtube.playback_state().status;
+        let yt = ctx.youtube.playback_state();
         let music = ctx.music.now_playing();
-        let media = if youtube == YouTubeStatus::Playing
-            || (youtube != YouTubeStatus::Paused && crate::ui::webview::youtube_active())
+        let media = if !yt.audio_only
+            && (yt.status == YouTubeStatus::Playing
+                || (yt.status != YouTubeStatus::Paused && crate::ui::webview::youtube_active()))
         {
             Some(ActiveMediaView::YouTube)
         } else if music.playing && !music.paused {

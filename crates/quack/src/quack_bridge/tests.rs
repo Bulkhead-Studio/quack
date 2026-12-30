@@ -11307,6 +11307,86 @@ mod wave2_bridge_tests {
     }
 
     #[test]
+    fn youtube_voice_audio_only_exits_youtube_page_to_home_and_canvas_return_stays_on_clock() {
+        use crate::ui::renderer::{Kind, prepare_fb};
+        use quack_agent::youtube::YouTubeStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.state_dir = dir.path().display().to_string();
+        cfg.audio.backend = "null".into();
+        let mut rt_cfg = quack_agent::tools::QuackRuntimeConfig::new(dir.path().join("runtime"));
+        rt_cfg.youtube_service = Some(Arc::new(quack_agent::youtube::YouTubeService::with_fixture()));
+        rt_cfg.allow_media_fixtures = true;
+        let controller =
+            QuackApplianceController::from_config_with_override(&cfg, Some(rt_cfg)).unwrap();
+        let (core_tx, _core_rx) = std::sync::mpsc::channel();
+        let mut driver = QuackUiDriver::new(
+            Arc::clone(&controller),
+            audio::Player::headless(48_000),
+            core_tx,
+        );
+        let prepared = prepare_fb(Kind::Headless, Path::new(""), 0).unwrap();
+        prepared.screen.set_still(true);
+        driver.wire_callbacks(&prepared.screen);
+        driver.sync_now(&prepared.screen);
+
+        // Start a YouTube video: active_app and Slint page move to "youtube".
+        let play = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "youtube.play",
+            json!({ "query": "pasta" }),
+        );
+        assert!(play.ok, "{:?}", play.output);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert_eq!(controller.runtime.ctx.settings.get().active_app, "youtube");
+        assert_eq!(Screen::get_page(&prepared.screen), "youtube");
+        assert!(prepared.screen.get_youtube_playing());
+        assert!(!prepared.screen.get_youtube_audio_only());
+
+        // Voice switches to audio-only: must immediately leave the YouTube Listen-Only screen for Home.
+        let a_on = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "youtube.control",
+            json!({ "action": "audio_only" }),
+        );
+        assert!(a_on.ok, "{:?}", a_on.output);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert_eq!(controller.runtime.ctx.youtube.playback_state().status, YouTubeStatus::Playing);
+        assert!(controller.runtime.ctx.youtube.playback_state().audio_only);
+        assert_eq!(controller.runtime.ctx.settings.get().active_app, "clock");
+        assert_eq!(Screen::get_page(&prepared.screen), "home");
+        assert!(prepared.screen.get_youtube_audio_only());
+
+        // Expired canvas while YouTube is playing audio-only must return to clock/home, not youtube.
+        controller.return_from_expired_canvas(&prepared.screen);
+        assert_eq!(controller.runtime.ctx.settings.get().active_app, "clock");
+        assert_eq!(Screen::get_page(&prepared.screen), "home");
+
+        // Voice restoring video brings YouTube back to foreground immediately.
+        let a_off = controller.invoke_sync(
+            CallerPrincipal::FamilyVoice,
+            "youtube.control",
+            json!({ "action": "audio_only", "query": "video" }),
+        );
+        assert!(a_off.ok, "{:?}", a_off.output);
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(!controller.runtime.ctx.youtube.playback_state().audio_only);
+        assert_eq!(controller.runtime.ctx.settings.get().active_app, "youtube");
+        assert_eq!(Screen::get_page(&prepared.screen), "youtube");
+        assert!(!prepared.screen.get_youtube_audio_only());
+
+        // Touch Listen-Only toggle uses the exact same single source of truth and returns to home.
+        prepared.screen.invoke_youtube_toggle_audio_only();
+        controller.flush_touch_queue();
+        driver.poll(&prepared.screen, crate::core::Phase::Home);
+        assert!(controller.runtime.ctx.youtube.playback_state().audio_only);
+        assert_eq!(controller.runtime.ctx.settings.get().active_app, "clock");
+        assert_eq!(Screen::get_page(&prepared.screen), "home");
+        assert!(prepared.screen.get_youtube_audio_only());
+    }
+
+    #[test]
     fn wake_chime_touch_toggle_updates_settings_and_projects_back_to_screen() {
         use crate::ui::renderer::{Kind, prepare_fb};
 

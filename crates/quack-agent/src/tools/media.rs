@@ -184,7 +184,8 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 let _ = c.ambient.stop_if_owner(pid);
                             }
                             let stopped_music = c.music.stop_local();
-                            let _ = c.settings.set_active_app("youtube");
+                            let target_app = if audio_only { "clock" } else { "youtube" };
+                            let _ = c.settings.set_active_app(target_app);
                             (stopped_sound, stopped_music)
                         })
                         .await
@@ -258,6 +259,32 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                 .youtube
                                 .set_audio_only(next_enabled)
                                 .map_err(tool_err)?;
+                            let active_playback = matches!(
+                                c.youtube.playback_state().status,
+                                crate::youtube::YouTubeStatus::Playing
+                                    | crate::youtube::YouTubeStatus::Paused
+                            );
+                            let switched_app = if audio_only
+                                && active_playback
+                                && c.settings.get().active_app == "youtube"
+                            {
+                                let _ = c.settings.set_active_app("clock");
+                                Some("clock")
+                            } else if !audio_only
+                                && active_playback
+                                && c.settings.get().active_app != "youtube"
+                            {
+                                let _ = c.settings.set_active_app("youtube");
+                                Some("youtube")
+                            } else {
+                                None
+                            };
+                            log::info!(
+                                event = "youtube_audio_only_route",
+                                audio_only = audio_only,
+                                switched_app = switched_app.unwrap_or("unchanged");
+                                "updated YouTube audio-only routing"
+                            );
                             Ok(json!({
                                 "status": "ok",
                                 "action": "audio_only",
@@ -338,7 +365,12 @@ pub(super) fn register(tools: &mut BTreeMap<String, Arc<dyn Tool>>, ctx: &Arc<Ru
                                             let _ = c.ambient.stop_if_owner(pid);
                                         }
                                         let stopped_music = c.music.stop_local();
-                                        let _ = c.settings.set_active_app("youtube");
+                                        let target_app = if entry.audio_only {
+                                            "clock"
+                                        } else {
+                                            "youtube"
+                                        };
+                                        let _ = c.settings.set_active_app(target_app);
                                         (stopped_sound, stopped_music)
                                     },
                                 )

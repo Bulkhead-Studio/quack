@@ -1356,8 +1356,12 @@ export component QuackYouTubeApp inherits Rectangle {
                 accessible-role: button;
                 accessible-label: "Back";
                 clicked => {
-                    Feedback.back();
-                    root.back-to-browse();
+                    if (root.audio-only) {
+                        root.back-to-clock();
+                    } else {
+                        Feedback.back();
+                        root.back-to-browse();
+                    }
                 }
             }
 

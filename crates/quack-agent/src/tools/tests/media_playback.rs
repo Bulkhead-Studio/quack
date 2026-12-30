@@ -1169,3 +1169,134 @@ async fn youtube_control_traces_preserve_sanitized_action_and_error_category() {
     assert!(ok_entry.ok);
 }
 
+#[tokio::test]
+async fn youtube_audio_only_voice_and_play_route_away_from_youtube_screen() {
+    let dir = tempdir().unwrap();
+    let mut cfg = QuackRuntimeConfig::new(dir.path());
+    cfg.allow_media_fixtures = true;
+    let rt = QuackRuntime::new(cfg).unwrap();
+
+    // Working neighbor: video playback opens the YouTube stage.
+    let play_video = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.play",
+            json!({ "query": "pasta" }),
+        )
+        .await;
+    assert!(play_video.ok, "{:?}", play_video.output);
+    assert_eq!(rt.ctx.settings.get().active_app, "youtube");
+    assert!(!rt.ctx.youtube.playback_state().audio_only);
+
+    // Kitchen field bug: asking for audio-only via voice while watching video must leave the
+    // YouTube stage immediately for the Calm Clock instead of stranding on Listen-Only for 45 s.
+    let a_on = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.control",
+            json!({ "action": "audio_only" }),
+        )
+        .await;
+    assert!(a_on.ok, "{:?}", a_on.output);
+    assert_eq!(a_on.output["audio_only"], true);
+    assert_eq!(
+        rt.ctx.settings.get().active_app,
+        "clock",
+        "voice audio_only from YouTube video must immediately return to clock"
+    );
+
+    // Calling audio_only on an unrelated app must not hijack that app.
+    rt.ctx.settings.set_active_app("weather").unwrap();
+    let a_still_on = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.control",
+            json!({ "action": "audio_only", "query": "on" }),
+        )
+        .await;
+    assert!(a_still_on.ok, "{:?}", a_still_on.output);
+    assert_eq!(rt.ctx.settings.get().active_app, "weather");
+
+    // Restoring video by voice from Clock immediately brings YouTube back on screen.
+    rt.ctx.settings.set_active_app("clock").unwrap();
+    let a_off = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.control",
+            json!({ "action": "audio_only", "query": "video" }),
+        )
+        .await;
+    assert!(a_off.ok, "{:?}", a_off.output);
+    assert_eq!(a_off.output["audio_only"], false);
+    assert_eq!(
+        rt.ctx.settings.get().active_app,
+        "youtube",
+        "restoring video via voice must reopen YouTube immediately"
+    );
+
+    // Direct audio-only youtube.play must route to clock instead of Listen-Only.
+    let play_audio_only = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.play",
+            json!({ "query": "lofi", "audio_only": true }),
+        )
+        .await;
+    assert!(play_audio_only.ok, "{:?}", play_audio_only.output);
+    assert!(rt.ctx.youtube.playback_state().audio_only);
+    assert_eq!(
+        rt.ctx.settings.get().active_app,
+        "clock",
+        "youtube.play(audio_only=true) must route to clock"
+    );
+
+    // Continuing an audio-only history entry routes to clock; continuing a video entry routes to youtube.
+    let _ = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.control",
+            json!({ "action": "stop" }),
+        )
+        .await;
+    rt.ctx.settings.set_active_app("youtube").unwrap();
+    rt.ctx.youtube_history.record_position(crate::YouTubeHistoryEntry {
+        video_id: "qkDuckSng01".into(),
+        title: "Five Little Ducks — Kids Sing-Along".into(),
+        channel: "Little Pond Music".into(),
+        channel_id: Some("UCQuackFixture0000000002".into()),
+        position_secs: 42,
+        duration_secs: 185,
+        audio_only: true,
+        updated_at_epoch: 1_760_000_200,
+    });
+    let cont_audio = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.control",
+            json!({ "action": "continue" }),
+        )
+        .await;
+    assert!(cont_audio.ok, "{:?}", cont_audio.output);
+    assert_eq!(rt.ctx.settings.get().active_app, "clock");
+
+    rt.ctx.youtube_history.record_position(crate::YouTubeHistoryEntry {
+        video_id: "qkDuckSng01".into(),
+        title: "Five Little Ducks — Kids Sing-Along".into(),
+        channel: "Little Pond Music".into(),
+        channel_id: Some("UCQuackFixture0000000002".into()),
+        position_secs: 55,
+        duration_secs: 185,
+        audio_only: false,
+        updated_at_epoch: 1_760_000_300,
+    });
+    let cont_video = rt
+        .invoke(
+            CallerPrincipal::FamilyVoice,
+            "youtube.control",
+            json!({ "action": "continue" }),
+        )
+        .await;
+    assert!(cont_video.ok, "{:?}", cont_video.output);
+    assert_eq!(rt.ctx.settings.get().active_app, "youtube");
+}
+
