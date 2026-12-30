@@ -375,6 +375,7 @@ pub(super) fn strip_song_wrappers(raw: &str) -> &str {
             "השיר ",
             "שיר ",
             "песню ",
+            "песня ",
             "трек ",
             "композицию ",
         ],
@@ -401,6 +402,44 @@ pub(super) fn strip_song_wrappers(raw: &str) -> &str {
     } else {
         stripped
     }
+}
+
+/// Strip a trailing English `" song"` / `" track"` wrapper ONLY when at least 2
+/// non-article core words remain in the title (`"Baby Shark song"` -> `"Baby Shark"`,
+/// `"The Happy Birthday song"` -> `"The Happy Birthday"`), so literal titles like
+/// `"Love Song"`, `"The Happy Song"`, `"The Duck Song"`, or `"Theme Song"` are never
+/// truncated. Caller runs the untouched literal query first.
+fn strip_trailing_english_song_suffix(title: &str) -> Option<&str> {
+    let trimmed = title.trim();
+    let head = [" song", " track"].iter().find_map(|suffix| {
+        let cut = trimmed.len().checked_sub(suffix.len())?;
+        (trimmed.is_char_boundary(cut) && trimmed[cut..].eq_ignore_ascii_case(suffix))
+            .then(|| trimmed[..cut].trim())
+    })?;
+    let core_words = words(head)
+        .into_iter()
+        .filter(|w| !matches!(w.as_str(), "the" | "a" | "an"))
+        .count();
+    (core_words >= 2).then_some(head)
+}
+
+/// Strip leading song/recording wrappers and, when safe (`>= 2` core words remain),
+/// trailing `" song"` / `" track"` on either a title-only query or the title side
+/// of a credit pair (`"Baby Shark song by Pinkfong"` -> `"Baby Shark by Pinkfong"`).
+pub(super) fn strip_song_wrappers_with_trailing(raw: &str) -> std::borrow::Cow<'_, str> {
+    let base = strip_song_wrappers(raw);
+    if let Some((title_part, raw_conn, canonical, artist_part)) = split_credit_parts(base)
+        && !(canonical == " by " && is_literal_by_phrase(title_part, artist_part))
+    {
+        if let Some(stripped_title) = strip_trailing_english_song_suffix(title_part) {
+            return std::borrow::Cow::Owned(format!("{stripped_title}{raw_conn}{artist_part}"));
+        }
+        return std::borrow::Cow::Borrowed(base);
+    }
+    if let Some(stripped_title) = strip_trailing_english_song_suffix(base) {
+        return std::borrow::Cow::Borrowed(stripped_title);
+    }
+    std::borrow::Cow::Borrowed(base)
 }
 
 pub(super) fn split_credit_parts(raw: &str) -> Option<(&str, &str, &str, &str)> {

@@ -144,6 +144,7 @@ pub fn voice_facade_tool_definitions(runtime: &QuackRuntime) -> Vec<ToolDefiniti
                     "properties": {
                         "action": { "type": "string", "enum": ["play", "search", "pause", "resume", "next", "previous", "seek", "close", "audio_only", "captions", "find_moment", "continue", "transfer"] },
                         "query": { "type": "string" },
+                        "video_id": { "type": "string" },
                         "position_secs": { "type": "integer" },
                         "delta_secs": { "type": "integer" }
                     },
@@ -627,6 +628,7 @@ pub fn resolve_voice_facade_call(name: &str, args: Value) -> Result<(String, Val
             match action.as_str() {
                 "play" => {
                     let mut out = Map::new();
+                    copy_opt_str(&mut out, &obj, "video_id");
                     copy_opt_str(&mut out, &obj, "query");
                     Ok(("youtube.play".into(), Value::Object(out)))
                 }
@@ -2355,5 +2357,51 @@ mod tests {
                 check_gemini_live_schema(&def.name, "parameters", params);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn youtube_facade_play_forwards_video_id_from_search_without_drifting() {
+        let (tool, args) = resolve_voice_facade_call(
+            "youtube",
+            json!({ "action": "play", "video_id": "qkKidsB0007" }),
+        )
+        .expect("youtube play with video_id must resolve");
+        assert_eq!(tool, "youtube.play");
+        assert_eq!(args["video_id"], "qkKidsB0007");
+        assert!(args.get("query").is_none());
+
+        // End-to-end against QuackRuntime: search caches results, then youtube(play, video_id)
+        // plays that exact video directly instead of re-searching and drifting to rank #0.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = QuackRuntimeConfig::new(dir.path().to_path_buf());
+        cfg.allow_media_fixtures = true;
+        let rt = QuackRuntime::new(cfg).unwrap();
+        let defs = voice_facade_tool_definitions(&rt);
+        let yt_def = defs.iter().find(|d| d.name == "youtube").expect("youtube tool declared");
+        assert!(
+            yt_def.parameters.as_ref().unwrap()["properties"].get("video_id").is_some(),
+            "youtube facade schema must declare video_id"
+        );
+        let (s_tool, s_args) =
+            resolve_voice_facade_call("youtube", json!({ "action": "search", "query": "kids" }))
+                .unwrap();
+        let search_res = rt
+            .invoke(crate::policy::CallerPrincipal::FamilyVoice, &s_tool, s_args)
+            .await;
+        assert!(search_res.ok, "search failed: {:?}", search_res.output);
+        let (p_tool, p_args) = resolve_voice_facade_call(
+            "youtube",
+            json!({ "action": "play", "video_id": "qkKidsB0007" }),
+        )
+        .unwrap();
+        let play_res = rt
+            .invoke(crate::policy::CallerPrincipal::FamilyVoice, &p_tool, p_args)
+            .await;
+        assert!(play_res.ok, "play by video_id failed: {:?}", play_res.output);
+        assert_eq!(play_res.output["playback"]["video_id"], "qkKidsB0007");
+        assert_eq!(
+            play_res.output["playback"]["title"],
+            "Wheels on the Bus — Happy Kids Sing-Along"
+        );
     }
 }

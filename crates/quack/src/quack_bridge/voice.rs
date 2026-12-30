@@ -1746,6 +1746,7 @@ pub struct LiveVoiceTurnHandle {
     local_speech_confirmed: Arc<AtomicBool>,
     local_vad_eos_fallback: Arc<Mutex<LocalVadEosFallback>>,
     silent_ack_fence: SilentAckCloseFence,
+    in_flight_tool_active: Arc<AtomicBool>,
     pub(super) turn_id: u64,
 }
 
@@ -1903,6 +1904,55 @@ impl LiveVoiceTurnHandle {
     /// True while this turn is in the silent-ack `CloseMicPreserveSession` closing window.
     pub fn is_silent_ack_closing(&self) -> bool {
         self.silent_ack_fence.is_closing()
+    }
+
+    /// True once a silent-ack closing window has already committed terminal close.
+    pub fn is_silent_ack_closed(&self) -> bool {
+        self.silent_ack_fence.is_closed()
+    }
+
+    /// True while at least one tool call (`music.play`, `youtube.play`, etc.) is actively
+    /// executing for the current turn, so `Core::on_mic` gates uplink audio behind local
+    /// neural VAD instead of letting unconfirmed room noise trip cloud `server_vad`.
+    pub fn is_tool_in_flight(&self) -> bool {
+        self.in_flight_tool_active.load(Ordering::Acquire)
+    }
+
+    /// Triggers local barge-in under `outbound_fence` with a FIFO interrupt barrier and replays
+    /// buffered consonant-onset frames strictly after `session.interrupt().await` completes.
+    pub fn local_barge_in_with_replay(
+        &self,
+        controller: &QuackApplianceController,
+        replay_frames: &[audio::CaptureFrame],
+    ) {
+        self.silent_ack_fence.arm_interrupt_barrier(|barrier_rx| {
+            self.barge_in_pace_bytes
+                .store(BARGE_IN_PREROLL_PACE_BUDGET_BYTES, Ordering::Release);
+            self.local_eos_armed_gen.store(0, Ordering::Release);
+            self.local_vad_eos_ms_since_session.store(0, Ordering::Release);
+            self.local_speech_confirmed.store(false, Ordering::Release);
+            self.local_barge_in.store(true, Ordering::Release);
+            let _ = self
+                .pcm_tx
+                .try_send(VoiceUplink::AwaitInterruptBarrier(barrier_rx));
+        });
+        self.barge_in_wake.notify_one();
+        controller.voice_sound_boundary.store(0, Ordering::Release);
+        self.voice_stream.lock().unwrap().abort_and_clear(false);
+        controller.mark_ui_dirty();
+        let silence = [0i16; 320];
+        for _ in 0..crate::core::SPEAKING_BARGE_IN_SILENCE_PREFIX_FRAMES {
+            self.push_pcm(&silence);
+        }
+        for pre in replay_frames {
+            self.push_capture_frame(pre, true);
+        }
+        log::info!(
+            event = "quack_voice_local_barge_in",
+            turn_id = self.turn_id;
+            "Project Quack direct voice turn {} local barge-in flushed speaker audio",
+            self.turn_id
+        );
     }
 
     /// Marks this session as attached to `Core`'s local `RoomVad` from turn creation so even
@@ -2684,6 +2734,8 @@ impl QuackApplianceController {
         let outbound_fence_bg = Arc::clone(&outbound_fence);
         let silent_ack_fence = SilentAckCloseFence::new(Arc::clone(&outbound_fence));
         let silent_ack_fence_bg = silent_ack_fence.clone();
+        let in_flight_tool_active = Arc::new(AtomicBool::new(false));
+        let in_flight_tool_active_bg = Arc::clone(&in_flight_tool_active);
         let preserve_resume_bg = Arc::clone(&preserve_resume);
         let speech_seen_before_idle_bg = Arc::clone(&speech_seen_before_idle);
         let stream_bg = Arc::clone(&voice_stream);
@@ -4162,6 +4214,7 @@ impl QuackApplianceController {
             };
 
             'live: loop {
+                in_flight_tool_active_bg.store(!in_flight_tools.is_empty(), Ordering::Release);
                 // Always lift an expired stray-turn fence before short-circuiting so non-launch
                 // follow-up tools never leave an expired fence armed across iterations.
                 let stray_fence_active = post_tool_stray_fence.is_active(Instant::now());
@@ -7501,6 +7554,7 @@ impl QuackApplianceController {
                             ) {
                                 prev.handle.abort();
                             }
+                            in_flight_tool_active_bg.store(true, Ordering::Release);
                             silent_tool_turn_complete_skipped = false;
                             post_tool_output_suppressed = false;
                         }
@@ -7724,6 +7778,7 @@ impl QuackApplianceController {
                             for (_, tool) in in_flight_tools.drain() {
                                 tool.handle.abort();
                             }
+                            in_flight_tool_active_bg.store(false, Ordering::Release);
                             abort_active_voice_playback(
                                 &mut audio_drain_task,
                                 &mut audio_drain_rx,
@@ -8552,6 +8607,7 @@ impl QuackApplianceController {
             for (_, tool) in in_flight_tools.drain() {
                 tool.handle.abort();
             }
+            in_flight_tool_active_bg.store(false, Ordering::Release);
             if let Some(id) = pending_sound.or(draining_sound).or_else(|| {
                 cancel_bg.load(Ordering::Acquire).then_some(voice_sound).flatten()
             }) {
@@ -8885,6 +8941,7 @@ impl QuackApplianceController {
             local_speech_confirmed,
             local_vad_eos_fallback,
             silent_ack_fence,
+            in_flight_tool_active,
             turn_id: initial_turn_id,
         })
     }

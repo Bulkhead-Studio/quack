@@ -1012,13 +1012,13 @@ fn ranked_inner(
         return tracks;
     }
     let raw = query.trim();
-    let stripped = super::request::strip_song_wrappers(raw);
-    if stripped != raw && !tracks.is_empty() {
+    let stripped = super::request::strip_song_wrappers_with_trailing(raw);
+    if stripped.as_ref() != raw && !tracks.is_empty() {
         let direct = ranked_pass(raw, source, tracks.clone(), false, reject_plural_pairs);
         if !direct.is_empty() {
             return ranked_pass(raw, source, tracks, true, reject_plural_pairs);
         }
-        return ranked_pass(stripped, source, tracks, true, reject_plural_pairs);
+        return ranked_pass(stripped.as_ref(), source, tracks, true, reject_plural_pairs);
     }
     ranked_pass(raw, source, tracks, true, reject_plural_pairs)
 }
@@ -1128,6 +1128,11 @@ fn ranked_pass(
     let mut conflict = None;
     let mut first_title_hits = 0;
     let mut first_artist_hits = 0;
+    let mut first_title_words = 0;
+    let mut first_clean_title_words = 0;
+    let mut first_artist_words = 0;
+    let mut first_clean_artist_words = 0;
+    let mut first_title_has_sep = false;
     for (index, track) in tracks.into_iter().enumerate() {
         if identifier {
             if raw == track.track_id || raw == track.play_uri {
@@ -1137,10 +1142,6 @@ fn ranked_pass(
         }
         let title = title_words(&track.title);
         let artist = recording_words(&track.artist);
-        if index == 0 {
-            first_title_hits = query.iter().filter(|w| title.contains(w)).count();
-            first_artist_hits = query.iter().filter(|w| artist.contains(w)).count();
-        }
         let (clean_title, clean_artist) = if is_youtube_provider(track.provider_kind) {
             clean_youtube_track_metadata(&track.title, &track.artist)
         } else {
@@ -1148,6 +1149,16 @@ fn ranked_pass(
         };
         let clean = title_words(&clean_title);
         let credit = recording_words(&clean_artist);
+        if index == 0 {
+            first_title_hits = query.iter().filter(|w| title.contains(w)).count();
+            first_artist_hits = query.iter().filter(|w| artist.contains(w)).count();
+            first_title_words = title.len();
+            first_clean_title_words = clean.len();
+            first_artist_words = artist.len();
+            first_clean_artist_words = credit.len();
+            first_title_has_sep = track.title.contains(['(', '[', ':'])
+                || SEPARATORS.iter().any(|sep| track.title.contains(sep));
+        }
         // A cross-billed upload can be found by its lead credit. Do not
         // promote the collaborator after × to an independent primary artist.
         let lead = clean_artist
@@ -1449,6 +1460,12 @@ fn ranked_pass(
             candidates = count,
             first_title_hits = first_title_hits,
             first_artist_hits = first_artist_hits,
+            first_title_words = first_title_words,
+            first_clean_title_words = first_clean_title_words,
+            first_artist_words = first_artist_words,
+            first_clean_artist_words = first_clean_artist_words,
+            first_title_has_sep = first_title_has_sep,
+            require_pair = require_pair,
             rejected_variants = variants,
             conflicting_credits = conflict.is_some(),
             matched_spoken_credit = matches.first().is_some_and(|(_, (rewritten, _, _), _)| *rewritten),
@@ -1506,7 +1523,8 @@ pub(super) fn edition_fallback(raw: &str, tracks: Vec<MusicTrack>) -> Option<Mus
     {
         return None;
     }
-    let raw = super::request::strip_song_wrappers(raw_trimmed);
+    let stripped_raw = super::request::strip_song_wrappers_with_trailing(raw_trimmed);
+    let raw = stripped_raw.as_ref();
     if raw.is_empty() || tracks.is_empty() {
         return None;
     }
@@ -1669,7 +1687,8 @@ fn misheard_inner(
     let allow_edition = allow_edition
         && !super::request::requests_original_recording(raw_trimmed)
         && studio_base(&title_words(raw_trimmed)).is_none();
-    let raw = super::request::strip_song_wrappers(raw_trimmed);
+    let stripped_raw = super::request::strip_song_wrappers_with_trailing(raw_trimmed);
+    let raw = stripped_raw.as_ref();
     let whole = title_words(raw);
     if whole.iter().any(|w| version(w).is_some()) {
         return None;
@@ -3324,5 +3343,75 @@ mod tests {
             misheard("Little Meadow Pony by Costalinen", vec![edition, plain.clone()]),
             Some(plain)
         );
+    }
+
+    #[test]
+    fn trailing_song_wrappers_ddex_dash_tails_and_named_kids_brands_match_without_weakening_guards() {
+        // 1. Trailing "song" / "track" wrappers resolve when >= 2 core words remain,
+        // both title-only and before an explicit artist connector, while literal titles win first.
+        let shark = song("Baby Shark", "Pinkfong");
+        let birthday = song("Happy Birthday", "Super Simple Songs");
+        let wheels = song("Wheels on the Bus", "CoComelon");
+        assert_eq!(pick("Baby Shark song", vec![shark.clone()]), Some(shark.clone()));
+        assert_eq!(
+            pick("The Happy Birthday song", vec![birthday.clone()]),
+            Some(birthday.clone())
+        );
+        assert_eq!(
+            pick("Baby Shark song by Pinkfong", vec![shark.clone()]),
+            Some(shark.clone())
+        );
+        assert_eq!(
+            pick("Wheels on the Bus track by CoComelon", vec![wheels.clone()]),
+            Some(wheels.clone())
+        );
+        // Russian nominative wrapper ("песня Маяк") resolves cleanly.
+        let beacon = song("Маяк", "Тася Заря");
+        assert_eq!(pick("песня Маяк", vec![beacon.clone()]), Some(beacon));
+
+        // Literal "... Song" tracks win directly over stripped matches, and 1-core-word titles
+        // ("The Happy Song", "Love Song", "The Duck Song") NEVER strip "song" to match a shorter title.
+        let literal_song = song("Little Meadow Song", "Coastline");
+        let shorter = song("Little Meadow", "Coastline");
+        assert_eq!(
+            pick("Little Meadow Song", vec![shorter.clone(), literal_song.clone()]),
+            Some(literal_song)
+        );
+        assert!(pick("The Happy Song", vec![song("Happy", "Mira Vale")]).is_none());
+        assert!(pick("The Duck Song", vec![song("Duck", "Mira Vale")]).is_none());
+        assert!(pick("Love Song by Mira Vale", vec![song("Love", "Mira Vale")]).is_none());
+        // Wrong artist and unrequested karaoke variants remain rejected even after wrapper stripping.
+        assert!(
+            pick("Baby Shark song by Pinkfong", vec![song("Baby Shark", "Other Band")]).is_none()
+        );
+        assert!(
+            pick(
+                "Baby Shark song",
+                vec![song("Baby Shark (Karaoke)", "Pinkfong")]
+            )
+            .is_none()
+        );
+        // Trailing "song" also reaches edition_fallback / misheard when no plain original exists.
+        let shark_ed = song("Baby Shark (Dance Party Version)", "Pinkfong");
+        assert_eq!(
+            edition_fallback("Baby Shark song by Pinkfong", vec![shark_ed.clone()]),
+            Some(shark_ed)
+        );
+
+        // 2. DDEX `" - From \"Movie\""`, `" - מתוך ..."`, `" - Single Version"` and named kids
+        // brands with `" - "` titles match cleanly while variants stay rejected.
+        let ost_dash = song("How Far I'll Go - From \"Moana\"", "Auli'i Cravalho");
+        let ost_remix = song("How Far I'll Go - From \"Moana\" Remix", "Auli'i Cravalho");
+        assert_only_recording("How Far I'll Go", &ost_dash, &ost_remix);
+        assert_only_recording("How Far I'll Go by Auli'i Cravalho", &ost_dash, &ost_remix);
+
+        let he_ost = song("האוטו שלנו - מתוך התוכנית", "הופ! ילדות ישראלית");
+        let he_karaoke = song("האוטו שלנו (קריוקי)", "הופ! ילדות ישראלית");
+        assert_only_recording("האוטו שלנו", &he_ost, &he_karaoke);
+        assert_only_recording("האוטו שלנו של הופ ילדות ישראלית", &he_ost, &he_karaoke);
+
+        let kids_single = song("Five Little Ducks - Single Version", "CoComelon");
+        let kids_cover = song("Five Little Ducks - Cover", "CoComelon");
+        assert_only_recording("Five Little Ducks by CoComelon", &kids_single, &kids_cover);
     }
 }

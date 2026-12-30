@@ -5941,6 +5941,82 @@ impl MusicService {
                         .ok_or(MusicError::NoConfidentMatch)?
                 }
             }
+        } else if targeted {
+            if superseded() {
+                return Err(MusicError::Unavailable(
+                    "Playback request superseded".into(),
+                ));
+            }
+            let limit = selection::search_limit(provider.kind());
+            let catalog_fut = async {
+                let remaining = RECORDING_LOOKUP_BUDGET.saturating_sub(search_started.elapsed());
+                tokio::time::timeout(
+                    remaining,
+                    provider.search(query, limit, fresh_account.as_ref()),
+                )
+                .await
+                .map_err(|_| {
+                    log::info!(event = "music_catalog_timeout", songs_first = false;
+                        "Recording search reached its shared deadline");
+                    MusicError::Unavailable("The music catalog took too long to answer.".into())
+                })?
+            };
+            let songs_fut = self.song_index_search(query, provider.as_ref(), search_started);
+            tokio::pin!(catalog_fut);
+            tokio::pin!(songs_fut);
+
+            let mut songs_done: Option<(Option<MusicTrack>, Vec<MusicTrack>)> = None;
+            let catalog_res = loop {
+                tokio::select! {
+                    cat = &mut catalog_fut => break cat,
+                    hit = &mut songs_fut, if songs_done.is_none() => {
+                        songs_done = Some(hit);
+                    }
+                }
+            };
+            let mut tracks = catalog_res?;
+            tracks.retain(|t| self.is_track_allowed_by_policy(t));
+            let catalog_hit = if !superseded() {
+                selection::ranked_without_plural_pairs(query, Source::Catalog, tracks.clone())
+                    .into_iter()
+                    .next()
+            } else {
+                None
+            };
+            if let Some(track) = catalog_hit {
+                track
+            } else if !superseded() {
+                let (hit, song_rows) = match songs_done {
+                    Some(res) => res,
+                    None => songs_fut.await,
+                };
+                if tracks.is_empty()
+                    && song_rows.is_empty()
+                    && is_youtube_provider(provider.kind())
+                    && self.policy_store().is_some_and(|p| p.is_kids_mode_active())
+                {
+                    return Err(MusicError::Unavailable(
+                        "No allowlisted tracks found in Kids Mode".into(),
+                    ));
+                }
+                if let Some(track) = hit {
+                    track
+                } else {
+                    let mut combined = song_rows;
+                    combined.extend(tracks);
+                    selection::ranked(query, Source::Songs, combined.clone())
+                        .into_iter()
+                        .next()
+                        .or_else(|| selection::misheard_article_plain(query, combined.clone()))
+                        .or_else(|| selection::edition_fallback(query, combined.clone()))
+                        .or_else(|| selection::misheard(query, combined))
+                        .ok_or(MusicError::NoConfidentMatch)?
+                }
+            } else {
+                return Err(MusicError::Unavailable(
+                    "Playback request superseded".into(),
+                ));
+            }
         } else {
             if superseded() {
                 return Err(MusicError::Unavailable(
@@ -5952,19 +6028,7 @@ impl MusicService {
             } else {
                 selection::search_limit(provider.kind())
             };
-            let lookup = provider.search(query, limit, fresh_account.as_ref());
-            let mut tracks = if targeted {
-                let remaining = RECORDING_LOOKUP_BUDGET.saturating_sub(search_started.elapsed());
-                tokio::time::timeout(remaining, lookup)
-                    .await
-                    .map_err(|_| {
-                        log::info!(event = "music_catalog_timeout", songs_first;
-                        "Recording search reached its shared deadline");
-                        MusicError::Unavailable("The music catalog took too long to answer.".into())
-                    })??
-            } else {
-                lookup.await?
-            };
+            let mut tracks = provider.search(query, limit, fresh_account.as_ref()).await?;
             tracks.retain(|t| self.is_track_allowed_by_policy(t));
             if tracks.is_empty()
                 && is_youtube_provider(provider.kind())
@@ -5975,46 +6039,11 @@ impl MusicService {
                 ));
             }
             match recent {
-                None => {
-                    let catalog_hit = if targeted && !superseded() {
-                        selection::ranked_without_plural_pairs(
-                            query,
-                            Source::Catalog,
-                            tracks.clone(),
-                        )
-                        .into_iter()
-                        .next()
-                    } else {
-                        select_catalog_recording(query, tracks.clone())
-                    };
-                    if let Some(track) = catalog_hit {
-                        track
-                    } else if targeted && !superseded() {
-                        let (hit, song_rows) = self
-                            .song_index_search(query, provider.as_ref(), search_started)
-                            .await;
-                        if let Some(track) = hit {
-                            track
-                        } else {
-                            let mut combined = song_rows;
-                            combined.extend(tracks);
-                            selection::ranked(query, Source::Songs, combined.clone())
-                                .into_iter()
-                                .next()
-                                .or_else(|| {
-                                    selection::misheard_article_plain(query, combined.clone())
-                                })
-                                .or_else(|| selection::edition_fallback(query, combined.clone()))
-                                .or_else(|| selection::misheard(query, combined))
-                                .ok_or(MusicError::NoConfidentMatch)?
-                        }
-                    } else {
-                        selection::misheard_article_plain(query, tracks.clone())
-                            .or_else(|| selection::edition_fallback(query, tracks.clone()))
-                            .or_else(|| selection::misheard(query, tracks))
-                            .ok_or(MusicError::NoConfidentMatch)?
-                    }
-                }
+                None => select_catalog_recording(query, tracks.clone())
+                    .or_else(|| selection::misheard_article_plain(query, tracks.clone()))
+                    .or_else(|| selection::edition_fallback(query, tracks.clone()))
+                    .or_else(|| selection::misheard(query, tracks))
+                    .ok_or(MusicError::NoConfidentMatch)?,
                 Some(recent) => tracks
                     .into_iter()
                     .enumerate()
@@ -14011,5 +14040,163 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(picked7.track_id, "qkExct00009");
+    }
+
+    #[tokio::test]
+    async fn title_only_lookup_overlaps_catalog_and_songs_while_preserving_catalog_rank_priority() {
+        struct TimedDualIndexProvider {
+            catalog_delay: Duration,
+            songs_delay: Duration,
+            catalog_rows: Vec<MusicTrack>,
+            songs_rows: Vec<MusicTrack>,
+        }
+
+        #[async_trait]
+        impl MusicProvider for TimedDualIndexProvider {
+            fn id(&self) -> &str {
+                "youtube_music"
+            }
+            fn kind(&self) -> MusicProviderKind {
+                MusicProviderKind::YouTubeMusic
+            }
+            fn display_name(&self) -> &str {
+                "YouTube Music"
+            }
+            fn priority(&self) -> u8 {
+                10
+            }
+            fn capabilities(&self) -> MusicCapabilities {
+                MusicCapabilities::default()
+            }
+            fn discovery_info(&self) -> DiscoveryAdvertisement {
+                DiscoveryAdvertisement {
+                    protocol: "test".into(),
+                    service_type: "test".into(),
+                    port: None,
+                    active: false,
+                    same_wifi_hint: String::new(),
+                }
+            }
+            fn has_usable_backend(&self, _account: Option<&MusicAccount>) -> bool {
+                true
+            }
+            fn has_song_index(&self) -> bool {
+                true
+            }
+            async fn search_songs(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                tokio::time::sleep(self.songs_delay).await;
+                Ok(self.songs_rows.clone())
+            }
+            async fn search(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _account: Option<&MusicAccount>,
+            ) -> Result<Vec<MusicTrack>, MusicError> {
+                tokio::time::sleep(self.catalog_delay).await;
+                Ok(self.catalog_rows.clone())
+            }
+            async fn play(
+                &self,
+                track: &MusicTrack,
+                _account: Option<&MusicAccount>,
+            ) -> Result<PlaybackDispatch, MusicError> {
+                Ok(PlaybackDispatch {
+                    started: true,
+                    mode: "native_audio_fixture".into(),
+                    message: format!("Playing {}", track.title),
+                    handoff_url: Some(track.play_uri.clone()),
+                })
+            }
+            async fn control(
+                &self,
+                _action: MusicTransportAction,
+                _account: Option<&MusicAccount>,
+            ) -> Result<(), MusicError> {
+                Ok(())
+            }
+            async fn start_account_link(
+                &self,
+                _label: Option<&str>,
+                _lan_callback_url: Option<&str>,
+            ) -> Result<AccountLinkChallenge, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+            async fn poll_account_link(
+                &self,
+                _challenge_id: &str,
+            ) -> Result<AccountLinkPoll, MusicError> {
+                Err(MusicError::Unavailable("unused".into()))
+            }
+        }
+
+        // Case A: Catalog misses after 150ms while Songs takes 150ms concurrently -> overlaps (~150ms, not ~300ms).
+        let dir_a = tempfile::tempdir().unwrap();
+        let songs_hit = catalog_track("qkSngHit001", "Paper Lantern", "Mira Vale");
+        let svc_a = MusicService::with_providers(
+            vec![Arc::new(TimedDualIndexProvider {
+                catalog_delay: Duration::from_millis(150),
+                songs_delay: Duration::from_millis(150),
+                catalog_rows: vec![],
+                songs_rows: vec![songs_hit],
+            })],
+            Arc::new(MusicAccountStore::open(dir_a.path()).unwrap()),
+            None,
+            None,
+        );
+        let t0 = Instant::now();
+        let (picked_a, dispatch_a, _) = svc_a.play("Paper Lantern", None, None).await.unwrap();
+        let elapsed_a = t0.elapsed();
+        assert!(dispatch_a.started);
+        assert_eq!(picked_a.track_id, "qkSngHit001");
+        assert!(
+            elapsed_a < Duration::from_millis(260),
+            "Catalog miss fallback to Songs must run concurrently: elapsed={elapsed_a:?}"
+        );
+
+        // Case B: Catalog wins fast (70ms) while Songs is slow (450ms) -> Catalog wins without waiting.
+        let dir_b = tempfile::tempdir().unwrap();
+        let cat_hit = catalog_track("qkCatHit002", "Paper Lantern", "Mira Vale");
+        let songs_alt = catalog_track("qkSngAlt003", "Paper Lantern", "Other Act");
+        let svc_b = MusicService::with_providers(
+            vec![Arc::new(TimedDualIndexProvider {
+                catalog_delay: Duration::from_millis(70),
+                songs_delay: Duration::from_millis(450),
+                catalog_rows: vec![cat_hit.clone()],
+                songs_rows: vec![songs_alt.clone()],
+            })],
+            Arc::new(MusicAccountStore::open(dir_b.path()).unwrap()),
+            None,
+            None,
+        );
+        let t1 = Instant::now();
+        let (picked_b, _, _) = svc_b.play("Paper Lantern", None, None).await.unwrap();
+        let elapsed_b = t1.elapsed();
+        assert_eq!(picked_b.track_id, "qkCatHit002");
+        assert!(
+            elapsed_b < Duration::from_millis(300),
+            "Fast Catalog hit must not block on slow Songs: elapsed={elapsed_b:?}"
+        );
+
+        // Case C: Songs finishes faster (50ms) than Catalog (130ms), but Catalog still retains
+        // organic priority for title-only queries when Catalog also matches.
+        let dir_c = tempfile::tempdir().unwrap();
+        let svc_c = MusicService::with_providers(
+            vec![Arc::new(TimedDualIndexProvider {
+                catalog_delay: Duration::from_millis(130),
+                songs_delay: Duration::from_millis(50),
+                catalog_rows: vec![cat_hit],
+                songs_rows: vec![songs_alt],
+            })],
+            Arc::new(MusicAccountStore::open(dir_c.path()).unwrap()),
+            None,
+            None,
+        );
+        let (picked_c, _, _) = svc_c.play("Paper Lantern", None, None).await.unwrap();
+        assert_eq!(picked_c.track_id, "qkCatHit002");
     }
 }

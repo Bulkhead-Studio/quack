@@ -3644,35 +3644,52 @@ impl Core {
         } else if !wake_preroll
             && let Some(handle) = self.quack_voice.as_ref()
         {
-            if self.phase == Phase::Thinking && handle.is_silent_ack_closing() {
+            let was_closing = handle.is_silent_ack_closing();
+            let was_tool_in_flight = handle.is_tool_in_flight();
+            if self.phase == Phase::Thinking && (was_closing || was_tool_in_flight) {
                 let media_active = aec_playback_active || self.external_media_playing();
                 if let Some((update, replay_frames)) = self.silent_ack_guard.evaluate(
                     &mut self.vad,
                     &f,
                     media_active,
                     self.d.mic.ambient_noise_floor_dbfs(),
-                ) && handle.try_claim_silent_ack_local_barge_in(&self.quack, &replay_frames)
-                {
-                    self.local_eos_grace.clear();
-                    self.duplex.on_interrupted(now);
-                    self.mic_pause_started_at = None;
-                    self.vad.reset();
-                    self.listening_gate.reset();
-                    self.clear_followup_preroll();
-                    self.wave.clear();
-                    self.set_mic_stream();
-                    self.set_phase(Phase::Listening);
-                    let _ = self.listening_gate.mark_speech_seen(true);
-                    log::info!(
-                        event = "quack_local_barge_in_silent_ack",
-                        detector = self.vad.detector(),
-                        media_active = media_active,
-                        peak_prob = update.peak_prob as f64,
-                        sustained_ms = update.sustained_speech_ms as u64,
-                        preroll_frames = replay_frames.len() as u64;
-                        "Local neural VAD confirmed user speech during silent-ack close window; keeping session open"
-                    );
-                    return;
+                ) {
+                    let claimed = if handle
+                        .try_claim_silent_ack_local_barge_in(&self.quack, &replay_frames)
+                    {
+                        true
+                    } else if was_tool_in_flight && !handle.is_silent_ack_closed() {
+                        handle.local_barge_in_with_replay(&self.quack, &replay_frames);
+                        true
+                    } else {
+                        false
+                    };
+                    if claimed {
+                        self.local_eos_grace.clear();
+                        self.duplex.on_interrupted(now);
+                        self.mic_pause_started_at = None;
+                        self.vad.reset();
+                        self.listening_gate.reset();
+                        self.clear_followup_preroll();
+                        self.wave.clear();
+                        self.set_mic_stream();
+                        self.set_phase(Phase::Listening);
+                        let _ = self.listening_gate.mark_speech_seen(true);
+                        log::info!(
+                            event = if was_closing {
+                                "quack_local_barge_in_silent_ack"
+                            } else {
+                                "quack_local_barge_in_in_flight_tool"
+                            },
+                            detector = self.vad.detector(),
+                            media_active = media_active,
+                            peak_prob = update.peak_prob as f64,
+                            sustained_ms = update.sustained_speech_ms as u64,
+                            preroll_frames = replay_frames.len() as u64;
+                            "Local neural VAD confirmed user speech during Thinking guard; keeping session open"
+                        );
+                        return;
+                    }
                 }
             } else {
                 self.silent_ack_guard.disarm_if_needed(&mut self.vad);

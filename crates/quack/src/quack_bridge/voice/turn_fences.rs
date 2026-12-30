@@ -215,6 +215,10 @@ impl SilentAckCloseFence {
         )
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), SilentAckCloseState::Closed)
+    }
+
     /// Atomically claims `ClaimedByLocalBargeIn` under `outbound_fence`, creating a FIFO
     /// interrupt barrier released after `session.interrupt().await` completes and running
     /// `on_claim(barrier_rx)` inside the same critical section.
@@ -233,6 +237,19 @@ impl SilentAckCloseFence {
         } else {
             false
         }
+    }
+
+    /// Arms a FIFO interrupt barrier under `outbound_fence` for a non-closing local barge-in
+    /// (such as interrupting an in-flight tool during `Phase::Thinking`) so replayed onset PCM
+    /// reaches the transport strictly after `session.interrupt().await` finishes.
+    pub(super) fn arm_interrupt_barrier(
+        &self,
+        on_arm: impl FnOnce(tokio::sync::oneshot::Receiver<()>),
+    ) {
+        let _fence = self.outbound_fence.lock().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.interrupt_barrier.lock().unwrap() = Some(tx);
+        on_arm(rx);
     }
 
     /// Releases the FIFO uplink barrier after `session.interrupt().await` finishes so replayed

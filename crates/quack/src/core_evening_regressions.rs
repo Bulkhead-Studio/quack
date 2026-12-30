@@ -1521,3 +1521,225 @@ fn evening_3_silence_clink_and_music_still_close_on_time() {
         assert!(core.quack_voice.is_none());
     }
 }
+
+#[test]
+fn in_flight_tool_in_thinking_holds_clinks_and_noise_locally_while_real_speech_barges_in_cleanly() {
+    use quack_agent::youtube::{
+        YouTubeCatalogProvider, YouTubeService, YouTubeVideo, YouTubeViewerBackend,
+    };
+
+    /// Slow catalog provider simulating a real YouTube / YouTube Music search RTT so
+    /// `youtube.play` stays in flight during `Phase::Thinking` while `Core::on_mic` runs.
+    struct SlowYouTubeProvider {
+        delay: Duration,
+        started: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl YouTubeCatalogProvider for SlowYouTubeProvider {
+        async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<YouTubeVideo>, String> {
+            self.started.store(true, Ordering::Release);
+            tokio::time::sleep(self.delay).await;
+            Ok(vec![YouTubeVideo {
+                category: "Music".into(),
+                video_id: "qkSlowM0001".into(),
+                title: "Paper Lantern — Mira Vale".into(),
+                channel: "Mira Vale".into(),
+                channel_id: Some("UCQuackFixture0000000001".into()),
+                duration_secs: 180,
+                thumb_url: "https://i.ytimg.com/vi/qkSlowM0001/hqdefault.jpg".into(),
+            }])
+        }
+        async fn get_video(&self, _video_id: &str) -> Result<Option<YouTubeVideo>, String> {
+            Ok(None)
+        }
+    }
+
+    let spawn_with_slow_youtube = |delay: Duration, started: Arc<AtomicBool>| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.paths.state_dir = dir.path().display().to_string();
+        config.audio.backend = "null".into();
+        let mut rt_cfg = quack_agent::QuackRuntimeConfig::new(dir.path().to_path_buf());
+        rt_cfg.allow_media_fixtures = true;
+        rt_cfg.youtube_service = Some(Arc::new(
+            YouTubeService::with_backend(
+                Arc::new(SlowYouTubeProvider { delay, started }),
+                YouTubeViewerBackend::WpeTv,
+                None,
+            )
+            .unwrap(),
+        ));
+        let quack = crate::quack_bridge::QuackApplianceController::from_config_with_override(
+            &config,
+            Some(rt_cfg),
+        )
+        .unwrap();
+        quack.set_qa_close_on_terminal_turn(true);
+        let (core_tx, core_rx) = std::sync::mpsc::channel();
+        let (ui, ui_rx) = std::sync::mpsc::channel();
+        let core = Core::new(
+            CoreConfig {
+                aec_enabled: true,
+                ..Default::default()
+            },
+            Deps {
+                player: audio::Player::headless(48_000),
+                ui,
+                mic: Arc::new(MicControl::default()),
+                audio: None,
+                timers: Timers::in_memory(),
+                alarms: Alarms::in_memory(),
+                settings: None,
+                volume: None,
+                wake_stats: Arc::new(Mutex::new(None)),
+                stop_flag: None,
+                music: None,
+            },
+            quack,
+            core_tx,
+        );
+        (dir, core, core_rx, ui_rx)
+    };
+
+    // 1. Kitchen clinks & background noise during an in-flight media play tool must NOT leave
+    //    the device (preventing Dec 29 18:43:03 cloud `server_vad` aborts), letting the tool
+    //    complete cleanly.
+    {
+        let started = Arc::new(AtomicBool::new(false));
+        let (_dir, mut core, _core_rx, _ui_rx) =
+            spawn_with_slow_youtube(Duration::from_millis(350), Arc::clone(&started));
+        let session = Arc::new(ClearingInterruptCoreVoice::new());
+        core.quack.inject_qa_voice(session.clone());
+        core.start_conversation(VoiceTrigger::Wake, Some("en".into()), None);
+        core.set_phase(Phase::Thinking);
+
+        session.push(VoiceEvent::InputTranscriptComplete(Some(
+            "play Paper Lantern on YouTube".into(),
+        )));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "fc_slow_media_1".into(),
+            name: "youtube".into(),
+            arguments: json!({ "action": "play", "query": "Paper Lantern" }),
+        });
+
+        assert!(
+            wait_until_core(Duration::from_secs(2), || {
+                started.load(Ordering::Acquire)
+                    && core
+                        .quack_voice
+                        .as_ref()
+                        .is_some_and(|h| h.is_tool_in_flight())
+            }),
+            "slow youtube.play must be actively in flight"
+        );
+        session.captured_pcm.lock().unwrap().clear();
+
+        // Feed sharp 60 ms kitchen clinks + background silence while the tool executes.
+        for f in 0..3usize {
+            core.handle(CoreEvent::MicFrame {
+                frame: synthetic_clink_frame(10 + f as u64, f),
+                wake_preroll: false,
+            });
+        }
+        for i in 0..10u64 {
+            core.handle(CoreEvent::MicFrame {
+                frame: capture_frame(20 + i, vec![0i16; 320]),
+                wake_preroll: false,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            session.non_zero_pcm_bytes(),
+            0,
+            "unconfirmed clinks during in-flight tool execution must never reach cloud server_vad"
+        );
+        assert_eq!(
+            session.interrupt_count.load(Ordering::Acquire),
+            0,
+            "clinks must not interrupt an in-flight tool call"
+        );
+
+        assert!(
+            wait_until_core(Duration::from_secs(2), || !session.responses().is_empty()),
+            "in-flight tool must finish cleanly without spurious interruption"
+        );
+        assert_eq!(session.responses()[0].0, "youtube");
+        assert_eq!(
+            session.responses()[0].1["status"],
+            "playing",
+            "unexpected tool response: {:?}",
+            session.responses()[0].1
+        );
+        assert_eq!(
+            core.quack
+                .runtime()
+                .ctx
+                .youtube
+                .playback_state()
+                .video_id
+                .as_deref(),
+            Some("qkSlowM0001")
+        );
+    }
+
+    // 2. Working neighbor: genuine human speech confirmed by local RoomVad during an in-flight
+    //    tool MUST still barge in cleanly, invoke `session.interrupt()`, switch to
+    //    `Phase::Listening`, and replay the speech onset strictly after `interrupt()` completes.
+    {
+        let started = Arc::new(AtomicBool::new(false));
+        let (_dir, mut core, _core_rx, _ui_rx) =
+            spawn_with_slow_youtube(Duration::from_secs(3), Arc::clone(&started));
+        let session = Arc::new(ClearingInterruptCoreVoice::new());
+        core.quack.inject_qa_voice(session.clone());
+        core.start_conversation(VoiceTrigger::Wake, Some("en".into()), None);
+        core.set_phase(Phase::Thinking);
+
+        session.push(VoiceEvent::InputTranscriptComplete(Some(
+            "play Paper Lantern on YouTube".into(),
+        )));
+        session.push(VoiceEvent::ToolCall {
+            call_id: "fc_slow_media_2".into(),
+            name: "youtube".into(),
+            arguments: json!({ "action": "play", "query": "Paper Lantern" }),
+        });
+
+        assert!(
+            wait_until_core(Duration::from_secs(2), || {
+                started.load(Ordering::Acquire)
+                    && core
+                        .quack_voice
+                        .as_ref()
+                        .is_some_and(|h| h.is_tool_in_flight())
+            }),
+            "slow youtube.play must be actively in flight"
+        );
+
+        let speech = load_wav_16k("e2e-okay-alfred-what-time.wav");
+        let mut idx = 100u64;
+        for chunk in speech.chunks(320) {
+            if core.phase == Phase::Listening {
+                break;
+            }
+            let mut frame = chunk.to_vec();
+            frame.resize(320, 0);
+            core.handle(CoreEvent::MicFrame {
+                frame: capture_frame(idx, frame),
+                wake_preroll: false,
+            });
+            idx += 1;
+        }
+        assert_eq!(
+            core.phase,
+            Phase::Listening,
+            "confirmed human speech during in-flight tool must switch back to Listening"
+        );
+        assert!(
+            wait_until_core(Duration::from_secs(2), || {
+                session.interrupt_count.load(Ordering::Acquire) >= 1
+                    && session.non_zero_pcm_bytes() > 0
+            }),
+            "local barge-in during in-flight tool must complete interrupt() and replay speech onset"
+        );
+    }
+}
