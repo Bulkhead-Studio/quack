@@ -248,7 +248,7 @@ impl RuntimeContext {
         if let Some(req_ids) = expected_library_ids {
             if let Some(ref q) = st.sounds_library_query {
                 let mut sql_q = q.clone();
-                sql_q.limit = Some(6);
+                sql_q.limit = Some(q.limit.unwrap_or(6).min(6));
                 let mut mismatched_ids: Option<Vec<String>> = None;
                 let enqueued = self
                     .pack_index

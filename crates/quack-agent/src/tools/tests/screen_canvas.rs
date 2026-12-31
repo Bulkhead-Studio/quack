@@ -300,6 +300,44 @@ async fn phase4_canvas_bridge_commands_and_system2_fast_pack_parser() {
 
 
 #[tokio::test]
+async fn sounds_feature_rechecks_only_the_visible_pack() {
+    use crate::pack_index::{PackLibraryQuery, PackSort};
+
+    let dir = tempdir().unwrap();
+    let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
+    rt.ctx.settings.sync_observed_active_app("sounds");
+    for id in ["duck", "frog"] {
+        rt.ctx.pack_index.upsert(&PackRecord {
+            canonical_id: id.into(),
+            subject: id.into(),
+            local_path: Some(format!("packs/{id}")),
+            ..Default::default()
+        }).unwrap();
+    }
+    let query = PackLibraryQuery {
+        sort: PackSort::Alpha,
+        limit: Some(1),
+        ..Default::default()
+    };
+    let visible = vec![String::from("duck")];
+    rt.ctx.set_sounds_library_surface_query(
+        "category=all, source=all, sort=alpha",
+        Some(query),
+        visible.clone(),
+        rt.ctx.sounds.packs_revision(),
+    );
+    let token = rt.ctx.screen_eye_surface_authorization().0;
+    assert!(rt.ctx.authorize_and_enqueue_screen_eye(
+        &token, Some("sounds"), None, Some(&visible), &mut || Ok(()),
+    ).unwrap());
+    // A second installed pack is outside the single-photo view.
+    assert!(!rt.ctx.authorize_and_enqueue_screen_eye(
+        &token, Some("sounds"), None, Some(&["duck".into(), "frog".into()]),
+        &mut || panic!("offscreen pack was authorized"),
+    ).unwrap());
+}
+
+#[tokio::test]
 async fn visible_screen_uses_home_on_cold_start_and_hides_personal_overlays() {
     let dir = tempdir().unwrap();
     let rt = QuackRuntime::new(QuackRuntimeConfig::new(dir.path())).unwrap();
