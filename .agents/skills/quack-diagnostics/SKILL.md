@@ -65,19 +65,18 @@ Read the regression result by family activity in `voice-regressions.subchecks`. 
 
 For latency, compare `quality.by_language` on the same build and model. Start with `local_end_to_audio_ms`, then check `tool_done_to_audio_ms` for provider speech after a single successful call. The bridge marks first audio on submission. Check rendered mixer blocks in [household replay](../../../crates/quack/src/quack_bridge/voice/household_replay.rs) for overlapping or missing playback. In synthetic dialogue, `native_ms` measures a reported handoff from the end of the clip.
 
-For a signed-in synthetic test add `--live --quackctl "$ctl" --state-dir "$state" --dialogue-fixtures "$fixtures"` to field evaluation. It selects an affected model and scene from the counters. Report `skipped_depleted` separately, keep evaluating other models and never turn an unavailable test into a pass.
+Keep diagnostic samples separate from deployment. A live field probe needs its own explicit approval and budget. A depleted account stops the run. Never sign in or switch providers automatically. A sample cannot satisfy a paired comparison.
 
 The [dialogue runner](../../../tools/quack-dialogue-eval.py) uses real transports, a virtual speaker and isolated tools. Prepare each profile once on macOS. Keep its manifest and WAV files together. Use different directories for the default suite, `--interactions`, `--pronunciation` and `--choices`. Apply the same profile flag when preparing, auditing and replaying. Only synthetic material belongs in these directories.
 
 ```sh
 python3 tools/quack-dialogue-eval.py --prepare --fixtures "$fixtures"
 python3 tools/quack-dialogue-eval.py --audit-inputs --fixtures "$fixtures" --asr-dir "$whisper" --json
-python3 tools/quack-dialogue-eval.py --live --model "$model" --quackctl "$ctl" --state-dir "$state" --fixtures "$fixtures" --json
 ```
 
 Use [`--choices`](../../../eval/dialogue-choices.json) to isolate spoken selections. A fresh connection sees only the numbered labels of the current synthetic frame. Score the first final transcript with the actual game resolver, including an unrelated timer request. Measure the time to final words separately from narration and playback, which the simulator verifies through its silent mixer.
 
-By default, compare `grok-voice-latest` and `gpt-live-1.2-codex` on identical fixture digests. If the user asks to skip OpenAI, collect only Grok evidence and skip OpenAI sign-in and live probes. Inspect raw actions, projected outcomes, missing turns, actual timer state, selected recording and time from the last input sample to the first voiced frame or action. Add `--asr-dir` to check generated speech independently. A tool receipt alone cannot verify the result heard in a room.
+Use the active provider set for a canary. An explicit full qualification covers all supported providers. Keep OpenAI unmeasured for a Grok-only canary. Inspect raw actions, projected outcomes, missing turns, actual timer state, selected recording and time from the last input sample to the first voiced frame or action. Add `--asr-dir` to check generated speech independently. A tool receipt alone cannot verify the result heard in a room.
 
 Build the [room probe](../../../crates/quack/src/bin/room_probe.rs) with `./tools/quack-cargo.sh cargo build --locked -p quack --bin quack-room-probe --no-default-features --features fbdev,gpu,qa,webrtc-system`. Use [the room runner](../../../tools/quack-room-eval.py) with local public data. Compare `--earshot` and `--require-silero`. Repeat at several levels. The mixed conditions count unrelated activations on the noise-only twins separately.
 
@@ -91,7 +90,9 @@ The duplex scorecard interrupts a reply at every echo phase, in a quiet room and
 
 ### Household validation
 
-`voice_reference` in [the baseline](../../../eval/baseline.json) describes the build the family runs: its commit, the best and worst interruptions over repeated runs, and the tests it still fails. The [promotion policy](../../../tools/quack-promotion-eval.py) reads the diff from that commit and decides what a change must prove.
+Use the [deployment planner](../../../tools/quack-deploy.py) with verified installed revisions and routes. Compare each room against the candidate. The measured `voice_reference` in [the baseline](../../../eval/baseline.json) can lag actual devices. If both the candidate and reference differ from a room’s voice behavior, reconcile verified measurements before requesting any canary comparison. Never change a reference just to clear the gate.
+
+Keep development local and silent. Test the defect and a neighboring case. Existing settings and documentation need no build. Isolated presentation edits require both orientations. Local wake, mixer and playback work needs silent device checks. Only replayed voice changes or an explicit all-provider qualification may lead to a paid comparison. Use one verified bundle and one set of measurements across the fleet.
 
 | The change touches | A canary needs |
 |---|---|
@@ -105,22 +106,28 @@ For a Grok-only canary, add `--skip-openai` to `quack-eval.py --gate household` 
 
 1. Run `python3 tools/quack-eval.py --gate soak --unit "$unit" --since 6h --json`. Only counters leave the unit. Corrections, repeated requests and half-done requests are leads to reproduce, not verdicts. Missing coverage cannot clear the window.
 2. Reproduce each field symptom and a working neighbor. Run `python3 tools/quack-eval.py --gate household --json` for appliance playback, interruptions and the current verdict. List a new failing test under `known_failures` only if it fails on every run of the household's voice code, and set `proofs_at` to the commit that holds it. The fix must leave that test and its helpers unchanged.
-3. Prepare a fresh [family corpus](../../../eval/dialogue-household.json) once. The local recognizer checks both the input fixtures and the rendered responses. Keep the same corpus and current grader for both builds.
+3. Choose the complaint or `maintenance` before testing. Run the fleet planner and offline validation. A standalone inventory is a JSON array with `name`, `room`, `installed` (commit), `provider` and `voice_canary` (boolean) for every selected device. The controller supplies this array. Use `--full-release` only for explicit Tier 4 qualification.
 
 ```sh
-python3 tools/quack-dialogue-eval.py --family --prepare --fixtures "$family"
-python3 tools/quack-dialogue-eval.py --family --audit-inputs --fixtures "$family" --asr-dir "$whisper" --json > "$family/input-audit.json"
+python3 tools/quack-deploy.py --inventory "$inventory" --voice-target "$complaint"
+python3 tools/quack-deploy.py --inventory "$inventory" --voice-target "$complaint" --validate
 ```
 
-4. Declare the target first: `slow`, `misheard`, `unannounced`, `compound`, `clunky`, `wording`, `wrong` or `maintenance`. Only during an authorized provider benchmark, alternate reference and candidate for at least five full trials per model (both `quack-dialogue-eval.py` and `quack-lab-eval.py` serialize under per-model `flock` so tests hold at most one live conversation alongside Kitchen). The comparator rejects runs that did not take turns or used an unoptimized (`debug`) client. Use a fresh evidence directory. Keep every run, including failures. Save the `--release` candidate client at `$evidence/quackctl`. Build the `--release` reference from a commit whose voice code matches `voice_reference` and whose `voice_replay` matches the candidate's. Set `$ctl` to the matching binary for each `$side` (`reference` or `candidate`). If a single flaky case looks lost in 5 trials, settle it with 10 alternating single-scene runs per side under `$evidence/$model/$side/retry/` (confirmed lost only at `>= 3/10` worse). The following runs one trial. A finished build also needs the default corpus: repeat without `--family`.
+4. The planner looks under `$XDG_STATE_HOME/quack/voice-tests/*/evidence` (default `~/.local/state`) or accepts `--voice-evidence DIR`. Preserve every report, including failures. Re-score with the current grader, compatible replay code, optimized clients, fixtures, reference and target. A partial attempt or regression blocks a new run. A missing model can never count as measured. Keep the 26 required checks in each software receipt. Unchanged acoustic checks may be reused only with verified inputs. A cold cache runs the full checks.
+
+5. **Stop unless the offline receipt is blocked solely on missing pairs and includes `paid_plan`.** Prepare verified, synthetic, file-only fixtures once. Use the same replay instrument on both optimized builds. Save the candidate client as `$evidence/quackctl`. Keep the reference client, fixtures and all account data outside Git. The following command previews the scope offline.
 
 ```sh
-mkdir -p "$evidence/$model/$side"
-python3 tools/quack-dialogue-eval.py --family --live --voice-target "$complaint" --model "$model" --quackctl "$ctl" --state-dir "$state" --fixtures "$family" --asr-dir "$whisper" --json > "$evidence/$model/$side/$trial.json"
+python3 tools/quack-paired-trials.py --preflight .quack-eval-receipt.json \
+  --evidence "$evidence" --reference-client "$reference_ctl" --state-dir "$state" \
+  --asr-dir "$whisper" --family-fixtures "$family" --household-fixtures "$household"
 ```
 
-5. Commit, then run `python3 tools/quack-eval.py --gate release --voice-target "$complaint" --voice-evidence "$evidence" --json` offline (add `--allow-canary` when deploying a non-`maintenance` improvement canary before full `DONE` is reached). Later commits that leave the replayed code alone keep the evidence valid.
-6. Check the same soak gate after deployment. Any new symptom becomes a failing replay before another change. Once the family keeps the canary, move the whole `voice_reference` to it in one commit.
+Include fixture directories for missing profiles. Supply `--reference-sha` for an equivalent comparison build or `--candidate-sha` to extend compatible saved pairs. For the family profile, verify inputs first with `python3 tools/quack-dialogue-eval.py --family --audit-inputs --fixtures "$family" --asr-dir "$whisper" --json > "$family/input-audit.json"`.
+
+6. Show the user the exact build, reason, provider, profiles, reused evidence and maximum new turns. Five alternating pairs cost up to 390 family turns or 830 additional household turns per provider across the entire fleet. A fresh full qualification is capped at 2,440. Only after separate, explicit approval append `--approve DIGEST --max-new-turns N` from that preview. Never sign in, retry automatically, change providers or run a paid reviewer. Authorization is single-use. Stop on auth, quota, invalid trials or changed scope. A retry needs separate review and fresh approval.
+
+7. Re-run the same offline validation with `--voice-evidence "$evidence"`. Keep the canary label when any target is unmet. Verify boot, rollback readiness and silent health in the canary ring before continuing. Recheck soak per room. A zero-turn window leaves field performance unknown. Advance the complete voice reference only after verifying the retained build, wake data, known failures and measurements.
 
 ### Full-path realistic household lab (`0 dB`)
 

@@ -3212,6 +3212,7 @@ def write_eval_receipt(
     baseline_file_sha256 = hashlib.sha256(baseline_path.read_bytes()).hexdigest()
     receipt = {
         "schema_version": 4, "mode": "offline", "gate": "release", "status": payload["status"],
+        "validation_mode": "tiered" if "validation" in payload else "complete",
         "done_met": done_met, "canary_allowed": bool(payload.get("canary_allowed", False)),
         "unmeasured_models": unmeasured_models, "git_sha": payload["git_sha"],
         "baseline_sha": payload["baseline_sha"], "baseline_file_sha256": baseline_file_sha256,
@@ -3222,6 +3223,9 @@ def write_eval_receipt(
         "wake_pack_sha256": next((g.get("wake_pack_sha256") for g in payload["gates"] if g["id"] == "whisper-wake-bench"), None),
         "deltas_vs_baseline": payload["deltas_vs_baseline"],
     }
+    for field_name in ("validation", "paid_plan"):
+        if field_name in payload:
+            receipt[field_name] = payload[field_name]
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = receipt_path.with_suffix(receipt_path.suffix + ".tmp")
     tmp.write_text(_dumps_strict_json(receipt, indent=2) + "\n", encoding="utf-8")
@@ -5321,7 +5325,8 @@ def _paired_runs(policy: dict, root: Path, reference_sha: str,
                     invalid.append("measured_other_code")
                 if replayed(reference_sha, sides["reference"]):
                     invalid.append("reference_is_not_the_household_build")
-                if not policy["same_lab"](REPO_ROOT, sides["reference"], sides["candidate"]):
+                if (not policy["same_lab"](REPO_ROOT, sides["reference"], sides["candidate"])
+                        or not policy["same_lab"](REPO_ROOT, sides["candidate"], "HEAD")):
                     invalid.append("different_replay_instruments")
         # InvalidEvidence is defined by the policy module that runpy loaded.
         except (policy["InvalidEvidence"], StopIteration, AttributeError, KeyError, ValueError, TypeError,
@@ -5329,6 +5334,77 @@ def _paired_runs(policy: dict, root: Path, reference_sha: str,
             data, invalid = {"issues": ["unreadable_comparison"]}, ["unreadable_comparison"]
         checks.append(dict(id=model, invalid=invalid, comparison=data))
     return checks
+
+
+def _deployment_context(args, head, reference):
+    tiers = runpy.run_path(str(REPO_ROOT / "tools/lib/deploy_tiers.py"))
+    policy = runpy.run_path(str(REPO_ROOT / "tools/quack-promotion-eval.py"))
+    if _uncommitted():
+        raise ValueError("commit changes before validating a deployment")
+    level = args.deployment_tier
+    bases = sorted({tiers["revision"](REPO_ROOT, base)[:12] for base in args.installed_build})
+    ref = reference["git_sha"]
+    try:
+        tier, changes, replayed, errors = tiers["scope"](REPO_ROOT, policy, bases, head, ref, level)
+    except policy["InvalidEvidence"] as exc:
+        raise ValueError("unknown comparison revision") from exc
+    if errors or tier > level:
+        raise ValueError(", ".join(errors) or f"changes require at least Tier {tier}")
+    models = list(dict.fromkeys(args.voice_model or policy["D"]["MODELS"]))
+    validation = dict(tier=level, installed=bases, reused={}, with_os=args.with_os,
+                      extra=tiers["additional_checks"](changes, level, args.with_os))
+    budget = None
+    if replayed or level == 4:
+        if not args.voice_evidence:
+            args.voice_evidence = tiers["discover"](REPO_ROOT, policy, models, head, args.voice_target)
+        tiers["use_provenance"](args.voice_evidence)
+        present, proposed, errors = tiers["inspect_pairs"](
+            policy, _paired_runs, args.voice_evidence, ref, args.voice_target, models, level == 4)
+        if errors:
+            raise ValueError(", ".join(errors))
+        if proposed["missing"]:
+            if level < 3 or (level == 3 and not any(c["replayed"] for c in changes.values())):
+                raise ValueError("missing prior measurements, reconcile the installed voice reference offline")
+            budget = proposed
+            # Never feed an absent model to the comparator as a failed attempt.
+            args.voice_model = present or models
+            if not present:
+                args.voice_evidence = None
+    else:
+        args.voice_evidence = None
+    return tiers, validation, models, budget
+
+
+def _deployment_checks(context, head, run_checks):
+    tiers, validation, _, _ = context
+    level = validation["tier"]
+    key = tiers["current_inputs"](REPO_ROOT, head, globals())
+    record = tiers["cache_record"](REPO_ROOT, head, key)
+    if record and (record["source"] == head or level == 1):
+        validation.update(inputs=key, checksum=record["checksum"],
+                          reused={name: record["source"] for name in tiers["REUSABLE"]})
+        return [GateResult(**gate) for gate in record["gates"]]
+    results = run_checks()
+    if (key and all(g.status in ("pass", "known") for g in results) and not _uncommitted()
+            and _current_git_sha() == head and key == tiers["current_inputs"](REPO_ROOT, head, globals())):
+        tiers["save_checks"](head, key, [g.to_dict() for g in results])
+    return results
+
+
+def _mark_missing_pairs(promotion, context, gates):
+    """Withhold authorization if a known failure already rules out the requested release."""
+    _, validation, models, budget = context
+    if not budget or not promotion.voice or promotion.status == "fail":
+        return None
+    if promotion.status == "blocked" and promotion.details != "Missing paired dialogue runs (--voice-evidence)":
+        return None
+    promotion.status = "blocked"
+    promotion.voice.update(tier=None, done_met=False, models=models)
+    if validation["tier"] == 4 and any(g.status != "pass" or g.shortfalls for g in gates):
+        promotion.details = "Resolve offline shortfalls before spending on full qualification"
+        return None
+    promotion.details = "Missing paired evidence. Review the bounded trial plan before authorizing any calls."
+    return budget
 
 
 def run_promotion_gate(root: Path | None, *, reference: dict, target: str | None = None,
@@ -7472,6 +7548,10 @@ def main() -> int:
     )
     parser.add_argument("--voice-evidence", type=Path, metavar="DIR",
                         help="Candidate quackctl plus <model>/{reference,candidate} dialogue reports")
+    parser.add_argument("--deployment-tier", type=int, choices=(1, 2, 3, 4),
+                        help="Verify deployment scope and record fresh or reused checks")
+    parser.add_argument("--installed-build", action="append", help="Verified installed revision (repeatable)")
+    parser.add_argument("--with-os", action="store_true", help="Require the offline OS checks for an overlay")
     parser.add_argument("--voice-target", choices=_dialogue_tool()["VOICE_TARGETS"],
                         help="The complaint a voice change fixes, or maintenance if it claims no improvement")
     models = parser.add_mutually_exclusive_group()
@@ -7490,6 +7570,11 @@ def main() -> int:
 
     if args.gate and args.scope:
         parser.error("Choose a gate or a scope")
+    if args.deployment_tier or args.installed_build or args.with_os:
+        if not (args.deployment_tier and args.installed_build and args.gate == "release" and args.voice_target):
+            parser.error("tiered validation needs --gate release, --deployment-tier, --installed-build and --voice-target")
+        if args.deployment_tier == 4 and (args.voice_model or args.allow_canary):
+            parser.error("full qualification requires every model and cannot permit a canary")
     if (args.voice_evidence or args.voice_target or args.voice_model or args.allow_canary) and args.gate not in ("release", "household"):
         parser.error("--voice-evidence, --voice-target, --voice-model, --skip-openai and --allow-canary require --gate household or release")
     if args.write_receipt and args.gate != "release":
@@ -7568,6 +7653,7 @@ def main() -> int:
 
     effective_scope = args.scope or ("os" if args.gate is None else None)
     gate_label = args.gate or f"scope:{effective_scope}"
+    context = paid_plan = None
 
     if args.gate in ("regressions", "household"):
         _voice_grader_checks()
@@ -7592,13 +7678,33 @@ def main() -> int:
         require_executed_gates(gates)
         repro_cmd = LAB_STANDIN_REPRO
     elif args.gate == "release":
+        if args.deployment_tier:
+            try:
+                context = _deployment_context(args, git_sha, household)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                parser.error(str(exc))
+            for name in context[1]["extra"]:
+                if name == "ui":
+                    cmd = [sys.executable, "tools/quack-routine-ui.py", "--json"]
+                    check = run_simple_gate("routine-ui", cmd, shlex.join(cmd))
+                else:
+                    check = run_quackos_offline_gate(None)
+                context[1][name] = check.status
+                if check.status != "pass":
+                    hard_failures.append({"invariant": check.id, "details": check.details})
         _run_gate_fast()
         _run_gate_audio()
-        gates.append(run_voice_duplex_scorecard_gate(True, known=known, household=interruptions))
-        gates.append(run_lab_standin_gate(require_runnable=True, out_dir_override=args.out, known=lab_known))
-        gates.append(run_promotion_gate(args.voice_evidence, reference=household,
-                                        target=args.voice_target, gates=gates,
-                                        models=args.voice_model))
+
+        def acoustic_checks():
+            return [run_voice_duplex_scorecard_gate(True, known=known, household=interruptions),
+                    run_lab_standin_gate(require_runnable=True, out_dir_override=args.out, known=lab_known)]
+
+        gates.extend(_deployment_checks(context, git_sha, acoustic_checks) if context else acoustic_checks())
+        promotion = run_promotion_gate(args.voice_evidence, reference=household,
+                                       target=args.voice_target, gates=gates, models=args.voice_model)
+        if context:
+            paid_plan = _mark_missing_pairs(promotion, context, gates)
+        gates.append(promotion)
         require_executed_gates(gates)
         repro_cmd = "python3 tools/quack-eval.py --gate release --json"
     elif args.gate == "live":
@@ -7719,7 +7825,7 @@ def main() -> int:
         )
 
     if args.gate == "release":
-        if _uncommitted():
+        if _uncommitted() or (context and _current_git_sha() != git_sha):
             hard_failures.append({"invariant": "uncommitted_changes"})
         required = baseline.get("release_checks") or []
         if not required or sorted(g.id for g in gates) != sorted(required):
@@ -7728,6 +7834,8 @@ def main() -> int:
             if metric not in deltas_vs_baseline:
                 hard_failures.append({"invariant": "missing_release_metric", "metric": metric})
         for gate in gates:
+            if args.deployment_tier == 4 and gate.status == "known":
+                hard_failures.append({"invariant": "full_release_shortfall", "gate": gate.id})
             allowed_sub = ("pass", "known", "canary-degraded") if gate.id == "voice-promotion" else ("pass", "known")
             pending = list(gate.subchecks or [])
             while pending:
@@ -7775,7 +7883,7 @@ def main() -> int:
     if (args.gate == "live" and stochastic_rates.get("skip_reason") == "skipped_depleted"
             and not failed and not hard_failures):
         overall_status = "skip"
-    canary_allowed = bool(args.allow_canary or args.voice_target == "maintenance")
+    canary_allowed = args.deployment_tier != 4 and bool(args.allow_canary or args.voice_target == "maintenance")
     scorecard = build_eval_scorecard_v2(
         gate_label=gate_label,
         scope_label=effective_scope,
@@ -7791,6 +7899,12 @@ def main() -> int:
         canary_allowed=canary_allowed if args.gate in ("release", "household") else None,
     )
 
+    if context:
+        validation = context[1]
+        validation["executed"] = [g.id for g in gates if g.id not in validation["reused"]]
+        scorecard["validation"] = validation
+        if paid_plan and overall_status == "blocked" and blocked == 1 and not hard_failures:
+            scorecard["paid_plan"] = paid_plan
     receipt_target = args.write_receipt or (DEFAULT_RECEIPT_PATH if args.gate == "release" else None)
     if receipt_target is not None:
         write_eval_receipt(receipt_target, scorecard, baseline_path=args.baseline)
